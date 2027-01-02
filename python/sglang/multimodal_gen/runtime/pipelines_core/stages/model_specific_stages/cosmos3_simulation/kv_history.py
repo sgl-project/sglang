@@ -11,7 +11,7 @@ norms and rotates the keys can write both in one launch.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -44,6 +44,9 @@ class CosmosDreamsKVHistory:
         live_tokens: int,
         spare_tokens: int = 0,
         initial_tokens: int | None = None,
+        kv_allocator: (
+            Callable[[Sequence[KVPair], int], list[torch.Tensor]] | None
+        ) = None,
     ) -> None:
         """``live_tokens`` bounds committed history plus one chunk."""
         if not text_kv:
@@ -66,8 +69,6 @@ class CosmosDreamsKVHistory:
         )
         # [text | sink] of every layer, copied aside at the first eviction.
         self._pinned: list[torch.Tensor] | None = None
-        # Per layer [2, 1, capacity, H_kv, D]: keys at 0, values at 1.
-        self._kv: list[torch.Tensor] = []
         for key, value in text_kv:
             if (
                 key.shape != value.shape
@@ -80,10 +81,21 @@ class CosmosDreamsKVHistory:
                     "Cosmos-Dreams text K/V must be matching [1, S, H_kv, D] tensors of one "
                     f"length, got {tuple(key.shape)} and {tuple(value.shape)}."
                 )
-            buffer = key.new_empty((2, 1, self._capacity, *key.shape[2:]))
-            buffer[0, :, : self.text_tokens].copy_(key)
-            buffer[1, :, : self.text_tokens].copy_(value)
-            self._kv.append(buffer)
+        # Per layer [2, 1, capacity, H_kv, D]: keys at 0, values at 1.
+        if kv_allocator is not None:
+            self._kv = kv_allocator(text_kv, self._capacity)
+            self._capacity = int(self._kv[0].shape[2])
+            self._max_capacity = max(self._max_capacity, self._capacity)
+            for buffer, (key, value) in zip(self._kv, text_kv, strict=True):
+                buffer[0, :, : self.text_tokens].copy_(key)
+                buffer[1, :, : self.text_tokens].copy_(value)
+        else:
+            self._kv = []
+            for key, value in text_kv:
+                buffer = key.new_empty((2, 1, self._capacity, *key.shape[2:]))
+                buffer[0, :, : self.text_tokens].copy_(key)
+                buffer[1, :, : self.text_tokens].copy_(value)
+                self._kv.append(buffer)
 
     def committed_kv(self, layer_idx: int) -> torch.Tensor:
         start = self._offset + self.text_tokens
@@ -279,6 +291,7 @@ def new_kv_history(
     window_frames: int | None,
     chunk_frames: int,
     rollout_frames: int | None,
+    kv_allocator: (Callable[[Sequence[KVPair], int], list[torch.Tensor]] | None) = None,
 ) -> CosmosDreamsKVHistory:
     """``rollout_frames`` is every frame the rollout writes, None for an open-ended
     session. ``window_frames`` None keeps every frame."""
@@ -288,6 +301,7 @@ def new_kv_history(
             text_kv,
             sink_tokens=sink_frames * tokens_per_frame,
             live_tokens=rollout_frames * tokens_per_frame,
+            kv_allocator=kv_allocator,
         )
     if bound is None:
         raise ValueError(
@@ -304,4 +318,5 @@ def new_kv_history(
             if rollout_frames is not None
             else (OPEN_ENDED_INITIAL_FRAMES + chunk_frames) * tokens_per_frame
         ),
+        kv_allocator=kv_allocator,
     )

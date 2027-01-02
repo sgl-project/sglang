@@ -53,8 +53,15 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_multiview import (
     spatial_patch_hw,
     unpatchify_lidar,
 )
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_fa4 import (
+    fa4_block_sparse_attention,
+)
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_attention import (
+    CompactReplayFa4Mask,
+    ReplayFa4Mask,
     ReplayMask,
+    compact_replay_attention_pre_padded,
+    compact_replay_fa4_mask,
     replay_attention,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_layout import (
@@ -294,10 +301,98 @@ class ChunkReuse(msgspec.Struct, eq=False):
     rows: torch.Tensor
     layer_kv: list[KVPair] = []
     hidden: torch.Tensor | None = None
+    _rows_bounds: tuple[int, int] | None = None
+    _compact_masks: dict[int, CompactReplayFa4Mask | None] = msgspec.field(
+        default_factory=dict
+    )
 
     @property
     def ready(self) -> bool:
         return self.hidden is not None
+
+    def contiguous_bounds(self) -> tuple[int, int] | None:
+        """Return ``(start, end)`` if ``rows`` is a contiguous ascending range, else ``None``."""
+        bounds = self._rows_bounds
+        if bounds is None:
+            num = int(self.rows.numel())
+            if num == 0:
+                bounds = (-1, -1)
+            else:
+                r0 = int(self.rows[0].item())
+                r1 = int(self.rows[-1].item())
+                if (r1 - r0 + 1) == num and bool(
+                    (
+                        self.rows
+                        == torch.arange(
+                            r0, r1 + 1, device=self.rows.device, dtype=self.rows.dtype
+                        )
+                    ).all()
+                ):
+                    bounds = (r0, r1 + 1)
+                else:
+                    bounds = (-1, -1)
+            self._rows_bounds = bounds
+        return None if bounds[0] < 0 else bounds
+
+    def compact_fa4_mask(self, mask: ReplayFa4Mask) -> CompactReplayFa4Mask | None:
+        """Return a cached block-aligned compacted FA4 mask for ``self.rows``."""
+        key = id(mask)
+        if key not in self._compact_masks:
+            self._compact_masks[key] = compact_replay_fa4_mask(mask, self.rows)
+        return self._compact_masks[key]
+
+
+class _Fa4ForwardScratch:
+    """Single-layer pre-padded Q/K/V scratch reused across all GEN layers of one forward."""
+
+    def __init__(
+        self,
+        *,
+        mask: ReplayFa4Mask,
+        compact_mask: CompactReplayFa4Mask | None,
+    ) -> None:
+        self.mask = mask
+        self.compact_mask = compact_mask
+        self.q_buf: torch.Tensor | None = None
+        self.k_buf: torch.Tensor | None = None
+        self.v_buf: torch.Tensor | None = None
+
+    def ensure_kv(self, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.k_buf is None:
+            batch_size, _, num_kv_heads, head_dim = k.shape
+            shape = (batch_size, self.mask.padded_kv_len, num_kv_heads, head_dim)
+            self.k_buf = torch.empty(shape, dtype=k.dtype, device=k.device)
+            self.v_buf = torch.empty(shape, dtype=k.dtype, device=k.device)
+            if self.mask.padded_kv_len > self.mask.kv_len:
+                self.k_buf[:, self.mask.kv_len :].zero_()
+                self.v_buf[:, self.mask.kv_len :].zero_()
+        assert self.v_buf is not None
+        return self.k_buf, self.v_buf
+
+    def ensure_q(self, q: torch.Tensor, *, has_rows: bool) -> torch.Tensor:
+        if self.q_buf is None:
+            batch_size, num_q, num_heads, head_dim = q.shape
+            padded_q = (
+                self.compact_mask.padded_q_len
+                if self.compact_mask is not None
+                else self.mask.padded_q_len
+            )
+            shape = (batch_size, padded_q, num_heads, head_dim)
+            if self.compact_mask is not None and self.compact_mask.lead_pad is not None:
+                self.q_buf = torch.empty(shape, dtype=q.dtype, device=q.device)
+                lead = self.compact_mask.lead_pad
+                if lead > 0:
+                    self.q_buf[:, :lead].zero_()
+                tail_start = lead + num_q
+                if tail_start < padded_q:
+                    self.q_buf[:, tail_start:].zero_()
+            elif not has_rows:
+                self.q_buf = torch.empty(shape, dtype=q.dtype, device=q.device)
+                if padded_q > self.mask.q_len:
+                    self.q_buf[:, self.mask.q_len :].zero_()
+            else:
+                self.q_buf = torch.zeros(shape, dtype=q.dtype, device=q.device)
+        return self.q_buf
 
 
 def _project_qkv(
@@ -335,12 +430,18 @@ def _chunk_stream_kv(
     *,
     rows: torch.Tensor | None,
     stream_kv: KVPair | None,
+    rows_bounds: tuple[int, int] | None = None,
 ) -> KVPair:
     if rows is None:
         return k.contiguous(), v.contiguous()
     stream_k, stream_v = stream_kv
-    stream_k.index_copy_(1, rows, k)
-    stream_v.index_copy_(1, rows, v)
+    if rows_bounds is not None:
+        start, end = rows_bounds
+        stream_k[:, start:end].copy_(k)
+        stream_v[:, start:end].copy_(v)
+    else:
+        stream_k.index_copy_(1, rows, k)
+        stream_v.index_copy_(1, rows, v)
     return stream_k, stream_v
 
 
@@ -356,7 +457,9 @@ def _replay_layer_attention(
     shard: ChunkShard | None,
     sp_check: SpCheck | None,
     rows: torch.Tensor | None = None,
+    rows_bounds: tuple[int, int] | None = None,
     stream_kv: KVPair | None = None,
+    fa4_scratch: _Fa4ForwardScratch | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, seq_len = hidden.shape[:2]
     q, k, v = _project_qkv(
@@ -364,22 +467,73 @@ def _replay_layer_attention(
     )
     if shard is not None:
         q, k, v = shard.heads_from_tokens(q, k, v)
-    k, v = _chunk_stream_kv(k, v, rows=rows, stream_kv=stream_kv)
-    if rows is not None:
-        # The kernel keeps the whole chunk's query blocks, so a row accumulates
-        # its keys in the same order as in a full forward; the other rows are
-        # zeros whose output is dropped below.
-        q = q.new_zeros((batch_size, k.shape[1], *q.shape[2:])).index_copy_(1, rows, q)
-    # Key order is the plan's stream order: current chunk, ring, captions.
-    keys = torch.cat([k, history[0], captions[0]], dim=1)
-    values = torch.cat([v, history[1], captions[1]], dim=1)
-    out = replay_attention(q, keys, values, mask)
-    if sp_check is not None:
-        sp_check.compare(
-            shard, q=q, keys=keys, values=values, mask=mask, out=out, rows=rows
-        )
-    if rows is not None:
-        out = out.index_select(1, rows)
+    k, v = _chunk_stream_kv(
+        k, v, rows=rows, stream_kv=stream_kv, rows_bounds=rows_bounds
+    )
+    if fa4_scratch is not None and sp_check is None:
+        chunk_len = k.shape[1]
+        hist_len = history[0].shape[1]
+        cap_len = captions[0].shape[1]
+        kv_len = chunk_len + hist_len + cap_len
+        if kv_len != fa4_scratch.mask.kv_len:
+            raise ValueError(
+                "Cosmos3-Nano-Sim-Auto attention geometry does not match its plan: "
+                f"kv_len={kv_len}, plan={fa4_scratch.mask.kv_len}."
+            )
+        k_buf, v_buf = fa4_scratch.ensure_kv(k)
+        k_buf[:, :chunk_len].copy_(k)
+        k_buf[:, chunk_len : chunk_len + hist_len].copy_(history[0])
+        k_buf[:, chunk_len + hist_len : kv_len].copy_(captions[0])
+        v_buf[:, :chunk_len].copy_(v)
+        v_buf[:, chunk_len : chunk_len + hist_len].copy_(history[1])
+        v_buf[:, chunk_len + hist_len : kv_len].copy_(captions[1])
+        q_buf = fa4_scratch.ensure_q(q, has_rows=rows is not None)
+        if rows is not None and fa4_scratch.compact_mask is not None:
+            out = compact_replay_attention_pre_padded(
+                q, k_buf, v_buf, fa4_scratch.compact_mask, q_buf=q_buf
+            )
+        elif rows is not None:
+            if rows_bounds is not None:
+                start, end = rows_bounds
+                q_buf[:, start:end].copy_(q)
+            else:
+                q_buf.index_copy_(1, rows, q)
+            out = fa4_block_sparse_attention(
+                q_buf, k_buf, v_buf, sparsity=fa4_scratch.mask.sparsity
+            )
+            if rows_bounds is not None:
+                start, end = rows_bounds
+                out = out[:, start:end]
+            else:
+                out = out.index_select(1, rows)
+        else:
+            if q.shape[1] != fa4_scratch.mask.q_len:
+                raise ValueError(
+                    "Cosmos3-Nano-Sim-Auto attention geometry does not match its plan: "
+                    f"q={tuple(q.shape)}, plan={fa4_scratch.mask.q_len}."
+                )
+            q_buf[:, : fa4_scratch.mask.q_len].copy_(q)
+            out = fa4_block_sparse_attention(
+                q_buf, k_buf, v_buf, sparsity=fa4_scratch.mask.sparsity
+            )[:, : fa4_scratch.mask.q_len]
+    else:
+        if rows is not None:
+            # The kernel keeps the whole chunk's query blocks, so a row accumulates
+            # its keys in the same order as in a full forward; the other rows are
+            # zeros whose output is dropped below.
+            q = q.new_zeros((batch_size, k.shape[1], *q.shape[2:])).index_copy_(
+                1, rows, q
+            )
+        # Key order is the plan's stream order: current chunk, ring, captions.
+        keys = torch.cat([k, history[0], captions[0]], dim=1)
+        values = torch.cat([v, history[1], captions[1]], dim=1)
+        out = replay_attention(q, keys, values, mask)
+        if sp_check is not None:
+            sp_check.compare(
+                shard, q=q, keys=keys, values=values, mask=mask, out=out, rows=rows
+            )
+        if rows is not None:
+            out = out.index_select(1, rows)
     if shard is not None:
         out = shard.tokens_from_heads(out)
     out, _ = attention.to_out(out.reshape(batch_size, seq_len, -1))
@@ -394,6 +548,7 @@ def _replay_layer_kv(
     rope_positions: torch.Tensor,
     shard: ChunkShard | None,
     rows: torch.Tensor | None = None,
+    rows_bounds: tuple[int, int] | None = None,
     stream_kv: KVPair | None = None,
 ) -> KVPair:
     _, k, v = _project_qkv(
@@ -401,7 +556,9 @@ def _replay_layer_kv(
     )
     if shard is not None:
         k, v = shard.kv_heads_from_tokens(k, v)
-    return _chunk_stream_kv(k, v, rows=rows, stream_kv=stream_kv)
+    return _chunk_stream_kv(
+        k, v, rows=rows, stream_kv=stream_kv, rows_bounds=rows_bounds
+    )
 
 
 class Cosmos3SimAutoGenDecoderLayer(Cosmos3GenDecoderLayer):
@@ -718,8 +875,14 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
                 "A K/V-only forward computes no final hidden states to fill a chunk reuse."
             )
         if replay is not None:
-            hidden = hidden.index_select(1, replay.rows)
-            rope_positions = rope_positions.index_select(0, replay.rows)
+            bounds = replay.contiguous_bounds()
+            if bounds is not None:
+                start, end = bounds
+                hidden = hidden[:, start:end].contiguous()
+                rope_positions = rope_positions[start:end].contiguous()
+            else:
+                hidden = hidden.index_select(1, replay.rows)
+                rope_positions = rope_positions.index_select(0, replay.rows)
         hidden, current_kv = self._run_gen_layers(
             hidden,
             cos_sin_cache=cos_sin_cache,
@@ -733,7 +896,13 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
         if kv_only:
             return Cosmos3SimAutoForwardOutput(targets=[], current_kv=current_kv)
         if replay is not None:
-            hidden = replay.hidden.index_copy_(1, replay.rows, hidden)
+            bounds = replay.contiguous_bounds()
+            if bounds is not None:
+                start, end = bounds
+                replay.hidden[:, start:end].copy_(hidden)
+                hidden = replay.hidden
+            else:
+                hidden = replay.hidden.index_copy_(1, replay.rows, hidden)
         elif reuse is not None:
             reuse.layer_kv = current_kv
             reuse.hidden = hidden
@@ -772,6 +941,15 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
             rope_positions = shard.split(rope_positions, dim=0)
             if envs.SGLANG_DIFFUSION_DEBUG_COSMOS3_MULTIVIEW_SP_CHECK:
                 sp_check = SpCheck()
+        rows_bounds = None if replay is None else replay.contiguous_bounds()
+        fa4_scratch: _Fa4ForwardScratch | None = None
+        if (
+            isinstance(mask, ReplayFa4Mask)
+            and sp_check is None
+            and hidden.device.type == "cuda"
+        ):
+            compact_mask = None if replay is None else replay.compact_fa4_mask(mask)
+            fa4_scratch = _Fa4ForwardScratch(mask=mask, compact_mask=compact_mask)
         last_layer = len(self.gen_layers) - 1
         current_kv: list[KVPair] = []
         for layer_idx, layer in enumerate(self.gen_layers):
@@ -780,6 +958,7 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
                 "rope_positions": rope_positions,
                 "shard": shard,
                 "rows": None if replay is None else replay.rows,
+                "rows_bounds": rows_bounds,
                 "stream_kv": None if replay is None else replay.layer_kv[layer_idx],
             }
             if kv_only and layer_idx == last_layer:
@@ -792,6 +971,7 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
                 captions=und_kv[layer_idx],
                 mask=mask,
                 sp_check=sp_check,
+                fa4_scratch=fa4_scratch,
                 **chunk,
             )
             current_kv.append((k, v))

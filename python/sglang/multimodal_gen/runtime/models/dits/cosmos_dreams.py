@@ -14,7 +14,9 @@ the target frames' positions.
 """
 
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import msgspec
@@ -22,6 +24,8 @@ import torch
 
 from sglang.kernels.ops.diffusion import (
     can_use_fused_inplace_qknorm_rope,
+    cosmos_dreams_qknorm_rope_scatter_kv,
+    cosmos_dreams_silu_and_mul,
     fused_qknorm_rope_pack_kv,
 )
 from sglang.multimodal_gen import envs
@@ -52,9 +56,125 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.utils import is_device_stream_capturing
 
 KVPair = tuple[torch.Tensor, torch.Tensor]
 logger = init_logger(__name__)
+
+# Request-scoped fast path (enabled for quality="lossless"/"high" on SM100/SM103;
+# quality="exact" keeps the reference path bit-for-bit).
+_sm100_fast_path_enabled: ContextVar[bool] = ContextVar(
+    "cosmos_dreams_sm100_fast_path", default=False
+)
+_fa4_fwd_cache: Any = False
+
+
+@contextmanager
+def cosmos_dreams_sm100_fast_path(enabled: bool):
+    token = _sm100_fast_path_enabled.set(enabled)
+    try:
+        yield
+    finally:
+        _sm100_fast_path_enabled.reset(token)
+
+
+def _is_sm100_or_sm103(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return (major, minor) in ((10, 0), (10, 3))
+
+
+def _get_fa4_fwd():
+    global _fa4_fwd_cache
+    if _fa4_fwd_cache is False:
+        try:
+            from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+                _flash_attn_fwd,
+            )
+
+            _fa4_fwd_cache = _flash_attn_fwd
+        except Exception:
+            _fa4_fwd_cache = None
+    return _fa4_fwd_cache
+
+
+def _can_use_sm100_fa4(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    return (
+        _sm100_fast_path_enabled.get()
+        and q.is_cuda
+        and _is_sm100_or_sm103(q.device)
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+        and q.ndim == 4
+        and q.shape[0] == 1
+        and q.shape[-1] == 128
+        and k.shape[2] > 0
+        and q.shape[2] % k.shape[2] == 0
+        and _get_fa4_fwd() is not None
+    )
+
+
+_FA4_SHORT_KV_THRESHOLD = 4096
+
+
+def _fa4_split_config(seq_q: int, kv_end: int) -> tuple[int, int, bool]:
+    # Short history (<=4096) avoids the split-KV combine kernel via num_splits=1
+    # + pack_gqa=True (~25% faster). Long history uses 2 splits for Sq>=384 and
+    # 4 splits for Sq<384 on 148-SM Blackwell.
+    if kv_end <= _FA4_SHORT_KV_THRESHOLD:
+        return 0, 1, True
+    return 1, (2 if seq_q >= 384 else 4), False
+
+
+def _run_mlp_fast(mlp: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+    gate_up_proj = getattr(mlp, "gate_up_proj", None)
+    down_proj = getattr(mlp, "down_proj", None)
+    act_fn = getattr(mlp, "act_fn", None)
+    if (
+        gate_up_proj is not None
+        and down_proj is not None
+        and act_fn is not None
+        and type(act_fn).__name__ == "SiluAndMul"
+        and hidden.is_cuda
+        and hidden.dtype in (torch.bfloat16, torch.float16)
+    ):
+        gate_up, _ = gate_up_proj(hidden)
+        act = cosmos_dreams_silu_and_mul(gate_up)
+        out, _ = down_proj(act)
+        return out
+    return mlp(hidden)
+
+
+@dataclass
+class _DenoiseGraphEntry:
+    hidden_in: torch.Tensor
+    cos_sin_in: torch.Tensor
+    rope_pos_in: torch.Tensor
+    null_v_mask: torch.Tensor
+    write_offset: torch.Tensor
+    seqused_k: torch.Tensor
+    q_scratch: torch.Tensor
+    hidden_out: torch.Tensor | None = None
+    graph: torch.cuda.CUDAGraph | None = None
+    warmed: bool = False
+    last_had_null: bool = False
+
+
+@dataclass
+class _CleanKVGraphEntry:
+    hidden_in: torch.Tensor
+    cos_sin_in: torch.Tensor
+    rope_pos_in: torch.Tensor
+    null_v_mask: torch.Tensor
+    write_offset: torch.Tensor
+    seqused_k_frames: list[torch.Tensor]
+    q_scratch: torch.Tensor
+    attn_out_scratch: torch.Tensor
+    graph: torch.cuda.CUDAGraph | None = None
+    warmed: bool = False
+    last_had_null: bool = False
 
 
 class CosmosDreamsKVSlot(NamedTuple):
@@ -319,8 +439,21 @@ def _attend_qkv(
     batch_size, seq_len = qkv.shape[:2]
     q = _write_chunk_kv(attention, qkv, kv_slot=kv_slot, **write_kwargs)
     keys, values = kv_slot.keys, kv_slot.values
+    use_fa4 = _can_use_sm100_fa4(q, keys, values)
+    fa4_fwd = _get_fa4_fwd() if use_fa4 else None
     if clean_frame_ranges is None:
-        out = attention.attn(q, keys, values)
+        if fa4_fwd is not None:
+            q_c = q if q.is_contiguous() else q.contiguous()
+            out = fa4_fwd(
+                q_c,
+                keys,
+                values,
+                causal=False,
+                pack_gqa=False,
+                num_splits=0,
+            )[0]
+        else:
+            out = attention.attn(q, keys, values)
     else:
         # Batch the projections, but keep attention frame-causal. Each frame
         # reads text + sinks and its own sliding window, including itself.
@@ -336,11 +469,21 @@ def _attend_qkv(
                 frame_v = torch.cat(
                     [values[:, :sink_end], values[:, window_start:frame_end]], dim=1
                 )
-            outputs.append(
-                attention.attn(
-                    q[:, frame * tokens : (frame + 1) * tokens], frame_k, frame_v
+            q_frame = q[:, frame * tokens : (frame + 1) * tokens]
+            if fa4_fwd is not None:
+                q_fc = q_frame if q_frame.is_contiguous() else q_frame.contiguous()
+                outputs.append(
+                    fa4_fwd(
+                        q_fc,
+                        frame_k,
+                        frame_v,
+                        causal=False,
+                        pack_gqa=False,
+                        num_splits=0,
+                    )[0]
                 )
-            )
+            else:
+                outputs.append(attention.attn(q_frame, frame_k, frame_v))
         out = torch.cat(outputs, dim=1)
     return out.reshape(batch_size, seq_len, -1)
 
@@ -460,11 +603,71 @@ class CosmosDreamsTransformer(Cosmos3OmniTransformer):
             quant_config is None
             and self.manifest.conditioning_mode == ACTION_CONDITIONING_MODE
         )
+        self._quant_config = quant_config
+        self._kv_pool: list[torch.Tensor] | None = None
+        self._denoise_graphs: dict[
+            tuple[tuple[int, ...], int, int], _DenoiseGraphEntry
+        ] = {}
+        self._clean_kv_graphs: dict[
+            tuple[tuple[int, ...], int, int, int], _CleanKVGraphEntry
+        ] = {}
+        self._monolithic_graph_pool: Any = None
+        self._monolithic_graph_failed = False
+
+    def can_use_sm100_fast_path(self, device: torch.device) -> bool:
+        return (
+            self._quant_config is None
+            and _is_sm100_or_sm103(device)
+            and _get_fa4_fwd() is not None
+        )
+
+    def _clear_monolithic_graphs(self) -> None:
+        if hasattr(self, "_denoise_graphs"):
+            self._denoise_graphs.clear()
+        if hasattr(self, "_clean_kv_graphs"):
+            self._clean_kv_graphs.clear()
+        if hasattr(self, "_monolithic_graph_pool"):
+            self._monolithic_graph_pool = None
+
+    def acquire_kv_pool(
+        self, text_kv: Sequence[KVPair], capacity: int
+    ) -> list[torch.Tensor]:
+        """Return reusable per-layer ``[2, 1, cap, H_kv, D]`` KV buffers."""
+        if not text_kv:
+            return []
+        key0 = text_kv[0][0]
+        num_layers = len(text_kv)
+        pool = self._kv_pool
+        if (
+            pool is not None
+            and len(pool) == num_layers
+            and pool[0].device == key0.device
+            and pool[0].dtype == key0.dtype
+            and tuple(pool[0].shape[3:]) == tuple(key0.shape[2:])
+            and int(pool[0].shape[2]) >= capacity
+        ):
+            return pool
+        self._clear_monolithic_graphs()
+        with torch.inference_mode(False), torch.no_grad():
+            self._kv_pool = [
+                torch.empty(
+                    (2, 1, capacity, *key.shape[2:]),
+                    device=key.device,
+                    dtype=key.dtype,
+                )
+                for key, _ in text_kv
+            ]
+        return self._kv_pool
 
     def release_cuda_graphs(self, reason: str = "weights released") -> None:
         if self.denoise_runner is not None:
             self.denoise_runner.reset(disabled_reason=reason)
             self.denoise_runner = None
+        self._clear_monolithic_graphs()
+        self._kv_pool = None
+
+    def release_workspaces(self) -> None:
+        self.release_cuda_graphs("workspaces released")
 
     def _validate_causal_arch(self, hf_config: dict[str, Any]) -> None:
         expected_flags = {
@@ -600,9 +803,43 @@ class CosmosDreamsTransformer(Cosmos3OmniTransformer):
             action_domain_ids=action_domain_ids,
             null_action_frame_indexes=null_action_frame_indexes,
         )
+        normed_in_graph = False
         if denoise_runner is None:
-            for layer, kv_slot in zip(self.gen_layers, kv_slots, strict=True):
-                hidden = layer(hidden, kv_slot=kv_slot, **layer_kwargs)
+            graph_out = (
+                self._try_monolithic_denoise_graph(
+                    hidden, kv_slots=kv_slots, **layer_kwargs
+                )
+                if _sm100_fast_path_enabled.get()
+                and hasattr(self, "_try_monolithic_denoise_graph")
+                else None
+            )
+            if graph_out is not None:
+                hidden = graph_out
+                normed_in_graph = True
+            elif _sm100_fast_path_enabled.get():
+                residual = hidden
+                hidden = self.gen_layers[0].input_layernorm(hidden)
+                last_idx = len(self.gen_layers) - 1
+                for layer_idx, (layer, kv_slot) in enumerate(
+                    zip(self.gen_layers, kv_slots, strict=True)
+                ):
+                    attn_out = _joint_attention(
+                        layer.cross_attention, hidden, kv_slot=kv_slot, **layer_kwargs
+                    )
+                    hidden, residual = layer.post_attention_layernorm(
+                        attn_out, residual
+                    )
+                    mlp_out = layer.mlp(hidden)
+                    if layer_idx < last_idx:
+                        hidden, residual = self.gen_layers[
+                            layer_idx + 1
+                        ].input_layernorm(mlp_out, residual)
+                    else:
+                        hidden, _ = self.norm_moe_gen(mlp_out, residual)
+                normed_in_graph = True
+            else:
+                for layer, kv_slot in zip(self.gen_layers, kv_slots, strict=True):
+                    hidden = layer(hidden, kv_slot=kv_slot, **layer_kwargs)
         else:
 
             def attend(layer, qkv):
@@ -620,7 +857,8 @@ class CosmosDreamsTransformer(Cosmos3OmniTransformer):
                 _denoise_attention.reset(token)
 
         _, _, num_frames, latent_h, latent_w = hidden_states.shape
-        hidden = self.norm_moe_gen(hidden)
+        if not normed_in_graph:
+            hidden = self.norm_moe_gen(hidden)
         _, vision_hidden = split_interleaved_action_vision_tokens(
             hidden,
             num_frames=num_frames,
@@ -661,7 +899,45 @@ class CosmosDreamsTransformer(Cosmos3OmniTransformer):
             action_domain_ids=action_domain_ids,
             null_action_frame_indexes=null_action_frame_indexes,
         )
+        if (
+            _sm100_fast_path_enabled.get()
+            and hasattr(self, "_try_monolithic_clean_kv_graph")
+            and self._try_monolithic_clean_kv_graph(
+                hidden,
+                kv_slots=kv_slots,
+                clean_frame_ranges=clean_frame_ranges,
+                **layer_kwargs,
+            )
+        ):
+            return
         last_layer_idx = len(kv_slots) - 1
+        if _sm100_fast_path_enabled.get() and last_layer_idx > 0:
+            residual = hidden
+            hidden = self.gen_layers[0].input_layernorm(hidden)
+            for layer_idx, (layer, kv_slot) in enumerate(
+                zip(self.gen_layers, kv_slots, strict=True)
+            ):
+                if layer_idx == last_layer_idx:
+                    qkv, _ = layer.cross_attention.to_qkv(hidden)
+                    _write_chunk_kv(
+                        layer.cross_attention, qkv, kv_slot=kv_slot, **layer_kwargs
+                    )
+                else:
+                    attn_out = _joint_attention(
+                        layer.cross_attention,
+                        hidden,
+                        kv_slot=kv_slot,
+                        clean_frame_ranges=clean_frame_ranges,
+                        **layer_kwargs,
+                    )
+                    hidden, residual = layer.post_attention_layernorm(
+                        attn_out, residual
+                    )
+                    mlp_out = layer.mlp(hidden)
+                    hidden, residual = self.gen_layers[layer_idx + 1].input_layernorm(
+                        mlp_out, residual
+                    )
+            return
         for layer_idx, (layer, kv_slot) in enumerate(
             zip(self.gen_layers, kv_slots, strict=True)
         ):
@@ -674,6 +950,383 @@ class CosmosDreamsTransformer(Cosmos3OmniTransformer):
                     clean_frame_ranges=clean_frame_ranges,
                     **layer_kwargs,
                 )
+
+    def _can_use_monolithic_graph(
+        self,
+        hidden: torch.Tensor,
+        kv_slots: Sequence[CosmosDreamsKVSlot],
+        cos_sin_cache: torch.Tensor,
+        rope_positions: torch.Tensor,
+    ) -> tuple[tuple[int, ...], int, int] | None:
+        if (
+            self._monolithic_graph_failed
+            or not _sm100_fast_path_enabled.get()
+            or self._quant_config is not None
+            or not hidden.is_cuda
+            or not _is_sm100_or_sm103(hidden.device)
+            or is_device_stream_capturing(hidden.device)
+            or _get_fa4_fwd() is None
+            or hidden.ndim != 3
+            or hidden.shape[0] != 1
+            or hidden.dtype not in (torch.bfloat16, torch.float16)
+            or not hidden.is_contiguous()
+            or self._kv_pool is None
+            or len(self._kv_pool) != len(kv_slots)
+            or len(self.gen_layers) != len(kv_slots)
+            or len(self.gen_layers) == 0
+        ):
+            return None
+        seq_len = int(hidden.shape[1])
+        if (
+            seq_len <= 0
+            or cos_sin_cache.ndim != 2
+            or int(cos_sin_cache.shape[0]) > seq_len
+            or rope_positions.shape != (seq_len,)
+        ):
+            return None
+        kv_end = int(kv_slots[0].keys.shape[1])
+        chunk_start = kv_end - seq_len
+        if chunk_start < 0:
+            return None
+        ptrs: list[int] = []
+        for pool_buf, slot in zip(self._kv_pool, kv_slots, strict=True):
+            # Ensure offset==0 and slots view our exact reusable pool buffers.
+            if (
+                slot.keys.data_ptr() != pool_buf[0].data_ptr()
+                or slot.values.data_ptr() != pool_buf[1].data_ptr()
+                or int(slot.keys.shape[1]) != kv_end
+            ):
+                return None
+            ptrs.append(int(pool_buf.data_ptr()))
+        attn0 = self.gen_layers[0].cross_attention
+        if (
+            attn0.head_dim != 128
+            or int(cos_sin_cache.shape[1]) != 128
+            or attn0.local_num_attention_heads % attn0.local_num_key_value_heads != 0
+        ):
+            return None
+        return tuple(ptrs), chunk_start, kv_end
+
+    @staticmethod
+    def _update_null_mask(
+        mask: torch.Tensor,
+        null_token_slices: Sequence[slice],
+        last_had_null: bool,
+    ) -> bool:
+        if not null_token_slices:
+            if last_had_null:
+                mask.zero_()
+            return False
+        mask.zero_()
+        for sl in null_token_slices:
+            mask[sl] = 1
+        return True
+
+    def _try_monolithic_denoise_graph(
+        self,
+        hidden: torch.Tensor,
+        *,
+        kv_slots: Sequence[CosmosDreamsKVSlot],
+        cos_sin_cache: torch.Tensor,
+        rope_positions: torch.Tensor,
+        null_token_slices: list[slice],
+    ) -> torch.Tensor | None:
+        checked = self._can_use_monolithic_graph(
+            hidden, kv_slots, cos_sin_cache, rope_positions
+        )
+        if checked is None:
+            return None
+        pool_key, chunk_start, kv_end = checked
+        seq_len = int(hidden.shape[1])
+        device = hidden.device
+        dtype = hidden.dtype
+        attn0 = self.gen_layers[0].cross_attention
+        hq = attn0.local_num_attention_heads
+        hkv = attn0.local_num_key_value_heads
+        head_dim = attn0.head_dim
+        fa4_fwd = _get_fa4_fwd()
+        assert fa4_fwd is not None and self._kv_pool is not None
+        kv_pool = self._kv_pool
+        split_bucket, num_splits, pack_gqa = _fa4_split_config(seq_len, kv_end)
+
+        key = (pool_key, seq_len, split_bucket)
+        entry = self._denoise_graphs.get(key)
+        if entry is None:
+            with torch.inference_mode(False), torch.no_grad():
+                entry = _DenoiseGraphEntry(
+                    hidden_in=torch.empty(hidden.shape, device=device, dtype=dtype),
+                    cos_sin_in=torch.zeros(
+                        (seq_len, head_dim), device=device, dtype=cos_sin_cache.dtype
+                    ),
+                    rope_pos_in=torch.empty(
+                        (seq_len,), device=device, dtype=rope_positions.dtype
+                    ),
+                    null_v_mask=torch.zeros(
+                        (seq_len,), device=device, dtype=torch.uint8
+                    ),
+                    write_offset=torch.zeros((1,), device=device, dtype=torch.int32),
+                    seqused_k=torch.zeros((1,), device=device, dtype=torch.int32),
+                    q_scratch=torch.empty(
+                        (1, seq_len, hq, head_dim), device=device, dtype=dtype
+                    ),
+                )
+            self._denoise_graphs[key] = entry
+
+        entry.hidden_in.copy_(hidden)
+        entry.cos_sin_in[: cos_sin_cache.shape[0]].copy_(cos_sin_cache)
+        entry.rope_pos_in.copy_(rope_positions)
+        entry.last_had_null = self._update_null_mask(
+            entry.null_v_mask, null_token_slices, entry.last_had_null
+        )
+        entry.write_offset.fill_(chunk_start)
+        entry.seqused_k.fill_(kv_end)
+
+        def _run_body() -> torch.Tensor:
+            last_idx = len(self.gen_layers) - 1
+            residual = entry.hidden_in
+            h_cur = self.gen_layers[0].input_layernorm(entry.hidden_in)
+            for layer_idx, layer in enumerate(self.gen_layers):
+                attn = layer.cross_attention
+                qkv, _ = attn.to_qkv(h_cur)
+                q = cosmos_dreams_qknorm_rope_scatter_kv(
+                    qkv,
+                    attn.norm_q.weight,
+                    attn.norm_k.weight,
+                    entry.cos_sin_in,
+                    entry.rope_pos_in,
+                    kv_pool[layer_idx],
+                    entry.write_offset,
+                    entry.null_v_mask,
+                    num_q_heads=hq,
+                    num_kv_heads=hkv,
+                    head_dim=head_dim,
+                    eps=attn.norm_q.variance_epsilon,
+                    q_out=entry.q_scratch,
+                )
+                attn_out = fa4_fwd(
+                    q,
+                    kv_pool[layer_idx][0],
+                    kv_pool[layer_idx][1],
+                    seqused_k=entry.seqused_k,
+                    causal=False,
+                    pack_gqa=pack_gqa,
+                    num_splits=num_splits,
+                )[0].reshape(1, seq_len, hq * head_dim)
+                out, _ = attn.to_out(attn_out)
+                h_cur, residual = layer.post_attention_layernorm(out, residual)
+                mlp_out = _run_mlp_fast(layer.mlp, h_cur)
+                if layer_idx < last_idx:
+                    h_cur, residual = self.gen_layers[layer_idx + 1].input_layernorm(
+                        mlp_out, residual
+                    )
+                else:
+                    h_cur, _ = self.norm_moe_gen(mlp_out, residual)
+            return h_cur
+
+        try:
+            if not entry.warmed:
+                out = _run_body()
+                entry.warmed = True
+                return out
+            if entry.graph is None:
+                torch.cuda.current_stream(device).synchronize()
+                graph = torch.cuda.CUDAGraph()
+                if self._monolithic_graph_pool is None:
+                    self._monolithic_graph_pool = torch.cuda.graph_pool_handle()
+                with (
+                    torch.inference_mode(False),
+                    torch.no_grad(),
+                    torch.cuda.graph(
+                        graph,
+                        pool=self._monolithic_graph_pool,
+                        capture_error_mode="thread_local",
+                    ),
+                ):
+                    entry.hidden_out = _run_body()
+                entry.graph = graph
+            entry.graph.replay()
+            return entry.hidden_out
+        except Exception as exc:
+            self._monolithic_graph_failed = True
+            self._clear_monolithic_graphs()
+            logger.warning(
+                "Disabling Cosmos-Dreams monolithic CUDA graph fast path: %s", exc
+            )
+            return None
+
+    def _try_monolithic_clean_kv_graph(
+        self,
+        hidden: torch.Tensor,
+        *,
+        kv_slots: Sequence[CosmosDreamsKVSlot],
+        cos_sin_cache: torch.Tensor,
+        rope_positions: torch.Tensor,
+        null_token_slices: list[slice],
+        clean_frame_ranges: tuple[tuple[int, int, int], ...] | None = None,
+    ) -> bool:
+        checked = self._can_use_monolithic_graph(
+            hidden, kv_slots, cos_sin_cache, rope_positions
+        )
+        if checked is None:
+            return False
+        pool_key, chunk_start, kv_end = checked
+        seq_len = int(hidden.shape[1])
+        if clean_frame_ranges is None:
+            num_frames = 1
+            frame_ends = [kv_end]
+        else:
+            num_frames = len(clean_frame_ranges)
+            if num_frames <= 0 or seq_len % num_frames != 0:
+                return False
+            # Contiguous prefix only (no split sink+window gap).
+            frame_ends = []
+            for sink_end, window_start, frame_end in clean_frame_ranges:
+                if window_start > sink_end:
+                    return False
+                frame_ends.append(int(frame_end))
+
+        device = hidden.device
+        dtype = hidden.dtype
+        attn0 = self.gen_layers[0].cross_attention
+        hq = attn0.local_num_attention_heads
+        hkv = attn0.local_num_key_value_heads
+        head_dim = attn0.head_dim
+        fa4_fwd = _get_fa4_fwd()
+        assert fa4_fwd is not None and self._kv_pool is not None
+        kv_pool = self._kv_pool
+        tokens_per_frame = seq_len // num_frames
+        split_bucket, num_splits, pack_gqa = _fa4_split_config(
+            tokens_per_frame, max(frame_ends)
+        )
+
+        key = (pool_key, seq_len, num_frames, split_bucket)
+        entry = self._clean_kv_graphs.get(key)
+        if entry is None:
+            with torch.inference_mode(False), torch.no_grad():
+                entry = _CleanKVGraphEntry(
+                    hidden_in=torch.empty(hidden.shape, device=device, dtype=dtype),
+                    cos_sin_in=torch.zeros(
+                        (seq_len, head_dim), device=device, dtype=cos_sin_cache.dtype
+                    ),
+                    rope_pos_in=torch.empty(
+                        (seq_len,), device=device, dtype=rope_positions.dtype
+                    ),
+                    null_v_mask=torch.zeros(
+                        (seq_len,), device=device, dtype=torch.uint8
+                    ),
+                    write_offset=torch.zeros((1,), device=device, dtype=torch.int32),
+                    seqused_k_frames=[
+                        torch.zeros((1,), device=device, dtype=torch.int32)
+                        for _ in range(num_frames)
+                    ],
+                    q_scratch=torch.empty(
+                        (1, seq_len, hq, head_dim), device=device, dtype=dtype
+                    ),
+                    attn_out_scratch=torch.empty(
+                        (1, seq_len, hq, head_dim), device=device, dtype=dtype
+                    ),
+                )
+            self._clean_kv_graphs[key] = entry
+
+        entry.hidden_in.copy_(hidden)
+        entry.cos_sin_in[: cos_sin_cache.shape[0]].copy_(cos_sin_cache)
+        entry.rope_pos_in.copy_(rope_positions)
+        entry.last_had_null = self._update_null_mask(
+            entry.null_v_mask, null_token_slices, entry.last_had_null
+        )
+        entry.write_offset.fill_(chunk_start)
+        for seq_k_t, f_end in zip(entry.seqused_k_frames, frame_ends, strict=True):
+            seq_k_t.fill_(f_end)
+
+        def _run_body() -> None:
+            last_idx = len(self.gen_layers) - 1
+            residual = entry.hidden_in
+            h_cur = self.gen_layers[0].input_layernorm(entry.hidden_in)
+            for layer_idx, layer in enumerate(self.gen_layers):
+                attn = layer.cross_attention
+                qkv, _ = attn.to_qkv(h_cur)
+                q = cosmos_dreams_qknorm_rope_scatter_kv(
+                    qkv,
+                    attn.norm_q.weight,
+                    attn.norm_k.weight,
+                    entry.cos_sin_in,
+                    entry.rope_pos_in,
+                    kv_pool[layer_idx],
+                    entry.write_offset,
+                    entry.null_v_mask,
+                    num_q_heads=hq,
+                    num_kv_heads=hkv,
+                    head_dim=head_dim,
+                    eps=attn.norm_q.variance_epsilon,
+                    q_out=entry.q_scratch,
+                )
+                if layer_idx == last_idx:
+                    return
+                if num_frames == 1:
+                    fa4_fwd(
+                        q,
+                        kv_pool[layer_idx][0],
+                        kv_pool[layer_idx][1],
+                        seqused_k=entry.seqused_k_frames[0],
+                        causal=False,
+                        pack_gqa=pack_gqa,
+                        num_splits=num_splits,
+                        out=entry.attn_out_scratch,
+                    )
+                else:
+                    for f_idx in range(num_frames):
+                        s0 = f_idx * tokens_per_frame
+                        s1 = s0 + tokens_per_frame
+                        fa4_fwd(
+                            q[:, s0:s1],
+                            kv_pool[layer_idx][0],
+                            kv_pool[layer_idx][1],
+                            seqused_k=entry.seqused_k_frames[f_idx],
+                            causal=False,
+                            pack_gqa=pack_gqa,
+                            num_splits=num_splits,
+                            out=entry.attn_out_scratch[:, s0:s1],
+                        )
+                out, _ = attn.to_out(
+                    entry.attn_out_scratch.reshape(1, seq_len, hq * head_dim)
+                )
+                h_cur, residual = layer.post_attention_layernorm(out, residual)
+                mlp_out = _run_mlp_fast(layer.mlp, h_cur)
+                h_cur, residual = self.gen_layers[layer_idx + 1].input_layernorm(
+                    mlp_out, residual
+                )
+
+        try:
+            if not entry.warmed:
+                _run_body()
+                entry.warmed = True
+                return True
+            if entry.graph is None:
+                torch.cuda.current_stream(device).synchronize()
+                graph = torch.cuda.CUDAGraph()
+                if self._monolithic_graph_pool is None:
+                    self._monolithic_graph_pool = torch.cuda.graph_pool_handle()
+                with (
+                    torch.inference_mode(False),
+                    torch.no_grad(),
+                    torch.cuda.graph(
+                        graph,
+                        pool=self._monolithic_graph_pool,
+                        capture_error_mode="thread_local",
+                    ),
+                ):
+                    _run_body()
+                entry.graph = graph
+            entry.graph.replay()
+            return True
+        except Exception as exc:
+            self._monolithic_graph_failed = True
+            self._clear_monolithic_graphs()
+            logger.warning(
+                "Disabling Cosmos-Dreams monolithic clean-KV CUDA graph fast path: %s",
+                exc,
+            )
+            return False
 
     def _patch_count(self, latent_h: int, latent_w: int) -> int:
         grid_h, grid_w, _, _ = self._pad_to_patch_size(latent_h, latent_w)

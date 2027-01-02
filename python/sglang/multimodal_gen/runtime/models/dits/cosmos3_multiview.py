@@ -64,6 +64,12 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_layo
     MultiviewAttentionContext,
     MultiviewLayout,
 )
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_sm100_attn import (
+    can_use_multiview_sm100_attention,
+    can_use_multiview_sm100_fast_path,
+    multiview_sm100_fused_qknorm_rope_attention,
+    padded_multiview_sm100_attention,
+)
 from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
     Cosmos3CrossAttention,
     Cosmos3OmniTransformer,
@@ -173,6 +179,72 @@ def add_rig_view_rows(
 class Cosmos3MultiviewCrossAttention(Cosmos3CrossAttention):
     """GEN cross-attention that runs the masked multiview attention."""
 
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        k_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        v_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        cos_sin_cache: torch.Tensor,
+        rope_cache_positions: torch.Tensor,
+        use_fused_qk_norm_rope: bool,
+        round_norm_before_rope: bool = False,
+        multiview_layout: Any | None = None,
+    ) -> torch.Tensor:
+        if (
+            isinstance(multiview_layout, MultiviewAttentionContext)
+            and not isinstance(k_und, tuple)
+            and not isinstance(v_und, tuple)
+            and use_fused_qk_norm_rope
+            and not round_norm_before_rope
+            and get_ulysses_parallel_world_size() <= 1
+            and can_use_multiview_sm100_fast_path(
+                hidden_states=hidden_states,
+                k_und=k_und,
+                v_und=v_und,
+                norm_q=self.norm_q,
+                norm_k=self.norm_k,
+                cos_sin_cache=cos_sin_cache,
+                head_dim=self.head_dim,
+                num_heads=self.local_num_attention_heads,
+                num_kv_heads=self.local_num_key_value_heads,
+                context=multiview_layout,
+            )
+        ):
+            batch_size, seq_len_gen = hidden_states.shape[:2]
+            qkv, _ = self.to_qkv(hidden_states)
+            qkv = qkv.view(
+                batch_size,
+                seq_len_gen,
+                self.local_num_attention_heads + 2 * self.local_num_key_value_heads,
+                self.head_dim,
+            )
+            out = multiview_sm100_fused_qknorm_rope_attention(
+                qkv=qkv,
+                k_und=k_und,
+                v_und=v_und,
+                norm_q_weight=self.norm_q.weight,
+                norm_k_weight=self.norm_k.weight,
+                eps=self.norm_q.variance_epsilon,
+                cos_sin_cache=cos_sin_cache,
+                rope_cache_positions=rope_cache_positions,
+                num_heads=self.local_num_attention_heads,
+                num_kv_heads=self.local_num_key_value_heads,
+                context=multiview_layout,
+            )
+            out = out.reshape(batch_size, seq_len_gen, -1)
+            out, _ = self.to_out(out)
+            return out
+        return super().forward(
+            hidden_states,
+            k_und,
+            v_und,
+            cos_sin_cache,
+            rope_cache_positions,
+            use_fused_qk_norm_rope,
+            round_norm_before_rope=round_norm_before_rope,
+            multiview_layout=multiview_layout,
+        )
+
     def _forward_multiview(
         self,
         q: torch.Tensor,
@@ -189,6 +261,12 @@ class Cosmos3MultiviewCrossAttention(Cosmos3CrossAttention):
             )
         world_size = get_ulysses_parallel_world_size()
         if world_size <= 1:
+            if can_use_multiview_sm100_attention(
+                q, k, v, k_und, v_und, multiview_layout
+            ):
+                return padded_multiview_sm100_attention(
+                    q, k, v, k_und, v_und, multiview_layout
+                )
             return padded_multiview_flex_attention(
                 q, k, v, k_und, v_und, multiview_layout
             )
@@ -212,14 +290,24 @@ class Cosmos3MultiviewCrossAttention(Cosmos3CrossAttention):
         rank = get_ulysses_parallel_rank()
         kv_local = kv_heads // world_size
         kv_slice = slice(rank * kv_local, (rank + 1) * kv_local)
-        out = padded_multiview_flex_attention(
-            q[:, :real_len],
-            k[:, :real_len],
-            v[:, :real_len],
-            k_und[:, :, kv_slice],
-            v_und[:, :, kv_slice],
-            multiview_layout,
-        )
+        q_local = q[:, :real_len]
+        k_local = k[:, :real_len]
+        v_local = v[:, :real_len]
+        k_und_local = k_und[:, :, kv_slice]
+        v_und_local = v_und[:, :, kv_slice]
+        if (
+            not envs.SGLANG_DIFFUSION_DEBUG_COSMOS3_MULTIVIEW_SP_CHECK
+            and can_use_multiview_sm100_attention(
+                q_local, k_local, v_local, k_und_local, v_und_local, multiview_layout
+            )
+        ):
+            out = padded_multiview_sm100_attention(
+                q_local, k_local, v_local, k_und_local, v_und_local, multiview_layout
+            )
+        else:
+            out = padded_multiview_flex_attention(
+                q_local, k_local, v_local, k_und_local, v_und_local, multiview_layout
+            )
         if envs.SGLANG_DIFFUSION_DEBUG_COSMOS3_MULTIVIEW_SP_CHECK:
             self._check_sharded_attention(
                 q, k, v, k_und, v_und, multiview_layout, out, real_len, rank, world_size

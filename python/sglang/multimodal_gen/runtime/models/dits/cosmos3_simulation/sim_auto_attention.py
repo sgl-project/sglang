@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_atte
     fa4_sparse_block_sizes,
     flex_attention,
     pack_allowed_bits,
+    pack_r2p_kv_bitmask,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_fa4 import (
     Fa4BlockSparsity,
@@ -531,6 +532,11 @@ def build_replay_fa4_mask(
     streams = _padded_streams(plan, block_size)
     blocks = _project_blocks(streams, block_size)
     allowed_words, words_per_row = pack_allowed_bits(streams.allowed)
+    r2p = (
+        pack_r2p_kv_bitmask(streams.q_ids, streams.k_ids, streams.allowed)
+        if block_size[1] == 128
+        else None
+    )
     sparsity = Fa4BlockSparsity(
         partial_counts=blocks.partial_counts.to(device),
         partial_indices=blocks.partial_indices.to(device),
@@ -541,6 +547,8 @@ def build_replay_fa4_mask(
         allowed_words=allowed_words.to(device),
         q_block_size=block_size[0],
         kv_block_size=block_size[1],
+        r2p_q_word_base=None if r2p is None else r2p[0].to(device),
+        r2p_kv_bitmask=None if r2p is None else r2p[1].to(device),
     )
     return ReplayFa4Mask(
         sparsity=sparsity,
@@ -658,3 +666,149 @@ def replay_attention(
         backend="triton",
     )
     return out[:, :, : mask.q_len].transpose(1, 2)
+
+
+class CompactReplayFa4Mask(msgspec.Struct, frozen=True, eq=False):
+    """Block-aligned compaction of ``ReplayFa4Mask`` to only the Q-blocks touched by ``rows``.
+
+    Every retained Q-block keeps its exact original ``q_block_size`` row alignment,
+    ``partial_indices``, ``full_indices``, and ``mask_mod`` tables, so every recomputed
+    query row produces a bit-exact output while eliminating empty Q-block launches and
+    halving query padding buffers.
+    """
+
+    sparsity: Fa4BlockSparsity
+    num_rows: int
+    kv_len: int
+    padded_q_len: int
+    padded_kv_len: int
+    # When ``rows`` is contiguous within contiguous active Q-blocks, ``lead_pad``
+    # is the offset of ``rows[0]`` inside the compacted query buffer (no gather/scatter).
+    lead_pad: int | None = None
+    compact_rows: torch.Tensor | None = None
+
+
+def compact_replay_fa4_mask(
+    mask: ReplayFa4Mask, rows: torch.Tensor
+) -> CompactReplayFa4Mask | None:
+    """Compact ``mask`` to only the active Q-blocks for sorted ``rows``, or ``None`` if all blocks are used."""
+    num_rows = int(rows.numel())
+    if num_rows == 0:
+        return None
+    sp = mask.sparsity
+    q_block = sp.q_block_size
+    total_q_blocks = mask.padded_q_len // q_block
+    dev = sp.partial_counts.device
+    rows_dev = rows.to(device=dev, dtype=torch.long)
+    row_blocks = torch.div(rows_dev, q_block, rounding_mode="floor")
+    block_ids = torch.unique(row_blocks, sorted=True)
+    num_used = int(block_ids.numel())
+    if num_used >= total_q_blocks:
+        return None
+
+    compact_padded_q_len = num_used * q_block
+    b0 = int(block_ids[0].item())
+    b1 = int(block_ids[-1].item())
+    blocks_contiguous = (b1 - b0 + 1) == num_used
+
+    if blocks_contiguous:
+        tok_start = b0 * q_block
+        tok_end = (b1 + 1) * q_block
+        partial_counts = sp.partial_counts[b0 : b1 + 1].contiguous()
+        partial_indices = sp.partial_indices[b0 : b1 + 1].contiguous()
+        full_counts = sp.full_counts[b0 : b1 + 1].contiguous()
+        full_indices = sp.full_indices[b0 : b1 + 1].contiguous()
+        q_word_base = sp.q_word_base[tok_start:tok_end].contiguous()
+        r2p_q_word_base = (
+            None
+            if sp.r2p_q_word_base is None
+            else sp.r2p_q_word_base[tok_start:tok_end].contiguous()
+        )
+        r0 = int(rows_dev[0].item())
+        r1 = int(rows_dev[-1].item())
+        rows_contiguous = (r1 - r0 + 1) == num_rows and bool(
+            (rows_dev == torch.arange(r0, r1 + 1, device=dev, dtype=torch.long)).all()
+        )
+        if rows_contiguous:
+            lead_pad: int | None = r0 - tok_start
+            compact_rows: torch.Tensor | None = None
+        else:
+            lead_pad = None
+            compact_rows = (rows_dev - tok_start).contiguous()
+    else:
+        partial_counts = sp.partial_counts.index_select(0, block_ids).contiguous()
+        partial_indices = sp.partial_indices.index_select(0, block_ids).contiguous()
+        full_counts = sp.full_counts.index_select(0, block_ids).contiguous()
+        full_indices = sp.full_indices.index_select(0, block_ids).contiguous()
+        offsets = torch.arange(q_block, device=dev, dtype=torch.long)
+        block_tok_idx = (
+            block_ids.unsqueeze(1) * q_block + offsets.unsqueeze(0)
+        ).reshape(-1)
+        q_word_base = sp.q_word_base.index_select(0, block_tok_idx).contiguous()
+        r2p_q_word_base = (
+            None
+            if sp.r2p_q_word_base is None
+            else sp.r2p_q_word_base.index_select(0, block_tok_idx).contiguous()
+        )
+        block_pos = torch.searchsorted(block_ids, row_blocks)
+        lead_pad = None
+        compact_rows = (
+            block_pos * q_block + (rows_dev - row_blocks * q_block)
+        ).contiguous()
+
+    compact_sp = Fa4BlockSparsity(
+        partial_counts=partial_counts,
+        partial_indices=partial_indices,
+        full_counts=full_counts,
+        full_indices=full_indices,
+        q_word_base=q_word_base,
+        k_group_ids=sp.k_group_ids,
+        allowed_words=sp.allowed_words,
+        q_block_size=sp.q_block_size,
+        kv_block_size=sp.kv_block_size,
+        r2p_q_word_base=r2p_q_word_base,
+        r2p_kv_bitmask=sp.r2p_kv_bitmask,
+    )
+    return CompactReplayFa4Mask(
+        sparsity=compact_sp,
+        num_rows=num_rows,
+        kv_len=mask.kv_len,
+        padded_q_len=compact_padded_q_len,
+        padded_kv_len=mask.padded_kv_len,
+        lead_pad=lead_pad,
+        compact_rows=compact_rows,
+    )
+
+
+def compact_replay_attention_pre_padded(
+    q: torch.Tensor,
+    k_padded: torch.Tensor,
+    v_padded: torch.Tensor,
+    compact_mask: CompactReplayFa4Mask,
+    *,
+    q_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run FA4 on compacted queries ``[B, len(rows), H, D]`` and pre-padded K/V."""
+    batch_size, num_rows, num_heads, head_dim = q.shape
+    if num_rows != compact_mask.num_rows:
+        raise ValueError(
+            f"Compacted query length {num_rows} does not match compact mask {compact_mask.num_rows}."
+        )
+    if q_buf is None:
+        q_buf = q.new_zeros(
+            (batch_size, compact_mask.padded_q_len, num_heads, head_dim)
+        )
+    if compact_mask.lead_pad is not None:
+        start = compact_mask.lead_pad
+        end = start + num_rows
+        q_buf[:, start:end].copy_(q)
+        out = fa4_block_sparse_attention(
+            q_buf, k_padded, v_padded, sparsity=compact_mask.sparsity
+        )
+        return out[:, start:end]
+    assert compact_mask.compact_rows is not None
+    q_buf.index_copy_(1, compact_mask.compact_rows, q)
+    out = fa4_block_sparse_attention(
+        q_buf, k_padded, v_padded, sparsity=compact_mask.sparsity
+    )
+    return out.index_select(1, compact_mask.compact_rows)

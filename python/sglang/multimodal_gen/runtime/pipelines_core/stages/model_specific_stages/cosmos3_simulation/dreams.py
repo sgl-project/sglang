@@ -13,6 +13,7 @@ import math
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import msgspec
@@ -45,6 +46,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.models.dits.cosmos_dreams import (
     CosmosDreamsTransformer,
     KVPair,
+    cosmos_dreams_sm100_fast_path,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
@@ -779,6 +781,57 @@ def frame_domain_ids(
     return chunk_domains[:, start : start + action_tokens_per_frame]
 
 
+@dataclass
+class _CausalVAEGraphEntry:
+    z_in: torch.Tensor
+    static_cache: list[Any]
+    out_static: torch.Tensor | None = None
+    graph: torch.cuda.CUDAGraph | None = None
+
+
+def _is_sm100_or_sm103_cuda(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return (major, minor) in ((10, 0), (10, 3))
+
+
+def _can_use_causal_vae_graph(
+    vae: Any,
+    latents: torch.Tensor,
+    *,
+    device: torch.device,
+    quality: str,
+) -> bool:
+    if (
+        quality not in ("lossless", "high")
+        or not _is_sm100_or_sm103_cuda(device)
+        or not getattr(vae, "use_feature_cache", False)
+        or not getattr(vae, "_causal_decode_initialized", False)
+        or latents.ndim != 5
+        or int(latents.shape[2]) < 2
+    ):
+        return False
+    feat_map = getattr(vae, "_feat_map", None)
+    if (
+        not isinstance(feat_map, list)
+        or not feat_map
+        or any(isinstance(t, str) for t in feat_map)
+        or not any(isinstance(t, torch.Tensor) for t in feat_map)
+    ):
+        return False
+    if not (
+        hasattr(vae, "post_quant_conv")
+        and hasattr(vae, "decoder")
+        and hasattr(vae, "_conv_idx")
+    ):
+        return False
+    sp_check = getattr(vae, "_should_use_spatial_parallel_decode", None)
+    if callable(sp_check) and sp_check(latents):
+        return False
+    return True
+
+
 class CausalDecodeQueue:
     """Decode committed latent chunks with the causal Wan VAE on a side stream.
 
@@ -805,6 +858,7 @@ class CausalDecodeQueue:
         self.stream = stream or torch.cuda.Stream(device=device)
         self.outputs: list[torch.Tensor] = []
         self.submitted = 0
+        self._active_graph_entry: _CausalVAEGraphEntry | None = None
         self.vae.reset_causal_decode_state()
         config = vae.config
         dtype = next(vae.parameters()).dtype
@@ -820,6 +874,7 @@ class CausalDecodeQueue:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         try:
+            self._active_graph_entry = None
             self.vae.reset_causal_decode_state()
             if exc_type is not None:
                 self.outputs.clear()
@@ -833,6 +888,133 @@ class CausalDecodeQueue:
     def _denormalize(self, latents: torch.Tensor) -> torch.Tensor:
         return denormalize_vae_latents(latents, self._mean, self._std)
 
+    def _sync_graph_cache_to_vae(self) -> None:
+        entry = self._active_graph_entry
+        if entry is None:
+            return
+        self.vae._feat_map = [
+            t.clone() if isinstance(t, torch.Tensor) else t for t in entry.static_cache
+        ]
+        self._active_graph_entry = None
+
+    def _try_graph_causal_decode(self, latents: torch.Tensor) -> torch.Tensor | None:
+        if getattr(self.vae, "_cosmos_causal_decode_graph_failed", False):
+            return None
+        if not _can_use_causal_vae_graph(
+            self.vae, latents, device=self.device, quality=self.quality
+        ):
+            self._sync_graph_cache_to_vae()
+            return None
+
+        from sglang.multimodal_gen.runtime.layers.parallel_conv import (
+            disable_spatial_parallel_decode,
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
+            feat_idx,
+            first_chunk,
+            forward_context,
+            unpatchify,
+        )
+
+        feat_map = self.vae._feat_map
+        cache_sig = tuple(
+            (tuple(t.shape), t.dtype) if isinstance(t, torch.Tensor) else None
+            for t in feat_map
+        )
+        key = (tuple(latents.shape), latents.dtype, self.quality, cache_sig)
+        graphs: dict[Any, _CausalVAEGraphEntry] | None = getattr(
+            self.vae, "_cosmos_causal_decode_graphs", None
+        )
+        if graphs is None:
+            graphs = {}
+            self.vae._cosmos_causal_decode_graphs = graphs
+
+        entry = graphs.get(key)
+        if (
+            self._active_graph_entry is not None
+            and self._active_graph_entry is not entry
+        ):
+            self._sync_graph_cache_to_vae()
+
+        try:
+            if entry is None:
+                with torch.inference_mode(False), torch.no_grad():
+                    static_cache = [
+                        t.detach().clone() if isinstance(t, torch.Tensor) else t
+                        for t in feat_map
+                    ]
+                    z_in = torch.empty(
+                        latents.shape, device=self.device, dtype=latents.dtype
+                    )
+                    entry = _CausalVAEGraphEntry(z_in=z_in, static_cache=static_cache)
+                    z_in.copy_(latents)
+
+                    vae = self.vae
+
+                    def _step() -> torch.Tensor:
+                        work_cache = list(entry.static_cache)
+                        x = vae.post_quant_conv(entry.z_in)
+                        with disable_spatial_parallel_decode():
+                            with forward_context(
+                                feat_cache_arg=work_cache,
+                                feat_idx_arg=vae._conv_idx,
+                            ):
+                                feat_idx.set(0)
+                                first_chunk.set(False)
+                                out = vae.decoder(x)
+                        for dst, src in zip(
+                            entry.static_cache, work_cache, strict=True
+                        ):
+                            if (
+                                isinstance(dst, torch.Tensor)
+                                and isinstance(src, torch.Tensor)
+                                and dst is not src
+                            ):
+                                dst.copy_(src)
+                        if self.vae.config.patch_size is not None:
+                            out = unpatchify(out, patch_size=self.vae.config.patch_size)
+                        return torch.clamp(out.float(), min=-1.0, max=1.0)
+
+                    backup = [
+                        t.clone() if isinstance(t, torch.Tensor) else t
+                        for t in entry.static_cache
+                    ]
+                    _ = _step()
+                    for dst, src in zip(entry.static_cache, backup, strict=True):
+                        if isinstance(dst, torch.Tensor) and isinstance(
+                            src, torch.Tensor
+                        ):
+                            dst.copy_(src)
+                    self.stream.synchronize()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(
+                        graph, stream=self.stream, capture_error_mode="thread_local"
+                    ):
+                        entry.out_static = _step()
+                    entry.graph = graph
+                    graphs[key] = entry
+                self._active_graph_entry = entry
+                entry.graph.replay()
+                return entry.out_static
+
+            if self._active_graph_entry is not entry:
+                for dst, src in zip(entry.static_cache, feat_map, strict=True):
+                    if isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor):
+                        dst.copy_(src)
+                self._active_graph_entry = entry
+
+            entry.z_in.copy_(latents)
+            entry.graph.replay()
+            return entry.out_static
+        except Exception as exc:
+            self.vae._cosmos_causal_decode_graph_failed = True
+            graphs.clear()
+            self._active_graph_entry = None
+            logger.warning(
+                "Disabling Cosmos-Dreams causal VAE CUDA graph fast path: %s", exc
+            )
+            return None
+
     def submit(self, latents: torch.Tensor) -> None:
         self.stream.wait_stream(torch.cuda.current_stream(self.device))
         latents = latents.detach()
@@ -842,7 +1024,10 @@ class CausalDecodeQueue:
             torch.no_grad(),
             use_vae_decode_quality(self.vae, self.quality),
         ):
-            video = self.vae.causal_decode(self._denormalize(latents))
+            denorm_latents = self._denormalize(latents)
+            video = self._try_graph_causal_decode(denorm_latents)
+            if video is None:
+                video = self.vae.causal_decode(denorm_latents)
             if self.encoder is not None:
                 # Postprocesses ``video`` into a new chunk tensor and queues its frames.
                 self.encoder(video)
@@ -1496,6 +1681,9 @@ class CosmosDreamsRolloutStage(PipelineStage):
 
     def drop_breakable_cuda_graphs(self, reason: str) -> None:
         self.transformer.release_cuda_graphs(reason)
+        vae_graphs = getattr(self.vae, "_cosmos_causal_decode_graphs", None)
+        if isinstance(vae_graphs, dict):
+            vae_graphs.clear()
 
     def _decode_queue(
         self, device: torch.device, batch: Req
@@ -1561,9 +1749,23 @@ class CosmosDreamsRolloutStage(PipelineStage):
             row_domain_ids=None if row_domain_ids is None else row_domain_ids.to("cpu"),
         )
 
+    def _use_sm100_fast_path(self, batch: Req, device: torch.device) -> bool:
+        return (
+            batch.sampling_params.quality in ("lossless", "high")
+            and self.server_args.num_gpus == 1
+            and not self.server_args.dit_layerwise_offload
+            and not self.server_args.should_start_component_on_cpu("transformer")
+            and self.transformer.can_use_sm100_fast_path(device)
+        )
+
     def _new_history(
         self, context: _RolloutContext, *, rollout_frames: int | None
     ) -> CosmosDreamsKVHistory:
+        kv_allocator = None
+        if context.forward_batch is not None and self._use_sm100_fast_path(
+            context.forward_batch, context.device
+        ):
+            kv_allocator = self.transformer.acquire_kv_pool
         return new_kv_history(
             context.text_kv,
             tokens_per_frame=context.tokens_per_frame,
@@ -1571,6 +1773,7 @@ class CosmosDreamsRolloutStage(PipelineStage):
             window_frames=self.profile.window_frames,
             chunk_frames=self.manifest.chunk_size,
             rollout_frames=rollout_frames,
+            kv_allocator=kv_allocator,
         )
 
     def _rollout(self, batch: Req) -> torch.Tensor:
@@ -1594,7 +1797,11 @@ class CosmosDreamsRolloutStage(PipelineStage):
                 "the oldest committed frames are evicted from the K/V history once it fills."
             )
         decode_queue = self._decode_queue(device, batch)
-        with decode_queue or nullcontext():
+        use_sm100_fast = self._use_sm100_fast_path(batch, device)
+        with (
+            cosmos_dreams_sm100_fast_path(use_sm100_fast),
+            decode_queue or nullcontext(),
+        ):
             latents = self._rollout_chunks(
                 batch,
                 self._rollout_context(batch, device),
@@ -1626,6 +1833,12 @@ class CosmosDreamsRolloutStage(PipelineStage):
     ) -> torch.Tensor:
         manifest = self.manifest
         rows: torch.Tensor | None = batch.extra[EXTRA_ACTION_ROWS]
+        if (
+            rows is not None
+            and context.device.type == "cuda"
+            and rows.device != context.device
+        ):
+            rows = rows.to(device=context.device, dtype=context.dtype)
         seed: int = batch.seed
         action_count = manifest.action_tokens_per_frame
         selector: FrustumHistorySelector | None = batch.extra[EXTRA_FRUSTUM_SELECTOR]

@@ -3047,7 +3047,12 @@ class FlashAttentionForwardSm100:
                 # OOB aux_tensor access. Only edge tiles (where m_tile_end > seqlen_q) need this.
                 if const_expr(aux_tensors is not None):
                     m_tile_end = (self._q_block(work_m, stage) + self.cta_group_size) * self.m_block_size
-                    check_m_boundary = m_tile_end > seqlen.seqlen_q
+                    seqlen_q_packed = (
+                        seqlen.seqlen_q * self.qhead_per_kvhead
+                        if const_expr(self.pack_gqa)
+                        else seqlen.seqlen_q
+                    )
+                    check_m_boundary = m_tile_end > seqlen_q_packed
                 else:
                     check_m_boundary = False
                 (
@@ -3310,10 +3315,14 @@ class FlashAttentionForwardSm100:
             pipeline_sf_overlap.consumer_release_w_index(1 - stage)
         # tSrS_t2r = copy_utils.load_t2r(thr_tmem_load, tScS_shape, tStS_t2r)
         # A dummy tile advances the pipeline but has no valid auxiliary callback indices.
+        # Block-sparse kernels clamp empty sequences to 0 blocks in get_curr_blocksparse_tensors
+        # across all warp groups, avoiding an inner-loop scf.if that spills tSrS_t2r.
         check_empty = const_expr(
             aux_data.tensors is not None
             and (self.score_mod is not None or self.mask_mod is not None)
-            and (self.use_block_sparsity or (is_first and not self.is_split_kv))
+            and not self.use_block_sparsity
+            and is_first
+            and not self.is_split_kv
         )
         valid = (n_block >= 0 and seqlen.seqlen_q > 0 and seqlen.seqlen_k > 0) if check_empty else True
         if const_expr(self.mask_mod is None) or valid:
@@ -3376,7 +3385,12 @@ class FlashAttentionForwardSm100:
         softmax.apply_exp2_convert(
             tSrS_t2r,
             tSrP_r2t,
-            ex2_emu_freq=self.ex2_emu_freq if const_expr(mask_fn is None) else 0,
+            ex2_emu_freq=self.ex2_emu_freq
+            if const_expr(
+                mask_fn is None
+                and not (self.use_block_sparsity and aux_data.tensors is not None)
+            )
+            else 0,
             ex2_emu_start_frg=self.ex2_emu_start_frg,
             unquantized_sum_init=unquantized_sum_init,
         )
