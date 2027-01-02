@@ -664,6 +664,8 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) mamba_cost_watermark: f64,
     /// Eviction-priority strategy; lower priority evicts first.
     pub(crate) eviction_strategy: Box<dyn EvictionStrategy<K> + Send>,
+    /// Only LFU and SLRU need hit counts when write-through is disabled.
+    eviction_uses_hit_count: bool,
     /// Keep path depths and branch high-water marks only for T-LRU.
     pub(crate) tlru_bookkeeping: bool,
     /// Atoms per radix page; children are keyed by their key's first page.
@@ -1069,6 +1071,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 params.tlru_tail_budget,
                 params.tlru_float_config,
             ),
+            eviction_uses_hit_count: params.eviction_policy.eq_ignore_ascii_case("lfu")
+                || params.eviction_policy.eq_ignore_ascii_case("slru"),
             tlru_bookkeeping: params.eviction_policy.eq_ignore_ascii_case("tlru"),
             page_size: params.page_size,
             is_write_back: params.is_write_back,
@@ -1933,14 +1937,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Increment hit count; check whether a write backup should be fired.
     pub(crate) fn inc_hit_count_and_check_(&mut self, node_id: NodeIdx_) -> bool {
+        if self.is_write_back && !self.eviction_uses_hit_count {
+            return false;
+        }
         let node = self.arena.node_mut(node_id);
         if node.evicted() {
             return false;
         }
+        node.hit_count += 1;
+        // Write-back backs up on eviction, never on a hit; the count still
+        // feeds the eviction policy (lfu, slru).
         if self.is_write_back {
             return false;
         }
-        node.hit_count += 1;
 
         if self.enable_external_cache_linker {
             return Self::needs_external_linker_offload_(node)
@@ -2471,13 +2480,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state: &InsertWalkState<K>,
         target_node_id: NodeIdx_,
     ) -> bool {
-        if self.is_write_back {
+        if self.is_write_back && !self.eviction_uses_hit_count {
             return false;
         }
         if state.is_new_leaf {
-            // The new leaf runs to the end of the aligned key.
+            // The new leaf runs to the end of the aligned key. Under write-back
+            // this only counts the hit and returns false.
             return state.aligned_key_len > state.inserted_len
                 && self.inc_hit_count_and_check_(target_node_id);
+        }
+        if self.is_write_back {
+            return false;
         }
 
         let node = self.arena.node(target_node_id);

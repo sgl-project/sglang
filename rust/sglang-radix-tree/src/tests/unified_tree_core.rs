@@ -7142,26 +7142,38 @@ fn inc_hit_count_skips_evicted_nodes() {
 }
 
 #[test]
-fn inc_hit_count_is_a_noop_in_write_back_mode() {
-    let params = CacheInitParams {
-        is_write_back: true,
-        ..Default::default()
-    };
-    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(params, vec![FULL]);
-    let root = tc.arena.root();
-    let a = tc
-        .arena
-        .alloc_child(
-            root,
-            /* key = */ vec![1],
-            /* priority = */ 0,
-            /* extra_key = */ None,
-        )
-        .unwrap();
-    tc.arena
-        .set_device_value(a, FULL, Tensor::from_slice(&[0i64]));
-    assert!(!tc.inc_hit_count_and_check_(a));
-    assert_eq!(tc.arena.node(a).hit_count, 0);
+fn write_back_insert_counts_only_for_hit_based_eviction_and_never_backs_up() {
+    for (policy, hits_per_insert) in [("lru", 0), ("fifo", 0), ("lfu", 1), ("slru", 1)] {
+        let params = CacheInitParams {
+            eviction_policy: policy.to_owned(),
+            is_write_back: true,
+            write_through_threshold: 1,
+            ..Default::default()
+        };
+        let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(params, vec![FULL]);
+        tc.set_hicache_enabled();
+
+        // Exercise both the new leaf and the full-overlap walk.
+        for i in 1..=2 {
+            let result = tc.insert(&insert_params(&vec![1], &[i]));
+            let leaf = tc
+                .arena
+                .resolve(result.last_device_node_id.unwrap())
+                .unwrap();
+            assert_eq!(
+                tc.arena.node(leaf).hit_count,
+                i * hits_per_insert,
+                "{policy}"
+            );
+            assert!(
+                !result
+                    .cache_actions
+                    .iter()
+                    .any(|a| a.as_any().is::<BackupKV>()),
+                "{policy}"
+            );
+        }
+    }
 }
 
 #[test]
