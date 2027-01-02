@@ -188,6 +188,7 @@ def topk_transform_ragged_v2(
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    order_if_deterministic: bool = False,
 ) -> None:
     """Ragged (prefill) fused top-k for a contiguous-KV score matrix.
 
@@ -196,6 +197,9 @@ def topk_transform_ragged_v2(
     ``selected_position + out_offsets[i]`` into ``out_indices``, ``-1`` padded.
     With the production convention ``out_offsets == row_starts`` that is the
     column index itself, i.e. the token's slot in the batch's flattened KV.
+
+    On CUDA, ``order_if_deterministic`` emits ascending indices in mode 2.
+    Other modes and backends retain their native output order.
 
     Unlike :func:`topk_transform_paged_v2` this needs no page table and no plan
     (the cluster path only pays off for very few rows, and prefill has many).
@@ -215,7 +219,9 @@ def topk_transform_ragged_v2(
         )
         return
     module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16)
-    module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
+    module.topk_transform_ragged(
+        scores, seq_lens, row_starts, out_offsets, out_indices, order_if_deterministic
+    )
 
 
 # Candidate rows longer than this split over a cluster of blocks.

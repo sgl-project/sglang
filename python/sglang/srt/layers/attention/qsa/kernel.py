@@ -64,7 +64,9 @@ def qsa_fast_topk(
             )
         # ROCm's AOT fast_topk_v2 only supports k=2048.
         if _is_cuda or topk == 512:
-            return topk_unfused_v2(logits, lengths, topk, row_starts=starts)
+            return topk_unfused_v2(
+                logits, lengths, topk, row_starts=starts, order_if_deterministic=True
+            )
 
         from sgl_kernel import top_k as top_k_module
 
