@@ -141,6 +141,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
     CustomTestCase,
+    enter_scope,
 )
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -1491,6 +1492,67 @@ class TestAdminApiKeyEnv(CustomTestCase):
             handle_admin_api_key_env(server_args)
 
         self.assertEqual(resolution_result(server_args, "admin_api_key"), "sk-flag")
+
+
+class TestEPDPrefillCompleteArgs(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, envs.SGLANG_RUST_SERVER.override(False))
+
+    def _args(self, **overrides):
+        fields = dict(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            disaggregation_decode_allocation_policy="prefill_complete",
+            language_only=True,
+        )
+        return ServerArgs(**(fields | overrides))
+
+    def test_encoder_backend_checked_after_auto_resolution(self):
+        for arch, backend, accepted in (
+            ("Qwen2_5_VLForConditionalGeneration", "auto", True),
+            ("KimiK3ForConditionalGeneration", "auto", False),
+            ("Qwen2_5_VLForConditionalGeneration", "mooncake", False),
+        ):
+            with self.subTest(arch=arch, backend=backend):
+                args = self._args(tp_size=2, encoder_transfer_backend=backend)
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[arch])
+                )
+                handle_pd_disaggregation(args)
+                if accepted:
+                    pd_disaggregation_hook.handle_encoder_disaggregation(args)
+                    self.assertEqual(
+                        resolution_result(args, "encoder_transfer_backend"),
+                        "zmq_to_scheduler",
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "zmq_to_scheduler"):
+                        pd_disaggregation_hook.handle_encoder_disaggregation(args)
+
+    def test_rejects_unsupported_epd_configurations(self):
+        for fields in (
+            dict(encoder_only=True, language_only=False, disaggregation_mode="null"),
+            dict(disaggregation_mode="decode"),
+            dict(disaggregation_decode_allocation_policy="prefill_start"),
+            dict(disaggregation_decode_allocation_policy="just_in_time"),
+            dict(disaggregation_transfer_backend="nixl"),
+            dict(pp_size=2),
+            dict(dp_size=2),
+            dict(attn_dp_size=2, tp_size=2),
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, "encoder disaggregation|EPD"),
+            ):
+                handle_pd_disaggregation(self._args(**fields))
+
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "Rust bootstrap registry"),
+        ):
+            handle_pd_disaggregation(self._args())
 
 
 class TestTokenSpaceProcessorArgs(CustomTestCase):

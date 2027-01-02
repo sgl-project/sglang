@@ -295,8 +295,20 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
         unsupported.append("runtime PD role switching")
-    if cfg.encoder_only or cfg.language_only:
+    if cfg.encoder_only or (
+        cfg.language_only
+        and (policy != "prefill_complete" or cfg.disaggregation_mode != "prefill")
+    ):
         unsupported.append("encoder disaggregation")
+    elif cfg.language_only:
+        # Only stage 0 sees encoder failures. Decode must also know the prefill
+        # rank before a sender has registered the room.
+        if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
+            unsupported.append("pipeline or data parallelism on the EPD prefill worker")
+        if cfg.disaggregation_transfer_backend != "mooncake":
+            unsupported.append("EPD without Mooncake KV transfer")
+        if envs.SGLANG_RUST_SERVER.get():
+            unsupported.append("EPD with the Rust bootstrap registry")
     if cfg.enable_hisparse:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
@@ -437,6 +449,15 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.language_only
+        and cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+        and cfg.encoder_transfer_backend != "zmq_to_scheduler"
+    ):
+        raise ValueError(
+            "EPD with prefill_complete requires --encoder-transfer-backend "
+            "zmq_to_scheduler on the prefill worker"
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

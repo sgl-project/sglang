@@ -627,6 +627,25 @@ def _send_waiter(scheduler) -> NetworkTransferWaiter:
     )
 
 
+def _retire_before_sender(queue: PrefillBootstrapQueue, req: Req) -> None:
+    # Decode may already be waiting even though no KV sender exists to abort.
+    try:
+        queue.request_retirer.retire_unadmitted(req)
+    finally:
+        cfg = get_disagg()
+        if (
+            cfg.language_only
+            and cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+            and req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
+            and req.bootstrap_room is not None
+        ):
+            reason = req.finished_reason or req.to_finish
+            queue.kv_manager.fail_before_sender(
+                req.bootstrap_room,
+                int(reason.status_code or HTTPStatus.INTERNAL_SERVER_ERROR),
+            )
+
+
 class PrefillBootstrapQueue:
     """
     Store the requests in bootstrapping
@@ -985,7 +1004,7 @@ class PrefillBootstrapQueue:
         # for a one-token stub. Bootstrapping it costs a handshake, a metadata
         # buffer and a forward pass before anything unwinds it.
         if is_unadmitted_reject(req):
-            self.request_retirer.retire_unadmitted(req)
+            _retire_before_sender(self, req)
             return
         if (
             self.kv_manager.deferred_bootstrap is not None
@@ -1050,7 +1069,7 @@ class PrefillBootstrapQueue:
             message = f"Request {req.rid} exceeds the maximum number of tokens: {len(req.origin_input_ids)} > {self.max_input_len}"
             logger.error(message)
             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-            self.request_retirer.retire_unadmitted(req)
+            _retire_before_sender(self, req)
             return True
         return False
 

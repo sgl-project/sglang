@@ -37,13 +37,20 @@ from sglang.srt.disaggregation.common.header import (
 )
 from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
+    AbortWithWakeupGeneration,
+    BootstrapWithGeneration,
     KvStatus,
+    KvStatusWithGeneration,
     StagingReq,
     StagingRsp,
     Watermark,
     WireAuxData,
 )
-from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -3820,6 +3827,57 @@ class _RegistrationWireTests:
             prefill.send_kv_status_message.call_args.kwargs["status"], KVPoll.Failed
         )
         self.assertNotIn(77, prefill.transfer_infos)
+
+
+class TestDeferredBootstrapWire(unittest.TestCase):
+    def test_mooncake_generation_negotiation_and_roundtrip(self):
+        versions = MooncakeKVManager._control_versions
+        decode = versions(DisaggregationMode.DECODE, deferred=True, language_only=False)
+        epd = versions(DisaggregationMode.PREFILL, deferred=True, language_only=True)
+        pd = versions(DisaggregationMode.PREFILL, deferred=True, language_only=False)
+        early = versions(DisaggregationMode.DECODE, deferred=False, language_only=False)
+        self.assertEqual(pd, early)
+        self.assertIsNone(negotiate_versions(local=early, remote=epd))
+        self.assertEqual(negotiate_versions(local=decode, remote=None), LEGACY_WIRE)
+        tv1 = negotiate_versions(local=decode, remote=pd)
+        tv2 = negotiate_versions(local=decode, remote=epd)
+        self.assertEqual(tv1, WireVersion(1, 1))
+        self.assertEqual(tv2, WireVersion(1, 2))
+
+        codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=decode,
+            bodies=MooncakeKVManager.wire_bodies,
+        )
+        for body in (
+            BootstrapWithGeneration(42, "decode", 2, 1, 7),
+            KvStatusWithGeneration(42, int(KVPoll.Failed), 1, "error", 7, 400),
+            AbortWithWakeupGeneration(42, "decode", 2),
+            AbortWithWakeupGeneration(42, "decode", 2, 9, 7),
+        ):
+            self.assertEqual(codec.decode(codec.encode(body, version=tv2)).body, body)
+            with self.assertRaises(ValueError):
+                codec.encode(body, version=tv1)
+
+        prefill = SimpleNamespace(
+            wire_codec=WireCodec(
+                transport=TransportId.MOONCAKE,
+                versions=pd,
+                bodies=MooncakeKVManager.wire_bodies,
+            ),
+            generation_transport_ver=MooncakeKVManager.generation_transport_ver,
+            _prefill_unique_rank=lambda: 1,
+        )
+        frames = MooncakeKVManager._encode_kv_status_message(
+            prefill,
+            bootstrap_room=42,
+            status=KVPoll.Failed,
+            failure_reason="error",
+            version=tv1,
+        )
+        self.assertEqual(
+            codec.decode(frames).body, KvStatus(42, int(KVPoll.Failed), 1, "error")
+        )
 
 
 class TestMooncakeWireHv1Tv1(_RegistrationWireTests, CustomTestCase):

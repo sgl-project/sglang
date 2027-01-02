@@ -292,6 +292,7 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
+    generation_transport_ver = mooncake_v1.BOOTSTRAP_GENERATION_VER
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.

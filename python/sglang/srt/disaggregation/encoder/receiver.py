@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.encoder.wire import (
     decode_embedding_metadata,
     encode_embedding_metadata,
 )
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -71,6 +72,7 @@ from sglang.srt.utils.network import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.common.conn import CommonKVManager
     from sglang.srt.managers.scheduler import Scheduler
 
 
@@ -2033,6 +2035,8 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
 
 
 class MMReceiverBase(ABC):
+    prefill_kv_manager: Optional["CommonKVManager"] = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -2088,6 +2092,16 @@ class MMReceiverBase(ABC):
                 self.scheduler_embedding_port,
             )
         self.scheduler = scheduler
+        if (
+            scheduler is not None
+            and get_disagg().language_only
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        ):
+            self.prefill_kv_manager = (
+                scheduler.disagg_prefill_bootstrap_queue.kv_manager
+            )
         self.device_type = torch.device(get_device().device).type
         self.gpu_id = get_device().gpu_id if scheduler is not None else 0
         self.embedding_pool = None
@@ -2459,14 +2473,30 @@ class MMReceiverBase(ABC):
 
     def _retire_aborted_request(self, recv_req, error_msg, error_code) -> None:
         req = self.create_req(recv_req)
-        if error_code is None:
-            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-        elif isinstance(error_code, HTTPStatus):
-            status_code = error_code
-        else:
-            status_code = HTTPStatus(int(error_code))
+        try:
+            status_code = (
+                HTTPStatus(int(error_code))
+                if error_code is not None
+                else HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+        except ValueError:
+            # A proxy can return a non-standard status such as 524. Both
+            # workers must still retire the request and report the same error.
+            status_code = HTTPStatus.BAD_GATEWAY
+        if status_code < 400:
+            status_code = HTTPStatus.BAD_GATEWAY
         prepare_abort(req, error_msg, status_code=status_code)
-        self.scheduler.request_retirer.retire_unadmitted(req)
+        try:
+            self.scheduler.request_retirer.retire_unadmitted(req)
+        finally:
+            if (
+                self.prefill_kv_manager is not None
+                and req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
+                and req.bootstrap_room is not None
+            ):
+                self.prefill_kv_manager.fail_before_sender(
+                    req.bootstrap_room, status_code=int(status_code)
+                )
 
     def _process_waiting_requests(self, recv_reqs, waiting_cls, **extra_kwargs):
         new_recv_reqs = []

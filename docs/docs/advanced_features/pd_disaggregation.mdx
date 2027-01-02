@@ -111,8 +111,19 @@ concurrent prefill compute share that elapsed time. On decode,
 then starts afresh for admission and again when destination indices are sent
 for transfer.
 
-The option does not support staging buffers, runtime PD role switching,
-encoder disaggregation, decoupled speculation, HiSparse, decode HiCache, or
+For [encoder–prefill–decode (EPD)](/docs/advanced_features/epd_disaggregation),
+use `prefill_complete` on the language-only prefill worker and the decode worker.
+Leave the encoder's allocation policy at its default. Use Mooncake for KV transfer
+and `--encoder-transfer-backend zmq_to_scheduler` for embeddings. The prefill
+worker requires the Python bootstrap registry, one pipeline stage and one
+data-parallel rank. Tensor parallelism is supported. Upgrade both prefill and
+decode to support Mooncake header version 1 and transport version 2 before
+enabling this policy for EPD. Decode's readiness timeout
+includes the wait for embeddings. If the prefill scheduler detects an encoder
+failure, it notifies decode before decode reserves KV slots.
+
+The deferred policies do not support staging buffers, runtime PD role switching,
+decoupled speculation, HiSparse, decode HiCache, or
 NPU-only (`dsv4_c128`) state pools. With pipeline-parallel prefill, every stage
 of a MiniMax sparse model must hold a sparse layer. Prefill HiCache is limited
 to L2 with `write_back` and no storage backend. Unsupported configurations fail

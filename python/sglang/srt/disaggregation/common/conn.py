@@ -8,6 +8,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
+from http import HTTPStatus
 from typing import (
     Callable,
     Dict,
@@ -45,6 +46,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DecodeHandshake,
     DeferredBootstrap,
+    Subscribers,
 )
 from sglang.srt.disaggregation.common.header import (
     MsgType,
@@ -57,11 +59,14 @@ from sglang.srt.disaggregation.common.legacy import BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AbortWithWakeupGeneration,
     AckTarget,
     Bootstrap,
+    BootstrapWithGeneration,
     ChunkReady,
     Inbound,
     KvStatus,
+    KvStatusWithGeneration,
     StagingReq,
     StagingRsp,
     Watermark,
@@ -171,11 +176,13 @@ class KVTransferError(Exception):
         bootstrap_room: int,
         failure_reason: str,
         is_from_another_rank: bool = False,
+        status_code: Optional[HTTPStatus] = None,
     ):
         super().__init__(failure_reason)
         self.bootstrap_room = bootstrap_room
         self.failure_reason = failure_reason
         self.is_from_another_rank = is_from_another_rank
+        self.status_code = status_code
 
     def __str__(self):
         return f"KVTransferError(bootstrap_room={self.bootstrap_room}): {self.failure_reason}"
@@ -381,6 +388,9 @@ class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
     supported_versions: SupportedVersions = LEGACY_VERSIONS
+    generation_transport_ver: Optional[int] = None
+    _wakeup_generation = 0
+    _wakeup_receivers: Optional[Dict[int, CommonKVReceiver]] = None
     # (Msg Type, Transport Ver) -> body struct of each hv1 message it speaks.
     wire_bodies: Dict[Tuple[MsgType, int], type] = {}
     # Prefill only: the version each decode rank (host, port) last spoke, which
@@ -440,6 +450,20 @@ class CommonKVManager(BaseKVManager):
         "Failed to get kvcache from prefill instance, it might be dead"
     )
 
+    @classmethod
+    def _control_versions(
+        cls, mode: DisaggregationMode, *, deferred: bool, language_only: bool
+    ) -> SupportedVersions:
+        # Decode can serve PD and EPD. EPD prefill requires tagged wakeups
+        # because a delayed encoder failure can outlive its room.
+        ver = cls.generation_transport_ver
+        if deferred and ver is not None:
+            if mode == DisaggregationMode.DECODE:
+                return {**cls.supported_versions, 1: (1, ver)}
+            if language_only:
+                return {1: (ver, ver)}
+        return cls.supported_versions
+
     def __init__(
         self,
         args: KVArgs,
@@ -465,7 +489,12 @@ class CommonKVManager(BaseKVManager):
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
         self.supported_versions = cap_versions(
-            self.supported_versions,
+            self._control_versions(
+                disaggregation_mode,
+                deferred=get_disagg().disaggregation_decode_allocation_policy
+                == "prefill_complete",
+                language_only=get_disagg().language_only,
+            ),
             envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
         )
         self.wire_codec = WireCodec(
@@ -596,7 +625,10 @@ class CommonKVManager(BaseKVManager):
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                    + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+                    + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get(),
+                    notify_encoder_failure=self._send_encoder_failure
+                    if get_disagg().language_only
+                    else None,
                 )
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -1508,6 +1540,26 @@ class CommonKVManager(BaseKVManager):
         if self._send_records is not None:
             self._send_records.pop(bootstrap_room, None)
 
+    def fail_before_sender(self, room: int, status_code: int) -> None:
+        self.deferred_bootstrap.fail_before_sender(room, status_code)
+
+    def close_bootstrap_notify_worker(self) -> None:
+        self.deferred_bootstrap.failures.close()
+
+    def _send_encoder_failure(self, room, endpoint, generation, status_code):
+        # Let the dispatcher retry socket timeouts. The endpoint may have
+        # re-registered since the job was scheduled, so keep the original tag.
+        address = NetworkAddress(*endpoint)
+        parts = self._encode_kv_status_message(
+            bootstrap_room=room,
+            status=KVPoll.Failed,
+            failure_reason="Request failed before prefill KV transfer",
+            version=WireVersion(1, self.generation_transport_ver),
+            generation=generation,
+            status_code=status_code,
+        )
+        self._send_multipart_locked(address.to_tcp(), parts, is_ipv6=address.is_ipv6)
+
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
@@ -1515,7 +1567,8 @@ class CommonKVManager(BaseKVManager):
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=endpoints,
+            targets=list(endpoints),
+            generations=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -1528,6 +1581,9 @@ class CommonKVManager(BaseKVManager):
             return self._handle_versioned_bootstrap_message(msg)
         if msg[0] != BOOTSTRAP_TAG:
             return False
+        if 0 not in self.supported_versions:
+            logger.warning("Dropping untagged bootstrap on a versioned-only prefill")
+            return True
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
@@ -1556,6 +1612,9 @@ class CommonKVManager(BaseKVManager):
                     body.room,
                     (body.host, body.port),
                     fan_in=body.required_dst_info_num,
+                    generation=body.generation
+                    if isinstance(body, BootstrapWithGeneration)
+                    else None,
                 ),
             )
             return True
@@ -1569,7 +1628,11 @@ class CommonKVManager(BaseKVManager):
             # Cancel before checking status: a worker may have cached Success
             # without committing it, or the sender may not have opened yet.
             if not self.deferred_bootstrap.cancel(
-                abort.room, (abort.decode_ip, abort.decode_port)
+                abort.room,
+                (abort.decode_ip, abort.decode_port),
+                generation=abort.wakeup_generation
+                if isinstance(abort, AbortWithWakeupGeneration)
+                else None,
             ):
                 return False
         status = self.request_status.get(abort.room)
@@ -1624,17 +1687,21 @@ class CommonKVManager(BaseKVManager):
         status: KVPoll,
         failure_reason: Optional[str],
         version: WireVersion = LEGACY_WIRE,
+        generation: Optional[int] = None,
+        status_code: Optional[int] = None,
     ) -> List[bytes]:
         if version.header_ver > 0:
-            return self.wire_codec.encode(
-                KvStatus(
-                    room=bootstrap_room,
-                    status=int(status),
-                    prefill_rank=self._prefill_unique_rank(),
-                    failure_reason=failure_reason,
-                ),
-                version=version,
+            fields = (
+                bootstrap_room,
+                int(status),
+                self._prefill_unique_rank(),
+                failure_reason,
             )
+            if version.transport_ver == self.generation_transport_ver:
+                body = KvStatusWithGeneration(*fields, generation, status_code)
+            else:
+                body = KvStatus(*fields)
+            return self.wire_codec.encode(body, version=version)
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
@@ -1672,12 +1739,41 @@ class CommonKVManager(BaseKVManager):
         return KvStatus(bootstrap_room, status, prefill_rank, failure_reason)
 
     def apply_kv_status(self, status: KvStatus) -> None:
+        if isinstance(status, KvStatusWithGeneration) and status.generation is not None:
+            self._apply_bootstrap_wakeup(status)
+            return
         self.apply_prefill_status(
             bootstrap_room=status.room,
             status=status.status,
             prefill_rank=status.prefill_rank,
             failure_reason=status.failure_reason,
         )
+
+    def _apply_bootstrap_wakeup(self, status: KvStatusWithGeneration) -> None:
+        # Test the generation and commit the result under the same lock as
+        # receiver.clear(). An old send may finish after this room is reused.
+        room = status.room
+        with self._status_lock:
+            if self._wakeup_receivers is None:
+                return
+            receiver = self._wakeup_receivers.get(room)
+            if receiver is None or status.generation != receiver._wakeup_generation:
+                return
+            if status.status == KVPoll.Failed:
+                if status.status_code is not None and 400 <= status.status_code < 600:
+                    try:
+                        receiver._encoder_status = HTTPStatus(status.status_code)
+                    except ValueError:
+                        logger.warning(
+                            "Unknown encoder HTTP status %s", status.status_code
+                        )
+                with self.failure_lock:
+                    self.failure_records[room] = (
+                        status.failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
+                    )
+            elif status.status != KVPoll.WaitingForInput:
+                return
+            self._update_status_locked(room, status.status)
 
     def send_kv_status_message(
         self,
@@ -1686,18 +1782,22 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str] = None,
+        generations: Optional[Subscribers] = None,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
         parts_by_version: Dict[WireVersion, List[bytes]] = {}
         for endpoint, dst_port in targets:
             version = self.peer_wire_version(endpoint, dst_port)
             parts = parts_by_version.get(version)
-            if parts is None:
+            if parts is None or version.transport_ver == self.generation_transport_ver:
                 parts = parts_by_version[version] = self._encode_kv_status_message(
                     bootstrap_room=bootstrap_room,
                     status=status,
                     failure_reason=failure_reason,
                     version=version,
+                    generation=generations.get((endpoint, dst_port))
+                    if generations
+                    else None,
                 )
             na = NetworkAddress(endpoint, dst_port)
             try:
@@ -3794,6 +3894,8 @@ class CommonKVSender(BaseKVSender):
 
 
 class CommonKVReceiver(BaseKVReceiver):
+    _wakeup_generation: Optional[int] = None
+    _encoder_status: Optional[HTTPStatus] = None
     # Set by init() from the /route answer.
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
@@ -3919,20 +4021,28 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        fields = (
+            self.bootstrap_room,
+            self.kv_mgr.local_ip,
+            self.kv_mgr.rank_port,
+            self.required_dst_info_num,
+        )
+        if self.wire_version.transport_ver == self.kv_mgr.generation_transport_ver:
+            with self.kv_mgr._status_lock:
+                if self.kv_mgr._wakeup_receivers is None:
+                    self.kv_mgr._wakeup_receivers = {}
+                self.kv_mgr._wakeup_generation += 1
+                self._wakeup_generation = self.kv_mgr._wakeup_generation
+                self.kv_mgr._wakeup_receivers[self.bootstrap_room] = self
+            body = BootstrapWithGeneration(*fields, self._wakeup_generation)
+        else:
+            body = Bootstrap(*fields)
+        message = self.encode_to_prefill(body)
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
-                    sock.send_multipart(
-                        self.encode_to_prefill(
-                            Bootstrap(
-                                room=self.bootstrap_room,
-                                host=self.kv_mgr.local_ip,
-                                port=self.kv_mgr.rank_port,
-                                required_dst_info_num=self.required_dst_info_num,
-                            )
-                        )
-                    )
+                    sock.send_multipart(message)
         except zmq.ZMQError:
             self.abort()
 
@@ -4382,6 +4492,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            if self._wakeup_generation is not None:
+                self.kv_mgr._wakeup_receivers.pop(self.bootstrap_room, None)
             self.kv_mgr.pop_success_time(self.bootstrap_room)
             if self.kv_mgr._dropped_aux_rooms is not None:
                 self.kv_mgr._dropped_aux_rooms.discard(self.bootstrap_room)
@@ -4403,6 +4515,7 @@ class CommonKVReceiver(BaseKVReceiver):
             self.bootstrap_room,
             failure_reason or "Failed due to an unknown reason from another rank",
             is_from_another_rank=failure_reason is None,
+            status_code=self._encoder_status,
         )
 
     def abort(self):
@@ -4439,21 +4552,22 @@ class CommonKVReceiver(BaseKVReceiver):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room
             )
+        fields = (
+            self.bootstrap_room,
+            self.kv_mgr.local_ip,
+            self.kv_mgr.rank_port,
+            self._abort_generation,
+        )
+        if self.wire_version.transport_ver == self.kv_mgr.generation_transport_ver:
+            body = AbortWithWakeupGeneration(*fields, self._wakeup_generation)
+        else:
+            body = AbortNotification(*fields)
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.
             try:
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
-                    sock.send_multipart(
-                        self.encode_to_prefill(
-                            AbortNotification(
-                                room=self.bootstrap_room,
-                                decode_ip=self.kv_mgr.local_ip,
-                                decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
-                            )
-                        )
-                    )
+                    sock.send_multipart(self.encode_to_prefill(body))
                 logger.debug(
                     f"Sent abort notification for room {self.bootstrap_room} "
                     f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"

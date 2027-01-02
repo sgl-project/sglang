@@ -79,6 +79,11 @@ class KvStatus(_Message):
     failure_reason: Optional[str] = None
 
 
+class KvStatusWithGeneration(KvStatus):
+    generation: Optional[int] = None
+    status_code: Optional[int] = None
+
+
 class AbortNotification(_Message):
     """Decode rank -> prefill rank. The return address and generation are absent
     when decode does not wait for an ack."""
@@ -100,6 +105,11 @@ class AbortNotification(_Message):
             )
             return None
         return AckTarget(self.decode_ip, self.decode_port, self.generation)
+
+
+class AbortWithWakeupGeneration(AbortNotification):
+    # Identifies the subscription, independent of the optional drain ACK.
+    wakeup_generation: Optional[int] = None
 
 
 class AbortAck(_Message):
@@ -124,6 +134,10 @@ class Bootstrap(_Message):
     host: str
     port: int
     required_dst_info_num: int
+
+
+class BootstrapWithGeneration(Bootstrap):
+    generation: int
 
 
 class ChunkReady(_Message):

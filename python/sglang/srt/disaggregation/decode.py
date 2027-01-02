@@ -57,7 +57,11 @@ from sglang.srt.disaggregation.checksum import (
     is_health_check_req,
     page_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVReceiver,
+    KVTransferError,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -1414,6 +1418,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.gloo_group,
             )
 
+        failed = None
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
@@ -1428,25 +1433,52 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             elif poll == KVPoll.Failed:
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
+                status_code = None
                 try:
                     decode_req.kv_receiver.failure_exception()
                 except Exception as e:
                     error_message += f" with exception {e}"
                     is_propagated = getattr(e, "is_from_another_rank", False)
+                    if isinstance(e, KVTransferError):
+                        status_code = e.status_code
                 # Mute error message for propagated exceptions to avoid duplicate logging
                 if is_propagated:
                     logger.debug(error_message)
                 else:
                     logger.error(error_message)
-                prepare_abort(
-                    decode_req.req,
-                    error_message,
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-                if self.scheduler.metrics_reporter.enable_metrics:
-                    self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                if failed is None:
+                    failed = []
+                failed.append((decode_req.req, error_message, status_code))
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+
+        if not failed:
+            return
+
+        cfg = get_disagg()
+        unknown_status = 600
+        if (
+            cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+            and cfg.disaggregation_transfer_backend == "mooncake"
+        ):
+            # Polls agree across TP, but only one rank may have received the
+            # encoder's HTTP error. An unset status must lose to any 4xx/5xx.
+            statuses = [code or unknown_status for _, _, code in failed]
+            if self.gloo_group is not None:
+                statuses = all_reduce_flags(
+                    flags=statuses, group=self.gloo_group, op=dist.ReduceOp.MIN
+                )
+        else:
+            statuses = [HTTPStatus.INTERNAL_SERVER_ERROR] * len(failed)
+        for (req, message, _), code in zip(failed, statuses):
+            status = (
+                HTTPStatus(code)
+                if code != unknown_status
+                else HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            prepare_abort(req, message, status_code=status)
+            if self.scheduler.metrics_reporter.enable_metrics:
+                self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
