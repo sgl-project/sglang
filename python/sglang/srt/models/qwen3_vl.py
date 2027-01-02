@@ -1893,15 +1893,12 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             positions = forward_batch.mrope_positions
 
         if self.language_model_only or input_embeds is not None:
-            model_kwargs = {}
-            if input_embeds is not None:
-                model_kwargs["input_embeds"] = input_embeds
             hidden_states = self.model(
                 input_ids=input_ids,
                 forward_batch=forward_batch,
                 positions=positions,
+                input_embeds=input_embeds,
                 pp_proxy_tensors=pp_proxy_tensors,
-                **model_kwargs,
             )
         else:
             if not (
