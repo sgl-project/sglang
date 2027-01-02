@@ -27,6 +27,7 @@ from transformers import (
 from sglang.kernels.ops.layernorm.gemma4_fused_ops import (
     gemma_dual_rmsnorm_residual_scalar,
     gemma_qkv_rmsnorm,
+    gemma_rmsnorm_residual,
     gemma_rmsnorm_residual_scalar,
 )
 from sglang.kernels.ops.moe.gemma4_routing import (
@@ -588,8 +589,8 @@ class Gemma4Attention(nn.Module):
             q, k = self.rotary_emb(positions, q, k, **rope_kwargs)
             k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
         else:
-            # Rotary embedding requires a key input; use zeros since KV is shared from another layer
-            dummy_k = torch.zeros_like(q[:, : self.kv_size])
+            # KV is shared from another layer; RoPE needs a key input but its output is dropped
+            dummy_k = torch.empty_like(q[:, : self.kv_size])
             q, _ = self.rotary_emb(positions, q, dummy_k, **rope_kwargs)
         if q_out is not None:
             q = q_out
@@ -887,6 +888,16 @@ class Gemma4DecoderLayer(nn.Module):
                 self.layer_scalar,
                 norm.variance_epsilon,
             )
+        elif (
+            self.has_ple
+            and self.moe is None
+            and per_layer_input is not None
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+        ):
+            hidden_states = self._forward_ple_tail_fused(
+                hidden_states, residual, per_layer_input
+            )
         else:
             hidden_states = self.post_feedforward_layernorm(hidden_states)
             hidden_states = hidden_states + residual
@@ -903,6 +914,28 @@ class Gemma4DecoderLayer(nn.Module):
 
             hidden_states = hidden_states * self.layer_scalar
         return hidden_states
+
+    def _forward_ple_tail_fused(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        per_layer_input: torch.Tensor,
+    ) -> torch.Tensor:
+        ff_norm = self.post_feedforward_layernorm
+        hidden_states = gemma_rmsnorm_residual(
+            hidden_states, ff_norm.weight.data, residual, ff_norm.variance_epsilon
+        )
+        gate, _ = self.per_layer_input_gate(hidden_states)
+        gate = torch.nn.functional.gelu(gate, approximate="tanh")
+        per_layer_contribution, _ = self.per_layer_projection(gate * per_layer_input)
+        ple_norm = self.post_per_layer_input_norm
+        return gemma_rmsnorm_residual_scalar(
+            per_layer_contribution,
+            ple_norm.weight.data,
+            hidden_states,
+            self.layer_scalar,
+            ple_norm.eps,
+        )
 
 
 def _declare_k_eq_v_qkv_shards(
