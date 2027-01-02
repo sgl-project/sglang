@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import logging
+import os
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +27,7 @@ from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils import (
     get_bool_env_var,
     is_gfx95_supported,
@@ -32,6 +35,7 @@ from sglang.srt.utils import (
     is_hip,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.aiter_tuned_tables import _aiter_has_flydsl
 
 NVFP4_BLOCK_SIZE = 16
 
@@ -337,6 +341,69 @@ def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
     return tuned(w13_flags), tuned(w2_flags)
 
 
+# Packed bytes: AITER's FlyDSL W4A4 MoE needs a multiple of 128 columns (pick_flydsl_stage2_tile_k).
+FLYDSL_MXFP4_PADDING_SIZE = 64
+
+
+def _pads_for_flydsl_mxfp4(layer: torch.nn.Module) -> bool:
+    from sglang.srt.layers.moe.moe_runner.aiter import deterministic_inference_enabled
+
+    # Without a server configuration the kernels that will read the weights are unknown.
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    cfg = layer.moe_runner_config
+    return (
+        _is_gfx95
+        and cfg.activation == "silu"
+        and not cfg.swiglu_limit
+        and cfg.gemm1_clamp_limit is None
+        # "1" is AITER's default; it keeps SiLU off CK-Tile, whose stage 2 needs 256 columns.
+        and os.environ.get("AITER_FLYDSL_FORCE", "1") == "1"
+        # The monokernels read these weights at the generic alignment.
+        and not get_exec().kernel.enable_amd_monokernel
+        # AITER tests fused_moe(deterministic=True) at multiples of 256 columns only.
+        and not deterministic_inference_enabled()
+        and _aiter_has_flydsl()
+    )
+
+
+def _smallm_takes_only_the_generic_width(
+    layer: torch.nn.Module, hidden_size: int, intermediate_size: int
+) -> bool:
+    cfg = layer.moe_runner_config
+    # The small-M kernel refuses EP's expert mask; without top_k the routing width is unknown.
+    if layer.moe_ep_size > 1 or cfg.top_k is None:
+        return False
+    from sglang.kernels.ops.moe.smallm_moe_gfx950 import smallm_moe_supported
+
+    meta = functools.partial(torch.empty, device="meta")
+
+    def takes(aiter_padding_size):
+        w13_up_dim, w2_down_dim, _ = get_moe_weight_sizes(
+            intermediate_size,
+            is_concat=True,
+            is_packed=True,
+            is_aiter_moe=True,
+            aiter_padding_size=aiter_padding_size,
+        )
+        return smallm_moe_supported(
+            hidden_states=meta(1, hidden_size, dtype=cfg.params_dtype),
+            w13=meta(1, w13_up_dim, hidden_size // 2, dtype=torch.uint8),
+            w2=meta(1, hidden_size, w2_down_dim, dtype=torch.uint8),
+            # The models pass top_k with the fused shared expert's slot included.
+            topk_ids=meta(1, cfg.top_k, dtype=torch.int32),
+            expert_mask=None,
+            doweight_stage1=False,
+            activation_is_silu=cfg.activation == "silu",
+            has_bias=False,
+            a1_scale=None,
+        )
+
+    # On calls of up to 8 rows the small-M kernel at 256 columns beats AITER at 128
+    # (Qwen3.5-397B-A17B TP8), so keep a width only it takes.
+    return takes(None) and not takes(FLYDSL_MXFP4_PADDING_SIZE)
+
+
 def _clamped_swiglu_oai(
     gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
 ) -> torch.Tensor:
@@ -528,6 +595,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             is_aiter_moe=pad_for_aiter,
             is_concat=True,
             is_packed=True,
+            aiter_padding_size=(
+                FLYDSL_MXFP4_PADDING_SIZE
+                if pad_for_aiter
+                and self.is_checkpoint_mxfp4_serialized
+                and _pads_for_flydsl_mxfp4(layer)
+                and not _smallm_takes_only_the_generic_width(
+                    layer, hidden_size, intermediate_size_per_partition
+                )
+                else None
+            ),
         )
         layer.hidden_pad = 0
         layer.intermediate_pad = w13_up_dim // 2 - intermediate_size_per_partition
@@ -1410,6 +1487,18 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
         prepare_gluon_moe_weights(layer)
+
+    def prepare_weights_on_receiver(self, layer: torch.nn.Module) -> None:
+        """A remote_instance receiver copies its seed's processed parameters: give
+        its own the shapes and layout flags that processing set on the seed."""
+        # Other runners also derive private copies, which the transfer would not fill,
+        # and weights that are quantized while loading are not allocated yet.
+        if (
+            self._owns_moe_runner
+            and self.is_checkpoint_mxfp4_serialized
+            and self.dequantization_config is None
+        ):
+            self.process_weights_after_loading(layer)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

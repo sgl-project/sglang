@@ -1570,9 +1570,9 @@ export const config = {
     // (48 for concurrency 24; use 24 at concurrency 12). The Mamba checkpoint interval
     // of 262144 tokens gives a prompt no interior checkpoints, and the breakable
     // prefill CUDA graph backend captures the GDN prefill per bucket.
-    // `SGLANG_AITER_K3_OPT=1` keeps the MXFP4 experts at their native width of 640
-    // instead of zero-padding them to 768, so AITER's tuned fused-MoE rows for this
-    // checkpoint bind.
+    // `SGLANG_AITER_K3_OPT=1` keeps the MXFP4 experts at their native width of 640,
+    // so AITER's tuned fused-MoE rows for this checkpoint bind. Without it, builds that
+    // align these experts to 256 columns pad them to 768; builds that align to 128 keep 640.
     {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "balanced", nodes: "single" },
       verified: true,
