@@ -467,3 +467,109 @@ def routed_exchange(group, rows, hidden):
         return None
     exchange = _ROUTED_EXCHANGE.get((group.device_group.group_name, hidden))
     return exchange if exchange is not None and rows <= exchange.max_rows else None
+
+
+ROUTED_PARTIAL_AR_WORLD_SIZES = (2, 4, 8)
+ROUTED_PARTIAL_AR_MAX_EXPERTS = 256
+ROUTED_PARTIAL_AR_MAX_TOPK = 32
+_ROUTED_PARTIAL_AR_1SHOT_BUDGET_BYTES = 2560 * 1024
+
+
+def routed_partial_all_reduce_fits(
+    tokens: int,
+    hidden: int,
+    world_size: int,
+    slot_bytes: int,
+    algo: str = "auto",
+) -> bool:
+    """Return True if ``routed_partial_all_reduce`` fits in ``slot_bytes``."""
+    if tokens <= 0:
+        return True
+    one_shot = tokens * hidden * 4
+    total_warps = tokens * (hidden // 128)
+    chunk_warps = (total_warps + world_size - 1) // world_size
+    two_shot = chunk_warps * 32 * 24
+    if algo == "1shot_push":
+        return one_shot <= slot_bytes
+    if algo == "2shot_push":
+        return two_shot <= slot_bytes
+    if algo == "auto":
+        use_one_shot = (
+            one_shot <= _ROUTED_PARTIAL_AR_1SHOT_BUDGET_BYTES // world_size
+            and one_shot <= slot_bytes
+        )
+        return use_one_shot or two_shot <= slot_bytes
+    return False
+
+
+@cache_once
+def _routed_partial_all_reduce_module(
+    dtype: torch.dtype, world_size: int, scaled: bool
+):
+    args = make_cpp_args(dtype, world_size, scaled, is_arch_support_pdl())
+    return load_jit(
+        "inkling2_routed_partial_ar",
+        *args,
+        cuda_files=["inkling2/routed_partial_all_reduce.cuh"],
+        cuda_wrappers=[("run", f"inkling2_routed_partial_ar::run<{args}>")],
+    )
+
+
+def routed_partial_all_reduce(
+    comm,
+    x: torch.Tensor,
+    offsets: torch.Tensor,
+    src2dst: torch.Tensor,
+    top_k: int,
+    *,
+    nvfp4_scales=None,
+    algo: str = "auto",
+) -> torch.Tensor:
+    """Fused EP routed_partial + Lamport push all-reduce into BF16 output.
+
+    Computes ``all_reduce(routed_partial(x, offsets, src2dst, top_k,
+    nvfp4_scales=nvfp4_scales)).to(torch.bfloat16)`` in one kernel launch over
+    ``comm``'s shared ``PushPlane`` (no intermediate FP32 buffer and no extra
+    symmetric workspace).
+
+    Coverage: CUDA only (not HIP); ``comm.world_size in (2, 4, 8)`` with a
+    non-None ``PushPlane``; ``x`` 2D contiguous CUDA FP32 (scaled or unscaled)
+    or BF16 (unscaled); ``hidden % 128 == 0``; ``1 <= offsets.numel() - 1 <=
+    256``; ``1 <= top_k <= 32``; ``algo in ("auto", "1shot_push",
+    "2shot_push")``; required slot bytes <= ``comm.push.slot_bytes``.
+    """
+    tokens = src2dst.numel() // top_k
+    hidden = x.shape[1]
+    out = torch.empty((tokens, hidden), device=x.device, dtype=torch.bfloat16)
+    scaled = nvfp4_scales is not None
+    if x.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("routed_partial_all_reduce requires float32 or bfloat16 x")
+    if scaled and x.dtype != torch.float32:
+        raise ValueError("nvfp4_scales requires float32 x")
+    if tokens == 0:
+        return out
+    if x.data_ptr() % 16 != 0:
+        x = x.clone()
+    if scaled:
+        x_amax, w_amax, w_denominator = nvfp4_scales
+        x_amax = x_amax.contiguous()
+        w_amax = w_amax.contiguous()
+        w_denominator = w_denominator.contiguous()
+        x_amax_ptr = x_amax.data_ptr()
+        w_amax_ptr = w_amax.data_ptr()
+        w_denom_ptr = w_denominator.data_ptr()
+    else:
+        x_amax_ptr = w_amax_ptr = w_denom_ptr = 0
+    _routed_partial_all_reduce_module(x.dtype, comm.world_size, scaled).run(
+        comm,
+        x,
+        x_amax_ptr,
+        w_amax_ptr,
+        w_denom_ptr,
+        offsets,
+        src2dst,
+        out,
+        top_k,
+        algo,
+    )
+    return out
