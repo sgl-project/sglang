@@ -78,6 +78,7 @@ from typing_extensions import Literal
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_ALLOWS_TOOLS,
     set_request_answer_frame,
+    set_request_forced_tool_call,
 )
 
 try:
@@ -1525,6 +1526,8 @@ class ChatCompletionRequest(PDRoutingFields):
             else:
                 sampling_params[constraint_type] = constraint_value
 
+        if "structural_tag" in sampling_params:
+            set_request_forced_tool_call(sampling_params, forces_tool_call)
         self._answer_grammar = has_answer_grammar(sampling_params)
         return sampling_params
 
@@ -2524,6 +2527,11 @@ class ResponsesRequest(PDRoutingFields):
         if tool_call_constraint:
             constraint_type, constraint_value = tool_call_constraint
             if constraint_type in ("structural_tag", "json_schema"):
+                if constraint_type == "structural_tag":
+                    choice = self.effective_tool_choice()
+                    set_request_forced_tool_call(
+                        params, choice == "required" or isinstance(choice, dict)
+                    )
                 params[constraint_type] = convert_json_schema_to_str(
                     constraint_value.model_dump(by_alias=True)
                     if hasattr(constraint_value, "model_dump")

@@ -97,6 +97,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         # The grammar also covers output that skips reasoning; reasoning opened by an
         # opener stays bounded by the budget and strict thinking filter.
         self.reasoning_in_grammar = False
+        self.forced_tool_eos: Optional[List[int]] = None
         self._opening: List[int] = []
         self._opening_text = ""
         self._generated = 0
@@ -416,6 +417,10 @@ class ReasonerGrammarObject(BaseGrammarObject):
                         idx,
                         is_allowed=True,
                     )
+            elif self.forced_tool_eos:
+                self._do_token_filter(
+                    vocab_mask, self.forced_tool_eos, idx, is_allowed=False
+                )
             if self._can_complete_rejected_tool_start():
                 # The reasoning parser ends reasoning at the marker, but a constraint
                 # that cannot start with it would keep it as reasoning here.
@@ -489,6 +494,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         new_obj._finished = self._finished
         new_obj.current_token = self.current_token
         new_obj.reasoning_in_grammar = self.reasoning_in_grammar
+        new_obj.forced_tool_eos = self.forced_tool_eos
         new_obj._opening = list(self._opening)
         new_obj._opening_text = self._opening_text
         new_obj._generated = self._generated
@@ -673,6 +679,9 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
+        self.can_filter_forced_tool_eos = (
+            not enable_strict_thinking and grammar_backend.is_support_token_filter
+        )
         is_ergo = isinstance(detector, ErgoReasoningDetector)
         cls = ErgoReasonerGrammarObject if is_ergo else ReasonerGrammarObject
         self._grammar_object_cls = cls

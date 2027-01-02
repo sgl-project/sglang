@@ -11,7 +11,10 @@ from sglang.srt.constrained.base_grammar_backend import (
     InvalidGrammarObject,
     create_grammar_backend,
 )
-from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
+from sglang.srt.constrained.reasoner_grammar_backend import (
+    ReasonerGrammarBackend,
+    ReasonerGrammarObject,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
@@ -23,6 +26,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.runtime_context import get_parallel, get_serving
 from sglang.srt.sampling.sampling_params import (
     get_request_answer_frame,
+    get_request_forced_tool_call,
     get_request_reasoning_end_token_ids,
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
@@ -226,6 +230,24 @@ class GrammarManager:
             req.grammar.set_reasoning_in_grammar()
         if get_request_reasoning_open(req.sampling_params.custom_params):
             req.grammar.continue_open_reasoning()
+        params = req.sampling_params
+        if (
+            get_request_forced_tool_call(params.custom_params)
+            and params.structural_tag
+            and not params.ignore_eos
+            and not params.stop_token_ids_only
+            and not req.grammar.reasoning_in_grammar
+            and isinstance(self.grammar_backend, ReasonerGrammarBackend)
+            and self.grammar_backend.can_filter_forced_tool_eos
+        ):
+            # Explicit stops may interrupt a forced call. Model EOS must wait.
+            stops = req.get_stop_token_ids().difference(params.stop_token_ids or ())
+            req.grammar.forced_tool_eos = sorted(
+                token
+                for token in stops
+                if 0 <= token < self.scheduler.model_config.vocab_size
+                and token not in req.grammar.think_end_ids
+            )
         thinking_budget = self._get_request_thinking_budget(req)
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget
