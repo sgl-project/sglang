@@ -20,16 +20,19 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from huggingface_hub import snapshot_download
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from sglang.srt.entrypoints.engine import Engine
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST, CustomTestCase
 
-register_cuda_ci(est_time=113, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=153, stage="extra-a", runner_config="1-gpu-small")
 
 _CAUSAL_LM_MODEL = os.environ.get("TEST_MODEL_NAME", DEFAULT_SMALL_MODEL_NAME_FOR_TEST)
 _SEQCLS_MODEL = os.environ.get("TEST_CLASSIFICATION_BASE_MODEL", "Qwen/Qwen3-0.6B")
+_QWEN35_MODEL = os.environ.get("TEST_QWEN35_MODEL", "Qwen/Qwen3.5-0.8B")
 _PLACEHOLDER = 50
 
 
@@ -311,6 +314,92 @@ class TestCausalLMScoring(CustomTestCase):
         torch.testing.assert_close(torch.tensor(after), torch.tensor(without))
         self.assertIsNotNone(
             self.engine.tokenizer_manager.positional_embeds_transport._pool
+        )
+
+
+def _load_embedding_row(model_path, revision, key, row_idx):
+    checkpoint_dir = (
+        model_path
+        if os.path.isdir(model_path)
+        else snapshot_download(model_path, revision=revision, local_files_only=True)
+    )
+    index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
+    if os.path.exists(index_path):
+        with open(index_path) as f:
+            shard_name = json.load(f)["weight_map"][key]
+    else:
+        shard_name = "model.safetensors"
+    shard = os.path.join(checkpoint_dir, shard_name)
+    with safe_open(shard, framework="pt", device="cpu") as checkpoint:
+        return checkpoint.get_slice(key)[row_idx].clone()
+
+
+class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
+    MODEL = _QWEN35_MODEL
+    REVISION = (
+        None
+        if os.path.isdir(_QWEN35_MODEL)
+        else "2fc06364715b967f1860aea9cf38778875588b17"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = Engine(
+            model_path=cls.MODEL,
+            revision=cls.REVISION,
+            enable_multimodal=True,
+            disable_radix_cache=True,
+            disable_cuda_graph=True,
+            disable_prefill_cuda_graph=True,
+            context_length=1024,
+            mem_fraction_static=0.2,
+        )
+        cls.addClassCleanup(torch.cuda.empty_cache)
+        cls.addClassCleanup(cls.engine.shutdown)
+
+    def test_token_embedding_override_matches_replacement_prompt(self):
+        """A text-only score uses the supplied embedding, not the placeholder row."""
+        tokenizer = AutoTokenizer.from_pretrained(self.MODEL, revision=self.REVISION)
+
+        def ids(text):
+            return tokenizer.encode(text, add_special_tokens=False)
+
+        (placeholder,) = ids(" France")
+        (replacement,) = ids(" Germany")
+        (paris,) = ids(" Paris")
+        (berlin,) = ids(" Berlin")
+        embedding = _load_embedding_row(
+            self.MODEL,
+            self.REVISION,
+            "model.language_model.embed_tokens.weight",
+            replacement,
+        )
+
+        prefix = ids("The capital of")
+        kwargs = dict(
+            items=[ids(" is")],
+            label_token_ids=[paris, berlin],
+            return_token_logprobs=True,
+        )
+        original = self.engine.score(query=[*prefix, placeholder], **kwargs)
+        expected = self.engine.score(query=[*prefix, replacement], **kwargs)
+        overridden = self.engine.score(
+            query=[*prefix, placeholder],
+            embed_override_token_id=placeholder,
+            query_embed_overrides=[embedding],
+            **kwargs,
+        )
+
+        original_logprobs = torch.tensor(original.token_logprobs)
+        expected_logprobs = torch.tensor(expected.token_logprobs)
+        self.assertGreater(
+            (original_logprobs - expected_logprobs).abs().max().item(), 0.1
+        )
+        torch.testing.assert_close(
+            torch.tensor(overridden.token_logprobs),
+            expected_logprobs,
+            atol=0.02,
+            rtol=0,
         )
 
 

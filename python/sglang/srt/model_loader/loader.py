@@ -461,6 +461,17 @@ def _skipped_vision_weight_prefixes(
     return prefixes
 
 
+def _raise_on_missing_state_keys(
+    model: nn.Module, state_dict: Dict[str, torch.Tensor]
+) -> None:
+    # Keys a model added after older snapshots were saved keep their initialized
+    # value, which the model declares to be the right default.
+    optional_keys = getattr(model, "optional_state_dict_keys", ())
+    missing_keys = tuple(key for key in state_dict if key not in optional_keys)
+    if missing_keys:
+        raise ValueError(f"Missing keys {missing_keys} in loaded state!")
+
+
 def post_load_weights(model: nn.Module) -> None:
     # Loaders that bypass `model.load_weights()` (dummy / sharded state / remote instance /
     # remote fs) must trigger the model's post-load fixup explicitly; `model.load_weights()`
@@ -2137,8 +2148,12 @@ class ShardedStateLoader(BaseModelLoader):
                         )
                     param_data.copy_(tensor)
                     state_dict.pop(key)
-        if state_dict:
-            raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+        _raise_on_missing_state_keys(model, state_dict)
+        # This path also restores into a live model after a failed weight update.
+        with torch.no_grad():
+            for name in getattr(model, "zero_missing_disk_weights", ()):
+                if name in state_dict:
+                    state_dict[name].zero_()
 
         post_load_weights(model)
 
@@ -3945,8 +3960,9 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             get_remote_instance_transfer_engine_info_per_rank(seed_url, tp_rank)
         )
         if (
-            seed_transfer_engine_session_id is None
-            or seed_transfer_engine_weight_info is None
+            not isinstance(seed_transfer_engine_session_id, str)
+            or not seed_transfer_engine_session_id
+            or not isinstance(seed_transfer_engine_weight_info, dict)
         ):
             logger.error("Cannot get transfer engine session or weight info.")
             return False
@@ -3955,12 +3971,28 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         seed_ptr_list = []
         client_ptr_list = []
         client_len_list = []
+        optional_keys = getattr(model, "optional_state_dict_keys", ())
+        zero_missing_keys = set(getattr(model, "zero_missing_disk_weights", ()))
+        missing_zero_tensors = []
         for name, tensor in model.named_parameters():
-            weight_info = seed_transfer_engine_weight_info.get(name, None)
-            if weight_info is None:
+            if name not in seed_transfer_engine_weight_info:
+                if name in optional_keys:
+                    if name in zero_missing_keys:
+                        missing_zero_tensors.append(tensor)
+                    continue
                 logger.error(f"Cannot find weight info for {name}.")
                 return False
 
+            weight_info = seed_transfer_engine_weight_info[name]
+            if (
+                not isinstance(weight_info, (list, tuple))
+                or len(weight_info) != 3
+                or any(type(value) is not int for value in weight_info)
+                or not 0 <= weight_info[0] < 2**64
+                or (weight_info[0] == 0 and weight_info[1] > 0)
+            ):
+                logger.error(f"Malformed weight info for {name}.")
+                return False
             seed_ptr, seed_numel, seed_element_size = weight_info
             if (
                 seed_numel != tensor.numel()
@@ -3972,6 +4004,8 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     f"got ({tensor.numel()}, {tensor.element_size()})"
                 )
                 return False
+            if seed_numel == 0:
+                continue
             client_ptr = tensor.data_ptr()
             client_len = tensor.numel() * tensor.element_size()
             seed_ptr_list.append(seed_ptr)
@@ -3988,6 +4022,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         if ret < 0:
             logger.error(f"batch transfer failed, error: {ret}")
             return False
+
+        with torch.no_grad():
+            for tensor in missing_zero_tensors:
+                tensor.zero_()
 
         post_load_weights(model)
 
@@ -4081,8 +4119,11 @@ class RemoteModelLoader(BaseModelLoader):
                 )
             param_data.copy_(tensor)
             state_dict.pop(key)
-        if state_dict:
-            raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+        _raise_on_missing_state_keys(model, state_dict)
+        with torch.no_grad():
+            for name in getattr(model, "zero_missing_disk_weights", ()):
+                if name in state_dict:
+                    state_dict[name].zero_()
 
         post_load_weights(model)
 

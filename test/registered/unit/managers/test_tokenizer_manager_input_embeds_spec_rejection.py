@@ -39,6 +39,7 @@ def _make_tm() -> TokenizerManager:
     tm = TokenizerManager.__new__(TokenizerManager)
     tm.model_config = MagicMock()
     tm.model_config.hf_config = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    tm.model_config.hf_text_config = tm.model_config.hf_config
     tm.served_model_name = "test-model"
     tm.max_req_input_len = 8192
     tm.mm_processor = None

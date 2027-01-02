@@ -186,6 +186,7 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.model_executor.forward_observer import ForwardObserver
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
+from sglang.srt.model_executor.model_interfaces import prepare_extend_input_embeds
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
@@ -2255,19 +2256,15 @@ class ModelRunner:
         input_embeds / replace_embeds overrides + get_embedding), shared by the
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
-        if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
         if (
-            forward_batch.replace_embeds is not None
-            and forward_batch.replace_positions is not None
-        ):
-            # Token embedding overrides: get base embeddings, scatter replacements
-            if "input_embeds" not in kwargs:
-                embed_layer = self.model.get_input_embeddings()
-                kwargs["input_embeds"] = embed_layer(forward_batch.input_ids)
-            kwargs["input_embeds"][forward_batch.replace_positions] = (
-                forward_batch.replace_embeds.to(kwargs["input_embeds"].dtype)
+            forward_batch.input_embeds is not None
+            or forward_batch.replace_embeds is not None
+        ) and self.pp_group.is_first_rank:
+            input_embeds = prepare_extend_input_embeds(
+                self.model, forward_batch, self.dtype
             )
+            if input_embeds is not None:
+                kwargs["input_embeds"] = input_embeds
         if not self.is_generation:
             kwargs["get_embedding"] = True
         return kwargs

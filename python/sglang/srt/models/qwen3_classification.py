@@ -124,6 +124,10 @@ class Qwen3ForPooledOutput(nn.Module):
 
 
 class Qwen3ForSequenceClassification(Qwen3ForPooledOutput):
+    # Snapshots saved while the score head was bias-free lack this key.
+    zero_missing_disk_weights = ("score.bias",)
+    optional_state_dict_keys = zero_missing_disk_weights
+
     def __init__(
         self,
         config: Qwen2Config,
@@ -131,8 +135,10 @@ class Qwen3ForSequenceClassification(Qwen3ForPooledOutput):
         prefix: str = "",
     ) -> None:
         super().__init__(config, quant_config, prefix)
-        # Matches HF GenericForSequenceClassification, whose score head has no bias.
-        self.score = nn.Linear(config.hidden_size, config.num_labels, bias=False)
+        # Bias-free checkpoints score as in HF GenericForSequenceClassification
+        # through the zero bias; checkpoints that ship score.bias load it.
+        self.score = nn.Linear(config.hidden_size, config.num_labels)
+        nn.init.zeros_(self.score.bias)
         # Use normalize=True for qwen3 embedding based on official implementation
         # Reference: https://github.com/QwenLM/Qwen3-Embedding/blob/main/examples/qwen3_embedding_transformers.py#L55
         # Official code: output = F.normalize(output, p=2, dim=1)

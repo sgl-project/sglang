@@ -190,24 +190,22 @@ def get_remote_instance_transfer_engine_info_per_rank(seed_url: str, rank: int):
                 "rank": rank,
             },
             headers=_seed_admin_headers(),
+            timeout=10,
         )
-
-        if response.status_code == 200:
-            data = response.json()
-
-            if "remote_instance_transfer_engine_info" in data:
-                return data["remote_instance_transfer_engine_info"]
-            else:
-                logger.error(
-                    "Failed to get `remote_instance_transfer_engine_info` in response."
-                )
-                return None, None
-        else:
-            logger.error(f"request.get failed: {response.status_code}")
-            return None, None
-    except Exception as e:
-        logger.error(f"Exception: {e}")
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.error("Failed to get TransferEngine weight metadata: %s", exc)
         return None, None
+    info = (
+        data.get("remote_instance_transfer_engine_info")
+        if isinstance(data, dict)
+        else None
+    )
+    if not isinstance(info, (list, tuple)) or len(info) != 2:
+        logger.error("Malformed TransferEngine weight metadata for rank %d.", rank)
+        return None, None
+    return info
 
 
 def register_memory_region(model, transfer_engine):

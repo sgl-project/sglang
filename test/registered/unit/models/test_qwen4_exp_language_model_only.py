@@ -57,7 +57,14 @@ class _RecordingTextModel(nn.Module):
         super().__init__()
         self.positions = []
 
-    def forward(self, input_ids, forward_batch, positions, pp_proxy_tensors=None):
+    def forward(
+        self,
+        input_ids,
+        forward_batch,
+        positions,
+        pp_proxy_tensors=None,
+        input_embeds=None,
+    ):
         self.positions.append(positions)
         return torch.zeros(input_ids.shape[0], 16)
 
