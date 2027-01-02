@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -22,7 +23,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu, is_sm120
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
+        # Only bind precompile_kernels_after_loading on SM120 so other platforms
+        # do not run extra CUDA synchronize + empty_cache pairs after loading.
+        if is_cuda() and is_sm120() and not is_batch_invariant_mode_enabled():
+            self.precompile_kernels_after_loading = (
+                self.model.finalize_sm120_fused_router_shared
+            )
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(

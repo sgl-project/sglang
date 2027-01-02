@@ -354,3 +354,160 @@ def sm12x_bf16_gemv_3src(
                 **({"launch_pdl": True} if pdl else {}),
             )
     return out
+
+
+_DUAL_MAX_M = 128
+_DUAL_N0_ALIGN = 32
+
+
+@triton.jit
+def _gemv_dual_kernel(
+    X,
+    W,
+    Y0,
+    Y1,
+    M,
+    N0,
+    N1,
+    K,
+    SX,
+    SW,
+    SY0,
+    SY1,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    col0 = pid_n * BN
+    cols = col0 + tl.arange(0, BN)
+    rows = pid_m * BM + tl.arange(0, BM)
+    n_total = N0 + N1
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        ks = k0 + tl.arange(0, BK)
+        w = tl.load(
+            W + cols[None, :].to(tl.int64) * SW + ks[:, None],
+            mask=(cols[None, :] < n_total) & (ks[:, None] < K),
+            other=0.0,
+        )
+        x = tl.load(
+            X + rows[:, None].to(tl.int64) * SX + ks[None, :],
+            mask=(rows[:, None] < M) & (ks[None, :] < K),
+            other=0.0,
+        )
+        acc += tl.dot(x, w)
+    # N0 is a multiple of _DUAL_N0_ALIGN (32 >= BN), so every CTA lies
+    # strictly inside [0, N0) or [N0, N0 + N1) and writes contiguous rows.
+    if col0 < N0:
+        tl.store(
+            Y0 + rows[:, None].to(tl.int64) * SY0 + cols[None, :],
+            acc.to(Y0.dtype.element_ty),
+            mask=(rows[:, None] < M) & (cols[None, :] < N0),
+        )
+    else:
+        cols1 = cols - N0
+        tl.store(
+            Y1 + rows[:, None].to(tl.int64) * SY1 + cols1[None, :],
+            acc.to(Y1.dtype.element_ty),
+            mask=(rows[:, None] < M) & (cols1[None, :] < N1),
+        )
+
+
+def use_sm12x_bf16_gemv_dual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    n0: int,
+) -> bool:
+    """Whether sm12x_bf16_gemv_dual supports (x[M, K], weight[N0+N1, K], n0)."""
+    return (
+        current_arch().is_sm(12)
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and weight.is_cuda
+        and weight.device == x.device
+        and x.ndim == 2
+        and weight.ndim == 2
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.stride(-1) == 1
+        and weight.stride(1) == 1
+        and 0 < x.shape[0] <= _DUAL_MAX_M
+        and 0 < x.shape[1] == weight.shape[1]
+        and 0 < n0 < weight.shape[0]
+        and n0 % _DUAL_N0_ALIGN == 0
+        and not (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
+    )
+
+
+def sm12x_bf16_gemv_dual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    n0: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute (x @ weight[:n0].T, x @ weight[n0:].T) in a single pass,
+    returning two contiguous BF16 outputs with FP32 accumulation."""
+    if not current_arch().is_sm(12):
+        raise RuntimeError("sm12x_bf16_gemv_dual requires NVIDIA SM12x")
+    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
+        raise ValueError("sm12x_bf16_gemv_dual does not support autograd")
+    if (
+        x.ndim != 2
+        or weight.ndim != 2
+        or x.shape[1] != weight.shape[1]
+        or x.shape[1] <= 0
+    ):
+        raise ValueError(
+            f"expected 2D x and weight with matching K > 0, got x={tuple(x.shape)}, weight={tuple(weight.shape)}"
+        )
+    if (
+        not x.is_cuda
+        or not weight.is_cuda
+        or weight.device != x.device
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+    ):
+        raise ValueError("x and weight must be BF16 tensors on the same CUDA device")
+    if x.stride(-1) != 1 or weight.stride(1) != 1:
+        raise ValueError("x and weight must have unit last stride")
+    m, k = x.shape
+    n_total = weight.shape[0]
+    if not (0 < m <= _DUAL_MAX_M):
+        raise ValueError(
+            f"sm12x_bf16_gemv_dual supports 1..{_DUAL_MAX_M} rows, got {m}"
+        )
+    if not (0 < n0 < n_total) or n0 % _DUAL_N0_ALIGN != 0:
+        raise ValueError(
+            f"n0 must be a multiple of {_DUAL_N0_ALIGN} in (0, {n_total}), got {n0}"
+        )
+    n1 = n_total - n0
+    y0 = torch.empty((m, n0), device=x.device, dtype=x.dtype)
+    y1 = torch.empty((m, n1), device=x.device, dtype=x.dtype)
+    if m <= 16:
+        bm, bn, bk, nw, ns = 16, 16, 256, 4, 4
+    elif m <= 32:
+        bm, bn, bk, nw, ns = 32, 16, 256, 4, 4
+    else:
+        bm, bn, bk, nw, ns = 32, 32, 256, 4, 3
+    grid = (triton.cdiv(n_total, bn), triton.cdiv(m, bm))
+    with device_guard(x):
+        _gemv_dual_kernel[grid](
+            x,
+            weight,
+            y0,
+            y1,
+            m,
+            n0,
+            n1,
+            k,
+            x.stride(0),
+            weight.stride(0),
+            y0.stride(0),
+            y1.stride(0),
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            num_warps=nw,
+            num_stages=ns,
+        )
+    return y0, y1
