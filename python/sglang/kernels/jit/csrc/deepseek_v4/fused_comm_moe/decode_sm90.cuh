@@ -400,13 +400,18 @@ __device__ __forceinline__ void wait_flag(const int64_t* f, int64_t e) {
     if (c > 64) __nanosleep(64);
   }
 }
+__device__ __forceinline__ int64_t ld_acquire_gpu(const int64_t* p) {
+  int64_t v;
+  asm volatile("ld.acquire.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
 // One thread, before its CTA reads the tables of route_kernel (resident since before its dependents). Returns the call.
 __device__ __forceinline__ int64_t wait_route(const int64_t* ep) {
   const int64_t e = __ldcg(ep) + 1;
   int64_t v;
   long long c = 0;
   do {
-    asm volatile("ld.acquire.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(ep + 1) : "memory");
+    v = ld_acquire_gpu(ep + 1);
     if (++c > (1LL << 31)) asm volatile("trap;");
   } while (v != e);
   return e;
@@ -972,16 +977,17 @@ __global__ void __launch_bounds__(160) sum_kernel(const SumP p) {
         r[k][c] = __ldcg(s + c * 160);
     }
   };
-  // peers whose partials are complete already (never waits: this rank has not signalled yet)
-  const int64_t e0 = __ldcg(p.ep + 1);  // nothing orders it after route's store before the wait below: checked there
-  uint32_t early = __ballot_sync(0xffffffffu, lane < 4 && lane != p.me && ld_acquire_sys(p.done + (lane & 3)) >= e0);
+  // Peers whose partials of this call are complete already (never waits: this rank has not signalled yet). ep[1] is
+  // this call only while it is ep[0] + 1: before route's store (a replay may get here first) and after CTA 0 has ended
+  // the call they are equal, and nothing is loaded early. So no flag of an earlier call passes here.
+  const int64_t e0 = ld_acquire_gpu(p.ep + 1);
+  const bool routed = e0 == __ldcg(p.ep) + 1;
+  const uint32_t early =
+      __ballot_sync(0xffffffffu, lane < 4 && lane != p.me && routed && ld_acquire_sys(p.done + (lane & 3)) >= e0);
   __syncwarp();  // the vote orders no memory: the lanes' reads must follow lanes 0-3's acquires
   load(early);
   device::PDLWaitPrimary<true>();  // the moe grid is complete: its NVLink stores into the owners' staging are performed
   const int64_t e = __ldcg(p.ep + 1);
-  // e0 of the previous call (a replay overtook route's store): the flags compared above were stale, and what was loaded
-  // may be torn. Nothing of it is used: with early = 0 every peer's partials are loaded again below, after its flag.
-  if (!__all_sync(0xffffffffu, e0 == e)) early = 0;
   if (i == 0 && tid == 0) {
     __threadfence_system();
 #pragma unroll
