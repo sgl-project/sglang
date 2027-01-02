@@ -191,26 +191,34 @@ class HiCacheL3Cleaner:
         deleted_groups = 0
         deleted_files = 0
         bytes_deleted = 0
+        remaining_hot_dirs = set(hot_dirs)
 
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=self.unlink_workers,
             thread_name_prefix="hicache-l3-unlink",
         ) as pool:
             idx = 0
-            while idx < len(ordered) and not self._stop.is_set():
-                batch = ordered[idx : idx + self.recheck_groups]
+            while idx < len(ordered) and remaining_hot_dirs and not self._stop.is_set():
+                batch: list[_GroupInfo] = []
+                while idx < len(ordered) and len(batch) < self.recheck_groups:
+                    group = ordered[idx]
+                    idx += 1
+                    if group.base_dirs & remaining_hot_dirs:
+                        batch.append(group)
+                if not batch:
+                    break
                 paths = list(self._iter_group_paths(batch))
                 for removed, removed_bytes in pool.map(_safe_unlink, paths):
                     if removed:
                         deleted_files += 1
                         bytes_deleted += removed_bytes
                 deleted_groups += len(batch)
-                idx += len(batch)
 
-                if all(
-                    self._disk_usage_pct(path) < self.low_watermark for path in hot_dirs
-                ):
-                    break
+                remaining_hot_dirs = {
+                    path
+                    for path in remaining_hot_dirs
+                    if self._disk_usage_pct(path) >= self.low_watermark
+                }
 
         final_pcts = {path: self._disk_usage_pct(path) for path in self.storage_dirs}
         logger.info(

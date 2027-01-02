@@ -186,6 +186,124 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         cleaner.start()
         self.assertIsNone(cleaner._thread)
 
+    def _find_key_for_disk(self, disk_idx: int, prefix: str) -> str:
+        target_dir = self.base_dirs[disk_idx]
+        for i in range(1000):
+            key = f"{prefix}-{i}_model_0_1"
+            if self.file_manager.get_file_path(key).startswith(target_dir + os.sep):
+                return key
+        self.fail(f"Could not find key routing to disk {disk_idx}")
+
+    def _find_cross_disk_keys(self, prefix: str) -> list[str]:
+        for i in range(1000):
+            keys = [f"{prefix}-{i}_model_{rank}_2" for rank in range(2)]
+            dirs = {
+                next(
+                    d
+                    for d in self.base_dirs
+                    if self.file_manager.get_file_path(k).startswith(d + os.sep)
+                )
+                for k in keys
+            }
+            if len(dirs) == 2:
+                return keys
+        self.fail("Could not find a 2-rank group spanning both disks")
+
+    def test_tick_stops_evicting_cooled_disk_while_other_disk_remains_hot(self):
+        """BUG REGRESSION. Once one disk drops below low_watermark, subsequent
+        batches must not keep evicting groups located solely on that cooled disk
+        while another disk is still hot."""
+        d0_old = self._write_key(self._find_key_for_disk(0, "d0-old"), mtime=100.0)
+        d0_keep_1 = self._write_key(self._find_key_for_disk(0, "d0-keep1"), mtime=200.0)
+        d0_keep_2 = self._write_key(self._find_key_for_disk(0, "d0-keep2"), mtime=250.0)
+        d1_old = self._write_key(self._find_key_for_disk(1, "d1-old"), mtime=300.0)
+        d1_keep = self._write_key(self._find_key_for_disk(1, "d1-keep"), mtime=400.0)
+
+        cleaner = HiCacheL3Cleaner(
+            self.base_dirs,
+            tp_rank=0,
+            high_watermark=80.0,
+            low_watermark=70.0,
+            recheck_groups=1,
+            unlink_workers=1,
+        )
+
+        def fake_usage(path: str) -> float:
+            if path == self.base_dirs[0]:
+                return 85.0 if os.path.exists(d0_old) else 65.0
+            return 90.0 if os.path.exists(d1_old) else 65.0
+
+        cleaner._disk_usage_pct = fake_usage
+        self.assertTrue(cleaner._tick())
+
+        self.assertFalse(os.path.exists(d0_old))
+        self.assertTrue(os.path.exists(d0_keep_1))
+        self.assertTrue(os.path.exists(d0_keep_2))
+        self.assertFalse(os.path.exists(d1_old))
+        self.assertTrue(os.path.exists(d1_keep))
+
+    def test_tick_evicts_cross_disk_group_atomically_when_one_disk_still_hot(self):
+        """A group spanning a cooled disk and a still-hot disk is still evicted
+        atomically across all shards, while groups solely on the cooled disk stay."""
+        d0_old = self._write_key(self._find_key_for_disk(0, "d0-old"), mtime=100.0)
+        d0_only_keep = self._write_key(
+            self._find_key_for_disk(0, "d0-only-keep"), mtime=150.0
+        )
+        span_paths = [
+            self._write_key(k, mtime=200.0) for k in self._find_cross_disk_keys("span")
+        ]
+        d1_keep = self._write_key(self._find_key_for_disk(1, "d1-keep"), mtime=300.0)
+
+        cleaner = HiCacheL3Cleaner(
+            self.base_dirs,
+            tp_rank=0,
+            high_watermark=80.0,
+            low_watermark=70.0,
+            recheck_groups=1,
+            unlink_workers=1,
+        )
+
+        def fake_usage(path: str) -> float:
+            if path == self.base_dirs[0]:
+                return 85.0 if os.path.exists(d0_old) else 65.0
+            return 90.0 if any(os.path.exists(p) for p in span_paths) else 65.0
+
+        cleaner._disk_usage_pct = fake_usage
+        self.assertTrue(cleaner._tick())
+
+        self.assertFalse(os.path.exists(d0_old))
+        self.assertTrue(os.path.exists(d0_only_keep))
+        self.assertFalse(any(os.path.exists(p) for p in span_paths))
+        self.assertTrue(os.path.exists(d1_keep))
+
+    def test_tick_preserves_cooled_disk_when_other_hot_disk_has_no_cache_files(self):
+        """A hot disk with no reclaimable cache files must not drain a cooled disk."""
+        d0_old = self._write_key(self._find_key_for_disk(0, "d0-old"), mtime=100.0)
+        d0_keep_1 = self._write_key(self._find_key_for_disk(0, "d0-keep1"), mtime=200.0)
+        d0_keep_2 = self._write_key(self._find_key_for_disk(0, "d0-keep2"), mtime=300.0)
+
+        cleaner = HiCacheL3Cleaner(
+            self.base_dirs,
+            tp_rank=0,
+            high_watermark=80.0,
+            low_watermark=70.0,
+            recheck_groups=1,
+            unlink_workers=1,
+        )
+
+        def fake_usage(path: str) -> float:
+            if path == self.base_dirs[0]:
+                return 85.0 if os.path.exists(d0_old) else 65.0
+            # disk1 stays hot (e.g., filled by non-cache files).
+            return 90.0
+
+        cleaner._disk_usage_pct = fake_usage
+        self.assertTrue(cleaner._tick())
+
+        self.assertFalse(os.path.exists(d0_old))
+        self.assertTrue(os.path.exists(d0_keep_1))
+        self.assertTrue(os.path.exists(d0_keep_2))
+
 
 class TestNixlPluginSelection(CustomTestCase):
     _PLUGIN_ENV = "SGLANG_HICACHE_NIXL_BACKEND_PLUGIN"
