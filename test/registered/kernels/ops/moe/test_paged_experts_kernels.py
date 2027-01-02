@@ -1229,6 +1229,18 @@ class TestPrecopyCaptured(CustomTestCase):
         layers[0].read.mix(torch.zeros(2, 4 * E, dtype=torch.bfloat16, device="cuda"))
         self.assertIsNone(links[0].streams)
 
+    def test_a_hyper_connection_link_skips_missing_stream_handoff(self):
+        """Omitting the FFN read handoff in a captured step skips HC pre-copy instead of
+        planning copies from the predicting layer's MoE input."""
+        layers, links = self._chain(side_sleep=0, reads=True)
+        for l in layers:
+            l.read = None
+        self.assertEqual(self._capture_and_run(layers, rows=1), 0)
+        self.assertEqual(
+            torch.stack([p.counts for p in links]).sum(0).tolist(), [0, 0, 0, 0]
+        )
+        self.assertEqual(links[0].keep, [])
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "hyper-connection kernels need CUDA")
 class TestPredictMix(CustomTestCase):

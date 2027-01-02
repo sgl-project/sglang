@@ -43,8 +43,10 @@ logger = logging.getLogger(__name__)
 
 # Measured on an RTX 5070 Ti (70 SMs): softmax margin 0, at most 3 copies per layer. A copy at 32
 # blocks (about half the SMs) overlaps a Marlin layer's compute at -1.6 % of its bandwidth; 256
-# blocks slow the layer 1.7-2x.
+# blocks slow the layer 1.7-2x. Hyper-connection links also run the next layer's stream mix on the
+# side stream, which stops paying above 25 % residency once warm experts cover most hits (#59402).
 MARGIN, MAX_COPIES, MAX_BLOCKS = 0.0, 3, 32
+MAX_HC_RESIDENT_RATIO = 0.25
 
 
 def copy_blocks(core_count: int) -> int:
@@ -121,9 +123,11 @@ class Precopy:
         from sglang.kernels.ops.moe.paged_experts import paged_experts_precopy_plan
 
         streams, self.streams = self.streams, None
-        if self.target_mix is not None and hidden_states.shape[0] > self.max_rows:
-            # Several rows (speculative verify) share one prediction from row 0, and the extra
-            # mix did not pay for itself there: no pre-copy for these batches.
+        if self.target_mix is not None and (
+            streams is None or hidden_states.shape[0] > self.max_rows
+        ):
+            # Several rows (speculative verify) share one prediction from row 0, and
+            # an unhanded hyper-connection read has no stream mix to route from.
             return
         r = self.residency
         dev = torch.get_device_module(self.weight.device)
@@ -292,6 +296,12 @@ def install(model) -> int:
             why = "no slot beyond the routed ones"
         if why is None and nxt_method.num_resident >= experts:
             why = "every expert resident"
+        if (
+            why is None
+            and mixed
+            and nxt_method.num_resident > int(experts * MAX_HC_RESIDENT_RATIO)
+        ):
+            why = "most experts already resident on a hyper-connection read"
         if why is not None:
             skipped[why] = skipped.get(why, 0) + 1
             continue

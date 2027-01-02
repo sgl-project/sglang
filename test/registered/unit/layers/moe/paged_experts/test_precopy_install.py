@@ -32,21 +32,23 @@ class _DummyStream:
         pass
 
 
-def _make_moe_layer(scoring="softmax", **layer_attrs):
+def _make_moe_layer(scoring="softmax", num_experts=E, num_resident=K, **layer_attrs):
     """Build a single paged MoE decoder layer stub on CPU."""
-    gpu = torch.zeros(K, H, dtype=torch.bfloat16)
+    gpu = torch.zeros(num_resident, H, dtype=torch.bfloat16)
     holder = SimpleNamespace(w=gpu)
-    store = _CpuHostStore(rows_like(holder, ["w"]), E)
+    store = _CpuHostStore(rows_like(holder, ["w"]), num_experts)
     method = PagedExpertsMoEMethod(
         base_method=None,
         expert_format=None,
-        num_experts=E,
-        num_resident=K,
+        num_experts=num_experts,
+        num_resident=num_resident,
     )
     method.device_executor = DeviceExecutor(
         base_method=None,
         store=store,
-        residency=DeviceResidency(num_experts=E, num_slots=K, device="cpu"),
+        residency=DeviceResidency(
+            num_experts=num_experts, num_slots=num_resident, device="cpu"
+        ),
         contract=None,
         routed_scaling_factor=1.0,
     )
@@ -59,7 +61,7 @@ def _make_moe_layer(scoring="softmax", **layer_attrs):
     )
     mlp = SimpleNamespace(
         experts=SimpleNamespace(quant_method=method),
-        gate=SimpleNamespace(weight=torch.zeros(E, H, dtype=torch.bfloat16)),
+        gate=SimpleNamespace(weight=torch.zeros(num_experts, H, dtype=torch.bfloat16)),
         topk=SimpleNamespace(topk_config=topk_config),
     )
     return SimpleNamespace(mlp=mlp, **layer_attrs), method
@@ -158,6 +160,88 @@ class TestPrecopyInstall(CustomTestCase):
         self.assertEqual(n, 0)
         self.assertTrue(any("scoring 'sigmoid'" in r for r in logs.output), logs.output)
         self.assertFalse(any("hyper-connection" in r for r in logs.output), logs.output)
+
+    def test_install_skips_high_residency_hyper_connection_links_only(self):
+        """HC-aware pre-copy skips targets whose resident slots exceed the HC residency
+        cutoff, while plain single-stream softmax links keep zero-order pre-copy."""
+        from sglang.srt.layers.hyperconnection import (
+            GatedResidual,
+            HyperConnectionConfig,
+        )
+
+        def _hc():
+            cfg = HyperConnectionConfig(
+                hc_count=4,
+                hidden_size=H,
+                params_dtype=torch.bfloat16,
+                hc_lowrank=8,
+                hc_per_branch_norm=True,
+            )
+            return GatedResidual(cfg)
+
+        for num_resident, hc, expected_links in (
+            (8, True, 2),
+            (9, True, 0),
+            (24, False, 2),
+        ):
+            with self.subTest(num_resident=num_resident, hc=hc):
+                del precopy.precopies[:]
+                built = []
+                for _ in range(3):
+                    attrs = {"hc_count": 4, "mlp_hyper_connection": _hc()} if hc else {}
+                    layer, method = _make_moe_layer(
+                        num_experts=32, num_resident=num_resident, **attrs
+                    )
+                    built.append((layer, method))
+                layers = [l for l, _ in built]
+                model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+                with (
+                    self._cpu_stream_patches(),
+                    self.assertLogs(precopy.logger, "INFO") as logs,
+                ):
+                    n = precopy.install(model)
+                self.assertEqual(n, expected_links)
+                if hc and expected_links == 0:
+                    self.assertTrue(
+                        any(
+                            "most experts already resident on a hyper-connection read"
+                            in r
+                            for r in logs.output
+                        ),
+                        logs.output,
+                    )
+
+    def test_launch_skips_hyper_connection_link_when_streams_missing(self):
+        """An HC link whose ``streams`` handoff did not run must not fall back to
+        planning from ``hidden_states[:1]``."""
+        from sglang.srt.layers.hyperconnection import (
+            GatedResidual,
+            HyperConnectionConfig,
+        )
+
+        _, method = _make_moe_layer()
+        cfg = HyperConnectionConfig(
+            hc_count=4,
+            hidden_size=H,
+            params_dtype=torch.bfloat16,
+            hc_lowrank=8,
+            hc_per_branch_norm=True,
+        )
+        pre = precopy.Precopy(
+            method=method,
+            weight=torch.zeros(E, H, dtype=torch.bfloat16),
+            top_k=TOP_K,
+            stream=_DummyStream(),
+            blocks=4,
+            target_mix=GatedResidual(cfg),
+            max_rows=1,
+        )
+        with patch(
+            "sglang.kernels.ops.moe.paged_experts.paged_experts_precopy_plan",
+            side_effect=AssertionError("must not plan without streams handoff"),
+        ):
+            pre.launch(torch.randn(1, H, dtype=torch.bfloat16))
+        self.assertEqual(pre.keep, [])
 
 
 if __name__ == "__main__":
