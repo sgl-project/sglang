@@ -1,4 +1,4 @@
-"""Hooks for collecting requests and synchronized steps from a real SGLang server."""
+"""Hooks for collecting requests and forward timings from a real SGLang server."""
 
 from __future__ import annotations
 
@@ -6,17 +6,22 @@ import json
 import logging
 import os
 import time
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from sglang_simulator.hook import BaseHook, install_class_hooks
 from sglang_simulator.hook.class_hook_entry import is_class_hook_matched
 
 logger = logging.getLogger(__name__)
 
+FAKE_PREFILL_CACHE_ENV = "SGLANG_SIMULATOR_COLLECTION_FAKE_PREFILL_CACHE"
 COLLECTION_OUTPUT_DIR_ENV = "SGLANG_SIMULATOR_COLLECTION_DIR"
+COLLECTION_TIMING_ENV = "SGLANG_SIMULATOR_COLLECTION_TIMING"
+SKIP_TOKEN_IDS_ENV = "SGLANG_SIMULATOR_COLLECTION_SKIP_TOKEN_IDS"
 
 
 @dataclass
@@ -41,16 +46,51 @@ class RequestRecord:
 
 
 @dataclass
+class PendingForward:
+    row: dict[str, Any]
+    start: Any
+    end: Any
+    seq_lens: Any = None
+
+
+@dataclass
 class CollectionState:
     active: bool = False
     requests: dict[str, RequestRecord] = field(default_factory=dict)
     schedule_batches: list[dict[str, Any]] = field(default_factory=list)
+    pending: deque[PendingForward] = field(default_factory=deque)
+    anchor_event: Any = None
+    anchor_time: float = 0.0
+    skip_token_ids: bool = False
+
+    def drain_ready(self) -> None:
+        # Result processing already waits for the native copy_done. A newer
+        # launch can still be in flight, so never wait for the queue tail.
+        while self.pending and self.pending[0].end.query():
+            step = self.pending[0]
+            latency = step.start.elapsed_time(step.end) / 1000.0
+            start = (
+                self.anchor_time + self.anchor_event.elapsed_time(step.start) / 1000.0
+            )
+            if step.seq_lens is not None:
+                for info, length in zip(
+                    step.row["request_infos"], step.seq_lens.tolist(), strict=True
+                ):
+                    info["prefix_indices_len"] = max(length - 1, 0)
+            step.row.update(
+                start_timestamp=start,
+                end_timestamp=start + latency,
+                iter_latency=latency,
+            )
+            self.schedule_batches.append(step.row)
+            self.pending.popleft()
 
     def start(self) -> None:
         if self.active:
             raise RuntimeError("baseline collection is already active")
         self.requests.clear()
         self.schedule_batches.clear()
+        self.skip_token_ids = os.getenv(SKIP_TOKEN_IDS_ENV) == "1"
         self.active = True
 
     def get_request(self, rid: str) -> RequestRecord:
@@ -63,6 +103,11 @@ class CollectionState:
     def stop_and_export(self) -> list[Path]:
         if not self.active:
             raise RuntimeError("baseline collection is not active")
+        self.drain_ready()
+        if self.pending:
+            raise RuntimeError(
+                "forward events still pending, retry after requests drain"
+            )
         output_dir = os.getenv(COLLECTION_OUTPUT_DIR_ENV)
         if not output_dir:
             raise RuntimeError(
@@ -97,6 +142,7 @@ class CollectionState:
             raise
 
         self.active = False
+        self.anchor_event = None
         self.requests.clear()
         self.schedule_batches.clear()
         return paths
@@ -195,8 +241,10 @@ def _record_received_requests(recv_reqs: Iterable[Any]) -> None:
             if value is not None
         )
         record.last_event_time = record.server_created_time or recv_time
-        record.input_ids = list(getattr(req, "input_ids", None) or [])
-        record.input_length = len(record.input_ids)
+        input_ids = getattr(req, "input_ids", None) or []
+        record.input_length = len(input_ids)
+        if not COLLECTION_STATE.skip_token_ids:
+            record.input_ids = list(input_ids)
 
 
 def _batch_request_lengths(batch: Any) -> list[tuple[int, int]]:
@@ -230,6 +278,82 @@ def _batch_prefill_count(batch: Any, num_reqs: int) -> int:
     ):
         return num_reqs
     return 0
+
+
+def _step_row(batch: Any, parallel: Any, *, pending_lengths: bool = False) -> dict:
+    requests = batch.reqs or ()
+    lengths = (
+        [(1, None)] * len(requests)
+        if pending_lengths
+        else _batch_request_lengths(batch)
+    )
+    infos = []
+    for req, (extend, past) in zip(requests, lengths, strict=True):
+        info = {
+            "rid": str(req.rid),
+            "extend_input_len": extend,
+            "prefix_indices_len": past,
+            "output_ids_len": len(req.output_ids),
+        }
+        # In overlap mode output_ids can lag behind the current verification.
+        # Snapshot native positions before the worker mutates request state.
+        if hasattr(req, "decode_batch_idx"):
+            info["decode_batch_idx"] = req.decode_batch_idx
+        if getattr(req, "retraction_count", 0):
+            info["retraction_count"] = req.retraction_count
+        infos.append(info)
+    row = {
+        "forward_mode": int(batch.forward_mode),
+        "prefill_count": _batch_prefill_count(batch, len(requests)),
+        "request_infos": infos,
+    }
+    if parallel.attn_dp_enabled:
+        row.update(
+            attn_dp_rank=parallel.attn_dp_rank,
+            attn_dp_size=parallel.attn_dp_size,
+        )
+    if parallel.pp_size > 1:
+        row.update(pp_rank=parallel.pp_rank, pp_size=parallel.pp_size)
+    return row
+
+
+def _timed_generation(forward: Any) -> Any:
+    """Time the outer worker, including speculative verify and draft work."""
+    import torch
+    from sglang.srt.managers.utils import is_health_check_generate_req
+    from sglang.srt.runtime_context import get_parallel
+
+    @wraps(forward)
+    def timed(batch: Any, *args: Any, **kwargs: Any) -> Any:
+        state = COLLECTION_STATE
+        if not state.active or any(
+            is_health_check_generate_req(req) for req in (batch.reqs or ())
+        ):
+            return forward(batch, *args, **kwargs)
+
+        # Here the scheduler has selected the forward stream and resolved
+        # FutureMap. Before run_batch, speculative lengths can be stale.
+        seq_lens = None
+        if batch.reqs and batch.forward_mode.is_decode() and batch.seq_lens_cpu is None:
+            seq_lens = torch.empty_like(batch.seq_lens, device="cpu", pin_memory=True)
+            seq_lens.copy_(batch.seq_lens, non_blocking=True)
+        parallel = get_parallel()
+        row = _step_row(batch, parallel, pending_lengths=seq_lens is not None)
+        if parallel.attn_dp_enabled:
+            row["step_id"] = batch.forward_iter
+        row["timing_source"] = "cuda_event_worker_forward"
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        if state.anchor_event is None:
+            state.anchor_time = time.perf_counter()
+            state.anchor_event = start
+        start.record()
+        result = forward(batch, *args, **kwargs)
+        end.record()
+        state.pending.append(PendingForward(row, start, end, seq_lens))
+        return result
+
+    return timed
 
 
 def _synchronize_device() -> None:
@@ -287,6 +411,19 @@ class TokenizerManagerCollectionHook(BaseHook):
         target._send_batch_request = send_batch
 
 
+def _allow_fake_prefill_cache(req: Any, fake_host: str) -> None:
+    # Only the handoff is fake on a dedicated P. The prompt KV itself was
+    # computed locally. Embedding overrides invalidate token-only cache keys.
+    if (
+        req.bootstrap_host == fake_host
+        and req.input_embeds is None
+        and req.positional_embed_overrides is None
+        and getattr(req, "multimodal_inputs", None) is None
+        and not getattr(req, "is_rebootstrap", False)
+    ):
+        req.skip_radix_cache_insert = False
+
+
 class SchedulerCollectionHook(BaseHook):
     HOOK_CLASS_NAME = "Scheduler"
     HOOK_MODULE_NAME = "sglang.srt.managers.scheduler"
@@ -296,10 +433,32 @@ class SchedulerCollectionHook(BaseHook):
         from sglang.srt.managers.utils import is_health_check_generate_req
         from sglang.srt.runtime_context import get_parallel
 
+        if os.getenv(FAKE_PREFILL_CACHE_ENV) == "1":
+            from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+
+            original_create = target._create_generation_req
+
+            @wraps(original_create)
+            def create_request(
+                self: Any, recv_req: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                req = original_create(self, recv_req, *args, **kwargs)
+                # Scheduler attaches image inputs only after creating the Req.
+                if (
+                    req is not None
+                    and getattr(recv_req, "mm_inputs", None) is None
+                    and self.server_args.disaggregation_mode == "prefill"
+                ):
+                    _allow_fake_prefill_cache(req, FAKE_BOOTSTRAP_HOST)
+                return req
+
+            target._create_generation_req = create_request
+
         original_input = target.process_input_requests
         original_run = target.run_batch
         original_result = target.process_batch_result
         original_profiler = target.init_profiler
+        use_events = os.getenv(COLLECTION_TIMING_ENV, "cuda-event") == "cuda-event"
 
         @wraps(original_input)
         def process_input(
@@ -320,8 +479,9 @@ class SchedulerCollectionHook(BaseHook):
                 record = COLLECTION_STATE.requests.get(str(req.rid))
                 if record is not None and record.queue_end == 0:
                     record.queue_end = scheduled_time
-                    record.input_ids = list(req.origin_input_ids)
-                    record.input_length = len(record.input_ids)
+                    record.input_length = len(req.origin_input_ids)
+                    if not COLLECTION_STATE.skip_token_ids:
+                        record.input_ids = list(req.origin_input_ids)
                     # Preserve SGLang's first-chunk counts across later chunks/retractions.
                     device = int(req.cached_tokens_device)
                     host = int(req.cached_tokens_host)
@@ -331,24 +491,25 @@ class SchedulerCollectionHook(BaseHook):
                     record.final_host_hit_len = host + storage
                     record.final_disk_hit_len = storage
 
+            if use_events:
+                # Wrap the outer worker once, after scheduler initialization.
+                # PREBUILT itself launches no kernels. Any inner idle forward
+                # is recorded by the same worker just once.
+                if not getattr(self, "_collection_worker_wrapped", False):
+                    worker = self.model_worker
+                    worker.forward_batch_generation = _timed_generation(
+                        worker.forward_batch_generation
+                    )
+                    self._collection_worker_wrapped = True
+                return original_run(self, batch, *args, **kwargs)
+
             # A mixed step's latency includes the probe: exclude the entire step.
             if any(is_health_check_generate_req(req) for req in requests):
                 return original_run(self, batch, *args, **kwargs)
 
-            lengths = _batch_request_lengths(batch)
-            row = {
-                "forward_mode": int(batch.forward_mode),
-                "prefill_count": _batch_prefill_count(batch, len(requests)),
-                "request_infos": [
-                    {
-                        "rid": str(req.rid),
-                        "extend_input_len": extend,
-                        "prefix_indices_len": past,
-                        "output_ids_len": len(req.output_ids),
-                    }
-                    for req, (extend, past) in zip(requests, lengths, strict=True)
-                ],
-            }
+            parallel = get_parallel()
+            row = _step_row(batch, parallel)
+            row["timing_source"] = "synchronized_run_batch"
 
             _synchronize_device()
             start = time.perf_counter()
@@ -356,18 +517,8 @@ class SchedulerCollectionHook(BaseHook):
             _synchronize_device()
             end = time.perf_counter()
 
-            parallel = get_parallel()
             if parallel.attn_dp_enabled:
-                row.update(
-                    step_id=batch.forward_iter,
-                    attn_dp_rank=parallel.attn_dp_rank,
-                    attn_dp_size=parallel.attn_dp_size,
-                )
-            if parallel.pp_size > 1:
-                row.update(
-                    pp_rank=parallel.pp_rank,
-                    pp_size=parallel.pp_size,
-                )
+                row["step_id"] = batch.forward_iter
 
             row.update(
                 start_timestamp=start, end_timestamp=end, iter_latency=end - start
@@ -382,6 +533,7 @@ class SchedulerCollectionHook(BaseHook):
             requests = [(req, len(req.output_ids)) for req in (batch.reqs or ())]
             result = original_result(self, batch, *args, **kwargs)
             event_time = time.time()
+            COLLECTION_STATE.drain_ready()
             for req, previous_length in requests:
                 record = COLLECTION_STATE.requests.get(str(req.rid))
                 if record is None:
@@ -393,7 +545,8 @@ class SchedulerCollectionHook(BaseHook):
                     )
                     record.last_event_time = event_time
                 if req.finished():
-                    record.output_ids = list(req.output_ids)
+                    if not COLLECTION_STATE.skip_token_ids:
+                        record.output_ids = list(req.output_ids)
                     record.completed = True
             return result
 

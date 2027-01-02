@@ -46,7 +46,7 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
     monkeypatch.setattr(pd, "_connect", socket)
     monkeypatch.setattr(pd, "_decode_endpoint", lambda: "decode")
     sender, receiver = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
-    estimator = Mock(alpha=0.0, bandwidth=1e9)
+    estimator = Mock(alpha=0.0, bandwidth=1e9, handoff=None)
     estimator.est_excursion.return_value = 0.0
     prefill = SimpleNamespace(
         connections={}, estimator=estimator, page_bytes=30 * 10**6
@@ -61,10 +61,10 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
         assert follower.poll() == KVPoll.WaitingForInput
         follower.send([0])
         assert follower.poll() == KVPoll.Success
-    with parallel.override(attn_tp_rank=0, pp_rank=0, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=0, pp_size=2):
         leader = sender(prefill, addr, 101)
         stalled = sender(prefill, addr, 102)
-    with parallel.override(attn_tp_rank=0, pp_rank=0, pp_size=1):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=0, pp_size=1):
         decode = receiver(SimpleNamespace(connections={}), addr, 101)
         decode.init(0)
         decode.send_metadata([0])

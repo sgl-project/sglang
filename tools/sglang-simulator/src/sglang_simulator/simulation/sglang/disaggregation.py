@@ -10,11 +10,12 @@ import os
 import struct
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 import zmq
+
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.manager.state import StateManager
@@ -46,7 +47,8 @@ class _PrefillLink:
     waves from other Prefills. Advance at the slower endpoint's fair share.
     """
 
-    def __init__(self, send, now):
+    def __init__(self, send, now, *, per_rank=False):
+        self.per_rank = per_rank
         self.send = send
         self.now = now
         self.rooms = OrderedDict()
@@ -81,14 +83,19 @@ class _PrefillLink:
     def advance(self, until):
         """Integrate to a monotonic timestamp, including intervening wave boundaries."""
         while self.active:
-            sending = sum(state.moving for state in self.active.values())
+            sending = Counter(
+                state.peers[b"P"] if self.per_rank else None
+                for state in self.active.values()
+                if state.moving
+            )
             ends = {}
             shares = {}
             for room, state in self.active.items():
                 if state.moving:
                     receiving = self.receiving.get(state.peers[b"D"], 0)
                     if receiving:
-                        shares[room] = max(sending, receiving)
+                        sender = state.peers[b"P"] if self.per_rank else None
+                        shares[room] = max(sending[sender], receiving)
                         ends[room] = self.now + state.waves[0].work * shares[room]
                 else:
                     ends[room] = state.data_start
@@ -158,14 +165,26 @@ def _room_timeout():
     )
 
 
+def _per_rank_bandwidth():
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.simulation.sglang.kv_transfer import resolve_transfer_config
+
+    config = resolve_transfer_config(ConfigManager.get_kv_transfer_config())
+    scope = config.get("bandwidth_scope", "instance")
+    if scope not in ("instance", "attention_rank"):
+        raise ValueError("bandwidth_scope must be 'instance' or 'attention_rank'")
+    return scope == "attention_rank"
+
+
 class _PrefillBootstrapServer(_FakeBootstrapServer):
     def __init__(self, host, port):
         from sglang.srt.utils.network import NetworkAddress
 
+        self.per_rank = _per_rank_bandwidth()
         self._listen(NetworkAddress(host, port).to_tcp(), self._serve)
 
     def _serve(self):
-        link = _PrefillLink(self._send, time.monotonic())
+        link = _PrefillLink(self._send, time.monotonic(), per_rank=self.per_rank)
         aborted = OrderedDict()
         timeout = _room_timeout()
 
@@ -274,18 +293,21 @@ class _DecodeBootstrapServer(_FakeBootstrapServer):
     """Relay Decode room handshakes and report ingress occupancy to their Prefills."""
 
     def __init__(self, endpoint):
+        self.per_rank = _per_rank_bandwidth()
         self._listen(endpoint, self._serve)
 
     def _serve(self):
         poller = zmq.Poller()
         poller.register(self.socket, zmq.POLLIN)
         sources = {}
-        moving = set()
+        moving_by_rank = {}
+        source_rank = {}
         pending_load = {}
         waiting = OrderedDict()
         timeout = _room_timeout()
 
         def update_load(key, active):
+            moving = moving_by_rank[source_rank[key[0]]]
             if active == (key in moving):
                 return
             if active:
@@ -313,10 +335,16 @@ class _DecodeBootstrapServer(_FakeBootstrapServer):
                 for socket, _ in poller.poll(100):
                     frames = socket.recv_multipart()
                     if socket == self.socket:
-                        if len(frames) != 4:
+                        if len(frames) != 5:
                             continue
-                        peer, address, op, room = frames
-                        if address not in sources:
+                        peer, address, rank, op, room = frames
+                        # The same scheduler has a different DEALER per Prefill.
+                        # Pool ingress across addresses by rank, keeping load
+                        # notifications to a given Prefill distinct per rank.
+                        if not self.per_rank:
+                            rank = None
+                        endpoint = (address, rank)
+                        if endpoint not in sources:
                             if not address.startswith(b"tcp://"):
                                 self._send(peer, room, b"failed")
                                 continue
@@ -325,9 +353,11 @@ class _DecodeBootstrapServer(_FakeBootstrapServer):
                             except (ValueError, zmq.ZMQError):
                                 self._send(peer, room, b"failed")
                                 continue
-                            sources[address] = source
+                            sources[endpoint] = source
+                            source_rank[source] = rank
+                            moving_by_rank.setdefault(rank, set())
                             poller.register(source, zmq.POLLIN)
-                        source = sources[address]
+                        source = sources[endpoint]
                         key = (source, room)
                         if op == b"abort":
                             waiting.pop(key, None)
@@ -358,9 +388,9 @@ class _DecodeBootstrapServer(_FakeBootstrapServer):
 class _RoomConnection:
     """One scheduler-owned DEALER per Prefill, optionally through its Decode relay."""
 
-    def __init__(self, address, *, decode):
+    def __init__(self, address, *, decode, rank):
         self.socket = _connect(_decode_endpoint() if decode else address)
-        self.prefix = [address.encode()] if decode else []
+        self.prefix = [address.encode(), str(rank).encode()] if decode else []
         self.pending = {}
 
     def send(self, op, room, *payload):
@@ -417,7 +447,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             if parallel.attn_tp_rank == 0 and parallel.pp_rank == 0:
                 if address not in mgr.connections:
                     mgr.connections[address] = _RoomConnection(
-                        address, decode=role == b"D"
+                        address, decode=role == b"D", rank=parallel.attn_dp_rank
                     )
                 self.connection = mgr.connections[address]
 
@@ -474,6 +504,10 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.wave_index = 0
             self.estimator = mgr.estimator
             self.page_bytes = mgr.page_bytes
+            self.peak_send_tokens = 0
+            self.handoff_at = None
+            if self.estimator is not None and self.estimator.handoff is not None:
+                self.handoff_page_size = mgr.kv_args.page_size
 
         def clear(self):
             super().clear()
@@ -488,6 +522,10 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
         def send(self, kv_indices, *args, **kwargs):
             super().send(kv_indices, *args, **kwargs)
             if self.estimator is not None and self.connection is not None:
+                if self.estimator.handoff is not None:
+                    self.peak_send_tokens = max(
+                        self.peak_send_tokens, len(kv_indices) * self.handoff_page_size
+                    )
                 nbytes = len(kv_indices) * self.page_bytes
                 work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
                     nbytes, str(self.bootstrap_room), self.wave_index
@@ -507,7 +545,24 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     return (
                         KVPoll.Bootstrapping if state == KVPoll.Transferring else state
                     )
-            return self.finish() if self.has_sent else super().poll()
+            if not self.has_sent:
+                return super().poll()
+            if (
+                self.connection is not None
+                and self.estimator is not None
+                and self.estimator.handoff is not None
+            ):
+                # The final poll starts after Prefill, even for an early prefix
+                # send. Let the existing link run concurrently with this floor.
+                now = time.monotonic()
+                if self.handoff_at is None:
+                    self.handoff_at = now + self.estimator.handoff.delay(
+                        self.peak_send_tokens
+                    )
+                if now < self.handoff_at:
+                    self.connection.poll()
+                    return KVPoll.Transferring
+            return self.finish()
 
     class Receiver(Handoff, fake_receiver):
         def poll(self):
@@ -544,10 +599,10 @@ def install_transport_hooks():
 
     blocking = Envs.simulation_mode() == "BLOCKING"
     if blocking:
+        from sglang.srt.runtime_context import get_disagg
+
         from sglang_simulator.simulation.manager import ConfigManager
         from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
-
-        from sglang.srt.runtime_context import get_disagg
 
         # Decode must skip physical metadata checks and rank discovery for
         # synthetic KV even when the request carries a real bootstrap address.
