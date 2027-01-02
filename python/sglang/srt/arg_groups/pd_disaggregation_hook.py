@@ -422,21 +422,35 @@ def handle_encoder_disaggregation(server_args: Any):
     # Validate model type for encoder disaggregation
     hf_config = model_config_of(server_args).hf_config
     model_arch = hf_config.architectures[0]
-    if cfg.encoder_transfer_backend == "auto":
+    encoder_transfer_backend = cfg.encoder_transfer_backend
+    if encoder_transfer_backend == "auto":
+        encoder_transfer_backend = resolve_encoder_transfer_backend(
+            encoder_transfer_backend, model_arch, cfg.tp_size
+        )
         declare_resolution(
             server_args,
             "_handle_encoder_disaggregation",
-            encoder_transfer_backend=resolve_encoder_transfer_backend(
-                cfg.encoder_transfer_backend, model_arch, cfg.tp_size
-            ),
+            encoder_transfer_backend=encoder_transfer_backend,
         )
         if cfg.encoder_only or cfg.language_only:
             logger.info(
                 "Encoder transfer backend auto-resolved to %s for %s at TP%d.",
-                cfg.encoder_transfer_backend,
+                encoder_transfer_backend,
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.language_only
+        and attn_dp_enabled_of(cfg)
+        and encoder_transfer_backend in ("zmq_to_scheduler", "mooncake")
+    ):
+        raise ValueError(
+            f"--language-only with --encoder-transfer-backend "
+            f"{encoder_transfer_backend} is not supported with DP attention "
+            "(--attn-dp-size > 1): the scheduler MM receiver synchronizes "
+            "across the full TP group and would deadlock. Use "
+            "--encoder-transfer-backend zmq_to_tokenizer or --dp-size instead."
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
@@ -457,13 +471,27 @@ def handle_encoder_disaggregation(server_args: Any):
         "Glm5NextForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "MuseSparkForConditionalGeneration",
+        "DeepseekV4ForCausalLM",
         *INKLING2_ARCHS,
     ]:
         raise ValueError(
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
             f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
-            f"Inkling2."
+            f"DeepSeek-V4.1, Inkling2."
+        )
+
+    if (
+        (cfg.encoder_only or cfg.language_only)
+        and model_arch == "DeepseekV4ForCausalLM"
+        and (
+            getattr(hf_config, "model_type", None) != "deepseek_v41"
+            or (getattr(hf_config, "vision_n_layers", 0) or 0) <= 0
+        )
+    ):
+        raise ValueError(
+            "DeepseekV4ForCausalLM encoder disaggregation requires a vision-enabled "
+            "DeepSeek-V4.1 model (model_type='deepseek_v41' and vision_n_layers > 0)."
         )
 
     if (

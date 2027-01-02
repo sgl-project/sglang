@@ -156,11 +156,17 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     lm_head_vp_group,
 )
 from sglang.srt.managers.mm_utils import (
+    _collect_embedding_pool_leases,
+    _record_embedding_pool_leases,
     embed_mm_inputs,
     pad_mm_tokens,
     require_vision_tower,
 )
-from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.managers.req_types import (
+    MM_PAD_SHIFT_VALUE,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -241,15 +247,20 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
     materialize_image_gpu,
     num_image_tokens,
+    prepare_image_gpu,
+    resolve_cpu_patchify,
     unpack_patches,
 )
+from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.mm_utils import (
     finalize_dp_encoder_item_pins,
     plan_dp_encoder_item_assignment,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import DP_ENCODER_RANK_KEY
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -5322,6 +5333,9 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    encoder_media_processor_config = EncoderMediaProcessorConfig(
+        preprocess_off_event_loop=True
+    )
     vision_weight_prefixes = (
         "vision.",
         "aligner.",
@@ -5329,6 +5343,17 @@ class DeepseekV4ForCausalLM(
         "image_end",
         "image_newline",
     )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if getattr(self.config, "encoder_only", False):
+            return not name.startswith(self.vision_weight_prefixes)
+        if (
+            getattr(self.config, "model_type", None) == "deepseek_v41"
+            and self.vision is None
+            and name.startswith(self.vision_weight_prefixes)
+        ):
+            return True
+        return False
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5374,13 +5399,18 @@ class DeepseekV4ForCausalLM(
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        encoder_only = bool(getattr(config, "encoder_only", False))
+        language_only = bool(getattr(config, "language_only", False))
         self.vision = None
+        self._accepts_vision_inputs = False
         if (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not should_skip_vision_tower(config)
         ):
-            if (
+            # Visual MoE routing runs on language-only servers too, so validate
+            # PP and MoE A2A support even when the local ViT is skipped.
+            if not encoder_only and (
                 get_parallel().pp_group.world_size != 1
                 or not _v41_vision_a2a_supported()
             ):
@@ -5390,19 +5420,44 @@ class DeepseekV4ForCausalLM(
                     "without CP)"
                 )
 
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
-            self.image_start = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_end = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            self._accepts_vision_inputs = True
+            if not language_only:
+                args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
+                self.image_start = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_end = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
+        self._can_receive_pooled_embeddings = (
+            language_only
+            and get_disagg().encoder_transfer_backend != "zmq_to_tokenizer"
+        )
+        self.pp_group = get_parallel().pp_group
+        self.capture_aux_hidden_states = False
+        if encoder_only:
+            if self.vision is None:
+                raise ValueError(
+                    "--encoder-only requires a vision-enabled DeepSeek-V4.1 model "
+                    "(model_type='deepseek_v41' and vision_n_layers > 0)"
+                )
+            self._cpu_patchify = resolve_cpu_patchify(get_mm().image_processor_backend)[
+                1
+            ]
+            self.model = None
+            self.lm_head = None
+            self.logits_processor = None
+            self._routed_experts_weights_of_layer = LazyValue(dict)
+            self.start_layer = 0
+            self.end_layer = 0
+            self._mhc_prewarmed_at_load = True
+            return
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        self.pp_group = get_parallel().pp_group
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
@@ -5421,7 +5476,6 @@ class DeepseekV4ForCausalLM(
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config)
-        self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
 
         self._routed_experts_weights_of_layer = LazyValue(
@@ -5445,13 +5499,19 @@ class DeepseekV4ForCausalLM(
 
     @torch.inference_mode()
     def wants_prefill_autotune(self) -> bool:
-        return getattr(self.config, "model_type", None) == "deepseek_v41"
+        return (
+            self.model is not None
+            and getattr(self.config, "model_type", None) == "deepseek_v41"
+        )
 
     def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
         """Tune resident MXFP8 linears for every M bucket up to ``num_tokens``.
         The quant method is called directly, so no TP collectives run and no
         request/KV/draft state is touched; the runner owns the autotune context."""
-        if getattr(self.config, "model_type", None) != "deepseek_v41":
+        if (
+            self.model is None
+            or getattr(self.config, "model_type", None) != "deepseek_v41"
+        ):
             return 0
         from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
 
@@ -5511,6 +5571,54 @@ class DeepseekV4ForCausalLM(
 
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
+
+    def preprocess_mm_for_encoder(
+        self,
+        mm_data,
+        modality,
+        config,
+        *,
+        use_gpu_preprocessing: bool = False,
+    ):
+        if modality != Modality.IMAGE:
+            raise ValueError("DeepSeek-V4.1 encoder mode supports image input only")
+        if not mm_data:
+            raise ValueError("DeepSeek-V4.1 encoder mode received empty image input")
+
+        from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
+
+        items = []
+        features = []
+        grid_rows = []
+        for image in mm_data:
+            if isinstance(image, dict) and "image" in image:
+                image = image["image"]
+            if use_gpu_preprocessing:
+                pixels, plan, _, _ = prepare_image_gpu(image, self.config)
+                p = plan["patch_size"]
+                h, w = plan["height"] // p, plan["width"] // p
+                feature = pixels
+                metadata = {"n_vit_h": h, "n_vit_w": w, GPU_PLAN_KEY: plan}
+            else:
+                patches, h, w, _, _ = self._cpu_patchify(image, self.config)
+                feature = patches
+                metadata = {"n_vit_h": h, "n_vit_w": w}
+            features.append(feature)
+            grid_rows.append([1, h, w])
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=feature,
+                    model_specific_data=metadata,
+                )
+            )
+        return EncoderPreprocessOutput(
+            {
+                "pixel_values": features,
+                "image_grid_thw": torch.tensor(grid_rows, dtype=torch.int64),
+            },
+            mm_items=items,
+        )
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
@@ -5614,23 +5722,38 @@ class DeepseekV4ForCausalLM(
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
-        # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
-        input_embeds, _ = embed_mm_inputs(
-            mm_inputs_list=[
-                item if item is not None else MultimodalInputs(mm_items=[])
-                for item in forward_batch.mm_inputs
-            ],
-            extend_prefix_lens=forward_batch.extend_prefix_lens_cpu,
-            extend_seq_lens=forward_batch.extend_seq_lens_cpu,
-            input_ids=input_ids.clone(),
-            input_embedding=self.get_input_embeddings(),
-            multimodal_model=self,
-            owner_rids=forward_batch.rids,
+        mm_inputs_list = [
+            item if item is not None else MultimodalInputs(mm_items=[])
+            for item in forward_batch.mm_inputs
+        ]
+        pool_leases = (
+            _collect_embedding_pool_leases(mm_inputs_list)
+            if self._can_receive_pooled_embeddings
+            else []
         )
+        try:
+            # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
+            input_embeds, _ = embed_mm_inputs(
+                mm_inputs_list=mm_inputs_list,
+                extend_prefix_lens=forward_batch.extend_prefix_lens_cpu,
+                extend_seq_lens=forward_batch.extend_seq_lens_cpu,
+                input_ids=input_ids.clone(),
+                input_embedding=self.get_input_embeddings(),
+                multimodal_model=self,
+                owner_rids=forward_batch.rids,
+            )
+        finally:
+            # Fence even on partial-batch errors where earlier async reads were queued.
+            if pool_leases:
+                _record_embedding_pool_leases(pool_leases)
         forward_batch.mm_input_embeds = input_embeds
         return input_embeds
 
     def get_input_embeddings(self) -> nn.Module:
+        if self.model is None:
+            raise AttributeError(
+                "get_input_embeddings() is not available in encoder-only mode"
+            )
         return self.model.get_input_embeddings()
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
@@ -5707,8 +5830,11 @@ class DeepseekV4ForCausalLM(
         Scheduler hash IDs stay intact for multimodal cache keys; the language
         model uses image_token_id for Engram masking and visual MoE routing.
         """
+        has_vision_inputs = getattr(self, "vision", None) is not None or getattr(
+            self, "_accepts_vision_inputs", False
+        )
         if (
-            getattr(self, "vision", None) is not None
+            has_vision_inputs
             and not forward_batch.forward_mode.is_decode()
             and not forward_batch.forward_mode.is_target_verify()
             and forward_batch.mm_inputs is not None
@@ -5717,7 +5843,7 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        if has_vision_inputs and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5737,6 +5863,8 @@ class DeepseekV4ForCausalLM(
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        if self.model is None:
+            raise RuntimeError("forward() is not supported in encoder_only mode")
         input_ids, input_embeds = self.prepare_language_model_inputs(
             input_ids, forward_batch, input_embeds
         )
@@ -5909,6 +6037,8 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if self.model is None:
+            return
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
@@ -5942,6 +6072,9 @@ class DeepseekV4ForCausalLM(
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
     def precompile_kernels_after_loading(self) -> None:
+        # Shared with DeepseekV4ForCausalLMDSpark, which has no `self.model`.
+        if getattr(self.config, "encoder_only", False):
+            return
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,
@@ -6051,6 +6184,49 @@ class DeepseekV4ForCausalLM(
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
+
+        if getattr(self.config, "encoder_only", False):
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                futures = []
+                for name, loaded_weight in weights:
+                    if not name.startswith(
+                        DeepseekV4ForCausalLM.vision_weight_prefixes
+                    ):
+                        continue
+                    try:
+                        use_async_loading = should_async_load(loaded_weight)
+                        name = remap_weight_name_to_dpsk_hf_format(
+                            name,
+                            is_nextn=False,
+                            num_hidden_layers=self.config.num_hidden_layers,
+                        )
+                        if name not in params_dict:
+                            logger.warning(f"{name} not found in params_dict.")
+                            continue
+                        param = params_dict[name]
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        maybe_executor_submit(
+                            executor=executor,
+                            futures=futures,
+                            use_async=use_async_loading,
+                            func=weight_loader,
+                            func_args=(param, loaded_weight),
+                        )
+                        loaded_params.add(name)
+                    except Exception as e:
+                        e.add_note(f"{name=} {loaded_weight.shape=}")
+                        raise
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+
+            unloaded_params = params_dict.keys() - loaded_params
+            if unloaded_params:
+                logger.warning(
+                    f"Some weights are not initialized from checkpoints: {unloaded_params}"
+                )
+            return
 
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
@@ -6452,9 +6628,17 @@ class DeepseekV4ForCausalLM(
             self._prewarm_mhc_kernels()
 
     def get_embed_and_head(self):
+        if self.model is None:
+            raise AttributeError(
+                "get_embed_and_head() is not available in encoder-only mode"
+            )
         return self.model.embed_tokens.weight, self.lm_head.weight
 
     def set_embed_and_head(self, embed, head):
+        if self.model is None:
+            raise AttributeError(
+                "set_embed_and_head() is not available in encoder-only mode"
+            )
         del self.model.embed_tokens.weight
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed

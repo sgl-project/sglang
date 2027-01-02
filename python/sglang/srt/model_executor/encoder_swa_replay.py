@@ -218,6 +218,7 @@ def _build_replay_batch(*, batch, runner, rows):
     replay.sampling_info = None
     replay.has_grammar = False
     replay.multimodal_inputs = [None] * len(reqs)
+    replay.cp_bcg_mm_replay_verified = False
     replay.engram_history = _engram_history(reqs=reqs, starts=starts, runner=runner)
     _set_execution_counts(batch=replay, scheduled=batch)
     return replay
@@ -238,9 +239,22 @@ def _engram_history(*, reqs, starts, runner):
 def _fold_batch(*, batch, runner, rows) -> FoldedExtend:
     bs = len(batch.reqs)
     device = runner.device
+    mm_inputs = batch.multimodal_inputs
+    invalidate_cp_bcg_mm = False
     replay = [0] * bs
     for i, s, e in rows:
-        replay[i] = e - s
+        r = e - s
+        replay[i] = r
+        if (
+            r
+            and batch.cp_bcg_mm_replay_verified
+            and not invalidate_cp_bcg_mm
+            and mm_inputs is not None
+            and i < len(mm_inputs)
+            and mm_inputs[i] is not None
+            and mm_inputs[i].contains_mm_input()
+        ):
+            invalidate_cp_bcg_mm = True
     ext = list(batch.extend_lens)
     pre = [p - r for p, r in zip(batch.prefix_lens, replay)]
     new_ext = [x + r for x, r in zip(ext, replay)]
@@ -273,6 +287,8 @@ def _fold_batch(*, batch, runner, rows) -> FoldedExtend:
     folded.prefix_lens = pre
     folded.extend_lens = new_ext
     folded.extend_num_tokens = fold_off
+    if invalidate_cp_bcg_mm:
+        folded.cp_bcg_mm_replay_verified = False
     if batch.extend_logprob_start_lens is not None:
         folded.extend_logprob_start_lens = [
             x + r for x, r in zip(batch.extend_logprob_start_lens, replay)

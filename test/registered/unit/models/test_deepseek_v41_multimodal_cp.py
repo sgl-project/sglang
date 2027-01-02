@@ -270,7 +270,10 @@ class TestDSV41MultimodalCP(CustomTestCase):
             extend_prefix_lens_cpu=[0],
             extend_seq_lens_cpu=[3],
         )
-        model = NS(get_input_embeddings=lambda: object())
+        model = NS(
+            _can_receive_pooled_embeddings=False,
+            get_input_embeddings=lambda: object(),
+        )
 
         def fail(**kwargs):
             kwargs["input_ids"].zero_()

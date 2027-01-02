@@ -527,6 +527,7 @@ def _local_prefill_cuda_graph_vote(
         input_embeds = local_batch.input_embeds
         replace_embeds = local_batch.replace_embeds
         prefix_lens = local_batch.prefix_lens
+        extend_seq_lens = getattr(local_batch, "extend_lens", None)
         return_logprob = local_batch.return_logprob
     elif (
         mode.is_decode()
@@ -565,6 +566,7 @@ def _local_prefill_cuda_graph_vote(
             if prefill_graph_runner.captured_mha_companion
             else None
         )
+        extend_seq_lens = None
         return_logprob = False
     else:
         return False
@@ -580,19 +582,22 @@ def _local_prefill_cuda_graph_vote(
         and not backend_vote(local_batch)
     ):
         return False
-    return prefill_graph_runner.can_replay_locally(
+    contains_mm_inputs = any(
+        mm_input is not None and mm_input.contains_mm_input()
+        for mm_input in local_batch.multimodal_inputs or ()
+    )
+    can_replay = prefill_graph_runner.can_replay_locally(
         batch_size=local_batch.batch_size(),
         num_tokens=num_tokens,
         input_embeds=input_embeds,
         replace_embeds=replace_embeds,
         prefix_lens=prefix_lens,
+        extend_seq_lens=extend_seq_lens,
         is_target_verify=mode.is_target_verify(),
         capture_hidden_mode=None,
         return_logprob=return_logprob,
-        contains_mm_inputs=any(
-            mm_input is not None and mm_input.contains_mm_input()
-            for mm_input in local_batch.multimodal_inputs or ()
-        ),
+        contains_mm_inputs=contains_mm_inputs,
+        mm_inputs=local_batch.multimodal_inputs,
         lora_ineligible=prefill_graph_runner.enable_lora,
         is_mixed=mode == ForwardMode.MIXED,
         batch_max_context_len=(
@@ -608,6 +613,13 @@ def _local_prefill_cuda_graph_vote(
         has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         and _has_bidir_prefill_reqs(local_batch),
     )
+    if (
+        mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and contains_mm_inputs
+        and getattr(prefill_graph_runner, "enable_cp_bcg_capture", False)
+    ):
+        local_batch.cp_bcg_mm_replay_verified = can_replay
+    return can_replay
 
 
 def _local_attention_pairs(local_batch: Optional[ScheduleBatch]) -> int:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -30,6 +31,39 @@ if TYPE_CHECKING:
         PrefillCudaGraphRunner,
     )
 
+logger = logging.getLogger(__name__)
+
+
+def _as_host_ints(values):
+    if isinstance(values, (list, tuple)):
+        return values
+    if isinstance(values, torch.Tensor):
+        if values.device.type != "cpu" or values.ndim != 1:
+            return None
+        return values.tolist()
+    return None
+
+
+def _chunk_overlaps_mm_span(mm_inputs, prefixes, extends) -> bool:
+    for mm_input, chunk_start, chunk_len in zip(mm_inputs, prefixes, extends):
+        if mm_input is None:
+            continue
+        chunk_len = int(chunk_len)
+        if chunk_len <= 0:
+            continue
+        chunk_start = int(chunk_start)
+        chunk_end = chunk_start + chunk_len
+        for item in mm_input.mm_items:
+            if not item.is_valid():
+                continue
+            offsets = item.offsets
+            if not offsets or any(
+                max(span_start, chunk_start) < min(span_end + 1, chunk_end)
+                for span_start, span_end in offsets
+            ):
+                return True
+    return False
+
 
 @dataclass
 class DSV4CPBCGInput(PrefillCPBCGInput):
@@ -43,6 +77,39 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
         # HIP compression metadata does not support padded CP graph replay yet.
         # The V4.1 adapter prepares embeddings on every rank and requires PP=1.
         return not get_platform().is_hip and resolving_view(server_args).pp_size == 1
+
+    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
+        # Defer multimodal chunk span checks to allows_mm_replay after size/bucket checks.
+        return True
+
+    def _reject_overlapping_mm(self) -> bool:
+        logger.info_once(
+            "DSV4 CP breakable CUDA graph falling back to eager CP prefill "
+            "for chunks overlapping multimodal spans."
+        )
+        return False
+
+    def allows_mm_replay(self, prefix_lens, extend_seq_lens, mm_inputs) -> bool:
+        if not mm_inputs:
+            return self._reject_overlapping_mm()
+        prefixes = _as_host_ints(prefix_lens)
+        extends = _as_host_ints(extend_seq_lens)
+        if (
+            prefixes is None
+            or extends is None
+            or len(mm_inputs) != len(prefixes)
+            or len(mm_inputs) != len(extends)
+        ):
+            if any(
+                mm_input is not None and mm_input.contains_mm_input()
+                for mm_input in mm_inputs
+            ):
+                return self._reject_overlapping_mm()
+            return True
+
+        if _chunk_overlaps_mm_span(mm_inputs, prefixes, extends):
+            return self._reject_overlapping_mm()
+        return True
 
     def _max_local_tokens(self, extend_seq_lens):
         size = get_parallel().attn_cp_size

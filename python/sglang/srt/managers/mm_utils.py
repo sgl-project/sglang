@@ -731,6 +731,7 @@ def _collect_embedding_pool_leases(
 ) -> List[Tuple[torch.device, Any]]:
     """Collect active EmbeddingPool leases for device-resident precomputed embeddings."""
     leases: List[Tuple[torch.device, Any]] = []
+    seen: Optional[set[Tuple[str, Optional[int], int]]] = None
     for mm_input_obj in mm_inputs_list:
         for mm_item in mm_input_obj.mm_items:
             precomputed = mm_item.precomputed_embeddings
@@ -741,7 +742,17 @@ def _collect_embedding_pool_leases(
             ):
                 lease = mm_item.get_embedding_pool_lease()
                 if lease is not None:
-                    leases.append((precomputed.device, lease))
+                    key = (
+                        precomputed.device.type,
+                        precomputed.device.index,
+                        id(lease),
+                    )
+                    if seen is None:
+                        seen = {key}
+                        leases.append((precomputed.device, lease))
+                    elif key not in seen:
+                        seen.add(key)
+                        leases.append((precomputed.device, lease))
     return leases
 
 

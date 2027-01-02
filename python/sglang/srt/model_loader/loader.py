@@ -449,16 +449,38 @@ def _skipped_vision_weight_prefixes(
     model_config: ModelConfig,
     state_dict: Dict[str, torch.Tensor],
 ) -> tuple[str, ...]:
+    language_only = bool(getattr(model_config.hf_config, "language_only", False))
     prefixes = getattr(type(model), "vision_weight_prefixes", None)
     if prefixes is None:
         prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
     if (
         not prefixes
-        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or not (model_config.is_lm_only or language_only or is_pure_pd_decode())
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()
     return prefixes
+
+
+def _sharded_weight_skip_predicate(
+    model: nn.Module,
+    model_config: ModelConfig,
+    state_dict: Dict[str, torch.Tensor],
+) -> Optional[Callable[[str], bool]]:
+    if bool(getattr(model_config.hf_config, "encoder_only", False)):
+        prefixes = getattr(type(model), "vision_weight_prefixes", None)
+        if (
+            prefixes
+            and state_dict
+            and all(key.startswith(prefixes) for key in state_dict)
+        ):
+            return lambda key: not key.startswith(prefixes)
+    skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+        model, model_config, state_dict
+    )
+    if skipped_vision_prefixes:
+        return lambda key: key.startswith(skipped_vision_prefixes)
+    return None
 
 
 def post_load_weights(model: nn.Module) -> None:
@@ -871,13 +893,16 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _weight_name_filter(self, source: Source) -> Optional[Callable[[str], bool]]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
-            return files
+            return None
+        return source.is_unused_weight
+
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
-            is_unused_weight=source.is_unused_weight,
+            is_unused_weight=self._weight_name_filter(source),
         )
 
     def _get_weights_iterator(
@@ -955,10 +980,14 @@ class DefaultModelLoader(BaseModelLoader):
                     known_tensor_names=read_safetensors_tensor_names(hf_weights_files),
                 )
         elif use_safetensors:
+            weight_name_filter = self._weight_name_filter(source)
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
             if configured_prefetch is None:
-                configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
+                configured_prefetch = should_auto_prefetch_checkpoints(
+                    hf_weights_files,
+                    is_unused_weight=weight_name_filter,
+                )
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
@@ -1004,6 +1033,7 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    is_unused_weight=weight_name_filter,
                 )
                 if row_fp8_precision in ("fp8", "nvfp4"):
                     weights_iterator = expand_row_scale_weights(
@@ -1033,6 +1063,7 @@ class DefaultModelLoader(BaseModelLoader):
                         if weight_loader_drop_cache_after_load
                         else None
                     ),
+                    is_unused_weight=weight_name_filter,
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
@@ -1045,6 +1076,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    is_unused_weight=weight_name_filter,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -1058,6 +1090,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    is_unused_weight=weight_name_filter,
                 )
 
         else:
@@ -2097,15 +2130,11 @@ class ShardedStateLoader(BaseModelLoader):
                 f"pre-sharded checkpoints are currently supported!"
             )
         state_dict = self._filter_subtensors(model.state_dict())
-        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
-            model, model_config, state_dict
-        )
+        skip_weight = _sharded_weight_skip_predicate(model, model_config, state_dict)
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
-                    if skipped_vision_prefixes and key.startswith(
-                        skipped_vision_prefixes
-                    ):
+                    if skip_weight is not None and skip_weight(key):
                         continue
                     tensor = f.get_tensor(key)
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
@@ -4058,11 +4087,9 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
-        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
-            model, model_config, state_dict
-        )
+        skip_weight = _sharded_weight_skip_predicate(model, model_config, state_dict)
         for key, tensor in weights_iterator:
-            if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
+            if skip_weight is not None and skip_weight(key):
                 continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a

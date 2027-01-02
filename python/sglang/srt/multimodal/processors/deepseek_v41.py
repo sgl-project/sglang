@@ -1,8 +1,6 @@
 """DeepSeek-V4.1 image preprocessing, preserving raw token IDs for Engram."""
 
 import asyncio
-import logging
-from functools import partial
 from typing import Optional
 
 import msgspec
@@ -26,8 +24,8 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     num_image_tokens,
     patchify_image,
-    patchify_image_rust,
     prepare_image_gpu,
+    resolve_cpu_patchify,
     unpack_patches,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -44,9 +42,6 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm, get_serving
-from sglang.srt.rust_extensions import load_rust_extension
-
-logger = logging.getLogger(__name__)
 
 
 def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
@@ -125,20 +120,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         elif backend == "auto":
             # Resolved before super().__init__(), which fingerprints the backend;
             # a load failure falls back to PIL, later image errors do not.
-            try:
-                extension = load_rust_extension(
-                    "sglang.srt.rust_extensions._multimodal"
-                )
-                resize_patchify = extension.dsv41.resize_patchify
-            except (ImportError, OSError, RuntimeError, AttributeError) as error:
-                logger.warning(
-                    "V4.1 Rust image processor unavailable; using PIL: %s", error
-                )
-            else:
-                self.preprocess_backend = "rust"
-                self.cpu_patchify = partial(
-                    patchify_image_rust, resize_patchify=resize_patchify
-                )
+            self.preprocess_backend, self.cpu_patchify = resolve_cpu_patchify(backend)
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
         self.mm_tokens = MultimodalSpecialTokens(
@@ -368,5 +350,155 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.image_token_id,
+        )
+
+    @staticmethod
+    def _parse_image_grids(img_grid_thw) -> list[tuple[int, int]]:
+        if img_grid_thw is None:
+            return []
+        if not isinstance(img_grid_thw, torch.Tensor):
+            raise ValueError(
+                f"Unsupported DeepSeek-V4.1 img_grid_thw type: "
+                f"{type(img_grid_thw).__name__}"
+            )
+        if (
+            img_grid_thw.dtype == torch.bool
+            or img_grid_thw.is_floating_point()
+            or img_grid_thw.is_complex()
+        ):
+            raise ValueError(
+                f"Invalid DeepSeek-V4.1 img_grid_thw dtype: {img_grid_thw.dtype}"
+            )
+        if img_grid_thw.ndim not in (1, 2):
+            raise ValueError(
+                f"Invalid DeepSeek-V4.1 img_grid_thw shape: {tuple(img_grid_thw.shape)}"
+            )
+        if img_grid_thw.numel() == 0:
+            if img_grid_thw.ndim == 2 and img_grid_thw.shape[1] != 3:
+                raise ValueError(
+                    f"Invalid DeepSeek-V4.1 img_grid_thw shape: {tuple(img_grid_thw.shape)}"
+                )
+            return []
+        rows = img_grid_thw.unsqueeze(0) if img_grid_thw.ndim == 1 else img_grid_thw
+        if rows.shape[1] != 3:
+            raise ValueError(
+                f"Invalid DeepSeek-V4.1 img_grid_thw shape: {tuple(img_grid_thw.shape)}"
+            )
+
+        grids: list[tuple[int, int]] = []
+        for t_dim, h, w in rows.tolist():
+            if t_dim != 1:
+                raise ValueError(
+                    f"DeepSeek-V4.1 expects image grid t=1, got {[t_dim, h, w]!r}"
+                )
+            if h <= 0 or w <= 0:
+                raise ValueError(
+                    f"Invalid DeepSeek-V4.1 image grid dimensions: {[t_dim, h, w]!r}"
+                )
+            grids.append((int(h), int(w)))
+        return grids
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        for key, label in (
+            ("video_grid_thw", "video"),
+            ("audio_feature_lens", "audio"),
+        ):
+            meta = kwargs.get(key)
+            if meta is not None and (
+                meta.numel() > 0 if isinstance(meta, torch.Tensor) else len(meta) > 0
+            ):
+                raise ValueError(f"DeepSeek-V4.1 does not support {label} inputs")
+        for modality in embeddings:
+            if modality != Modality.IMAGE:
+                raise ValueError(
+                    f"DeepSeek-V4.1 does not support {modality.name.lower()} inputs"
+                )
+
+        if isinstance(prompt, str):
+            ids = self._processor.encode(prompt)
+        elif isinstance(prompt, torch.Tensor):
+            ids = prompt.flatten().tolist()
+        else:
+            ids = list(prompt)
+
+        grids = self._parse_image_grids(kwargs.get("img_grid_thw"))
+        image_embeddings = embeddings.get(Modality.IMAGE)
+        num_placeholders = ids.count(self.image_token_id)
+
+        if not grids:
+            if num_placeholders != 0:
+                raise ValueError(
+                    f"Prompt has {num_placeholders} image placeholders "
+                    "but no img_grid_thw metadata was provided"
+                )
+            if image_embeddings is not None and (
+                not isinstance(image_embeddings, torch.Tensor)
+                or image_embeddings.ndim == 0
+                or image_embeddings.shape[0] != 0
+            ):
+                raise ValueError(
+                    "Received non-empty DeepSeek-V4.1 image embeddings "
+                    "without img_grid_thw metadata"
+                )
+            return MultimodalProcessorOutput(
+                input_ids=ids,
+                mm_items=[],
+                im_token_id=self.image_token_id,
+            )
+
+        if not isinstance(image_embeddings, torch.Tensor) or image_embeddings.ndim != 2:
+            raise ValueError(
+                "DeepSeek-V4.1 precomputed image embeddings must be a 2D tensor"
+            )
+        if num_placeholders != len(grids):
+            raise ValueError(
+                f"Prompt has {num_placeholders} image placeholders "
+                f"but {len(grids)} image grids were provided"
+            )
+
+        r = getattr(self.hf_config, "vision_downsample_ratio", None)
+        if isinstance(r, bool) or not isinstance(r, int) or r <= 0:
+            raise ValueError(f"Invalid DeepSeek-V4.1 vision_downsample_ratio: {r!r}")
+        grid_iter = iter(grids)
+        tokens: list[int] = []
+        items: list[MultimodalDataItem] = []
+        emb_offset = 0
+        total_rows = image_embeddings.shape[0]
+        for token in ids:
+            if token != self.image_token_id:
+                tokens.append(token)
+                continue
+            h, w = next(grid_iter)
+            count = num_image_tokens((h + r - 1) // r, (w + r - 1) // r)
+            if emb_offset + count > total_rows:
+                raise ValueError(
+                    "Precomputed DeepSeek-V4.1 image embeddings are shorter than "
+                    f"required by img_grid_thw (need at least {emb_offset + count} "
+                    f"rows, got {total_rows})"
+                )
+            start = len(tokens)
+            tokens.extend([self.image_token_id] * count)
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(start, start + count - 1)],
+                    precomputed_embeddings=image_embeddings[
+                        emb_offset : emb_offset + count
+                    ],
+                    model_specific_data={"n_vit_h": h, "n_vit_w": w},
+                )
+            )
+            emb_offset += count
+
+        if emb_offset != total_rows:
+            raise ValueError(
+                "Precomputed DeepSeek-V4.1 image embeddings length mismatch: "
+                f"consumed {emb_offset} rows from img_grid_thw, got {total_rows}"
+            )
+
+        return MultimodalProcessorOutput(
+            input_ids=tokens,
+            mm_items=items,
             im_token_id=self.image_token_id,
         )

@@ -125,6 +125,9 @@ class PrefillCPBCGInput:
             )
 
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
+        return not contains_mm_inputs
+
+    def allows_mm_replay(self, prefix_lens, extend_seq_lens, mm_inputs) -> bool:
         return True
 
     def model_positions(self, forward_batch):
