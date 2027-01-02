@@ -13,6 +13,7 @@ use crate::{DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSee
 
 /// One request's parse: its options, and a parser per streamed choice.
 pub(super) struct DeepSeekParsing {
+    require_reasoning: bool,
     options: DeepSeekOutputOptions,
     parsers: HashMap<u64, DeepSeekOutputParser>,
 }
@@ -30,7 +31,7 @@ pub(super) fn parsing(
     let Some(output) = model.deepseek_output(reasoning_parser, tool_call_parser)? else {
         return Ok(None);
     };
-    let defaults = settings
+    let defaults: HashMap<_, _> = settings
         .default_chat_template_kwargs
         .clone()
         .unwrap_or_default()
@@ -45,12 +46,20 @@ pub(super) fn parsing(
         )
         .map_err(|_| Unsupported("invalid_request"))?;
     Ok(Some(DeepSeekParsing {
+        require_reasoning: model
+            .request_thinking(reasoning_parser, request, &defaults)
+            .unwrap_or(false),
         options,
         parsers: HashMap::new(),
     }))
 }
 
 impl DeepSeekParsing {
+    /// The engine's `require_reasoning`, from the setting the prompt renders.
+    pub(super) fn require_reasoning(&self) -> bool {
+        self.require_reasoning
+    }
+
     /// One choice's whole output as `(reasoning, content, tool calls)`.
     pub(super) fn unary(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
         let finish = item
