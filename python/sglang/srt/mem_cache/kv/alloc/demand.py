@@ -273,6 +273,7 @@ def decode_window_cap(
     eviction_interval: int,
     checkpoint_interval: int = 0,
     decode_retire_lag: int = 0,
+    committed: int = 1,
     headroom: int = 0,
     shares_prefixes: bool = False,
     reprefill_tail_tokens: int = 0,
@@ -282,6 +283,7 @@ def decode_window_cap(
         window <= 0
         or page_size < 1
         or decode_retire_lag < 0
+        or committed < 1
         or eviction_interval < 1
         or checkpoint_interval < 0
         or headroom < 0
@@ -289,10 +291,11 @@ def decode_window_cap(
     ):
         raise ValueError(
             f"window {window}, page size {page_size}, retirement lag "
-            f"{decode_retire_lag}, interval {eviction_interval}, "
+            f"{decode_retire_lag}, committed {committed}, interval {eviction_interval}, "
             f"checkpoint interval {checkpoint_interval}, headroom {headroom} "
             f"and reprefill tail {reprefill_tail_tokens}"
         )
+    # check_decode_mem runs before retirement and still counts the last step's committed rows.
     own = WindowRetirement(
         prefill_retire_lag=0,
         decode_retire_lag=decode_retire_lag,
@@ -301,7 +304,7 @@ def decode_window_cap(
     ).kept_bound(
         window,
         page_size,
-        ahead=decode_retire_lag,
+        ahead=decode_retire_lag + committed,
         checkpoint_interval=checkpoint_interval,
         reprefill_tail_tokens=reprefill_tail_tokens,
     )
@@ -333,6 +336,7 @@ def decode_window_peak_tokens(
     eviction_interval: int,
     checkpoint_interval: int = 0,
     decode_retire_lag: int = 0,
+    committed: int = 1,
     headroom: int = 0,
     shares_prefixes: bool = False,
     reprefill_tail_tokens: int = 0,
@@ -367,6 +371,7 @@ def decode_window_peak_tokens(
         eviction_interval=eviction_interval,
         checkpoint_interval=checkpoint_interval,
         decode_retire_lag=decode_retire_lag,
+        committed=committed,
         headroom=headroom,
         shares_prefixes=shares_prefixes,
         reprefill_tail_tokens=reprefill_tail_tokens,

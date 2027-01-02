@@ -1705,7 +1705,7 @@ class TestPreallocRequired(CustomTestCase):
 def _swa_ctx(stack, shares=False, algo="EAGLE", draft=4):
     from sglang.srt.runtime_context import get_context
 
-    steps = 3 if algo == "EAGLE" else (1 if algo else None)
+    steps = max(draft - 1, 1) if algo == "EAGLE" else (1 if algo else None)
     kw = dict(disaggregation_mode="decode", page_size=64, max_running_requests=4)
     kw.update(disable_radix_cache=not shares, disaggregation_decode_extra_slots=0)
     kw.update(disaggregation_decode_enable_radix_cache=shares)
@@ -1773,14 +1773,8 @@ def _swa_env():
         )
         tree.window_checkpoint_interval = lambda: ckpt
         tree.window_reprefill_tail_tokens = lambda _=None: rep
-        pa = DecodePreallocator(
-            rp,
-            alloc,
-            reserved,
-            bind_window_tails=True,
-            tree_cache=tree,
-            full_counters=True,
-        )
+        kw = dict(bind_window_tails=True, tree_cache=tree, full_counters=True)
+        pa = DecodePreallocator(rp, alloc, reserved, **kw)
         sched = NS(
             running_batch=NS(reqs=list(running)), waiting_queue=[], last_batch=None
         )
@@ -1827,18 +1821,49 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
         from sglang.srt.mem_cache.kv_cache_configurator import compute_swa_request_cap
         from sglang.srt.utils.common import ceil_align
 
+        NS = SimpleNamespace
         req, queue, admit, _, status_cls, nop = _swa_env()
-        for algo, dr, win in ((None, 0, 128), ("EAGLE", 4, 128), ("DFLASH", 16, 8192)):
+        cases = (
+            (None, 0, 128),
+            (None, 0, 4095),
+            ("EAGLE", 4, 128),
+            ("EAGLE", 8, 4079),
+            ("DFLASH", 16, 8192),
+        )
+        for algo, dr, win in cases:
             with ExitStack() as s:
                 _swa_ctx(s, algo=algo, draft=dr)
-                ret = kvd.window_retirement(shares_prefixes=False)
-                ck = dict(eviction_interval=ret.eviction_interval)
+                ret, stp = kvd.window_retirement(shares_prefixes=False), dr or 1
+                ck = dict(eviction_interval=ret.eviction_interval, committed=stp)
                 ck.update(decode_retire_lag=ret.decode_retire_lag)
                 ck["headroom"] = asz.get_spec_decode_headroom(64)
                 sk = dict(max_running_requests=4, page_size=64, window=win)
-                sk["attn_dp_size"] = 4
-                c1 = compute_swa_request_cap(**sk)
-                assert kvd.decode_window_cap(win, 64, **ck) <= ceil_align(c1, 64)
+                c1 = compute_swa_request_cap(attn_dp_size=4, **sk)
+                cap = kvd.decode_window_cap(win, 64, **ck)
+                assert cap <= ceil_align(c1, 64)
+                if win in (4095, 4079):
+                    kv, p0, cnt, inf = ReqKvInfo(req_pool_idx=0), 2 * win + 64, 0, 0
+                    kv.set_row_len(p0)
+                    sr, cur = NS(seqlen=p0 + 1, kv=kv), p0 - win
+                    rkw = dict(window=win, page_size=64, shares_prefixes=False)
+                    for i in range(384 // stp):
+                        _, (tgt,), _ = asz.decode_alloc_targets([sr], page_size=64)
+                        cnt = max(cnt, ceil_align(tgt, 64) - cur)
+                        if i and sr.seqlen - 1 - win >= cur + 128:
+                            cur = kvd.window_retire_to(cur, sr.seqlen - 1, **rkw)
+                        kv.allocate_spec_decode(tgt) if dr else kv.allocate_decode(1)
+                        if dr and inf:
+                            kv.commit_decode(inf)
+                        sr.seqlen, inf = sr.seqlen + inf, stp
+                    assert cnt == cap == 4288
+                    qt, at = queue(win_cap=2 * cap - 64, window=win, reserved=0)
+                    r0 = req("w0", prompt=win)
+                    assert admit(qt, at, r0)
+                    items = [NS(req=r0, host_staged=False)]
+                    qt.transfer_queue.queue.items = lambda: items
+                    assert not admit(qt, at, req("w1", prompt=win))
+                    at.adjust(0, 64)
+                    assert admit(qt, at, req("w1", prompt=win))
         pk = dict(window=0, page_size=64, eviction_interval=128)
         assert kvd.decode_window_peak_tokens(200, 4096, **pk) == 4296
 
@@ -1864,9 +1889,8 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
         with ExitStack() as s:
             _swa_ctx(s, shares=True)
             hit = req("hit", 512, 512, 512, 320)
-            assert queue(running=[hit], ev=192)[0].preallocator.running_credit(
-                [hit]
-            ).windows == {"swa": 0}
+            q_hit = queue(running=[hit], ev=192)[0]
+            assert q_hit.preallocator.running_credit([hit]).windows == {"swa": 0}
             qc, ac = queue(win_cap=768, window=512, reserved=0)
             cold = req("cold512", prompt=512, new=512)
             assert not admit(qc, ac, cold) and qc._check_if_req_exceed_kv_capacity(cold)
@@ -1876,31 +1900,26 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
             bg_w = qw._admission_budget(credit=cr_w, extra_reserved_reqs=0)
             assert not admit(qw, aw, req("c512", prompt=512, new=512))
             wkw = dict(allocated=0, resident=512, credit=cr_w, budget=bg_w, clip=32768)
-            assert (
-                qw.preallocator.admit_receive(req("w512", prompt=512, new=512), **wkw)
-                is status_cls.READY
+            w_res = qw.preallocator.admit_receive(
+                req("w512", prompt=512, new=512), **wkw
             )
+            assert w_res is status_cls.READY
 
         for shares, ckpt, rep in ((False, 0, 0), (True, 256, 128)):
             with ExitStack() as s:
                 _swa_ctx(s, shares=shares)
-                ec = s.enter_context
-                ec(
-                    patch.object(
-                        envs.SGLANG_SWA_EVICTION_INTERVAL, "get", return_value=16
-                    )
+                s.enter_context(envs.SGLANG_SWA_EVICTION_INTERVAL.override(16))
+                s.enter_context(
+                    patch.object(kvd, "windows_retire_by_forward", lambda: True)
                 )
-                ec(patch.object(kvd, "windows_retire_by_forward", return_value=True))
                 kv = ReqKvInfo()
                 kv.req_pool_idx, kv.kv_allocated_len, kv.kv_committed_len = 0, 64, 63
                 t0 = kvs.window_tail_len(63, 128, 64, keep_insert_boundary=shares)
                 kv.set_evicted_seqlen("swa", 63 - t0)
-                sim = SimpleNamespace(kv=kv)
-                rp = SimpleNamespace(
-                    req_to_token=torch.zeros((1, 4096), dtype=torch.int32)
-                )
+                sim = NS(kv=kv)
+                rp = NS(req_to_token=torch.zeros((1, 4096), dtype=torch.int32))
                 rkw = dict(sliding_window_size=128, page_size=64, req_to_token_pool=rp)
-                rkw["token_to_kv_pool_allocator"] = SimpleNamespace(
+                rkw["token_to_kv_pool_allocator"] = NS(
                     page_size=64, free_swa_segment=nop
                 )
                 rkw.update(supports_prefix_sharing=shares, eviction_interval=1)
@@ -1911,9 +1930,8 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
                         f = kv.kv_committed_len - 1
                         fl = ((f // ckpt) * ckpt - 128) if (ckpt and shares) else None
                         kva.retire_window_rows(sim, f, retain_floor=fl, **rkw)
-                    kv.kv_allocated_len = asz.decode_alloc_targets([sim], page_size=64)[
-                        1
-                    ][0]
+                    _, (tgt,), _ = asz.decode_alloc_targets([sim], page_size=64)
+                    kv.kv_allocated_len = tgt
                     peak = max(peak, kv.kv_allocated_len - kv.get_evicted_seqlen("swa"))
                     kv.kv_committed_len += 4
                 q, alloc = queue(win_cap=peak - 64, ckpt=ckpt, rep=rep)
@@ -1975,9 +1993,7 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
                 alloc.adjust(-64, -64)
                 r.kv.kv_allocated_len, r.kv.kv_committed_len = 64, 32
 
-            q.retracted_queue = [
-                req(f"ret{i}", prompt=32, new=8, ret=True) for i in range(4)
-            ]
+            q.retracted_queue = [req(f"ret{i}", 32, new=8, ret=True) for i in range(4)]
             with ExitStack() as rs:
                 for tgt, fn in (
                     (q, ("_decode_load", c_load)),
@@ -2006,7 +2022,7 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
                 NS(req=req("t0"), host_staged=False),
                 NS(req=req("th"), host_staged=True),
             ]
-            qm.transfer_queue = NS(queue=NS(items=lambda: its))
+            qm.transfer_queue.queue.items = lambda: its
             mha = qm._decode_load(credit=None, extra_reserved_reqs=2)
             assert (mha.in_flight, mha.active) == ((), 7)
 
@@ -2015,15 +2031,8 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
                 rw = get_req_to_token_row_width(ctx)
                 n = est(1 << 24, ctx, req_to_token_row_width=rw, pre_alloc_rows=ex)
                 assert (n + ex + 1) * rw * 4 <= ksz.DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES
-            assert (
-                est(
-                    1 << 30,
-                    1 << 30,
-                    req_to_token_row_width=(1 << 30) + 64,
-                    pre_alloc_rows=128,
-                )
-                == 1
-            )
+            ek = dict(req_to_token_row_width=(1 << 30) + 64, pre_alloc_rows=128)
+            assert est(1 << 30, 1 << 30, **ek) == 1
 
 
 class TestAsyncMetadataSenderAndStaging(CustomTestCase):

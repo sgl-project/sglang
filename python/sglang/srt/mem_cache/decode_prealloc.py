@@ -80,6 +80,7 @@ class _WindowDecodeBounds(msgspec.Struct, frozen=True):
     eviction_interval: int
     checkpoint_interval: int
     decode_retire_lag: int
+    decode_committed: int
     headroom: int
     shares_prefixes: bool
     reprefill_tail_tokens: int
@@ -243,12 +244,15 @@ class DecodePreallocator:
             if isinstance(raw_checkpoint, int) and not isinstance(raw_checkpoint, bool)
             else 0
         )
+        spec = get_spec().speculative_algorithm
+        committed = (max_speculative_num_draft_tokens() or 1) if spec else 1
         return _WindowDecodeBounds(
             retained=self.storage().retained_window_lengths(),
             page_size=page_size,
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=checkpoint_interval,
             decode_retire_lag=retirement.decode_retire_lag,
+            decode_committed=committed,
             headroom=get_spec_decode_headroom(page_size),
             shares_prefixes=shares_prefixes,
             reprefill_tail_tokens=self._window_reprefill_tail_tokens(None),
@@ -264,6 +268,7 @@ class DecodePreallocator:
             eviction_interval=bounds.eviction_interval,
             checkpoint_interval=bounds.checkpoint_interval,
             decode_retire_lag=bounds.decode_retire_lag,
+            committed=bounds.decode_committed,
             headroom=bounds.headroom,
             shares_prefixes=bounds.shares_prefixes,
             reprefill_tail_tokens=(
