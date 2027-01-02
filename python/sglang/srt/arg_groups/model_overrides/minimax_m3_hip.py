@@ -62,7 +62,9 @@ def nvfp4_overrides(cfg: Any, overrides: dict) -> dict:
     # the DSpark draft's plain Fp8Config converts its MXFP8 projections to block-FP8 like
     # the target's MiniMaxM3Nvfp4Config, instead of running Triton dot_scaled
     envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set_if_unset(True)
-    _m31_gfx950_all_reduce(cfg)
+    # INT4 at TP2 is measured for the Quark export only
+    if cfg.tp_size == 4:
+        _m31_gfx950_all_reduce(cfg)
     return overrides
 
 
@@ -138,11 +140,12 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
 
 
 def _m31_gfx950_all_reduce(cfg: Any) -> None:
-    """The quick all-reduce both M3.1 checkpoints take at TP4, where it was measured."""
-    if cfg.tp_size != 4:
+    """The M3.1 quick all-reduce at the TP sizes it was measured at. TP2 takes only the INT4
+    level; nvfp4_overrides calls this at TP4 only."""
+    if cfg.tp_size not in (2, 4):
         return
     # INT4 measured faster on the long-prefill all-reduce with GSM8K unchanged. A level
-    # already set stays: an INT8 the ROCm images export reads the same as one the user chose
+    # already set stays
     level = "ROCM_QUICK_REDUCE_QUANTIZATION"
     if envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4.get():
         if level not in os.environ:
@@ -162,6 +165,9 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
         or cfg.dtype not in ("auto", "bfloat16")
         or os.environ.get("ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", "1") == "0"
     ):
+        return
+    # the JIT build serves TP4 only, and the custom-AR size cap was measured with it
+    if cfg.tp_size != 4:
         return
     # the JIT build is faster at TP4; it matches sgl-kernel's bitwise at the level it runs,
     # which for INT4 is INT8 below SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB
