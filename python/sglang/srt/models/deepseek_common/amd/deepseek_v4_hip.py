@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.layernorm.mhc_boundary_hip import hc_boundary_supported
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -25,7 +26,9 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_attn_proj_gfx950 import (
     prepare_attn_proj_gemms,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (  # noqa: F401  deepseek_v4 reaches apply_attention_mhc through this module
+    GFX942_MHC_BOUNDARY,
     apply_attention_mhc,
+    norm_with_pending_sinkhorn,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
     WO_A_MXFP8_GROUP_SIZE,
@@ -209,7 +212,8 @@ def init_decoder_layer(layer, quant_config) -> None:
     """The ROCm state of DeepseekV4DecoderLayerBase.__init__. input_layernorm also emits the
     pre-quantized operand of the dense projections (whether wqkv_a consumes native MXFP8
     resolves on first use), and on gfx950 one launch runs hc_post, the pre-collapse and
-    the mixing stats; the kernel only supports hc_mult 4."""
+    the mixing stats; the kernel only supports hc_mult 4 and a hidden size of whole
+    64-column tiles."""
     layer.fused_rmsnorm_fp8_quant = gfx95_dense.fused_rmsnorm_fp8_quant_eligible(
         quant_config
     )
@@ -221,7 +225,9 @@ def init_decoder_layer(layer, quant_config) -> None:
     # Whether the layer can take the fused boundary; fused_boundary_this_step picks
     # the step's path. The AMD monokernel checks this at attach.
     layer.hc_boundary_fused = (
-        _is_gfx95_supported and layer.hc_pre_from_prev_sublayer and layer.hc_mult == 4
+        (_is_gfx95_supported or GFX942_MHC_BOUNDARY)
+        and layer.hc_pre_from_prev_sublayer
+        and hc_boundary_supported(layer.hc_mult, layer.hidden_size)
     )
 
 
@@ -293,6 +299,13 @@ def input_norm(
         return hidden_states, x_quant
     if layer.fused_rmsnorm_fake_quant:
         return gfx95_dense.input_norm_fake_quant(layer, hidden_states, coefficients)
+    if coefficients is not None and GFX942_MHC_BOUNDARY:
+        return (
+            norm_with_pending_sinkhorn(
+                layer.input_layernorm, hidden_states, coefficients
+            ),
+            None,
+        )
     if coefficients is not None:
         coefficients.materialize()
     return layer.input_layernorm(hidden_states), None

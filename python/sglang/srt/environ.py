@@ -1313,6 +1313,10 @@ class Envs:
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
+    # gfx942 DeepSeek-V4.1: take the fused mHC boundary (the Triton hc_post + pre-collapse +
+    # mixing-stats launch of the gfx950 route) instead of AITER's mhc_fused_post_pre, with
+    # the pending reduce + sinkhorn hosted by the next bf16 RMSNorm launch.
+    SGLANG_HIP_GFX942_MHC_BOUNDARY = EnvBool(False)
     # gfx950 DeepSeek-V4 TP MoE (no EP, no a2a), 1-16384 rows: the router gate (or the fused
     # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
     # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
