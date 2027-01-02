@@ -13,6 +13,7 @@ import random
 import subprocess
 import threading
 import time
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -659,7 +660,7 @@ def queue_timeline(
     for event_time, delta in events + [(window_end, 0)]:
         if current > 0 and event_time > prev_time and event_time >= origin:
             first = bucket_index(max(prev_time, origin))
-            for i in range(first, bucket_index(event_time) + 1):
+            for i in range(first, bisect_left(starts, event_time)):
                 peaks[i] = max(peaks[i], current)
         current += delta
         prev_time = event_time
