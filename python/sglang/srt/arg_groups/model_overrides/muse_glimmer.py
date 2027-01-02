@@ -104,12 +104,12 @@ def _kv_dtype_matches_compute(
 
 
 @_register_for("MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM")
-def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
+def _muse_glimmer_sm12x_overrides(server_args: Any, hf_config: Any) -> dict:
     platform = get_platform()
     if not platform.is_sm120:
         return {}
     cfg = resolving_view(server_args)
-    if platform.device_sm != 120:
+    if platform.device_sm not in (120, 121):
         if cfg.fp4_gemm_runner_backend == "auto":
             return {"fp4_gemm_runner_backend": "marlin"}
         return {}
@@ -169,6 +169,8 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
             ):
                 return overrides
 
-    logger.info("Use fa4 as the attention backend on SM120 for Muse Glimmer")
+    logger.info(
+        "Use fa4 as the attention backend on SM%d for Muse Glimmer", platform.device_sm
+    )
     overrides["attention_backend"] = "fa4"
     return overrides

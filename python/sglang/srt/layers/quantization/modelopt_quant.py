@@ -87,6 +87,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_spec,
+    process_model_config,
 )
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
@@ -2598,7 +2599,7 @@ def _can_use_humming_nvfp4_a16(
     platform = get_platform()
     if (
         not platform.is_sm120
-        or platform.device_sm != 120
+        or platform.device_sm not in (120, 121)
         or not layer.weight.is_cuda
         or quant_config.is_awq
         or layer.params_dtype not in (torch.float16, torch.bfloat16)
@@ -2613,6 +2614,11 @@ def _can_use_humming_nvfp4_a16(
         ctx.is_config_namespace_published("exec")
         and ctx.is_config_namespace_published("model")
         and ctx.is_config_namespace_published("parallel")
+    ):
+        return False
+    if (
+        platform.device_sm == 121
+        and process_model_config().hf_config.model_type != "muse_glimmer"
     ):
         return False
     if get_parallel().pp_size != 1:
