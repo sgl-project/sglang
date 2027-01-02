@@ -2225,9 +2225,9 @@ class TestNixlTransferLatency(CustomTestCase):
         self.assertIsNone(decode._success_times)
 
     def test_untimed_connector_keeps_its_fallback_latency(self):
-        """A connector that does not report its own latency (Mooncake) records
-        no stamp and leaves transfer_latency_s to its last-chunk fallback."""
-        self.assertFalse(MooncakeKVManager.reports_transfer_latency)
+        """A connector that does not report its own latency records no stamp
+        and leaves transfer_latency_s to its last-chunk fallback."""
+        self.assertTrue(MooncakeKVManager.reports_transfer_latency)
         sender, untimed = _make_sender(reports_transfer_latency=False)
         untimed.request_status[42] = KVPoll.WaitingForInput
         sender.init(2, aux_index=0)

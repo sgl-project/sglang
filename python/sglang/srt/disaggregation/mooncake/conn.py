@@ -291,6 +291,7 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    reports_transfer_latency = True
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mooncake_v1.BODIES
 
@@ -4010,6 +4011,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                 if staging_deferred:
                     continue
+
+                # Stamp before the decrement releases Success. A deferred chunk
+                # can finish after the last one, so the last outstanding drain
+                # is the transfer end that pop_success_time later reads.
+                if (
+                    self._staging_outstanding.get(kv_chunk.room, 0) == 1
+                    and self.check_status(kv_chunk.room) == KVPoll.Success
+                ):
+                    self.record_success_time(kv_chunk.room)
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.

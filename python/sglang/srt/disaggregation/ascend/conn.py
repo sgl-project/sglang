@@ -31,6 +31,8 @@ _DSV4_KVCACHE_STATE_TYPES = (StateType.DSV4_C128,)
 class AscendKVManager(MooncakeKVManager):
     # Reuses Mooncake's messages but has no export codec of its own yet.
     supported_versions = LEGACY_VERSIONS
+    # Mooncake now times its own transfers; Ascend keeps the last-chunk fallback.
+    reports_transfer_latency = False
 
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
         return (
