@@ -76,7 +76,7 @@ def _gemma_qkv_norm_rope(
             V,
             QW,
             SV,
-            tl.program_id(0),
+            tl.program_id(0).to(tl.int64),
             head - HQ - HK,
             cols,
             cols < D,

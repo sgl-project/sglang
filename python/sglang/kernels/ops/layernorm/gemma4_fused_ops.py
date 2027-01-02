@@ -32,7 +32,7 @@ def _gemma_rmsnorm_residual_kernel(
 
     When HAS_SCALAR is True, also multiplies by a scalar loaded from Scalar_ptr.
     """
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
 
@@ -104,7 +104,7 @@ def _gemma_dual_rmsnorm_residual_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Fused: out = (rmsnorm(rmsnorm(x1,w1) + rmsnorm(x2,w2), w3) + residual) * scalar"""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
 
@@ -147,7 +147,7 @@ def _gemma_qkv_rmsnorm_store(
     eps,
     HAS_WEIGHT: tl.constexpr,
 ):
-    off = m * stride_m + h * HEAD_DIM + cols
+    off = m.to(tl.int64) * stride_m + h * HEAD_DIM + cols
     x = tl.load(X_ptr + off, mask=mask, other=0.0).to(tl.float32)
     rrms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
     out = x * rrms
@@ -187,7 +187,7 @@ def _gemma_qkv_rmsnorm_kernel(
     larger qkv buffer produced by `qkv.split`) without requiring `.contiguous()`
     copies. V uses `weight=ones` semantics so the multiply-by-weight is omitted.
     """
-    m = tl.program_id(0)
+    m = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < HEAD_DIM
 
