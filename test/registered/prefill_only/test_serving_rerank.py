@@ -133,6 +133,34 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         self.assertTrue(adapted.is_cross_encoder_request)
         self.assertEqual(adapted.text, [["q", "d"]])
 
+    def test_cross_encoder_requires_text_in_structured_inputs(self):
+        manager = _DummyTokenizerManager()
+        manager.tokenizer = _DummyTokenizer()
+        handler = OpenAIServingRerank(manager)
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/cat.png"},
+        }
+        for request, message in (
+            (V1RerankReqInput(query=[image], documents=["d"]), "non-empty query text"),
+            (
+                V1RerankReqInput(query="q", documents=["d", [image]]),
+                "non-empty text for each document",
+            ),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                handler._convert_to_internal_request(request)
+
+        request = V1RerankReqInput(
+            query=[{"type": "text", "text": "q"}],
+            documents=[[image, {"type": "text", "text": "d"}]],
+        )
+        adapted, _ = handler._convert_to_internal_request(request)
+        self.assertEqual(adapted.text, [["q", "d"]])
+
     def test_convert_to_internal_request_cross_encoder_pairs(self):
         req = V1RerankReqInput(
             query="q",
