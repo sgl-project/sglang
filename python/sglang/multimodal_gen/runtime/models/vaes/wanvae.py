@@ -1861,6 +1861,7 @@ class AutoencoderKLWan(ParallelTiledVAE):
     """
 
     supports_decode_on_frames = True
+    supports_decode_streaming_without_return = True
 
     # No caller here; the Wan2.2-S2V overlay's _overlay/materialize.py uses it
     # to convert the official VAE file.
@@ -2281,7 +2282,9 @@ class AutoencoderKLWan(ParallelTiledVAE):
             else result_slices[0]
         )
 
-    def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
+    def decode(
+        self, z: torch.Tensor, on_frames=None, *, return_frames: bool = True
+    ) -> torch.Tensor:
         """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
         if self.use_feature_cache:
             (
@@ -2306,15 +2309,24 @@ class AutoencoderKLWan(ParallelTiledVAE):
                     with forward_context(
                         feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
                     ):
+                        stream_only = on_frames is not None and not return_frames
                         out_chunks = []
                         for i in range(iter_):
                             feat_idx.set(0)
                             first_chunk.set(i == 0)
-                            out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
+                            chunk = self.decoder(x[:, :, i : i + 1, :, :])
                             # with the causal cache these frames are final, and full
                             # height even under spatial-parallel decode
                             if on_frames is not None:
-                                on_frames(self._output_frames(out_chunks[-1]))
+                                on_frames(self._output_frames(chunk))
+                            if not stream_only:
+                                out_chunks.append(chunk)
+                            del chunk
+                        if stream_only:
+                            # The streaming encoder already owns all finalized frames.
+                            return z.new_empty(
+                                (z.shape[0], 3, 0, 0, 0), dtype=torch.float32
+                            )
                         out = (
                             torch.cat(out_chunks, 2)
                             if len(out_chunks) > 1

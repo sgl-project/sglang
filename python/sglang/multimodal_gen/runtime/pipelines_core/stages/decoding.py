@@ -60,17 +60,21 @@ from sglang.multimodal_gen.runtime.utils.torch_compile import (
 logger = init_logger(__name__)
 
 
+def _uses_parallel_decode(vae) -> bool:
+    return (
+        model_parallel_is_initialized()
+        and get_decode_parallel_world_size() > 1
+        and vae.use_parallel_decode
+    )
+
+
 def decode_parallelism_type(vae) -> StageParallelismType:
     """Every rank decodes unless CFG parallel duplicates the latents on ranks
     whose output is dropped: then only the main CFG rank does, or all of them
     when the VAE shards the decode over the ranks."""
     if not get_global_server_args().enable_cfg_parallel:
         return StageParallelismType.REPLICATED
-    if (
-        model_parallel_is_initialized()
-        and get_decode_parallel_world_size() > 1
-        and vae.use_parallel_decode
-    ):
+    if _uses_parallel_decode(vae):
         return StageParallelismType.REPLICATED
     return StageParallelismType.MAIN_RANK_ONLY
 
@@ -240,6 +244,7 @@ class DecodingStage(PipelineStage):
         *,
         vae_dtype: torch.dtype,
         on_frames=None,
+        return_frames: bool = True,
     ) -> torch.Tensor:
         """
         Decode latent representations into pixel space using VAE.
@@ -270,6 +275,7 @@ class DecodingStage(PipelineStage):
             server_args,
             vae_dtype=vae_dtype,
             on_frames=normalized_on_frames,
+            return_frames=return_frames,
         )
         # Safe in place: image is decode_raw's fresh output, with no other
         # live reference to its pre-normalization values.
@@ -354,6 +360,7 @@ class DecodingStage(PipelineStage):
         *,
         vae_dtype: torch.dtype,
         on_frames=None,
+        return_frames: bool = True,
     ) -> torch.Tensor:
         """Decode without pixel normalization, including for inter-clip conditioning."""
         latents = latents.to(get_local_torch_device())
@@ -410,6 +417,10 @@ class DecodingStage(PipelineStage):
                 streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
                 if on_frames is not None and streams_frames:
                     decode_kwargs["on_frames"] = on_frames
+                    if not return_frames and getattr(
+                        self.vae, "supports_decode_streaming_without_return", False
+                    ):
+                        decode_kwargs["return_frames"] = False
                 with temporary_module_dtype(
                     self.vae, vae_dtype, enabled=should_cast_vae
                 ) as vae:
@@ -547,8 +558,19 @@ class DecodingStage(PipelineStage):
                             server_args,
                             vae_dtype=vae_dtype,
                             on_frames=stream,
+                            # Only the output rank streams. It cannot retry a
+                            # collective decode alone if the encoder fails.
+                            return_frames=_uses_parallel_decode(vae),
                         )
                         output_file_paths = stream.finish()
+                        if (
+                            output_file_paths is None
+                            and frames.ndim >= 3
+                            and frames.shape[2] == 0
+                        ):
+                            frames = self.decode(
+                                decode_latents, server_args, vae_dtype=vae_dtype
+                            )
                 except BaseException:
                     if stream is not None:
                         stream.abort()
