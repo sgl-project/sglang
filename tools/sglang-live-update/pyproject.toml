@@ -13,3 +13,6 @@ dependencies = ["msgspec"]
 [tool.setuptools]
 packages = ["sglang_live_update"]
 package-dir = {sglang_live_update = "src"}
+
+[project.entry-points."sglang.srt.plugins"]
+live_update = "sglang_live_update.plugin:register"
