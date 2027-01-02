@@ -42,14 +42,14 @@ use super::bootstrap::{
     SNAPSHOT_FETCH_CONNECT_TIMEOUT, SNAPSHOT_FETCH_READ_TIMEOUT,
 };
 use super::discovery::{fetch_event_config_with_mode, EventConfig};
-use super::subscriber::{KvEventSubscriberRegistry, SubKind, WorkerEvent};
+use super::subscriber::{KvEventSubscriberRegistry, SnapshotStep, SubKind, WorkerEvent};
 use super::tally::{EventKind, EventTally};
 use super::tree::{HashTree, KvWorkerId, Tiers};
 use super::wire::{KvCacheEvent, KvEventBatch};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use coordinator::bootstrap_coordinator;
 use fallback::{demote_unproven_rank, fail_rank, resolve_from_origin, resolve_gap};
-use graft::{apply_snapshot, leaves_gap, still_owed};
+use graft::{apply_engine_snapshot, apply_snapshot, leaves_gap, still_owed};
 use probe::{
     spawn_splice_probe, PendingProof, ProbeTarget, SpliceVerdict, MAX_UNKNOWN_PROBES,
     SPLICE_PROOF_SWEEP_INTERVAL, SPLICE_PROOF_TIMEOUT,
@@ -702,7 +702,9 @@ impl KvEventIndex {
             .iter()
             .map(|&rank| KvWorkerId::new(worker_url.to_string(), rank))
             .collect();
-        let bootstrap_obligations = self.register_for_bootstrap(&bootstrap_ranks);
+        let mut bootstrap_obligations = self.register_for_bootstrap(&bootstrap_ranks);
+        // The other ranks' subscribers ask the engine first; see `apply_engine_snapshot`.
+        bootstrap_obligations.retain(|(r, _)| cfg.snapshot_endpoint(r.dp_rank).is_none());
         self.workers.lock().insert(
             worker_url.to_string(),
             WorkerEntry {
@@ -991,6 +993,7 @@ async fn pump_loop(
                             // any graft: a graft queued before this is undone here;
                             // one queued after fails its gates.
                             tree.clear_worker(&rank);
+                            tree.discard_loaded(&rank);
                             cursors.lock().remove(&rank);
                         }
                         if let Some(done) = done {
@@ -1165,6 +1168,18 @@ async fn pump_loop(
                 // Gauge: last value wins, no sequence/dedup. The live-worker
                 // filter above already dropped load from detached workers.
                 engine_reported_load.set(&worker.url, worker.dp_rank, load, Instant::now());
+            }
+            WorkerEvent::EngineSnapshot { worker, state } => {
+                if let SnapshotStep::Batch(batch) = &state {
+                    observe_hash_mode(&block_size_oracle, batch);
+                }
+                apply_engine_snapshot(
+                    &pump_state,
+                    &mut held,
+                    &mut awaiting_splice_proof,
+                    &worker,
+                    state,
+                );
             }
             WorkerEvent::PublisherReset { worker } => {
                 // A reset means the engine restarted with an empty cache and
@@ -1435,6 +1450,16 @@ fn apply_batch(
             );
         }
     }
+    apply_events(tree, tally, worker, batch);
+    let mut guard = cursors.lock();
+    if let Some(cursor) = guard.get_mut(worker) {
+        *cursor = seq;
+    } else {
+        guard.insert(worker.clone(), seq);
+    }
+}
+
+fn apply_events(tree: &HashTree, tally: &EventTally, worker: &KvWorkerId, batch: &KvEventBatch) {
     for event in &batch.events {
         match event {
             // The `medium` tag decides which tier a store lands on and which
@@ -1466,11 +1491,5 @@ fn apply_batch(
                 tree.clear_worker(worker);
             }
         }
-    }
-    let mut guard = cursors.lock();
-    if let Some(cursor) = guard.get_mut(worker) {
-        *cursor = seq;
-    } else {
-        guard.insert(worker.clone(), seq);
     }
 }

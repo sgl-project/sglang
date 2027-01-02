@@ -193,7 +193,19 @@ impl KvWorkerId {
     pub fn new(url: String, dp_rank: u32) -> Self {
         Self { url, dp_rank }
     }
+
+    /// The carrier under which this rank's next state is loaded. Readers never see it.
+    pub(super) fn loading(&self) -> Self {
+        Self::new(self.url.clone(), self.dp_rank | LOADING)
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.dp_rank & LOADING != 0
+    }
 }
+
+/// A bit that no real `dp_rank` reaches.
+const LOADING: u32 = 1 << 31;
 
 /// The storage tiers on which one worker holds one block — a bitset, because
 /// a backed-up block sits on device AND host at once (module docs, "Storage
@@ -905,6 +917,26 @@ impl TreeState {
         }
     }
 
+    /// `from`'s blocks become `to`'s whole state.
+    fn replace_worker(&mut self, from: &KvWorkerId, to: &KvWorkerId) {
+        let mut emptied = Vec::new();
+        for (&id, node) in &mut self.nodes {
+            let had = node.workers.remove(to).is_some();
+            if let Some(tiers) = node.workers.remove(from) {
+                node.workers.insert(to.clone(), tiers);
+            } else if had && node.workers.is_empty() && node.children.is_empty() {
+                emptied.push(id);
+            }
+        }
+        self.occupancy.remove(to);
+        if let Some(counts) = self.occupancy.remove(from) {
+            self.occupancy.insert(to.clone(), counts);
+        }
+        for id in emptied {
+            self.prune_cascade(id);
+        }
+    }
+
     /// Detach `start` and walk up, pruning every ancestor that becomes
     /// empty + childless. Iterative — chains can be long.
     fn prune_cascade(&mut self, start: NodeId) {
@@ -1100,7 +1132,11 @@ impl TreeState {
         for w in alive {
             depths.insert(w, reached);
         }
-        depths.into_iter().map(|(w, d)| (w.clone(), d)).collect()
+        depths
+            .into_iter()
+            .filter(|(w, _)| !w.is_loading())
+            .map(|(w, d)| (w.clone(), d))
+            .collect()
     }
 
     /// Count of *non-root* nodes in this shard.
@@ -1594,10 +1630,41 @@ impl HashTree {
         for shard in &self.shards {
             shard.write().clear_worker(worker);
         }
+        if worker.is_loading() {
+            return;
+        }
         self.pending.forget_worker(&worker.url);
         self.media.forget_worker(&worker.url);
         self.media_ranks
             .forget_worker(&format!("{}#{}", worker.url, worker.dp_rank));
+    }
+
+    /// Replace `worker`'s state with what was loaded under [`KvWorkerId::loading`].
+    ///
+    /// Each shard changes in one step, so a chain that both hold from its root never disappears.
+    pub(super) fn swap_loaded(&self, worker: &KvWorkerId) {
+        let loading = worker.loading();
+        let mut lora = self.lora.lock();
+        let map = lora.remove(&loading);
+        lora.remove(worker);
+        lora.extend(map.map(|map| (worker.clone(), map)));
+        let _writer = self.writer.lock();
+        for shard in &self.shards {
+            shard.write().replace_worker(&loading, worker);
+        }
+    }
+
+    pub(super) fn discard_loaded(&self, worker: &KvWorkerId) {
+        let loading = worker.loading();
+        let mut lora = self.lora.lock();
+        lora.remove(&loading);
+        let _writer = self.writer.lock();
+        for shard in &self.shards {
+            let dirty = shard.read().occupancy.contains_key(&loading);
+            if dirty {
+                shard.write().clear_worker(&loading);
+            }
+        }
     }
 
     /// Find the longest path from the root that matches a prefix of
@@ -1759,6 +1826,9 @@ impl HashTree {
         let mut total: HashMap<KvWorkerId, TierCounts> = HashMap::new();
         for shard in &self.shards {
             for (worker, counts) in &shard.read().occupancy {
+                if worker.is_loading() {
+                    continue;
+                }
                 let acc = total.entry(worker.clone()).or_default();
                 for (a, c) in acc.iter_mut().zip(counts) {
                     *a += c;
@@ -2490,6 +2560,30 @@ mod tests {
             Some(3),
             "the continuation must attach under the host-only hold, not at root",
         );
+    }
+
+    /// Readers see the old state until the swap, then the loaded one;
+    /// a chain that both hold is there all the time.
+    #[test]
+    fn swap_loaded_replaces_a_ranks_state_at_once() {
+        let tree = HashTree::new();
+        let (w, other) = (worker("http://w", 0), worker("http://o", 0));
+        let seen = |chain: &[i64]| tree.prefix_depths(None, chain).get(&w).copied();
+        tree.insert(&w, None, &[1, 2, 3]);
+        tree.insert(&other, None, &[1, 2, 3]);
+        tree.insert(&w.loading(), None, &[1, 2]);
+        tree.insert(&w.loading(), Some(2), &[4]);
+        assert_eq!((seen(&[1, 2, 3]), seen(&[1, 2, 4])), (Some(3), Some(2)));
+        assert_eq!(tree.tier_occupancy().len(), 2);
+
+        tree.swap_loaded(&w);
+        assert_eq!((seen(&[1, 2, 3]), seen(&[1, 2, 4])), (Some(2), Some(3)));
+        assert_eq!(tree.tier_occupancy(), tree.debug_recount_occupancy());
+
+        tree.insert(&w.loading(), None, &[9]);
+        tree.discard_loaded(&w);
+        assert!(!tree.debug_has_hash(9));
+        assert_eq!(seen(&[1, 2, 4]), Some(3));
     }
 
     #[test]
