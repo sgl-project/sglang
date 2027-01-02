@@ -91,7 +91,6 @@ from sglang.srt.model_executor.forward_batch_info import (
     _dp_tp_moe_skips_pad_rows,
     _model_skips_dp_pad_rows,
     compute_local_num_token_non_padded,
-    enable_num_token_non_padded,
     get_required_capture_hidden_mode,
     write_mlp_sync_counts,
 )
@@ -181,6 +180,8 @@ def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
 
 # Draft metadata glue: steps between two "draft glue" tally lines per rank
 DRAFT_GLUE_LOG_EVERY = 1000
+
+_NON_PADDED_COUNT_SLOT = frozenset({"num_token_non_padded"})
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -346,6 +347,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     private_input_ids = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
+    # Buckets omitting num_token_non_padded at capture and fill_from at replay.
+    _elided_count_buckets: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -657,6 +660,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
+        has_non_padded_count = self.buffers.num_token_non_padded is not None
         self.buffer_registry: CudaGraphBufferRegistry = build_decode_registry(
             device=self.device,
             max_bs=self.max_bs,
@@ -666,7 +670,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             enable_mamba_track=enable_mamba_track,
             is_encoder_decoder=self.is_encoder_decoder,
             encoder_len_fill_value=self.encoder_len_fill_value,
-            enable_num_token_non_padded=enable_num_token_non_padded(),
+            enable_num_token_non_padded=has_non_padded_count,
             require_gathered_buffer=self.require_gathered_buffer,
             enable_prefill_cp=self.enable_prefill_cp,
             require_mlp_tp_gather=self.require_mlp_tp_gather,
@@ -674,6 +678,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
         )
+        if has_non_padded_count:
+            with self.model_context():
+                self._elided_count_buckets = frozenset(
+                    bs for bs in self.capture_bs if not self._capture_pads_rows(bs)
+                )
         if self.dllm_input_preparation is not None:
             width = self.buffers.input_embeds.shape[-1]
             self.buffer_registry.register_slot(
@@ -908,9 +917,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return bs > 1 and bs - 1 not in buckets
 
     def _capture_pads_rows(self, bs: int) -> bool:
-        # Dropping the count saves the two padded-row fills of the ROCm MoE routing;
-        # measured on MI300X only, so every other target keeps the count.
-        if not get_platform().is_gfx942:
+        # Dropping the count saves the replay count fill and two ROCm MoE routing
+        # fills; measured on MI300X and MI355X, so other targets keep the count.
+        platform = get_platform()
+        if not (platform.is_gfx942 or platform.is_gfx95):
             return True
         # Gathered buffers, DP-local MoE shards, TBO halves and ragged verify size
         # their rows per step; only the replicated layout is decided by the bucket.
@@ -922,16 +932,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return True
         return self._bucket_can_be_padded(bs, self.capture_bs)
-
-    def _capture_num_token_non_padded(
-        self, *, bs: int, count_buffer: Optional[torch.Tensor]
-    ) -> Optional[torch.Tensor]:
-        # Maintained only under expert parallelism; None elsewhere so routing
-        # does not mask every row against a never-filled zero count.
-        if not enable_num_token_non_padded():
-            return None
-        # A bucket no replay pads: masking the padded rows would write nothing.
-        return count_buffer if self._capture_pads_rows(bs) else None
 
     def _capture_graph_size(self, *, bs: int, num_tokens: int) -> int:
         return num_tokens if self.ragged_verify_mode else bs
@@ -1387,8 +1387,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             spec_info=spec_info,
             ragged_verify_layout=capture_ragged_verify_layout,
             capture_hidden_mode=self.capture_hidden_mode,
-            num_token_non_padded=self._capture_num_token_non_padded(
-                bs=bs, count_buffer=buffers.num_token_non_padded
+            # Unpadded buckets omit the count so routing and fill_from skip it.
+            num_token_non_padded=(
+                None
+                if bs in self._elided_count_buckets
+                else buffers.num_token_non_padded
             ),
             dp_real_rows_gpu=self.dp_real_rows,
             attn_tp_sequence_sharded=attn_tp_sharded,
@@ -1940,6 +1943,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
         )
         early_staged = bool(staged_slots)
+        skip_slots = (
+            (
+                _NON_PADDED_COUNT_SLOT
+                if not early_staged
+                else staged_slots | _NON_PADDED_COUNT_SLOT
+            )
+            if bs in self._elided_count_buckets
+            else staged_slots
+        )
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1947,7 +1959,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raw_num_tokens=raw_num_token,
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=staged_slots,
+            skip_slots=skip_slots,
         )
         if self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
