@@ -16,7 +16,7 @@ kernels."""
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -159,6 +159,18 @@ def flashinfer_ar_fusion_applies(batch_size: int):
         and batch_size > 0
         and batch_size <= FUSE_ALLREDUCE_MAX_BATCH_SIZE
     )
+
+
+def attn_tp_allreduce_add_rmsnorm(
+    norm: RMSNorm,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    use_ar_fusion: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_ar_fusion:
+        return norm.forward_with_allreduce_fusion(x, residual, use_attn_tp_group=True)
+    return norm(get_parallel().attn_tp_group.all_reduce(x), residual)
 
 
 def aiter_ar_fusion_enabled_for(forward_mode: ForwardMode) -> bool:
