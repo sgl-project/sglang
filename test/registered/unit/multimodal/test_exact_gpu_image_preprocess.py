@@ -15,6 +15,9 @@ from transformers.models.glm5_next.image_processing_glm5_next import (
     Glm5NextImageProcessor,
 )
 from transformers.models.glm46v.image_processing_glm46v import Glm46VImageProcessor
+from transformers.models.paddleocr_vl.image_processing_paddleocr_vl import (
+    PaddleOCRVLImageProcessor,
+)
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
@@ -23,6 +26,7 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     ExactGpuGlm4vImageProcessor,
     ExactGpuGlm5NextImageProcessor,
     ExactGpuGlm46VImageProcessor,
+    ExactGpuPaddleOCRVLImageProcessor,
     ExactGpuQwen2VLImageProcessor,
     with_exact_gpu_image_preprocess,
 )
@@ -56,12 +60,24 @@ _CONFIGS = {
         Glm5NextImageProcessor,
         dict(min_image_tokens=16, max_image_tokens=8000),
     ),
+    # PaddleOCR-VL 1.5+: patch 14, mean/std 0.5, NaViT [N, C, patch, patch] layout.
+    "paddleocr-vl": (
+        PaddleOCRVLImageProcessor,
+        dict(
+            min_pixels=112896,
+            max_pixels=1003520,
+            temporal_patch_size=1,
+            image_mean=[0.5, 0.5, 0.5],
+            image_std=[0.5, 0.5, 0.5],
+        ),
+    ),
 }
 _EXACT_CLASSES = {
     Qwen2VLImageProcessor: ExactGpuQwen2VLImageProcessor,
     Glm4vImageProcessor: ExactGpuGlm4vImageProcessor,
     Glm46VImageProcessor: ExactGpuGlm46VImageProcessor,
     Glm5NextImageProcessor: ExactGpuGlm5NextImageProcessor,
+    PaddleOCRVLImageProcessor: ExactGpuPaddleOCRVLImageProcessor,
 }
 
 
@@ -162,9 +178,29 @@ class TestExactGpuImagePreprocess(CustomTestCase):
                         exact(batch, device="cuda", **options),
                     )
 
+    def test_decoded_cuda_tensors_equal_hf_cpu_output(self):
+        """CUDA uint8 lists without a resample override skip HF's preparation."""
+        images = [
+            torch.from_numpy(_natural_image(*size)).permute(2, 0, 1).contiguous()
+            for size in ((37, 53), (333, 777), (1080, 1920))
+        ]
+        for name, (hf_class, config) in _CONFIGS.items():
+            with self.subTest(config=name):
+                exact = _exact_image_processor(name)
+                actual = exact(
+                    [image.cuda() for image in images],
+                    device="cuda",
+                    return_tensors="pt",
+                )
+                self.assertIsNotNone(exact._exact_fast_cache)
+                self._assert_same_features(
+                    hf_class(**config)(images, device="cpu", return_tensors="pt"),
+                    actual,
+                )
+
     def test_resample_without_exact_kernel_keeps_hf_cuda_path(self):
         image = Image.fromarray(_natural_image(301, 457))
-        for name in ("qwen3.6", "glm-5.3-flash"):
+        for name in ("qwen3.6", "glm-5.3-flash", "paddleocr-vl"):
             hf_class, config = _CONFIGS[name]
             reference = hf_class(**config)
             exact = _exact_image_processor(name)
