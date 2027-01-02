@@ -10,6 +10,44 @@ import triton.language as tl
 
 
 @triton.jit
+def _encode_mxfp4_row(x, rope_value):
+    """Encode one FP32 [512] latent and BF16 [64] RoPE row into MXFP4 bytes."""
+    grouped = tl.reshape(x, (16, 32))
+    amax = tl.max(tl.abs(grouped), 1)
+    ratio = tl.where(amax > 0, amax / 6.0, 1.0)
+    bits = ratio.to(tl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) - 127 + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    # Groups needing scale <= 2^-31 flush to zero.
+    flush = (amax > 0) & (exponent < -30)
+    finite = tl.sum((tl.abs(x) < float("inf")).to(tl.int32), 0) == 512
+    bounded = tl.sum((exponent <= 30).to(tl.int32), 0) == 16
+    rope_finite = (
+        tl.sum((tl.abs(rope_value.to(tl.float32)) < float("inf")).to(tl.int32), 0) == 64
+    )
+    row_ok = finite & bounded & rope_finite
+    encoded = tl.where((amax == 0) | flush, 127, exponent + 127)
+    grouped = tl.where(flush[:, None], 0.0, grouped)
+    scale = (encoded << 23).to(tl.float32, bitcast=True)
+    normalized = tl.reshape(grouped / scale[:, None], (512,))
+    a = tl.abs(normalized)
+    # Midpoints choose the code with an even least significant bit.
+    q = tl.where(a > 0.25, 1, 0)
+    q = tl.where(a >= 0.75, 2, q)
+    q = tl.where(a > 1.25, 3, q)
+    q = tl.where(a >= 1.75, 4, q)
+    q = tl.where(a > 2.5, 5, q)
+    q = tl.where(a >= 3.5, 6, q)
+    q = tl.where(a > 5.0, 7, q)
+    q = q | ((normalized < 0).to(tl.int32) << 3)
+    pairs = tl.reshape(q, (256, 2))
+    packed = tl.sum(pairs << (tl.arange(0, 2)[None, :] * 4), 1)
+    packed = tl.where(row_ok, packed, 0)
+    encoded = tl.where(row_ok, encoded, 127)
+    rope = tl.where(row_ok, rope_value.to(tl.uint16, bitcast=True), 0)
+    return packed, encoded, rope, row_ok
+
+
+@triton.jit
 def _write_mxfp4_rows(
     X,
     R,
@@ -30,47 +68,16 @@ def _write_mxfp4_rows(
     valid = (slot > 0) & in_bounds
     cols = tl.arange(0, 512)
     x = tl.load(X + row * XS + cols * XC, valid, 0).to(tl.float32)
-    grouped = tl.reshape(x, (16, 32))
-    amax = tl.max(tl.abs(grouped), 1)
-    ratio = tl.where(amax > 0, amax / 6.0, 1.0)
-    bits = ratio.to(tl.int32, bitcast=True)
-    exponent = ((bits >> 23) & 255) - 127 + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-    # Groups needing scale <= 2^-31 flush to zero.
-    flush = (amax > 0) & (exponent < -30)
-    finite = tl.sum((tl.abs(x) < float("inf")).to(tl.int32), 0) == 512
-    bounded = tl.sum((exponent <= 30).to(tl.int32), 0) == 16
     rc = tl.arange(0, 64)
     rope_value = tl.load(R + row * RS + rc * RC, valid, 0)
-    rope_finite = (
-        tl.sum((tl.abs(rope_value.to(tl.float32)) < float("inf")).to(tl.int32), 0) == 64
-    )
-    row_ok = finite & bounded & rope_finite
+    packed, encoded, rope, row_ok = _encode_mxfp4_row(x, rope_value)
     tl.device_assert(
         (~valid) | row_ok,
         "native MXFP4 requires finite BF16 and scale exponents <= 30",
     )
-    encoded = tl.where((amax == 0) | flush, 127, exponent + 127)
-    grouped = tl.where(flush[:, None], 0.0, grouped)
-    scale = (encoded << 23).to(tl.float32, bitcast=True)
-    normalized = tl.reshape(grouped / scale[:, None], (512,))
-    a = tl.abs(normalized)
-    # Midpoints choose the code with an even least significant bit.
-    q = tl.where(a > 0.25, 1, 0)
-    q = tl.where(a >= 0.75, 2, q)
-    q = tl.where(a > 1.25, 3, q)
-    q = tl.where(a >= 1.75, 4, q)
-    q = tl.where(a > 2.5, 5, q)
-    q = tl.where(a >= 3.5, 6, q)
-    q = tl.where(a > 5.0, 7, q)
-    q = q | ((normalized < 0).to(tl.int32) << 3)
-    pairs = tl.reshape(q, (256, 2))
-    packed = tl.sum(pairs << (tl.arange(0, 2)[None, :] * 4), 1)
-    packed = tl.where(row_ok, packed, 0)
-    encoded = tl.where(row_ok, encoded, 127)
     dst = Cache + slot * 400
     tl.store(dst + tl.arange(0, 256), packed.to(tl.uint8), valid)
     tl.store(dst + 256 + tl.arange(0, 16), encoded.to(tl.uint8), valid)
-    rope = tl.where(row_ok, rope_value.to(tl.uint16, bitcast=True), 0)
     tl.store(dst + 272 + 2 * rc, (rope & 255).to(tl.uint8), valid)
     tl.store(dst + 273 + 2 * rc, (rope >> 8).to(tl.uint8), valid)
 

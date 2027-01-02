@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
+    get_model,
     get_parallel,
     get_spec,
 )
@@ -152,6 +153,14 @@ def calculate_mla_kv_cache_dim(
     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
     if not is_dsa_model:
         return kv_cache_dim
+
+    if (
+        _is_hip
+        and kv_cache_dtype == torch.uint8
+        and get_model().kv_cache_dtype == "mxfp4_ds_mla"
+    ):
+        # 256 B packed E2M1 NoPE + 16 B E8M0 scales + 128 B BF16 RoPE.
+        return 400
 
     if _is_npu:
         from sglang.srt.hardware_backend.npu.kv_capability import (

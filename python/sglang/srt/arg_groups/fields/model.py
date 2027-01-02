@@ -294,6 +294,8 @@ class Model(msgspec.Struct):
                 'recipe; "fp4_e4m3_block16" selects the DeepSeek-V4.1 block-size-16 '
                 "FP4 E2M1 recipe with E4M3 scales and no global scale (Qwen4-Exp QSA "
                 'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
+                '"mxfp4_ds_mla" selects the experimental GLM-5.3 DSA block32 recipe '
+                "on gfx950. "
                 "All require CUDA 12.8+ and PyTorch 2.8.0+. "
                 '"mxfp4" stores Ascend A5 DSA latents in groups of 32 with BF16 RoPE. '
                 '"hif8" uses ModelSlim per-tensor DSA KV on Ascend 950. '
