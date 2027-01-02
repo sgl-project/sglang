@@ -20,6 +20,8 @@ from sglang.kernels.ops.diffusion import (
     HUNYUAN_QKNORM,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
+    LLADA_IMAGE_SM120,
+    LLADA_SM90_SWIGLU,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
     MINIMAX_H3_NORM_MODULATE,
@@ -42,10 +44,14 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
+    RowParallelLinear,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
+)
+from sglang.multimodal_gen.runtime.models.dits.llada_image import (
+    LLaDAImageFeedForward,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
@@ -119,6 +125,30 @@ def _minimax_h3_swiglu_mlp():
     return site, ("fc1",), lambda site, x: site(x.reshape(-1, DIM)).view_as(x)
 
 
+def _llada_sm90_swiglu_mlp():
+    site = LLaDAImageFeedForward(DIM, quant_config=None, prefix="")
+    # DIM=64 gives int(64/3*8)=170 which is not divisible by SiluAndMul vector width 8.
+    site.w13 = MergedColumnParallelLinear(
+        DIM, [2 * DIM, 2 * DIM], bias=False, gather_output=False
+    )
+    site.w2 = RowParallelLinear(2 * DIM, DIM, bias=False, input_is_parallel=True)
+    return site, ("w13",), lambda site, x: site(x)
+
+
+def _llada_sm120_swiglu_mlp():
+    site = LLaDAImageFeedForward(DIM, quant_config=None, prefix="")
+    site.w13 = MergedColumnParallelLinear(
+        DIM, [2 * DIM, 2 * DIM], bias=False, gather_output=False
+    )
+    site.w2 = RowParallelLinear(2 * DIM, DIM, bias=False, input_is_parallel=True)
+    LLADA_IMAGE_SM120.mark(site)
+    return (
+        site,
+        ("w13",),
+        lambda site, x: site(x, sm120_lossless=LLADA_IMAGE_SM120.is_enabled(site)),
+    )
+
+
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
 _LORA_SITES = [
     pytest.param(
@@ -128,6 +158,18 @@ _LORA_SITES = [
         FUSED_LINEAR_SWIGLU,
         _minimax_h3_swiglu_mlp,
         id="linear_swiglu",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        LLADA_SM90_SWIGLU,
+        _llada_sm90_swiglu_mlp,
+        id="llada_sm90_swiglu",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        LLADA_IMAGE_SM120,
+        _llada_sm120_swiglu_mlp,
+        id="llada_sm120_swiglu",
         marks=requires_cuda,
     ),
     pytest.param(QWEN_IMAGE_ADDED_QKV, _qwen_image_added_qkv, id="qwen_added_qkv"),
