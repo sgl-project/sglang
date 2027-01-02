@@ -28,7 +28,7 @@ Set `HF_TOKEN` with access to the gated Ideogram repositories. Install `bitsandb
 
 <a id="2-prerequisites" />
 
-- NVIDIA CUDA GPU.
+- NVIDIA CUDA GPU or AMD Instinct GPU.
 - SGLang installed with diffusion dependencies.
 - `bitsandbytes>=0.46.1` and `accelerate>=1.1.0` for the NF4 checkpoint and the fal variants' shared NF4 text encoder.
 - `HF_TOKEN` with access to the Ideogram 4 gated repositories.
@@ -191,6 +191,27 @@ Ideogram 4.6 dev's DiT has **18 attention heads**: `--tp-size` must divide 18 (e
 - **8 GPUs (datacenter NVLink)**: `U2×K4` (`--num-gpus 8 --ulysses-degree 2 --kv-gather-degree 4`, also auto-factored from `--sp-degree 8`), or `T2×K4` (`--tp-size 2 --kv-gather-degree 4`).
 
 See [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism) for how 2D `Ulysses × K/V-Gather` works and when each split fits best.
+
+#### Single MI350X recipe and latency
+
+One 288 GB MI350X or MI355X keeps every component resident for the BF16 and FP8 4.6 dev checkpoints. Verified on MI350X with SGLang installed from source in a ROCm 10 image (the quick-start `uv pip` command targets CUDA); MI355X runs the same gfx950 paths but is unverified. Select **MI350X** or **MI355X** in the picker above, or:
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --component-residency all=resident \
+  --port 30010
+```
+
+Warm HTTP medians at 1024×1024, batch 1, `V4_6_TURBO_12`, same protocol as the RTX 5090 tables (ROCm 10.0, PyTorch 2.11, aiter 0.1.30):
+
+| Checkpoint | T2I | 2-image edit | Notes |
+| --- | ---: | ---: | --- |
+| BF16 | 1.18 s | 1.66 s | Lossless default |
+| FP8 | 1.18 s | 1.67 s | Default FP8 dequantization cache |
+| FP8, W8A8 | 0.90 s | 1.26 s | Approximate, `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` |
+
+Breakable CUDA Graph, `--enable-torch-compile`, TP and Ulysses were not faster at this size. NF4 needs `bitsandbytes` and is not covered on ROCm.
 
 #### Optional Magic Prompt
 
