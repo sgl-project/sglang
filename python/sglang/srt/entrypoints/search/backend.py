@@ -7,9 +7,13 @@ from sglang.srt.entrypoints.search.epochal_client import (
     EpochalSearchConfig,
 )
 from sglang.srt.entrypoints.search.exa_client import ExaClient, ExaSearchConfig
+from sglang.srt.entrypoints.search.keenable_client import (
+    KeenableClient,
+    KeenableSearchConfig,
+)
 from sglang.srt.environ import envs
 
-SUPPORTED_WEB_SEARCH_PROVIDERS = ("epochal", "exa")
+SUPPORTED_WEB_SEARCH_PROVIDERS = ("epochal", "exa", "keenable")
 _DISABLED_WEB_SEARCH_PROVIDERS = frozenset({"", "none", "off", "disabled"})
 
 
@@ -42,6 +46,8 @@ def _selected_provider() -> str | None:
         return "exa"
     if _clean(envs.EPOCHAL_API_KEY.get()):
         return "epochal"
+    if _clean(envs.KEENABLE_API_KEY.get()):
+        return "keenable"
     return None
 
 
@@ -61,6 +67,12 @@ def create_web_search_backend() -> SearchClient | None:
                 "EXA_API_KEY is required when SGLANG_WEB_SEARCH_PROVIDER=exa"
             )
         return ExaClient(api_key, config=ExaSearchConfig.from_env())
+    if provider == "keenable":
+        # Keenable serves a keyless public tier, so KEENABLE_API_KEY stays optional.
+        return KeenableClient(
+            _clean(envs.KEENABLE_API_KEY.get()),
+            config=KeenableSearchConfig.from_env(),
+        )
 
     # Epochal serves a keyless free tier, so EPOCHAL_API_KEY stays optional.
     return EpochalClient(

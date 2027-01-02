@@ -4208,8 +4208,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     raise ValueError(
                         "web_search requires a browser backend. Configure a native "
                         "provider on the SGLang server with "
-                        "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
-                        "or EXA_API_KEY, or configure a browser MCP tool server."
+                        "SGLANG_WEB_SEARCH_PROVIDER (epochal, exa, or keenable) "
+                        "or a provider API key, or configure a browser MCP tool server."
                     )
                 extra = tool.model_extra or {}
                 check_external_web_access(extra.get("external_web_access"))
