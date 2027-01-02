@@ -16,7 +16,7 @@ use crate::server::metrics::{ClosedConnectionAction, MetricsRegistry};
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
+use axum::http::{header, HeaderMap, HeaderValue, Response, StatusCode};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use reqwest::{Client, RequestBuilder, Url};
@@ -97,8 +97,7 @@ impl BreakerOutcome {
 /// request failed" from "broken-and-saying-so", and counting them caused the
 /// worse fleet-wide false-shed above. Detecting a chronically-failing worker is
 /// left to higher-level signals (health checks, readiness probes).
-fn breaker_outcome(status: reqwest::StatusCode) -> BreakerOutcome {
-    use reqwest::StatusCode;
+fn breaker_outcome(status: StatusCode) -> BreakerOutcome {
     match status {
         StatusCode::SERVICE_UNAVAILABLE
         | StatusCode::TOO_MANY_REQUESTS
@@ -120,6 +119,111 @@ fn stream_breaker_outcome(end: sse::StreamEnd) -> BreakerOutcome {
         | StreamEndReason::IdleTimeout
         | StreamEndReason::PumpPanicked => BreakerOutcome::Failure,
     }
+}
+
+/// Validation failures can repeat an inline image many times. Keep enough for
+/// diagnostics without tying the error budget to the request or generation size.
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+fn retry_after(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut values = headers.get_all(header::RETRY_AFTER).iter();
+    let value = values.next()?;
+    let text = value.to_str().ok()?;
+    if values.next().is_some() || text.is_empty() {
+        return None;
+    }
+    (text.bytes().all(|b| b.is_ascii_digit()) || httpdate::parse_http_date(text).is_ok())
+        .then(|| value.clone())
+}
+
+fn json_response(
+    status: StatusCode,
+    body: Body,
+    retry_after: Option<HeaderValue>,
+) -> Response<Body> {
+    let mut out = Response::new(body);
+    *out.status_mut() = status;
+    out.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Some(value) = retry_after {
+        out.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    out
+}
+
+// Log only the host and port. A URL may carry credentials or query parameters.
+fn worker_address(url: &Url) -> &str {
+    &url[url::Position::BeforeHost..url::Position::AfterPort]
+}
+
+fn incomplete_body(
+    worker: &Url,
+    engine_rid: Option<&str>,
+    status: StatusCode,
+    error: reqwest::Error,
+) -> ApiError {
+    tracing::warn!(
+        worker = worker_address(worker),
+        engine_rid,
+        %status,
+        error = %error_chain(&error.without_url()),
+        "upstream dropped connection mid-body",
+    );
+    ApiError::UpstreamStatus { status }
+}
+
+async fn read_worker_error(
+    mut resp: reqwest::Response,
+    path: &str,
+    engine_rid: Option<&str>,
+    streaming: bool,
+    idle_timeout: Option<Duration>,
+) -> Result<Bytes, ApiError> {
+    let status = resp.status();
+    let capacity = resp.content_length().unwrap_or(0);
+    let mut body = Vec::with_capacity(capacity.min(MAX_ERROR_BYTES as u64) as usize);
+    let idle = idle_timeout.unwrap_or(Duration::MAX);
+    loop {
+        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(incomplete_body(resp.url(), engine_rid, status, e)),
+            Err(_) => {
+                tracing::warn!(
+                    worker = worker_address(resp.url()),
+                    engine_rid,
+                    %status,
+                    "upstream error body idle timeout",
+                );
+                return Err(ApiError::UpstreamStatus { status });
+            }
+        };
+        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+            tracing::warn!(
+                worker = worker_address(resp.url()),
+                engine_rid,
+                path,
+                status = status.as_u16(),
+                streaming,
+                "oversized worker error body discarded"
+            );
+            return Ok(crate::protocol::responses::error_body(
+                status.as_u16(),
+                "The worker returned an oversized error response.",
+            )
+            .into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // Streaming headers already promise JSON, even for a plain-text rejection.
+    if serde_json::from_slice::<&serde_json::value::RawValue>(&body).is_err() {
+        let message =
+            crate::protocol::scrub_message(&String::from_utf8_lossy(&body), status.as_u16());
+        return Ok(crate::protocol::responses::error_body(status.as_u16(), &message).into());
+    }
+    Ok(body.into())
 }
 
 #[derive(Debug)]
@@ -383,7 +487,7 @@ impl Proxy {
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
-        let mut req = self.client_for(protocol).post(url.clone()).body(body);
+        let mut req = self.client_for(protocol).post(url).body(body);
         req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
@@ -402,48 +506,24 @@ impl Proxy {
                 Self::send_error(worker_url.clone(), e, path, protocol, on_closed, breaker)
             })?;
         let status = resp.status();
-        // Defer breaker recording until after the body completes — a
-        // worker that returns 2xx headers and then drops mid-body is
-        // still failing the request, and crediting it as healthy lets
-        // a misbehaving worker stay eligible. For 5xx the early bail is
-        // safe (no body to consume meaningfully), but we still wait
-        // until after the read attempt to record exactly once.
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                // Walk the full source chain (`{:#}`) like the connect-error
-                // handler in `classify_reqwest_error_for` — a mid-body drop's
-                // real cause (incomplete message, connection reset) lives in the
-                // wrapped source, not the outer reqwest error.
-                let cause = anyhow::Error::new(e);
-                tracing::warn!(
-                    upstream = %url,
-                    status = %status,
-                    error = %format_args!("{cause:#}"),
-                    "upstream dropped connection mid-body",
-                );
-                breaker.record_failure();
-                return Err(ApiError::UpstreamStatus { status });
-            }
+        let (result, retry_after) = if status.is_client_error() || status.is_server_error() {
+            let retry = retry_after(resp.headers());
+            (
+                read_worker_error(resp, path, abort_rid, false, None).await,
+                retry,
+            )
+        } else {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| incomplete_body(&worker_url, abort_rid, status, e));
+            (bytes, None)
         };
+        let bytes = result.inspect_err(|_| breaker.record_failure())?;
         abort.disarm();
-        match breaker_outcome(status) {
-            BreakerOutcome::Failure => breaker.record_failure(),
-            BreakerOutcome::Success => breaker.record_success(),
-            // Backpressure (503/429): the engine is healthy but busy. This never
-            // opens the breaker and (in Closed) leaves the failure streak
-            // intact, but it DOES resolve a half-open probe so a recovered
-            // worker that answers a probe with 503 isn't wedged shut.
-            BreakerOutcome::Neutral => breaker.record_backpressure(),
-        }
+        breaker_outcome(status).record(breaker);
         permit.disarm();
-        let mut out = Response::new(Body::from(bytes));
-        *out.status_mut() = status;
-        out.headers_mut().insert(
-            HeaderName::from_static("content-type"),
-            HeaderValue::from_static("application/json"),
-        );
-        Ok(out)
+        Ok(json_response(status, Body::from(bytes), retry_after))
     }
 
     /// `req` with the caller's allow-listed headers, under the trace context of
@@ -513,7 +593,7 @@ impl Proxy {
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
-        let mut req = self.client_for(protocol).post(url.clone()).body(body);
+        let mut req = self.client_for(protocol).post(url).body(body);
         req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
@@ -547,19 +627,6 @@ impl Proxy {
         if !status.is_success() {
             abort.disarm();
         }
-        let upstream_ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        // SGLang's `text/event-stream; charset=utf-8`: clients that decode by the
-        // header would otherwise read the UTF-8 events as Latin-1.
-        let content_type = if status.is_success() {
-            "text/event-stream; charset=utf-8".to_string()
-        } else {
-            upstream_ct
-        };
         // Breaker recording is deferred to the pump's completion hook so
         // an upstream that returns 2xx headers and then drops mid-stream
         // is recorded as a failure. For a genuine 5xx fault we record_failure
@@ -602,19 +669,42 @@ impl Proxy {
                     }))
                 }
             };
-        // Only record TTFT for successful streams; error-body chunks are not
-        // generated tokens.
-        let first_byte_hook = if status.is_success() {
-            on_first_byte
-        } else {
-            None
-        };
         permit.disarm();
+        if status.is_client_error() || status.is_server_error() {
+            let retry = retry_after(resp.headers());
+            // Return headers immediately for retries and cancellation. The reader
+            // times each chunk, so the pump must not time the entire error body.
+            let idle = self.stream_idle_timeout;
+            let path = path.to_owned();
+            let engine_rid = abort_rid.map(str::to_owned);
+            let error = futures::stream::once(async move {
+                read_worker_error(resp, &path, engine_rid.as_deref(), true, idle).await
+            });
+            let body = sse::bytes_stream_to_body(
+                Box::pin(error),
+                stream_guards,
+                on_complete,
+                None,
+                sse::StreamLimits {
+                    expiration,
+                    ..Default::default()
+                },
+            );
+            return Ok(json_response(status, body, retry));
+        }
+        let content_type = if status.is_success() {
+            HeaderValue::from_static("text/event-stream; charset=utf-8")
+        } else {
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("application/json"))
+        };
         let body = sse::bytes_stream_to_body(
             resp.bytes_stream(),
             stream_guards,
             on_complete,
-            first_byte_hook,
+            on_first_byte.filter(|_| status.is_success()),
             sse::StreamLimits {
                 idle_timeout: self.stream_idle_timeout,
                 expiration,
@@ -623,11 +713,7 @@ impl Proxy {
         );
         let mut out = Response::new(body);
         *out.status_mut() = status;
-        out.headers_mut().insert(
-            HeaderName::from_static("content-type"),
-            HeaderValue::from_str(&content_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
-        );
+        out.headers_mut().insert(header::CONTENT_TYPE, content_type);
         Ok(out)
     }
 }
@@ -638,7 +724,6 @@ mod tests {
     use crate::health::circuit_breaker::CircuitBreakerConfig;
     use axum::routing::post;
     use axum::Router;
-    use reqwest::StatusCode;
     use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

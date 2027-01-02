@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 pub(crate) use request::{to_chat, EchoContext, ToolMap};
 
 pub(crate) use crate::protocol::new_id;
-use crate::protocol::{openai_error_type, scrub_message};
+use crate::protocol::{openai_error_type, worker_message};
 
 pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -365,26 +365,28 @@ pub(crate) fn error_body(status: u16, message: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({ "error": error })).expect("serialize error")
 }
 
-/// Any non-2xx body in the `{"error": {...}}` envelope. The router's own
-/// envelope is kept; engine text is scrubbed.
+/// Only carry diagnostic identifiers and field paths across the protocol boundary.
+fn diagnostic(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        (1..=128).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-[]".contains(&b))
+    })
+}
+
 pub(crate) fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
     let v: Option<Value> = serde_json::from_slice(body).ok();
-    if v.as_ref()
-        .is_some_and(|v| v.get("error").is_some_and(Value::is_object))
-    {
-        return body.to_vec();
-    }
-    let field = |k: &str| v.as_ref().and_then(|v| v.get(k)).filter(|f| !f.is_null());
-    let message = field("message")
-        .and_then(Value::as_str)
-        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
+    let fields = v
+        .as_ref()
+        .map(|v| v.get("error").filter(|e| e.is_object()).unwrap_or(v));
+    let field = |key: &str| fields.and_then(|v| v.get(key));
     let error = json!({
-        "message": scrub_message(&message, status),
+        "message": worker_message(body, v.as_ref(), status),
         // The engine's own `/v1/responses` reports the OpenAI type, not the
         // chat route's `BadRequestError`.
         "type": openai_error_type(status),
-        "param": field("param").cloned().unwrap_or(Value::Null),
-        "code": field("code").cloned().unwrap_or_else(|| status.into()),
+        "param": field("param").filter(|v| diagnostic(v)),
+        "code": field("code").filter(|v| v.is_u64() || diagnostic(v)).cloned().unwrap_or_else(|| status.into()),
     });
     serde_json::to_vec(&json!({ "error": error })).expect("serialize error")
 }
@@ -568,14 +570,17 @@ mod tests {
     }
 
     #[test]
-    fn wraps_flat_sglang_errors_only() {
+    fn wraps_flat_and_nested_worker_errors() {
         let flat = br#"{"object":"error","message":"bad schema","type":"BadRequestError","param":null,"code":400}"#;
         let w: Value = serde_json::from_slice(&wrap_error_body(flat, 400)).unwrap();
         assert_eq!(w["error"]["message"], "bad schema");
         assert_eq!(w["error"]["code"], 400);
         assert_eq!(w["error"]["type"], "invalid_request_error");
-        let own = br#"{"error":{"message":"x"}}"#;
-        assert_eq!(wrap_error_body(own, 503), own);
+        let nested = br#"{"error":{"message":"secret","code":"busy","param":{"input":"secret"}}}"#;
+        let w: Value = serde_json::from_slice(&wrap_error_body(nested, 503)).unwrap();
+        assert_eq!(w["error"]["message"], "Internal server error");
+        assert_eq!(w["error"]["code"], "busy");
+        assert!(w["error"]["param"].is_null());
         // Non-JSON bodies are wrapped too; 5xx text never reaches the client.
         let w: Value = serde_json::from_slice(&wrap_error_body(b"Traceback: /srv", 500)).unwrap();
         assert_eq!(w["error"]["message"], "Internal server error");

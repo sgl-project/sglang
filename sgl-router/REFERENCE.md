@@ -300,6 +300,13 @@ request's `--stale-request-timeout-secs` deadline, and none starts after it. Whe
 every eligible worker has failed, the client gets the last failure.
 `sgl_router_retries_total` counts the retried attempts.
 
+The router reads up to 64 KiB of an HTTP 4xx or 5xx worker reply, even for
+streaming requests. If the body exceeds that limit, the client gets the
+worker's status and a short JSON error in the requested API's format. A valid
+`Retry-After` from the final worker is preserved. A connection that breaks
+before the limit is exceeded still counts as an incomplete reply. Successful
+responses keep their existing limits.
+
 Each retry first waits out a jittered exponential backoff: a random delay in
 `[d/2, d]`, where `d` starts at `--retry-initial-backoff-ms` (default 50),
 doubles per retry, and is capped at `--retry-max-backoff-ms` (default 2000).

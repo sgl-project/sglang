@@ -17,7 +17,7 @@ use crate::protocol::responses::{
 };
 use crate::protocol::sse::transduce_body;
 use crate::server::app_context::AppContext;
-use crate::server::error::ApiError;
+use crate::server::error::{ApiError, X_ROUTER_ERROR_CODE};
 use crate::server::routes::chat::chat_completions;
 use crate::server::routes::reply::{
     is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
@@ -55,6 +55,9 @@ pub(crate) async fn responses(
 /// Keeps status, headers and extensions (access log); replaces the body.
 async fn adapt(resp: Response<Body>, echo: EchoContext, streaming: bool) -> Response<Body> {
     let (mut parts, body) = resp.into_parts();
+    if parts.headers.contains_key(X_ROUTER_ERROR_CODE) {
+        return Response::from_parts(parts, body);
+    }
     if parts.status.is_success() && streaming && is_sse(&parts) {
         parts.headers.remove(header::CONTENT_LENGTH);
         // Every chunk is converted as it passes; the span lasts as long as the stream.
@@ -68,6 +71,7 @@ async fn adapt(resp: Response<Body>, echo: EchoContext, streaming: bool) -> Resp
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "responses: failed to read upstream reply");
+            parts.headers.remove(header::RETRY_AFTER);
             parts.status = StatusCode::BAD_GATEWAY;
             return rebuild(
                 parts,

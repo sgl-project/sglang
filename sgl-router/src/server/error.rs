@@ -138,8 +138,7 @@ pub enum ApiError {
     /// The worker started a response (status + headers received) but failed
     /// to deliver the full body — mid-body socket drop, framing error, etc.
     /// Distinct from `UpstreamUnreachable` (no reply at all) and from a
-    /// well-formed non-2xx (which `Proxy` forwards verbatim with the worker's
-    /// own body).
+    /// complete or oversized worker error (which keeps the worker's status).
     #[error("upstream response body incomplete after status {status}")]
     UpstreamStatus { status: StatusCode },
 

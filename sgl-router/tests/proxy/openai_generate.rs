@@ -57,6 +57,22 @@ async fn completions_go_through_generate() {
 }
 
 #[tokio::test]
+async fn generate_error_without_a_code_keeps_the_http_status() {
+    let worker = MockWorker::start_returning_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error": {"message": "busy"}}),
+    )
+    .await;
+    let app = openai_router(&[(&worker, WorkerMode::Plain)]);
+    for stream in [false, true] {
+        let request = json!({"model": MODEL, "prompt": "hi", "stream": stream});
+        let (status, body) = complete(&app, request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], 503);
+    }
+}
+
+#[tokio::test]
 async fn streamed_generate_frames_become_completion_chunks() {
     let frames = vec![
         "data: {\"text\":\"o\",\"meta_info\":{\"id\":\"r\",\"finish_reason\":null}}\n\n",

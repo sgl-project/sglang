@@ -4,7 +4,8 @@
 //! `POST /v1/responses` end to end.
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, Response, StatusCode};
+use bytes::Bytes;
 use serde_json::{json, Value};
 use sgl_router::config::{Cli, Config};
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
@@ -53,21 +54,26 @@ fn build_ctx(url: String) -> Arc<AppContext> {
     Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
 }
 
-async fn post(ctx: Arc<AppContext>, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
+async fn send(ctx: Arc<AppContext>, path: &str, body: Value) -> Response<Bytes> {
     let req = Request::builder()
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
-    let res = build_router(ctx).oneshot(req).await.unwrap();
+    let (parts, body) = build_router(ctx).oneshot(req).await.unwrap().into_parts();
+    Response::from_parts(parts, collect_body(body).await)
+}
+
+async fn post(ctx: Arc<AppContext>, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
+    let res = send(ctx, path, body).await;
     let status = res.status();
     let ct = res
         .headers()
         .get("content-type")
         .map(|v| v.to_str().unwrap().to_owned())
         .unwrap_or_default();
-    (status, ct, collect_body(res.into_body()).await.to_vec())
+    (status, ct, res.into_body().to_vec())
 }
 
 fn captured(mock: &MockWorker) -> Value {
@@ -188,6 +194,158 @@ async fn engine_error_is_rewrapped() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"]["message"], "invalid json_schema");
+}
+
+fn chunked_error(status: StatusCode, size: usize, retry: &'static str, hold: bool) -> axum::Router {
+    use axum::http::header;
+    use futures::{stream, StreamExt};
+
+    let handler = axum::routing::post(move || async move {
+        let mut data = if size < 65536 {
+            b"marker".to_vec()
+        } else {
+            br#"{"error":{"message":"marker","code":"bad_value","param":"messages[0].content"}}"#
+                .to_vec()
+        };
+        data.resize(size, b' ');
+        let chunks = stream::iter([Ok::<_, std::io::Error>(Bytes::from(data))]);
+        let body = if hold {
+            Body::from_stream(chunks.chain(stream::pending()))
+        } else {
+            Body::from_stream(chunks)
+        };
+        let headers = [
+            (header::RETRY_AFTER, retry),
+            (header::CONTENT_TYPE, "text/plain"),
+        ];
+        (status, headers, body)
+    });
+    axum::Router::new().route("/v1/chat/completions", handler)
+}
+
+#[tokio::test]
+async fn bounded_worker_errors_keep_status_and_retry_after() {
+    let chat =
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8});
+    for (status, size, retry) in [
+        (429, 32, "5"),
+        (400, 65536, "invalid"),
+        (400, 65537, "3"),
+        (413, 65537, "3"),
+        (429, 65537, "Wed, 21 Oct 2015 07:28:00 GMT"),
+        (503, 65537, "3"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = build_ctx(format!("http://{}", listener.local_addr().unwrap()));
+        let status = StatusCode::from_u16(status).unwrap();
+        // Leave oversized bodies open so the test fails if the proxy waits for EOF.
+        let worker = chunked_error(status, size, retry, size > 65536);
+        let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+        for (path, mut req) in [
+            ("/v1/responses", json!({"model": MODEL, "input": "hi"})),
+            ("/v1/messages", chat.clone()),
+            ("/v1/chat/completions", chat.clone()),
+        ] {
+            let buffered = send(ctx.clone(), path, req.clone());
+            req["stream"] = json!(true);
+            let streaming = send(ctx.clone(), path, req);
+            let pair = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(buffered, streaming)
+            })
+            .await
+            .expect("router waited for the oversized error to finish");
+            for response in [pair.0, pair.1] {
+                assert_eq!(response.status(), status);
+                let header = response.headers().get("retry-after");
+                assert_eq!(
+                    header.map(|v| v.to_str().unwrap()),
+                    (retry != "invalid").then_some(retry)
+                );
+                assert_eq!(response.headers()["content-type"], "application/json");
+                let bytes = response.into_body();
+                let v: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["type"] == "error", path == "/v1/messages");
+                assert!(v["error"]["message"].is_string());
+                if size > 65536 {
+                    assert!(bytes.len() < 512);
+                    assert!(!v.to_string().contains("marker"));
+                } else {
+                    assert_eq!(v["error"]["message"], "marker");
+                    if size == 65536 && path != "/v1/messages" {
+                        assert_eq!(v["error"]["code"], "bad_value");
+                        assert_eq!(v["error"]["param"], "messages[0].content");
+                    }
+                }
+            }
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn oversized_worker_reply_limit_only_changes_errors() {
+    for (status, expected) in [
+        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST),
+        (StatusCode::OK, StatusCode::BAD_GATEWAY),
+    ] {
+        let body = json!({"message": "x".repeat(32 << 20)});
+        let worker = MockWorker::start_returning_error(status, body).await;
+        let (status, _, bytes) = post(
+            build_ctx(worker.url.clone()),
+            "/v1/responses",
+            json!({"model": MODEL, "input":"hi"}),
+        )
+        .await;
+        assert_eq!(status, expected);
+        assert!(bytes.len() < 512);
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_worker_error_obeys_the_stream_idle_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut ctx = build_ctx(format!("http://{}", listener.local_addr().unwrap()));
+    let proxy = Proxy::new(Duration::from_secs(5))
+        .unwrap()
+        .with_stream_idle_timeout(Duration::from_millis(100));
+    Arc::get_mut(&mut ctx).unwrap().proxy = Arc::new(proxy);
+    let worker = chunked_error(StatusCode::SERVICE_UNAVAILABLE, 32, "7", true);
+    let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+    let req = json!({"model": MODEL, "input": "hi", "stream": true});
+    let res = tokio::time::timeout(Duration::from_secs(2), send(ctx, "/v1/responses", req))
+        .await
+        .expect("stalled error body never timed out");
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert!(!res.headers().contains_key("retry-after"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn incomplete_worker_error_is_still_a_transport_failure() {
+    for stream in [false, true] {
+        let worker = MockWorker::start_returning_partial_body(StatusCode::BAD_REQUEST, b"{").await;
+        let res = send(
+            build_ctx(worker.url.clone()),
+            "/v1/responses",
+            json!({"model": MODEL, "input": "hi", "stream": stream}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert!(!res.headers().contains_key("retry-after"));
+        let error: Value = serde_json::from_slice(res.body()).unwrap();
+        assert_eq!(error["error"]["type"], "server_error");
+        if !stream {
+            assert_eq!(
+                res.headers()["x-router-error-code"],
+                "upstream_body_incomplete"
+            );
+            assert_eq!(res.headers()["x-router-upstream-status"], "400");
+            assert_eq!(
+                error["error"]["message"],
+                "upstream response was incomplete"
+            );
+        }
+    }
 }
 
 #[tokio::test]

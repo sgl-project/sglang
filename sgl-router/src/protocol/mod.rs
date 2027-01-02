@@ -9,6 +9,21 @@ pub(crate) mod sse;
 
 use serde_json::Value;
 
+/// Workers may return a flat validation error or an OpenAI error envelope.
+pub(crate) fn worker_message(body: &[u8], parsed: Option<&Value>, status: u16) -> String {
+    let Some(v) = parsed else {
+        return scrub_message(&String::from_utf8_lossy(body), status);
+    };
+    let message = v
+        .pointer("/error/message")
+        .or_else(|| v.get("message"))
+        .or_else(|| v.get("detail"))
+        .or_else(|| v.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    scrub_message(message, status)
+}
+
 /// 5xx text can carry stack frames, paths or prompt fragments, so it never
 /// reaches the client; 4xx keeps the validation message.
 pub(crate) fn scrub_message(message: &str, status: u16) -> String {
@@ -16,6 +31,14 @@ pub(crate) fn scrub_message(message: &str, status: u16) -> String {
     if status >= 500 {
         return "Internal server error".into();
     }
+    // Pydantic puts the field and reason before the rejected input.
+    let message = ["'input':", "\"input\":", "input_value=", ";base64,"]
+        .into_iter()
+        .fold(message, |text, marker| {
+            text.split_once(marker).map_or(text, |(prefix, _)| {
+                prefix.trim_end().trim_end_matches([',', '{', '['])
+            })
+        });
     let kept: Vec<&str> = message
         .lines()
         .filter(|l| !l.starts_with("Traceback") && !l.contains("File \"/"))
@@ -75,6 +98,9 @@ mod tests {
         assert_eq!(long.chars().count(), 501);
         assert!(long.ends_with('\u{2026}'));
         assert_eq!(scrub_message("", 400), "Request failed");
+        let echo = "temperature: expected a number, 'input': 'private'";
+        assert_eq!(scrub_message(echo, 400), "temperature: expected a number");
+        assert_eq!(scrub_message(echo, 500), "Internal server error");
     }
 
     #[test]

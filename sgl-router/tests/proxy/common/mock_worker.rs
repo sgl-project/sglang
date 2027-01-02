@@ -330,6 +330,7 @@ impl MockWorker {
                         "HTTP/1.1 {status_u16} {phrase}\r\n\
                          content-type: application/json\r\n\
                          content-length: {declared_len}\r\n\
+                         retry-after: 7\r\n\
                          connection: close\r\n\
                          \r\n",
                         status_u16 = status.as_u16(),

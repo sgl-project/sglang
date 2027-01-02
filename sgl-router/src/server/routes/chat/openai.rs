@@ -24,16 +24,23 @@ pub(super) async fn respond(
             *response.status_mut() = StatusCode::BAD_GATEWAY;
             return response;
         };
-        // Keep the responder for a retry when the engine rejects this attempt.
-        let reply = if status != 200 {
-            serde_json::from_slice(&bytes)
-                .and_then(generate_result)
-                .ok()
-                .and_then(Result::err)
-                .map(Responder::rejected)
-        } else {
-            unary_reply(responder.take().expect("OpenAI responder"), &bytes)
-        };
+        // Native errors without a code default to 400. Use the HTTP status
+        // and keep the response parts so Retry-After survives conversion.
+        if status != 200 {
+            let Ok(mut error) = serde_json::from_slice::<GenerateStreamError>(&bytes) else {
+                return Response::from_parts(parts, Body::from(bytes));
+            };
+            let Some(body) = &mut error.error else {
+                return Response::from_parts(parts, Body::from(bytes));
+            };
+            body.code = u32::from(status);
+            parts.headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            return Response::from_parts(parts, Body::from(Responder::rejected(error).body));
+        }
+        let reply = unary_reply(responder.take().expect("OpenAI responder"), &bytes);
         // A reply the OpenAI layer would not have made passes through as the engine sent it.
         return match reply {
             Some(reply) => json_response(reply),
