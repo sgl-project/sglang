@@ -40,6 +40,11 @@ import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.moe.dsv4 import mask_topk_ids
+from sglang.kernels.ops.moe.fill_padded_rows import (
+    _can_fuse_padded_region,
+    _fill_dp_pad_rows,
+    _fill_padded_rows,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -822,6 +827,7 @@ class TopK(BaseFusedOp):
         self.layer_id = layer_id
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
+        self._compile_native = False
 
         if shared_experts is None:
             shared_experts = current_shared_experts()
@@ -929,7 +935,12 @@ class TopK(BaseFusedOp):
         # torch.compile of the native TopK only pays off at bs=1; for larger
         # batches keep the current optimized dispatch (see MultiPlatformOp
         # history: the compiled path regressed bs > 1).
-        return self.forward_native if num_tokens == 1 else None
+        self._compile_native = num_tokens == 1
+        return self.forward_native if self._compile_native else None
+
+    @property
+    def uses_native_compile_routing(self) -> bool:
+        return self.is_torch_compile and self._compile_native
 
     def forward_native(
         self,
@@ -1980,13 +1991,6 @@ def biased_grouped_topk_impl(
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
     return topk_weights, topk_ids
-
-
-from sglang.kernels.ops.moe.fill_padded_rows import (
-    _can_fuse_padded_region,
-    _fill_dp_pad_rows,
-    _fill_padded_rows,
-)
 
 
 def is_power_of_two(n):
