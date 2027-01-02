@@ -41,6 +41,8 @@ class TransferKVChunk:
     # Built before transfer info arrived assuming decode_prefix_len == 0;
     # dropped if decode later reports a non-zero cached prefix.
     speculative_zero_prefix: bool = False
+    # Refreshed on each queue admission, including staging retries.
+    trace_enqueued_at: Optional[float] = dataclasses.field(default=None, init=False)
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
