@@ -17,6 +17,7 @@ from sglang.srt.entrypoints import engine
 from sglang.srt.entrypoints import warmup as warmup_registry
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.rust_server import server as rust_server
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -36,6 +37,7 @@ class _FakeListener:
         self.api_key = api_key
         self.status = status
         self.hang = hang
+        self.response = {"text": ""}
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -59,7 +61,7 @@ class _FakeListener:
                 owner.generated.append(body)
                 if owner.hang:
                     time.sleep(5)
-                self._reply(owner.status, b'{"text": ""}')
+                self._reply(owner.status, json.dumps(owner.response).encode())
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
@@ -181,6 +183,34 @@ def test_warmups_run_through_the_listener_before_health_is_released(
     # Health is released only after every warmup request was answered.
     assert sent_before_release == [2]
     fail_startup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "target_only", "probes", "ready"),
+    [("EAGLE", 1, 1, True), ("EAGLE3", 2, 1, False), ("DFLASH", 1, 0, False)],
+)
+def test_speculative_warmup_requires_draft_verification(
+    listener, algorithm, target_only, probes, ready
+):
+    """Target-only rounds and possible greedy fallbacks cannot establish readiness."""
+    listener.response["meta_info"] = {
+        "spec_verify_ct": 2,
+        "spec_target_only_ct": target_only,
+    }
+    released = []
+    with (
+        envs.SGLANG_RUST_SERVER.override(True),
+        patch.object(current_platform, "is_cuda", return_value=True),
+    ):
+        _, fail = _launch(
+            listener.port,
+            warmups="speculative_sampling",
+            speculative_algorithm=algorithm,
+            on_finish=lambda: released.append(len(listener.generated)),
+        )
+    assert released == ([1] if ready else [])
+    assert len(listener.generated) == probes
+    assert fail.called == (not ready)
 
 
 @pytest.mark.parametrize(
