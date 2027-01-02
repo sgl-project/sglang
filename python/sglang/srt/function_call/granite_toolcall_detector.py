@@ -67,6 +67,16 @@ class GraniteToolCallDetector(BaseFormatDetector):
         )
 
         # Streaming state. ``_buffer`` comes from the base class.
+        self._outer_tags = (self.call_open,)
+        self._call_tags = (self.call_open, self.call_close, self.func_open)
+        self._func_tags = (
+            self.call_open,
+            self.call_close,
+            self.func_open,
+            self.func_close,
+            self.param_open,
+            self.param_close,
+        )
         self._cursor: int = 0
         self._params_emitted: int = 0
         self._args_open: bool = False
@@ -262,6 +272,13 @@ class GraniteToolCallDetector(BaseFormatDetector):
     # ------------------------------------------------------------------
     # Streaming
     # ------------------------------------------------------------------
+    def _close_active_func(self, calls: List[ToolCallItem]) -> None:
+        if not self._args_open:
+            calls.append(ToolCallItem(tool_index=self.current_tool_id, parameters="{"))
+            self._args_open = True
+        calls.append(ToolCallItem(tool_index=self.current_tool_id, parameters="}"))
+        self._active_func = None
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -271,14 +288,6 @@ class GraniteToolCallDetector(BaseFormatDetector):
 
         calls: List[ToolCallItem] = []
         content: List[str] = []
-        known_tags = (
-            self.call_open,
-            self.call_close,
-            self.func_open,
-            self.func_close,
-            self.param_open,
-            self.param_close,
-        )
 
         while True:
             rest = self._buffer[self._cursor :]
@@ -292,7 +301,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 continue
 
             # <function=NAME>
-            if rest.startswith(self.func_open):
+            if self._in_call and rest.startswith(self.func_open):
                 gt = rest.find(">")
                 if gt == -1:
                     break
@@ -313,7 +322,11 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 continue
 
             # <parameter=NAME>VALUE
-            if rest.startswith(self.param_open):
+            if (
+                self._in_call
+                and self._active_func is not None
+                and rest.startswith(self.param_open)
+            ):
                 gt = rest.find(">")
                 if gt == -1:
                     break
@@ -361,21 +374,19 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 continue
 
             # </function>
-            if rest.startswith(self.func_close):
-                if not self._args_open:
-                    calls.append(
-                        ToolCallItem(tool_index=self.current_tool_id, parameters="{")
-                    )
-                    self._args_open = True
-                calls.append(
-                    ToolCallItem(tool_index=self.current_tool_id, parameters="}")
-                )
+            if (
+                self._in_call
+                and self._active_func is not None
+                and rest.startswith(self.func_close)
+            ):
+                self._close_active_func(calls)
                 self._cursor += len(self.func_close)
-                self._active_func = None
                 continue
 
             # </tool_call>
-            if rest.startswith(self.call_close):
+            if self._in_call and rest.startswith(self.call_close):
+                if self._active_func is not None:
+                    self._close_active_func(calls)
                 self._cursor += len(self.call_close)
                 self._in_call = False
                 continue
@@ -387,7 +398,13 @@ class GraniteToolCallDetector(BaseFormatDetector):
                     content.append(rest)
                 self._cursor += len(rest)
             elif lt == 0:
-                if any(tag.startswith(rest) for tag in known_tags):
+                if not self._in_call:
+                    pending_tags = self._outer_tags
+                elif self._active_func is not None:
+                    pending_tags = self._func_tags
+                else:
+                    pending_tags = self._call_tags
+                if any(tag.startswith(rest) for tag in pending_tags):
                     break  # possibly a split tag, wait for more input
                 if not self._in_call:
                     content.append("<")
@@ -402,6 +419,12 @@ class GraniteToolCallDetector(BaseFormatDetector):
             self._cursor = 0
 
         return StreamingParseResult(calls=calls, normal_text="".join(content))
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if not self._in_call and self._buffer:
+            normal_text, self._buffer = self._buffer, ""
+            return StreamingParseResult(normal_text=normal_text)
+        return StreamingParseResult()
 
     # ------------------------------------------------------------------
     # Structural tag (xgrammar ships the same XML format under this name)
