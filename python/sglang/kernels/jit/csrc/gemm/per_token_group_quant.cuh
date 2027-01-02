@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -29,16 +30,6 @@ SGL_DEVICE float silu(const float val) {
   return half * (1.0f + __tanhf(half));
 #else
   return val * __frcp_rn(1.0f + __expf(-val));
-#endif
-}
-
-SGL_DEVICE float2 mul2(const float2 a, const float2 b) {
-  // Packed fp32x2 multiply: one FMUL2 on SM100+ (nvcc does not auto-vectorize
-  // the scalar form). Same round-to-nearest results as two scalar FMULs.
-#if SGL_ARCH_BLACKWELL_OR_GREATER
-  return __fmul2_rn(a, b);
-#else
-  return float2{a.x * b.x, a.y * b.y};
 #endif
 }
 
@@ -71,8 +62,8 @@ struct WeightTrait<int8_t> {
   }
 };
 
-template <bool kUe8m0>
-using scale_t = std::conditional_t<kUe8m0, uint8_t, float>;
+template <bool kPackedScale>
+using scale_t = std::conditional_t<kPackedScale, uint8_t, float>;
 
 // Scale output accessor. Strides are host-verified; units are scale elements
 // (float) for the fp32 layouts and BYTES for the ue8m0 layouts. Stores must
@@ -100,15 +91,15 @@ struct ScaleStoreArgs {
         << " group_bytes=" << group_bytes;
   }
 
-  template <bool kUe8m0, bool kRowMajor, bool kAligned>
+  template <bool kPackedScale, bool kRowMajor, bool kAligned>
   SGL_DEVICE void store(
       const uint32_t expert_idx,  // for non-masked, should be 0
       const uint32_t token_idx,
       const uint32_t group_idx,
-      const scale_t<kUe8m0> scale_inv) const {
-    static_assert(kAligned || kUe8m0, "Only ue8m0 scales can be unaligned (pad to 4 bytes)");
-    using T = scale_t<kUe8m0>;
-    if constexpr (kRowMajor || !kUe8m0) {
+      const scale_t<kPackedScale> scale_inv) const {
+    static_assert(kAligned || kPackedScale, "Only ue8m0 scales can be unaligned (pad to 4 bytes)");
+    using T = scale_t<kPackedScale>;
+    if constexpr (kRowMajor || !kPackedScale) {
       // normal linear layout for scale
       // 1. row major + fp32/ue8m0 scale
       // 2. col major + fp32 scale
@@ -195,6 +186,7 @@ struct QuantKernelParams {
   detail::ScaleStoreArgs scale;
   uint32_t num_tokens;   // tokens_pad for the masked kernel
   uint32_t hidden_size;  // = num_groups * kGroupSize
+  float swiglu_limit;    // > 0: clamp gate to (-inf, L] and up to [-L, L]
 };
 
 struct MaskedQuantKernelParams {
@@ -236,6 +228,7 @@ template <
     typename QuantType_,
     uint32_t kGroupSize_,
     bool kUe8m0_,
+    bool kPackedScale_,
     bool kRowMajor_,
     bool kAligned_,
     bool kFuseSiluAndMul_,
@@ -246,6 +239,8 @@ struct QuantTrait {
   using QuantType = QuantType_;
   static constexpr uint32_t kGroupSize = kGroupSize_;
   static constexpr bool kUe8m0 = kUe8m0_;
+  // Rounding the scale to a power of two is independent of its storage dtype.
+  static constexpr bool kPackedScale = kPackedScale_;
   static constexpr bool kRowMajor = kRowMajor_;
   static constexpr bool kAligned = kAligned_;
   static constexpr bool kFuseSiluAndMul = kFuseSiluAndMul_;
@@ -258,6 +253,10 @@ struct QuantTrait {
   static_assert(16 <= kGroupSize && kGroupSize <= 256, "supported group sizes are 16..256");
   static_assert(kGroupSize % kVecSize == 0 && 1 <= kNumLanes && kNumLanes <= device::kWarpThreads);
   static_assert(!kUe8m0 || std::is_same_v<QuantType, fp8_e4m3_t>, "ue8m0 scales imply fp8 output");
+  static_assert(!kPackedScale || kUe8m0, "packed scale storage requires ue8m0 rounding");
+  static_assert(
+      !kUe8m0 || kPackedScale || !std::is_same_v<InputType, fp16_t>,
+      "FP16 with FP32 power-of-two scales must use v2 to avoid quantization multiplier overflow");
 
   SGL_DEVICE static void
   run(const QuantKernelParams& params,
@@ -291,7 +290,7 @@ struct QuantTrait {
     constexpr float kMaxValue = WTrait::kMaxValue;
     constexpr float kMaxValueInv = 1.f / kMaxValue;
 
-    const T* token_in = params.input.get<const T>(expert_idx, token_idx);
+    const T* token_in = assume_global(params.input.get<const T>(expert_idx, token_idx));
     const uint32_t group_offset = group_idx * kGroupSize;
 
     // PDL wait/trigger is owned by the launching kernel (once around all work),
@@ -301,17 +300,24 @@ struct QuantTrait {
     if constexpr (kFuseSiluAndMul) {
       in_vec_t up;
       up.load(token_in + group_offset + params.hidden_size, lane_id);
+      const float limit = params.swiglu_limit;
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        const auto gate = cast<float2>(in[i]);
+        auto gate = cast<float2>(in[i]);
+        auto up_v = up[i];
+        if (limit > 0.0f) {
+          gate.x = fminf(gate.x, limit);
+          gate.y = fminf(gate.y, limit);
+          const auto uf = cast<float2>(up_v);
+          up_v = cast<T2>(float2{fmaxf(fminf(uf.x, limit), -limit), fmaxf(fminf(uf.y, limit), -limit)});
+        }
         if constexpr (kDenseSiluAndMul) {
           // Match dense activation.cuh: round the product, not SiLU, to T.
-          const auto up_f32 = cast<float2>(up[i]);
-          in[i] = cast<T2>(
-              float2{(gate.x / (1.0f + expf(-gate.x))) * up_f32.x, (gate.y / (1.0f + expf(-gate.y))) * up_f32.y});
+          const auto up_f32 = cast<float2>(up_v);
+          in[i] = cast<T2>(float2{activation::silu(gate.x) * up_f32.x, activation::silu(gate.y) * up_f32.y});
         } else {
           const auto act = cast<T2>(float2{detail::silu(gate.x), detail::silu(gate.y)});
-          in[i] = __hmul2(act, up[i]);
+          in[i] = __hmul2(act, up_v);
         }
       }
     }
@@ -327,25 +333,31 @@ struct QuantTrait {
     const float raw_scale = amax * kMaxValueInv;  // the dequant scale the GEMM consumes
 
     out_vec_t out;
-    detail::scale_t<kUe8m0> scale_inv;
+    detail::scale_t<kPackedScale> scale_inv;
     if constexpr (kUe8m0) {
       // ue8m0 scale: pow-2 quant multiplier is exact in float16/bfloat16 type
       static_assert(std::is_same_v<Q, fp8_e4m3_t>, "ue8m0 scales imply fp8 quantization");
       const auto exp = cast_to_ue8m0(raw_scale);
-      scale_inv = static_cast<uint8_t>(exp);
+      if constexpr (kPackedScale) {
+        scale_inv = static_cast<uint8_t>(exp);
+      } else {
+        scale_inv = __uint_as_float(static_cast<uint32_t>(exp) << 23);
+      }
       const float quant_scale = inv_scale_ue8m0(exp);
-      const auto scale2 = cast<T2>(float2{quant_scale, quant_scale});
-      // BF16 can represent the multiplier, so preserve NaNs instead of hiding
-      // them as +448. FP16 retains sanitization because its multiplier can
-      // overflow even for finite inputs (including zero * inf).
-      const auto max_clip = cast<T>(kMaxValue);
-      const auto max_clip2 = T2{max_clip, max_clip};
+      if constexpr (std::is_same_v<T, bf16_t>) {
+        // The power-of-two multiplier and every product are exact in BF16.
+        const auto scale2 = cast<T2>(float2{quant_scale, quant_scale});
 #pragma unroll
-      for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        if constexpr (std::is_same_v<T, bf16_t>) {
-          out[i] = static_cast<Q2>(__hmin2_nan(__hmul2(in[i], scale2), max_clip2));
-        } else {
-          out[i] = static_cast<Q2>(__hmin2(__hmul2(in[i], scale2), max_clip2));
+        for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+          out[i] = static_cast<Q2>(__hmul2(in[i], scale2));
+        }
+      } else {
+        // The multiplier of a small-amax group (up to 2^42) overflows FP16, so
+        // scale in FP32; the result equals the FP16 product wherever that is finite.
+        const auto quant_scale2 = float2{quant_scale, quant_scale};
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+          out[i] = WTrait::quant(math::mul_f32x2(cast<float2>(in[i]), quant_scale2));
         }
       }
     } else {
@@ -357,7 +369,7 @@ struct QuantTrait {
       const float2 quant_scale2 = {quant_scale, quant_scale};
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        const auto scaled = detail::mul2(cast<float2>(in[i]), quant_scale2);
+        const auto scaled = math::mul_f32x2(cast<float2>(in[i]), quant_scale2);
         if constexpr (std::is_same_v<T, bf16_t> && std::is_same_v<Q, fp8_e4m3_t>) {
           out[i] = Q2{scaled};
         } else {
@@ -367,7 +379,7 @@ struct QuantTrait {
     }
 
     out.store(params.output.get<Q>(expert_idx, token_idx) + group_offset, lane_id);
-    params.scale.store<kUe8m0, kRowMajor, kAligned>(expert_idx, token_idx, group_idx, scale_inv);
+    params.scale.store<kPackedScale, kRowMajor, kAligned>(expert_idx, token_idx, group_idx, scale_inv);
   }
 
   SGL_DEVICE static void run_fp32(
@@ -389,7 +401,7 @@ struct QuantTrait {
     constexpr float kMaxValue = WTrait::kMaxValue;
     constexpr float kMaxValueInv = 1.f / kMaxValue;
 
-    const fp32_t* token_in = params.input.get<const fp32_t>(expert_idx, token_idx);
+    const fp32_t* token_in = assume_global(params.input.get<const fp32_t>(expert_idx, token_idx));
     const uint32_t group_offset = group_idx * kGroupSize;
 
     in_vec_t in_vecs[kNumSubVecs];
@@ -408,12 +420,16 @@ struct QuantTrait {
     const float raw_scale = amax * kMaxValueInv;
 
     out_vec_t out;
-    detail::scale_t<kUe8m0> scale_inv;
+    detail::scale_t<kPackedScale> scale_inv;
     float quant_scale;
     if constexpr (kUe8m0) {
       static_assert(std::is_same_v<Q, fp8_e4m3_t>, "ue8m0 scales imply fp8 quantization");
       const auto exp = cast_to_ue8m0(raw_scale);
-      scale_inv = static_cast<uint8_t>(exp);
+      if constexpr (kPackedScale) {
+        scale_inv = static_cast<uint8_t>(exp);
+      } else {
+        scale_inv = __uint_as_float(static_cast<uint32_t>(exp) << 23);
+      }
       quant_scale = inv_scale_ue8m0(exp);
     } else {
       scale_inv = raw_scale;
@@ -422,11 +438,11 @@ struct QuantTrait {
     const float2 quant_scale2 = {quant_scale, quant_scale};
 #pragma unroll
     for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-      out[i] = WTrait::quant(detail::mul2(float2{in(2 * i), in(2 * i + 1)}, quant_scale2));
+      out[i] = WTrait::quant(math::mul_f32x2(float2{in(2 * i), in(2 * i + 1)}, quant_scale2));
     }
 
     out.store(params.output.get<Q>(expert_idx, token_idx) + group_offset, lane_id);
-    params.scale.store<kUe8m0, kRowMajor, kAligned>(expert_idx, token_idx, group_idx, scale_inv);
+    params.scale.store<kPackedScale, kRowMajor, kAligned>(expert_idx, token_idx, group_idx, scale_inv);
   }
 };
 
@@ -434,15 +450,18 @@ struct QuantTrait {
 // Flat schedule: one subwarp (kNumLanes) per group over a linear grid. With
 // kSortedRows, rows are in the sorted MoE layout and padding rows are skipped.
 // ---------------------------------------------------------------------------
+// One CTA of the flat schedule; block_idx lets a fused kernel place it after its
+// own CTAs.
 template <typename Trait, bool kUsePDL, bool kSortedRows = false>
-__global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_kernel(
-    const __grid_constant__ std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams> kernel_params) {
+SGL_DEVICE void per_token_group_quant_flat_block(
+    const std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams>& kernel_params,
+    const uint32_t block_idx) {
   using namespace device;
   const QuantKernelParams& params = detail::base_params(kernel_params);
   constexpr uint32_t kNumLanes = Trait::kNumLanes;
   constexpr uint32_t kWorkPerWarp = kWarpThreads / kNumLanes;
   const auto num_groups = params.scale.num_groups;
-  const auto global_tid = blockIdx.x * Trait::kBlockSize + threadIdx.x;
+  const auto global_tid = block_idx * Trait::kBlockSize + threadIdx.x;
   // only exit when the whole warp is invalid
   const auto global_warp_id = global_tid / kWarpThreads;
   const auto total_work = params.num_tokens * num_groups;
@@ -465,6 +484,12 @@ __global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_
   }
   Trait::run(params, 0, token_idx, group_idx, lane_id);
   PDLTriggerSecondary<kUsePDL>();
+}
+
+template <typename Trait, bool kUsePDL, bool kSortedRows = false>
+__global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_kernel(
+    const __grid_constant__ std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams> kernel_params) {
+  per_token_group_quant_flat_block<Trait, kUsePDL, kSortedRows>(kernel_params, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -518,17 +543,22 @@ QuantHostContext<Trait> build_quant_context( //
   using namespace host;
   using T = typename Trait::InputType;
   using Q = typename Trait::QuantType;
-  using S = std::conditional_t<Trait::kUe8m0, int32_t, float>;
+  using S = std::conditional_t<Trait::kPackedScale, int32_t, float>;
   constexpr int64_t kSiluFactor = Trait::kFuseSiluAndMul ? 2 : 1;
 
   auto device = SymbolicDevice{};
-  device.set_options<kDLCUDA>();
+  device.set_options<kDLGPU>();
   auto E = SymbolicSize{"num_experts"};
   auto N = SymbolicSize{"num_tokens"};
   auto H = SymbolicSize{"hidden_size"};
   auto G = SymbolicSize{"num_scale_groups"};
 
-  if constexpr (kMasked) {
+  if constexpr (Trait::kUe8m0 && !Trait::kPackedScale) {
+    TensorMatcher({N, H}).with_dtype<T>().with_device(device).verify(input);
+    TensorMatcher({N, H}).with_strides({-1, 1}).with_dtype<Q>().with_device(device).ensure_alignment(16).verify(
+        output_q);
+    TensorMatcher({N, G}).with_strides({-1, -1}).with_dtype<S>().with_device(device).verify(output_s);
+  } else if constexpr (kMasked) {
     TensorMatcher({E, N, -1}).with_strides({-1, -1, 1}).with_dtype<T>().with_device(device).verify(input);
     TensorMatcher({E, N, H}).with_strides({-1, -1, 1}).with_dtype<Q>().with_device(device).verify(output_q);
     TensorMatcher({E, N, G}).with_strides({-1, -1, -1}).with_dtype<S>().with_device(device).verify(output_s);
@@ -556,12 +586,12 @@ QuantHostContext<Trait> build_quant_context( //
   const uint32_t num_scale_groups = G.unwrap();
   CHECK_HOST(hidden_size % Trait::kGroupSize == 0);
   CHECK_HOST(input.size(-1) == hidden_size * kSiluFactor);
-  CHECK_HOST(num_scale_groups == (Trait::kUe8m0 ? div_ceil(num_groups, 4) : num_groups));
+  CHECK_HOST(num_scale_groups == (Trait::kPackedScale ? div_ceil(num_groups, 4) : num_groups));
   // Pack-tail alignment only exists for the 4-per-int32 ue8m0 layouts; fp32
   // scales are unpacked (kAligned is fixed true by the static_assert). Exact
   // match: kAligned = false with an aligned num_groups would make
   // fill_unaligned zero bytes past the row.
-  if constexpr (Trait::kUe8m0) {
+  if constexpr (Trait::kPackedScale) {
     CHECK_HOST(Trait::kAligned == (num_groups % 4 == 0));
   }
   auto scale_args = detail::ScaleStoreArgs{
@@ -573,13 +603,13 @@ QuantHostContext<Trait> build_quant_context( //
   };
   if constexpr (Trait::kRowMajor) {
     CHECK_HOST(scale_args.group_stride == 1);
-    if constexpr (Trait::kUe8m0) {
+    if constexpr (Trait::kPackedScale) {
       scale_args.expert_stride *= 4;  // i32 -> u8
       scale_args.token_stride *= 4;   // i32 -> u8
     }
   } else {  // col major
     CHECK_HOST(scale_args.token_stride == 1);
-    if constexpr (Trait::kUe8m0) {
+    if constexpr (Trait::kPackedScale) {
       scale_args.expert_stride *= 4;  // i32 -> u8
       scale_args.group_stride *= 4;   // i32 -> u8
       // The device store hardcodes token_idx * 4 bytes in this layout (it
@@ -607,19 +637,24 @@ QuantHostContext<Trait> build_quant_context( //
               .scale = scale_args,
               .num_tokens = num_tokens,
               .hidden_size = hidden_size,
+              .swiglu_limit = 0.0f,
           },
       .num_experts = num_experts,
       .device = device.unwrap(),
   };
 }
 
+template <typename Trait>
+uint32_t flat_num_blocks(const QuantKernelParams& p) {
+  const int64_t total_threads = int64_t{p.num_tokens} * p.scale.num_groups * Trait::kNumLanes;
+  return static_cast<uint32_t>(host::div_ceil(total_threads, int64_t{Trait::kBlockSize}));
+}
+
 template <typename Trait, bool kUsePDL, bool kSortedRows, typename Params>
 void launch_flat_kernel(const QuantHostContext<Trait>& ctx, const Params& params) {
   using namespace host;
-  const auto& p = ctx.params;
-  const int64_t total_threads = int64_t{p.num_tokens} * p.scale.num_groups * Trait::kNumLanes;
-  if (total_threads == 0) return;
-  const uint32_t num_blocks = div_ceil(total_threads, int64_t{Trait::kBlockSize});
+  const uint32_t num_blocks = flat_num_blocks<Trait>(ctx.params);
+  if (num_blocks == 0) return;
   LaunchKernel(num_blocks, Trait::kBlockSize, ctx.device)
       .config({.use_pdl = kUsePDL})(per_token_group_quant_flat_kernel<Trait, kUsePDL, kSortedRows>, params);
 }
@@ -629,17 +664,28 @@ template <
     typename QuantType,
     uint32_t kGroupSize,
     bool kUe8m0,
+    bool kPackedScale,
     bool kRowMajor,
     bool kAligned,
     bool kFuseSiluAndMul,
     bool kUsePDL,
     bool kDenseSiluAndMul = false>
 struct PerTokenGroupQuantFlatKernel {
-  using Trait =
-      QuantTrait<InputType, QuantType, kGroupSize, kUe8m0, kRowMajor, kAligned, kFuseSiluAndMul, kDenseSiluAndMul>;
+  using Trait = QuantTrait<
+      InputType,
+      QuantType,
+      kGroupSize,
+      kUe8m0,
+      kPackedScale,
+      kRowMajor,
+      kAligned,
+      kFuseSiluAndMul,
+      kDenseSiluAndMul>;
 
-  static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
-    const auto ctx = build_quant_context<Trait, /*kMasked=*/false>(input, output_q, output_s);
+  static void
+  run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s, double swiglu_limit) {
+    auto ctx = build_quant_context<Trait, /*kMasked=*/false>(input, output_q, output_s);
+    ctx.params.swiglu_limit = static_cast<float>(swiglu_limit);
     launch_flat_kernel<Trait, kUsePDL, /*kSortedRows=*/false>(ctx, ctx.params);
   }
 };
@@ -649,12 +695,23 @@ template <
     typename QuantType,
     uint32_t kGroupSize,
     bool kUe8m0,
+    bool kPackedScale,
     bool kRowMajor,
     bool kAligned,
     bool kFuseSiluAndMul,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kDenseSiluAndMul = false>
 struct PerTokenGroupQuantSortedKernel {
-  using Trait = QuantTrait<InputType, QuantType, kGroupSize, kUe8m0, kRowMajor, kAligned, kFuseSiluAndMul>;
+  using Trait = QuantTrait<
+      InputType,
+      QuantType,
+      kGroupSize,
+      kUe8m0,
+      kPackedScale,
+      kRowMajor,
+      kAligned,
+      kFuseSiluAndMul,
+      kDenseSiluAndMul>;
 
   /// \brief Flat quantization over the sorted, block-padded MoE layout.
   /// \param sorted_token_ids moe_align_block_size output; entries >= num_valid_tokens are padding.
@@ -689,12 +746,23 @@ template <
     typename QuantType,
     uint32_t kGroupSize,
     bool kUe8m0,
+    bool kPackedScale,
     bool kRowMajor,
     bool kAligned,
     bool kFuseSiluAndMul,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kDenseSiluAndMul = false>
 struct PerTokenGroupQuantMaskedKernel {
-  using Trait = QuantTrait<InputType, QuantType, kGroupSize, kUe8m0, kRowMajor, kAligned, kFuseSiluAndMul>;
+  using Trait = QuantTrait<
+      InputType,
+      QuantType,
+      kGroupSize,
+      kUe8m0,
+      kPackedScale,
+      kRowMajor,
+      kAligned,
+      kFuseSiluAndMul,
+      kDenseSiluAndMul>;
 
   // expected_m: optional host-side expected-tokens-per-expert hint (the same
   // hint SGLang passes to deep_gemm's masked grouped GEMM); <= 0 means

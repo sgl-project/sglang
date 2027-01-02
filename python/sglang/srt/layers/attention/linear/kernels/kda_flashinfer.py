@@ -1,7 +1,7 @@
 """FlashInfer KDA decode/verify wrapper.
 
-Wraps ``flashinfer.kda_decode.recurrent_kda`` (SM100+). KDA prefill uses a
-separate SM100/SM103-only adapter in ``kda_flashinfer_prefill``.
+Wraps ``flashinfer.recurrent_kda`` (SM100+). KDA prefill uses a separate
+SM100/SM103/SM107 adapter in ``kda_flashinfer_prefill``.
 
 Contract with the Triton KDA reference:
   - raw per-K gate ``a`` is activated in-kernel as
@@ -12,6 +12,7 @@ Contract with the Triton KDA reference:
 """
 
 import logging
+import math
 import os
 from typing import Optional
 
@@ -41,7 +42,7 @@ def _get_flashinfer_kda_kernel():
         try:
             os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
 
-            from flashinfer.kda_decode import recurrent_kda
+            from flashinfer import recurrent_kda
 
             _flashinfer_recurrent_kda = recurrent_kda
             # SM100/SM103 get frozen fast paths; the generic CuTe DSL path
@@ -58,35 +59,88 @@ def _get_flashinfer_kda_kernel():
     return _flashinfer_kda_available, _flashinfer_recurrent_kda
 
 
+def scratch_pitch(scratch: torch.Tensor) -> int:
+    """The distance between two scratch rows' step 0, in steps.
+
+    Verify scratch is ``[rows, steps, HV, V, K]`` with whole steps packed in
+    each row; its rows sit one row (a contiguous buffer) or one request entry
+    (unified storage) apart, a whole number of steps either way.
+    """
+    step = scratch.stride(1)
+    if (
+        scratch.stride(0) % step
+        or step != math.prod(scratch.shape[2:])
+        or not scratch[0, 0].is_contiguous()
+    ):
+        raise RuntimeError(
+            f"KDA verify scratch strides {tuple(scratch.stride())} do not hold "
+            "whole contiguous steps a whole number of steps apart"
+        )
+    return scratch.stride(0) // step
+
+
+def scratch_state_pool(scratch: torch.Tensor, pitch: int) -> torch.Tensor:
+    """The scratch as recurrent_kda's flat ``[N, HV, V, K]`` state pool: one
+    slot per step, row ``r``'s step ``t`` at slot ``r * pitch + t``. It spans
+    the last row's steps, not a whole pitch past it."""
+    rows, steps = scratch.shape[:2]
+    return scratch.as_strided(
+        ((rows - 1) * pitch + steps, *scratch.shape[2:]),
+        (scratch.stride(1), *scratch.stride()[2:]),
+    )
+
+
+def flat_verify_indices(
+    scratch_rows: torch.Tensor, scratch_pitch: int, draft_token_num: int
+) -> torch.Tensor:
+    """The ``[N, T]`` slots of each row's draft steps in the flat pool
+    :func:`scratch_state_pool` builds."""
+    step = torch.arange(draft_token_num, device=scratch_rows.device, dtype=torch.int32)
+    return (
+        scratch_rows.to(torch.int32)[:, None] * scratch_pitch + step[None, :]
+    ).contiguous()
+
+
 def build_fused_accept_indices(
     *,
+    scratch_rows: torch.Tensor,
     slots: torch.Tensor,
-    scratch_steps: int,
+    scratch_pitch: int,
     draft_token_num: int,
-    accept_lens_pool: torch.Tensor,
+    accept_count: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Slot-indexed verify indices + accept lengths for fused-accept mode.
+    """Scratch-row-indexed verify indices + accept lengths for fused-accept mode.
 
-    Row n of the returned ``[N, T]`` index tensor addresses the scratch slots of
-    the request holding mamba slot ``slots[n]``. A padded row (``slots[n] < 0``)
-    yields ONLY negative indices (``-scratch_steps + step`` with
-    ``step < scratch_steps``), which recurrent_kda treats as inactive — the
-    padding contract must survive any refactor of this arithmetic. The nat
-    gather clamps padded slots to row 0 of the pool; their value is never
-    consumed (inactive rows). All ops are device-side and capture-safe.
+    Row n of the returned ``[N, T]`` index tensor addresses the scratch row
+    ``scratch_rows[n]`` (a request unit or request-table row, stable for the
+    request's lifetime); mamba slot ids are sized separately and can exceed
+    the scratch rows.
+
+    A padded entry (scratch row 0, which no request holds, or slot < 0 under
+    cuda graph) yields ONLY negative indices (``-scratch_pitch + step`` with
+    ``step < draft_token_num <= scratch_pitch``), which recurrent_kda treats
+    as inactive -- the padding contract must survive any refactor of this
+    arithmetic. ``accept_count`` is zero-based (the accepted drafts of the
+    last verify); the kernel seeds from step ``nat - 1``, so
+    ``nat = accept_count + 1`` is clamped to ``[1, draft_token_num]``. All ops
+    are device-side and capture-safe.
     """
-    step = torch.arange(draft_token_num, device=slots.device, dtype=torch.int32)
-    ssm_state_indices = (
-        slots.to(torch.int32)[:, None] * scratch_steps + step[None, :]
-    ).contiguous()  # [N, T]
-    num_accepted_tokens = accept_lens_pool.index_select(
-        0, slots.clamp(min=0).to(torch.int64)
+    valid = (scratch_rows > 0) & (slots >= 0)
+    rows = torch.where(valid, scratch_rows.to(torch.int32), -1)
+    ssm_state_indices = flat_verify_indices(rows, scratch_pitch, draft_token_num)
+    num_accepted_tokens = (
+        accept_count.index_select(0, rows.clamp(min=0).to(torch.int64))
+        .clamp(0, draft_token_num - 1)
+        .add_(1)
+        .to(torch.int32)
     )
     return ssm_state_indices, num_accepted_tokens
 
 
 class FlashInferKDAKernel(LinearAttnKernelBase):
     """FlashInfer KDA kernel: decode + MTP (target_verify), topk=1."""
+
+    supports_request_scratch = True
 
     def __init__(self):
         available, self._recurrent_kda = _get_flashinfer_kda_kernel()
@@ -99,9 +153,6 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         # keyed by tensor identity. Layer params are persistent weights so id() is
         # stable; this removes the per-call reshape/float/contiguous work.
         self._gate_cache: dict = {}
-        # Cache the constant per-(row-map, batch, T) verify scatter indices
-        # (ssm_state_indices), which never change across verify calls.
-        self._verify_idx_cache: dict = {}
         # State pools whose stride layout has been validated against the
         # recurrent_kda contract (per-layer views are pool-stable, so id() is
         # a stable key — same lifetime argument as _gate_cache).
@@ -261,6 +312,7 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         fused_accept_state_indices: Optional[torch.Tensor] = None,
         fused_accept_num_accepted: Optional[torch.Tensor] = None,
+        verify_state_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if retrieve_parent_token is not None:
@@ -280,16 +332,27 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
 
         # Packed [1, N*T, ...] inputs, cu_seqlens = query_start_loc (draft stride).
         # recurrent_kda is bf16-only (see decode), so cast every input to bf16.
-        q_fi = q.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16)
-        k_fi = k.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16)
-        v_fi = v.reshape(1, seq_len, num_v_heads, head_v_dim).to(torch.bfloat16)
+        # q/k/v are strided views of the packed qkv projection; the kernel
+        # reads them as contiguous
+        q_fi = (
+            q.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
+        )
+        k_fi = (
+            k.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
+        )
+        v_fi = (
+            v.reshape(1, seq_len, num_v_heads, head_v_dim)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
         g_fi = a.reshape(1, seq_len, num_v_heads, head_k_dim).to(torch.bfloat16)
         beta_fi = self._beta_logit_to_prob(b).reshape(1, seq_len, num_v_heads)
 
         A_log_fi, dt_bias_fi = self._prep_gate_params(A_log, dt_bias)
 
         # recurrent_kda indexes a flat state pool. Map each request/step to the
-        # matching slot in SGLang's [scratch_row, allocated_step, HV, V, K] buffer.
+        # matching slot in SGLang's [scratch_row, allocated_step, HV, V, K]
+        # scratch, whose rows may sit a request entry apart.
         scratch = intermediate_states_buffer  # [N_scratch, T, HV, V, K]
         scratch_steps = scratch.shape[1]
         if draft_token_num > scratch_steps:
@@ -297,60 +360,41 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
                 f"KDA verify needs {draft_token_num} scratch steps, "
                 f"but intermediate_ssm only has {scratch_steps}."
             )
+        pitch = scratch_pitch(scratch)
 
         if fused_accept_state_indices is not None:
-            # Fused-accept mode: rows are the requests' mamba SLOTS (stable for
-            # the request lifetime, unlike batch positions), so last round's
-            # checkpoints are addressable this round. The kernel seeds each row
-            # from slot[nat - 1] (nat = last round's accept length, gathered
-            # from accept_lens_pool; fresh requests were staged with nat = 1 at
-            # extend) and overwrites all T slots in place — no committed-pool
-            # seed copy here and no SSM commit scatter after verify. Padded
-            # graph rows carry slot -1: every derived index stays negative,
-            # which recurrent_kda treats as inactive. Both tensors are built
-            # once per forward by the backend (see KDAAttnBackend), so the 20
-            # KDA layers of a step share one build.
+            # Fused-accept mode: rows are the requests' scratch rows (request
+            # units or request-table rows, stable for the request lifetime,
+            # unlike batch positions), so last round's checkpoints are
+            # addressable this round. The kernel seeds each row from
+            # step[nat - 1] (nat = last round's accepted-draft count + 1;
+            # fresh requests were staged with a count of 0 at extend) and
+            # overwrites all T steps in place — no committed-pool seed copy
+            # here and no SSM commit scatter after verify. Padded rows get only
+            # negative indices, which recurrent_kda treats as inactive. Both
+            # tensors are built once per forward by the backend (see
+            # KDAAttnBackend), so the KDA layers of a step share one build.
             ssm_state_indices = fused_accept_state_indices
             num_accepted_tokens = fused_accept_num_accepted
         else:
             num_accepted_tokens = None
-            base_rows = intermediate_state_indices[:batch_size]
-            cache_key = (
-                id(intermediate_state_indices),
-                batch_size,
-                draft_token_num,
-                scratch_steps,
-            )
-            ssm_state_indices = self._verify_idx_cache.get(cache_key)
-            if ssm_state_indices is None:
-                # The fast seed copy below assumes row n in scratch belongs to
-                # request n.
-                expected = torch.arange(
-                    batch_size, device=base_rows.device, dtype=base_rows.dtype
-                )
-                if not torch.equal(base_rows, expected):
-                    raise RuntimeError(
-                        "FlashInfer KDA verify requires an identity intermediate "
-                        "row-map (verify_intermediate_state_indices must be arange)."
-                    )
-                step = torch.arange(draft_token_num, device=q.device, dtype=torch.int32)
-                ssm_state_indices = (
-                    base_rows.to(torch.int32)[:, None] * scratch_steps + step[None, :]
-                ).contiguous()  # [N, T]
-                self._verify_idx_cache[cache_key] = ssm_state_indices
+            rows = intermediate_state_indices[:batch_size].to(torch.int64)
+            # The backend builds these once per forward; built here otherwise.
+            ssm_state_indices = (
+                verify_state_indices
+                if verify_state_indices is not None
+                else flat_verify_indices(rows, pitch, draft_token_num)
+            )  # [N, T]
 
-            # Seed step 0 from committed state, then recurrent_kda overwrites it
-            # with token-0 post-state. Padded graph rows clamp to slot 0; their
-            # output is ignored.
+            # Seed step 0 of each request's scratch row from committed state,
+            # then recurrent_kda overwrites it with token-0 post-state. Padded
+            # graph rows clamp to slot 0; their output is ignored.
             base_state = ssm_states.index_select(
                 0, cache_indices[:batch_size].clamp(min=0).to(torch.int64)
             )
-            scratch[:batch_size, 0].copy_(base_state)
+            scratch[:, 0].index_copy_(0, rows, base_state)
 
-        # Same storage as scratch, flattened over the allocated step stride.
-        state_pool = scratch.view(
-            scratch.shape[0] * scratch_steps, num_v_heads, head_v_dim, head_k_dim
-        )
+        state_pool = scratch_state_pool(scratch, pitch)
 
         output_fi, _ = self._recurrent_kda(
             q=q_fi,

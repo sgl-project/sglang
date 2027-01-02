@@ -4,7 +4,7 @@ import threading
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import numpy as np
 import pytest
@@ -12,21 +12,35 @@ import zmq
 import zmq.asyncio
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime import ipc_array
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_local_reply,
+    decode_message,
+    encode_message,
+    local_types,
+)
+from sglang.multimodal_gen.runtime.entrypoints import (
+    scheduler_client as scheduler_client_module,
+)
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
+    ShutdownReq,
 )
-from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
-from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
-from sglang.multimodal_gen.runtime.scheduler_client import (
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
     SchedulerClient,
     async_scheduler_client,
     run_zeromq_broker,
 )
+from sglang.multimodal_gen.runtime.ipc import array as ipc_array
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
 from sglang.multimodal_gen.runtime.server_args import MAX_SCHEDULER_RPC_TIMEOUT_S
+from sglang.multimodal_gen.runtime.warmup.server import (
+    run_async_client_warmup,
+    run_sync_client_warmup,
+)
 from sglang.srt.utils.network import get_free_port
 
 
@@ -52,15 +66,17 @@ def test_session_release_reaches_owner_over_zmq(client_type):
         async def serve(replica):
             socket, cache = servers[replica], caches[replica]
             while True:
-                request = await socket.recv_pyobj()
+                request = decode_message(await socket.recv(), local_types())
                 released = None
                 if isinstance(request, ReleaseRealtimeSessionReq):
                     released = cache.release(request.session_id)
                 else:
                     for req in request:
                         cache.attach(req)
-                await socket.send_pyobj(
-                    OutputBatch(output={"replica": replica, "released": released})
+                await socket.send(
+                    encode_message(
+                        OutputBatch(output={"replica": replica, "released": released})
+                    )
                 )
 
         async def forward(request):
@@ -136,8 +152,8 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
         "truncated": b"",
         "protocol": b"\x80\xff.",
         "module": b"cnot_installed_sglang_extension\nMissingRequest\n.",
-        "empty": pickle.dumps([]),
-        "cuda": pickle.dumps({"tensor": bad_ref}),
+        "empty": encode_message([]),
+        "cuda": encode_message({"tensor": bad_ref}),
     }[invalid]
     context = zmq.Context()
     receiver = context.socket(zmq.ROUTER)
@@ -153,11 +169,12 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
         sp_degree=1,
         enable_cfg_parallel=False,
         tp_size=1,
+        pp_size=1,
     )
     try:
         before = Req(sampling_params=SamplingParams(prompt="before"))
         after = Req(sampling_params=SamplingParams(prompt="after"))
-        for message in (pickle.dumps([before]), payload, pickle.dumps([after])):
+        for message in (encode_message([before]), payload, encode_message([after])):
             client.send_multipart([b"", message])
         if reply_blocked:
             scheduler.receiver = MagicMock(wraps=receiver)
@@ -170,10 +187,10 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
             assert client.poll(1000)
             reply = client.recv_multipart()
             assert reply[0] == b""
-            result = pickle.loads(reply[1])
+            result = decode_local_reply(reply[1])
             assert isinstance(result, OutputBatch)
             assert result.error.startswith("Invalid scheduler request:")
-        client.send_multipart([b"", pickle.dumps([after])])
+        client.send_multipart([b"", encode_message([after])])
         assert scheduler.recv_reqs()[0][1].prompt == "after"
     finally:
         client.close(linger=0)
@@ -181,30 +198,218 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
         context.term()
 
 
+@pytest.mark.parametrize("sync", [False, True])
+def test_server_warmup_reaches_every_replica_without_skewing_round_robin(
+    monkeypatch, sync
+):
+    endpoints = ["tcp://replica-0", "tcp://replica-1"]
+    warmup_reqs = [Req(prompt=f"warmup-{i}", is_warmup=True) for i in range(2)]
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.warmup.server.build_warmup_reqs",
+        lambda *args, **kwargs: warmup_reqs,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_image",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_audio",
+        lambda *args, **kwargs: False,
+    )
+    server_args = SimpleNamespace(
+        scheduler_endpoints=endpoints,
+        scheduler_rpc_timeout=None,
+        warmup_resolutions=["512x512"],
+    )
+    client = SchedulerClient() if sync else AsyncSchedulerClient()
+    client.context = object()
+    client.server_args = server_args
+    client.request_logger = MagicMock()
+    received = {endpoint: [] for endpoint in endpoints}
+
+    def record(endpoint, batch):
+        received[endpoint].append(batch)
+        return OutputBatch()
+
+    if sync:
+        client._forward_one = lambda endpoint, batch, timeout_ms: record(
+            endpoint, batch
+        )
+    else:
+
+        async def forward_one(endpoint, batch, timeout_ms):
+            return record(endpoint, batch)
+
+        client._forward_one = forward_one
+
+    async def run_test():
+        if sync:
+            await asyncio.to_thread(run_sync_client_warmup, server_args, client.forward)
+        else:
+            await run_async_client_warmup(server_args, client.forward)
+        for endpoint in endpoints:
+            assert [req.prompt for req in received[endpoint]] == [
+                "warmup-0",
+                "warmup-1",
+            ]
+            # every replica counts the full list, not a share of it
+            assert {req.extra["warmup_total"] for req in received[endpoint]} == {2}
+            received[endpoint].clear()
+
+        # warmup left the counter alone: real traffic still starts at replica 0
+        for endpoint in endpoints:
+            batch = [Req(prompt="real")]
+            if sync:
+                await asyncio.to_thread(client.forward, batch)
+            else:
+                await client.forward(batch)
+            assert len(received[endpoint]) == 1
+
+    asyncio.run(run_test())
+
+
 def test_sync_scheduler_client_converts_configured_seconds_to_milliseconds():
-    response = object()
+    response = {"status": "ok"}
     socket = MagicMock()
-    socket.recv_pyobj.return_value = response
+    socket.recv.return_value = encode_message(response)
     client = SchedulerClient()
     client.context = SimpleNamespace(socket=lambda _socket_type: socket)
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=2)
 
-    assert client._forward_one("tcp://scheduler", object(), None) is response
+    assert client._forward_one("tcp://scheduler", "request", None) == response
 
     socket.setsockopt.assert_any_call(zmq.RCVTIMEO, 2000)
+    socket.poll.assert_not_called()
     socket.close.assert_called_once_with()
+
+
+def test_sync_scheduler_client_worker_failure_interrupts_wait_without_deadline():
+    socket = MagicMock()
+    socket.poll.return_value = 0
+    client = SchedulerClient()
+    client.context = SimpleNamespace(socket=lambda _socket_type: socket)
+    client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
+    check_worker_health = MagicMock(
+        side_effect=[None, RuntimeError("Scheduler worker exited")]
+    )
+
+    with pytest.raises(RuntimeError, match="Scheduler worker exited"):
+        client._forward_one(
+            "tcp://scheduler",
+            "request",
+            None,
+            check_worker_health=check_worker_health,
+        )
+
+    socket.send.assert_called_once()
+    socket.poll.assert_called_once_with(1000, zmq.POLLIN)
+    socket.recv.assert_not_called()
+    socket.close.assert_called_once_with()
+
+
+def test_sync_scheduler_client_can_wait_across_multiple_health_polls():
+    response = {"status": "ok"}
+    socket = MagicMock()
+    socket.poll.side_effect = [0, 0, zmq.POLLIN]
+    socket.recv.return_value = encode_message(response)
+    client = SchedulerClient()
+    client.context = SimpleNamespace(socket=lambda _socket_type: socket)
+    client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
+    check_worker_health = MagicMock()
+
+    assert (
+        client._forward_one(
+            "tcp://scheduler",
+            "request",
+            None,
+            check_worker_health=check_worker_health,
+        )
+        == response
+    )
+
+    assert check_worker_health.call_count == 3
+    assert socket.poll.call_args_list == [call(1000, zmq.POLLIN)] * 3
+    socket.send.assert_called_once()
+    socket.recv.assert_called_once_with()
+    socket.close.assert_called_once_with()
+
+
+def test_sync_scheduler_client_health_polls_share_one_transport_deadline(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    socket = MagicMock()
+
+    def poll(timeout_ms, flags):
+        clock.now += timeout_ms / 1000
+        return 0
+
+    socket.poll.side_effect = poll
+    monkeypatch.setattr(scheduler_client_module.time, "monotonic", lambda: clock.now)
+    client = SchedulerClient()
+    client.context = SimpleNamespace(socket=lambda _socket_type: socket)
+    client.server_args = SimpleNamespace(scheduler_rpc_timeout=9)
+    check_worker_health = MagicMock()
+
+    with pytest.raises(TimeoutError, match="did not respond"):
+        client._forward_one(
+            "tcp://scheduler",
+            "request",
+            timeout_ms=2500,
+            check_worker_health=check_worker_health,
+        )
+
+    assert socket.poll.call_args_list == [
+        call(1000, zmq.POLLIN),
+        call(1000, zmq.POLLIN),
+        call(500, zmq.POLLIN),
+    ]
+    assert clock.now == 2.5
+    socket.send.assert_called_once()
+    socket.recv.assert_not_called()
+    socket.close.assert_called_once_with()
+
+
+def test_sync_scheduler_client_forward_preserves_default_routing_call_shape():
+    batch = object()
+    client = SchedulerClient()
+    client._forward_routed = MagicMock(return_value="response")
+
+    assert client.forward(batch) == "response"
+
+    client._forward_routed.assert_called_once_with(batch, None, None)
+
+
+@pytest.mark.parametrize("with_health_check", [False, True])
+@pytest.mark.parametrize("control_request", [False, True])
+def test_sync_scheduler_client_routes_optional_worker_health_check(
+    with_health_check, control_request
+):
+    batch = ShutdownReq() if control_request else object()
+    client = SchedulerClient()
+    client.server_args = SimpleNamespace(scheduler_endpoints=["tcp://scheduler"])
+    client.request_logger = MagicMock()
+    client._forward_one = MagicMock(return_value="response")
+    check_worker_health = MagicMock() if with_health_check else None
+
+    assert client.forward(batch, check_worker_health=check_worker_health) == "response"
+
+    expected_kwargs = (
+        {"check_worker_health": check_worker_health} if with_health_check else {}
+    )
+    client._forward_one.assert_called_once_with(
+        "tcp://scheduler", batch, None, **expected_kwargs
+    )
 
 
 def test_async_scheduler_client_has_no_transport_deadline_by_default():
     response = {"status": "ok"}
     socket = MagicMock()
     socket.send = AsyncMock()
-    socket.recv = AsyncMock(return_value=pickle.dumps(response))
+    socket.recv = AsyncMock(return_value=encode_message(response))
     client = AsyncSchedulerClient()
     client.context = SimpleNamespace(socket=lambda _socket_type: socket)
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
 
-    result = asyncio.run(client._forward_one("tcp://scheduler", object(), None))
+    result = asyncio.run(client._forward_one("tcp://scheduler", "request", None))
 
     assert result == response
     recv_timeout_calls = [
@@ -229,7 +434,7 @@ def test_scheduler_client_rejects_invalid_override_and_closes_socket(
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
 
     with pytest.raises(ValueError, match="timeout_ms must be None"):
-        client._forward_one("tcp://scheduler", object(), timeout_ms=invalid_timeout_ms)
+        client._forward_one("tcp://scheduler", "request", timeout_ms=invalid_timeout_ms)
 
     socket.close.assert_called_once_with()
 
@@ -247,11 +452,11 @@ def test_async_scheduler_client_waits_for_delayed_response():
         async def reply():
             await server.recv()
             await asyncio.sleep(0.02)
-            await server.send(pickle.dumps({"status": "ok"}))
+            await server.send(encode_message({"status": "ok"}))
 
         reply_task = asyncio.create_task(reply())
         try:
-            result = await client._forward_one(endpoint, object(), timeout_ms=1000)
+            result = await client._forward_one(endpoint, "request", timeout_ms=1000)
             await reply_task
             assert result == {"status": "ok"}
         finally:
@@ -273,7 +478,7 @@ def test_async_scheduler_client_honors_explicit_deadline():
 
         try:
             with pytest.raises(TimeoutError, match="did not respond"):
-                await client._forward_one(endpoint, object(), timeout_ms=10)
+                await client._forward_one(endpoint, "request", timeout_ms=10)
         finally:
             server.close(linger=0)
             context.destroy(linger=0)
@@ -291,7 +496,7 @@ def test_async_scheduler_client_closes_socket_when_cancelled():
         client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
 
         task = asyncio.create_task(
-            client._forward_one("tcp://scheduler", object(), timeout_ms=None)
+            client._forward_one("tcp://scheduler", "request", timeout_ms=None)
         )
         await asyncio.sleep(0)
         task.cancel()
@@ -357,7 +562,7 @@ def test_broker_closes_socket_and_context(monkeypatch, failure):
             ]
         elif failure == "send":
             socket.recv.side_effect = [
-                pickle.dumps("request"),
+                encode_message("request"),
                 asyncio.CancelledError(),
             ]
             socket.send = AsyncMock(side_effect=zmq.ZMQError(zmq.ENOTSOCK))
@@ -453,7 +658,7 @@ def test_reply_file_lifetime(monkeypatch, tmp_path, sync, outcome):
                     payload = (
                         b"bad pickle"
                         if outcome == "bad_pickle"
-                        else pickle.dumps(output)
+                        else encode_message(output)
                     )
                     await server.send_multipart([identity, b"", payload])
                 await finish()
@@ -486,12 +691,14 @@ def test_broker_serves_next_request_after_job_error(monkeypatch, failure):
             run_zeromq_broker(SimpleNamespace(broker_port=port))
         )
         try:
-            payload = b"invalid pickle" if failure == "decode" else pickle.dumps("bad")
+            payload = (
+                b"invalid pickle" if failure == "decode" else encode_message("bad")
+            )
             await socket.send(payload)
-            error = pickle.loads(await asyncio.wait_for(socket.recv(), 5))
+            error = decode_local_reply(await asyncio.wait_for(socket.recv(), 5))
             assert error["status"] == "error" and error["message"]
-            await socket.send(pickle.dumps("next"))
-            reply = pickle.loads(await asyncio.wait_for(socket.recv(), 5))
+            await socket.send(encode_message("next"))
+            reply = decode_local_reply(await asyncio.wait_for(socket.recv(), 5))
             assert reply == {"request": "next"}
             assert not broker.done()
         finally:
@@ -501,3 +708,199 @@ def test_broker_serves_next_request_after_job_error(monkeypatch, failure):
             context.destroy(linger=0)
 
     asyncio.run(run_test())
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_stage_scheduler_rejects_non_result_replies(sync):
+    socket = MagicMock()
+    payload = encode_message({"unexpected": True})
+    if sync:
+        socket.recv.return_value = payload
+        client = SchedulerClient()
+    else:
+        socket.send = AsyncMock()
+        socket.recv = AsyncMock(return_value=payload)
+        client = AsyncSchedulerClient()
+    client.context = SimpleNamespace(socket=lambda _: socket)
+    client.server_args = SimpleNamespace(
+        stage_deployment="plan.json", scheduler_rpc_timeout=1
+    )
+    with pytest.raises(ValueError, match="Invalid deployment scheduler reply"):
+        if sync:
+            client._forward_one("tcp://scheduler", "request", None)
+        else:
+            asyncio.run(client._forward_one("tcp://scheduler", "request", None))
+    socket.recv.assert_called_once()
+
+
+def test_comfyui_device_generator_restored_on_worker_gpu_and_runs_sampler_step(
+    monkeypatch,
+):
+    import torch
+
+    from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+        request_types,
+    )
+    from sglang.multimodal_gen.runtime.ipc.cuda import DeviceGeneratorRef
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.comfyui_latent_preparation import (
+        ComfyUILatentPreparationStage,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    state = torch.Generator().manual_seed(77).get_state()
+
+    class _FakeCudaGenerator(torch.Generator):
+        def __new__(cls):
+            return super().__new__(cls, device="cpu")
+
+        @property
+        def device(self):
+            return torch.device("cuda:0")
+
+        def get_state(self):
+            return state
+
+    fake_cuda_gen = _FakeCudaGenerator()
+    req = Req(
+        sampling_params=SamplingParams(prompt="", width=64, height=64, num_frames=1),
+        latents=torch.ones(1, 4, 8, 8),
+        generator=[fake_cuda_gen, fake_cuda_gen],
+        extra={"comfyui_session_id": "sampler-step-1"},
+    )
+    wire = encode_message([req])
+
+    # Remote disaggregated requests must still reject device_rng.
+    with pytest.raises(ValueError):
+        decode_message(wire, request_types())
+
+    # Local broker decodes to DeviceGeneratorRef without touching CUDA, and can re-encode.
+    broker_decoded = decode_message(wire, local_types())
+    assert isinstance(broker_decoded[0].generator[0], DeviceGeneratorRef)
+    assert broker_decoded[0].generator[0] is broker_decoded[0].generator[1]
+    reencoded = encode_message(broker_decoded)
+
+    restored_devices = []
+
+    def _recording_generator(device):
+        restored_devices.append(str(device))
+        return torch.Generator(device="cpu")
+
+    monkeypatch.setattr(
+        DeviceGeneratorRef, "_create_generator", staticmethod(_recording_generator)
+    )
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(current_platform, "device_type", "cuda")
+
+    # Exercise the real SchedulerClient -> Scheduler.recv_reqs() -> ComfyUI sampler step hop.
+    class _PassthroughScheduler:
+        pass
+
+    step_args = SimpleNamespace(
+        pipeline_config=SimpleNamespace(
+            is_image_gen=True,
+            get_decode_scale_and_shift=lambda *a, **kw: (None, None),
+            normalize_latents=lambda latents, *a, **kw: latents,
+            preprocess_decoding=lambda latents, *a, **kw: latents,
+            vae_config=SimpleNamespace(
+                arch_config=SimpleNamespace(
+                    spatial_compression_ratio=8, temporal_compression_ratio=1
+                )
+            ),
+            dit_config=SimpleNamespace(
+                arch_config=SimpleNamespace(num_channels_latents=4)
+            ),
+            patch_size=1,
+            patch_size_t=1,
+        ),
+        comfyui_mode=True,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.comfyui_latent_preparation.bind_comfyui_session",
+        lambda _b: None,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation.LatentPreparationStage.forward",
+        lambda _self, b, _args: b,
+    )
+
+    context = zmq.Context()
+    receiver = context.socket(zmq.ROUTER)
+    endpoint = f"inproc://comfyui-rng-{uuid.uuid4().hex}"
+    receiver.bind(endpoint)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.receiver = receiver
+    scheduler._socket_lock = threading.Lock()
+    scheduler.worker = SimpleNamespace(local_rank=2)
+    scheduler.server_args = SimpleNamespace(
+        comfyui_mode=True,
+        sp_degree=1,
+        enable_cfg_parallel=False,
+        tp_size=1,
+        pp_size=1,
+    )
+    client = SchedulerClient()
+    client.context = context
+    client.server_args = SimpleNamespace(
+        scheduler_endpoints=[endpoint], scheduler_rpc_timeout=5
+    )
+    client.request_logger = MagicMock()
+
+    stage = ComfyUILatentPreparationStage(
+        scheduler=_PassthroughScheduler(), transformer=None
+    )
+    seen = {}
+    stop_server = threading.Event()
+
+    def serve_once():
+        while not stop_server.is_set():
+            if receiver.poll(50):
+                items = scheduler.recv_reqs()
+                if items:
+                    identity, received = items[0]
+                    stage.verify_input(received, step_args)
+                    out = stage.forward(received, step_args)
+                    seen["received"] = out
+                    receiver.send_multipart(
+                        [
+                            identity,
+                            b"",
+                            encode_message(OutputBatch(noise_pred=out.latents * 2)),
+                        ]
+                    )
+                    return
+
+    server_thread = threading.Thread(target=serve_once)
+    server_thread.start()
+    try:
+        # Send both a direct SchedulerClient hop (with fake CUDA generator) and verify broker re-encode.
+        reply = client.forward([req])
+        server_thread.join(timeout=5)
+        assert not server_thread.is_alive()
+        received = seen["received"]
+        assert restored_devices == ["cuda:2"]
+        assert isinstance(received.generator[0], torch.Generator)
+        assert received.generator[0] is received.generator[1]
+        assert torch.equal(received.generator[0].get_state(), state)
+        assert received.raw_latent_shape == (1, 4, 8, 8)
+        assert isinstance(received.scheduler, _PassthroughScheduler)
+        torch.testing.assert_close(reply.noise_pred, torch.full((1, 4, 8, 8), 2.0))
+
+        # Also verify the broker-forwarded re-encoded message restores identically.
+        restored_devices.clear()
+        client_dealer = context.socket(zmq.DEALER)
+        client_dealer.connect(endpoint)
+        try:
+            client_dealer.send_multipart([b"", reencoded])
+            items = scheduler.recv_reqs()
+            assert len(items) == 1
+            broker_received = items[0][1]
+            assert restored_devices == ["cuda:2"]
+            assert broker_received.generator[0] is broker_received.generator[1]
+            assert torch.equal(broker_received.generator[0].get_state(), state)
+        finally:
+            client_dealer.close(linger=0)
+    finally:
+        stop_server.set()
+        server_thread.join(timeout=2)
+        receiver.close(linger=0)
+        context.term()

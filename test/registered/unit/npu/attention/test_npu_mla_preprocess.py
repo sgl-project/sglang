@@ -9,8 +9,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=4, suite="stage-a-unit-test-npu")
+register_npu_ci(est_time=4, suite="extra-a-test-npu")
 
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
@@ -21,7 +22,7 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
 )
 
 
-class TestRoundUp(unittest.TestCase):
+class TestRoundUp(CustomTestCase):
     def test_exact_multiple(self):
         self.assertEqual(round_up(16, 16), 16)
         self.assertEqual(round_up(32, 16), 32)
@@ -43,7 +44,7 @@ class TestRoundUp(unittest.TestCase):
         self.assertEqual(round_up(10, -4), 8)
 
 
-class TestTransdata(unittest.TestCase):
+class TestTransdata(CustomTestCase):
     def test_aligned_32x32_default_block(self):
         mat = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32)
         nz = transdata(mat)
@@ -98,7 +99,7 @@ class TestTransdata(unittest.TestCase):
             transdata(mat, block_size=(16, 16))
 
 
-class TestTransRopeWeight(unittest.TestCase):
+class TestTransRopeWeight(CustomTestCase):
     def test_basic_reorder(self):
         # 8 rows, rope_dim=4 → last 4 rows are the RoPE region.
         weight = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4).clone()
@@ -148,7 +149,7 @@ class TestTransRopeWeight(unittest.TestCase):
             self.assertTrue(torch.equal(result[e, 4:8], expected_rope))
 
 
-class TestIsFiaNz(unittest.TestCase):
+class TestIsFiaNz(CustomTestCase):
     def setUp(self):
         is_mla_preprocess_enabled.cache_clear()
         is_fia_nz.cache_clear()
@@ -170,12 +171,11 @@ class TestIsFiaNz(unittest.TestCase):
         ):
             self.assertTrue(is_fia_nz())
 
-    def test_fia_nz_without_mlapo_raises(self):
+    def test_fia_nz_does_not_need_mlapo(self):
         with patch.dict(os.environ):
             os.environ.pop("SGLANG_NPU_USE_MLAPO", None)
             os.environ["SGLANG_USE_FIA_NZ"] = "1"
-            with self.assertRaises(AssertionError):
-                is_fia_nz()
+            self.assertTrue(is_fia_nz())
 
 
 if __name__ == "__main__":

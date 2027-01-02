@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=136, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=136, stage="nightly", runner_config="1-gpu-large")
 
 LORA_NAME = "sql"
 LORA_PATH = "philschmid/code-llama-3-1-8b-text-to-sql-lora"
@@ -56,7 +56,7 @@ class TestHiCacheStorageLoRAIsolation(CustomTestCase):
             "--enable-lora",
             "--lora-paths",
             f"{LORA_NAME}={LORA_PATH}",
-            "--max-loras-per-batch",
+            "--max-device-loras",
             "2",
             # Triton keeps radix caching enabled under deterministic inference.
             "--enable-deterministic-inference",

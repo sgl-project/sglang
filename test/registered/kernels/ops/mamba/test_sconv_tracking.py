@@ -1,22 +1,26 @@
-"""Tracking windows preserve Torch's floor division, clamping, and padded rows."""
+"""Tracking windows preserve Torch's floor division, clamping, and padded rows,
+and exact-depth rows."""
 
 import pytest
 import torch
 
 from sglang.kernels.ops.mamba.sconv_tracking import fill_track_conv_indices
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=5, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
 
 
 def _reference(query_starts, tracked, prefix, rows, width, live, chunk):
     output = torch.zeros((rows, width), dtype=torch.int64, device=query_starts.device)
-    delta = tracked[:live].long()
-    if prefix is not None:
-        delta = delta - prefix[:live].long()
-    start = query_starts[:live].long() + (delta // chunk) * chunk - width
+    tracked = tracked[:live].long()
+    base = prefix[:live].long() if prefix is not None else torch.zeros_like(tracked)
+    end = torch.where(
+        tracked < -1, -tracked - 2 - base, (tracked - base) // chunk * chunk
+    )
+    start = query_starts[:live].long() + end - width
     output[:live] = torch.minimum(
         (start[:, None] + torch.arange(width, device=output.device)).clamp_min(0),
         query_starts[-1:].long() - 1,
@@ -72,6 +76,42 @@ def test_negative_offsets_large_prefixes_and_clamping(chunk, total, width):
     torch.testing.assert_close(
         output,
         _reference(query_starts, tracked, prefix, 3, width, 3, chunk),
+        rtol=0,
+        atol=0,
+    )
+
+
+@requires_cuda
+@pytest.mark.parametrize("has_prefix", [False, True])
+def test_exact_depth_rows_end_off_the_chunk_grid(has_prefix):
+    # Rows: normal, tracks nothing (-1), then exact depths mid-chunk, on a chunk,
+    # and at the extend's end.
+    query_starts = torch.tensor([0, 600, 1200, 1800, 2400, 3000], device="cuda")
+    base = torch.full((5,), 300 if has_prefix else 0, device="cuda")
+    depths = torch.tensor([0, 0, 468, 512, 600], device="cuda") + base
+    tracked = torch.where(
+        torch.arange(5, device="cuda") < 2,
+        torch.tensor([879, -1, 0, 0, 0], device="cuda"),
+        -(depths + 2),
+    )
+    prefix = base if has_prefix else None
+    output = torch.full((6, 3), 999, dtype=torch.int64, device="cuda")
+    fill_track_conv_indices(
+        query_start_loc=torch.cat([query_starts, query_starts[-1:]]),
+        track_seqlens=tracked,
+        prefix_lens=prefix,
+        output=output,
+        live=5,
+        chunk_size=128,
+    )
+    expected = _reference(
+        torch.cat([query_starts, query_starts[-1:]]), tracked, prefix, 6, 3, 5, 128
+    )
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    # Independent of the reference: the exact rows end 468, 512, 600 tokens in.
+    torch.testing.assert_close(
+        output[2:5, -1].cpu(),
+        query_starts[2:5].cpu() + torch.tensor([468, 512, 600]) - 1,
         rtol=0,
         atol=0,
     )

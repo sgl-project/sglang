@@ -5,6 +5,9 @@ import pytest
 import torch
 from diffusers import EulerDiscreteScheduler
 
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_dpm_solver_multistep import (
+    DPMSolverMultistepScheduler,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
@@ -52,3 +55,24 @@ def test_sigma_schedule_conversion_and_steps(cls, schedule, bounds):
         assert torch.isfinite(sample).all()
         outputs.append(sample)
     torch.testing.assert_close(*outputs, rtol=0, atol=0)
+
+
+def test_dpm_solver_uses_the_shift_it_is_given():
+    """The loader applies `--flow-shift` with `set_shift` after building the
+    scheduler from the checkpoint's own shift."""
+    flow = {"prediction_type": "flow_prediction", "use_flow_sigmas": True}
+    scheduler = DPMSolverMultistepScheduler(**flow, flow_shift=3.0)
+    scheduler.set_shift(8.0)
+    expected = DPMSolverMultistepScheduler(**flow, flow_shift=8.0)
+    for s in (scheduler, expected):
+        s.set_timesteps(6)
+    torch.testing.assert_close(scheduler.sigmas, expected.sigmas, rtol=0, atol=0)
+    assert scheduler.timesteps.tolist() == expected.timesteps.tolist()
+
+
+def test_flow_match_euler_scheduler_is_truthy():
+    """A scheduler instance is never falsy: `batch.scheduler or default` would
+    otherwise drop the request's own scheduler."""
+    scheduler = FlowMatchEulerDiscreteScheduler()
+    assert scheduler
+    assert len(scheduler) == scheduler.config.num_train_timesteps

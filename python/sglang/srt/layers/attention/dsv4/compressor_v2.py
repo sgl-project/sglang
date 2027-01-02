@@ -11,8 +11,10 @@ from sglang.kernels.ops.attention.dsv4 import (
     compress_forward,
     compress_norm_rope_store,
 )
+from sglang.kernels.ops.attention.dsv4.compress import compress_forward_bf16in
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.hip_attn_block import keeps_bf16_kv_score
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -85,6 +87,7 @@ class CompressorBackendMixin:
         kv_layout: KVLayout = KVLayout.V4,
         fp8_2buff: bool = False,
         kv_cache_rope: Optional[torch.Tensor] = None,
+        bf16_kv_score: bool = False,
     ) -> None:
         assert compress_ratio == 4 or compress_ratio == 128
         assert rotate == is_indexer == (head_dim == 128)
@@ -109,16 +112,38 @@ class CompressorBackendMixin:
             compress_out = kv_score_input.new_empty(
                 (plan[1].shape[0], head_dim), dtype=torch.bfloat16
             )
-        kv_compressed = compress_forward(
-            kv_score_buffer=kv_score_buffer,
-            kv_score_input=kv_score_input,
-            ape=ape.view(-1, head_dim),
-            plan=plan,
-            compress_ratio=compress_ratio,
-            head_dim=head_dim,
-            out=compress_out,
-            is_online=is_online,
-        )
+        if bf16_kv_score and kv_score_input.dtype == torch.bfloat16:
+            # only the fp32-buffer, fp32-ape compress kernels take a bf16 kv_score
+            bf16_kv_score = (
+                not is_online
+                and kv_score_buffer.dtype == torch.float32
+                and ape.dtype == torch.float32
+            )
+            if not bf16_kv_score:
+                kv_score_input = kv_score_input.float()
+        else:
+            bf16_kv_score = False
+        if bf16_kv_score:
+            kv_compressed = compress_forward_bf16in(
+                kv_score_buffer=kv_score_buffer,
+                kv_score_input=kv_score_input,
+                ape=ape.view(-1, head_dim),
+                plan=plan,
+                compress_ratio=compress_ratio,
+                head_dim=head_dim,
+                out=compress_out,
+            )
+        else:
+            kv_compressed = compress_forward(
+                kv_score_buffer=kv_score_buffer,
+                kv_score_input=kv_score_input,
+                ape=ape.view(-1, head_dim),
+                plan=plan,
+                compress_ratio=compress_ratio,
+                head_dim=head_dim,
+                out=compress_out,
+                is_online=is_online,
+            )
 
         # The AITER FP4 writer takes BF16; the compressor mirrors its FP32 norm
         # weight so the conversion stays out of the per-layer forward.
@@ -164,7 +189,17 @@ class CompressorBackendMixin:
 
         token_to_kv_pool = self.token_to_kv_pool
         token_to_kv_pool = cast("DeepSeekV4TokenToKVPool", token_to_kv_pool)
-        kv_score_input = compressor.compute_kv_score(x, forward_batch)
+        # gfx950 attention block: the compress kernel widens a bf16 kv_score on load;
+        # the uniform-fp8, online-compress and online-C128-MTP consumers keep fp32
+        bf16_kv_score = (
+            keeps_bf16_kv_score(compressor)
+            and not token_to_kv_pool.uniform_fp8
+            and not _use_online_compress(128)
+            and getattr(self, "online_c128_mtp", None) is None
+        )
+        kv_score_input = compressor.compute_kv_score(
+            x, forward_batch, keep_bf16=bf16_kv_score
+        )
 
         state_pool = compressor.get_state_pool(self)
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
@@ -250,6 +285,7 @@ class CompressorBackendMixin:
             kv_cache_rope=(
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),
+            bf16_kv_score=bf16_kv_score,
         )
         online_c128_mtp = getattr(self, "online_c128_mtp", None)
         if online_c128_mtp is not None:
@@ -261,99 +297,6 @@ class CompressorBackendMixin:
                     forward_batch, "_original_forward_mode", None
                 )
                 or forward_batch.forward_mode,
-            )
-
-    def _forward_unified_hip(
-        self,
-        token_to_kv_pool: DeepSeekV4TokenToKVPool,
-        kv_score_input: torch.Tensor,
-        state_pool,
-        compressor: Compressor,
-        layer_id: int,
-    ) -> None:
-        """HIP-specific forward path using PyTorch/Triton fallbacks."""
-        from sglang.kernels.ops.attention.dsv4.rope import (
-            fused_norm_rope_inplace_triton,
-        )
-        from sglang.srt.layers.attention.nsa.nsa_indexer import rotate_activation
-
-        compress_ratio = compressor.ratio
-        head_dim = compressor.head_dim
-        is_indexer = compressor.is_in_indexer
-
-        plan = self._get_paged_compress_metadata(compress_ratio)
-        out_loc = self._get_out_loc(compress_ratio)
-
-        # Step 1: compress_forward (always use JIT for both C4 and C128)
-        coff = 2 if is_overlap_compress(compress_ratio) else 1
-        last_dim = 2 * head_dim * coff
-        kv_score_buffer = state_pool.kv_score_buffer.kv_score
-        kv_score_buffer = kv_score_buffer.view(-1, compress_ratio, last_dim)
-
-        kv_compressed = compress_forward(
-            kv_score_buffer=kv_score_buffer,
-            kv_score_input=kv_score_input,
-            ape=compressor.ape.view(-1, head_dim),
-            plan=plan,
-            compress_ratio=compress_ratio,
-            head_dim=head_dim,
-            is_online=False,
-        )
-
-        if kv_compressed.shape[0] == 0:
-            return
-
-        # For decode: zero out non-boundary tokens to prevent corrupting kvcache loc 0.
-        if plan.is_decode:
-            plan_raw = plan[1].view(torch.int32)
-            seq_lens_plan = plan_raw[:, 0].to(torch.int32)
-            is_boundary = (seq_lens_plan % compress_ratio == 0).unsqueeze(-1)
-            kv_compressed = torch.where(
-                is_boundary, kv_compressed, torch.zeros_like(kv_compressed)
-            )
-
-        # Step 2: norm + rope (Triton fallback for precision parity with V1)
-        positions = _extract_positions_from_plan(plan, compress_ratio)
-        positions_safe = positions.clamp(min=0)
-
-        fused_norm_rope_inplace_triton(
-            kv_compressed,
-            compressor.norm.weight,
-            compressor.norm.variance_epsilon,
-            compressor.freqs_cis,
-            positions=positions_safe,
-        )
-
-        # Step 3: optional Hadamard rotation for indexer
-        if compressor.rotate:
-            kv_compressed = rotate_activation(kv_compressed)
-
-        # Step 4: store to kvcache
-        # For decode: store ALL tokens. Non-boundary tokens have out_loc=0 (safe).
-        # For prefill: plan_c already only contains valid entries.
-        if plan.is_decode:
-            kv_to_store = kv_compressed
-            out_loc_to_store = out_loc
-        else:
-            kv_to_store = kv_compressed
-            plan_raw = plan[1].view(torch.int32)
-            ragged_ids = plan_raw[:, 1].to(torch.int32) & 0xFFFF
-            out_loc_to_store = out_loc[ragged_ids.long()]
-
-        if kv_to_store.shape[0] == 0:
-            return
-
-        if is_indexer:
-            token_to_kv_pool.set_index_k_fused(
-                layer_id=layer_id,
-                loc=out_loc_to_store,
-                cache_k=kv_to_store,
-            )
-        else:
-            token_to_kv_pool.set_extra_key_buffer_fused(
-                layer_id=layer_id,
-                loc=out_loc_to_store,
-                cache_k=kv_to_store,
             )
 
     # NOTE: alias for backward compatibility
@@ -388,7 +331,6 @@ def create_paged_compressor_data(
     if _use_online_compress(compress_ratio):
         return _create_online_paged_compressor_data(
             is_prefill=is_prefill,
-            token_to_kv_pool=token_to_kv_pool,
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
@@ -449,7 +391,6 @@ def create_paged_compressor_data(
 def _create_online_paged_compressor_data(
     *,
     is_prefill: bool,
-    token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     req_pool_indices: torch.Tensor,
     seq_lens: torch.Tensor,

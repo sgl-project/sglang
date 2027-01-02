@@ -1,5 +1,9 @@
+import copy
+from typing import Optional
+
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
 
@@ -35,6 +39,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         ple_offload_dir=None,
         ple_embedding_dtype=None,
         index_share_for_mtp_iteration=True,
+        source_model_type=None,
         rope_parameters=None,
         layer_types=None,
         **kwargs,
@@ -78,6 +83,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         self.ple_embedding_dtype = ple_embedding_dtype
         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
+        self.source_model_type = source_model_type
 
     @property
     def layers_block_type(self):
@@ -170,3 +176,73 @@ class Qwen4ExpConfig(PretrainedConfig):
             self.text_config, "rope_parameters", {}
         )
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+
+
+class _Qwen4ConfigAlias(Qwen4ExpConfig):
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        normalized = normalize_qwen4_config_dict(
+            {**config_dict, "model_type": cls.model_type}
+        )
+        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
+
+
+class Qwen4MoeConfig(_Qwen4ConfigAlias):
+    model_type = "qwen4_moe"
+
+
+class Qwen4Config(_Qwen4ConfigAlias):
+    model_type = "qwen4"
+
+
+QWEN4_MODEL_TYPES = (Qwen4MoeConfig.model_type, Qwen4Config.model_type)
+_QWEN4_ARCHITECTURES = {
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+    "Qwen4ForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+}
+
+
+def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
+    model_type = config_dict.get("model_type")
+    if model_type not in QWEN4_MODEL_TYPES:
+        return None
+    normalized = copy.deepcopy(config_dict)
+    normalized["model_type"] = Qwen4ExpConfig.model_type
+    normalized["architectures"] = [
+        _QWEN4_ARCHITECTURES.get(arch, arch)
+        for arch in normalized.get("architectures") or []
+    ]
+    text_config = normalized.get("text_config")
+    if isinstance(text_config, dict):
+        text_config["model_type"] = Qwen4ExpTextConfig.model_type
+    else:
+        text_config = normalized
+    text_config["source_model_type"] = model_type
+    if model_type == "qwen4" and not text_config.get("num_experts"):
+        text_config["num_experts"] = None
+    vision_config = normalized.get("vision_config")
+    if isinstance(vision_config, dict):
+        vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
+    return normalized
+
+
+def _configure_qwen4_exp_draft(model_config) -> None:
+    from sglang.srt.hf_transformers import get_hf_text_config
+
+    # The target's ModelConfig shares this hf_config object; deep-copy before
+    # the MTP rewrites below so the target keeps its full depth.
+    model_config.hf_config = copy.deepcopy(model_config.hf_config)
+    model_config.hf_text_config = get_hf_text_config(model_config.hf_config)
+    model_config.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
+    text_config = model_config.hf_text_config
+    text_config.num_nextn_predict_layers = 1
+    # layers_block_type follows layer_types, not num_hidden_layers, so both
+    # must shrink for the draft's full_attention_layer_ids to be [0].
+    text_config.num_hidden_layers = 1
+    text_config.layer_types = ["full_attention"]
+    text_config.full_attention_interval = 1
+
+
+register_draft_model_config(
+    "Qwen4ExpForConditionalGeneration", _configure_qwen4_exp_draft
+)
