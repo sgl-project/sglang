@@ -138,6 +138,41 @@ class TestCpuOffloader(CustomTestCase):
                 for projection in projections:
                     self.assertEqual(projection.weight.device.type, "cpu")
 
+    @torch.no_grad()
+    def test_tied_state_across_offloaded_forwards(self) -> None:
+        """Repeated forwards must preserve tied weights and buffers across CPU offload."""
+
+        class TiedProjection(nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.proj = nn.Linear(2, 2, bias=False, device=device)
+                self.weight = self.proj.weight
+                self.register_buffer("scale", torch.tensor([2.0, 3.0], device=device))
+                self.proj.register_buffer("scale", self.scale)
+
+            def forward(self, x):
+                return (
+                    self.proj(x) * self.scale
+                    + F.linear(x, self.weight) * self.proj.scale
+                )
+
+        model = TiedProjection(self.device)
+        inputs = torch.tensor([[1.0, 2.0]], device=self.device)
+        weight, scale = model.weight, model.scale
+        weight.fill_(1)
+        expected = model(inputs)
+        OffloaderV1(cpu_offload_max_bytes=1024).maybe_offload_to_cpu(model)
+        self.assertEqual(weight.device.type, "cpu")
+
+        for factor in (1, 2):
+            weight.fill_(factor)
+            torch.testing.assert_close(model(inputs), expected * factor)
+            self.assertEqual(weight.device.type, "cpu")
+            self.assertIs(model.weight, weight)
+            self.assertIs(model.proj.weight, weight)
+            self.assertIs(model.scale, scale)
+            self.assertIs(model.proj.scale, scale)
+
     def test_indexer_runs_outside_offloaded_forward(self) -> None:
         """Graph replay must run indexer projections after the layer restores CPU weights."""
         with torch.no_grad():
