@@ -2,6 +2,7 @@
 compiled offline for gfx942 (64 KB) and gfx950 (160 KB), no GPU needed."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -26,14 +27,17 @@ BF16 = 2
 
 @pytest.fixture
 def arch(monkeypatch, request):
+    """A simulated GPU of the parametrized arch, in Triton's default copy mode."""
+    props = {"max_shared_mem": LDS_BYTES[request.param], "arch": request.param}
+    utils = SimpleNamespace(get_device_properties=lambda device: props)
+    monkeypatch.setattr(triton.runtime.driver, "_active", SimpleNamespace(utils=utils))
     monkeypatch.setattr(linear, "_is_hip", True)
-    monkeypatch.setattr(
-        linear,
-        "lds_layout",
-        lambda device: (LDS_BYTES[request.param], request.param == "gfx942"),
-    )
+    monkeypatch.delenv("TRITON_HIP_USE_ASYNC_COPY", raising=False)
+    linear.lds_layout.cache_clear()
     linear._k_group_partials_stages.cache_clear()
-    return request.param
+    yield request.param
+    linear.lds_layout.cache_clear()
+    linear._k_group_partials_stages.cache_clear()
 
 
 DEVICE = torch.device("cuda", 0)
@@ -86,6 +90,19 @@ def test_router_tile_overflows_gfx942_at_three_stages(arch):
     block_m, block_n = linear._k_group_blocks(128, 384)
     assert _compile_partials(arch, block_m, block_n, 3, 384) > LDS_BYTES[arch]
     assert linear._k_group_partials_stages(block_m, block_n, 256, BF16, DEVICE) == 2
+
+
+@pytest.mark.parametrize("arch", ["gfx942"], indirect=True)
+@pytest.mark.parametrize("rows, stages", [(16, 3), (32, 2), (64, 2), (128, 1)])
+def test_router_stages_fit_gfx942_lds_with_async_copy(monkeypatch, arch, rows, stages):
+    """TRITON_HIP_USE_ASYNC_COPY=1 keeps every stage in LDS; counting one fewer
+    overflowed gfx942's 64 KB at 32, 64 and 128 rows."""
+    monkeypatch.setenv("TRITON_HIP_USE_ASYNC_COPY", "1")
+    block_m, block_n = linear._k_group_blocks(rows, 384)
+    num_stages = linear._k_group_partials_stages(block_m, block_n, 256, BF16, DEVICE)
+    shared = _compile_partials(arch, block_m, block_n, num_stages, 384)
+    assert shared <= LDS_BYTES[arch], (num_stages, shared)
+    assert num_stages == stages
 
 
 def test_fit_num_stages_is_a_noop_off_rocm(monkeypatch):
