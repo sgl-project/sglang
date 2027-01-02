@@ -606,6 +606,50 @@ def test_causal_conv3d_cat_pad_torch_compile():
     )
 
 
+def test_causal_conv3d_cat_pad_preserves_caller_padding_and_alignment():
+    from sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit import (
+        _jit_causal_conv3d_cat_pad_module,
+    )
+    from sglang.multimodal_gen.runtime.layers.parallel_conv import (
+        causal_conv3d_cat_pad,
+    )
+
+    x, cache_x, _ = _conv3d_inputs(64, 2, 8, 8, 1)
+    padding = [0, 0, 0, 0, 2, 0]
+    first = causal_conv3d_cat_pad(x, cache_x, padding)
+    second = causal_conv3d_cat_pad(x, cache_x, padding)
+    assert padding == [0, 0, 0, 0, 2, 0]
+    assert first.shape == (1, 64, 4, 8, 8)
+    assert torch.equal(first, second)
+
+    out_shape = (1, 64, 3, 10, 10)
+    out_numel = 64 * 3 * 10 * 10
+    raw_out = torch.empty(out_numel + 1, dtype=torch.bfloat16, device=DEVICE)
+    unaligned_out = raw_out[1:].view(out_shape)
+    assert unaligned_out.data_ptr() % 16 != 0
+    mod = _jit_causal_conv3d_cat_pad_module(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        mod.causal_conv3d_cat_pad(unaligned_out, x, cache_x, 1, 1, 1, 1, 1, 0)
+
+
+def test_magi2_direct_ep_exchange_requires_16b_alignment():
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        exch = Magi2DirectEPExchange(object(), num_heads=4, head_dim=64)
+
+    exch._unavailable = True
+    base = torch.empty((9, 256), device=DEVICE, dtype=torch.bfloat16)
+    unaligned_8b = base.view(-1)[4 : 4 + 8 * 256].view(8, 256)
+    assert unaligned_8b.data_ptr() % 8 == 0
+    assert unaligned_8b.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="Invalid MAGI-2 direct EP head layout"):
+        exch.exchange(unaligned_8b, returning=False, beside=None)
+
+
 # ---------------------------------------------------------------------------
 # Wan causal VAE cache kernels
 # ---------------------------------------------------------------------------

@@ -240,8 +240,8 @@ def _get_arch_config(
     device: capability source; pass ``qkv.device`` in multi-GPU single-process
             setups so the right tuning bucket is chosen (defaults to current device).
     """
-    if not torch.cuda.is_available():
-        cap = (9, 0)  # assume modern when querying from CPU
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        cap = (9, 0)  # assume modern when querying from CPU/HIP
     else:
         if device is None:
             dev_idx = torch.cuda.current_device()
@@ -1210,7 +1210,7 @@ def _pick_phase_b_d_splits(dot_precision: int = 0):
     try:
         import torch
 
-        if not torch.cuda.is_available():
+        if not torch.cuda.is_available() or torch.version.hip is not None:
             return (1, None, None, None)
         dev = torch.cuda.current_device()
         cache_key = (dev, dot_precision)

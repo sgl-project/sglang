@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import weakref
-from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -227,21 +226,10 @@ class Magi2DirectEPExchange:
         self._vote_buf: torch.Tensor | None = None
         self._max_ctas: int = 256
         self._compiled_returns: set[bool] = set()
-        self._scoped_graph_owner: object | None = None
         self._active_graph_owners: list[weakref.ReferenceType[object]] = []
         self._active_captured_untracked: bool = False
         self._pinned_graph_allocations: list[_PinnedGraphAllocation] = []
         self._unavailable: bool = False
-
-    @contextmanager
-    def graph_capture_scope(self, graph_owner: object):
-        """Bind ``graph_owner``'s lifetime to allocations captured inside this block."""
-        prev = self._scoped_graph_owner
-        self._scoped_graph_owner = graph_owner
-        try:
-            yield
-        finally:
-            self._scoped_graph_owner = prev
 
     def _on_graph_owner_collected(self, _ref: object) -> None:
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -249,16 +237,15 @@ class Magi2DirectEPExchange:
         self.prune_graph_allocations()
 
     def _record_graph_capture(self, graph_owner: object | None) -> None:
-        owner = graph_owner if graph_owner is not None else self._scoped_graph_owner
-        if owner is None:
+        if graph_owner is None:
             self._active_captured_untracked = True
             return
         for existing in self._active_graph_owners:
-            if existing() is owner:
+            if existing() is graph_owner:
                 return
         try:
             self._active_graph_owners.append(
-                weakref.ref(owner, self._on_graph_owner_collected)
+                weakref.ref(graph_owner, self._on_graph_owner_collected)
             )
         except TypeError:
             self._active_captured_untracked = True
@@ -519,7 +506,7 @@ class Magi2DirectEPExchange:
             or not x.is_cuda
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
-            or x.data_ptr() % 8 != 0
+            or x.data_ptr() % 16 != 0
         ):
             raise ValueError(
                 f"Invalid MAGI-2 direct EP head layout: shape={tuple(x.shape)}, "

@@ -293,7 +293,7 @@ def get_zmq_socket(
 
 def set_cuda_arch():
     """Set CUDA architecture for compilation. Only applies to CUDA devices."""
-    if torch.cuda.is_available():
+    if torch.version.hip is None and torch.cuda.is_available():
         capability = torch.cuda.get_device_capability()
         arch = f"{capability[0]}.{capability[1]}"
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{arch}{'+PTX' if arch == '9.0' else ''}"
@@ -304,9 +304,11 @@ def set_cuda_arch():
 
 
 def set_musa_arch():
-    capability = torch.cuda.get_device_capability()
-    arch = f"{capability[0]}{capability[1]}"
-    os.environ["TORCH_MUSA_ARCH_LIST"] = f"{arch}"
+    musa_mod = getattr(torch, "musa", None)
+    if musa_mod is not None and musa_mod.is_available():
+        capability = musa_mod.get_device_capability()
+        arch = f"{capability[0]}{capability[1]}"
+        os.environ["TORCH_MUSA_ARCH_LIST"] = f"{arch}"
 
 
 # env var managements

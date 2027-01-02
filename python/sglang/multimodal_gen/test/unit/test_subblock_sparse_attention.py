@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_att
     _dit_layer_index,
     _run_subblock_sparse_attention,
     _sm90_sparse_attention,
+    _sm100_sparse_attention,
 )
 
 HEAD_DIM = 128
@@ -303,6 +304,40 @@ class TestSubBlockSparseBackend(unittest.TestCase):
             captured["block_sparse_tensors"].mask_block_idx,
             captured["mask_block_idx"],
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_sm100_adapter_forwards_sm103_requirement_and_pads_kv(self):
+        q = torch.empty((1, 64, 1, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+        k = torch.zeros((1, 65, 1, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+        v = torch.zeros_like(k)
+        index = torch.zeros((1, 1, 1, 2), device="cuda", dtype=torch.int32)
+        seen_sm103: list[bool] = []
+        seen_k_lens: list[int] = []
+
+        def fake_loader(*, require_sm103: bool = False):
+            seen_sm103.append(require_sm103)
+
+            def fake_kernel(q_in, k_in, v_in, idx, topk, **_kwargs):
+                seen_k_lens.append(k_in.shape[1])
+                return q_in, None
+
+            return fake_kernel
+
+        for cap in ((10, 0), (10, 3)):
+            with (
+                patch.object(torch.version, "hip", None),
+                patch("torch.cuda.get_device_capability", return_value=cap),
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.attention.backends."
+                    "subblock_sparse_attn.load_bsa_attn_blk64_fwd",
+                    side_effect=fake_loader,
+                ),
+            ):
+                out = _sm100_sparse_attention(q, k, v, index, 2, HEAD_DIM**-0.5)
+                self.assertIs(out, q)
+
+        self.assertEqual(seen_sm103, [False, True])
+        self.assertEqual(seen_k_lens, [128, 128])
 
 
 class TestSubBlockGating(unittest.TestCase):

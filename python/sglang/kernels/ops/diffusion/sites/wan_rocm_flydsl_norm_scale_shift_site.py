@@ -7,12 +7,12 @@ and restore the reference path for exact/lossless requests.
 
 from torch import nn
 
+from sglang.kernels.ops.diffusion.common.platform import is_hip
 from sglang.kernels.ops.diffusion.sites.quality_gate import QualityGatedFusion
-from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 def _static_reject_reason(site: nn.Module) -> str | None:
-    if not current_platform.is_rocm():
+    if not is_hip():
         return "requires ROCm"
     # Read the same process-level permission as the layer dispatch. This
     # import runs only at mount time, after layer construction has finished.

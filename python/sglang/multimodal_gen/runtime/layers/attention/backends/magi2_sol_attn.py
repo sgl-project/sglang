@@ -240,12 +240,31 @@ def _sol2_video(q, k, v, beta, chunk_spec="auto"):
     return out.view(1, length, heads, dim), lse.view(1, heads, length)
 
 
+_DENSE_FA_IMPL_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _get_dense_fa_impl(num_heads: int, num_kv_heads: int):
+    key = (num_heads, num_kv_heads)
+    impl = _DENSE_FA_IMPL_CACHE.get(key)
+    if impl is None:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+            FlashAttentionImpl,
+        )
+
+        impl = FlashAttentionImpl(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=_SOL_HEAD_DIM,
+            causal=False,
+            softmax_scale=_SOL_HEAD_DIM**-0.5,
+            is_cross_attention=True,
+        )
+        _DENSE_FA_IMPL_CACHE[key] = impl
+    return impl
+
+
 def _sol2_mixed(q, k, v, cfg, exact_mask, cache):
     """Use BF16 FA for both directions involving protected blocks."""
-    from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
-        FlashAttentionImpl,
-    )
-
     beta, chunk = cfg["beta"], cfg["gqa_head_chunk"]
     if exact_mask is None:
         return _sol2_video(q, k, v, beta, chunk)
@@ -261,14 +280,7 @@ def _sol2_mixed(q, k, v, cfg, exact_mask, cache):
     if not protected.numel():
         return _sol2_video(q, k, v, beta, chunk)
 
-    dense = FlashAttentionImpl(
-        num_heads=q.size(2),
-        num_kv_heads=k.size(2),
-        head_size=_SOL_HEAD_DIM,
-        causal=False,
-        softmax_scale=_SOL_HEAD_DIM**-0.5,
-        is_cross_attention=True,
-    )
+    dense = _get_dense_fa_impl(q.size(2), k.size(2))
     qv = q.index_select(1, video)
     vv, lv = _sol2_video(
         qv, k.index_select(1, video), v.index_select(1, video), beta, chunk
@@ -406,8 +418,10 @@ def try_magi2_cuda_sol_attend(
     h_kv = int(k_valid.shape[2])
     if h_kv <= 0 or h_q % h_kv != 0:
         return _fallback("unsupported_gqa", f"h_q={h_q}, h_kv={h_kv}")
+    if torch.version.hip is not None or not q_valid.is_cuda:
+        return _fallback("unsupported_non_cuda")
+    arch = tuple(torch.cuda.get_device_capability(q_valid.device))
     if cfg["version"] == 2:
-        arch = torch.cuda.get_device_capability(q_valid.device)
         if arch not in ((10, 3), (12, 0)):
             return _fallback(
                 "unsupported_sol2_arch",
@@ -443,7 +457,6 @@ def try_magi2_cuda_sol_attend(
         _SOL_PARAMS_CACHE = frozenset(inspect.signature(sol_attn).parameters)
 
     kv_splits = _resolve_kv_splits(q_valid, cfg["kv_splits"])
-    arch = tuple(torch.cuda.get_device_capability(q_valid.device))
     if arch != (9, 0) and kv_splits != 1:
         _log_fallback_once(
             "kv_splits_clamped_non_sm90",

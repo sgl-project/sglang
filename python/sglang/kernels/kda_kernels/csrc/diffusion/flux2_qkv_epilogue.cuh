@@ -171,10 +171,13 @@ struct Flux2QKVEpilogueKernel {
     D.set_value(kHeadDim);
     device.set_options<kDLGPU>();
 
+    constexpr int64_t kStorageBytes = sizeof(device::AlignedVector<packed_t<bf16_t>, kVecSize>);
+
     TensorMatcher({NI, H, D})
         .with_strides({-1, D, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(kStorageBytes)
         .verify(img_q)
         .verify(img_k)
         .verify(img_v);
@@ -182,19 +185,31 @@ struct Flux2QKVEpilogueKernel {
         .with_strides({-1, D, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(kStorageBytes)
         .verify(txt_q)
         .verify(txt_k)
         .verify(txt_v);
     N.set_value(NI.unwrap() + NT.unwrap());
-    TensorMatcher({N, H, D}).with_dtype<bf16_t>().with_device(device).verify(joint_q).verify(joint_k).verify(joint_v);
+    TensorMatcher({N, H, D})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kStorageBytes)
+        .verify(joint_q)
+        .verify(joint_k)
+        .verify(joint_v);
     TensorMatcher({D})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(kStorageBytes)
         .verify(img_q_weight)
         .verify(img_k_weight)
         .verify(txt_q_weight)
         .verify(txt_k_weight);
-    TensorMatcher({-1, D}).with_dtype<fp32_t>().with_device(device).verify(cos_sin_cache);
+    TensorMatcher({-1, D})
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .ensure_alignment(sizeof(float))
+        .verify(cos_sin_cache);
 
     RuntimeCheck(
         img_q.stride(0) == img_k.stride(0) && img_q.stride(0) == img_v.stride(0),
@@ -250,7 +265,7 @@ struct Flux2QKVEpilogueKernel {
     };
 
     const uint32_t sm_count = runtime::get_sm_count(device.unwrap().device_id);
-    static const uint32_t blocks_per_sm = runtime::get_blocks_per_sm(flux2_qkv_epilogue_kernel, kThreads);
+    const uint32_t blocks_per_sm = runtime::get_blocks_per_sm(flux2_qkv_epilogue_kernel, kThreads);
     const uint32_t needed_blocks = div_ceil(total_works, uint32_t(kWarps));
     const uint32_t blocks = std::min(blocks_per_sm * sm_count, needed_blocks);
     LaunchKernel(blocks, kThreads, device.unwrap())(flux2_qkv_epilogue_kernel, params);

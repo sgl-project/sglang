@@ -14,6 +14,7 @@ from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 
 _BLOCK = 4096
 _NUM_WARPS = 8
+_BLACKWELL_OR_SM12X_CAPS = ((10, 0), (10, 3), (12, 0), (12, 1))
 
 
 @triton.jit
@@ -93,8 +94,10 @@ def try_flux2_token_cat_fp8(
         return None
     if (
         torch.cuda.is_current_stream_capturing()
+        or torch.version.hip is not None
         or torch.version.cuda is None
-        or torch.cuda.get_device_capability(attention.device)[0] < 10
+        or torch.cuda.get_device_capability(attention.device)
+        not in _BLACKWELL_OR_SM12X_CAPS
     ):
         return None
     if not (

@@ -47,11 +47,20 @@ def _parse_layer_ranges(spec: str | int | None) -> frozenset[int]:
     return frozenset(layers)
 
 
+def _cuda_capability(device: torch.device) -> tuple[int, int] | None:
+    if device.type != "cuda" or torch.version.hip is not None:
+        return None
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except (AssertionError, RuntimeError):
+        return None
+    return (int(major), int(minor))
+
+
 def _resolve_kv_splits(q: torch.Tensor, kv_splits: int | str | None) -> int:
     if kv_splits not in (None, "auto"):
         return int(kv_splits)
-    arch = tuple(torch.cuda.get_device_capability(q.device))
-    if arch == (9, 0) and q.shape[1] >= 65536:
+    if _cuda_capability(q.device) == (9, 0) and q.shape[1] >= 65536:
         try:
             import cuda.bindings.driver  # noqa: F401
             import cutlass.cute  # noqa: F401
@@ -139,8 +148,9 @@ class SolAttnImpl(AttentionImpl):
         match = re.search(r"blocks\.(\d+)", prefix)
         return int(match.group(1)) if match else None
 
-    def _should_use_dense(self) -> bool:
-        cfg = _get_sol_attn_runtime_config()
+    def _should_use_dense(self, cfg: dict | None = None) -> bool:
+        if cfg is None:
+            cfg = _get_sol_attn_runtime_config()
         try:
             from sglang.multimodal_gen.runtime.managers.forward_context import (
                 get_forward_context,
@@ -223,10 +233,12 @@ class SolAttnImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        cfg: dict | None = None,
     ) -> torch.Tensor:
         from sol_attn import sol_attn
 
-        cfg = _get_sol_attn_runtime_config()
+        if cfg is None:
+            cfg = _get_sol_attn_runtime_config()
         q = query.unsqueeze(0).contiguous()
         k = key.unsqueeze(0).contiguous()
         v = value.unsqueeze(0).contiguous()
@@ -244,9 +256,8 @@ class SolAttnImpl(AttentionImpl):
             "sink_tokens": cfg["sink_tokens"],
         }
         # Wan2GP Ada port: INT8-QK Triton; official NVlabs API has no int8_qk.
-        if "int8_qk" in self._sol_params and tuple(
-            torch.cuda.get_device_capability(q.device)
-        ) >= (8, 9):
+        cap = _cuda_capability(q.device)
+        if "int8_qk" in self._sol_params and cap is not None and cap >= (8, 9):
             kwargs["int8_qk"] = True
         kwargs = {k: v for k, v in kwargs.items() if k in self._sol_params}
         return sol_attn(q, k, v, **kwargs).squeeze(0)
@@ -259,9 +270,10 @@ class SolAttnImpl(AttentionImpl):
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
         del attn_metadata
+        cfg = _get_sol_attn_runtime_config()
         # ``query`` is NHD: [B, T, H, D]
-        if self._should_use_dense():
-            if _get_sol_attn_runtime_config()["dense_backend"] == "sage_attn":
+        if self._should_use_dense(cfg):
+            if cfg["dense_backend"] == "sage_attn":
                 return self._dense_sage(query, key, value)
             # NHD [B, T, H, D] → packed THD [B*T, H, D] (plain reshape; do not
             # transpose — that would scramble token order for flash_attn_varlen).
@@ -287,7 +299,7 @@ class SolAttnImpl(AttentionImpl):
         q = query.reshape(query.shape[0] * query.shape[1], query.shape[2], -1)
         k = key.reshape(key.shape[0] * key.shape[1], key.shape[2], -1)
         v = value.reshape(value.shape[0] * value.shape[1], value.shape[2], -1)
-        out = self._run_sol_attn_thd(q, k, v)
+        out = self._run_sol_attn_thd(q, k, v, cfg)
         return out.reshape(query.shape[0], query.shape[1], query.shape[2], -1)
 
     def _run_sol_attn2(
@@ -337,7 +349,8 @@ class SolAttnImpl(AttentionImpl):
     ) -> torch.Tensor:
         context = get_forward_context_or_none()
         metadata = context.attn_metadata if context is not None else None
-        dense = self._should_use_dense()
+        cfg = _get_sol_attn_runtime_config()
+        dense = self._should_use_dense(cfg)
         if isinstance(metadata, SolAttn2Metadata):
             # Keep unrelated packed sequences and the text refiner isolated.
             if (
@@ -345,8 +358,7 @@ class SolAttnImpl(AttentionImpl):
                 or cu_seqlens_host != metadata.bounds
                 or metadata.bounds != (0, max_seqlen, query.size(0))
                 or not 0 <= metadata.prefix_tokens < max_seqlen
-                or torch.cuda.get_device_capability(query.device)
-                not in ((10, 3), (12, 0))
+                or _cuda_capability(query.device) not in ((10, 3), (12, 0))
             ):
                 return self._dense_fa(
                     query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
@@ -354,9 +366,9 @@ class SolAttnImpl(AttentionImpl):
             if not dense:
                 return self._run_sol_attn2(query, key, value, max_seqlen, metadata)
         if dense:
-            if _get_sol_attn_runtime_config()["dense_backend"] == "sage_attn":
+            if cfg["dense_backend"] == "sage_attn":
                 return self._dense_sage(query, key, value, cu_seqlens=cu_seqlens)
             return self._dense_fa(
                 query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
             )
-        return self._run_sol_attn_thd(query, key, value)
+        return self._run_sol_attn_thd(query, key, value, cfg)

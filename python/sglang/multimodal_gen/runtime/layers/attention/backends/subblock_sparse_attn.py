@@ -115,9 +115,24 @@ _MAX_ROUTED_BLOCK_PAIRS = 2**29
 _DIT_LAYER_PREFIX = re.compile(r"^blocks\.(\d+)\.")
 
 
+def _cuda_capability(device: torch.device | None = None) -> tuple[int, int] | None:
+    if torch.version.hip is not None:
+        return None
+    if device is None:
+        if not torch.cuda.is_available():
+            return None
+        return torch.cuda.get_device_capability()
+    if device.type != "cuda":
+        return None
+    try:
+        return torch.cuda.get_device_capability(device)
+    except (AssertionError, RuntimeError):
+        return None
+
+
 def _sage_key_block_size() -> int:
     # Resolve on the worker's current device, after device initialization.
-    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0):
+    if _cuda_capability() == (12, 0):
         return SUBBLOCK_SPARSE_BLOCK_SIZE
     return SAGE_FP8_SM90_KEY_BLOCK_SIZE
 
@@ -232,7 +247,9 @@ def _sm100_sparse_attention(
         # times a NaN past the end of V still poisons the output.
         k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, padding))
         v = torch.nn.functional.pad(v, (0, 0, 0, 0, 0, padding))
-    out = load_bsa_attn_blk64_fwd()(
+    out = load_bsa_attn_blk64_fwd(
+        require_sm103=(_cuda_capability(q.device) == (10, 3))
+    )(
         q,
         k,
         v,
@@ -326,9 +343,14 @@ def _get_subblock_sparse_attention_runner(
     device: torch.device, compute_mode: str = DEFAULT_COMPUTE_MODE
 ):
     """Resolve the architecture/mode-specific kernel once per CUDA device."""
-    capability = torch.cuda.get_device_capability(device)
     if compute_mode not in ("bf16", "sage_fp8"):
         raise ValueError(f"unknown SubBlock compute mode {compute_mode!r}")
+    capability = _cuda_capability(device)
+    if capability is None:
+        raise RuntimeError(
+            "SubBlock sparse attention requires an NVIDIA CUDA device with compute "
+            f"capability 9.0, 10.0, 10.3, or 12.0; got device={device}."
+        )
     if capability == (9, 0):
         if compute_mode == "bf16":
             return _sm90_sparse_attention
@@ -566,8 +588,7 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
             self.schedule.compute_mode == "sage_fp8"
             and dense_sage
             and self.layer_idx is not None
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (12, 0)
+            and _cuda_capability() == (12, 0)
         ):
             from sglang.multimodal_gen.runtime.layers.attention.backends.sage_attn import (
                 SageAttentionImpl,
