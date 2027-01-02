@@ -172,7 +172,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -261,6 +261,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     ceil_align,
+    get_hip_version,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
@@ -490,16 +491,32 @@ _wo_a_fp8_mxscale_fused_invrope = None
 _wo_a_fp8_mxscale_prequant = None
 _wo_a_weight_scale_to_e8m0 = None
 _hip = None
+# gfx950 V4.1 decode / verify: the attention kernel also does the inverse RoPE and the
+# block32 wo_a mxfp8 quant (aiter fused_norm_rope_attn_rope_cast).
+_FUSED_ATTN_WO_A = False
+# Above 768 rows aiter leaves its decode kernel for one that ROCm 10's clang 23 builds
+# slower than the separate launches: from HIP 7.15 on, only decode / verify up to 768 rows
+# take the fusion. Below it, any row count does, and plain prefill too.
+_FUSED_ATTN_WO_A_ANY_ROWS = False
+_FUSED_ATTN_WO_A_DECODE_ROWS = 768
 if _is_hip:
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
+        WO_A_MXFP8_BLOCK32,
+        _wo_a_bmm,
         apply_wo_a_fp8_mxscale,
         apply_wo_a_fp8_mxscale_fused_invrope,
         apply_wo_a_fp8_mxscale_prequant,
         is_wo_a_fp8_fused_invrope_supported,
         is_wo_a_fp8_mxscale_supported,
+        wo_a_bmm_fused_quant,
+        wo_a_fp8_block,
+        wo_a_fused_quant_supported,
         wo_a_weight_scale_to_e8m0,
     )
+
+    _FUSED_ATTN_WO_A = _use_aiter and _is_gfx95_supported
+    _FUSED_ATTN_WO_A_ANY_ROWS = _FUSED_ATTN_WO_A and get_hip_version() < (7, 15)
 
     if is_wo_a_fp8_mxscale_supported():
         _wo_a_fp8_mxscale = apply_wo_a_fp8_mxscale
@@ -3191,6 +3208,11 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             attn_q = q_padded if q_padded is not None else q
+            wo_a_rope = (
+                self._fused_attn_wo_a_rope(positions, forward_batch, q_padded)
+                if _FUSED_ATTN_WO_A and not enable_decode_dp_for_prefill_cp
+                else None
+            )
             save_kv_cache = False
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
@@ -3222,6 +3244,8 @@ class MQALayer(MqaAttentionBase):
                 attn_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
                 if q_rope_freqs is not None:
                     attn_kwargs["q_rope_freqs"] = q_rope_freqs
+                if wo_a_rope is not None:
+                    attn_kwargs["wo_a_rope"] = wo_a_rope
                 if enable_decode_dp_for_prefill_cp:
                     attn_kwargs["query_layout"] = query_layout
                 o = attn_backend.forward(
@@ -3235,7 +3259,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
-            o = o[:, tp_slice, :]
+            if wo_a_rope is None or not isinstance(o, tuple):
+                o = o[:, tp_slice, :]
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -3250,7 +3275,77 @@ class MQALayer(MqaAttentionBase):
             else projected
         )
 
+    def _fused_attn_wo_a_rope(self, positions, forward_batch, q_padded):
+        """(cos, sin, positions) for the attention to return the block32 wo_a mxfp8
+        operands itself, or None to keep the bf16 output and the separate front end."""
+        mode = forward_batch.forward_mode
+        if not (
+            q_padded is None
+            and self.wo_a_fp8
+            and _wo_a_fp8_mxscale_fused_invrope is not None
+            and (
+                (_FUSED_ATTN_WO_A_ANY_ROWS and mode == ForwardMode.EXTEND)
+                or (
+                    (mode.is_decode() or mode.is_target_verify())
+                    and (
+                        _FUSED_ATTN_WO_A_ANY_ROWS
+                        or positions.shape[0] <= _FUSED_ATTN_WO_A_DECODE_ROWS
+                    )
+                )
+            )
+            and not is_in_breakable_cuda_graph()
+        ):
+            return None
+        if not hasattr(self, "_fused_attn_wo_a_ok"):
+            self._fused_attn_wo_a_ok = (
+                wo_a_fp8_block(self.wo_a.weight, self.wo_a.weight_scale_inv)
+                == WO_A_MXFP8_BLOCK32
+            )
+        if not self._fused_attn_wo_a_ok:
+            return None
+        cos_c, sin_c = _freqs_cis_to_cos_sin(
+            self.freqs_cis, torch.bfloat16, positions.device
+        )
+        return cos_c, sin_c, positions
+
+    def _wo_a_emits_wo_b_mxfp8(self) -> bool:
+        if not hasattr(self, "_wo_a_fused_quant_ok"):
+            from sglang.srt.models.deepseek_common.amd import (
+                deepseek_v4_gfx95_dense as gfx95_dense,
+            )
+
+            G = self.n_local_groups
+            self._wo_a_fused_quant_ok = gfx95_dense._mxfp8_consumer(
+                self.wo_b
+            ) and wo_a_fused_quant_supported(
+                self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                self.wo_a.weight_scale_inv.data,
+            )
+        return self._wo_a_fused_quant_ok
+
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+        if _FUSED_ATTN_WO_A and isinstance(o, tuple) and wo_a_quant_freqs is None:
+            # the attention already returned the inverse-RoPE'd block32 mxfp8 operands
+            G = self.n_local_groups
+            if self._wo_a_emits_wo_b_mxfp8():
+                from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+                    Mxfp8Activation,
+                )
+
+                return Mxfp8Activation(
+                    *wo_a_bmm_fused_quant(
+                        o[0],
+                        self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                        o[1],
+                        self.wo_a.weight_scale_inv.data,
+                    )
+                )
+            return _wo_a_bmm(
+                o[0],
+                self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                o[1],
+                self.wo_a.weight_scale_inv.data,
+            )
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
