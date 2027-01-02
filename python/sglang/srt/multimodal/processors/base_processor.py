@@ -74,7 +74,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
-from sglang.srt.utils import envs, is_cuda_alike, logger
+from sglang.srt.utils import envs, is_cuda_alike, logger, video_decoder
 from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
@@ -302,6 +302,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # `has_video_understanding` on /model_info. None derives the answer in
+    # `supports_video_input`; a processor that reads or rejects video its own
+    # way, invisibly to that derivation, declares the answer here.
+    video_input_support: Optional[bool] = None
     # Video decode device for the loaders; None keeps the class's video placement.
     _video_decode_device: Optional[str] = None
     # Image decode mode for the loaders; None keeps the class's decode mode.
@@ -481,6 +485,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 f"{type(self._processor).__qualname__}"
             ),
             "gpu_image_decode": self.gpu_image_decode,
+            "gpu_video_decode": self.gpu_video_decode,
+            "video_decode_device": (
+                self._video_decode_device
+                if self._video_decode_device is not None
+                else self.video_preprocessing_device
+            ),
+            "video_decoder_backend": video_decoder._BACKEND,
             "apply_exif_orientation": self.apply_exif_orientation,
             "image_processor_backend": self.image_processor_backend,
             "mm_preprocessing_device": get_mm().mm_preprocessing_device,
@@ -574,6 +585,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             takes_video
             and self.gpu_video_decode
             and self.video_preprocessing_device != "cpu"
+        )
+
+    def supports_video_input(self) -> bool:
+        if self.video_input_support is not None:
+            return self.video_input_support
+        # On the generic `load_mm_data` path, no declared video token means
+        # video items are never collected, so `mm_tokens` is the capability.
+        tokens = self.mm_tokens
+        if tokens is not None and (
+            tokens.video_token is not None
+            or tokens.video_token_id is not None
+            or tokens.video_token_regex is not None
+        ):
+            return True
+        # A checkpoint without video can carry `video_processor` as None.
+        processor = self._processor
+        return (
+            hasattr(processor, "video_processor")
+            and processor.video_processor is not None
         )
 
     def _on_base_gpu(self):

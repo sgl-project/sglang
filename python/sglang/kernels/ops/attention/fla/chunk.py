@@ -143,9 +143,6 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         track_chunk_idx: Optional[torch.Tensor] = None,
         track_state_indices: Optional[torch.Tensor] = None,
     ):
-        q_orig = q
-        k_orig = k
-
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)

@@ -110,10 +110,6 @@ class MlxTpModelWorker(TpModelWorker):
             gpu_id=self.gpu_id,
             nccl_port=self.nccl_port,
             server_args=self.server_args,
-            is_draft_worker=self.is_draft_worker,
-            req_to_token_pool=self.req_to_token_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            memory_pool_config=self.memory_pool_config,
             mlx_pool_size=self._mlx_runner.pool_size,
         )
 

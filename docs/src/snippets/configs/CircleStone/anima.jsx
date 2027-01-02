@@ -7,7 +7,6 @@ export const config = {
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
@@ -136,7 +135,7 @@ export const config = {
       };
     },
   },
-  runModes: (s) => (["xeon", "arc_b"].includes(s.hw) ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (["xeon", "arc_b", "dgx-spark"].includes(s.hw) ? ["python"] : ["python", "docker"]),
   modelNames: { default: "circlestone-labs/Anima-Base-v1.0-Diffusers" },
   placeholders: {
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },

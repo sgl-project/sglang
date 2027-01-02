@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.mem_cache import kv_pool_setup, state_vmm_backing
+from sglang.srt.mem_cache import post_capture_kv_resize, state_vmm_backing
 from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -43,18 +43,18 @@ class TestPostCaptureStateSizing(CustomTestCase):
         )
         with (
             patch.object(
-                kv_pool_setup,
+                post_capture_kv_resize,
                 "get_schedule",
                 return_value=SimpleNamespace(mamba_full_memory_ratio=ratio),
             ),
-            patch.object(kv_pool_setup, "get_context", return_value=context),
+            patch.object(post_capture_kv_resize, "get_context", return_value=context),
             patch.object(
-                kv_pool_setup,
+                post_capture_kv_resize,
                 "_agreed_min",
                 side_effect=lambda n: n if agreed is None else min(n, agreed),
             ),
         ):
-            used = kv_pool_setup.finalize_post_capture_state(pools, budget)
+            used = post_capture_kv_resize.finalize_post_capture_state(pools, budget)
         return used, overrides
 
     def test_ratio_split(self):
@@ -100,7 +100,7 @@ class TestPostCaptureStateSizing(CustomTestCase):
             self._finalize([pool], 1000 * _MB)
 
     def test_floor_follows_only_an_explicit_request_limit(self):
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kvc
 
         fake = SimpleNamespace(_calculate_mamba_ratio=lambda: 3)
         for explicit, expected in ((True, 48), (False, 3), (None, 3)):
@@ -134,7 +134,7 @@ class TestPostCaptureStateSizing(CustomTestCase):
         )
         sharing_draft = SimpleNamespace(req_to_token_pool=target.req_to_token_pool)
         no_state = SimpleNamespace(req_to_token_pool=SimpleNamespace())
-        pools = kv_pool_setup._post_capture_state_pools(
+        pools = post_capture_kv_resize._post_capture_state_pools(
             target, (sharing_draft, no_state)
         )
         self.assertEqual(pools, [target.req_to_token_pool])
