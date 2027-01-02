@@ -26,6 +26,7 @@ from sglang.srt.entrypoints.ollama.protocol import (
     OllamaTagsResponse,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils.json_response import dumps_json
 
 
@@ -154,9 +155,12 @@ class OllamaServing:
                 text = chunk.get("text", "")
                 is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
 
-                # Calculate delta (new text since last chunk)
-                delta = text[len(previous_text) :]
-                previous_text = text
+                if get_serving().incremental_streaming_output:
+                    delta = text
+                else:
+                    # Calculate delta (new text since last chunk)
+                    delta = text[len(previous_text) :]
+                    previous_text = text
 
                 if is_done:
                     # Final chunk
@@ -271,9 +275,12 @@ class OllamaServing:
                 text = chunk.get("text", "")
                 is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
 
-                # Calculate delta (new text since last chunk)
-                delta = text[len(previous_text) :]
-                previous_text = text
+                if get_serving().incremental_streaming_output:
+                    delta = text
+                else:
+                    # Calculate delta (new text since last chunk)
+                    delta = text[len(previous_text) :]
+                    previous_text = text
 
                 if is_done:
                     response = OllamaGenerateStreamResponse(
