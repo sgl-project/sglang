@@ -50,7 +50,15 @@ DENSE_RTOL = 3e-2
 # can't silently inherit the wrong rule via a fallback.
 _SWA_DECODE_MIN_SEQ_LEN_WINDOW: frozenset[str] = frozenset({"triton"})
 _SWA_DECODE_EXTEND_WINDOW: frozenset[str] = frozenset(
-    {"torch_native", "fa3", "fa4", "flex_attention", "trtllm_mha", "flashinfer"}
+    {
+        "torch_native",
+        "fa3",
+        "fa4",
+        "flex_attention",
+        "trtllm_mha",
+        "flashinfer",
+        "cudnn",
+    }
 )
 
 
