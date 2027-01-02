@@ -39,6 +39,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     _KV_LAYOUT,
     _STATE_LAYOUT,
     NixlKVManager,
+    NixlKVSender,
     num_kv_slots,
 )
 from sglang.srt.disaggregation.nixl.peer import KVXferPreparedSegment
@@ -503,6 +504,7 @@ class TestNixlTransferWorker(CustomTestCase):
                 if status == KVPoll.Failed:
                     wait_event.synchronize.assert_not_called()
                     indices_event.synchronize.assert_not_called()
+                    self.assertIsNone(chunk.indices_event)
                     mgr.disaggregation_mode = DisaggregationMode.PREFILL
                     mgr.transfer_queues = [FakeQueue()]
                     mgr.add_transfer_request(35, np.array([1]), slice(0, 1), False)
@@ -2253,6 +2255,102 @@ class TestNixlTransferLatency(CustomTestCase):
         manager.update_status(42, KVPoll.Success)
         sender.clear()
         self.assertIsNone(manager.pop_success_time(42))
+
+
+class TestNixlHostTensorIndicesSenderToWorker(CustomTestCase):
+    def test_non_unified_sender_waits_for_indices_event_before_reading_indices(self):
+        import torch
+
+        room = 88
+        peer = _worker_peer(with_state=True)
+        mgr = _make_nixl_manager(room, peer)
+        mgr.enable_unified_memory = False
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.enable_all_cp_ranks_for_transfer = True
+        mgr.attn_cp_size = 2
+        mgr.attn_cp_rank = 1
+        mgr.is_dummy_cp_rank = False
+        mgr.kv_shard_size = 1
+        mgr.kv_shard_state_peer_only = False
+        mgr.kv_item_lens_sum = 64
+        mgr.get_kv_replica_factor = lambda: 1
+        mgr.reports_transfer_latency = False
+        mgr._send_records = {}
+        mgr._status_lock = threading.Lock()
+        mgr.transfer_queues = [FakeQueue()]
+        mgr.kv_args.state_types = [StateType.MAMBA]
+        mgr.kv_args.state_item_lens = [[4]]
+        mgr.transfer_infos[room][peer] = TransferInfo(
+            room=room,
+            endpoint="127.0.0.1",
+            dst_port=5555,
+            agent_name=peer.agent_name,
+            dst_kv_indices=np.array([20, 21, 22, 23], dtype=np.int32),
+            dst_aux_index=0,
+            required_dst_info_num=1,
+            dst_state_indices=[[9]],
+        )
+
+        mgr.sender_trace_module = None
+        mgr.deferred_bootstrap = None
+        with get_context().override_server_args():
+            sender = NixlKVSender(mgr, "127.0.0.1:8998", room)
+        sender.aux_index = 0
+        sender.num_kv_indices = 4
+        self.assertTrue(sender.supports_host_tensor_indices)
+
+        # Simulate in-flight async_d2h buffers whose values arrive only on synchronize().
+        host_kv = torch.full((4,), -1, dtype=torch.int32)
+        host_state = torch.full((1,), -1, dtype=torch.int32)
+        state_view = host_state.numpy()
+
+        def _finish_d2h():
+            host_kv.copy_(torch.tensor([10, 11, 12, 13], dtype=torch.int32))
+            host_state.copy_(torch.tensor([7], dtype=torch.int32))
+
+        indices_event = MagicMock(synchronize=MagicMock(side_effect=_finish_d2h))
+        with get_context().override_server_args():
+            sender.send(
+                host_kv,
+                state_indices=[state_view],
+                num_kv_tokens=16,
+                indices_event=indices_event,
+            )
+
+        # Scheduler enqueue did not synchronize or read the placeholder -1 values.
+        indices_event.synchronize.assert_not_called()
+        (chunk,) = mgr.transfer_queues[0].items
+        self.assertIsInstance(chunk.prefill_kv_indices, torch.Tensor)
+        self.assertEqual(chunk.index_slice, slice(2, 4))
+
+        seen = {}
+        mgr.send_kvcache = lambda _p, src_kv, dst_kv: seen.update(
+            kv=(src_kv.tolist(), dst_kv.tolist())
+        )
+        mgr.maybe_send_extra = lambda _p, src_st, dst_st, packer=None: seen.update(
+            state=([list(x) for x in src_st], dst_st)
+        )
+        mgr.send_aux = MagicMock()
+
+        q = SimpleNamespace(get=MagicMock(side_effect=[chunk, SystemExit()]))
+        with (
+            patch(
+                "sglang.srt.disaggregation.nixl.conn.get_device",
+                return_value=SimpleNamespace(device="cuda"),
+            ),
+            patch(
+                "sglang.srt.disaggregation.nixl.conn.torch.get_device_module",
+                return_value=MagicMock(),
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            mgr.transfer_worker(q)
+
+        indices_event.synchronize.assert_called_once_with()
+        self.assertIsNone(chunk.indices_event)
+        self.assertEqual(seen["kv"], ([12, 13], [22, 23]))
+        self.assertEqual(seen["state"], ([[7]], [[9]]))
+        self.assertEqual(mgr.check_status(room), KVPoll.Success)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 import triton
@@ -23,6 +23,7 @@ import triton.language as tl
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.environ import envs
 from sglang.srt.utils import create_device_stream, device_stream_context
+from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -385,6 +386,32 @@ def _cached_scatter_i64(key: tuple, values: list[int], device) -> torch.Tensor:
     return tensor
 
 
+def cached_ptr_table(
+    holder: object,
+    ptrs: Sequence[int] | Callable[[], Sequence[int]],
+    device: torch.device | str,
+    *,
+    cache_key: Optional[tuple] = None,
+) -> torch.Tensor:
+    """Return a device pointer table cached on ``holder``, staging the initial
+    host-to-device upload through pinned memory on the active stream."""
+    target_device = torch.device(device)
+    cache = getattr(holder, "_ptr_tables", None)
+    if cache is None:
+        cache = {}
+        setattr(holder, "_ptr_tables", cache)
+    if cache_key is None:
+        ptrs = tuple(ptrs() if callable(ptrs) else ptrs)
+        cache_key = ptrs
+    key = (target_device.type, target_device.index, cache_key)
+    table = cache.get(key)
+    if table is None:
+        rows = ptrs() if callable(ptrs) else ptrs
+        table = async_h2d_tensor(make_ptr_table(rows, device="cpu"), target_device)
+        cache[key] = table
+    return table
+
+
 class StagingBuffer:
     """Pre-allocated GPU staging buffer for bulk KV transfer.
 
@@ -454,6 +481,7 @@ class StagingBuffer:
         # Created on first gather; the decode-side allocator's buffer never
         # gathers, so eager creation would leak one device stream per rank.
         self._gather_stream: Optional[torch.Stream] = None
+        self._ptr_tables: dict[tuple, torch.Tensor] = {}
 
         ptr_type_str = _device_ptr_type_str(self.data_ptr, device.type)
         logger.info(
@@ -669,7 +697,6 @@ def _gather_all_layers_torch(
     page_size: int,
 ) -> int:
     """torch.gather path: zero per-layer allocation, one kernel per layer."""
-    import numpy as np
 
     num_layers = len(k_buffers)
     head_dim = k_buffers[0].shape[-1]
@@ -680,16 +707,9 @@ def _gather_all_layers_torch(
     device = k_buffers[0].device
     device_module = staging_buffer.device_module
 
-    device_module.set_device(device.index)
-    page_idx_tensor = torch.from_numpy(page_indices_np.astype(np.int64)).to(device)
-
-    if page_size == 1:
-        token_indices = page_idx_tensor
-    else:
-        offsets = torch.arange(page_size, device=device)
-        token_indices = (page_idx_tensor.unsqueeze(1) * page_size + offsets).reshape(-1)
-
-    gather_idx = token_indices.view(-1, 1, 1).expand(num_tokens, num_heads, head_dim)
+    if device.index is not None:
+        device_module.set_device(device.index)
+    page_idx_cpu = torch.as_tensor(page_indices_np, dtype=torch.int64)
 
     gather_stream = staging_buffer.get_gather_stream()
     gather_stream.wait_stream(staging_buffer.producer_stream())
@@ -697,6 +717,17 @@ def _gather_all_layers_torch(
     staging_view = staging_buffer.buffer
     offset = 0
     with device_stream_context(gather_stream):
+        page_idx_tensor = async_h2d_tensor(page_idx_cpu, device)
+        if page_size == 1:
+            token_indices = page_idx_tensor
+        else:
+            offsets = torch.arange(page_size, device=device)
+            token_indices = (
+                page_idx_tensor.unsqueeze(1) * page_size + offsets
+            ).reshape(-1)
+        gather_idx = token_indices.view(-1, 1, 1).expand(
+            num_tokens, num_heads, head_dim
+        )
         for layer_id in range(num_layers):
             dst = (
                 staging_view[offset : offset + per_layer_bytes]
@@ -742,7 +773,6 @@ def _gather_all_layers_triton(
     buffers_aligned_16: bool = False,
 ) -> int:
     """Triton fused kernel path: single kernel launch for all layers."""
-    import numpy as np
 
     num_layers = len(k_buffers)
     head_dim = k_buffers[0].shape[-1]
@@ -760,13 +790,11 @@ def _gather_all_layers_triton(
     device = k_buffers[0].device
     device_module = staging_buffer.device_module
 
-    device_module.set_device(device.index)
-    page_idx_tensor = torch.from_numpy(page_indices_np.astype(np.int64)).to(device)
+    if device.index is not None:
+        device_module.set_device(device.index)
+    page_idx_cpu = torch.as_tensor(page_indices_np, dtype=torch.int64)
+    ptrs = [buf.data_ptr() for buf in buffers]
 
-    layer_ptrs = make_ptr_table(
-        [buf.data_ptr() for buf in buffers],
-        device=device,
-    )
     # Use integer dtype matching element size for bit-preserving copy
     int_dtype_map = {1: torch.int8, 2: torch.int16, 4: torch.int32}
     int_dtype = int_dtype_map.get(dtype_size, torch.int16)
@@ -783,6 +811,8 @@ def _gather_all_layers_triton(
     grid = (2 * num_layers, triton.cdiv(per_layer_elems, BLOCK_SIZE))
 
     with device_stream_context(gather_stream):
+        page_idx_tensor = async_h2d_tensor(page_idx_cpu, device)
+        layer_ptrs = cached_ptr_table(staging_buffer, ptrs, device)
         _fused_gather_to_staging_kernel[grid](
             layer_ptrs,
             page_idx_tensor,

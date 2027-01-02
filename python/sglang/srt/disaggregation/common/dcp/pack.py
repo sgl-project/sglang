@@ -8,9 +8,16 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
-from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+from sglang.kernels.ops.kvcache.pd_dcp_gather import (
+    build_mla_pack_metadata,
+    copy_mla_rows_into_pack,
+)
+from sglang.srt.disaggregation.common.staging_buffer import (
+    StagingBuffer,
+    cached_ptr_table,
+)
 from sglang.srt.utils import device_stream_context
+from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +84,7 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
-    row_indices = torch.as_tensor(
-        src_token_indices, device=pack.device, dtype=torch.int64
-    )
+    row_indices_cpu = torch.as_tensor(src_token_indices, dtype=torch.int64)
     active_ptrs = [kv_data_ptrs[i] for i in active]
     active_lens = [token_item_lens[i] for i in active]
     active_src_lens = (
@@ -90,13 +95,32 @@ def try_pack_dcp_src(
     gather_stream = pack_buffer.get_gather_stream()
     gather_stream.wait_stream(pack_buffer.producer_stream())
     with device_stream_context(gather_stream):
+        row_indices = async_h2d_tensor(row_indices_cpu, pack.device)
         if pack.device.type == "npu":
             pack_buffer.pack_rows(
                 active_ptrs, row_indices, pack, active_lens, active_src_lens
             )
         else:
+            src_metadata = cached_ptr_table(
+                pack_buffer,
+                lambda: build_mla_pack_metadata(
+                    active_ptrs, active_lens, active_src_lens
+                ),
+                pack.device,
+                cache_key=(
+                    "dcp_pack",
+                    tuple(active_ptrs),
+                    tuple(active_lens),
+                    None if active_src_lens is None else tuple(active_src_lens),
+                ),
+            )
             copy_mla_rows_into_pack(
-                active_ptrs, row_indices, pack, active_lens, active_src_lens
+                active_ptrs,
+                row_indices,
+                pack,
+                active_lens,
+                active_src_lens,
+                src_metadata=src_metadata,
             )
     gather_stream.synchronize()
 

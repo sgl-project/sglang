@@ -11,12 +11,16 @@ from __future__ import annotations
 import enum
 import logging
 import threading
+from contextlib import nullcontext
 from typing import Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.common.staging_buffer import cached_ptr_table
+from sglang.srt.utils import device_stream_context
+from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -265,17 +269,20 @@ def _gather(
     token_bytes: int,
 ) -> int:
     # scratch: [entry][item][token][head slice]; returns the bytes per entry.
-    from sglang.kernels.ops.memory.ptr_table import make_ptr_table
-
     num_tokens = len(src_items) * tokens_per_item
     per_entry = num_tokens * token_bytes
-    device_module = scratch.device_module
-    with device_module.device(scratch.device):
+    items_cpu = torch.as_tensor(src_items)
+    device_ctx = (
+        scratch.device_module.device(scratch.device)
+        if scratch.device.type != "cpu"
+        else nullcontext()
+    )
+    with device_ctx:
         stream = scratch.get_gather_stream()
         stream.wait_stream(scratch.producer_stream())
-        with device_module.stream(stream):
-            entry_ptrs = make_ptr_table(list(src_ptrs), device=scratch.device)
-            items = torch.from_numpy(src_items).to(scratch.device, non_blocking=True)
+        with device_stream_context(stream):
+            entry_ptrs = cached_ptr_table(scratch, src_ptrs, scratch.device)
+            items = async_h2d_tensor(items_cpu, scratch.device)
             out = scratch.buffer[: per_entry * len(src_ptrs)].view(torch.int8)
             _launch_gather(
                 entry_ptrs,
