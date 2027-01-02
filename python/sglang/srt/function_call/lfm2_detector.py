@@ -49,6 +49,7 @@ _PYTHONIC_NAME_LITERALS = {
 
 _QUOTE_FOLLOWERS = {",", ")", "]", "}", ":"}
 _RESERVED_KW_SUFFIX = "_pyreservedkw_"
+_HYPHEN_MARKER = "_pyhyphen_"
 
 
 def _rename_reserved_kwargs(text: str) -> Tuple[str, bool]:
@@ -125,6 +126,110 @@ def _restore_reserved_kwarg_names(arguments: dict) -> dict:
         else:
             restored[key] = value
     return restored
+
+
+def _rename_hyphenated_names(text: str) -> Tuple[str, Dict[str, str]]:
+    """Rename hyphenated tool/parameter names so the text parses as calls.
+
+    Hyphens are legal in OpenAI tool names (``get-weather``) and parameter
+    names (``city-name``), and LFM2's template emits them unchanged, but
+    Python reads ``get-weather(...)`` as a subtraction and ``city-name=``
+    as a syntax error, so the call is dropped. Replace hyphens with a
+    marker absent from the text, only in callee position (before ``(`` or
+    a dotted segment) and keyword-argument position (before ``=``), never
+    inside string literals or values. Returns (rewritten_text, mapping of
+    placeholder name to original name) for exact restoration.
+    """
+    marker = _HYPHEN_MARKER
+    while marker in text:
+        marker = "_" + marker
+    mapping: Dict[str, str] = {}
+    out: List[str] = []
+    quote: Optional[str] = None
+    last_sig = ""
+    index, length = 0, len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            out.append(char)
+            last_sig = char
+            index += 1
+            continue
+        if char.isalpha() or char == "_":
+            end = index
+            while end < length and (text[end].isalnum() or text[end] in {"_", "-"}):
+                end += 1
+            name = text[index:end]
+            look = end
+            while look < length and text[look].isspace():
+                look += 1
+            follower = text[look] if look < length else ""
+            is_callee = follower in {"(", "."} and last_sig in {"", "[", ",", "."}
+            is_kwarg = (
+                follower == "="
+                and (look + 1 >= length or text[look + 1] != "=")
+                and last_sig in {"(", ","}
+            )
+            if "-" in name and not name.endswith("-") and (is_callee or is_kwarg):
+                placeholder = name.replace("-", marker)
+                mapping[placeholder] = name
+                out.append(placeholder)
+            else:
+                out.append(name)
+            last_sig = name[-1]
+            index = end
+            continue
+        out.append(char)
+        if not char.isspace():
+            last_sig = char
+        index += 1
+    return "".join(out), mapping
+
+
+def _restore_hyphenated_name(name: str, mapping: Dict[str, str]) -> str:
+    """Exact inverse of :func:`_rename_hyphenated_names` for a call name."""
+    return ".".join(mapping.get(part, part) for part in name.split("."))
+
+
+def _restore_hyphenated_placeholders(value: Any, mapping: Dict[str, str]) -> Any:
+    """Restore hyphen placeholders in argument names and string values.
+
+    Values are included because unescaped same-style quotes can make the
+    rename scanner treat a hyphenated word inside a string as a parameter
+    name; the marker is absent from the original text, so any placeholder
+    in a decoded value is a rewrite artifact, never model-written text.
+    """
+    if isinstance(value, str):
+        # Longest first: a shorter placeholder can be a prefix of a longer
+        # one (``a-b`` vs ``a-b-c``) and must not consume its head.
+        for placeholder, original in sorted(
+            mapping.items(), key=lambda item: len(item[0]), reverse=True
+        ):
+            value = value.replace(placeholder, original)
+        return value
+    if isinstance(value, list):
+        return [_restore_hyphenated_placeholders(item, mapping) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_restore_hyphenated_placeholders(item, mapping) for item in value)
+    if isinstance(value, dict):
+        return {
+            _restore_hyphenated_placeholders(key, mapping): (
+                _restore_hyphenated_placeholders(item, mapping)
+            )
+            for key, item in value.items()
+        }
+    return value
 
 
 def _is_escaped(text: str, index: int) -> bool:
@@ -315,31 +420,50 @@ def _normalize_leading_zero_ints(text: str) -> str:
     return "".join(out)
 
 
-def _recovery_candidates(content: str) -> List[Tuple[str, bool]]:
-    """Progressive rewrites for content that failed to parse.
+def _recovery_candidates(
+    content: str,
+) -> List[Tuple[str, bool, Dict[str, str]]]:
+    """Progressive rewrites for content that failed to parse as calls.
 
     Each rewrite is a no-op on already-valid text; the first candidate whose
-    result parses wins. Nested-quote recovery is re-escaped, since requoting
-    can move raw newlines inside the string. The flag marks candidates that
-    went through reserved-keyword renaming; only their decoded arguments get
-    the original parameter names restored.
+    result parses as calls wins. Nested-quote recovery is re-escaped, since
+    requoting can move raw newlines inside the string. The flag marks
+    candidates that went through reserved-keyword renaming; only their
+    decoded arguments get the original parameter names restored. The dict
+    maps hyphen-renamed placeholders back to the original tool/parameter
+    names, empty when no hyphen renaming happened.
     """
     escaped = _escape_ctrl_chars_in_strings(_normalize_leading_zero_ints(content))
-    candidates: List[Tuple[str, bool]] = [(escaped, False)]
+    candidates: List[Tuple[str, bool, Dict[str, str]]] = [(escaped, False, {})]
     requoted, requote_changed = _escape_nested_quotes_in_strings(escaped)
     if requote_changed:
-        candidates.append((_escape_ctrl_chars_in_strings(requoted), False))
-    for text, _ in list(candidates):
+        candidates.append((_escape_ctrl_chars_in_strings(requoted), False, {}))
+    for text, _, _ in list(candidates):
         renamed, kw_renamed = _rename_reserved_kwargs(text)
         if kw_renamed:
-            candidates.append((renamed, True))
+            candidates.append((renamed, True, {}))
             # A call can stack both quirks; renaming first lets requote
             # validate candidates the keyword SyntaxError otherwise blocks.
             requoted_after, requote_after_changed = _escape_nested_quotes_in_strings(
                 renamed
             )
             if requote_after_changed:
-                candidates.append((_escape_ctrl_chars_in_strings(requoted_after), True))
+                candidates.append(
+                    (_escape_ctrl_chars_in_strings(requoted_after), True, {})
+                )
+    for text, kw_renamed, _ in list(candidates):
+        renamed, mapping = _rename_hyphenated_names(text)
+        if mapping:
+            candidates.append((renamed, kw_renamed, mapping))
+            # Same stacking as reserved keywords: renaming first lets
+            # requote validate what the hyphen syntax error otherwise blocks.
+            requoted_after, requote_after_changed = _escape_nested_quotes_in_strings(
+                renamed
+            )
+            if requote_after_changed:
+                candidates.append(
+                    (_escape_ctrl_chars_in_strings(requoted_after), kw_renamed, mapping)
+                )
     return candidates
 
 
@@ -394,7 +518,9 @@ def _top_level_call_count(module: ast.Module) -> int:
     return 1 if isinstance(value, ast.Call) else 0
 
 
-def _salvage_calls_from_unparsable_block(text: str) -> List[Tuple[ast.Call, bool]]:
+def _salvage_calls_from_unparsable_block(
+    text: str,
+) -> List[Tuple[ast.Call, bool, Dict[str, str]]]:
     """Recover individual calls from a block ``ast.parse`` cannot handle.
 
     When the block as a whole is a SyntaxError no rewrite recovers, there
@@ -403,30 +529,48 @@ def _salvage_calls_from_unparsable_block(text: str) -> List[Tuple[ast.Call, bool
     strategies and parse each segment on its own through the rewrite
     ladder. A wrongly split segment simply fails to parse and is dropped,
     so this can only under-recover, never attribute arguments to the wrong
-    call. Each call carries the reserved-keyword flag of the candidate it
-    parsed from.
+    call. Each call carries the reserved-keyword flag and hyphen-name
+    mapping of the candidate it parsed from. A segment that parses as a
+    non-call (a hyphenated callee reads as a subtraction) keeps going
+    through the ladder instead of being dropped.
     """
-    best: List[Tuple[ast.Call, bool]] = []
+    best: List[Tuple[ast.Call, bool, Dict[str, str]]] = []
     for respect_strings in (True, False):
         segments = _split_top_level_calls(text, respect_strings=respect_strings)
         if len(segments) < 2:
             continue
-        calls: List[Tuple[ast.Call, bool]] = []
+        calls: List[Tuple[ast.Call, bool, Dict[str, str]]] = []
         for segment in segments:
-            for candidate, kw_renamed in [(segment, False)] + _recovery_candidates(
-                segment
-            ):
+            for candidate, kw_renamed, mapping in [
+                (segment, False, {})
+            ] + _recovery_candidates(segment):
                 try:
                     module = safe_ast_parse(candidate)
                 except (SyntaxError, ValueError):
                     continue
                 parsed = getattr(module.body[0], "value", None) if module.body else None
                 if isinstance(parsed, ast.Call):
-                    calls.append((parsed, kw_renamed))
-                break
+                    calls.append((parsed, kw_renamed, mapping))
+                    break
         if len(calls) > len(best):
             best = calls
     return best
+
+
+def _call_nodes(module: ast.Module) -> Optional[List[ast.Call]]:
+    """Call nodes of a parsed block, or None when the shape is not calls.
+
+    A hyphenated callee parses successfully as a subtraction, so a wrong
+    shape is a recovery trigger just like a SyntaxError.
+    """
+    parsed = getattr(module.body[0], "value", None) if module.body else None
+    if isinstance(parsed, ast.Call):
+        return [parsed]
+    if isinstance(parsed, ast.List) and all(
+        isinstance(element, ast.Call) for element in parsed.elts
+    ):
+        return list(parsed.elts)
+    return None
 
 
 class Lfm2Detector(BaseFormatDetector):
@@ -533,6 +677,7 @@ class Lfm2Detector(BaseFormatDetector):
         tool_indices: Dict[str, int],
         *,
         restore_reserved_kwarg: bool = False,
+        hyphenated_names: Optional[Dict[str, str]] = None,
     ) -> Optional[ToolCallItem]:
         """
         Parse a single AST Call node into a ToolCallItem.
@@ -543,11 +688,15 @@ class Lfm2Detector(BaseFormatDetector):
             tool_indices: Mapping of tool names to their indices
             restore_reserved_kwarg: Whether the parsed text went through
                 reserved-keyword renaming
+            hyphenated_names: Placeholder-to-original mapping when the
+                parsed text went through hyphen renaming
 
         Returns:
             ToolCallItem if successful, None if the call should be skipped
         """
         function_name = self._get_function_name(call.func)
+        if function_name is not None and hyphenated_names:
+            function_name = _restore_hyphenated_name(function_name, hyphenated_names)
         if function_name is None:
             logger.warning(
                 f"Tool call function must be a name or dotted name, got: {type(call.func).__name__}"
@@ -598,6 +747,8 @@ class Lfm2Detector(BaseFormatDetector):
             # Unconditional restore would rewrite a parameter literally
             # named e.g. ``in_pyreservedkw_`` to ``in`` on the normal path.
             arguments = _restore_reserved_kwarg_names(arguments)
+        if hyphenated_names:
+            arguments = _restore_hyphenated_placeholders(arguments, hyphenated_names)
 
         try:
             # allow_nan=False: a non-finite float (e.g. the literal 1e999
@@ -632,55 +783,62 @@ class Lfm2Detector(BaseFormatDetector):
 
         try:
             kw_renamed = False
+            hyphenated_names: Dict[str, str] = {}
+            module = None
+            parse_error: Optional[Exception] = None
             try:
                 module = safe_ast_parse(content)
-            except (SyntaxError, ValueError):
+            except (SyntaxError, ValueError) as e:
+                parse_error = e
+            call_nodes = _call_nodes(module) if module is not None else None
+            if call_nodes is None:
                 # Recoverable model quirks are rewritten value-preservingly;
-                # the first rewrite that parses wins. Unrecoverable text
-                # re-raises the original error.
-                for candidate, kw_renamed in _recovery_candidates(content):
+                # the first rewrite that parses as calls wins. A hyphenated
+                # callee parses as a subtraction, so this also runs when the
+                # original text parsed but was not a call list.
+                for candidate, cand_kw, cand_hyphen in _recovery_candidates(content):
                     try:
-                        module = safe_ast_parse(candidate)
-                        break
+                        cand_nodes = _call_nodes(safe_ast_parse(candidate))
                     except (SyntaxError, ValueError):
                         continue
-                else:
-                    # The block as a whole is unrecoverable. Split it into
-                    # top-level segments and parse each on its own so one bad
-                    # call does not drop every parseable sibling.
-                    salvaged = _salvage_calls_from_unparsable_block(content)
-                    if not salvaged:
-                        raise
+                    if cand_nodes is not None:
+                        call_nodes = cand_nodes
+                        kw_renamed = cand_kw
+                        hyphenated_names = cand_hyphen
+                        break
+            if call_nodes is None:
+                # The block as a whole is unrecoverable. Split it into
+                # top-level segments and parse each on its own so one bad
+                # call does not drop every parseable sibling.
+                salvaged = _salvage_calls_from_unparsable_block(content)
+                if salvaged:
                     calls = []
-                    for call_index, (call, segment_kw_renamed) in enumerate(salvaged):
+                    for call_index, (call, seg_kw, seg_hyphen) in enumerate(salvaged):
                         item = self._parse_pythonic_call(
                             call,
                             call_index,
                             tool_indices,
-                            restore_reserved_kwarg=segment_kw_renamed,
+                            restore_reserved_kwarg=seg_kw,
+                            hyphenated_names=seg_hyphen,
                         )
                         if item is not None:
                             calls.append(item)
                     return calls, ""
-            parsed = getattr(module.body[0], "value", None) if module.body else None
-
-            if parsed is None:
-                return [], "Empty or invalid Python expression"
-
-            # Handle both single call and list of calls
-            if isinstance(parsed, ast.List):
-                call_nodes = parsed.elts
-            elif isinstance(parsed, ast.Call):
-                call_nodes = [parsed]
-            else:
+                if parse_error is not None:
+                    raise parse_error
+                parsed = (
+                    getattr(module.body[0], "value", None)
+                    if module is not None and module.body
+                    else None
+                )
+                if parsed is None:
+                    return [], "Empty or invalid Python expression"
+                if isinstance(parsed, ast.List):
+                    return [], "Not all elements in list are function calls"
                 return (
                     [],
                     f"Expected function call or list, got: {type(parsed).__name__}",
                 )
-
-            # Validate all elements are calls
-            if not all(isinstance(e, ast.Call) for e in call_nodes):
-                return [], "Not all elements in list are function calls"
 
             calls = []
             for call_index, call in enumerate(call_nodes):
@@ -689,6 +847,7 @@ class Lfm2Detector(BaseFormatDetector):
                     call_index,
                     tool_indices,
                     restore_reserved_kwarg=kw_renamed,
+                    hyphenated_names=hyphenated_names,
                 )
                 if item is not None:
                     calls.append(item)
