@@ -90,6 +90,9 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
 
 class TestPPOutputExchangeOrder(CustomTestCase):
     def test_two_in_flight_output_exchange_does_not_cross_deadlock(self):
+        self.enterContext(
+            envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(False)
+        )
         for spec_relay in (False, True):
             with self.subTest(spec_relay=spec_relay):
                 # Rank 1 (last) returns output A to rank 0 while rank 0 relays
@@ -113,18 +116,25 @@ class TestPPOutputExchangeOrder(CustomTestCase):
     def test_only_first_rank_fences_output_recv_on_its_forward(self):
         """With the fence on, rank 0 must not post its output recv before its own
         forward finishes: an early recv holds an SM through the forward and hangs
-        flashinfer MLA."""
+        flashinfer MLA (both plain PP and PP+spec at depth 0)."""
         with envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(True):
-            self.assertEqual(
-                _posted_output_ops(0, False, "relay", "output"),
-                [("send", "relay"), ("wait", "own-forward"), ("recv", "output")],
-            )
-            # Later ranks receive relays that already exist, the spec relay
-            # exchanges before its forward, and depth > 0 receives before launch.
+            for spec_relay in (False, True):
+                with self.subTest(pp_rank=0, spec_relay=spec_relay):
+                    self.assertEqual(
+                        _posted_output_ops(0, spec_relay, "relay", "output"),
+                        [
+                            ("send", "relay"),
+                            ("wait", "own-forward"),
+                            ("recv", "output"),
+                        ],
+                    )
+            # Later ranks receive relays that already exist, and depth > 0
+            # receives before launch.
             for pp_rank, spec_relay, server_args in (
                 (1, False, {}),
-                (0, True, {}),
+                (1, True, {}),
                 (0, False, {"pp_async_batch_depth": 1}),
+                (0, True, {"pp_async_batch_depth": 1}),
             ):
                 with self.subTest(
                     pp_rank=pp_rank, spec_relay=spec_relay, **server_args
@@ -133,6 +143,70 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                         pp_rank, spec_relay, "relay", "output", **server_args
                     )
                     self.assertNotIn(("wait", "own-forward"), ops)
+
+    def test_pp_spec_defers_output_exchange_at_depth_zero(self):
+        """event_loop_pp launches a PP+spec DECODE round before output exchange
+        at depth 0 when a next-slot microbatch is pending (which the old
+        _pp_exchange_outputs_before_forward stalled), keeps exchange-first when
+        the next slot is empty (single microbatch), and exchanges first at depth 1."""
+        stop = RuntimeError("stop")
+        pending = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        cases = (
+            (0, True, False, ["launch", "exchange"]),
+            (0, False, False, ["exchange", "launch"]),
+            (0, False, True, ["launch", "exchange"]),
+            (1, True, False, ["exchange", "launch"]),
+        )
+        for depth, has_next_mb, is_last_rank, want in cases:
+            with self.subTest(
+                depth=depth, has_next_mb=has_next_mb, is_last_rank=is_last_rank
+            ):
+                order = []
+                mb = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, is_extend_in_batch=False
+                )
+                mbs = [None] * (2 + depth)
+                if has_next_mb:
+                    mbs[1] = pending
+                s = mock.MagicMock(
+                    pp_loop_size=2 + depth,
+                    pp_group=SimpleNamespace(
+                        is_first_rank=not is_last_rank, is_last_rank=is_last_rank
+                    ),
+                    mbs=mbs,
+                    running_mbs=[None] * (2 + depth),
+                    last_mbs=[None] * (2 + depth),
+                    mb_metadata=[None] * (2 + depth),
+                    last_rank_comm_queue=deque(),
+                    send_req_work=[],
+                    _pp_spec_relay=True,
+                )
+                s._pp_may_launch.return_value = True
+                s.get_next_batch_to_run.return_value = SimpleNamespace(
+                    running_batch=mb, batch_to_run=mb
+                )
+                s._pp_launch_batch.side_effect = lambda *a: (
+                    order.append("launch"),
+                    (None, None),
+                )[1]
+                s._pp_commit_send_output_work_and_preprocess_output_tensors.side_effect = (
+                    lambda *a: (
+                        order.append("exchange"),
+                        (None, None, mock.MagicMock()),
+                    )[1]
+                )
+                s._pp_answer_verdict_requests.side_effect = stop
+                with (
+                    published_topology(
+                        role="scheduler",
+                        ranks={"world_rank": int(is_last_rank)},
+                        pp_size=2,
+                        pp_async_batch_depth=depth,
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "^stop$"),
+                ):
+                    SchedulerPPMixin.event_loop_pp.__wrapped__(s)
+                self.assertEqual(order, want)
 
 
 class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):

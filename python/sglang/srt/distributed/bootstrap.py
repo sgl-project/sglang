@@ -13,6 +13,7 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
 from sglang.srt.distributed.gated_launch import maybe_wait_for_gated_launch
 from sglang.srt.distributed.parallel_state import (
     _tag_groups_for_flashinfer_allreduce_only,
+    get_attn_tp_group,
     get_default_distributed_backend,
     get_tp_group,
     get_world_group,
@@ -34,6 +35,7 @@ from sglang.srt.layers.layernorm_sp import initialize_layernorm_sp
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_parallel,
     get_serving,
@@ -169,9 +171,18 @@ def init_parallel_runtime(
     )
 
     # Pre-warm NCCL/RCCL/HCCL to eliminate cold-start latency in first request
-    # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs)
-    if get_exec().comm.pre_warm_nccl and (
-        parallel.tp_size > 1 or parallel.pp_size > 1 or parallel.moe_ep_size > 1
+    # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs).
+    # Under CUDA PP+TP (except decode-only PD), non-last stages lack lm_head and
+    # output TP all-gather, so warm TP groups here before KV-cache sizing.
+    if (
+        get_exec().comm.pre_warm_nccl
+        and (parallel.tp_size > 1 or parallel.pp_size > 1 or parallel.moe_ep_size > 1)
+    ) or (
+        device == "cuda"
+        and current_platform.is_cuda()
+        and parallel.pp_size > 1
+        and parallel.tp_size > 1
+        and get_disagg().disaggregation_mode != "decode"
     ):
         _prewarm_nccl()
 
@@ -425,11 +436,14 @@ def init_layer_runtime(*, model_config: ModelConfig) -> None:
 def _prewarm_nccl() -> None:
     parallel = get_parallel()
     warmup_start = time.perf_counter()
-    tp_group_handle = get_tp_group().device_group
+    tp_group = get_tp_group()
+    attn_tp_group = get_attn_tp_group()
 
     # Single warmup all_reduce to initialize NCCL/RCCL/HCCL communicator
     warmup_tensor = torch.zeros(1, device=torch.cuda.current_device())
-    dist.all_reduce(warmup_tensor, group=tp_group_handle)
+    dist.all_reduce(warmup_tensor, group=tp_group.device_group)
+    if attn_tp_group is not tp_group and attn_tp_group.world_size > 1:
+        dist.all_reduce(warmup_tensor, group=attn_tp_group.device_group)
     current_platform.synchronize()
 
     warmup_elapsed = time.perf_counter() - warmup_start
