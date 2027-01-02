@@ -348,6 +348,7 @@ class _InferenceDouble:
             is_matryoshka=True,
             matryoshka_dimensions=[8, 16],
             hidden_size=16,
+            embedding_size=16,
             hf_config=PretrainedConfig(
                 task_instructions={"query": "query: ", "passage": "passage: "}
             ),
