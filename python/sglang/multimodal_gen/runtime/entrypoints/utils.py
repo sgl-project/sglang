@@ -355,6 +355,8 @@ def _encode_image_frame(
     ext = os.path.splitext(path)[1].lower()
     if ext == ".png":
         return encode_png(frame, output_compression)
+    if frame.ndim == 3 and frame.shape[-1] == 1:
+        frame = frame[..., 0]
     if ext in (".jpg", ".jpeg") and frame.ndim == 3 and frame.shape[-1] == 4:
         # Models such as Qwen-Image 2.1 produce RGBA even for opaque scenes.
         # JPEG needs RGB; composite on white instead of dropping alpha and
