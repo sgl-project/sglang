@@ -649,5 +649,7 @@ POSITIONAL_FIELD_ORDER = (
     "model_forward_backend",
     "hicache_mamba_size",
     "enable_bf16_indexer",
+    "moe_topk_norm_calibration",
+    "moe_k_train",
 )
 # fmt: on
