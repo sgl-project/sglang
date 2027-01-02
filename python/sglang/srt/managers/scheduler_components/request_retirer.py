@@ -278,6 +278,10 @@ def stream_then_release(
     release_ops: List[Callable[[], None]],
 ) -> None:
     """Send reqs, then run release_ops with each req's pre-send finished_len."""
+    if not release_ops:
+        stream()
+        return
+
     lens_before = [req.finished_len for req in reqs]
     stream()
     lens_sent = [req.finished_len for req in reqs]

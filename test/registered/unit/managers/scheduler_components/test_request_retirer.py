@@ -161,6 +161,29 @@ class TestStreamThenRelease(CustomTestCase):
         request_retirer.stream_then_release(stream=send, reqs=reqs, release_ops=ops)
         self.assertEqual(ops, [])
 
+    def test_no_release_skips_length_snapshots(self):
+        req = FakeReq(rid="a")
+
+        class Requests(list):
+            def __iter__(self):
+                raise AssertionError("unexpected length snapshot")
+
+        def send():
+            self.assertIsNone(req.finished_len)
+            req.finished_len = 4
+
+        request_retirer.stream_then_release(send, Requests([req]), [])
+        self.assertEqual(req.finished_len, 4)
+
+    def test_failed_stream_does_not_release(self):
+        release = MagicMock()
+        for ops in ([], [release]):
+            send = MagicMock(side_effect=RuntimeError("send failed"))
+            with self.assertRaisesRegex(RuntimeError, "send failed"):
+                request_retirer.stream_then_release(send, [FakeReq(rid="a")], ops)
+            send.assert_called_once_with()
+        release.assert_not_called()
+
     def test_releases_see_the_finished_len_from_before_the_send(self):
         log = []
         filled, preset = FakeReq(rid="a"), FakeReq(rid="b", finished_len=2)
