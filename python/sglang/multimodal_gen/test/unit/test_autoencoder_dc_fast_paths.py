@@ -277,3 +277,118 @@ def test_tiled_decode_with_fast_paths() -> None:
     finally:
         torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+
+
+def test_triton_kernels_int64_offsets_above_int32_max() -> None:
+    """Regression test: 4K+ tensors (>2^31 elements) must not overflow int32 offsets."""
+    from diffusers.models.normalization import RMSNorm as DiffusersRMSNorm
+
+    from sglang.multimodal_gen.runtime.models.vaes.autoencoder_dc_cuda_opt import (
+        _dc_in_bias_shortcut_inplace_kernel,
+        _dc_up_bias_shortcut_inplace_kernel,
+        _fused_nhwc_bias_silu_inplace,
+        _fused_nhwc_rmsnorm,
+    )
+
+    total_mem_gib = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).total_memory / (1024**3)
+    if total_mem_gib < 12.0:
+        pytest.skip(
+            f"Requires >=12 GiB VRAM for >2^31-element tensor test ({total_mem_gib:.1f} GiB)"
+        )
+
+    # 1 * 128 * 4096 * 4112 = 2,155,872,256 > 2^31 - 1 (~4.02 GiB in bf16)
+    b, c, h, w = 1, 128, 4096, 4112
+    assert b * c * h * w > (1 << 31) - 1
+
+    with torch.no_grad():
+        # 1. _fused_nhwc_bias_silu_inplace (allocate directly in channels_last to halve peak VRAM)
+        x = torch.empty(
+            (b, c, h, w),
+            device="cuda",
+            dtype=torch.bfloat16,
+            memory_format=torch.channels_last,
+        ).fill_(0.5)
+        bias = torch.full((c,), 0.25, device="cuda", dtype=torch.bfloat16)
+        y = _fused_nhwc_bias_silu_inplace(x, bias)
+        torch.cuda.synchronize()
+        expected_silu = torch.nn.functional.silu(
+            torch.tensor(0.75, device="cuda", dtype=torch.float32)
+        ).to(torch.bfloat16)
+        assert torch.allclose(y[0, :, 0, 0], expected_silu.expand(c), atol=1e-2, rtol=0)
+        assert torch.allclose(
+            y[0, :, -1, -1], expected_silu.expand(c), atol=1e-2, rtol=0
+        )
+
+        # 2. _fused_nhwc_rmsnorm (in-place on the same >2^31 buffer)
+        x.fill_(2.0)
+        norm = DiffusersRMSNorm(c, eps=1e-5, elementwise_affine=True, bias=True).to(
+            device="cuda", dtype=torch.bfloat16
+        )
+        norm.weight.fill_(1.5)
+        norm.bias.fill_(0.25)
+        y = _fused_nhwc_rmsnorm(x, norm, inplace=True)
+        torch.cuda.synchronize()
+        expected_norm = torch.tensor(1.75, device="cuda", dtype=torch.bfloat16)
+        assert torch.allclose(y[0, :, 0, 0], expected_norm.expand(c), atol=1e-2, rtol=0)
+        assert torch.allclose(
+            y[0, :, -1, -1], expected_norm.expand(c), atol=1e-2, rtol=0
+        )
+
+        # 3. _dc_in_bias_shortcut_inplace_kernel (reuses the same >2^31 NHWC buffer)
+        x.fill_(1.0)
+        x_nhwc = x.permute(0, 2, 3, 1)
+        z_nhwc = torch.full((b, h, w, 32), 2.0, device="cuda", dtype=torch.bfloat16)
+        _dc_in_bias_shortcut_inplace_kernel[(b * h * w,)](
+            x_nhwc,
+            z_nhwc,
+            bias,
+            C_OUT=c,
+            BLOCK_C=128,
+            C_IN=32,
+            REPEATS=4,
+            HAS_BIAS=True,
+            HAS_SHORTCUT=True,
+            num_warps=4,
+        )
+        torch.cuda.synchronize()
+        expected_in = torch.tensor(3.25, device="cuda", dtype=torch.bfloat16)
+        assert torch.allclose(x_nhwc[0, 0, 0], expected_in.expand(c), atol=1e-2, rtol=0)
+        assert torch.allclose(
+            x_nhwc[0, -1, -1], expected_in.expand(c), atol=1e-2, rtol=0
+        )
+        del x, y, x_nhwc, z_nhwc, bias, norm
+        torch.cuda.empty_cache()
+
+        # 4. _dc_up_bias_shortcut_inplace_kernel (output 4096x4112x128 > 2^31)
+        h_in, w_in, c_in, c_out = h // 2, w // 2, 256, c
+        out_nhwc = torch.ones((b, h, w, c_out), device="cuda", dtype=torch.bfloat16)
+        h_nhwc = torch.full(
+            (b, h_in, w_in, c_in), 2.0, device="cuda", dtype=torch.bfloat16
+        )
+        bias_up = torch.full((c_out,), 0.5, device="cuda", dtype=torch.bfloat16)
+        _dc_up_bias_shortcut_inplace_kernel[(b * h_in * w_in,)](
+            out_nhwc,
+            h_nhwc,
+            bias_up,
+            h_in,
+            w_in,
+            C_OUT=c_out,
+            BLOCK_C=128,
+            C_IN=c_in,
+            REPEATS=2,
+            HAS_BIAS=True,
+            HAS_SHORTCUT=True,
+            num_warps=4,
+        )
+        torch.cuda.synchronize()
+        expected_up = torch.tensor(3.5, device="cuda", dtype=torch.bfloat16)
+        assert torch.allclose(
+            out_nhwc[0, 0, 0], expected_up.expand(c_out), atol=1e-2, rtol=0
+        )
+        assert torch.allclose(
+            out_nhwc[0, -1, -1], expected_up.expand(c_out), atol=1e-2, rtol=0
+        )
+        del out_nhwc, h_nhwc, bias_up
+        torch.cuda.empty_cache()
