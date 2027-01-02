@@ -531,6 +531,10 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
         self.rejected_tokens: dict[CacheRequestHandle, int] = {}
+        # A timed-out or failed read must not queue another read on the same worker.
+        self.recompute_requests: set[CacheRequestHandle] = set()
+        # The request prefetch is matching; its own lookup follows the match.
+        self.staging_request: Optional[CacheRequestHandle] = None
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -604,8 +608,13 @@ class UnifiedCacheLinkerWrapper:
             )
         self.hit_markers.pop(req.rid, None)
         if self.load_mode == "prefetch":
-            # Prefetch is issued on enqueue; only completed GPU KV is matchable.
-            return result
+            request = req.cache_request_handle
+            if (
+                request == self.staging_request
+                or request in self.prefetches
+                or request in self.recompute_requests
+            ):
+                return result
         if frozen_boundary and known_hit_len is None:
             req.external_cache_hit_length = 0
             self._warn_missing_pp_boundary()
@@ -648,7 +657,7 @@ class UnifiedCacheLinkerWrapper:
             return result
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+        restorable = self._lookup(req.rid, lookup_transfers)
         hit_pages, longest_pages = self._sync_restorable_prefix(
             restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
@@ -791,6 +800,16 @@ class UnifiedCacheLinkerWrapper:
             for group in (self.cache.attn_cp_group, self.cache.attn_tp_group)
         )
 
+    def _lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+        # Even a rank whose lookup failed must join the prefix or lease vote.
+        try:
+            return self.cache_linker.lookup(rid=rid, transfers=transfers)
+        except Exception:
+            logger.warning("External linker lookup failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
+            return []
+
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
         if self.load_mode != "prefetch":
@@ -799,9 +818,19 @@ class UnifiedCacheLinkerWrapper:
         for previous in self.prefetches:
             if previous.rid == request.rid and previous != request:
                 self._cancel_prefetch(previous, reason="released")
-        if self.cache.disable or request in self.prefetches:
+        if (
+            self.cache.disable
+            or request in self.prefetches
+            or request in self.recompute_requests
+        ):
             return
-        req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
+        # A prefetch only speeds the hit up: a refused or evicted one leaves
+        # admission's match to find the hit again and load it layer-wise.
+        self.staging_request = request
+        try:
+            req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
+        finally:
+            self.staging_request = None
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
@@ -856,13 +885,7 @@ class UnifiedCacheLinkerWrapper:
                     lookup_future.cancel()
                 return
         else:
-            try:
-                restorable = self.cache_linker.lookup(req.rid, lookups)
-            except Exception:
-                logger.warning("External linker prefetch lookup failed", exc_info=True)
-                if self.metrics is not None:
-                    self.metrics.increment_linker_failures("lookup")
-                restorable = []
+            restorable = self._lookup(req.rid, lookups)
             pages, submit = self._select_prefetch_plan(
                 len(hashes), restorable, req=req, device_hit_len=start
             )
@@ -912,6 +935,7 @@ class UnifiedCacheLinkerWrapper:
         state = self.prefetches.get(request)
         if state is not None and not state.stop_reason:
             state.stop_reason = "stopped"
+            self.recompute_requests.add(request)
         self._cancel_prefetch(request)
         return True
 
@@ -1185,6 +1209,7 @@ class UnifiedCacheLinkerWrapper:
         state: _ExternalCachePrefetch,
         pages: int,
         restorable: PrefetchLookupResult,
+        *,
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
         submit_fn = self.cache_linker.prefetch if submit is None else submit
@@ -1251,6 +1276,8 @@ class UnifiedCacheLinkerWrapper:
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
             if not publish:
+                if state.load_future is not None and not state.stop_reason:
+                    self.recompute_requests.add(request)
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
@@ -1362,7 +1389,7 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(transfer is None for transfer in lookups):
             return False
-        return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
+        return pages in self._lookup(rid, lookups)
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
@@ -1872,6 +1899,7 @@ class UnifiedCacheLinkerWrapper:
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
         self.rejected_tokens.clear()
+        self.recompute_requests.clear()
         self.inflight_load_rids.clear()
         self.rejected_pp_loads.clear()
         self.private_load_indices.clear()
@@ -1895,6 +1923,7 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         self.rejected_tokens.pop(request, None)
         self._cancel_prefetch(request, reason="released")
+        self.recompute_requests.discard(request)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and (
