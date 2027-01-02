@@ -411,17 +411,25 @@ def initialize_mova_transformer_layers(model, config, quant_config):
         act_type="gelu_pytorch_tanh",
         quant_config=quant_config,
     )
+    # These layers are temporarily upcast to FP32 during denoising; casting
+    # VNNI-packed weights on CPU does not restore the ordinary linear layout.
     model.time_embedding = MLP(
         config.freq_dim,
         config.dim,
         output_dim=config.dim,
         act_type="silu",
         quant_config=quant_config,
+        use_cpu_amx_weight_packing=False,
     )
     # Preserve state_dict keys (time_projection.1.weight/bias).
     model.time_projection = nn.Sequential(
         nn.SiLU(),
-        ReplicatedLinear(config.dim, config.dim * 6, quant_config=quant_config),
+        ReplicatedLinear(
+            config.dim,
+            config.dim * 6,
+            quant_config=quant_config,
+            use_cpu_amx_weight_packing=False,
+        ),
     )
     model.blocks = nn.ModuleList(
         [
