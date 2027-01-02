@@ -94,7 +94,7 @@ def norm_residual_launch_config(
         cluster_size = 1
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     if not supports_clusters and hidden_size % (1024 * _VEC) == 0:
-        threads, prefetch = 1024, True
+        threads, prefetch = 1024, num_tokens < _SMALL_M
     return cluster_size, threads, prefetch
 
 
