@@ -177,7 +177,8 @@ class NVILAForConditionalGeneration(nn.Module):
             )
             or None
         )
-        pixel_values = torch.cat([torch.tensor(x.feature) for x in mm_input], dim=0)
+        features = [torch.as_tensor(x.feature) for x in mm_input]
+        pixel_values = features[0] if len(features) == 1 else torch.cat(features, dim=0)
 
         vision_tower_output: BaseModelOutputWithPooling = self.vision_tower(
             pixel_values.to(
@@ -188,6 +189,8 @@ class NVILAForConditionalGeneration(nn.Module):
         assert vision_tower_output.hidden_states is not None
 
         vision_features: Tensor = vision_tower_output.hidden_states[-2]
+        # Release the other SigLIP layers before allocating the multi-scale features.
+        del vision_tower_output, pixel_values
 
         vision_features_list, block_sizes = merge_features_for_dynamic_s2(
             vision_features,
