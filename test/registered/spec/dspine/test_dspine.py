@@ -24,6 +24,11 @@ PROMPTS = [
 
 class TestDSpine(unittest.TestCase):
     tp_size = 1
+    launch_kwargs = dict(
+        attention_backend="flashinfer", page_size=1, mem_fraction_static=0.65
+    )
+    # Applied only to the graph/overlap arm, e.g. a platform's graph opt-in.
+    graph_launch_kwargs = {}
 
     def test_greedy_sampling_and_graph_batch_changes(self):
         hf_hub_download(DRAFT, "config.json", revision=DRAFT_REVISION)
@@ -32,12 +37,10 @@ class TestDSpine(unittest.TestCase):
             model_path=TARGET,
             tp_size=self.tp_size,
             dtype="bfloat16",
-            attention_backend="flashinfer",
-            page_size=1,
-            mem_fraction_static=0.65,
             context_length=4096,
             max_running_requests=4,
             disable_radix_cache=True,
+            **self.launch_kwargs,
         )
         params = {"temperature": 0.0, "max_new_tokens": 64, "ignore_eos": True}
         # Different execution modes can resolve near-tied logits differently.
@@ -52,6 +55,7 @@ class TestDSpine(unittest.TestCase):
                     disable_cuda_graph=eager,
                     disable_overlap_schedule=eager,
                     cuda_graph_bs_decode=[1, 2, 4],
+                    **({} if eager else self.graph_launch_kwargs),
                 )
                 try:
                     draft_capture_s = engine.get_server_info()["startup_time"][

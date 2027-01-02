@@ -90,7 +90,7 @@ class DSpineCodeBridge(nn.Module):
     ``rank``, and ``eps``. ``selected_prefix_feature_layers`` is 1-based and
     includes the last layer. Each write fuses the next layer's input RMSNorm
     (or the final norm). ``dflash_config.dspine_bridge_impl`` selects the
-    ``fused`` Triton path (CUDA + BF16) or the ``eager`` torch path.
+    ``fused`` Triton path (CUDA or XPU, BF16) or the ``eager`` torch path.
     """
 
     def __init__(self, config, params_dtype: torch.dtype = torch.bfloat16) -> None:
@@ -281,7 +281,7 @@ class DSpineCodeBridge(nn.Module):
             )
         if (
             self.implementation == "fused"
-            and hidden.is_cuda
+            and (hidden.is_cuda or hidden.is_xpu)
             and hidden.dtype == torch.bfloat16
         ):
             return self._forward_fused(hidden, residual, input_ids, layer, next_norm)
@@ -530,7 +530,7 @@ def score_dspine_transitions(
         # A small residual relative to its two summands makes the expanded
         # norm ill-conditioned. Repair both norm and numerator in those rows.
         repair = (sq <= 1e-3 * (base_square + update_square)).contiguous()
-        if x.is_cuda:
+        if x.is_cuda or x.is_xpu:
             import triton
 
             from sglang.kernels.ops.speculative.dspine import (
