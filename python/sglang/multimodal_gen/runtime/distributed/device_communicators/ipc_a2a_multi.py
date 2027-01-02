@@ -1935,7 +1935,7 @@ def ulysses_pipelined_attention(
         if (
             torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
-            or not sdma_a2a_ready(group)
+            or not sdma_a2a_ready(group, opt_in=True)
         ):
             return None
         return SDMA_A2A.pipelined_attention(

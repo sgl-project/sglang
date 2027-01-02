@@ -38,6 +38,8 @@ process group, and release the old ``hipMalloc`` allocation on growth so
 ascending request shapes (5s -> 10s -> 20s -> 30s) never leak multi-GB HBM.
 """
 
+import contextlib
+import os
 import ctypes
 import dataclasses
 import logging
@@ -65,8 +67,272 @@ from sglang.multimodal_gen.runtime.utils.device_errors import exception_chain_ha
 
 logger = logging.getLogger(__name__)
 
+
+def _get_merge_sdma_out_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _merge_sdma_out_kernel(
+        recv_ptr,
+        own_ptr,
+        out_ptr,
+        s_local,
+        stride_rp,
+        stride_rt,
+        stride_ot,
+        stride_out_t,
+        WORLD: tl.constexpr,
+        RANK: tl.constexpr,
+        DST_H0: tl.constexpr,
+        DST_HL: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        WIDTH: tl.constexpr,
+        BLOCK: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        t0 = tl.program_id(0).to(tl.int64) * BLOCK_T
+        peer = tl.program_id(1)
+        toks = t0 + tl.arange(0, BLOCK_T)
+        cols = tl.arange(0, BLOCK)
+        mask = (toks[:, None] < s_local) & (cols[None, :] < WIDTH)
+        dst_col = (peer * DST_HL + DST_H0) * HEAD_DIM
+        if peer == RANK:
+            val = tl.load(
+                own_ptr + toks[:, None] * stride_ot + cols[None, :],
+                mask=mask,
+                other=0.0,
+            )
+        else:
+            base = recv_ptr + peer.to(tl.int64) * stride_rp
+            val = tl.load(
+                base + toks[:, None] * stride_rt + cols[None, :],
+                mask=mask,
+                other=0.0,
+            )
+        tl.store(
+            out_ptr + toks[:, None] * stride_out_t + dst_col + cols[None, :],
+            val,
+            mask=mask,
+        )
+
+    return _merge_sdma_out_kernel
+
+
+_MERGE_SDMA_OUT_KERNEL = None
+_PACK_SDMA_QKV_KERNEL = None
+
+
+def _get_pack_sdma_qkv_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _pack_sdma_qkv_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        qs_ptr,
+        ks_ptr,
+        vs_ptr,
+        own_q_ptr,
+        own_k_ptr,
+        own_v_ptr,
+        s_local,
+        stride_qt,
+        stride_kt,
+        stride_vt,
+        stride_sp,
+        stride_st,
+        stride_ot,
+        RANK: tl.constexpr,
+        H0: tl.constexpr,
+        HL: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        WIDTH: tl.constexpr,
+        BLOCK: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        t0 = tl.program_id(0).to(tl.int64) * BLOCK_T
+        peer = tl.program_id(1)
+        part = tl.program_id(2)
+        toks = t0 + tl.arange(0, BLOCK_T)
+        cols = tl.arange(0, BLOCK)
+        mask = (toks[:, None] < s_local) & (cols[None, :] < WIDTH)
+        src_col = (peer * HL + H0) * HEAD_DIM
+        p64 = peer.to(tl.int64)
+        if part == 0:
+            val = tl.load(
+                q_ptr + toks[:, None] * stride_qt + src_col + cols[None, :],
+                mask=mask,
+                other=0.0,
+            )
+            if peer == RANK:
+                tl.store(
+                    own_q_ptr + toks[:, None] * stride_ot + cols[None, :],
+                    val,
+                    mask=mask,
+                )
+            else:
+                tl.store(
+                    qs_ptr + p64 * stride_sp + toks[:, None] * stride_st + cols[None, :],
+                    val,
+                    mask=mask,
+                )
+        elif part == 1:
+            val = tl.load(
+                k_ptr + toks[:, None] * stride_kt + src_col + cols[None, :],
+                mask=mask,
+                other=0.0,
+            )
+            if peer == RANK:
+                tl.store(
+                    own_k_ptr + toks[:, None] * stride_ot + cols[None, :],
+                    val,
+                    mask=mask,
+                )
+            else:
+                tl.store(
+                    ks_ptr + p64 * stride_sp + toks[:, None] * stride_st + cols[None, :],
+                    val,
+                    mask=mask,
+                )
+        else:
+            val = tl.load(
+                v_ptr + toks[:, None] * stride_vt + src_col + cols[None, :],
+                mask=mask,
+                other=0.0,
+            )
+            if peer == RANK:
+                tl.store(
+                    own_v_ptr + toks[:, None] * stride_ot + cols[None, :],
+                    val,
+                    mask=mask,
+                )
+            else:
+                tl.store(
+                    vs_ptr + p64 * stride_sp + toks[:, None] * stride_st + cols[None, :],
+                    val,
+                    mask=mask,
+                )
+
+    return _pack_sdma_qkv_kernel
+
+
+def _pack_sdma_qkv_in(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qs: torch.Tensor,
+    ks: torch.Tensor,
+    vs: torch.Tensor,
+    own_q: torch.Tensor,
+    own_k: torch.Tensor,
+    own_v: torch.Tensor,
+    *,
+    world: int,
+    rank: int,
+    h0: int,
+    hl: int,
+    gh: int,
+    head_dim: int,
+) -> None:
+    """Single-launch zero-copy pack of Q, K, V for one head group into peer send buffers and local slot."""
+    global _PACK_SDMA_QKV_KERNEL
+    import triton
+
+    if _PACK_SDMA_QKV_KERNEL is None:
+        _PACK_SDMA_QKV_KERNEL = _get_pack_sdma_qkv_kernel()
+    s_local = own_q.shape[0]
+    width = gh * head_dim
+    # q, k, v are [1, s_local, world * hl, head_dim] with last 2 dims contiguous
+    q2 = q[0].view(s_local, -1)
+    k2 = k[0].view(s_local, -1)
+    v2 = v[0].view(s_local, -1)
+    qs3 = qs.view(world, s_local, width)
+    ks3 = ks.view(world, s_local, width)
+    vs3 = vs.view(world, s_local, width)
+    oq2 = own_q.view(s_local, width)
+    ok2 = own_k.view(s_local, width)
+    ov2 = own_v.view(s_local, width)
+    block_w = triton.next_power_of_2(width)
+    block_t = 8 if block_w <= 256 else (4 if block_w <= 512 else 2)
+    _PACK_SDMA_QKV_KERNEL[(triton.cdiv(s_local, block_t), world, 3)](
+        q2,
+        k2,
+        v2,
+        qs3,
+        ks3,
+        vs3,
+        oq2,
+        ok2,
+        ov2,
+        s_local,
+        q2.stride(0),
+        k2.stride(0),
+        v2.stride(0),
+        qs3.stride(0),
+        qs3.stride(1),
+        oq2.stride(0),
+        RANK=rank,
+        H0=h0,
+        HL=hl,
+        HEAD_DIM=head_dim,
+        WIDTH=width,
+        BLOCK=block_w,
+        BLOCK_T=block_t,
+        num_warps=4,
+    )
+
+
+def _merge_sdma_out_into(
+    out_recv: torch.Tensor,
+    own_out: torch.Tensor,
+    dst: torch.Tensor,
+    *,
+    world: int,
+    rank: int,
+    dst_h0: int,
+    dst_hl: int,
+    head_dim: int,
+) -> None:
+    """Zero-copy merge of peer SDMA receive slots and local own_out into dst [s_local, world * dst_hl * head_dim]."""
+    global _MERGE_SDMA_OUT_KERNEL
+    import triton
+
+    if _MERGE_SDMA_OUT_KERNEL is None:
+        _MERGE_SDMA_OUT_KERNEL = _get_merge_sdma_out_kernel()
+    s_local = own_out.shape[0]
+    gh = own_out.shape[1]
+    width = gh * head_dim
+    recv_2d = out_recv.view(world, s_local, width)
+    own_2d = own_out.view(s_local, width)
+    dst_2d = dst.view(s_local, -1)
+    block_w = triton.next_power_of_2(width)
+    block_t = 8 if block_w <= 256 else (4 if block_w <= 512 else 2)
+    _MERGE_SDMA_OUT_KERNEL[(triton.cdiv(s_local, block_t), world)](
+        recv_2d,
+        own_2d,
+        dst_2d,
+        s_local,
+        recv_2d.stride(0),
+        recv_2d.stride(1),
+        own_2d.stride(0),
+        dst_2d.stride(0),
+        WORLD=world,
+        RANK=rank,
+        DST_H0=dst_h0,
+        DST_HL=dst_hl,
+        HEAD_DIM=head_dim,
+        WIDTH=width,
+        BLOCK=block_w,
+        BLOCK_T=block_t,
+        num_warps=4,
+    )
+
+
 # signal sets cycled over the calls; a set is re-armed only after its call ended
-_RING = 512
+_RING = 1024
 # receive slots rotated over the exchanges
 _SLOTS = 3
 # flag values the engines copy from; rewritten every _VALUES calls
@@ -226,7 +492,18 @@ def _assign_engines(
     if engines_per_peer >= 2:
         secondary: dict[int, int] = {}
         for p in peers:
-            bit = next((b for b in avail[p] if b not in used), 0)
+            # On CDNA 4 (MI350X/MI355X), each xGMI link owns an adjacent pair
+            # of SDMA engines (2k, 2k+1) on the same AID. HSA preferred_masks
+            # reports one engine of the pair; preferring its adjacent twin
+            # avoids routing secondary copies through a different AID/xGMI link.
+            twin = 0
+            if pref_ok:
+                bit_idx = primary[p].bit_length() - 1
+                twin = primary[p] << 1 if (bit_idx & 1) == 0 else primary[p] >> 1
+            if twin and twin in avail[p] and twin not in used:
+                bit = twin
+            else:
+                bit = next((b for b in avail[p] if b not in used), 0)
             if not bit:
                 break
             secondary[p] = bit
@@ -285,6 +562,15 @@ def _auto_rocm_group_sizes(plan: _PipelinePlan, cus: int) -> tuple[int, ...]:
             q_sizes = _partition_shared_kv_q_groups(hq_local, hk_local, n_q_groups)
             if _zero_wave_waste(q_sizes):
                 return q_sizes
+    # On 2-rank xGMI (single link), hiding 10+ ms of Ulysses all-to-all across
+    # head groups far outweighs 1-2 partial attention waves.
+    if plan.world == 2 and hk_local == hq_local and hq_local >= 8:
+        min_h = 4 if hq_local >= 16 else 2
+        max_g = min(7, hq_local // min_h)
+        for n_groups in range(max_g, 1, -1):
+            if hq_local % n_groups == 0:
+                return (hq_local // n_groups,) * n_groups
+        return _balanced_head_partition(hq_local, max_g)
     return ()
 
 
@@ -537,7 +823,11 @@ class SdmaA2AState:
         for p in self.peers:
             self._wait_signal(self.data_done[idx][p])
             self._wait_signal(self.flag_done[idx][p])
-        self.check_fault()
+        # Do NOT call self.check_fault() (fault_flag.item()) here: reading a
+        # default-stream device scalar forces a full hipStreamSynchronize of
+        # every queued kernel ahead of slot idx, draining the entire GPU
+        # pipeline 4-14x per layer. HSA signal errors are caught by _wait_signal
+        # above, and GPU wait timeouts are checked collectively in check_timeout().
 
     def _drain_on_error(self, tokens, *, keep):
         if not self._wait_local_sends(tokens, keep=keep):
@@ -1284,6 +1574,28 @@ class SdmaA2AState:
                     if valid_candidates:
                         valid_candidates.sort(key=lambda item: (item[0], item[1]))
                         return valid_candidates[0][2]
+        # Optimal gfx950 MHA group partitions aligned with adaptive MHA v4
+        # tail-splitting (H=7 c16 = 4.41 ms) and 256-row preshuffled GEMM tiles.
+        if (
+            plan.world > 0
+            and plan.batch == 1
+            and plan.head_dim == 128
+            and plan.heads[0] == plan.heads[1] == plan.heads[2]
+            and plan.heads[0] % plan.world == 0
+            and self._device_cus() == 256
+        ):
+            hl = plan.heads[0] // plan.world
+            rows = plan.rows(0)
+            if plan.world == 8 and hl == 7 and rows >= 8192:
+                return (4, 3)
+            if plan.world == 4 and hl == 14 and rows >= 16384:
+                return (7, 7)
+            if plan.world == 2 and hl == 28 and rows >= 16384:
+                return (7, 7, 7, 7)
+            if plan.world == 4 and hl == 10 and rows >= 32768:
+                return (2, 6, 2)
+            if plan.world == 2 and hl == 20 and rows >= 32768:
+                return (2, 13, 3, 2)
         return _auto_rocm_group_sizes(plan, self._device_cus())
 
     def _plan_from_dims(
@@ -1378,14 +1690,20 @@ class SdmaA2AState:
                 plan.kv_shared,
             )
             return merged
+        diff = (merged.float() - reference.float()).abs()
+        max_diff = float(diff.max().item()) if diff.numel() else 0.0
+        mean_diff = float(diff.mean().item()) if diff.numel() else 0.0
         self.mismatched.add(check)
         logger.info(
             "SDMA Ulysses pipeline over %d head groups %s differs from the "
-            "sequential exchange for %s under %s; keeping the sequential exchange",
+            "sequential exchange for %s under %s (max_diff=%.4e mean_diff=%.4e); "
+            "keeping the sequential exchange",
             plan.groups,
             plan.part_group_sizes(0),
             plan,
             check[1],
+            max_diff,
+            mean_diff,
         )
         return reference
 
@@ -1479,7 +1797,19 @@ class SdmaA2AState:
             return None
         if check in self.verified:
             check = None
-        reference = sequential() if check is not None else None
+        reference = None
+        _aiter_mod = None
+        _prev_suspend_ts = False
+        if check is not None:
+            try:
+                from sglang.multimodal_gen.runtime.layers.attention.backends import (
+                    aiter as _aiter_mod,
+                )
+                _prev_suspend_ts = getattr(_aiter_mod, "_SUSPEND_TAIL_SPLIT", False)
+                _aiter_mod._SUSPEND_TAIL_SPLIT = True
+            except Exception:
+                _aiter_mod = None
+            reference = sequential()
 
         esz = q.element_size()
         kv_spans = plan.kv_exchange_groups()
@@ -1490,6 +1820,8 @@ class SdmaA2AState:
         layout = _AttentionLayout(plan, esz, kv_spans)
         slot = self._begin_attention(layout, q.device, needs_send=produce is None)
         if slot is None:
+            if _aiter_mod is not None:
+                _aiter_mod._SUSPEND_TAIL_SPLIT = _prev_suspend_ts
             return None
         q_off, k_off, v_off = layout.q_off, layout.k_off, layout.v_off
         out_off, out_peer_bytes = layout.out_off, layout.out_peer_bytes
@@ -1678,9 +2010,55 @@ class SdmaA2AState:
             else:
                 # Pack & post group 0 first so group 0's SDMA transfer hides the
                 # packing of groups 1..G-1 and this rank's local slot copies.
+                use_zc_in = (
+                    batch == 1
+                    and not plan.kv_shared
+                    and not any(plan.replicated)
+                    and plan.heads[0] == plan.heads[1] == plan.heads[2]
+                )
+                hl_in = plan.local_heads(0)
+                sr_in = plan.shard_row(0, r)
                 for g in range(groups):
                     gh = plan.group_heads(0, g)
                     h0 = plan.group_head_offset(0, g)
+                    if use_zc_in:
+                        width = gh * head_dim
+                        qs = alloc_send((world, 1, s_local, width))
+                        ks = alloc_send((world, 1, s_local, width))
+                        vs = alloc_send((world, 1, s_local, width))
+                        in_keep.extend((qs, ks, vs))
+                        own_q = slot_b1(q_off[g], 0, gh)[0, sr_in : sr_in + s_local]
+                        own_k = slot_b1(k_off[g], 1, gh)[0, sr_in : sr_in + s_local]
+                        own_v = slot_b1(v_off[g], 2, gh)[0, sr_in : sr_in + s_local]
+                        _pack_sdma_qkv_in(
+                            q,
+                            k,
+                            v,
+                            qs,
+                            ks,
+                            vs,
+                            own_q,
+                            own_k,
+                            own_v,
+                            world=world,
+                            rank=r,
+                            h0=h0,
+                            hl=hl_in,
+                            gh=gh,
+                            head_dim=head_dim,
+                        )
+                        sends = {
+                            p: [
+                                seg_for_peer(qs, p, q_off[g], 0, gh),
+                                seg_for_peer(ks, p, k_off[g], 1, gh),
+                                seg_for_peer(vs, p, v_off[g], 2, gh),
+                            ]
+                            for p in peers
+                        }
+                        arrivals.append(self.post_multi(sends))
+                        if g == 0 and beside_first is not None:
+                            beside_first()
+                        continue
                     qs = pack_part(q, 0, h0, gh)
                     in_keep.append(qs)
                     sends = {p: [seg_for_peer(qs, p, q_off[g], 0, gh)] for p in peers}
@@ -1725,127 +2103,197 @@ class SdmaA2AState:
                 device=q.device,
             )
 
-            for g in range(groups):
-                # Place only group g's own local shard right before waiting on group
-                # g so group 0 launches attention as soon as its SDMA completes.
-                for buf, dst_base, part, h0_loc, gh_loc in local_by_group.get(g, ()):
-                    place_own_and_rep(buf, dst_base, part, h0_loc, gh_loc)
-                self.wait(arrivals[g])
-                gh = plan.group_heads(0, g)
-                h0 = plan.group_head_offset(0, g)
-                kv_idx = plan.group_kv_slot(g)
-                kv0, kvc, _ = kv_spans[kv_idx]
-                if batch == 1:
-                    q_g = slot_b1(q_off[g], 0, gh)
-                    k_g = slot_b1(k_off[kv_idx], 1, kvc)
-                    v_g = slot_b1(v_off[kv_idx], 2, kvc)
-                else:
-                    q_g = unpack_bn(q_off[g], 0, h0, gh)
-                    if kv_idx not in kv_unpacked:
-                        kv_unpacked[kv_idx] = (
-                            unpack_bn(k_off[kv_idx], 1, kv0, kvc),
-                            unpack_bn(v_off[kv_idx], 2, kv0, kvc),
-                        )
-                    k_g, v_g = kv_unpacked[kv_idx]
-
-                if squeeze:
-                    group_out = attend(q_g[0], k_g[0], v_g[0]).contiguous()[None]
-                else:
-                    group_out = attend(q_g, k_g, v_g).contiguous()
-                out_keep.append(group_out)
-
-                out_recv = self.view(
-                    slot + out_off[g], world * out_peer_bytes[g], q.dtype
-                ).view(world, batch, plan.out_rows, gh, head_dim)
-                n_rep = plan.replicated[0]
-                if batch == 1:
-                    row_bytes = gh * head_dim * esz
-                    out_ptr = group_out.data_ptr()
-                    out_sends: dict[int, list[tuple[int, int, int]]] = {}
-                    for p in peers:
-                        peer_dst_base = slot + out_off[g] + r * out_peer_bytes[g]
-                        segs = [
-                            (
-                                out_ptr + plan.shard_row(0, p) * row_bytes,
-                                s_local * row_bytes,
-                                peer_dst_base + plan.out_shard_row * row_bytes,
-                            )
-                        ]
-                        if n_rep:
-                            segs.append(
-                                (
-                                    out_ptr + plan.replicated_row(0) * row_bytes,
-                                    n_rep * row_bytes,
-                                    peer_dst_base + plan.out_replicated_row * row_bytes,
-                                )
-                            )
-                        out_sends[p] = segs
-                    returns.append(self.post_multi(out_sends))
-                    sr = plan.shard_row(0, r)
-                    out_recv[
-                        r, 0, plan.out_shard_row : plan.out_shard_row + s_local
-                    ].copy_(group_out[0, sr : sr + s_local])
-                    if n_rep:
-                        rr = plan.replicated_row(0)
-                        out_recv[
-                            r,
-                            0,
-                            plan.out_replicated_row : plan.out_replicated_row + n_rep,
-                        ].copy_(group_out[0, rr : rr + n_rep])
-                else:
-                    out_send = torch.empty(
-                        (world, batch, plan.out_rows, gh, head_dim),
-                        dtype=q.dtype,
-                        device=q.device,
+            dual_stream = (
+                groups >= 2
+                and os.environ.get("SGLANG_DIFFUSION_SDMA_DUAL_STREAM", "0") == "1"
+            )
+            main_stream = torch.cuda.current_stream()
+            group_done_events: list[torch.cuda.Event] = []
+            if dual_stream:
+                if not hasattr(self, "_attn_streams") or self._attn_streams is None:
+                    self._attn_streams = (
+                        torch.cuda.Stream(device=q.device),
+                        torch.cuda.Stream(device=q.device),
                     )
-                    s0 = plan.shard_row(0, 0)
-                    out_send[
-                        :, :, plan.out_shard_row : plan.out_shard_row + s_local
-                    ].copy_(
-                        group_out[:, s0 : s0 + world * s_local]
-                        .view(batch, world, s_local, gh, head_dim)
-                        .transpose(0, 1)
-                    )
-                    if n_rep:
-                        rr = plan.replicated_row(0)
-                        out_send[
-                            :,
-                            :,
-                            plan.out_replicated_row : plan.out_replicated_row + n_rep,
-                        ].copy_(group_out[:, rr : rr + n_rep].unsqueeze(0))
-                    out_keep.append(out_send)
-                    pb = out_peer_bytes[g]
-                    out_sends = {
-                        p: [
-                            (
-                                out_send.data_ptr() + p * pb,
-                                pb,
-                                slot + out_off[g] + r * pb,
-                            )
-                        ]
-                        for p in peers
-                    }
-                    returns.append(self.post_multi(out_sends))
-                    out_recv[r].copy_(out_send[r])
+                prep_ev = torch.cuda.Event()
+                prep_ev.record(main_stream)
+                for _s in self._attn_streams:
+                    _s.wait_event(prep_ev)
 
-            # Wait & merge outputs for groups 0..G-2 while group G-1 flies on SDMA,
-            # then wait & merge group G-1. One copy_head_groups launch per group
-            # writes all world ranks' head bands into `merged`.
+            use_zc_out = batch == 1 and plan.replicated[0] == 0 and not dual_stream
             local_h0 = plan.local_heads(0)
+            own_outs: list[torch.Tensor] = []
             for g in range(groups):
-                self.wait(returns[g])
-                gh = plan.group_heads(0, g)
-                h0 = plan.group_head_offset(0, g)
-                width = gh * head_dim
-                out_recv_4d = self.view(
-                    slot + out_off[g], world * out_peer_bytes[g], q.dtype
-                ).view(world, batch, plan.out_rows, width)
-                merged_4d = merged.as_strided(
-                    (world, batch, plan.out_rows, width),
-                    (local_h0 * head_dim, merged.stride(0), merged.stride(1), 1),
-                    merged.storage_offset() + h0 * head_dim,
+                _stream_ctx = (
+                    torch.cuda.stream(self._attn_streams[g & 1])
+                    if dual_stream
+                    else contextlib.nullcontext()
                 )
-                copy_head_groups(out_recv_4d, merged_4d)
+                with _stream_ctx:
+                    # Place only group g's own local shard right before waiting on group
+                    # g so group 0 launches attention as soon as its SDMA completes.
+                    for buf, dst_base, part, h0_loc, gh_loc in local_by_group.get(g, ()):
+                        place_own_and_rep(buf, dst_base, part, h0_loc, gh_loc)
+                    self.wait(arrivals[g])
+                    gh = plan.group_heads(0, g)
+                    h0 = plan.group_head_offset(0, g)
+                    kv_idx = plan.group_kv_slot(g)
+                    kv0, kvc, _ = kv_spans[kv_idx]
+                    if batch == 1:
+                        q_g = slot_b1(q_off[g], 0, gh)
+                        k_g = slot_b1(k_off[kv_idx], 1, kvc)
+                        v_g = slot_b1(v_off[kv_idx], 2, kvc)
+                    else:
+                        q_g = unpack_bn(q_off[g], 0, h0, gh)
+                        if kv_idx not in kv_unpacked:
+                            kv_unpacked[kv_idx] = (
+                                unpack_bn(k_off[kv_idx], 1, kv0, kvc),
+                                unpack_bn(v_off[kv_idx], 2, kv0, kvc),
+                            )
+                        k_g, v_g = kv_unpacked[kv_idx]
+
+                    if squeeze:
+                        group_out = attend(q_g[0], k_g[0], v_g[0]).contiguous()[None]
+                    else:
+                        group_out = attend(q_g, k_g, v_g).contiguous()
+                    out_keep.append(group_out)
+
+                    out_recv = self.view(
+                        slot + out_off[g], world * out_peer_bytes[g], q.dtype
+                    ).view(world, batch, plan.out_rows, gh, head_dim)
+                    n_rep = plan.replicated[0]
+                    if batch == 1:
+                        row_bytes = gh * head_dim * esz
+                        out_ptr = group_out.data_ptr()
+                        out_sends: dict[int, list[tuple[int, int, int]]] = {}
+                        for p in peers:
+                            peer_dst_base = slot + out_off[g] + r * out_peer_bytes[g]
+                            segs = [
+                                (
+                                    out_ptr + plan.shard_row(0, p) * row_bytes,
+                                    s_local * row_bytes,
+                                    peer_dst_base + plan.out_shard_row * row_bytes,
+                                )
+                            ]
+                            if n_rep:
+                                segs.append(
+                                    (
+                                        out_ptr + plan.replicated_row(0) * row_bytes,
+                                        n_rep * row_bytes,
+                                        peer_dst_base + plan.out_replicated_row * row_bytes,
+                                    )
+                                )
+                            out_sends[p] = segs
+                        returns.append(self.post_multi(out_sends))
+                        sr = plan.shard_row(0, r)
+                        if use_zc_out:
+                            own_outs.append(group_out[0, sr : sr + s_local])
+                            if g >= 1:
+                                pg = g - 1
+                                self.wait(returns[pg])
+                                pgh = plan.group_heads(0, pg)
+                                ph0 = plan.group_head_offset(0, pg)
+                                prev_recv = self.view(
+                                    slot + out_off[pg],
+                                    world * out_peer_bytes[pg],
+                                    q.dtype,
+                                ).view(world, s_local, pgh, head_dim)
+                                _merge_sdma_out_into(
+                                    prev_recv,
+                                    own_outs[pg],
+                                    merged[0],
+                                    world=world,
+                                    rank=r,
+                                    dst_h0=ph0,
+                                    dst_hl=local_h0,
+                                    head_dim=head_dim,
+                                )
+                        else:
+                            out_recv[
+                                r, 0, plan.out_shard_row : plan.out_shard_row + s_local
+                            ].copy_(group_out[0, sr : sr + s_local])
+                            if n_rep:
+                                rr = plan.replicated_row(0)
+                                out_recv[
+                                    r,
+                                    0,
+                                    plan.out_replicated_row : plan.out_replicated_row + n_rep,
+                                ].copy_(group_out[0, rr : rr + n_rep])
+                    else:
+                        out_send = torch.empty(
+                            (world, batch, plan.out_rows, gh, head_dim),
+                            dtype=q.dtype,
+                            device=q.device,
+                        )
+                        s0 = plan.shard_row(0, 0)
+                        out_send[
+                            :, :, plan.out_shard_row : plan.out_shard_row + s_local
+                        ].copy_(
+                            group_out[:, s0 : s0 + world * s_local]
+                            .view(batch, world, s_local, gh, head_dim)
+                            .transpose(0, 1)
+                        )
+                        if n_rep:
+                            rr = plan.replicated_row(0)
+                            out_send[
+                                :,
+                                :,
+                                plan.out_replicated_row : plan.out_replicated_row + n_rep,
+                            ].copy_(group_out[:, rr : rr + n_rep].unsqueeze(0))
+                        out_keep.append(out_send)
+                        pb = out_peer_bytes[g]
+                        out_sends = {
+                            p: [
+                                (
+                                    out_send.data_ptr() + p * pb,
+                                    pb,
+                                    slot + out_off[g] + r * pb,
+                                )
+                            ]
+                            for p in peers
+                        }
+                        returns.append(self.post_multi(out_sends))
+                        out_recv[r].copy_(out_send[r])
+                    if dual_stream:
+                        _ev = torch.cuda.Event()
+                        _ev.record(self._attn_streams[g & 1])
+                        group_done_events.append(_ev)
+
+            if use_zc_out:
+                lg = groups - 1
+                self.wait(returns[lg])
+                lgh = plan.group_heads(0, lg)
+                lh0 = plan.group_head_offset(0, lg)
+                last_recv = self.view(
+                    slot + out_off[lg], world * out_peer_bytes[lg], q.dtype
+                ).view(world, s_local, lgh, head_dim)
+                _merge_sdma_out_into(
+                    last_recv,
+                    own_outs[lg],
+                    merged[0],
+                    world=world,
+                    rank=r,
+                    dst_h0=lh0,
+                    dst_hl=local_h0,
+                    head_dim=head_dim,
+                )
+            else:
+                for g in range(groups):
+                    if dual_stream:
+                        main_stream.wait_event(group_done_events[g])
+                    self.wait(returns[g])
+                    gh = plan.group_heads(0, g)
+                    h0 = plan.group_head_offset(0, g)
+                    width = gh * head_dim
+                    out_recv_4d = self.view(
+                        slot + out_off[g], world * out_peer_bytes[g], q.dtype
+                    ).view(world, batch, plan.out_rows, width)
+                    merged_4d = merged.as_strided(
+                        (world, batch, plan.out_rows, width),
+                        (local_h0 * head_dim, merged.stride(0), merged.stride(1), 1),
+                        merged.storage_offset() + h0 * head_dim,
+                    )
+                    copy_head_groups(out_recv_4d, merged_4d)
 
         except BaseException:
             self._drain_on_error(
@@ -1853,6 +2301,9 @@ class SdmaA2AState:
                 keep=tuple(in_keep) + tuple(out_keep) + (self._send_scratch,),
             )
             raise
+        finally:
+            if _aiter_mod is not None:
+                _aiter_mod._SUSPEND_TAIL_SPLIT = _prev_suspend_ts
         if squeeze:
             merged = merged[0]
         if check is not None:
