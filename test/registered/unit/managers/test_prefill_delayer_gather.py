@@ -33,6 +33,52 @@ def _all_gather_over_tp(output, local, group=None):
 
 
 class TestPrefillDelayerGather(CustomTestCase):
+    def test_standalone_hold_requires_matching_cp_peers(self):
+        from sglang.srt.managers import prefill_delayer
+
+        disagg = SimpleNamespace(
+            disaggregation_mode="prefill",
+            optimistic_prefill_attempts=0,
+            disaggregation_decode_allocation_policy="early",
+        )
+        with (
+            published_topology(tp_size=4, attn_cp_size=4),
+            patch.object(prefill_delayer, "get_disagg", return_value=disagg),
+            get_parallel().override(
+                tp_group=SimpleNamespace(cpu_group=None, device_group=None)
+            ),
+        ):
+            schedule = prefill_delayer.get_schedule()
+            with schedule.override(prefill_delayer_mode="coalesce"):
+                delayer = PrefillDelayer(
+                    max_delay_passes=4,
+                    token_usage_low_watermark=None,
+                    chunk_tokens=16384,
+                    allow_standalone_prefill=True,
+                )
+
+            def gather(output, local, group):
+                output.view(4, -1).copy_(local.expand(4, -1))
+                if disagree:
+                    output[-1] = 1
+
+            for disagree in (False, True):
+                with (
+                    self.subTest(disagree=disagree),
+                    patch.object(
+                        prefill_delayer, "all_gather_single", side_effect=gather
+                    ),
+                ):
+                    result = delayer.negotiate_coalesce(
+                        local_prefillable=True,
+                        running_batch=0,
+                        pending_tokens=128,
+                        waiting_queue_len=1,
+                        partial=False,
+                        token_usage=0.1,
+                    )
+                    self.assertEqual(result.output_allow, disagree)
+
     def test_gather_returns_the_first_rank_of_each_dp_group(self):
         for name, topology in TOPOLOGIES.items():
             with (
