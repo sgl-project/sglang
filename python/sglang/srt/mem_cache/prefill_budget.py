@@ -281,6 +281,10 @@ class PrefillBudget:
             return 0
         return self._private_hit.returned_tokens(self.page_size, window)
 
+    def pending_session_tail_tokens(self) -> int:
+        """Device KV tokens the current match will release when kept."""
+        return self._tail_credit()
+
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 
 import msgspec
 
@@ -60,6 +61,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillCost, PrefillWrite
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.prefill_match import MatchScope
@@ -134,6 +136,50 @@ def estimate_prefill_extend_tile_metrics(
         "saved_q_tiles_per_head": saved_tiles,
         "saved_q_tile_ratio": saved_ratio,
     }
+
+
+# Logged at most this often; arbitrary.
+_PREFILL_KV_BACKOFF_LOG_INTERVAL_S = 10.0
+
+
+class PrefillKvBackoffStats(msgspec.Struct):
+    """Process-wide counters behind the rate-limited back-off log line."""
+
+    deferred: int = 0
+    shrunk_chunks: int = 0
+    skipped_chunks: int = 0
+    last_log_time: float = 0.0
+
+
+_prefill_kv_backoff_stats = PrefillKvBackoffStats()
+
+
+def prefill_kv_backoff_stats() -> PrefillKvBackoffStats:
+    return _prefill_kv_backoff_stats
+
+
+def _prefill_kv_backoff_supported(adder: PrefillAdder) -> bool:
+    """Single-pool allocators whose extend demand is the stock conservative
+    count, on a prefix cache; other pools keep their own admission rules."""
+    from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+
+    allocator = adder.token_to_kv_pool_allocator
+    if not isinstance(allocator, BaseTokenToKVPoolAllocator):
+        return False
+    cls = type(allocator)
+    return (
+        adder.rem_block_tokens is None
+        and adder.kv_shard_size <= 1
+        and not is_cp_sharded_padded()
+        and not allocator.has_window_pool
+        and not adder.tree_cache.supports_mamba()
+        and type(adder.memory_budget) is PrefillBudget
+        and cls.evict_to_free_tokens is BaseTokenToKVPoolAllocator.evict_to_free_tokens
+        and cls.get_extend_allocation_demand
+        is BaseTokenToKVPoolAllocator.get_extend_allocation_demand
+        and adder.tree_cache.supports_prefix_sharing()
+    )
 
 
 class AddReqResult(Enum):
@@ -318,6 +364,17 @@ class PrefillAdder:
         # prefill pass. Used by PrefillDelayer's queue-based trigger.
         self.waiting_queue_len = waiting_queue_len
 
+        # Evict each admission's KV before committing it, and defer or shrink it to
+        # what eviction freed, so prefill allocates only KV that is already free.
+        self._kv_backoff = (
+            envs.SGLANG_ENABLE_PREFILL_KV_BACKOFF.get()
+            and _prefill_kv_backoff_supported(self)
+        )
+        # The extend demand of alloc_paged_token_slots_extend for this pass's
+        # admissions: their extend plus one page each.
+        self._kv_committed_tokens = 0
+        self._kv_reclaim_exhausted = False
+
     def _admitted_extend_lens(self) -> List[int]:
         return [req.extend_len for req in self.can_run_list]
 
@@ -365,6 +422,10 @@ class PrefillAdder:
             )
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
+        if self._kv_backoff:
+            self._kv_committed_tokens += (
+                req.extend_len + self.token_to_kv_pool_allocator.page_size
+            )
 
     @property
     def rem_total_tokens(self):
@@ -442,6 +503,102 @@ class PrefillAdder:
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
+
+    @capacity_decision
+    def _obtainable_kv_tokens(self, need: int, *, extend_len: int) -> int:
+        """Free KV tokens after reclaiming toward ``need``; a deterministic
+        function of the tree and pool, so PP stages agree on it."""
+        allocator = self.token_to_kv_pool_allocator
+        available = allocator.available_size()
+        if available >= need or self._kv_reclaim_exhausted:
+            return available
+        # Reclaim for the rest of the pass too, so a pass walks the tree once;
+        # the four pages of per-request rounding are arbitrary.
+        rem = (
+            self.rem_chunk_tokens
+            if self.rem_chunk_tokens is not None
+            else self.rem_input_tokens
+        )
+        target = need + max(0, rem - extend_len) + 4 * allocator.page_size
+        # The eviction alloc_paged_token_slots_extend would run, run earlier.
+        evict_from_tree_cache(self.tree_cache, target)
+        available = allocator.available_size()
+        if available < target:
+            self._kv_reclaim_exhausted = True
+        return available
+
+    def _realize_prefill_kv(self, extend_len: int, *, load_tokens: int = 0) -> bool:
+        """Whether reclaim and the admitted match can cover this prefill's KV."""
+        if not self._kv_backoff:
+            return True
+        extend_need = (
+            self._kv_committed_tokens
+            + extend_len
+            + self.token_to_kv_pool_allocator.page_size
+        )
+        # Host load-back runs before match.keep() releases the tail.
+        need = load_tokens + max(
+            0, extend_need - self.memory_budget.pending_session_tail_tokens()
+        )
+        if self._obtainable_kv_tokens(need, extend_len=extend_len) >= need:
+            return True
+        _prefill_kv_backoff_stats.deferred += 1
+        self._log_kv_backoff("deferred", need=need)
+        return False
+
+    def _realize_admission_kv(self, req: Req, admission: _PrefillAdmission) -> bool:
+        if not self._kv_backoff or not req.needs_host_load_back():
+            return self._realize_prefill_kv(admission.extend_len)
+        # Reclaim can write back device victims and evict host leaves: pin
+        # the host match as the load-back does, so reclaim cannot take it.
+        with (
+            self._lock_node(req.best_match_node, lock_host=True)
+            if isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext()
+        ):
+            return self._realize_prefill_kv(
+                admission.extend_len,
+                load_tokens=self.memory_budget.full_load_back_charge(req),
+            )
+
+    def _realize_chunk_kv(self, new_len: int) -> int:
+        """The continuing chunk length whose KV is free now, page-floored when
+        cut; 0 when not one page is."""
+        if not self._kv_backoff:
+            return new_len
+        page = self.token_to_kv_pool_allocator.page_size
+        base = self._kv_committed_tokens + page
+        need = base + new_len
+        available = self._obtainable_kv_tokens(need, extend_len=new_len)
+        if available >= need:
+            return new_len
+        fit = max(0, (available - base) // page * page)
+        if fit > 0:
+            _prefill_kv_backoff_stats.shrunk_chunks += 1
+            self._log_kv_backoff("chunk shrunk", need=need)
+        else:
+            _prefill_kv_backoff_stats.skipped_chunks += 1
+            self._log_kv_backoff("chunk skipped", need=need)
+        return fit
+
+    def _log_kv_backoff(self, event: str, *, need: int) -> None:
+        stats = _prefill_kv_backoff_stats
+        now = time.monotonic()
+        if now - stats.last_log_time < _PREFILL_KV_BACKOFF_LOG_INTERVAL_S:
+            return
+        stats.last_log_time = now
+        logger.warning(
+            "Prefill KV back-off: %s; need=%d available=%d evictable=%d "
+            "admitted=%d; totals deferred=%d shrunk_chunks=%d skipped_chunks=%d",
+            event,
+            need,
+            self.token_to_kv_pool_allocator.available_size(),
+            self.tree_cache.evictable_size(),
+            len(self.can_run_list),
+            stats.deferred,
+            stats.shrunk_chunks,
+            stats.skipped_chunks,
+        )
 
     @capacity_decision
     def budget_state(self):
@@ -732,6 +889,10 @@ class PrefillAdder:
         self.kv_shard_chunk_pages += sign * hold.shard_chunk_pages
         if self.remaining_mm_patches is not None:
             self.remaining_mm_patches -= sign * hold.mm_patches
+        if self._kv_backoff and hold.new_len:
+            self._kv_committed_tokens += sign * (
+                hold.new_len + self.token_to_kv_pool_allocator.page_size
+            )
         if apply:
             req.extend_end = req.prefix_len + hold.new_len
             if hold.new_len:
@@ -805,6 +966,12 @@ class PrefillAdder:
             if fit is None:
                 return None
             new_len, chunk_limit = fit
+            kv_fit = self._realize_chunk_kv(new_len)
+            if kv_fit < new_len:
+                remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
+                new_len = self.cuts.continuation_length(kv_fit, remaining)
+                if new_len <= 0:
+                    return None
             if expanding and (
                 new_len <= min_new_len
                 or (
@@ -1160,6 +1327,10 @@ class PrefillAdder:
                 if not self.mm_patches_fit(req, admission.prefix_len, end):
                     return _REJECTED[AddReqResult.OTHER]
 
+            if not self._realize_admission_kv(req, admission):
+                self._defer_staged_for_capacity_if_idle(req, pool="prefill_kv")
+                return _REJECTED[AddReqResult.NO_TOKEN]
+
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
                 not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
@@ -1270,6 +1441,9 @@ class PrefillAdder:
                     )
                     if isinstance(admission, AddReqResult):
                         return _REJECTED[admission]
+                    if not self._realize_prefill_kv(admission.extend_len):
+                        self._defer_staged_for_capacity_if_idle(req, pool="prefill_kv")
+                        return _REJECTED[AddReqResult.NO_TOKEN]
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
