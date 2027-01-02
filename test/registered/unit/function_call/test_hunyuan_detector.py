@@ -1,6 +1,7 @@
 """Unit tests for HunyuanDetector - no server, no model loading."""
 
 import json
+import time
 import unittest
 
 import xgrammar as xgr
@@ -138,6 +139,47 @@ class TestHunyuanDetectorDetectAndParse(CustomTestCase):
         )
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 0)
+
+    def test_unterminated_calls_and_args_run_in_linear_time(self):
+        """Unclosed <tool_call> blocks and orphan <arg_key> tags previously
+        caused polynomial regex backtracking (#52090)."""
+        unclosed_calls = "<tool_call>get_weather<tool_sep>" * 1000
+        many_seps = "<tool_call>get_weather" + "<tool_sep>" * 5000
+        orphan_keys = (
+            "<tool_call>get_weather<tool_sep>"
+            + "<arg_key>city</arg_key>" * 5000
+            + "</tool_call>"
+        )
+
+        start = time.perf_counter()
+        self.assertEqual(
+            self.detector.detect_and_parse(unclosed_calls, self.tools).calls, []
+        )
+        self.assertEqual(
+            self.detector.detect_and_parse(many_seps, self.tools).calls, []
+        )
+        parsed = self.detector.detect_and_parse(orphan_keys, self.tools)
+        self.assertEqual(len(parsed.calls), 1)
+        self.assertEqual(json.loads(parsed.calls[0].parameters), {})
+
+        stream_detector = HunyuanDetector()
+        stream_result = stream_detector.parse_streaming_increment(
+            orphan_keys, self.tools
+        )
+        self.assertTrue(len(stream_result.calls) >= 1)
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+        # An orphan <arg_key> before a valid pair must not prevent parsing it.
+        mixed = (
+            "<tool_call>get_weather<tool_sep>"
+            "<arg_key>dangling</arg_key>junk"
+            "<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value>"
+            "</tool_call>"
+        )
+        mixed_result = self.detector.detect_and_parse(mixed, self.tools)
+        self.assertEqual(
+            json.loads(mixed_result.calls[0].parameters), {"city": "Beijing"}
+        )
 
 
 class TestHunyuanDetectorArgDeserialization(CustomTestCase):

@@ -1,6 +1,7 @@
 import codecs
 import functools
 import json
+import time
 import unittest
 import warnings
 from unittest.mock import patch
@@ -918,6 +919,52 @@ class TestPythonicDetector(unittest.TestCase):
 
         self.assertEqual([c.name for c in result.calls], ["get_weather"])
         self.assertEqual(json.loads(result.calls[0].parameters), {"location": "Tokyo"})
+
+    def test_unterminated_calls_do_not_backtrack_exponentially(self):
+        """Repeated unterminated calls triggered exponential regex backtracking
+        in has_tool_call and detect_and_parse (#52090). Linear bracket scanning
+        must reject adversarial inputs quickly while still matching valid calls
+        preceded by prose apostrophes or non-call brackets."""
+        poc = "[" + "".join(f"get_weather(location={i})" for i in range(16))
+        repeated_openers = "[get_weather(location=" * 5000
+
+        start = time.perf_counter()
+        self.assertFalse(self.detector.has_tool_call(poc))
+        self.assertEqual(self.detector.detect_and_parse(poc, self.tools).calls, [])
+        self.assertFalse(self.detector.has_tool_call(repeated_openers))
+        self.assertEqual(
+            self.detector.detect_and_parse(repeated_openers, self.tools).calls, []
+        )
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+        # Bracketed expressions with positional arguments must remain normal text.
+        for positional in (
+            "The answer is [len(s)] for the list.",
+            '[get_weather("Paris")]',
+        ):
+            self.assertFalse(self.detector.has_tool_call(positional))
+            res = self.detector.detect_and_parse(positional, self.tools)
+            self.assertEqual(res.normal_text, positional)
+            self.assertEqual(res.calls, [])
+
+        # Zero-argument calls still match the opener shape.
+        self.assertTrue(self.detector.has_tool_call("[get_weather()]"))
+        empty_res = self.detector.detect_and_parse("[get_weather()]", self.tools)
+        self.assertEqual([c.name for c in empty_res.calls], ["get_weather"])
+        self.assertEqual(json.loads(empty_res.calls[0].parameters), {})
+
+        # Prose apostrophes, non-call brackets, and literal ']' inside strings
+        # must still locate the call accurately.
+        prose_and_brackets = (
+            "Here's note [1]: [search(query='a]b')] and [get_weather(location='Paris')]"
+        )
+        parsed = self.detector.detect_and_parse(prose_and_brackets, self.tools)
+        self.assertEqual([c.name for c in parsed.calls], ["search"])
+        self.assertEqual(json.loads(parsed.calls[0].parameters), {"query": "a]b"})
+        self.assertEqual(
+            parsed.normal_text,
+            "Here's note [1]:  and [get_weather(location='Paris')]",
+        )
 
 
 class TestMistralDetector(unittest.TestCase):
