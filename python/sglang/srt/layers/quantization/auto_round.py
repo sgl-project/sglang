@@ -151,7 +151,10 @@ class AutoRoundConfig(QuantizationConfig):
             else block_name_to_quantize
         )
         self.block_name_to_quantize = (
-            [_canonicalize_auto_round_layer_name(name) for name in block_names]
+            [
+                _canonicalize_auto_round_layer_name(name).removesuffix(".")
+                for name in block_names
+            ]
             if block_names
             else block_names
         )
@@ -348,8 +351,11 @@ class AutoRoundConfig(QuantizationConfig):
         # 2. Determine whether layer should be quantized
         quantized = not isinstance(layer, ParallelLMHead)
         if self.block_name_to_quantize:
+            # A wrapper such as "model." normalizes to the root block.
             quantized = any(
-                canonical_layer_name.startswith(name)
+                not name
+                or canonical_layer_name == name
+                or canonical_layer_name.startswith(f"{name}.")
                 for name in self.block_name_to_quantize
             )
 
