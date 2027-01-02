@@ -101,6 +101,60 @@ def pad_sequence_with_mask(
     return B, output, attn_mask
 
 
+def _contiguous_1d(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor if tensor.is_contiguous() else tensor.contiguous()
+
+
+def _can_reuse_padded_q(
+    padded_q: torch.Tensor | None,
+    batch_size: int,
+    num_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> bool:
+    return (
+        padded_q is not None
+        and padded_q.ndim == 4
+        and padded_q.device == device
+        and padded_q.dtype == dtype
+        and padded_q.shape[0] >= batch_size
+        and padded_q.shape[2] == num_heads
+        and padded_q.shape[3] == head_dim
+    )
+
+
+def _can_reuse_unpad_buffer(
+    buf: torch.Tensor | None,
+    total_tokens: int,
+    num_heads: int,
+    head_dim: int,
+    device: torch.device,
+) -> bool:
+    # Callers consume packed [tokens, heads, dim] rows, so only reuse a
+    # contiguous destination that already has room for every token.
+    return (
+        buf is not None
+        and buf.ndim == 3
+        and buf.device == device
+        and buf.shape[0] >= total_tokens
+        and buf.shape[1] == num_heads
+        and buf.shape[2] == head_dim
+        and buf.is_contiguous()
+    )
+
+
+def _fallback_pad_max_seq_len(
+    padded_q: torch.Tensor | None, seq_lens_q: torch.Tensor
+) -> int:
+    max_seq_len = 0
+    if padded_q is not None and padded_q.ndim >= 2:
+        max_seq_len = int(padded_q.shape[1])
+    if seq_lens_q.numel() > 0:
+        max_seq_len = max(max_seq_len, int(seq_lens_q.max().item()))
+    return max_seq_len
+
+
 @triton.jit
 def pad_draft_extend_query_kernel(
     q_ptr,  # Input query tensor [total_seq_len, num_heads, head_dim]
@@ -111,6 +165,13 @@ def pad_draft_extend_query_kernel(
     max_seq_len,
     num_heads,
     head_dim,
+    stride_q_tok,
+    stride_q_head,
+    stride_q_dim,
+    stride_pad_batch,
+    stride_pad_seq,
+    stride_pad_head,
+    stride_pad_dim,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Triton kernel for padding draft extended query tensor with parallelized head and dim processing."""
@@ -144,11 +205,15 @@ def pad_draft_extend_query_kernel(
     dim_end = tl.minimum(dim_start + BLOCK_SIZE, head_dim)
     dim_mask = tl.arange(0, BLOCK_SIZE) < (dim_end - dim_start)
 
-    # Calculate input offset
+    head_ids = head_start + tl.arange(0, BLOCK_SIZE)
+    dim_ids = dim_start + tl.arange(0, BLOCK_SIZE)
+
+    # Calculate input offset from the actual query strides so non-contiguous
+    # views still read the packed logical [token, head, dim] layout.
     input_offset = (
-        input_pos * num_heads * head_dim
-        + (head_start + tl.arange(0, BLOCK_SIZE))[:, None] * head_dim
-        + (dim_start + tl.arange(0, BLOCK_SIZE))[None, :]
+        input_pos * stride_q_tok
+        + head_ids[:, None] * stride_q_head
+        + dim_ids[None, :] * stride_q_dim
     )
 
     # Load data
@@ -158,12 +223,13 @@ def pad_draft_extend_query_kernel(
         other=0.0,
     )
 
-    # Calculate output offset
+    # Calculate output offset from the destination strides. CUDA-graph
+    # padded_q_buffer[:bs, :max_seq_len] views are often non-contiguous.
     output_offset = (
-        batch_id * max_seq_len * num_heads * head_dim
-        + seq_pos * num_heads * head_dim
-        + (head_start + tl.arange(0, BLOCK_SIZE))[:, None] * head_dim
-        + (dim_start + tl.arange(0, BLOCK_SIZE))[None, :]
+        batch_id * stride_pad_batch
+        + seq_pos * stride_pad_seq
+        + head_ids[:, None] * stride_pad_head
+        + dim_ids[None, :] * stride_pad_dim
     )
 
     # Store data
@@ -180,11 +246,31 @@ def pad_draft_extend_query(
     seq_lens_q: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
 ) -> torch.Tensor:
-    """Pad draft extended query using Triton kernel."""
+    """Pad draft extended query using Triton kernel.
+
+    Reuses ``padded_q`` in place when it is large enough for ``batch_size`` and
+    matches ``q``'s trailing shape, dtype, and device. Non-contiguous views are
+    written through their real strides. Undersized or mismatched destinations
+    allocate a fresh zeroed buffer and return that tensor.
+    """
     batch_size = cu_seqlens_q.shape[0] - 1
-    max_seq_len_q = padded_q.shape[1]
-    num_heads = padded_q.shape[2]
-    head_dim = padded_q.shape[3]
+    num_heads = q.shape[1]
+    head_dim = q.shape[2]
+
+    if not _can_reuse_padded_q(
+        padded_q, batch_size, num_heads, head_dim, q.dtype, q.device
+    ):
+        max_seq_len_q = _fallback_pad_max_seq_len(padded_q, seq_lens_q)
+        padded_q = torch.zeros(
+            (batch_size, max_seq_len_q, num_heads, head_dim),
+            dtype=q.dtype,
+            device=q.device,
+        )
+    else:
+        max_seq_len_q = padded_q.shape[1]
+
+    seq_lens_q = _contiguous_1d(seq_lens_q)
+    cu_seqlens_q = _contiguous_1d(cu_seqlens_q)
 
     # Launch Triton kernel with 3D grid for parallelized head and dim processing
     BLOCK_SIZE = 64
@@ -201,6 +287,13 @@ def pad_draft_extend_query(
         max_seq_len=max_seq_len_q,
         num_heads=num_heads,
         head_dim=head_dim,
+        stride_q_tok=q.stride(0),
+        stride_q_head=q.stride(1),
+        stride_q_dim=q.stride(2),
+        stride_pad_batch=padded_q.stride(0),
+        stride_pad_seq=padded_q.stride(1),
+        stride_pad_head=padded_q.stride(2),
+        stride_pad_dim=padded_q.stride(3),
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return padded_q
@@ -216,6 +309,13 @@ def unpad_draft_extend_output_kernel(
     token_per_batch,
     tp_q_head_num,
     v_head_dim,
+    stride_raw_batch,
+    stride_raw_seq,
+    stride_raw_head,
+    stride_raw_dim,
+    stride_out_tok,
+    stride_out_head,
+    stride_out_dim,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Triton kernel for unpadding draft extended output tensor with parallelized head and dim processing."""
@@ -248,12 +348,15 @@ def unpad_draft_extend_output_kernel(
     dim_end = tl.minimum(dim_start + BLOCK_SIZE, v_head_dim)
     dim_mask = tl.arange(0, BLOCK_SIZE) < (dim_end - dim_start)
 
-    # Calculate input offset: (batch_id, seq_pos, head_id, dim_id)
+    head_ids = head_start + tl.arange(0, BLOCK_SIZE)
+    dim_ids = dim_start + tl.arange(0, BLOCK_SIZE)
+
+    # Calculate input offset from the actual raw_out strides.
     input_offset = (
-        batch_id * token_per_batch * tp_q_head_num * v_head_dim
-        + seq_pos * tp_q_head_num * v_head_dim
-        + (head_start + tl.arange(0, BLOCK_SIZE))[:, None] * v_head_dim
-        + (dim_start + tl.arange(0, BLOCK_SIZE))[None, :]
+        batch_id * stride_raw_batch
+        + seq_pos * stride_raw_seq
+        + head_ids[:, None] * stride_raw_head
+        + dim_ids[None, :] * stride_raw_dim
     )
 
     # Load data
@@ -264,9 +367,9 @@ def unpad_draft_extend_output_kernel(
     )
 
     output_offset = (
-        output_pos * tp_q_head_num * v_head_dim
-        + (head_start + tl.arange(0, BLOCK_SIZE))[:, None] * v_head_dim
-        + (dim_start + tl.arange(0, BLOCK_SIZE))[None, :]
+        output_pos * stride_out_tok
+        + head_ids[:, None] * stride_out_head
+        + dim_ids[None, :] * stride_out_dim
     )
 
     # Store data
@@ -284,7 +387,13 @@ def unpad_draft_extend_output(
     sum_seq_lens_q: int,
     unpad_output_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Unpad draft extended output using Triton kernel."""
+    """Unpad draft extended output using Triton kernel.
+
+    Reuses ``unpad_output_buffer`` when it is contiguous and has at least
+    ``sum_seq_lens_q`` rows matching ``raw_out``'s trailing shape and device.
+    Undersized, non-contiguous, or mismatched buffers allocate a fresh
+    destination so the kernel cannot write past the allocation.
+    """
     # raw_out: (batch_size, token_per_batch, layer.tp_q_head_num, layer.v_head_dim)
     batch_size = seq_lens_q.shape[0]
     token_per_batch = raw_out.shape[1]  # max_seq_len
@@ -293,16 +402,25 @@ def unpad_draft_extend_output(
     total_tokens = sum_seq_lens_q
 
     # Check if we're in CUDA graph mode (buffers are pre-allocated)
-    if unpad_output_buffer is not None:
+    if _can_reuse_unpad_buffer(
+        unpad_output_buffer,
+        total_tokens,
+        tp_q_head_num,
+        v_head_dim,
+        raw_out.device,
+    ):
         # Use pre-allocated buffer for CUDA graph compatibility
         output = unpad_output_buffer[:total_tokens, :, :].to(dtype=raw_out.dtype)
     else:
-        # Dynamic allocation for non-CUDA graph mode
+        # Dynamic allocation when no CUDA-graph buffer is usable
         output = torch.empty(
             (total_tokens, tp_q_head_num, v_head_dim),
             dtype=raw_out.dtype,
             device=raw_out.device,
         )
+
+    seq_lens_q = _contiguous_1d(seq_lens_q)
+    cu_seqlens_q = _contiguous_1d(cu_seqlens_q)
 
     # Launch Triton kernel with 3D grid for parallelized head and dim processing
     BLOCK_SIZE = 64
@@ -319,6 +437,13 @@ def unpad_draft_extend_output(
         token_per_batch=token_per_batch,
         tp_q_head_num=tp_q_head_num,
         v_head_dim=v_head_dim,
+        stride_raw_batch=raw_out.stride(0),
+        stride_raw_seq=raw_out.stride(1),
+        stride_raw_head=raw_out.stride(2),
+        stride_raw_dim=raw_out.stride(3),
+        stride_out_tok=output.stride(0),
+        stride_out_head=output.stride(1),
+        stride_out_dim=output.stride(2),
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return output[:total_tokens, :, :]
