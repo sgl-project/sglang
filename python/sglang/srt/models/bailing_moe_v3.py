@@ -129,6 +129,9 @@ from sglang.srt.models.bailing_moe_common import (
     init_bailing_attention,
     init_bailing_gate,
 )
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    clone_if_runai_streamed_tensor,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.platforms import current_platform
@@ -2894,10 +2897,15 @@ class BailingMoeV3ForCausalLM(nn.Module):
         pending = self._pending_weight_halves if partial_update else {}
 
         def take_pair(first, second, name, tensor):
-            # Update buckets may reuse their storage before the partner arrives.
+            # Update buckets and RunAI views may reuse their storage before the
+            # partner arrives.
             other = pending.pop(second if name == first else first, None)
             if other is None:
-                pending[name] = tensor.clone() if partial_update else tensor
+                pending[name] = (
+                    tensor.clone()
+                    if partial_update
+                    else clone_if_runai_streamed_tensor(tensor)
+                )
                 return None
             return (tensor, other) if name == first else (other, tensor)
 

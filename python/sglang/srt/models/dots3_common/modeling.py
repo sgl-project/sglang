@@ -106,9 +106,11 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_kv_layers,
 )
+from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     _load_fused_indexer_wk,
+    clone_if_runai_streamed_tensor,
 )
 from sglang.srt.models.dots3_common.fp8 import per_token_group_quant_einsum_fp8
 from sglang.srt.multimodal.modality import Modality
@@ -2083,8 +2085,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                             if param is None:
                                 continue
                             weight_loader = _get_param_weight_loader(param)
-                            futures.append(
-                                executor.submit(weight_loader, param, loaded_weight)
+                            maybe_executor_submit(
+                                executor=executor,
+                                futures=futures,
+                                use_async=should_async_load(loaded_weight),
+                                func=weight_loader,
+                                func_args=(param, loaded_weight),
                             )
                             continue
 
@@ -2136,8 +2142,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                         continue
                     param = params_dict[name]
                     weight_loader = param.weight_loader
-                    futures.append(
-                        executor.submit(weight_loader, param, loaded_weight, shard_id)
+                    maybe_executor_submit(
+                        executor=executor,
+                        futures=futures,
+                        use_async=should_async_load(loaded_weight),
+                        func=weight_loader,
+                        func_args=(param, loaded_weight, shard_id),
                     )
                     break
                 else:
@@ -2148,15 +2158,13 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                         name = name.replace(weight_name, param_name)
                         param = params_dict[name]
                         weight_loader = param.weight_loader
-                        futures.append(
-                            executor.submit(
-                                weight_loader,
-                                param,
-                                loaded_weight,
-                                name,
-                                shard_id=shard_id,
-                                expert_id=expert_id,
-                            )
+                        maybe_executor_submit(
+                            executor=executor,
+                            futures=futures,
+                            use_async=should_async_load(loaded_weight),
+                            func=weight_loader,
+                            func_args=(param, loaded_weight, name),
+                            func_kwargs={"shard_id": shard_id, "expert_id": expert_id},
                         )
                         break
                     else:
@@ -2174,7 +2182,9 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                             or "kv_a_proj_with_mqa" in name
                             or "g_proj" in name
                         ):
-                            cached_a_proj[name] = loaded_weight
+                            cached_a_proj[name] = clone_if_runai_streamed_tensor(
+                                loaded_weight
+                            )
                             if "q_a_proj" in name:
                                 q_a_proj_name = name
                                 kv_a_proj_name = name.replace(
@@ -2238,8 +2248,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                                 continue
                             param = params_dict[name]
                             weight_loader = _get_param_weight_loader(param)
-                            futures.append(
-                                executor.submit(weight_loader, param, loaded_weight)
+                            maybe_executor_submit(
+                                executor=executor,
+                                futures=futures,
+                                use_async=should_async_load(loaded_weight),
+                                func=weight_loader,
+                                func_args=(param, loaded_weight),
                             )
 
             if cached_a_proj:
@@ -2500,11 +2514,15 @@ class DotsNoteOmniForConditionalGeneration(nn.Module):
             for name, weight in weights:
                 if name.startswith("vision_encoder."):
                     if load_towers:
-                        vision_state[name.removeprefix("vision_encoder.")] = weight
+                        vision_state[name.removeprefix("vision_encoder.")] = (
+                            clone_if_runai_streamed_tensor(weight)
+                        )
                     continue
                 if name.startswith("audio_encoder."):
                     if load_towers:
-                        audio_state[name.removeprefix("audio_encoder.")] = weight
+                        audio_state[name.removeprefix("audio_encoder.")] = (
+                            clone_if_runai_streamed_tensor(weight)
+                        )
                     continue
                 yield name, weight
 
