@@ -131,6 +131,56 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                 )
             torch.testing.assert_close(actual, expected)
 
+    def test_hoist_engram_kv_skips_shared_workspace_mxfp8_backends(self):
+        class Stream:
+            def wait_stream(self, other):
+                pass
+
+            def record_event(self):
+                return "ready"
+
+        for backend, expect_hoisted in (
+            (dsv4.Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS, False),
+            (dsv4.Mxfp8DenseGemmBackend.FLASHINFER_TRTLLM, False),
+            (dsv4.Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL, True),
+            (None, True),
+        ):
+            with self.subTest(backend=backend):
+                engram = SimpleNamespace(
+                    layer_hash_index=0,
+                    wkv=SimpleNamespace(
+                        quant_method=SimpleNamespace(mxfp8_dense_backend=backend)
+                    ),
+                    embed_rows=lambda ids, fb, cp: torch.ones((2, 4)),
+                    project=lambda emb: emb + 1,
+                )
+                model = SimpleNamespace(
+                    engram_kv_stream=Stream(),
+                    start_layer=0,
+                    end_layer=1,
+                    layers=[SimpleNamespace(engram=engram)],
+                )
+                batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+                with (
+                    patch.object(
+                        dsv4,
+                        "get_parallel",
+                        return_value=SimpleNamespace(attn_dp_size=1),
+                    ),
+                    patch.object(dsv4, "is_cp_active", return_value=False),
+                    patch.object(dsv4.torch.cuda, "current_stream", return_value=Stream()),
+                    patch.object(
+                        dsv4.torch.cuda, "stream", side_effect=lambda s: nullcontext()
+                    ),
+                ):
+                    hoisted = dsv4.DeepseekV4Model._hoist_engram_kv(
+                        model,
+                        torch.zeros((2, 1, 2), dtype=torch.long),
+                        batch,
+                        num_tokens=2,
+                    )
+                self.assertEqual(hoisted is not None, expect_hoisted)
+
 
 if __name__ == "__main__":
     unittest.main()
