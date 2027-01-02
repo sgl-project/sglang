@@ -19,7 +19,9 @@ import httpx
 import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
+from sglang.lang.backend.base_backend import BaseBackend
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
+from sglang.lang.chat_template import get_chat_template
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -290,6 +292,80 @@ class TestAnthropicBackendSystemMessage(CustomTestCase):
         self.assertEqual("".join(text for text, _ in pieces), "hi")
         self.assertEqual(self.calls[0]["system"], "be brief")
         self.assertEqual(executor.messages()[0], self.SYSTEM)
+
+
+class _PrefixCacheBackend(BaseBackend):
+    """Completion backend that records the prefixes run_batch asks to cache."""
+
+    def __init__(self):
+        super().__init__()
+        self.chat_template = get_chat_template("default")
+        self.cached_prefixes = []
+
+    def get_chat_template(self):
+        return self.chat_template
+
+    def cache_prefix(self, prefix_str):
+        self.cached_prefixes.append(prefix_str)
+
+    def generate(self, s, sampling_params):
+        return "ok", {}
+
+
+class TestRunBatchPrefixTracing(CustomTestCase):
+    """run_batch traces the program with valueless arguments to find a common
+    prefix; a program the trace cannot follow must still run."""
+
+    # Longer than the 64 characters below which a prefix is not worth caching.
+    INTRO = "You are a careful assistant. " + "Read the question, then answer it.\n" * 2
+    STYLES = {"short": "Answer briefly.\n", "long": "Answer in detail.\n"}
+
+    def _run_batch(self, program, batch):
+        backend = _PrefixCacheBackend()
+        states = program.run_batch(batch, backend=backend, num_threads=1)
+        return backend, [state.text() for state in states]
+
+    def test_dict_lookup_keyed_by_argument(self):
+        @sgl.function
+        def program(s, style, question):
+            s += self.INTRO
+            s += self.STYLES[style] + "Q: " + question + "\nA: " + sgl.gen("a")
+
+        backend, texts = self._run_batch(
+            program,
+            [
+                {"style": "short", "question": "1+1?"},
+                {"style": "long", "question": "2+2?"},
+            ],
+        )
+        self.assertEqual(
+            texts,
+            [
+                self.INTRO + "Answer briefly.\nQ: 1+1?\nA: ok",
+                self.INTRO + "Answer in detail.\nQ: 2+2?\nA: ok",
+            ],
+        )
+        # The constant text before the failing statement is still pre-cached.
+        self.assertEqual(backend.cached_prefixes, [self.INTRO])
+
+    def test_arithmetic_on_argument(self):
+        @sgl.function
+        def program(s, index, question):
+            s += self.INTRO
+            s += "Question " + str(index + 1) + ": " + question + "\nA: " + sgl.gen("a")
+
+        backend, texts = self._run_batch(
+            program,
+            [{"index": 0, "question": "1+1?"}, {"index": 1, "question": "2+2?"}],
+        )
+        self.assertEqual(
+            texts,
+            [
+                self.INTRO + "Question 1: 1+1?\nA: ok",
+                self.INTRO + "Question 2: 2+2?\nA: ok",
+            ],
+        )
+        self.assertEqual(backend.cached_prefixes, [self.INTRO])
 
 
 if __name__ == "__main__":
