@@ -20,7 +20,7 @@ class TestArch35Workspace(CustomTestCase):
         from sglang.srt.layers.moe.token_dispatcher import ascend_ops
 
         self.group = Mock()
-        ep = Mock(device_group=self.group, world_size=8, rank_in_group=0)
+        ep = Mock(device_group=self.group, world_size=8, rank_in_group=3)
         parallel = SimpleNamespace(
             moe_ep_group=ep,
             attn_tp_group=ep,
@@ -117,6 +117,15 @@ class TestArch35Workspace(CustomTestCase):
     def test_prefill_bound_requires_all_paths_sharded(self):
         from sglang.srt.layers.layer_boundary.layout import TokenAxis
 
+        def dispatch(rows):
+            shape = (rows, self.dispatcher.top_k)
+            return self.dispatcher._dispatch_fused_op(
+                torch.empty(rows, 1),
+                torch.empty(shape),
+                torch.empty(shape, dtype=torch.int64),
+                is_prefill=True,
+            )
+
         layer = Mock()
         layer.mlp.experts = self.experts
         normal, fallback = Mock(), Mock()
@@ -137,11 +146,11 @@ class TestArch35Workspace(CustomTestCase):
                 mega_moe.configure_arch35_prefill_capacity(
                     self.model, model_type="glm_moe_dsa", eager_prefill=True
                 )
-                dispatch = self.dispatcher._dispatch_fused_op
-                state = dispatch(torch.empty(0, 1), None, None, True).forward_state
+                state = dispatch(0).forward_state
+                self.assertEqual(state.padding_expert_start, 96)
                 self.assertEqual(state.buffer_capacity, max(bound, 8192))
                 with self.assertRaisesRegex(ValueError, f"capacity of {bound}"):
-                    dispatch(torch.empty(bound + 1, 1), None, None, True)
+                    dispatch(bound + 1)
 
 
 if __name__ == "__main__":

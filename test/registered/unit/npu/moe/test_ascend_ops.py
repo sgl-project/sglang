@@ -22,6 +22,7 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _MegaMoEState,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
@@ -535,7 +536,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
         self.mega_mod = mega_mod
         mega_mod._ROW_INDICES.clear()
-        mega_mod._DUMMY_IDS.clear()
+        mega_mod.get_padding_expert_ids.cache_clear()
         mega_mod._STATIC_ACTIVE_MASKS.clear()
         mega_mod._MASK_CACHE.clear()
         mega_mod._MASK_CACHE_OWNER = None
@@ -681,11 +682,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 if arch35
                 else nullcontext()
             ),
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(
-                self.mega_mod,
-                "get_forward_context",
-                return_value=SimpleNamespace(moe_num_token_non_padded=lambda: count),
+            forward_context(
+                ForwardContext(
+                    attn_backend=None, moe_num_token_non_padded=lambda: count
+                )
             ),
             recorder,
         ):
@@ -802,7 +802,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             self.assertGreater(float(kw["x"][:4].abs().sum()), 0.0)
         for forbidden in ("aten.pad", "aten.cat", "aten.all", "aten.any"):
             self.assertFalse(any(forbidden in n for n in names), names)
-        self.assertEqual(sum("aten.where" in n for n in names), 3, names)
+        self.assertEqual(sum("aten.where" in n for n in names), 6, names)
         self.assertEqual(sum("aten.lt" in n for n in names), 1, names)
 
     def test_arch35_falls_back_without_token_count(self):
@@ -813,6 +813,37 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         names = self._op_names(recorder)
         self.assertTrue(any("aten.all" in n for n in names), names)
 
+    def test_padding_wraps_across_narrow_expert_shards(self):
+        # One padded row per rank, 384 experts, EP128, Top-6.
+        x = torch.ones(2, 4)
+        bound = torch.tensor(1, dtype=torch.int32)
+        padding = []
+        for start in range(0, 384, 3):
+            state = _MegaMoEState(
+                "ep",
+                torch.arange(6).repeat(2, 1),
+                torch.tensor([[1.0] * 6, [0.0] * 6]),
+                buffer_capacity=2,
+                valid_topk_ids=True,
+                ep_size=128,
+                padding_expert_start=start,
+            )
+            fast = self.mega_mod._prepare_inputs_fast(
+                x,
+                state,
+                is_arch35=True,
+                compact_index=False,
+                num_experts=384,
+                num_token_non_padded=bound,
+            )
+            regular = self.mega_mod._prepare_inputs(x, state, True, 384)
+            torch.testing.assert_close(fast, regular)
+            self.assertEqual(fast[1][0].tolist(), list(range(6)))
+            padding.append(fast[1][1])
+        ids = torch.stack(padding)
+        self.assertEqual(ids[-1].tolist(), [381, 382, 383, 0, 1, 2])
+        self.assertEqual(torch.bincount(ids.flatten()).tolist(), [2] * 384)
+
     def test_mask_cache_is_scoped_to_each_forward_context(self):
         count = torch.tensor(4, dtype=torch.int32)
 
@@ -821,29 +852,23 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 return count
 
         batch = _Batch()
-        warmup_ctx = SimpleNamespace(
-            moe_num_token_non_padded=batch.moe_num_token_non_padded
-        )
-        capture_ctx = SimpleNamespace(
-            moe_num_token_non_padded=batch.moe_num_token_non_padded
-        )
-        with (
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(self.mega_mod, "get_forward_context", return_value=warmup_ctx),
-        ):
-            warmup_l1 = self.mega_mod._get_active_mask(6, count)
-            warmup_l2 = self.mega_mod._get_active_mask(6, count)
-        with (
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(
-                self.mega_mod, "get_forward_context", return_value=capture_ctx
-            ),
-        ):
-            capture_l1 = self.mega_mod._get_active_mask(6, count)
-            capture_l2 = self.mega_mod._get_active_mask(6, count)
-        self.assertIs(warmup_l1, warmup_l2)
-        self.assertIs(capture_l1, capture_l2)
-        self.assertIsNot(warmup_l1, capture_l1)
+
+        def run_forward():
+            ctx = ForwardContext(
+                attn_backend=None,
+                moe_num_token_non_padded=batch.moe_num_token_non_padded,
+            )
+            with forward_context(ctx):
+                mask = self.mega_mod._get_active_mask(6, count)
+                self.assertIs(mask, self.mega_mod._get_active_mask(6, count))
+                return mask
+
+        first = run_forward()
+        count.fill_(2)
+        second = run_forward()
+        self.assertIsNot(first, second)
+        self.assertEqual(first.tolist(), [1, 1, 1, 1, 0, 0])
+        self.assertEqual(second.tolist(), [1, 1, 0, 0, 0, 0])
 
     def test_compact_index_failure_propagates_without_retry(self):
         with self.assertRaisesRegex(RuntimeError, "compact index unsupported"):
@@ -882,7 +907,12 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         )
         x = torch.randn((6, _HIDDEN), dtype=torch.bfloat16)
         px, pids, pw, mask1 = self.mega_mod._prepare_inputs_fast(
-            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+            x,
+            state,
+            is_arch35=False,
+            compact_index=False,
+            num_experts=128,
+            num_token_non_padded=None,
         )
         self.assertEqual(tuple(px.shape), (512, _HIDDEN))
         self.assertEqual(tuple(pids.shape), (512, 8))
@@ -894,7 +924,12 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertEqual(int(mask1[6:].sum()), 0)
 
         _, _, _, mask2 = self.mega_mod._prepare_inputs_fast(
-            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+            x,
+            state,
+            is_arch35=False,
+            compact_index=False,
+            num_experts=128,
+            num_token_non_padded=None,
         )
         self.assertIs(mask1, mask2)
 
@@ -911,6 +946,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             state_full,
             is_arch35=False,
             compact_index=False,
+            num_experts=128,
             num_token_non_padded=None,
         )
         self.assertIsNone(mask_full)
@@ -922,6 +958,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 state,
                 is_arch35=False,
                 compact_index=False,
+                num_experts=128,
                 num_token_non_padded=None,
             )
         self.assertIsNotNone(mask_cap)
@@ -1036,7 +1073,9 @@ class TestMegaMoEShared(CustomTestCase):
             self.assertGreater(x.shape[0], 0)
             self.assertIsNone(kwargs["x_active_mask"])
             if rows:
-                torch.testing.assert_close(kwargs["topk_ids"], ids)
+                torch.testing.assert_close(kwargs["topk_ids"][:1], ids[:1])
+                self.assertEqual(kwargs["topk_ids"][1:].tolist(), [[2, 3], [2, 3]])
+                torch.testing.assert_close(topk_weights, weights)
             return x * (topk_weights.sum(1, keepdim=True) + shared_l1_weights[0]), None
 
         for rows in (0, 3):
@@ -1045,7 +1084,13 @@ class TestMegaMoEShared(CustomTestCase):
             ids = torch.tensor([[0, 1], [3, 1], [2, 0]], dtype=torch.int32)[:rows]
             weights = torch.full((rows, 2), 1.25)
             state = _MegaMoEState(
-                "ep", ids, weights, buffer_capacity=8, valid_topk_ids=True, ep_size=2
+                "ep",
+                ids,
+                weights,
+                buffer_capacity=8,
+                valid_topk_ids=True,
+                ep_size=2,
+                padding_expert_start=2,
             )
             weights[1:] = 0  # TopK zeroes routing weights for padded rows.
             count = torch.tensor(min(rows, 1))
