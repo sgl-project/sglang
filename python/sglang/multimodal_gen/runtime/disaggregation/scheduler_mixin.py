@@ -695,7 +695,10 @@ class SchedulerDisaggMixin:
                 frames = [bytes(f) for f in raw_frames]
 
                 if not is_transfer_message(frames):
-                    self._compute_ready_queue.put(("relay_compute", frames))
+                    if self._disagg_role == RoleType.ENCODER_DECODER:
+                        self._compute_ready_queue.put(("encoder_compute", frames))
+                    else:
+                        self._compute_ready_queue.put(("relay_compute", frames))
                     continue
 
                 msg = decode_transfer_msg(frames)
@@ -997,8 +1000,11 @@ class SchedulerDisaggMixin:
                     # Run compute
                     if self._disagg_role in (RoleType.DENOISER, RoleType.IMAGE_ENCODER):
                         self._disagg_forward_and_stage(req, request_id)
-                    elif self._disagg_role == RoleType.DECODER:
+                    elif self._disagg_role.is_decoder:
                         self._disagg_decoder_compute(req, request_id)
+
+                elif msg_type == "encoder_compute":
+                    self._disagg_encoder_step(data)
 
                 elif msg_type == "transfer_control":
                     # alloc, push messages — handle on main thread (rank 0 only)
@@ -1381,7 +1387,7 @@ class SchedulerDisaggMixin:
         # 7. Run compute
         if self._disagg_role in (RoleType.DENOISER, RoleType.IMAGE_ENCODER):
             self._disagg_forward_and_stage(req, request_id)
-        elif self._disagg_role == RoleType.DECODER:
+        elif self._disagg_role.is_decoder:
             self._disagg_decoder_compute(req, request_id)
 
     # ------------------------------------------------------------------
@@ -1415,7 +1421,9 @@ class SchedulerDisaggMixin:
                 else:
                     self.worker.execute_forward([req], return_req=True)
 
-        elif self._disagg_role == RoleType.DECODER:
+        elif self._disagg_role.is_decoder:
+            if self._disagg_role == RoleType.ENCODER_DECODER:
+                req.extra["_disagg_phase"] = RoleType.DECODER.value
             req.save_output = False
             req.return_file_paths_only = False
             with self._disagg_trace_dispatch(req):
@@ -1643,6 +1651,9 @@ class SchedulerDisaggMixin:
         without hex/JSON overhead.
         """
 
+        if self._disagg_role == RoleType.ENCODER_DECODER:
+            req.extra["_disagg_phase"] = RoleType.DECODER.value
+
         req.save_output = False
         req.return_file_paths_only = False
 
@@ -1701,6 +1712,8 @@ class SchedulerDisaggMixin:
             self._disagg_metrics.record_request_start(request_id)
 
         # Run encoder stages
+        if getattr(self, "_disagg_role", None) == RoleType.ENCODER_DECODER:
+            req.extra["_disagg_phase"] = RoleType.ENCODER.value
         with self._disagg_trace_dispatch(req):
             req_result = self.worker.execute_forward([req], return_req=True)
 

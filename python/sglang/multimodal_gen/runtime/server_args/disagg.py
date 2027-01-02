@@ -22,6 +22,7 @@ class DisaggServerArgsMixin:
         RoleType.DECODER: 3,
         RoleType.PROMPT_ENCODER: 4,
         RoleType.IMAGE_ENCODER: 5,
+        RoleType.ENCODER_DECODER: 6,
     }
 
     def for_stage_role(self, role: str, **overrides):
@@ -52,6 +53,8 @@ class DisaggServerArgsMixin:
             "ulysses_degree": None,
             "ring_degree": None,
         }
+        if role_type == RoleType.ENCODER_DECODER:
+            return {**_none, "tp_size": self.encoder_tp, "sp_degree": self.decoder_sp}
         if role_type.is_input_encoder or role_type == RoleType.IMAGE_ENCODER:
             return {**_none, "tp_size": self.encoder_tp}
         if role_type == RoleType.DENOISER:
@@ -202,6 +205,16 @@ class DisaggServerArgsMixin:
             type=str,
             default=cls.disagg_server_addr,
             help="DiffusionServer head node address for per-role launch mode.",
+        )
+        parser.add_argument(
+            "--encoder-decoder-urls",
+            type=str,
+            default=cls.encoder_decoder_urls,
+            help=(
+                "Semicolon-separated combined encoder+decoder instance work "
+                "endpoints for DiffusionServer head mode (replaces "
+                "--encoder-urls and --decoder-urls)."
+            ),
         )
         parser.add_argument(
             "--encoder-urls",

@@ -362,6 +362,236 @@ def test_pipeline_transfer_and_slot_reuse(
         context.destroy(linger=0)
 
 
+@pytest.mark.parametrize("preallocated", [False, True])
+@pytest.mark.parametrize("policy", ["round_robin", "max_free_slots"])
+def test_combined_encoder_decoder_multi_denoiser(preallocated, policy):
+    """1 E+D + 2 Denoisers routes across both denoisers and returns capacity."""
+    context = zmq.Context()
+    sockets = []
+
+    def make_socket(kind):
+        sock = context.socket(kind)
+        sock.setsockopt(zmq.RCVTIMEO, 5000)
+        sock.setsockopt(zmq.LINGER, 0)
+        sockets.append(sock)
+        return sock
+
+    def bind(sock):
+        port = sock.bind_to_random_port("tcp://127.0.0.1")
+        return f"tcp://127.0.0.1:{port}"
+
+    ed_work = make_socket(zmq.PULL)
+    den_works = [make_socket(zmq.PULL), make_socket(zmq.PULL)]
+    ed_ep = bind(ed_work)
+    den_eps = [bind(s) for s in den_works]
+
+    holders = [make_socket(zmq.PULL) for _ in range(3)]
+    frontend, den_res_ep, ed_res_ep = [bind(s) for s in holders]
+    for h in holders:
+        h.close()
+
+    server = DiffusionServer(
+        sampling_params_cls=WanT2V_1_3B_SamplingParams,
+        frontend_endpoint=frontend,
+        encoder_work_endpoints=[],
+        denoiser_work_endpoints=den_eps,
+        decoder_work_endpoints=[],
+        encoder_result_endpoint="",
+        denoiser_result_endpoint=den_res_ep,
+        decoder_result_endpoint="",
+        encoder_decoder_work_endpoints=[ed_ep],
+        encoder_decoder_result_endpoint=ed_res_ep,
+        dispatch_policy_name=policy,
+    )
+    try:
+        server.start()
+        assert server.wait_ready(5)
+
+        ed_res = make_socket(zmq.PUSH)
+        ed_res.connect(ed_res_ep)
+        den_res = [make_socket(zmq.PUSH), make_socket(zmq.PUSH)]
+        for s in den_res:
+            s.connect(den_res_ep)
+
+        ed_res.send_multipart(
+            encode_transfer_msg(
+                dict(
+                    msg_type="transfer_register",
+                    role=RoleType.ENCODER_DECODER.value,
+                    work_endpoint=ed_ep,
+                    session_id="ed-0",
+                    pool_ptr=1000,
+                    preallocated_slots=[dict(offset=0, size=1024, slot_id=0, addr=1000)]
+                    if preallocated
+                    else [],
+                )
+            )
+        )
+        for idx, ep in enumerate(den_eps):
+            den_res[idx].send_multipart(
+                encode_transfer_msg(
+                    dict(
+                        msg_type="transfer_register",
+                        role=RoleType.DENOISER.value,
+                        work_endpoint=ep,
+                        session_id=f"den-{idx}",
+                        pool_ptr=2000 + idx * 1000,
+                        preallocated_slots=[
+                            dict(
+                                offset=0,
+                                size=1024,
+                                slot_id=0,
+                                addr=2000 + idx * 1000,
+                            )
+                        ]
+                        if preallocated
+                        else [],
+                    )
+                )
+            )
+
+        deadline = time.monotonic() + 5
+        while not (
+            len(server._encoder_peers) == 1
+            and len(server._decoder_peers) == 1
+            and len(server._denoiser_peers) == 2
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        assert server.get_stats()["combined_encoder_decoder"] is True
+        client = make_socket(zmq.REQ)
+        client.connect(frontend)
+
+        used_denoisers = []
+        for idx, data_size in enumerate([64, 64]):
+            req_id = f"ed-req-{idx}"
+            client.send(
+                encode_message(
+                    [
+                        Req(
+                            sampling_params=WanT2V_1_3B_SamplingParams(),
+                            request_id=req_id,
+                            prompt=f"p{idx}",
+                        )
+                    ]
+                )
+            )
+
+            # 1. E+D receives encode work
+            req = decode_message(
+                ed_work.recv_multipart()[-1],
+                request_types(WanT2V_1_3B_SamplingParams),
+            )[0]
+            assert req.request_id == req_id
+            ed_res.send_multipart(
+                encode_transfer_msg(
+                    dict(
+                        msg_type="transfer_staged",
+                        request_id=req_id,
+                        data_size=data_size,
+                        manifest={"prompt_embeds": []},
+                        scalar_fields={"seed": 42 + idx},
+                    )
+                )
+            )
+
+            # 2. Denoiser receives alloc (if slow path) and E+D pushes to Denoiser
+            if not preallocated:
+                poller = zmq.Poller()
+                for s in den_works:
+                    poller.register(s, zmq.POLLIN)
+                ready_socks = dict(poller.poll(5000))
+                d_idx = next(i for i, s in enumerate(den_works) if s in ready_socks)
+                alloc = decode_transfer_msg(den_works[d_idx].recv_multipart())
+                assert alloc["request_id"] == req_id
+                den_res[d_idx].send_multipart(
+                    encode_transfer_msg(
+                        dict(
+                            msg_type="transfer_allocated",
+                            request_id=req_id,
+                            session_id=f"den-{d_idx}",
+                            pool_ptr=2000 + d_idx * 1000,
+                            slot_offset=0,
+                        )
+                    )
+                )
+
+            push_to_den = decode_transfer_msg(ed_work.recv_multipart())
+            assert push_to_den["msg_type"] == "transfer_push"
+            d_idx = int(push_to_den["dest_session_id"].split("-")[1])
+            used_denoisers.append(d_idx)
+            ed_res.send_multipart(
+                encode_transfer_msg(dict(msg_type="transfer_pushed", request_id=req_id))
+            )
+
+            # 3. Denoiser receives ready and stages output for E+D decode
+            ready_den = decode_transfer_msg(den_works[d_idx].recv_multipart())
+            assert ready_den["request_id"] == req_id
+            den_res[d_idx].send_multipart(
+                encode_transfer_msg(
+                    dict(
+                        msg_type="transfer_done",
+                        staged_for_decoder=True,
+                        request_id=req_id,
+                        data_size=data_size,
+                        manifest={"latents": []},
+                        scalar_fields={"seed": 42 + idx},
+                    )
+                )
+            )
+
+            # 4. E+D receives alloc (if slow path), Denoiser pushes to E+D
+            if not preallocated:
+                alloc_ed = decode_transfer_msg(ed_work.recv_multipart())
+                assert alloc_ed["msg_type"] == "transfer_alloc"
+                ed_res.send_multipart(
+                    encode_transfer_msg(
+                        dict(
+                            msg_type="transfer_allocated",
+                            request_id=req_id,
+                            session_id="ed-0",
+                            pool_ptr=1000,
+                            slot_offset=0,
+                        )
+                    )
+                )
+
+            push_to_ed = decode_transfer_msg(den_works[d_idx].recv_multipart())
+            assert push_to_ed["dest_session_id"] == "ed-0"
+            den_res[d_idx].send_multipart(
+                encode_transfer_msg(dict(msg_type="transfer_pushed", request_id=req_id))
+            )
+
+            # 5. E+D receives ready and sends decoded output
+            ready_ed = decode_transfer_msg(ed_work.recv_multipart())
+            assert ready_ed["request_id"] == req_id
+            send_tensors(
+                ed_res,
+                {"output": torch.ones(1, 3, 2, 2)},
+                {"request_id": req_id},
+            )
+
+            out = decode_local_reply(client.recv())
+            assert out.error is None
+            torch.testing.assert_close(out.output, torch.ones(1, 3, 2, 2))
+
+            deadline = time.monotonic() + 5
+            while server._tracker.get(req_id) is not None:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+        assert set(used_denoisers) == {0, 1}
+        assert not server._assignments
+        assert not server._pending
+        assert not server._transfer_state
+    finally:
+        server.stop()
+        for sock in sockets:
+            sock.close(linger=0)
+        context.destroy(linger=0)
+
+
 if __name__ == "__main__":
     import sys
 

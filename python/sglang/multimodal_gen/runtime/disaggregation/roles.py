@@ -4,7 +4,7 @@
 from collections.abc import Mapping
 from enum import Enum
 
-_ROLE_ALIASES = {"denoising": "denoiser"}
+_ROLE_ALIASES = {"denoising": "denoiser", "ed": "encoder_decoder"}
 
 
 def _matches_component_type(component_name: str, component_type: str) -> bool:
@@ -21,15 +21,29 @@ class RoleType(str, Enum):
     IMAGE_ENCODER = "image_encoder"
     DENOISER = "denoiser"
     DECODER = "decoder"
+    ENCODER_DECODER = "encoder_decoder"
     SERVER = "server"  # Head node (no GPU, routes requests)
 
     @property
     def is_input_encoder(self) -> bool:
-        return self in (RoleType.ENCODER, RoleType.PROMPT_ENCODER)
+        return self in (
+            RoleType.ENCODER,
+            RoleType.PROMPT_ENCODER,
+            RoleType.ENCODER_DECODER,
+        )
+
+    @property
+    def is_decoder(self) -> bool:
+        return self in (RoleType.DECODER, RoleType.ENCODER_DECODER)
 
     @property
     def is_transfer_receiver(self) -> bool:
-        return self in (RoleType.IMAGE_ENCODER, RoleType.DENOISER, RoleType.DECODER)
+        return self in (
+            RoleType.IMAGE_ENCODER,
+            RoleType.DENOISER,
+            RoleType.DECODER,
+            RoleType.ENCODER_DECODER,
+        )
 
     def includes_stage(self, affinity: "RoleType") -> bool:
         return (
@@ -38,6 +52,26 @@ class RoleType(str, Enum):
             or (
                 self == RoleType.ENCODER
                 and affinity in (RoleType.PROMPT_ENCODER, RoleType.IMAGE_ENCODER)
+            )
+            or (
+                self == RoleType.ENCODER_DECODER
+                and affinity
+                in (
+                    RoleType.ENCODER,
+                    RoleType.PROMPT_ENCODER,
+                    RoleType.IMAGE_ENCODER,
+                    RoleType.DECODER,
+                )
+            )
+        )
+
+    def includes_module_role(self, module_role: "RoleType") -> bool:
+        return (
+            self == RoleType.MONOLITHIC
+            or self == module_role
+            or (
+                self == RoleType.ENCODER_DECODER
+                and module_role in (RoleType.ENCODER, RoleType.DECODER)
             )
         )
 
@@ -129,7 +163,7 @@ def filter_modules_for_role(
 
         if module_role is None:
             filtered.append(name)
-        elif module_role == role:
+        elif role.includes_module_role(module_role):
             filtered.append(name)
         elif (
             name in extra_allowed_modules
