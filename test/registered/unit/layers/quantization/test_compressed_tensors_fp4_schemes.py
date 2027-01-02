@@ -26,6 +26,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A16Mxfp4,
     CompressedTensorsW4A16Mxfp4MoE,
     CompressedTensorsW4A16Nvfp4MoE,
+    CompressedTensorsW4A4Nvfp4MoE,
     XPUCompressedTensorsW4A4Mxfp4,
 )
 from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
@@ -186,6 +187,24 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
         layer.w2_weight_global_scale.data.fill_(2.0)
         with self.assertRaisesRegex(ValueError, r"experts \[3\] differ"):
             scheme.process_weights_after_loading(layer)
+
+
+class TestW4A4Nvfp4MoEInputGlobalScale(CustomTestCase):
+    """Dynamic-activation NVFP4 checkpoints omit input_global_scale, so the
+    W4A4 MoE input scales must start at the neutral 1.0, never uninitialized."""
+
+    def test_input_global_scales_default_to_one_when_not_loaded(self):
+        with override_platform(is_blackwell=True):
+            scheme = CompressedTensorsW4A4Nvfp4MoE()
+        layer = _moe_layer(scheme)
+        self.assertEqual(layer.w13_input_global_scale.shape, (8, 2))
+        self.assertEqual(layer.w2_input_global_scale.shape, (8,))
+        torch.testing.assert_close(
+            layer.w13_input_global_scale, torch.ones(8, 2), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            layer.w2_input_global_scale, torch.ones(8), rtol=0, atol=0
+        )
 
 
 class TestWeightOnlyFp4BackendSelection(CustomTestCase):
