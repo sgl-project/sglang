@@ -211,6 +211,7 @@ srt_musa = [
   "mate-mubin==0.2.8.post1",
   "mthreads-ml-py",
   "numpy<2.0",
+  "pyarrow<26",
   "sageattention==0.2.8.post1+musa",
   "sglang[runtime_common]",
   "tilelang_musa==0.1.12+musa.5",

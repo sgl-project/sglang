@@ -75,6 +75,7 @@ NIGHTLY_1_GPU_MUSA_CASES: list[DiffusionTestCase] = [
         DiffusionServerArgs(
             model_path=hf_cached_model("Qwen/Qwen-Image-Layered"),
             modality="image",
+            extras=["--media-url-timeout", "120"],
         ),
         MULTI_FRAME_I2I_sampling_params,
         run_consistency_check=False,

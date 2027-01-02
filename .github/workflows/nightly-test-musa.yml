@@ -73,6 +73,8 @@ jobs:
       - name: Run sgl-kernel unit tests (MUSA)
         if: steps.gate.outputs.run_job == 'true'
         timeout-minutes: 30
+        env:
+          PYTEST_ADDOPTS: "-p torchada"
         run: |
           pytest test/registered/kernels/ops/speculative/test_eagle_utils.py
           pytest test/registered/kernels/ops/speculative/test_ngram_utils.py
