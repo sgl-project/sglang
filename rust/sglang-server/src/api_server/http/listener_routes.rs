@@ -3,8 +3,8 @@
 //! on another host only what must stay reachable without a client
 //! certificate: health probes and metrics scrapes (the paths the API key does
 //! not cover either), the PD bootstrap registry other engines register with,
-//! and the DP relay route, which checks its own launch-secret token. Every
-//! other route answers 403 there.
+//! and the DP relay and weight-update coordinator routes, which check their
+//! own launch-secret token. Every other route answers 403 there.
 //!
 //! A peer on this host keeps every route: loopback, or the listener's own
 //! address (a connection to a local address comes from the host itself).
@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::auth::is_probe_path;
 use super::connections::{AcceptedOn, ListenerKind};
-use crate::api_server::core::FORWARD_PEER_PATH;
+use crate::api_server::core::{FORWARD_PEER_PATH, WEIGHT_UPDATE_COORDINATOR_PATH};
 use crate::api_server::disaggregation::bootstrap as pd_bootstrap;
 
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +80,7 @@ fn allowed(
         || is_same_host(peer.ip(), accepted_on.local_addr.ip())
         || is_probe_path(path)
         || path == FORWARD_PEER_PATH
+        || path == WEIGHT_UPDATE_COORDINATOR_PATH
         || (policy.pd_bootstrap && pd_bootstrap::ROUTE_PATHS.contains(&path))
 }
 
@@ -105,6 +106,7 @@ mod tests {
             .route("/health_generate", get(ok))
             .route("/metrics", get(ok))
             .route(FORWARD_PEER_PATH, post(ok))
+            .route(WEIGHT_UPDATE_COORDINATOR_PATH, post(ok))
             .route(pd_bootstrap::ROUTE_PATHS[0], put(ok));
         apply(router, TLS_PORT, pd_bootstrap)
     }
@@ -189,7 +191,7 @@ mod tests {
     }
 
     /// A remote peer keeps the probes, the scrape and the token-checked DP
-    /// relay on the plaintext listener, and the PD bootstrap registry only
+    /// relay and coordinator routes on the plaintext listener, and the PD bootstrap registry only
     /// where this listener serves it.
     #[tokio::test]
     async fn remote_peers_keep_probes_relay_and_bootstrap() {
@@ -205,10 +207,13 @@ mod tests {
                 status(&app, "GET", "/metrics", plaintext, peer).await,
                 StatusCode::OK
             );
-            assert_eq!(
-                status(&app, "POST", FORWARD_PEER_PATH, plaintext, peer).await,
-                StatusCode::OK
-            );
+            for path in [FORWARD_PEER_PATH, WEIGHT_UPDATE_COORDINATOR_PATH] {
+                assert_eq!(
+                    status(&app, "POST", path, plaintext, peer).await,
+                    StatusCode::OK,
+                    "{path}"
+                );
+            }
             let expected = if pd_bootstrap {
                 StatusCode::OK
             } else {

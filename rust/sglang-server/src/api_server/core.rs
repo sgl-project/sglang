@@ -26,7 +26,10 @@ pub use metrics::{ExtensionCounter, ExtensionHistogram};
 pub(crate) use metrics::{
     ExtensionGauge, FLUSH_INTERVAL, FrontendMetrics, RequestMetrics, queue_len,
 };
-pub(crate) use peer::{FORWARD_PEER_PATH, PEER_TOKEN_HEADER, own_peer_token, peer_endpoints};
+pub(crate) use peer::{
+    FORWARD_PEER_PATH, PEER_TOKEN_HEADER, WEIGHT_UPDATE_COORDINATOR_PATH, own_peer_token,
+    peer_endpoints,
+};
 pub(crate) use request_log::{
     BodySnapshot, DumpedResponse, LoggedHeaders, OpenAiRequest, RawBody, ReceivedAs, RequestDump,
     RequestLog, RequestLogControl, RequestRecord, flush_request_log,
