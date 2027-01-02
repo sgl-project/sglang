@@ -32,7 +32,10 @@ from sglang.srt.configs.qwen4_exp import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -104,7 +107,10 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    VocabParallelEmbeddingShardIndices,
+)
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -948,6 +954,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                head_bounds=(*head_offsets, total_vocab_size),
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1240,6 +1247,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        head_bounds: Optional[Tuple[int, ...]] = None,
     ) -> None:
         nn.Module.__init__(self)
         is_nvfp4 = isinstance(embedding.quant_method, ModelOptNvFp4EmbeddingMethod)
@@ -1278,16 +1286,63 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
+        self._use_head_sharding = False
+        self.total_ngram_heads = (
+            (len(head_bounds) - 1) if head_bounds is not None else 0
+        )
+        self.local_ngram_heads = self.total_ngram_heads
+        self.head_shard_start = 0
+        self.head_shard_end = self.total_ngram_heads
+        table_shape = source_weight.shape
+        row_start = self.shard_indices.org_vocab_start_index
+        row_end = self.shard_indices.org_vocab_end_index
+        if (
+            head_bounds is not None
+            and not is_nvfp4
+            and self.tp_size > 1
+            and not self.use_attn_tp_group
+            and not is_dp_attention_enabled()
+            and self.total_ngram_heads >= self.tp_size
+            and self.total_ngram_heads % self.tp_size == 0
+        ):
+            tp_rank = get_parallel().tp_rank
+            heads_per_rank = self.total_ngram_heads // self.tp_size
+            self.head_shard_start = tp_rank * heads_per_rank
+            self.head_shard_end = self.head_shard_start + heads_per_rank
+            self.local_ngram_heads = heads_per_rank
+            row_start = int(head_bounds[self.head_shard_start])
+            row_end = int(head_bounds[self.head_shard_end])
+            local_rows = row_end - row_start
+            self.shard_indices = VocabParallelEmbeddingShardIndices(
+                padded_org_vocab_start_index=row_start,
+                padded_org_vocab_end_index=row_end,
+                padded_added_vocab_start_index=self.org_vocab_size,
+                padded_added_vocab_end_index=self.org_vocab_size,
+                org_vocab_start_index=row_start,
+                org_vocab_end_index=row_end,
+                added_vocab_start_index=self.org_vocab_size,
+                added_vocab_end_index=self.org_vocab_size,
+            )
+            self.num_embeddings_per_partition = local_rows
+            self.num_org_embeddings_per_partition = local_rows
+            table_shape = (local_rows, self.embedding_dim)
+            self._use_head_sharding = True
+            logger.info(
+                "PLE host embedding head-sharded across TP%d: rank %d holds heads [%d, %d) (rows [%d, %d)).",
+                self.tp_size,
+                tp_rank,
+                self.head_shard_start,
+                self.head_shard_end,
+                row_start,
+                row_end,
+            )
         host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
+            shape=table_shape,
             dtype=source_weight.dtype,
             backend=backend,
             table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
+            # Each TP rank holds a different vocabulary shard of the table.
+            tag=f"rows{row_start}-{row_end}",
         )
         # CUDA prefill gathers may stage file-backed rows on the host.
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
@@ -1413,22 +1468,29 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     def gather(
         self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        expected_shape = (*input_ids.shape, self.embedding_dim)
+        if self._use_head_sharding and not get_attn_tp_context().input_scattered:
+            gather_ids = input_ids[
+                ..., self.head_shard_start : self.head_shard_end
+            ].contiguous()
+        else:
+            gather_ids = input_ids
+
+        expected_shape = (*gather_ids.shape, self.embedding_dim)
         if out is None:
-            output = self.allocate_output(expected_shape, input_ids.device)
+            output = self.allocate_output(expected_shape, gather_ids.device)
         else:
             if tuple(out.shape) != expected_shape:
                 raise ValueError(
                     f"invalid PLE prefetch output shape: {tuple(out.shape)} != "
                     f"{expected_shape}"
                 )
-            if out.dtype != torch.bfloat16 or out.device != input_ids.device:
+            if out.dtype != torch.bfloat16 or out.device != gather_ids.device:
                 raise ValueError(
                     "PLE prefetch output must be bfloat16 on the id device"
                 )
             output = out
 
-        flat_ids = input_ids.reshape(-1).long()
+        flat_ids = gather_ids.reshape(-1).long()
         if flat_ids.numel():
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
@@ -1550,6 +1612,16 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
     def reduce(self, output: torch.Tensor) -> torch.Tensor:
         if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
+            if self._use_head_sharding:
+                if output.ndim == 3:
+                    tokens = output.shape[0]
+                    gathered = tensor_model_parallel_all_gather(
+                        output.flatten(1), dim=-1
+                    )
+                    return gathered.view(
+                        tokens, self.total_ngram_heads, self.embedding_dim
+                    )
+                return tensor_model_parallel_all_gather(output, dim=-1)
             if self.use_attn_tp_group:
                 return attn_tp_all_reduce(output)
             return tensor_model_parallel_all_reduce(output)
@@ -1830,8 +1902,14 @@ class Qwen4ExpPLELayer(nn.Module):
         self, lookup_tokens: int, lookup_ids: torch.Tensor
     ) -> torch.Tensor:
         offloaded_embedding = self.ple_embedding.ngram_embedding
+        embed_dim = (
+            offloaded_embedding.local_ngram_heads * offloaded_embedding.embedding_dim
+            if offloaded_embedding._use_head_sharding
+            and not get_attn_tp_context().input_scattered
+            else self.ple_embed_dim
+        )
         return offloaded_embedding.allocate_output(
-            (lookup_tokens, self.ple_embed_dim), lookup_ids.device
+            (lookup_tokens, embed_dim), lookup_ids.device
         )
 
     def _get_prefetch_buffer(
@@ -1879,9 +1957,15 @@ class Qwen4ExpPLELayer(nn.Module):
         lookup_tokens = lookup_ids.shape[0]
         if lookup_tokens == 0:
             return
-        prefetched = self._get_prefetch_buffer(lookup_tokens, lookup_ids)
-        output_view = prefetched.view(lookup_tokens, self.ple_embedding.ngram_heads, -1)
         offloaded_embedding = self.ple_embedding.ngram_embedding
+        local_heads = (
+            offloaded_embedding.local_ngram_heads
+            if offloaded_embedding._use_head_sharding
+            and not get_attn_tp_context().input_scattered
+            else self.ple_embedding.ngram_heads
+        )
+        prefetched = self._get_prefetch_buffer(lookup_tokens, lookup_ids)
+        output_view = prefetched.view(lookup_tokens, local_heads, -1)
 
         stream = self._prefetch_stream
         stream.wait_stream(torch.get_device_module().current_stream())
@@ -3233,12 +3317,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             target_tensor: Optional[torch.Tensor] = None,
         ) -> None:
             dst = emb.weight.data if target_tensor is None else target_tensor
-            tp_start = getattr(
-                emb, "storage_row_start", emb.shard_indices.org_vocab_start_index
-            )
-            tp_end = getattr(
-                emb, "storage_row_end", emb.shard_indices.org_vocab_end_index
-            )
+            tp_start = emb.shard_indices.org_vocab_start_index
+            tp_end = emb.shard_indices.org_vocab_end_index
             ov_start = max(row_start, tp_start)
             ov_end = min(row_end, tp_end)
             if ov_start < ov_end:

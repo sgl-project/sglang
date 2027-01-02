@@ -464,6 +464,120 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
         assert staged == []
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qwen4_ple_head_sharded_tp4_all_gather_parity(monkeypatch, dtype):
+    # 8 n-gram heads with uneven boundaries sharded across TP4 (2 heads/rank).
+    head_bounds = (0, 5, 12, 23, 31, 40, 53, 62, 75)
+    total_vocab = head_bounds[-1]
+    embedding_dim = 16
+    tp_size = 4
+    full = torch.randn(
+        (total_vocab, embedding_dim), device=DEVICE, dtype=torch.float32
+    ).to(dtype)
+
+    tokens = 12
+    ids = torch.empty((tokens, 8), dtype=torch.int64, device=DEVICE)
+    for h in range(8):
+        lo, hi = head_bounds[h], head_bounds[h + 1]
+        ids[:, h] = torch.randint(lo, hi, (tokens,), device=DEVICE)
+    ids[-1, :] = -1  # padding row must zero-fill
+
+    monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
+    local_outputs = []
+    ranks = []
+    for rank in range(tp_size):
+        monkeypatch.setattr(
+            qwen4_exp_module,
+            "get_parallel",
+            lambda r=rank: SimpleNamespace(tp_rank=r),
+        )
+        source = _make_source_embedding(
+            dtype=dtype,
+            embedding_dim=embedding_dim,
+            vocab_start=rank * (total_vocab // tp_size),
+            vocab_end=(rank + 1) * (total_vocab // tp_size),
+            org_vocab_size=total_vocab,
+            tp_size=tp_size,
+        )
+        emb = Qwen4ExpPinnedHostEmbedding(source, head_bounds=head_bounds)
+        assert emb._use_head_sharding
+        expected_start = head_bounds[rank * 2]
+        expected_end = head_bounds[(rank + 1) * 2]
+        assert emb.shard_indices.org_vocab_start_index == expected_start
+        assert emb.shard_indices.org_vocab_end_index == expected_end
+        assert emb.weight.shape == (expected_end - expected_start, embedding_dim)
+        _load_rows(emb, full)
+        out = torch.empty(
+            (tokens, 2, embedding_dim), dtype=torch.bfloat16, device=DEVICE
+        )
+        local_outputs.append(emb.gather(ids, out=out))
+        ranks.append(emb)
+
+    def fake_all_gather(tensor, dim=-1):
+        peers = [out.flatten(1) for out in local_outputs[1:]]
+        return torch.cat([tensor, *peers], dim=dim)
+
+    monkeypatch.setattr(
+        qwen4_exp_module, "tensor_model_parallel_all_gather", fake_all_gather
+    )
+    reduced = ranks[0].reduce(local_outputs[0])
+    assert reduced.shape == (tokens, 8, embedding_dim)
+
+    expected = torch.zeros(
+        (tokens, 8, embedding_dim), dtype=torch.bfloat16, device=DEVICE
+    )
+    full_bf16 = full.to(torch.bfloat16)
+    valid = (ids >= 0) & (ids < total_vocab)
+    expected[valid] = full_bf16[ids[valid]]
+    torch.testing.assert_close(reduced, expected, rtol=0, atol=0)
+
+
+def test_qwen4_ple_head_sharding_fallbacks_and_prefetch_size(monkeypatch):
+    head_bounds = (0, 5, 12, 23, 31, 40, 53, 62, 75)
+    total_vocab = head_bounds[-1]
+    embedding_dim = 16
+    monkeypatch.setattr(
+        qwen4_exp_module, "get_parallel", lambda: SimpleNamespace(tp_rank=1)
+    )
+
+    def offload(tp_size, *, dp_attention=False):
+        monkeypatch.setattr(
+            qwen4_exp_module, "is_dp_attention_enabled", lambda: dp_attention
+        )
+        source = _make_source_embedding(
+            embedding_dim=embedding_dim,
+            vocab_end=total_vocab // tp_size,
+            org_vocab_size=total_vocab,
+            tp_size=tp_size,
+        )
+        return Qwen4ExpPinnedHostEmbedding(source, head_bounds=head_bounds)
+
+    assert not offload(3)._use_head_sharding
+    assert not offload(4, dp_attention=True)._use_head_sharding
+    emb_hs = offload(4)
+    assert emb_hs._use_head_sharding
+    layer = SimpleNamespace(
+        ple_embed_dim=8 * embedding_dim,
+        ple_embedding=SimpleNamespace(ngram_embedding=emb_hs, ngram_heads=8),
+    )
+    monkeypatch.setattr(
+        emb_hs,
+        "allocate_output",
+        lambda shape, device: torch.empty(shape, dtype=torch.bfloat16, device=device),
+    )
+    lookup_ids = torch.zeros((10, 8), dtype=torch.int64, device=DEVICE)
+    buf = Qwen4ExpPLELayer._allocate_prefetch_buffer(layer, 10, lookup_ids)
+    assert buf.shape == (10, 2 * embedding_dim)
+
+    monkeypatch.setattr(
+        qwen4_exp_module,
+        "get_attn_tp_context",
+        lambda: SimpleNamespace(input_scattered=True),
+    )
+    buf_sp = Qwen4ExpPLELayer._allocate_prefetch_buffer(layer, 10, lookup_ids)
+    assert buf_sp.shape == (10, 8 * embedding_dim)
+
+
 def _build_nvfp4_embedding_layer(
     vocab_size: int, hidden_size: int, group_size: int = 16
 ):
