@@ -663,6 +663,7 @@ class TestMetricsPortReservation(unittest.TestCase):
                 "_launch_detokenizer_subprocesses",
                 return_value=([], []),
             ),
+            patch.object(engine_mod, "wait_for_scheduler_connection"),
             patch.object(engine_mod, "SubprocessWatchdog", return_value=fake_watchdog),
             patch.object(engine_mod.Engine, "_set_startup_time"),
             patch.object(
