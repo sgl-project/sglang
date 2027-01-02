@@ -26,6 +26,7 @@ import torch
 
 from sglang.srt.layers.cp import cp_decode_attn_tp
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import deepseek_v2
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
@@ -71,6 +72,32 @@ class TestFusedAbsorbGate(CustomTestCase):
         all_gather_q_for_mla_decode dereferences it.
         """
         self.assertFalse(_CAN_FUSE(_attn(dcp_size=2)))
+
+    def test_page_sharded_pool_bypasses_the_fused_dsa_writer(self):
+        # The fused writer targets unsharded locs; sharded writes need the owner plan.
+        mixin = forward_mla_rocm.DeepseekMLARocmForwardMixin
+        attn = SimpleNamespace(dcp_size=1, current_attention_backend="dsa")
+        kernel = SimpleNamespace(
+            dsa_decode_backend="triton", dsa_prefill_backend="triton"
+        )
+        for pool, expected in (
+            (object(), True),
+            (mock.Mock(spec=PageInterleaveKVPoolMixin), False),
+        ):
+            with (
+                self.subTest(sharded=not expected),
+                mock.patch.object(
+                    forward_mla_rocm, "get_token_to_kv_pool", return_value=pool
+                ),
+                mock.patch.object(
+                    forward_mla_rocm,
+                    "get_exec",
+                    return_value=SimpleNamespace(kernel=kernel),
+                ),
+            ):
+                self.assertEqual(
+                    mixin._skip_rope_for_dsa_tilelang_fused(attn), expected
+                )
 
 
 _ROPE_HEAD_DIM = 64

@@ -6,11 +6,14 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
 from sglang.srt.disaggregation.mori.buffers import BufferKeys
+from sglang.srt.disaggregation.mori.peer_info import TransferInfo
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.disaggregation.utils import filter_kv_indices_for_shard_rank
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,6 +26,26 @@ class _EngineDesc:
     @classmethod
     def unpack(cls, value):
         return cls()
+
+
+class _PrefillTransfer:
+    """One waiting room with a non-DCP decode peer."""
+
+    disaggregation_mode = DisaggregationMode.PREFILL
+
+    def __init__(self, info: TransferInfo):
+        self.request_status = {info.room: mori_conn.KVPoll.WaitingForInput}
+        self.transfer_lock = threading.Lock()
+        self.transfer_infos = {info.room: {info.engine_key: info}}
+        self.decode_kv_args_table = {
+            info.engine_key: SimpleNamespace(
+                requires_dcp_relayout=False, aux_layout_error=None
+            )
+        }
+        self.send_kvcache = Mock(return_value=[])
+
+    def update_status(self, room: int, status: int) -> None:
+        self.request_status[room] = status
 
 
 class TestMoriDCP(unittest.TestCase):
@@ -96,6 +119,40 @@ class TestMoriDCP(unittest.TestCase):
         self.assertIs(args[2], dst_indices)
         self.assertEqual(kwargs["src_page_offset"], 2)
         self.assertEqual(kwargs["num_kv_tokens"], 13)
+
+    def test_sharded_send_uses_destinations_at_owned_positions(self):
+        info = TransferInfo(
+            room=7,
+            endpoint="127.0.0.1",
+            dst_port=1,
+            engine_key="peer",
+            dst_kv_indices=np.arange(100, 110, dtype=np.int32),
+            dst_aux_index=-1,
+            dst_state_indices=[],
+            required_dst_info_num=1,
+            is_dummy=False,
+        )
+        pages = np.array([11, 12, 13, 14, 15], dtype=np.int32)
+
+        for rank, local_pages, dst_pages in (
+            (0, [6, 7], [105, 107]),
+            (1, [5, 6, 7], [104, 106, 108]),
+        ):
+            with self.subTest(rank=rank):
+                kv_indices, index_slice = filter_kv_indices_for_shard_rank(
+                    kv_indices=pages,
+                    index_slice=slice(4, 9),
+                    shard_rank=rank,
+                    shard_size=2,
+                )
+                manager = _PrefillTransfer(info)
+                mori_conn.MoriKVManager._submit_kv_transfer(
+                    manager, info.room, kv_indices, index_slice, False
+                )
+
+                _, src, dst = manager.send_kvcache.call_args.args
+                np.testing.assert_array_equal(src, local_pages)
+                np.testing.assert_array_equal(dst, dst_pages)
 
     def test_pp_local_descriptors_map_by_layer(self):
         manager = object.__new__(mori_conn.MoriKVManager)
@@ -295,6 +352,59 @@ class TestMoriPpDsaStatePairing(CustomTestCase):
                     )
 
                 manager._submit_batch_transfer_plan.assert_not_called()
+
+
+class _ShardedStateSender:
+    _prepare_sharded_dsa_indices = mori_conn.MoriKVManager._prepare_sharded_dsa_indices
+
+    def __init__(self, shard_rank: int, shard_size: int):
+        self.kv_shard_rank = shard_rank
+        self.kv_shard_size = shard_size
+        self._local_keys = BufferKeys.for_buffers([], [], [[0x1000]])
+        self._peers = {
+            "peer": SimpleNamespace(keys=BufferKeys.for_buffers([], [], [[0x2000]]))
+        }
+        self.kv_args = KVArgs()
+        self.kv_args.state_types = [StateType.DSA]
+        self.kv_args.state_item_lens = [[8448]]
+        self.kv_args.state_dim_per_tensor = [[]]
+        self.kv_args.state_layer_ids = [[]]
+        self._send_swa_dsa_state = Mock(return_value=[])
+
+
+class TestMoriShardedDsaState(unittest.TestCase):
+    def _send_state(self, shard_rank, shard_size, src_pages, dst_pages):
+        manager = _ShardedStateSender(shard_rank, shard_size)
+        peer = SimpleNamespace(
+            engine_key="peer",
+            dst_state_mem_descs=[["dst"]],
+            dst_state_item_lens=[[8448]],
+            dst_state_dim_per_tensor=[[]],
+            dst_state_layer_ids=[[]],
+        )
+        mori_conn.MoriKVManager.send_state(
+            manager,
+            peer,
+            [np.array(src_pages, dtype=np.int32)],
+            [np.array(dst_pages, dtype=np.int32)],
+        )
+        return manager._send_swa_dsa_state.call_args_list
+
+    def test_each_owner_sends_its_local_pages_to_the_paired_destinations(self):
+        logical = [15, 3, 24, 9, 18, 6]
+        dst = [29, 5, 16, 8, 1, 27]
+        for rank, local_pages, dst_pages in (
+            (0, [12, 9, 3], [16, 1, 27]),
+            (1, [7, 1, 4], [29, 5, 8]),
+        ):
+            with self.subTest(rank=rank):
+                (sent,) = self._send_state(rank, 2, logical, dst)
+                _, src, dst_sent, *_ = sent.args
+                np.testing.assert_array_equal(src, local_pages)
+                np.testing.assert_array_equal(dst_sent, dst_pages)
+
+    def test_rank_without_owned_pages_sends_nothing(self):
+        self.assertEqual(self._send_state(1, 2, [0, 2], [5, 6]), [])
 
 
 if __name__ == "__main__":

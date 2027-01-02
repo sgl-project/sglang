@@ -35,6 +35,10 @@ from sglang.srt.layers.attention.base_attn_backend import (
     resolve_window_kv_pool,
 )
 from sglang.srt.layers.attention.graph_variants import SeqLenBucketGraphVariants
+from sglang.srt.layers.attention.kv_shard_hooks import (
+    get_kv_shard_pool,
+    prepare_kv_shard_forward,
+)
 from sglang.srt.layers.dcp import update_local_kv_lens_for_dcp
 from sglang.srt.layers.dcp.planner import plan_dcp_decode_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -853,6 +857,7 @@ class AiterAttnBackend(AttentionBackend):
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
     deterministic_prefill_max_q: Optional[int] = None
+    _kv_shard_pool = None
     _fp8_prefill_q_enabled: bool = False
     use_muse_attention_paths: bool = False
     muse_extend_fp8_q: bool = False
@@ -1030,6 +1035,7 @@ class AiterAttnBackend(AttentionBackend):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
+        self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
         self.gfx1250_mla_asm_decode = self._init_gfx1250_mla_asm_decode(model_runner)
@@ -2888,6 +2894,9 @@ class AiterAttnBackend(AttentionBackend):
         return merge_state_triton(out_a, lse_a, out_b, lse_b.view(n_rows, num_heads))
 
     def _mla_prefix_fused_k_applies(self, qk_rope_head_dim: int) -> bool:
+        # A sharded extend's kv_indices are scratch rows; read_mla takes logical ids.
+        if self._kv_shard_pool is not None:
+            return False
         # NoPE MLA (BailingMoeV3 use_mla_nope) has no rope tail, which
         # concat_and_cast_mha_k_triton cannot take; the torch.cat path below can.
         return _use_mla_prefix_fused_k and qk_rope_head_dim > 0
@@ -3816,6 +3825,17 @@ class AiterAttnBackend(AttentionBackend):
                     ),
                     paged_kv_view=paged_kv_view,
                 )
+
+        # A sharded extend reads the gathered scratch rows.
+        if self._kv_shard_pool is not None and prepare_kv_shard_forward(
+            self._kv_shard_pool, self.req_to_token, forward_batch
+        ):
+            kv_indices = self.forward_metadata.kv_indices
+            self.forward_metadata.kv_indices = (
+                self._kv_shard_pool.translate_loc_to_scratch(kv_indices).to(
+                    kv_indices.dtype
+                )
+            )
 
     def _plan_dcp_decode_metadata(
         self,

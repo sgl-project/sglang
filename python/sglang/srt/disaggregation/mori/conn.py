@@ -1472,6 +1472,12 @@ class MoriKVManager(CommonKVManager):
                 continue
             if dst_indices is None or dst_indices.size == 0:
                 continue
+            if st == "dsa" and self.kv_shard_size > 1:
+                src_indices, dst_indices = self._prepare_sharded_dsa_indices(
+                    src_indices, dst_indices
+                )
+                if src_indices.size == 0:
+                    continue
 
             src_keys = self._local_keys.state[i]
             dst_keys = peer_state_keys[i]
