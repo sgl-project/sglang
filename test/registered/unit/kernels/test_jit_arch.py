@@ -91,6 +91,58 @@ class TestJitTargetFlags(CustomTestCase):
                     self.assertIn("-DUSE_ROCM", flags)
                     self.assertNotIn("-DUSE_SAIL=1", flags)
 
+    def test_nvcc_host_opt_level_applies_only_to_nvcc_and_validates_bounds(self):
+        """nvcc_host_opt_level emits direct -O<n> only on CUDA/nvcc and never on
+        HIP/MUSA/SAIL where -O0 would disable device kernel optimization."""
+        compile_arch = arch.CompileArch(12, 0, "f")
+
+        for platform in ("cuda", "hip", "musa", "sail"):
+            with self.subTest(platform=platform), ExitStack() as stack:
+                for name in ("hip", "musa", "sail"):
+                    stack.enter_context(
+                        patch.object(
+                            arch, f"is_{name}_runtime", return_value=platform == name
+                        )
+                    )
+                stack.enter_context(
+                    patch.object(
+                        arch,
+                        "rocm_gcn_arch_name",
+                        return_value="gfx950:sramecc+:xnack-",
+                    )
+                )
+
+                flags_o0 = arch.get_default_target_flags(
+                    compile_arch, nvcc_host_opt_level=0
+                )
+                if platform == "cuda":
+                    self.assertIn("-O0", flags_o0)
+                    self.assertNotIn("-O3", flags_o0)
+                    self.assertNotIn("-Xcompiler", flags_o0)
+                    self.assertEqual(
+                        arch.get_default_target_flags(
+                            compile_arch, nvcc_host_opt_level=3
+                        ),
+                        arch.get_default_target_flags(compile_arch),
+                    )
+                    self.assertIn(
+                        "-O1",
+                        arch.get_default_target_flags(
+                            compile_arch, nvcc_host_opt_level=1
+                        ),
+                    )
+                else:
+                    self.assertIn("-O3", flags_o0)
+                    self.assertNotIn("-O0", flags_o0)
+
+                for bad in (-1, 4, True, False, 0.0, 1.0, "0"):
+                    with self.assertRaisesRegex(
+                        ValueError, "Invalid nvcc_host_opt_level"
+                    ):
+                        arch.get_default_target_flags(
+                            compile_arch, nvcc_host_opt_level=bad
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

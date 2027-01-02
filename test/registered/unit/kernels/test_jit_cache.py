@@ -17,7 +17,7 @@ import pytest
 
 from sglang.kernels.jit.utils import arch
 from sglang.kernels.jit.utils.arch import CompileArch
-from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
+from sglang.kernels.jit.utils.compile import cache, loader, ninja, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
@@ -655,6 +655,177 @@ def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
         "--fmad=false",
         "--expt-relaxed-constexpr",
     ]
+
+
+def _patch_jit_platform(monkeypatch, platform: str) -> None:
+    target = CompileArch(12, 0, "f")
+    monkeypatch.setattr(loader, "resolve_compile_arch", lambda *a, **kw: target)
+    for mod in (arch, loader, toolchain, cache):
+        for name in ("hip", "musa", "sail"):
+            attr = f"is_{name}_runtime"
+            if hasattr(mod, attr):
+                monkeypatch.setattr(mod, attr, lambda n=name: platform == n)
+    if platform == "hip":
+        monkeypatch.setattr(
+            arch, "rocm_gcn_arch_name", lambda: "gfx950:sramecc+:xnack-"
+        )
+        monkeypatch.setattr(
+            toolchain, "gpu_arch_name", lambda: "gfx950:sramecc+:xnack-"
+        )
+    elif platform == "musa":
+        monkeypatch.setattr(
+            toolchain,
+            "base_include_paths",
+            lambda: ["/opt/tvm_ffi/include"],
+        )
+        monkeypatch.setattr(
+            toolchain, "toolkit_home", lambda: pathlib.Path("/opt/musa")
+        )
+    elif platform == "sail":
+        monkeypatch.setattr(
+            toolchain,
+            "base_include_paths",
+            lambda: ["/opt/tvm_ffi/include"],
+        )
+    monkeypatch.setattr(toolchain, "compilers", lambda: ("c++", f"/opt/{platform}/cc"))
+    monkeypatch.setattr(
+        toolchain,
+        "tvm_ffi_paths",
+        lambda: (("/opt/tvm_ffi/include",), "/opt/tvm_ffi/lib", "tvm_ffi"),
+    )
+    monkeypatch.setattr(cache, "_environment_fingerprint", lambda *a, **kw: "fp")
+
+
+@pytest.mark.parametrize("platform", ["cuda", "hip", "musa", "sail"])
+def test_nvcc_host_opt_level_ninja_flags_and_cache_key_isolation(monkeypatch, platform):
+    """Direct -O0 reaches ninja's cudaflags (separating build_key) on CUDA/nvcc
+    while leaving C++ cxxflags and non-nvcc backends untouched at -O3."""
+    _patch_jit_platform(monkeypatch, platform)
+
+    spec_default, ninja_default = loader._prepare_build_spec(
+        "sample_mod",
+        cuda_wrappers=[("run", "Kernel::run")],
+    )
+    spec_o0, ninja_o0 = loader._prepare_build_spec(
+        "sample_mod",
+        cuda_wrappers=[("run", "Kernel::run")],
+        nvcc_host_opt_level=0,
+    )
+    spec_o3, ninja_o3 = loader._prepare_build_spec(
+        "sample_mod",
+        cuda_wrappers=[("run", "Kernel::run")],
+        nvcc_host_opt_level=3,
+    )
+
+    def _flag_line(build_text: str, prefix: str) -> list[str]:
+        return next(
+            line for line in build_text.splitlines() if line.startswith(prefix)
+        ).split()
+
+    cuda_flags_o0 = _flag_line(ninja_o0, "cudaflags = ")
+    cxx_flags_o0 = _flag_line(ninja_o0, "cxxflags = ")
+    assert "-O3" in cxx_flags_o0
+    assert "-O0" not in cxx_flags_o0
+
+    key_default = cache.compute_build_key(spec_default, build_file=ninja_default)
+    key_o0 = cache.compute_build_key(spec_o0, build_file=ninja_o0)
+    key_o3 = cache.compute_build_key(spec_o3, build_file=ninja_o3)
+    assert key_o3 == key_default
+
+    if platform == "cuda":
+        assert "-O0" in cuda_flags_o0
+        assert "-O3" not in cuda_flags_o0
+        # Must not be emitted as `-Xcompiler -O0`, which nvcc's own -O3 overrides.
+        assert "-Xcompiler -O0" not in ninja_o0
+        assert key_o0 != key_default
+    else:
+        assert "-O3" in cuda_flags_o0
+        assert "-O0" not in cuda_flags_o0
+        assert key_o0 == key_default
+
+
+@pytest.mark.parametrize("platform", ["cuda", "hip", "musa", "sail"])
+def test_nvcc_host_opt_level_rejects_conflicting_extra_cuda_cflags(
+    monkeypatch, platform
+):
+    """On CUDA, top-level -O/--optimize flags in extra_cuda_cflags (including
+    compound strings) would follow default flags and silently override
+    nvcc_host_opt_level; sub-tool options are allowed. Non-nvcc backends still
+    validate type/range but ignore nvcc_host_opt_level without rejecting caller
+    -O flags."""
+    _patch_jit_platform(monkeypatch, platform)
+
+    if platform == "cuda":
+        for bad_flags in (
+            ["-O3"],
+            ["--use_fast_math", "-O2"],
+            ["--use_fast_math -O2"],
+            ["--optimize 2"],
+            ["-O0"],
+            ["-Os"],
+            ["-Ofast"],
+            ["--optimize=3"],
+            ["-Xptxas", "-O3", "-O2"],
+            ["-Xptxas -O3 -O2"],
+        ):
+            with pytest.raises(ValueError, match="conflicts with"):
+                loader._prepare_build_spec(
+                    "sample_mod",
+                    cuda_wrappers=[("run", "Kernel::run")],
+                    extra_cuda_cflags=bad_flags,
+                    nvcc_host_opt_level=0,
+                )
+
+        for allowed_flags in (
+            ["-Xptxas", "-O3"],
+            ["-Xptxas -O3"],
+            ["-Xptxas=-O3"],
+            ["--ptxas-options", "-O3"],
+            ["-Xcicc", "-O3"],
+            ["-Xlinker", "-O1"],
+            ["-Xcompiler", "-O3"],
+            ["--compiler-options", "-O3"],
+        ):
+            spec, _ = loader._prepare_build_spec(
+                "sample_mod",
+                cuda_wrappers=[("run", "Kernel::run")],
+                extra_cuda_cflags=allowed_flags,
+                nvcc_host_opt_level=0,
+            )
+            assert tuple(allowed_flags) == spec.cuda_cflags[-len(allowed_flags) :]
+
+        # Without nvcc_host_opt_level, legacy callers passing -O3 remain valid.
+        spec, _ = loader._prepare_build_spec(
+            "sample_mod",
+            cuda_wrappers=[("run", "Kernel::run")],
+            extra_cuda_cflags=["-O3"],
+        )
+        assert "-O3" in spec.cuda_cflags
+    else:
+        spec, build_text = loader._prepare_build_spec(
+            "sample_mod",
+            cuda_wrappers=[("run", "Kernel::run")],
+            extra_cuda_cflags=["-O2"],
+            nvcc_host_opt_level=0,
+        )
+        assert "-O3" in spec.cuda_cflags
+        assert "-O0" not in spec.cuda_cflags
+        assert spec.cuda_cflags[-1] == "-O2"
+        cuda_line = next(
+            line for line in build_text.splitlines() if line.startswith("cudaflags = ")
+        ).split()
+        assert "-O3" in cuda_line
+        assert "-O2" in cuda_line
+        assert "-O0" not in cuda_line
+
+        for bad_level in (1.0, 4, True):
+            with pytest.raises(ValueError, match="Invalid nvcc_host_opt_level"):
+                loader._prepare_build_spec(
+                    "sample_mod",
+                    cuda_wrappers=[("run", "Kernel::run")],
+                    extra_cuda_cflags=["-O2"],
+                    nvcc_host_opt_level=bad_level,
+                )
 
 
 if __name__ == "__main__":

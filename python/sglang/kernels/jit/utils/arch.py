@@ -140,6 +140,27 @@ def get_compile_arch(kernel_name: str = "") -> CompileArch:
 
 
 CudaArchPolicy = Literal["specific", "family"]
+NvccHostOptLevel = Literal[0, 1, 2, 3]
+
+
+def resolve_nvcc_host_opt_flag(opt_level: NvccHostOptLevel | None) -> str | None:
+    """Return ``-O<level>`` for nvcc host code, or None on non-nvcc backends.
+
+    In nvcc, ``-O<n>`` sets only the host C++ compiler optimization level while
+    device ``cicc``/``ptxas`` stay at ``-O3`` (unlike ``-Xcompiler -O0``, which
+    nvcc places before its own trailing ``-O3`` so host code stays at ``-O3``).
+    HIP, MUSA, and SAIL apply ``-O<n>`` to device codegen too, so non-nvcc
+    backends ignore this override.
+    """
+    if opt_level is None:
+        return None
+    if type(opt_level) is not int or opt_level not in (0, 1, 2, 3):
+        raise ValueError(
+            f"Invalid nvcc_host_opt_level={opt_level!r}; expected 0, 1, 2, 3, or None."
+        )
+    if is_hip_runtime() or is_musa_runtime() or is_sail_runtime():
+        return None
+    return f"-O{opt_level}"
 
 
 def get_family_compile_arch(kernel_name: str = "") -> CompileArch:
@@ -176,13 +197,17 @@ def resolve_compile_arch(
 
 
 def get_default_target_flags(
-    arch: CompileArch | None = None, *, with_device: bool = True
+    arch: CompileArch | None = None,
+    *,
+    with_device: bool = True,
+    nvcc_host_opt_level: NvccHostOptLevel | None = None,
 ) -> List[str]:
     """Default compile flags for `arch`, defaulting to the detected local GPU.
 
     On HIP, ``with_device=False`` (a module hipcc never compiles) skips the GPU
     probe; otherwise a failed probe raises instead of guessing the FP8 format.
     """
+    nvcc_opt_flag = resolve_nvcc_host_opt_flag(nvcc_host_opt_level)
     if is_hip_runtime():
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
         if with_device:
@@ -210,7 +235,7 @@ def get_default_target_flags(
         flags = [
             arch.jit_flag,
             "-std=c++20",
-            "-O3",
+            nvcc_opt_flag or "-O3",
             "--expt-relaxed-constexpr",
         ]
         if is_sail_runtime():

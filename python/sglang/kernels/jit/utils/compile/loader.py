@@ -8,6 +8,7 @@ import functools
 import logging
 import os
 import pathlib
+import shlex
 import shutil
 import uuid
 from typing import TYPE_CHECKING, List, Tuple
@@ -17,8 +18,10 @@ import torch
 
 from sglang.kernels.jit.utils.arch import (
     CudaArchPolicy,
+    NvccHostOptLevel,
     get_default_target_flags,
     resolve_compile_arch,
+    resolve_nvcc_host_opt_flag,
 )
 from sglang.kernels.jit.utils.common import is_hip_runtime, is_sail_runtime
 from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
@@ -62,15 +65,45 @@ _TRACE_FLAGS = {
     "naive": ["-DSGL_TRACE_NAIVE"],
     "naive-debug": ["-DSGL_TRACE_NAIVE", "-DSGL_TRACE_NAIVE_DEBUG"],
 }
+# Sub-tool forwarding flags whose next token is an operand for that stage, not
+# a top-level nvcc driver flag.
+_SUBTOOL_OPTION_FLAGS = frozenset(
+    {
+        "-Xcompiler",
+        "-Xptxas",
+        "-Xcicc",
+        "-Xlinker",
+        "--compiler-options",
+        "--ptxas-options",
+        "--linker-options",
+    }
+)
 
 
-# JIT compilation is pure Python/filesystem plumbing (path `.resolve()` calls
-# `os.lstat`, etc.) that Dynamo cannot trace. When a lazily-loaded kernel is
-# first reached from inside a `@torch.compile`d region, tracing into it produces
-# spurious "Dynamo does not know how to trace the builtin `posix.lstat`" graph
-# breaks. The load happens once and is memoized, so keep it out of the graph.
-@_DISABLE_TORCH_COMPILE
-def load_jit(
+def _find_conflicting_opt_flag(flags: List[str]) -> str | None:
+    skip_next = False
+    for item in flags:
+        try:
+            tokens = shlex.split(item)
+        except ValueError:
+            tokens = item.split()
+        for flag in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if flag in _SUBTOOL_OPTION_FLAGS:
+                skip_next = True
+                continue
+            if (
+                flag.startswith("-O")
+                or flag == "--optimize"
+                or flag.startswith("--optimize=")
+            ):
+                return flag
+    return None
+
+
+def _prepare_build_spec(
     *args: str,
     cpp_files: List[str] | None = None,
     cuda_files: List[str] | None = None,
@@ -84,45 +117,22 @@ def load_jit(
     header_only: bool = True,
     cuda_units: List[List[str]] | None = None,
     cuda_arch_policy: CudaArchPolicy | None = None,
-) -> Module:
-    """Load a JIT module, compiling it if no cached build still applies.
-
-    A wrapper is a ``(export_name, kernel_name)`` pair: ``export_name`` is what
-    Python calls, ``kernel_name`` is the C++ class or function it resolves to.
-
-    :param args: Unique marker of the module. Must differ between kernels.
-    :param cpp_files: C++ sources. Relative names resolve against the in-tree
-                      ``csrc/`` directory; pass an absolute path for a source
-                      outside the tree.
-    :param cuda_files: CUDA sources, resolved like `cpp_files`.
-    :param cpp_wrappers: C++ exports to generate.
-    :param cuda_wrappers: CUDA exports to generate.
-    :param extra_cflags: Extra host compiler flags.
-    :param extra_cuda_cflags: Extra device compiler flags.
-    :param extra_ldflags: Extra linker flags.
-    :param extra_include_paths: Extra include paths.
-    :param extra_dependencies: Registered header-only dependencies, e.g. cutlass.
-    :param header_only: Compile through a generated wrapper that exports the
-                        given entry points. Otherwise the sources must export
-                        from the C++ side themselves.
-    :param cuda_units: Extra translation units of a header-only module, one
-                       list of ``NAME=VALUE`` macros each. A unit defines its
-                       macros, includes `cuda_files` and exports nothing; ninja
-                       builds the units in parallel, so a module can split its
-                       kernel instantiations across them.
-    :param cuda_arch_policy: The CUDA target: "specific" (the local GPU's
-                             arch-specific one, e.g. sm_103a) or "family" (its
-                             family's, e.g. sm_100f, one build every device of
-                             the family runs). None takes
-                             ``SGLANG_JIT_CUDA_ARCH_POLICY``. A module that needs
-                             the arch-specific target (its instructions, or
-                             more than 48 KB of static shared memory) passes
-                             "specific".
-    """
+    nvcc_host_opt_level: NvccHostOptLevel | None = None,
+) -> Tuple[BuildSpec, str]:
     if cuda_units and not (header_only and cuda_files):
         raise ValueError("cuda_units needs a header-only module with cuda_files.")
+    # Validate before source conversion or probing so bad values fail fast.
+    nvcc_opt_flag = resolve_nvcc_host_opt_flag(nvcc_host_opt_level)
     # A private copy, so the flags below never mutate the caller's list.
     extra_cuda_cflags = list(extra_cuda_cflags or [])
+    if nvcc_opt_flag is not None:
+        conflict = _find_conflicting_opt_flag(extra_cuda_cflags)
+        if conflict is not None:
+            raise ValueError(
+                f"nvcc_host_opt_level={nvcc_host_opt_level} conflicts with "
+                f"{conflict!r} in extra_cuda_cflags; remove the top-level "
+                "optimization flag so it does not override nvcc_host_opt_level."
+            )
     if is_hip_runtime():
         extra_cuda_cflags = [
             flag
@@ -183,7 +193,9 @@ def load_jit(
     # On HIP the default flags probe the GPU, which only a module hipcc compiles needs.
     with_device = spec.has_device_code
     default_cuda_cflags = get_default_target_flags(
-        compile_arch, with_device=with_device
+        compile_arch,
+        with_device=with_device,
+        nvcc_host_opt_level=nvcc_host_opt_level,
     )
     spec = msgspec.structs.replace(
         spec, cuda_cflags=tuple(default_cuda_cflags) + spec.cuda_cflags
@@ -192,6 +204,89 @@ def load_jit(
     # Generated once and threaded through: the cache key is taken over this
     # exact text, and this exact text is what gets compiled.
     build_file = ninja.generate(spec)
+    return spec, build_file
+
+
+# JIT compilation is pure Python/filesystem plumbing (path `.resolve()` calls
+# `os.lstat`, etc.) that Dynamo cannot trace. When a lazily-loaded kernel is
+# first reached from inside a `@torch.compile`d region, tracing into it produces
+# spurious "Dynamo does not know how to trace the builtin `posix.lstat`" graph
+# breaks. The load happens once and is memoized, so keep it out of the graph.
+@_DISABLE_TORCH_COMPILE
+def load_jit(
+    *args: str,
+    cpp_files: List[str] | None = None,
+    cuda_files: List[str] | None = None,
+    cpp_wrappers: List[Tuple[str, str]] | None = None,
+    cuda_wrappers: List[Tuple[str, str]] | None = None,
+    extra_cflags: List[str] | None = None,
+    extra_cuda_cflags: List[str] | None = None,
+    extra_ldflags: List[str] | None = None,
+    extra_include_paths: List[str] | None = None,
+    extra_dependencies: List[str] | None = None,
+    header_only: bool = True,
+    cuda_units: List[List[str]] | None = None,
+    cuda_arch_policy: CudaArchPolicy | None = None,
+    nvcc_host_opt_level: NvccHostOptLevel | None = None,
+) -> Module:
+    """Load a JIT module, compiling it if no cached build still applies.
+
+    A wrapper is a ``(export_name, kernel_name)`` pair: ``export_name`` is what
+    Python calls, ``kernel_name`` is the C++ class or function it resolves to.
+
+    :param args: Unique marker of the module. Must differ between kernels.
+    :param cpp_files: C++ sources. Relative names resolve against the in-tree
+                      ``csrc/`` directory; pass an absolute path for a source
+                      outside the tree.
+    :param cuda_files: CUDA sources, resolved like `cpp_files`.
+    :param cpp_wrappers: C++ exports to generate.
+    :param cuda_wrappers: CUDA exports to generate.
+    :param extra_cflags: Extra host compiler flags.
+    :param extra_cuda_cflags: Extra device compiler flags.
+    :param extra_ldflags: Extra linker flags.
+    :param extra_include_paths: Extra include paths.
+    :param extra_dependencies: Registered header-only dependencies, e.g. cutlass.
+    :param header_only: Compile through a generated wrapper that exports the
+                        given entry points. Otherwise the sources must export
+                        from the C++ side themselves.
+    :param cuda_units: Extra translation units of a header-only module, one
+                       list of ``NAME=VALUE`` macros each. A unit defines its
+                       macros, includes `cuda_files` and exports nothing; ninja
+                       builds the units in parallel, so a module can split its
+                       kernel instantiations across them.
+    :param cuda_arch_policy: The CUDA target: "specific" (the local GPU's
+                             arch-specific one, e.g. sm_103a) or "family" (its
+                             family's, e.g. sm_100f, one build every device of
+                             the family runs). None takes
+                             ``SGLANG_JIT_CUDA_ARCH_POLICY``. A module that needs
+                             the arch-specific target (its instructions, or
+                             more than 48 KB of static shared memory) passes
+                             "specific".
+    :param nvcc_host_opt_level: Host-only C++ optimization level ``0``..``3``
+                                passed to ``nvcc`` as ``-O<level>`` (device
+                                ``cicc``/``ptxas`` stay at ``-O3``). Useful for
+                                modules with many TVM-FFI host wrapper exports
+                                where ``-O0`` cuts GCC compile time sharply.
+                                Ignored on non-nvcc backends (HIP/MUSA/SAIL)
+                                where ``-O0`` also disables device optimization.
+    """
+    spec, build_file = _prepare_build_spec(
+        *args,
+        cpp_files=cpp_files,
+        cuda_files=cuda_files,
+        cpp_wrappers=cpp_wrappers,
+        cuda_wrappers=cuda_wrappers,
+        extra_cflags=extra_cflags,
+        extra_cuda_cflags=extra_cuda_cflags,
+        extra_ldflags=extra_ldflags,
+        extra_include_paths=extra_include_paths,
+        extra_dependencies=extra_dependencies,
+        header_only=header_only,
+        cuda_units=cuda_units,
+        cuda_arch_policy=cuda_arch_policy,
+        nvcc_host_opt_level=nvcc_host_opt_level,
+    )
+    with_device = spec.has_device_code
 
     build_key = cache.compute_build_key(spec, build_file=build_file)
     scope = cache.build_key_dir(
