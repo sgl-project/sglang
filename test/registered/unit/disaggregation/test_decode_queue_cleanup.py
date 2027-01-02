@@ -1144,7 +1144,15 @@ class TestPreallocRequired(CustomTestCase):
         """Reserve and admission growth are capped by remaining output tokens."""
         from sglang.srt.mem_cache.decode_prealloc import ReceiveStatus, RunningCredit
 
-        memory = DecodePreallocator(None, SimpleNamespace(page_size=1), 16)
+        allocator = SimpleNamespace(
+            page_size=1,
+            pools_share_memory=False,
+            sub_pool_roles=lambda: ("full", (), None),
+            state=None,
+            window_pool_names=lambda: (),
+            request_allocators={},
+        )
+        memory = DecodePreallocator(None, allocator, 16, bind_window_tails=False)
         # Retracted request: 96 prompt tokens, 16 already generated, 24 max_new_tokens
         # -> fill_len = 111, remaining = 8, effective reserve = 8, admission = 119 <= 128.
         retracted = SimpleNamespace(
@@ -1175,7 +1183,7 @@ class TestPreallocRequired(CustomTestCase):
         self.assertEqual(status, ReceiveStatus.READY)
 
         # Fresh short request: max_new_tokens=1 caps reserve to 1 (not 16).
-        from sglang.srt.runtime_context import get_context
+        from sglang.srt.runtime_context import get_memory
 
         short_req = SimpleNamespace(
             origin_input_ids=[0] * 10,
@@ -1183,12 +1191,8 @@ class TestPreallocRequired(CustomTestCase):
             sampling_params=SimpleNamespace(max_new_tokens=1),
         )
         self.assertEqual(memory._effective_reserve(short_req), 1)
-        override = get_context().override_server_args(disable_radix_cache=False)
-        override.install()
-        try:
+        with get_memory().override(disable_radix_cache=False):
             full, _ = memory.required(short_req)
-        finally:
-            override.restore()
         self.assertEqual(full, 10 + 1)
 
 
