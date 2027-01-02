@@ -3,6 +3,15 @@
     "max_hidden": 8192,
     "max_local_experts": 512
   },
+  "decode_down_a": [
+    {"family": "per_row", "max_rank": 128, "max_tokens": 32, "block_size_n": 8},
+    {"family": "per_row", "max_rank": 256, "max_tokens": 8, "block_size_n": 8},
+    {"family": "grouped", "max_rank": 64, "max_local_experts": 96, "max_tokens": 32, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 48, "max_tokens": 32, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 96, "max_local_experts": 96, "max_tokens": 16, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 64, "max_tokens": 16, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 128, "max_tokens": 8, "block_size_n": 16}
+  ],
   "scenarios": [
     {
       "name": "decode.per_expert",
@@ -760,7 +769,10 @@
       "vendor": [
         "cutedsl_w4a16"
       ],
-      "max_rank": 16,
+      "when": [
+        {"max_rank": 16},
+        {"quant": ["mxfp4"], "min_rank": 32, "max_rank": 64, "rank_multiple": 32, "max_tokens": 32}
+      ],
       "base_gemm_rows": "expert_major",
       "plan": {
         "gate_up_a_family": "token_dense",
@@ -817,6 +829,36 @@
               "num_stages": 3,
               "num_warps": 4
             }
+          }
+        }
+      ]
+    },
+    {
+      "name": "decode.shared.cutedsl_w4a16.token_grouped",
+      "phase": "decode",
+      "layout": "shared",
+      "quant": ["mxfp4"],
+      "vendor": ["cutedsl_w4a16"],
+      "min_rank": 32,
+      "max_rank": 64,
+      "rank_multiple": 32,
+      "min_local_experts": 192,
+      "max_tokens": 960,
+      "base_gemm_rows": "expert_major",
+      "plan": {
+        "gate_up_a_family": "token_grouped",
+        "gate_up_overlap": "gate_up_a_b",
+        "down_overlap": "down_a",
+        "route_builder": "beside_base",
+        "finalize_family": "shared_one_pass"
+      },
+      "tiles": [
+        {
+          "sites": {
+            "gate_up_a": {"BLOCK_SIZE_K": 128, "BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8, "num_stages": 4, "num_warps": 4},
+            "gate_up_b": {"BLOCK_SIZE_K": 32, "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 8, "num_stages": 2, "num_warps": 4},
+            "down_a": {"BLOCK_SIZE_K": 128, "BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8, "num_stages": 4, "num_warps": 4},
+            "b_activation": {"BLOCK_SIZE_K": 64, "BLOCK_SIZE_W": 64, "GROUP_SIZE_M": 1, "num_stages": 2, "num_warps": 4}
           }
         }
       ]

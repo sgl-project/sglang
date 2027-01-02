@@ -110,6 +110,16 @@ def scattered_dp_counts(
     return max(tokens), rows, all(tail_graph_votes)
 
 
+def tail_lora_slots(
+    tail: LateLayerTail, slots: torch.Tensor, full_rows: Optional[int] = None
+) -> torch.Tensor:
+    selected = tail.rows(slots)
+    # Inline BCG padding gathers row zero but scatters past the current bucket.
+    if full_rows is not None and tail.scatter_indices is not None:
+        selected = selected.masked_fill(tail.scatter_indices >= full_rows, -1)
+    return selected
+
+
 def _tail_kv_store(attention, x, positions, qkv_a) -> None:
     # The SWA store writes the step's live tail slots, so a tail graph breaks here.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
@@ -318,6 +328,14 @@ class DecoderReplayTail:
             and get_attn_backend().token_to_kv_pool.request_window is None
         )
 
+    def _tail_lora(self):
+        if not getattr(self._model, "lora_bounded_replay", False):
+            return None, None
+        backend = get_attn_backend()
+        lora = backend.model_runner.lora_manager.lora_backend
+        tail = backend.forward_metadata.late_layer_tail
+        return lora, tail_lora_slots(tail, lora.batch_info.token_slots)
+
     def run(
         self,
         *,
@@ -350,6 +368,9 @@ class DecoderReplayTail:
         live = [*leaves, positions, input_ids]
         if not gather:
             live.append(input_ids_global)
+        lora, slots = self._tail_lora()
+        if lora is not None:
+            live.append(slots)
         ids_global = (
             self._ids_global_buffer(input_ids.dtype, len(dp_rows))
             if gather_ids
@@ -357,6 +378,9 @@ class DecoderReplayTail:
         )
 
         def body(inputs: List[torch.Tensor], batch: ForwardBatch):
+            # Recording follows two warmups under the same batch scope.
+            if lora is not None:
+                lora.begin_tail_capture()
             rows = inputs[0].shape[0]
             if not gather:
                 ids = inputs[num_state + 2]
@@ -373,7 +397,12 @@ class DecoderReplayTail:
             return [residual, pre, *aux]
 
         @contextmanager
-        def dp_layout(batch: ForwardBatch, inputs: List[torch.Tensor]):
+        def batch_scope(batch: ForwardBatch, inputs: List[torch.Tensor]):
+            if lora is not None:
+                assert layout is None
+                with lora.use_prefill_tail_slots(inputs[-1], live_rows=slots.numel()):
+                    yield
+                return
             if layout is None:
                 yield
                 return
@@ -401,7 +430,7 @@ class DecoderReplayTail:
             forward_batch=forward_batch,
             body=body,
             context=self._break_context,
-            batch_scope=dp_layout,
+            batch_scope=batch_scope,
             bucket_from=None if dp_rows is None else max(dp_rows),
             out_rows=out_rows,
             # mHC tail inputs contain the whole attention-DP sequence before
@@ -486,6 +515,7 @@ class DecoderReplayTail:
                 gathered = input_ids.new_empty((sum(dp_rows), 1))
                 dp_gather_replicate(gathered, input_ids[:, None].clone(), tail_batch)
                 input_ids_global = gathered.squeeze(-1)
+            lora, slots = self._tail_lora()
             with (
                 (
                     forward_context(get_forward_context(), forward_batch=tail_batch)
@@ -493,6 +523,11 @@ class DecoderReplayTail:
                     else nullcontext()
                 ),
                 self._break_context(tail_batch),
+                (
+                    lora.use_prefill_tail_slots(slots)
+                    if lora is not None
+                    else nullcontext()
+                ),
             ):
                 return self._layer_stack(
                     state,

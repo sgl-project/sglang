@@ -266,7 +266,7 @@ def test_fp8_marlin_plans_replay_mixed_adapter_ranks(
         num_local_experts=_E,
         quant_family=family,
         vendor="marlin",
-    )[phase]
+    )[phase].for_tokens(tokens)
     if is_shared_outer and phase is Phase.DECODE:
         # sm100 selects the Marlin vendor row.
         expected = {"sm100": "decode.shared.marlin", "sm90": "decode.shared"}
@@ -340,7 +340,7 @@ def test_marlin_down_overlap_enqueue_order(
         num_local_experts=_E,
         quant_family="fp8",
         vendor="marlin",
-    )[Phase.DECODE]
+    )[Phase.DECODE].for_tokens(tokens)
     overlap = DownOverlap.DOWN_A if is_shared_outer else DownOverlap.DOWN_A_B
     assert selected.plan.down_overlap is overlap
     provider = select_provider_cls(selected.base_gemm_rows, "fp8", "marlin")(quant_info)

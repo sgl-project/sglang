@@ -394,6 +394,16 @@ def test_dsv41_compressor_padded_prefill_replay():
             assert not projected[live:].count_nonzero()
 
 
+def _tail_slots(full, indices, scatter=None, bucket=None):
+    from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
+    from sglang.srt.models.deepseek_v4_replay_tail import tail_lora_slots
+
+    tail = LateLayerTail(
+        indices, indices, indices, [], indices, scatter_indices=scatter
+    )
+    return tail_lora_slots(tail, full.token_slots, bucket)
+
+
 def test_bounded_replay_uses_live_tail_rows_and_padding():
     backend = TritonV2LoRABackend(4, torch.device("cuda"))
     runner = backend.runner
@@ -406,8 +416,8 @@ def test_bounded_replay_uses_live_tail_rows_and_padding():
 
     def forward(bucket):
         runner.raw_route()  # Cache the full route before switching to the tail.
-        with backend.use_token_rows(
-            lambda t: t[indices], padding_mask=scatter >= bucket
+        with backend.use_prefill_tail_slots(
+            _tail_slots(full, indices, scatter, bucket)
         ):
             dense = runner.raw_route().token_slots.clone()
             moe = backend.batch_info.token_slots.clone()
@@ -428,7 +438,7 @@ def test_bounded_replay_uses_live_tail_rows_and_padding():
             graphs[bucket] = graph, outputs
 
         for bucket, slots, rows, expected in (
-            (4, [0, 0, 0, 1], [1, 2, 3, 4], [0, 0, 1, -1]),
+            (4, [1, 0, 0, 0], [0, 1, 2, 4], [1, 0, 0, -1]),
             (8, [1] * 3 + [0] * 5, [1, 2, 6, 7], [1, 1, 0, 0]),
             (4, [-1, -1, 0, 0], [0, 1, 2, 3], [-1, -1, 0, 0]),
             (8, [0] * 7 + [-1], [5, 6, 7, 8], [0, 0, -1, -1]),
@@ -436,10 +446,70 @@ def test_bounded_replay_uses_live_tail_rows_and_padding():
             graph, (dense, moe, restored) = graphs[bucket]
             full.token_slots[:bucket].copy_(full.token_slots.new_tensor(slots))
             scatter.copy_(scatter.new_tensor(rows))
-            indices.copy_(scatter.masked_fill(scatter >= bucket, 0))
+            indices.copy_(torch.where(scatter < bucket, scatter, 0))
             graph.replay()
             assert dense.tolist() == moe.tolist() == expected
             assert restored.tolist() == slots
+
+
+def test_tail_graph_refreshes_eager_slots_and_restores_full_batch():
+    backend = TritonV2LoRABackend(2, torch.device("cuda"))
+    runner = backend.runner
+    stream, graph = torch.cuda.Stream(), torch.cuda.CUDAGraph()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        slots = torch.empty(256, dtype=torch.int32, device="cuda")
+        # Base-only capture, dirty the entire bucket, then reuse it for 129 rows.
+        cases = [([0, 0], 128), ([1, 1], 128), ([0, 0], 1), ([0, 1], 1)]
+        for i, (ids, n) in enumerate(cases):
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                batch_size=2,
+                extend_seq_lens_cpu=[300, n],
+                extend_num_tokens=300 + n,
+            )
+            backend.prepare_lora_batch(
+                batch, ids, [8 * i, 16 * i], [i / 4, i / 2], False
+            )
+            full = backend.batch_info
+            indices = torch.arange(172, 300 + n, device="cuda")
+            live = _tail_slots(full, indices)
+            slots[: len(live)].copy_(live)
+            if not i:
+                with backend.use_prefill_tail_slots(slots, live_rows=len(live)):
+                    info = backend.batch_info
+                    assert info is not backend._tail_batch
+                    assert info.is_prefill and info.has_active_lora
+                    backend.begin_tail_capture()
+                    runner.route(16)
+                    backend.begin_tail_capture()
+                    with torch.cuda.graph(graph, stream=stream):
+                        route = runner.route(16)
+                        dense = runner.raw_route().token_slots.clone()
+                        moe = info.token_slots.clone()
+                        ranks = runner.lora_ranks.clone()
+                        scales = runner.scalings.clone()
+            with backend.use_prefill_tail_slots(slots, live_rows=len(live)):
+                assert not backend.batch_info.use_graph_workspace
+                graph.replay()
+                expected = [ids[0]] * 128 + [ids[1]] * n + [-1] * (128 - n)
+                assert dense.tolist() == moe.tolist() == (expected if i else [-1] * 256)
+                assert route.block_bucket_ids.max().item() == (max(ids) if i else -1)
+                assert torch.equal(ranks, full.lora_ranks)
+                assert torch.equal(scales, full.scalings)
+                # An eager KV store on this stream must not reuse captured routes.
+                runner.set_num_tokens(len(live))
+                assert (
+                    runner.route(16).sorted_pair_ids.data_ptr()
+                    != route.sorted_pair_ids.data_ptr()
+                )
+            with pytest.raises(RuntimeError, match="tail failure"):
+                with backend.use_prefill_tail_slots(slots, live_rows=len(live)):
+                    raise RuntimeError("tail failure")
+            assert backend.batch_info is full and runner.num_tokens == 300 + n
+            assert runner.lora_ranks is full.lora_ranks
+            assert runner.scalings is full.scalings
+            assert torch.equal(runner.raw_route().token_slots, full.token_slots)
 
 
 def test_route_cache_visibility_follows_parallel_stream_joins():

@@ -259,7 +259,7 @@ def test_fp4_marlin_shared_outer_decode_plan_matches_reference(
         num_local_experts=_E,
         quant_family=family,
         vendor="marlin",
-    )[Phase.DECODE]
+    )[Phase.DECODE].for_tokens(tokens)
     rows = {"sm90": "decode.shared", "sm100": "decode.shared.marlin"}
     assert selected.name == rows[architecture]
     provider = select_provider_cls(selected.base_gemm_rows, family, "marlin")(
@@ -337,7 +337,7 @@ def test_mxfp4_marlin_clamped_swiglu(monkeypatch, phase, limit):
         num_local_experts=_E,
         quant_family="mxfp4",
         vendor="marlin",
-    )[phase]
+    )[phase].for_tokens(tokens)
     provider = select_provider_cls(selected.base_gemm_rows, "mxfp4", "marlin")(
         quant_info
     )

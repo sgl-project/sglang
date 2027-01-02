@@ -12,9 +12,11 @@ import os
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache
+from typing import Literal
 
 import pydantic
 
+from sglang.srt.lora.plan_utils import expand_when
 from sglang.srt.lora.utils import Phase
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,7 @@ class BFamily(str, Enum):
 
 class DenseLoraKind(str, Enum):
     LINEAR = "linear"
+    GROUPED_WO_A = "grouped_wo_a"
     EMBEDDING = "embedding"
     LM_HEAD = "lm_head"
     SINK_GATE_UP = "sink_gate_up"  # Inkling sink gate/up
@@ -120,6 +123,14 @@ class DensePlan:
             raise ValueError("SPLIT_MODE is 'serial' or 'planes'")
 
 
+@cache
+def _mla_plan(phase: Phase) -> DensePlan:
+    return DensePlan(
+        block_size=16 if phase is Phase.DECODE else 64,
+        overlap=Overlap.A if phase is Phase.DECODE else Overlap.NONE,
+    )
+
+
 def _decode_default() -> DensePlan:
     return DensePlan(
         block_size=16,
@@ -145,19 +156,24 @@ class _PlanSpecModel(pydantic.BaseModel):
     b_tiles: dict[str, int] = pydantic.Field(default_factory=_b_tiles)
 
 
-class _PlanRowModel(pydantic.BaseModel):
+class _Selector(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
 
     name: str
     phase: Phase | None = None
     kinds: list[DenseLoraKind] | None = None
     max_tokens: int | None = None
+    max_pair_rows: pydantic.PositiveInt | None = None
+    min_rank: int | None = None
     max_rank: int | None = None
     # Geometry bands: shrink input width and total output width across slices.
     min_in_features: int | None = None
     max_in_features: int | None = None
     min_out_features: int | None = None
     max_out_features: int | None = None
+
+
+class _PlanRowModel(_Selector):
     spec: _PlanSpecModel = pydantic.Field(default_factory=_PlanSpecModel)
 
     @pydantic.model_validator(mode="after")
@@ -171,6 +187,28 @@ class _PlanRowModel(pydantic.BaseModel):
                 f"row {self.name!r}: an all_slots shrink cannot serve sink_down "
                 "(the windowed shrink is not one dense matmul)"
             )
+        if self.max_pair_rows is not None and self.kinds != [
+            DenseLoraKind.GROUPED_WO_A
+        ]:
+            raise ValueError(f"row {self.name!r}: max_pair_rows requires grouped_wo_a")
+        if self.kinds and DenseLoraKind.GROUPED_WO_A in self.kinds:
+            if (
+                self.spec.a_family is not AFamily.GROUPED
+                or self.spec.b_family is not BFamily.GROUPED
+                or self.spec.overlap not in (Overlap.NONE, Overlap.A)
+                or self.spec.a_tiles.get("SPLIT_K", 1) != 1
+            ):
+                raise ValueError(f"row {self.name!r}: incompatible grouped_wo_a plan")
+        return self
+
+
+class _OverlapRowModel(_Selector):
+    overlap: Literal[Overlap.NONE, Overlap.A]
+
+    @pydantic.model_validator(mode="after")
+    def _linear_only(self) -> _OverlapRowModel:
+        if self.kinds != [DenseLoraKind.LINEAR] or self.max_pair_rows is not None:
+            raise ValueError(f"row {self.name!r}: overlaps require linear token rows")
         return self
 
 
@@ -178,6 +216,13 @@ class _PlansFileModel(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
 
     rows: list[_PlanRowModel]
+    overlaps: list[_OverlapRowModel] = pydantic.Field(default_factory=list)
+
+    @pydantic.field_validator("rows", "overlaps", mode="before")
+    @classmethod
+    def _expand(cls, rows, info: pydantic.ValidationInfo):
+        model = _PlanRowModel if info.field_name == "rows" else _OverlapRowModel
+        return expand_when(rows, _Selector.model_fields.keys() - {"name"}, model)
 
 
 def _read_table(name: str) -> dict | None:
@@ -216,11 +261,21 @@ class DensePlanTable:
     def __init__(self, architecture: str, max_rank: int) -> None:
         table = load_plans(architecture)
         self._rows = table.rows if table is not None else []
+        self._overlaps = table.overlaps if table is not None else []
         self._max_rank = max_rank
         self._bounds = sorted(
-            {row.max_tokens for row in self._rows if row.max_tokens is not None}
+            {
+                row.max_tokens
+                for row in self._rows + self._overlaps
+                if row.max_tokens is not None
+            }
         )
-        self._cache: dict[tuple[DenseLoraKind, Phase, int, int, int], DensePlan] = {}
+        self._pair_bounds = sorted(
+            {row.max_pair_rows for row in self._rows if row.max_pair_rows is not None}
+        )
+        self._cache: dict[
+            tuple[DenseLoraKind, Phase, int, int, int, int], DensePlan
+        ] = {}
 
     def plan_for(
         self,
@@ -229,17 +284,32 @@ class DensePlanTable:
         num_tokens: int,
         in_features: int = 0,
         out_features: int = 0,
+        *,
+        groups: int = 1,
     ) -> DensePlan:
-        # Token counts bucket to the row bounds, so the cache stays small.
-        key = (kind, phase, self._bucket(num_tokens), in_features, out_features)
+        # Token slots stay unexpanded. Only the grouped tile sees the pair count.
+        pairs = (
+            self._bucket(num_tokens * groups, self._pair_bounds)
+            if kind is DenseLoraKind.GROUPED_WO_A
+            else 0
+        )
+        key = (
+            kind,
+            phase,
+            self._bucket(num_tokens, self._bounds),
+            in_features,
+            out_features,
+            pairs,
+        )
         plan = self._cache.get(key)
         if plan is None:
-            plan = self._resolve(kind, phase, num_tokens, in_features, out_features)
+            plan = self._resolve(*key)
             self._cache[key] = plan
         return plan
 
-    def _bucket(self, num_tokens: int) -> int:
-        for bound in self._bounds:
+    @staticmethod
+    def _bucket(num_tokens: int, bounds: list[int]) -> int:
+        for bound in bounds:
             if num_tokens <= bound:
                 return bound
         return 1 << 30
@@ -251,11 +321,31 @@ class DensePlanTable:
         num_tokens: int,
         in_features: int,
         out_features: int,
+        pair_rows: int,
     ) -> DensePlan:
+        def matches(row: _Selector) -> bool:
+            return (
+                (row.phase is None or row.phase is phase)
+                and (row.kinds is None or kind in row.kinds)
+                and (row.max_tokens is None or num_tokens <= row.max_tokens)
+                and (row.max_pair_rows is None or pair_rows <= row.max_pair_rows)
+                and (row.min_rank is None or self._max_rank >= row.min_rank)
+                and (row.max_rank is None or self._max_rank <= row.max_rank)
+                and (row.min_in_features is None or in_features >= row.min_in_features)
+                and (row.max_in_features is None or in_features <= row.max_in_features)
+                and (
+                    row.min_out_features is None or out_features >= row.min_out_features
+                )
+                and (
+                    row.max_out_features is None or out_features <= row.max_out_features
+                )
+            )
+
         for row in self._rows:
-            if row.phase is not None and row.phase is not phase:
+            if not matches(row):
                 continue
-            if row.kinds is not None and kind not in row.kinds:
+            # Pair routing has no split-K scratch. Only explicit wo_a rows apply.
+            if kind is DenseLoraKind.GROUPED_WO_A and row.kinds is None:
                 continue
             # Windowed shrink cannot use an all-slots GEMM.
             if (
@@ -263,17 +353,13 @@ class DensePlanTable:
                 and row.spec.a_family is AFamily.ALL_SLOTS
             ):
                 continue
-            if row.max_tokens is not None and num_tokens > row.max_tokens:
-                continue
-            if row.max_rank is not None and self._max_rank > row.max_rank:
-                continue
-            if row.min_in_features is not None and in_features < row.min_in_features:
-                continue
-            if row.max_in_features is not None and in_features > row.max_in_features:
-                continue
-            if row.min_out_features is not None and out_features < row.min_out_features:
-                continue
-            if row.max_out_features is not None and out_features > row.max_out_features:
-                continue
-            return DensePlan(**row.spec.model_dump())
+            spec = row.spec.model_dump()
+            if kind is DenseLoraKind.LINEAR and row.spec.overlap is Overlap.NONE:
+                for rule in self._overlaps:
+                    if matches(rule):
+                        spec["overlap"] = rule.overlap
+                        break
+            return DensePlan(**spec)
+        if kind is DenseLoraKind.GROUPED_WO_A:
+            return _mla_plan(phase)
         return _decode_default() if phase is Phase.DECODE else _prefill_default()

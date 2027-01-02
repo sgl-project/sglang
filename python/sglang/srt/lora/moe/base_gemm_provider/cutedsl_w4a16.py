@@ -1,5 +1,5 @@
-"""NVFP4 weights with BF16 activations (W4A16) on FlashInfer's SM100 CuTe DSL grouped
-GEMM: one launch per stage, with its fused activation and finalize switched off."""
+"""FP4 weights and BF16 activations on FlashInfer's SM100 CuTe DSL grouped GEMM.
+Each stage runs separately, with fused activation and finalize disabled."""
 
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ from sglang.srt.lora.moe.base_gemm_provider.base import (
     expected_rows_per_expert,
     prepare_buffer,
 )
-from sglang.srt.lora.moe.quant_info import MoeLoraNvFp4A16QuantInfo
+from sglang.srt.lora.moe.quant_info import (
+    MoeLoraMxfp4A16QuantInfo,
+    MoeLoraNvFp4A16QuantInfo,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.lora.workspace import LoraWorkspace
@@ -225,7 +228,12 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
     def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
         """The tactic and its tile capacity for any routing of the pairs."""
         experts = self.quant_info.num_local_experts
-        tactic = tactic_for(expected_rows_per_expert(num_tokens * top_k, experts))
+        pairs = num_tokens * top_k
+        m = expected_rows_per_expert(pairs, experts)
+        # At exactly one pair per expert, prefer 16-row tiles above eight rows.
+        if num_tokens > 8 and pairs == experts:
+            m = 2
+        tactic = tactic_for(m)
         return tactic, self._get_max_num_tiles(num_tokens, top_k, experts, tactic[0][1])
 
     def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
@@ -361,3 +369,9 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
 
     def down_out_shape(self, row_state: W4A16RowState) -> tuple[int, ...]:
         return (row_state.rows, self.hidden_size)
+
+
+class CuteDslMxfp4W4A16Provider(CuteDslNvFp4W4A16Provider):
+    contract = MoeBaseProviderContract(
+        key="cutedsl_w4a16_mxfp4", quant_info_cls=MoeLoraMxfp4A16QuantInfo
+    )

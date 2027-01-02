@@ -333,7 +333,7 @@ def test_w4a16_lora_plans_match_reference(
         num_local_experts=_E,
         quant_family="nvfp4",
         vendor="cutedsl_w4a16",
-    )[phase]
+    )[phase].for_tokens(tokens)
     provider = _provider(fields)
     hidden = _rand(gen, tokens, _H, scale=0.2)
     topk_ids = _topk_ids(gen, tokens)

@@ -1,6 +1,25 @@
 {
  "rows": [
   {
+   "name": "decode.grouped_wo_a",
+   "kinds": [
+    "grouped_wo_a"
+   ],
+   "phase": "decode",
+   "max_rank": 256,
+   "max_tokens": 32,
+   "spec": {
+    "overlap": "a",
+    "a_tiles": {
+     "BLOCK_SIZE_N": 16,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3
+    }
+   }
+  },
+  {
    "name": "decode.sink_gate_up.tokens_le32.n_le4096",
    "kinds": [
     "sink_gate_up"

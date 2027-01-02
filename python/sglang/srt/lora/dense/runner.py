@@ -124,13 +124,16 @@ class DenseLoraRunner:
         out_features: int = 0,
         *,
         num_tokens: int,
+        groups: int = 1,
     ) -> DensePlan:
         self.set_num_tokens(num_tokens)
         table = self._plan_tables.get(max_rank)
         if table is None:
             table = DensePlanTable(self.architecture, max_rank)
             self._plan_tables[max_rank] = table
-        return table.plan_for(kind, self.phase, num_tokens, in_features, out_features)
+        return table.plan_for(
+            kind, self.phase, num_tokens, in_features, out_features, groups=groups
+        )
 
     def route(self, block_size: int) -> RouteView:
         """Return the adapter-aligned route, cached per forward and block size."""

@@ -8,23 +8,13 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import cache
 
 import torch
 
 from sglang.kernels.ops.lora.common.lora_a import grouped_lora_a
 from sglang.kernels.ops.lora.common.lora_b import grouped_lora_b, slice_geometry
 from sglang.kernels.ops.lora.common.route_view import RouteView
-from sglang.srt.lora.dense.plan import DensePlan, Overlap
-from sglang.srt.lora.utils import Phase
-
-
-@cache
-def _mla_plan(phase: Phase) -> DensePlan:
-    return DensePlan(
-        block_size=16 if phase is Phase.DECODE else 64,
-        overlap=Overlap.A if phase is Phase.DECODE else Overlap.NONE,
-    )
+from sglang.srt.lora.dense.plan import DenseLoraKind, DensePlan, Overlap, _mla_plan
 
 
 def _b_slice_per_head(b: torch.Tensor, heads: int, start: int, width: int):
@@ -47,7 +37,7 @@ class _Prepared:
     done: torch.cuda.Event | None = None
 
 
-def _prepare(layer, x, side, *, v_slice=None):
+def _prepare(layer, x, side, *, v_slice=None, plan=None):
     runner = layer.lora_backend.runner
     a, b = layer.A_buffer, layer.B_buffer
     tokens, heads, input_dim = x.shape
@@ -58,7 +48,7 @@ def _prepare(layer, x, side, *, v_slice=None):
         shrink_weight = a
         start, width = v_slice if v_slice is not None else (0, b.shape[1] // heads)
         expand_weight = _b_slice_per_head(b, heads, start, width)
-    plan = _mla_plan(runner.phase)
+    plan = plan or _mla_plan(runner.phase)
     workspace = runner.workspace
     # A reshape may copy; keep it before ready so side-stream reads are ordered.
     flat_input = x.reshape(tokens * heads, input_dim)
@@ -143,4 +133,12 @@ def prepare_v_correction(attn_module, attn_output):
 
 def prepare_grouped_correction(layer, x):
     """DeepSeek V4 wo_a shares A across groups and uses each group's full B block."""
-    return _prepare(layer, x, "v")
+    plan = layer.lora_backend.runner.plan_for(
+        DenseLoraKind.GROUPED_WO_A,
+        layer.A_buffer.shape[1],
+        x.shape[-1],
+        layer.B_buffer.shape[1] // x.shape[1],
+        num_tokens=x.shape[0],
+        groups=x.shape[1],
+    )
+    return _prepare(layer, x, "v", plan=plan)

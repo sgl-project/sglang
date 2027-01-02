@@ -16,7 +16,13 @@ from sglang.srt.lora.moe.base_gemm_provider.base import MoeBaseProviderContract
 from sglang.srt.lora.moe.base_gemm_provider.contiguous_row_domain import (
     ContiguousRowDomainProvider,
 )
-from sglang.srt.lora.moe.plan import SelectedPlan, _build_plan, _load_plans, _tile_table
+from sglang.srt.lora.moe.plan import (
+    PlanSchedule,
+    SelectedPlan,
+    _build_plan,
+    _load_plans,
+    _tile_table,
+)
 from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo
 from sglang.srt.lora.utils import Phase
 from sglang.srt.runtime_context import get_context
@@ -277,7 +283,7 @@ def _build_runner(choice, vendor: str, gpu, num_experts):
     selected = SelectedPlan(
         name="test", base_gemm_rows="test", plan=choice.plan, tiles=tiles
     )
-    runner.plans = {Phase.PREFILL: selected, Phase.DECODE: selected}
+    runner.plans = dict.fromkeys(Phase, PlanSchedule((selected,)))
     return runner
 
 
