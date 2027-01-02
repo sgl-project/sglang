@@ -125,11 +125,14 @@ class TestQSASparseAttentionGfx950(CustomTestCase):
 
     def test_backend_serves_bf16_and_fp32_queries(self):
         # The kernel takes BF16 queries only. FP32 queries need the fallback.
-        q, k, v, selection = _inputs(rows=8, seed=0)
-        ref = qsa_sparse_attention_reference(q, k, v, _slots(*selection), _DIM**-0.5)
-        for dtype in (torch.bfloat16, torch.float32):
-            for enabled in (True, False):
-                with self.subTest(dtype=dtype, enabled=enabled):
+        for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            q, k, v, selection = _inputs(rows=8, seed=0, kv_dtype=kv_dtype)
+            slots = _slots(*selection)
+            ref = qsa_sparse_attention_reference(q, k, v, slots, _DIM**-0.5)
+            for dtype, enabled in itertools.product(
+                (torch.bfloat16, torch.float32), (True, False)
+            ):
+                with self.subTest(kv_dtype=kv_dtype, dtype=dtype, enabled=enabled):
                     out = _backend_decode(q.to(dtype), k, v, selection, enabled)
                     error = (out.float() - ref.float()).abs().max()
                     self.assertLess((error / ref.float().abs().max()).item(), 1e-2)

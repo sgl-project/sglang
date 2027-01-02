@@ -56,6 +56,7 @@ cdna4 = gl.amd.cdna4
 __all__ = ["launch_gluon_qsa_sparse_attention_gfx950"]
 
 _LOG2E = 1.4426950408889634
+# An unpartitioned card. The plan constants below are fitted to it.
 _GFX950_CU_COUNT = 256
 # Selected tokens per tile.
 _BLOCK_N = 16
