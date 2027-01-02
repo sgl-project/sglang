@@ -76,6 +76,8 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ReleaseUocrDocReqInput,
+    ReloadSIDTrieReqInput,
+    ReloadSIDTrieReqOutput,
     RemoveExternalCorpusReqInput,
     RemoveExternalCorpusReqOutput,
     ResumeMemoryOccupationReqInput,
@@ -147,6 +149,7 @@ _COMMUNICATOR_SPECS = [
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
     ("flush_cache", FlushCacheReqOutput),
+    ("reload_sid_trie", ReloadSIDTrieReqOutput),
     ("checkpoint", CheckpointReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
@@ -387,6 +390,15 @@ class TokenizerControlMixin:
             corpus_token_counts=corpus_token_counts,
             message=all_message,
         )
+
+    async def reload_sid_trie(
+        self: TokenizerManager, obj: ReloadSIDTrieReqInput
+    ) -> ReloadSIDTrieReqOutput:
+        parallel = get_parallel()
+        if parallel.tp_size != 1 or parallel.pp_size != 1 or parallel.dp_size != 1:
+            raise ValueError("SID trie reload requires TP=PP=DP=1")
+        self.auto_create_handle_loop()
+        return (await self.reload_sid_trie_communicator(obj))[0]
 
     async def flush_cache(
         self: TokenizerManager, timeout_s: Optional[float] = None

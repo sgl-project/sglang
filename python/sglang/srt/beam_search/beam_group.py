@@ -41,6 +41,7 @@ from sglang.srt.beam_search.types import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.trie_hotreload import TrieEpoch
     from sglang.srt.managers.req import Req
 
 
@@ -92,6 +93,7 @@ class BeamGroup:
         )
 
         self.frontier_cum_logprobs = torch.zeros(1, dtype=torch.float32, device=device)
+        self.trie_epoch: Optional[TrieEpoch] = None
         self.trie_prefix_codes: Optional[torch.Tensor] = None
         self.leaves: List[Optional[BeamNode]] = [None]  # parents of the next tokens
         # num_generated is the launch half's count, num_committed the deferred
