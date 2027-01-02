@@ -3,11 +3,13 @@ a draft quantized differently from the target answers with its own method."""
 
 import tempfile
 import unittest
-from unittest import mock
 
 from transformers import LlamaConfig
 
-from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
+from sglang.srt.arg_groups.model_path_hook import (
+    handle_load_format,
+    load_format_forced_by_path,
+)
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.model_execution import (
@@ -188,28 +190,41 @@ class TestFlashRlQuantization(CustomTestCase):
                 loader = get_model_loader(LoadConfig(load_format=spelling), config)
                 self.assertIsInstance(loader, QuantizedRLModelLoader)
 
-    def test_a_format_the_path_replaces_does_not_decide_the_method(self):
-        # An object-store URI streams and a remote URL loads remotely whatever
-        # --load-format names. A config built before the load-format hook
-        # declares that must already answer for the final format.
-        self.assertEqual(
-            load_format_forced_by_path("s3://bucket/model"), "runai_streamer"
-        )
-        self.assertEqual(
-            load_format_forced_by_path("gs://bucket/model"), "runai_streamer"
-        )
+    def test_path_defaults(self):
+        for uri in ("s3://bucket/model", "gs://bucket/model"):
+            with self.subTest(uri=uri):
+                self.assertEqual(load_format_forced_by_path(uri), "runai_streamer")
         self.assertIsNone(load_format_forced_by_path(self.checkpoint))
-        with mock.patch(
-            "sglang.srt.arg_groups.model_path_hook.load_format_forced_by_path",
-            return_value="runai_streamer",
+
+    def test_target_and_draft_quantization_before_and_after_load_format_hook(self):
+        # Read checkpoint metadata locally while resolving the actual target and draft URIs.
+        s3_target = "s3://bucket/target"
+        s3_draft = "s3://bucket/draft"
+        remote_target = "redis://host:6379/model"
+        for target, draft_format, target_quant, draft_quant in (
+            (s3_target, None, "fp8", None),
+            (s3_target, "auto", "fp8", None),
+            (s3_target, "flash_rl", "fp8", "fp8"),
+            (remote_target, None, None, None),
         ):
-            self.assertIsNone(self._model_config(load_format="flash_rl").quantization)
-            # A draft named no format of its own: it follows the target's.
-            self.assertIsNone(
-                self._model_config(
-                    is_draft_model=True, load_format="flash_rl"
-                ).quantization
-            )
+            with self.subTest(target=target, draft_format=draft_format):
+                args = ServerArgs(
+                    model_path=target,
+                    load_format="flash_rl",
+                    speculative_draft_model_path=s3_draft,
+                    speculative_draft_load_format=draft_format,
+                )
+
+                def quantization(is_draft):
+                    return ModelConfig.from_server_args(
+                        args, model_path=self.checkpoint, is_draft_model=is_draft
+                    ).quantization
+
+                self.assertEqual(quantization(False), target_quant)
+                self.assertEqual(quantization(True), draft_quant)
+                handle_load_format(args)
+                self.assertEqual(quantization(False), target_quant)
+                self.assertEqual(quantization(True), draft_quant)
 
     def test_entry_and_loader_agree_on_the_resolved_method(self):
         model_config = self._model_config(load_format="flash_rl")
