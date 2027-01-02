@@ -2,8 +2,9 @@ import json
 import logging
 import re
 from typing import Dict, List, Optional, Set
+from xml.sax.saxutils import unescape
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -46,6 +47,11 @@ def _is_tool_channel(recipient: Optional[str]) -> bool:
     return recipient is not None and recipient not in _NON_TOOL_RECIPIENTS
 
 
+def _decode_name(name: str) -> str:
+    # Invert the template's esc_attr once. Argument bodies are not attributes.
+    return unescape(name, {"&quot;": '"', "&#39;": "'"})
+
+
 def _decode_value(raw: str):
     try:
         return json.loads(raw)
@@ -54,32 +60,43 @@ def _decode_value(raw: str):
 
 
 def _normalize_name(emitted: str, registered: Set[str]) -> str:
-    """Strip the chat template's doubled namespace."""
+    """Map ``Bash.Bash``, ``Bash.command`` or ``Bash.`` to a declared ``Bash``.
+
+    Muse can treat a bare tool name as a namespace and add a suffix of its own.
+    Next to a declared ``Bash.run``, only the doubled form is unambiguous.
+    """
     if not registered or emitted in registered:
         return emitted
-    if "." not in emitted:
-        return emitted
-    head, _, tail = emitted.partition(".")
-    if head == tail and head in registered:
+    head, dot, tail = emitted.partition(".")
+    if (
+        dot
+        and "." not in tail
+        and head in registered
+        and (head == tail or not any(n.startswith(f"{head}.") for n in registered))
+    ):
         return head
-    leaf = emitted.rsplit(".", 1)[-1]
-    matches = [n for n in registered if n.rsplit(".", 1)[-1] == leaf]
-    if len(matches) == 1:
-        return matches[0]
+    # Matching the last component alone can route a call to another namespace.
     return emitted
 
 
 class MuseGlimmerDetector(BaseFormatDetector):
     """Format detector for Muse Glimmer's ATEM tool-call blocks."""
 
-    def __init__(self):
+    def __init__(self, required_name: Optional[str] = None):
         super().__init__()
+        self._required_name = required_name
         # Streaming channel state.
         self._recipient: Optional[str] = None
         self._in_body = False
         self._at_stream_start = True
         # Name of the invoke whose arguments are still arriving, if any.
         self._open_invoke: Optional[str] = None
+
+    def get_required_tool_parser(self, tool_choice):
+        # Named calls use native ATEM without a grammar to enforce the name.
+        if isinstance(tool_choice, ToolChoice):
+            return MuseGlimmerDetector(required_name=tool_choice.function.name)
+        return None
 
     def has_tool_call(self, text: str) -> bool:
         return has_atem_markers(text)
@@ -92,6 +109,9 @@ class MuseGlimmerDetector(BaseFormatDetector):
     ) -> Optional[ToolCallItem]:
         """Build one ToolCallItem, honoring the unknown-tool policy."""
         name = _normalize_name(name, registered)
+        if self._required_name is not None and name != self._required_name:
+            logger.warning("Skipping function %s outside the named tool choice", name)
+            return None
         if name not in registered:
             logger.warning("Model attempted to call undefined function: %s", name)
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
@@ -228,7 +248,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                 m = _INVOKE_OPEN_RE.search(chunk, pos)
                 if m is None:
                     return pos if not final else len(chunk)
-                self._open_invoke = m.group("name")
+                self._open_invoke = _decode_name(m.group("name"))
                 pos = m.end()
                 continue
 
@@ -237,7 +257,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                 return pos if not final else len(chunk)
             body = chunk[pos:close_at]
             args = {
-                pm.group("key"): _decode_value(pm.group("value"))
+                _decode_name(pm.group("key")): _decode_value(pm.group("value"))
                 for pm in _PARAM_RE.finditer(body)
             }
             item = self._emit_call(self._open_invoke, args, registered)

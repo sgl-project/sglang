@@ -790,9 +790,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             not native
             and not (web_tool_config is not None and web_tool_config.max_calls)
             and request.tool_choice == "required"
-            and not any(
-                tool.type in ("function", "custom") for tool in (request.tools or [])
-            )
+            and not self._declares_tool(request)
         ):
             return self.create_error_response(
                 'tool_choice="required" requires at least one tool with '
@@ -804,10 +802,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         if (
             not native
             and isinstance(tool_choice, dict)
-            and not any(
-                tool.type in ("function", "custom") and tool.name == tool_choice["name"]
-                for tool in request.tools or []
-            )
+            and not self._declares_tool(request, tool_choice)
         ):
             return self.create_error_response(
                 f"Tool {tool_choice['name']!r} is not declared in tools",
@@ -1985,13 +1980,65 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         return not self._tool_parser_owns_format(probe)
 
-    @staticmethod
-    def _chat_tool_choice(tool_choice: Any) -> Any:
+    def _declares_tool(
+        self, request: ResponsesRequest, choice: Optional[dict] = None
+    ) -> bool:
+        """Check a required or named choice against the tools chat can render."""
+        muse = self.tool_call_parser == "muse"
+        namespace = choice.get("namespace") if muse and choice else None
+        selected = f"{namespace}.{choice['name']}" if namespace is not None else None
+        for tool in request.tools:
+            if tool.type not in ("function", "custom"):
+                continue
+            if choice is None:
+                return True
+            if selected is not None:
+                # ATEM cannot distinguish a namespace member from a dotted tool.
+                if tool.name == selected:
+                    return False
+            elif tool.name == choice["name"]:
+                # An adapter has already checked the type before normalizing it.
+                if self._tool_adapter_cls is not None or tool.type == choice["type"]:
+                    return True
+
+        if not muse or (choice and (namespace is None or choice["type"] != "function")):
+            return False
+
+        found = False
+        for tool in request.tools:
+            if tool.type != "namespace" or not tool.name:
+                continue
+            # Malformed members must not enable a previously rejected request.
+            members = list(namespace_functions(tool))
+            if len(members) != len(tool.tools or []):
+                return False
+            for member in members:
+                name = member["name"]
+                if (
+                    not isinstance(name, str)
+                    or not isinstance(member.get("description"), str | None)
+                    or not isinstance(member.get("defer_loading"), bool | None)
+                    or not isinstance(member.get("parameters"), dict | None)
+                    or not isinstance(member.get("strict"), bool | None)
+                ):
+                    return False
+                if choice is None:
+                    found = True
+                elif f"{tool.name}.{name}" == selected:
+                    if found or (tool.name, name) != (namespace, choice["name"]):
+                        return False
+                    found = True
+        return found
+
+    def _chat_tool_choice(self, tool_choice: Any) -> Any:
         """Nest an ``effective_tool_choice()`` result the way chat expects:
         ``{"type":"function","name":X}`` -> ``{...,"function":{"name":X}}``."""
         if not isinstance(tool_choice, dict):
             return tool_choice
-        return {"type": "function", "function": {"name": tool_choice["name"]}}
+        name = tool_choice["name"]
+        if self.tool_call_parser == "muse" and tool_choice.get("namespace") is not None:
+            name = f"{tool_choice['namespace']}.{name}"
+        return {"type": "function", "function": {"name": name}}
 
     def _renders_natively(self, request: ResponsesRequest) -> bool:
         """Whether the served encoding renders the request in its own wire form,

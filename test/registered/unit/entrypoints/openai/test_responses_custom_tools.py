@@ -70,6 +70,22 @@ class CustomToolAdapterTestCase(CustomTestCase):
 
 
 class CustomToolShimTestCase(CustomTestCase):
+    def test_named_custom_tool_is_accepted_behind_a_tool_adapter(self):
+        for model_type in ("beam", "minicpm5_moe"):
+            with self.subTest(model_type=model_type):
+                serving = make_serving(model_type=model_type)
+                request = _custom_request(
+                    tool_choice={"type": "custom", "name": "emit_command"}
+                )
+                adapted, _ = serving._tool_adapter_cls.from_request(
+                    request,
+                    tool_call_parser=serving.tool_call_parser,
+                    input_items=serving._response_input_history(request),
+                )
+                choice = adapted.effective_tool_choice()
+                self.assertEqual(choice, {"type": "function", "name": "emit_command"})
+                self.assertTrue(serving._declares_tool(adapted, choice))
+
     def test_custom_tool_becomes_a_single_string_function_tool(self):
         request = _custom_request()
         (tool,) = make_serving()._response_tools_to_chat_tools(request)
