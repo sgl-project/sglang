@@ -82,18 +82,18 @@ class AgenticTraceDataset(BaseDataset):
             if self.num_requests > 0 and len(filtered_dataset) >= self.num_requests:
                 break
 
-            prompt = [turn["messages"] for turn in conversation if turn.get("messages")]
+            turns = [turn for turn in conversation if turn.get("messages")]
             if self.max_turns:
-                prompt = prompt[: self.max_turns]
-            if not prompt:
+                turns = turns[: self.max_turns]
+            if not turns:
                 continue
 
-            # Informational only: multi-turn replay ignores per-row prompt_len.
-            prompt_len = int(conversation[0].get("prompt_tokens", 0))
+            # Fall back to the first replayed turn when the server omits usage.
+            prompt_len = int(turns[0].get("prompt_tokens", 0))
 
             filtered_dataset.append(
                 DatasetRow(
-                    prompt=prompt,
+                    prompt=[turn["messages"] for turn in turns],
                     prompt_len=prompt_len,
                     output_len=output_len,
                 )
