@@ -13,6 +13,7 @@ The copy kernels are CUDA-only, so the two conv/temporal helpers are stubbed and
 the side-state legs are exercised at their real call sites on CPU tensors.
 """
 
+import ctypes
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -195,6 +196,24 @@ class TestHiCacheMambaSlotSideStates(CustomTestCase):
         host.set_from_flat_data_page(1, page)
         self.assertTrue(torch.all(short_conv_host[1] == 2.25))
         self.assertEqual(ngram_host[1].tolist(), [7, 9])
+
+    def test_zero_copy_page_carries_side_state(self):
+        host, _ = _make_pools(True)
+        buffers = host.get_hybrid_pool_buffer()
+        for value, buffer in enumerate(buffers, start=1):
+            buffer[1] = value
+
+        ptrs, sizes = host.get_page_buffer_meta(torch.tensor([1, 3]))
+        names = host.page_component_names()
+        self.assertEqual(names, ["temporal", "conv_0", "side_0", "side_1"])
+        self.assertEqual(len(ptrs), 2 * len(names))
+        self.assertEqual(sum(sizes), 2 * host.size_per_token)
+
+        for src, dst, size in zip(ptrs[:4], ptrs[4:], sizes[:4]):
+            ctypes.memmove(int(dst), int(src), int(size))
+        for buffer in buffers:
+            self.assertTrue(torch.equal(buffer[3], buffer[1]))
+            self.assertFalse(buffer[[0, 2]].any())
 
     def test_short_page_is_refused_rather_than_half_applied(self):
         host, _ = _make_pools(True)
