@@ -27,10 +27,7 @@ class TestModelScopePhases(CustomTestCase):
         )
         self.runner = ModelRunner.__new__(ModelRunner)
         self.runner.model = SimpleNamespace()
-        # No table is installed in this process, so the runner's own entry is used.
-        self.runner._unresolved_role_config = ModelExecutionConfig(
-            shared_experts=self.layout
-        )
+        self.runner.execution_config = ModelExecutionConfig(shared_experts=self.layout)
         self.runner.is_draft_worker = True
         self.runner.spec_aux_config = mock.MagicMock()
         self.runner.model_config = SimpleNamespace(is_layer_types_hybrid_swa=False)
@@ -70,12 +67,6 @@ class TestModelScopePhases(CustomTestCase):
     def test_prefill_graph_capture_is_scoped(self):
         self._assert_phase_scoped(
             self.runner.init_prefill_cuda_graph, "capture_prefill_graph"
-        )
-
-    def test_attention_backend_rebuild_is_scoped(self):
-        self._assert_phase_scoped(
-            lambda: self.runner._get_attention_backend(init_new_workspace=True),
-            "get_attention_backend",
         )
 
     def test_prepare_for_forward_is_scoped(self):

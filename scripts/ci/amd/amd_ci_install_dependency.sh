@@ -154,6 +154,14 @@ ensure_httpx() {
   install_with_retry docker exec "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache --upgrade 'httpx>=0.25.0'
 }
 
+# What this job runs on: every pip package, with the commit of the ones
+# installed from git. Never fails the job.
+print_env() {
+  echo "::group::pip freeze"
+  docker exec "$CI_CONTAINER_NAME" pip freeze || true
+  echo "::endgroup::"
+}
+
 # shellcheck source=scripts/ci/utils/git_clone_with_retry.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../utils/git_clone_with_retry.sh"
 
@@ -350,6 +358,7 @@ fi
 
 if [[ -n "${SKIP_AITER_BUILD}" ]]; then
   ensure_httpx
+  print_env
   exit 0
 fi
 
@@ -521,6 +530,14 @@ PY
         "
     fi
 
+    # The editable install leaves the AITER JIT cache cold. Warm it before the
+    # scheduler's watchdog starts, using the same container and build target.
+    echo "[CI-AITER-CHECK] === AITER KERNEL WARMUP START ==="
+    docker exec -e GPU_ARCHS="${IMAGE_GFX:-$GPU_ARCH_LIST}" "$CI_CONTAINER_NAME" \
+        python3 /sglang-checkout/scripts/ci/amd/amd_ci_warmup_aiter.py \
+        || echo "[CI-AITER-CHECK] AITER warmup did not complete; continuing"
+    echo "[CI-AITER-CHECK] === AITER KERNEL WARMUP COMPLETE ==="
+
     echo "[CI-AITER-CHECK] === AITER REBUILD COMPLETE ==="
 fi
 
@@ -530,13 +547,4 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 # construct its httpx transport (see ensure_httpx definition above).
 ensure_httpx
 
-
-# # Clear pre-built AITER kernels from Docker image to avoid segfaults
-# # The Docker image may contain pre-compiled kernels incompatible with the current environment
-# echo "Clearing pre-built AITER kernels from Docker image..."
-# docker exec "$CI_CONTAINER_NAME" find /sgl-workspace/aiter/aiter/jit -name "*.so" -delete 2>/dev/null || true
-# docker exec "$CI_CONTAINER_NAME" ls -la /sgl-workspace/aiter/aiter/jit/ 2>/dev/null || echo "jit dir empty or not found"
-
-# # Pre-build AITER kernels to avoid timeout during tests
-# echo "Warming up AITER JIT kernels..."
-# docker exec -e SGLANG_USE_AITER=1 "$CI_CONTAINER_NAME" python3 /sglang-checkout/scripts/ci/amd/amd_ci_warmup_aiter.py || echo "AITER warmup completed (some kernels may not be available)"
+print_env

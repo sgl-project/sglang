@@ -70,7 +70,7 @@ def fixture():
     full.forward_metadata = None  # Not the TRTLLM decode/verify metadata.
     linear = KDAAttnBackend.__new__(KDAAttnBackend)
     linear.req_to_token_pool, linear.token_to_kv_pool = req, pool
-    linear.accept_lens_pool = None
+    linear.accept_count = None
     linear.verify_intermediate_state_indices = torch.tensor(
         [3, 0, 2, 1], dtype=torch.int32
     )
@@ -157,6 +157,44 @@ class TestHybridVerify(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "hybrid buffers changed"):
             f.binding.assert_live()
 
+    def test_post_capture_sizing_refreshes_the_pool_view(self):
+        from dataclasses import replace
+
+        f = self.f
+        self.assertEqual(f.prepared.hybrid.kda.capacity, 4)
+        # Sizing narrows the state to the serving slots in place and backs the
+        # KV pool to its serving size.
+        cache = f.mamba.mamba_cache
+        f.mamba.mamba_cache = replace(
+            cache,
+            conv=[c[:, :3] for c in cache.conv],
+            temporal=cache.temporal[:, :3],
+        )
+        f.mamba.size = 2
+        f.pool.full_kv_pool.size = 64
+        model = torch.nn.Module()
+        model.__dict__["_megakernel"] = NS(binding=f.binding)
+        view = mb.refresh_megakernel_pool_view(model)
+        self.assertIs(f.binding.prepared_view, view)
+        self.assertEqual(view.hybrid.kda.capacity, 2)
+        for layer in (0, 2):
+            state = view.hybrid.kda.state(layer)
+            self.assertEqual(state.temporal.shape[0], 3)
+            self.assertEqual(
+                state.temporal.data_ptr(),
+                f.prepared.hybrid.kda.state(layer).temporal.data_ptr(),
+            )
+        self.assertEqual(view.hybrid.mla.reserved_capacity, 128)
+        self.assertEqual(view.hybrid.mla.serving_capacity, 64)
+        f.binding.assert_live()
+        # A buffer that moved is still refused.
+        f.mamba.mamba_cache = replace(
+            f.mamba.mamba_cache, temporal=f.mamba.mamba_cache.temporal.clone()
+        )
+        with self.assertRaisesRegex(RuntimeError, "moved during sizing"):
+            f.binding.refresh_pool_view()
+        self.assertIsNone(mb.refresh_megakernel_pool_view(torch.nn.Module()))
+
     def test_q6_native_metadata_and_eager_aux_allocation(self):
         view = self.view()
         f = self.f
@@ -205,7 +243,7 @@ class TestHybridVerify(unittest.TestCase):
                 "uniform",
             ),
             (self.f.batch, "input_ids", torch.zeros(11), "request/token"),
-            (self.f.linear, "accept_lens_pool", torch.ones(1), "fused acceptance"),
+            (self.f.linear, "accept_count", torch.zeros(1), "fused acceptance"),
         ):
             with (
                 self.subTest(field=field),

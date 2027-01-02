@@ -131,6 +131,19 @@ class RadixKey:
             req.media_prefix_identity,
         )
 
+    @classmethod
+    def prefix_hash_key_from_req(cls, req: Req, token_ids: array[int]) -> tuple:
+        """Hashable prefix key for exact in-batch prefix deduplication.
+        Keep in sync with ``from_req`` and ``child_key_at`` namespacing."""
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
+        return (
+            tuple(token_ids),
+            req.extra_key,
+            req.cache_salt or None,
+            req.media_prefix_identity.slice(0, len(token_ids)).boundaries,
+        )
+
     def _raw_len(self) -> int:
         n = len(self.token_ids)
         if self.limit is not None and self.limit < n:
@@ -566,7 +579,7 @@ class RadixCache(BasePrefixCache):
                 priority=priority,
             )
         )
-        req.kv.record_insert(key_len)
+        req.kv.record_insert(key_len, result.prefix_len)
         if split_prompt:
             # Split the leaf at the prompt boundary so eviction can drop the
             # output KV without the prompt; a prefix re-insert only changes topology.
@@ -594,6 +607,10 @@ class RadixCache(BasePrefixCache):
     def checkpoint(self, req: Req, *, up_to: int):
         if self.disable:
             return
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
+            if up_to <= 0:
+                return
         token_ids = req.full_untruncated_fill_ids[:up_to]
         # Pure-SWA trees never cache what the window already evicted.
         window_evict_floor = req.kv.window_evict_floor

@@ -1,12 +1,4 @@
-"""Each model in a process carries its own linear-attn kernel choice.
-
-A target and its draft coexist in one process and can want different kernels:
-only eligible GDN/KDA models get the FlashInfer prefill default. The scheduler
-resolves every model's choice once, into a per-role table in the ``model``
-namespace; a runner's ``model_context()`` selects its role's entry as the
-``linear_attn_backends`` leaf, which the linear-attention backends read when
-they are built.
-"""
+"""Per-role execution entries isolate linear-attention choices and draft-model construction."""
 
 import unittest
 from types import SimpleNamespace
@@ -17,6 +9,7 @@ import torch
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
+    model_execution_config,
     resolve_model_execution_configs,
     roles_with_models,
 )
@@ -55,6 +48,7 @@ def _backends(prefill):
 def _runner(*, is_draft_worker: bool):
     runner = ModelRunner.__new__(ModelRunner)
     runner.is_draft_worker = is_draft_worker
+    runner.execution_config = model_execution_config(runner.model_role)
     runner.model = SimpleNamespace()
     return runner
 
@@ -199,6 +193,7 @@ class TestRolesWithModels(CustomTestCase):
             ("NGRAM", False),
             ("UNO", False),
             ("DFLY", False),
+            ("CLOVER", False),
             ("EAGLE", True),
             ("EAGLE3", True),
             ("STANDALONE", True),

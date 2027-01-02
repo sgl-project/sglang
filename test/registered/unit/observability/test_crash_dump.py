@@ -30,7 +30,6 @@ from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.observability import request_dump as crash_dump_module  # noqa: E402
 from sglang.srt.observability.request_dump import (  # noqa: E402
     CrashDumpGrace,
-    wait_for_crash_dumps,
     write_crash_dump,
 )
 from sglang.srt.runtime_context import create_context, use_context  # noqa: E402
@@ -53,6 +52,16 @@ def _load_script(*path: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_incident_tool():
+    return _load_script(
+        ".agents",
+        "skills",
+        "sglang-prod-incident-triage",
+        "scripts",
+        "incident_artifact_tool.py",
+    )
 
 
 def _request(rid: str) -> GenerateReqInput:
@@ -291,17 +300,20 @@ class TestRustServerCrashDump(CustomTestCase):
                 self._dump(server, folder, argv=_SECRET_ARGV)
             _assert_secrets_redacted(self, *_load_only_dump(folder))
 
+    def test_incident_reader_rejects_unregistered_metadata(self):
+        """An unknown object inside a valid dump must not be reconstructed."""
+        triage = _load_incident_tool()
+        with tempfile.TemporaryDirectory() as folder:
+            path = triage.Path(folder) / "dump.pkl"
+            path.write_bytes(pickle.dumps({"requests": [], "metadata": object()}))
+            with self.assertRaisesRegex(RuntimeError, "Blocked unsafe global"):
+                triage.load_dump_payload(path)
+
     def test_dump_loads_with_the_readers(self):
         """`safe_pickle_load`, the replay script and the incident triage tool
         all read the file."""
         replay = _load_script("scripts", "playground", "replay_request_dump.py")
-        triage = _load_script(
-            ".agents",
-            "skills",
-            "sglang-prod-incident-triage",
-            "scripts",
-            "incident_artifact_tool.py",
-        )
+        triage = _load_incident_tool()
         with tempfile.TemporaryDirectory() as folder:
             self._dump(_rust_server(_SNAPSHOT), folder)
             path, _ = _load_only_dump(folder)
@@ -471,13 +483,6 @@ class TestCrashDumpGrace(CustomTestCase):
     """Rust mode's main process waits for a dump under way (its writer holds a
     marker) before a child's SIGQUIT kills the tree, and does not wait when
     no dump is being written."""
-
-    def _wait(self, folder, pids, **kwargs):
-        start = time.monotonic()
-        reason = wait_for_crash_dumps(
-            folder, "host-a", pids, poll_interval=0.01, **kwargs
-        )
-        return reason, time.monotonic() - start
 
     def test_first_sigquit_waits_then_the_old_handler_kills_on_the_main_thread(self):
         """After the wait the grace signals the process again, and that

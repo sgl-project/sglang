@@ -45,9 +45,9 @@ class TestAscendMoeDenseTPSize(CustomTestCase):
                 "2",
                 "--enable-eplb",
                 "--moe-a2a-backend",
-                "deepep",
-                "--deepep-mode",
-                "normal",
+                "ascend_ops",
+                "--moe-ascend-ops-config",
+                '{"prefill": "alltoallv", "decode": "low_latency"}',
                 "--eplb-algorithm",
                 "deepseek",
                 "--moe-dense-tp-size",
@@ -55,7 +55,6 @@ class TestAscendMoeDenseTPSize(CustomTestCase):
             ],
             env={
                 "HCCL_BUFFSIZE": "1024",
-                "DEEPEP_HYBRID_DEPLOYMENT": "1",
             },
         )
 

@@ -4,7 +4,6 @@ export const config = {
   supportedHardware: ["h20-3e", "h200", "h800", "h100", "b200", "gb300", "arc_b"],
   hardware: [{ id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" }],
   runModes: (selection) => selection.hw === "arc_b" ? ["python"] : ["python", "docker"],
-  groupHardware: false,
 
   variants: [
     { id: "default", label: "Ling-3.0-tiny" },
@@ -49,7 +48,7 @@ export const config = {
   },
 
   benchmarkCommands: {
-    speed: `python3 -m sglang.benchmark.serving \\
+    speed: `python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -88,7 +87,7 @@ sgl-eval run gsm8k \\
   cells: [
     {
       match: { hw: "arc_b", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
-      verified: false,
+      verified: true,
       flags: [
         "--model {{MODEL_NAME}}",
         "--device xpu",
@@ -99,7 +98,7 @@ sgl-eval run gsm8k \\
     },
     {
       match: { hw: "arc_b", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
-      verified: false,
+      verified: true,
       flags: [
         "--model {{MODEL_NAME}}",
         "--device xpu",
