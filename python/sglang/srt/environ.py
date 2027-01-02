@@ -1274,6 +1274,12 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # QSA paged chunk prefill on an FP8 KV pool (sparse_gqa_paged_prefill_triton):
+    # 0 off; 1 e4m3 Q per (row, head) with QK^T and PV on FP8 MFMA; 2 QK^T only.
+    # gfx95 only, BF16 query, float8_e4m3fn K/V, calls of more than 512 query rows
+    # summed over their requests, so outputs depend on batch composition (never in
+    # batch-invariant mode). Not bitwise. Checked when sparse_attn is imported.
+    SGLANG_OPTIN_QSA_PREFILL_FP8_QUERY = EnvInt(0)
     # Run QSA sparse decode with an FP8 KV cache on the gfx950 Gluon kernel instead of
     # FlyDSL. Output can differ from FlyDSL by bf16 rounding.
     SGLANG_ROCM_GFX950_QSA_ATTN = EnvBool(False)
