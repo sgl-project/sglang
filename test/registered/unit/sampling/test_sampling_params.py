@@ -232,6 +232,13 @@ class TestSamplingParamsVerify(CustomTestCase):
                 sp.verify(self.VOCAB_SIZE)
         self._make(custom_params={"page_token_id": 1}).verify(self.VOCAB_SIZE)
 
+    def test_logit_bias_requires_non_beam_sampling(self):
+        bias = {"5": -100.0}
+        with self.assertRaisesRegex(ValueError, "logit_bias.*beam search"):
+            self._make(beam_width=2, logit_bias=bias).verify(self.VOCAB_SIZE)
+        self._make(beam_width=1, logit_bias=bias).verify(self.VOCAB_SIZE)
+        self._make(beam_width=2, logit_bias={}).verify(self.VOCAB_SIZE)
+
     def test_logit_bias_validation(self):
         self._make(logit_bias={"0": 1.0, "31999": -0.5}).verify(self.VOCAB_SIZE)
         self._make(logit_bias={"0": -1e4, "1": 5, "31999": 1e4}).verify(self.VOCAB_SIZE)
