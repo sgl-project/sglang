@@ -1422,6 +1422,11 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # Use the gfx950 small-M FP8 GEMM for the rowwise (per-token x per-channel) dense
+    # projections listed in smallm_fp8_gfx950.MINIMAX_M31_SHAPES, at the row counts listed there.
+    # Default off. Valid: 0/1/true/false (anything else raises ValueError). Takes effect
+    # only on gfx950 with the AITER backend; elsewhere it is inert. Measured on MI355X only.
+    SGLANG_SMALLM_FP8_GEMM = EnvBool(False)
     # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
     # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
     SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
