@@ -1937,6 +1937,15 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         key_len = max(0, effective_up_to - boundary_tokens)
         positions = self._interior_resume_points(req, up_to=key_len)
+        if positions and self.decoder_swa_bounded_replay and not req.finished():
+            # A point inside the window the next step reads stays out of the tree
+            # where the tree already holds its pages, like the insert at the end.
+            cache_len = positions[-1] + boundary_tokens
+            stop = self._stop_below_shared_window(
+                req, req.full_untruncated_fill_ids[:up_to], cache_len
+            )
+            if stop < cache_len:
+                positions = [p for p in positions if p <= stop]
         above_branch: list[int] = []
         if positions:
             branch = req.swa_branching_seqlen
@@ -2374,6 +2383,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
+        # `checkpoint` has already dropped the interior resume points this would cut.
+        if not interior and not req.finished():
+            effective_cache_len = self._stop_below_shared_window(
+                req, token_ids, effective_cache_len
+            )
+
         radix_key = RadixKey.from_req(
             req,
             token_ids[:effective_cache_len],
@@ -2577,6 +2592,41 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _stop_below_shared_window(
+        self, req: Req, token_ids: Sequence[int], cache_len: int
+    ) -> int:
+        """Where a running request's insert ends so that the window its next step
+        reads stays on its own rows, under decoder SWA bounded replay.
+
+        An extend writes the late layers' window KV for its last window only. The
+        tree's rows of these pages may come from a longer prompt, whose late
+        layers never wrote them. Inserting over them frees the request's own
+        complete rows as duplicates and repoints it to the tree's: the next step
+        then reads late-layer rows nobody wrote, or an earlier owner's. So the
+        insert ends below the window where the tree already holds its pages; the
+        final insert covers the rest, once nothing reads the window any more.
+        0: nothing beyond what the request has already inserted.
+        """
+        if not self.decoder_swa_bounded_replay:
+            return cache_len
+        # Without the request: a session's first turn owns its record, which waives
+        # the tail for a match, but its prompt goes into the shared tree all the same.
+        tail = self.window_reprefill_tail_tokens()
+        if not tail:
+            return cache_len
+        protected = req.kv.cache_protected_len
+        window_page = max(0, len(token_ids) - tail) // self.page_size * self.page_size
+        end = max(window_page, protected)
+        if cache_len // self.page_size * self.page_size <= end:
+            return cache_len
+        key = RadixKey.from_req(
+            req, token_ids[:cache_len], is_bigram=self.tree_core.is_eagle
+        )
+        matched_len, _, _ = self.tree_core.match_full_device_prefix(key)
+        if matched_len <= end:
+            return cache_len
+        return end if end > protected else 0
 
     def _bidir_state_block_fallback(
         self,
