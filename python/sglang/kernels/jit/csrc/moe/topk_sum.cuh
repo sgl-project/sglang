@@ -23,11 +23,10 @@ struct TopkSumParams {
   const bf16_t* __restrict__ in;  // [M, topk, K] contiguous
   bf16_t* __restrict__ out;       // [M, K] contiguous
   uint32_t K;
-  uint32_t topk;
   float scale;
 };
 
-template <int kThreads, bool kUsePDL>
+template <int kThreads, int kTopK, bool kUsePDL>
 __global__ void topk_sum_kernel(const TopkSumParams __grid_constant__ params) {
   using namespace device;
 
@@ -39,7 +38,7 @@ __global__ void topk_sum_kernel(const TopkSumParams __grid_constant__ params) {
   const uint32_t n_vecs = params.K / kVecN;
   if (v >= n_vecs) return;
 
-  const bf16_t* base = params.in + static_cast<int64_t>(m) * params.topk * params.K;
+  const bf16_t* base = params.in + static_cast<int64_t>(m) * kTopK * params.K;
 
   PDLWaitPrimary<kUsePDL>();
 
@@ -48,9 +47,10 @@ __global__ void topk_sum_kernel(const TopkSumParams __grid_constant__ params) {
   for (int i = 0; i < kVecN; ++i) {
     acc[i] = 0.0f;
   }
-  // 4 rows in flight: at decode (topk=10) the dependent vector load was the whole cost.
-#pragma unroll 4
-  for (uint32_t j = 0; j < params.topk; ++j) {
+  // Fully unrolled so every row's load is in flight at once: waiting on them in turn was the
+  // whole cost at decode (topk=10).
+#pragma unroll
+  for (int j = 0; j < kTopK; ++j) {
     vec_bf16_t x;
     x.load(base + static_cast<int64_t>(j) * params.K, v);
 #pragma unroll
@@ -69,24 +69,22 @@ __global__ void topk_sum_kernel(const TopkSumParams __grid_constant__ params) {
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int kThreads, bool kUsePDL>
+template <int kThreads, int kTopK, bool kUsePDL>
 struct TopkSumKernel {
-  static constexpr auto kernel = topk_sum_kernel<kThreads, kUsePDL>;
+  static constexpr auto kernel = topk_sum_kernel<kThreads, kTopK, kUsePDL>;
 
   static void run(const tvm::ffi::TensorView in, const tvm::ffi::TensorView out, float scale) {
     using namespace host;
 
     auto M_ = SymbolicSize{"num_tokens"};
-    auto T_ = SymbolicSize{"topk"};
     auto K_ = SymbolicSize{"hidden"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({M_, T_, K_}).with_dtype<bf16_t>().with_device(device).verify(in);
+    TensorMatcher({M_, kTopK, K_}).with_dtype<bf16_t>().with_device(device).verify(in);
     TensorMatcher({M_, K_}).with_dtype<bf16_t>().with_device(device).verify(out);
 
     const auto M = static_cast<uint32_t>(M_.unwrap());
-    const auto topk = static_cast<uint32_t>(T_.unwrap());
     const auto K = static_cast<uint32_t>(K_.unwrap());
 
     RuntimeCheck(K % 8 == 0, "K must be divisible by 8 for vectorized loads");
@@ -96,7 +94,6 @@ struct TopkSumKernel {
         .in = static_cast<const bf16_t*>(in.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .K = K,
-        .topk = topk,
         .scale = scale,
     };
 

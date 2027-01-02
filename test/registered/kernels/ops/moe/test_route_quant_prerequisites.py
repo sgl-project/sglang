@@ -92,6 +92,18 @@ class TestRouteQuant(CustomTestCase):
         self.assertTrue(torch.equal(wide, ref))
         self.assertTrue(torch.equal(narrow, wide))
 
+    def test_moe_topk_sum_mixed_topk(self):
+        """The kernel is compiled for one topk; a process that sums several must get each right."""
+        torch.manual_seed(0)
+        for topk in (4, 10, 4):
+            x = torch.randn(3, topk, 2560, device="cuda", dtype=torch.bfloat16)
+            out = torch.empty(3, 2560, device="cuda", dtype=torch.bfloat16)
+            ref = x[:, 0].float()
+            for j in range(1, topk):  # the kernel's fp32 accumulation order
+                ref = ref + x[:, j].float()
+            moe_topk_sum(x, out, threads=128)
+            self.assertTrue(torch.equal(out, ref.to(torch.bfloat16)), topk)
+
     def test_moe_route_and_quant(self):
         torch.manual_seed(1)
         scores = torch.randn(8, NUM_EXPERTS, device="cuda", dtype=torch.bfloat16)

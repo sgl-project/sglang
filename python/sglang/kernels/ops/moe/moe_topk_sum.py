@@ -20,10 +20,10 @@ _THREADS: int = 256
 
 
 @cache_once
-def _jit_topk_sum_module(threads: int) -> Module:
-    args = make_cpp_args(threads, is_arch_support_pdl())
+def _jit_topk_sum_module(threads: int, topk: int) -> Module:
+    args = make_cpp_args(threads, topk, is_arch_support_pdl())
     return load_jit(
-        "moe_topk_sum_" + str(threads),
+        f"moe_topk_sum_{threads}_{topk}",
         *args,
         cuda_files=["moe/topk_sum.cuh"],
         cuda_wrappers=[("run", f"TopkSumKernel<{args}>::run")],
@@ -40,7 +40,7 @@ def moe_topk_sum(
     paying well before the SM count: at decode ([8, 10, 2560], one A100) 16 CTAs (256 threads) take
     3.45 us, 24 (128) 3.14, 40 (64) 3.02 and 80 (32) 3.06, so the Marlin runner keeps 64.
     """
-    _jit_topk_sum_module(threads).run(x, out, scale)
+    _jit_topk_sum_module(threads, x.shape[1]).run(x, out, scale)
     return out
 
 
