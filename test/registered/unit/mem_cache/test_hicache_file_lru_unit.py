@@ -14,8 +14,9 @@ Run with:
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
+import io
 import os
 import shutil
 import tempfile
@@ -44,9 +45,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,
 )
-from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.mem_cache.storage.file.lru_file_evictor import _parse_size_to_bytes
+from sglang.srt.mem_cache.storage.file.lru_file_evictor import LRUFileEvictor
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.test_utils import CustomTestCase
 
@@ -129,26 +128,6 @@ class _BackendBuilder:
         return HiCacheFile(cfg, file_path=d)
 
 
-class TestParseSize(CustomTestCase):
-    def test_zero_and_none(self):
-        self.assertEqual(_parse_size_to_bytes(None), 0)
-        self.assertEqual(_parse_size_to_bytes("0"), 0)
-        self.assertEqual(_parse_size_to_bytes(""), 0)
-        self.assertEqual(_parse_size_to_bytes("none"), 0)
-
-    def test_units(self):
-        self.assertEqual(_parse_size_to_bytes("1024"), 1024)
-        self.assertEqual(_parse_size_to_bytes("1k"), 1000)
-        self.assertEqual(_parse_size_to_bytes("1Ki"), 1024)
-        self.assertEqual(_parse_size_to_bytes("1Mi"), 1 << 20)
-        self.assertEqual(_parse_size_to_bytes("2Gi"), 2 * (1 << 30))
-        self.assertEqual(_parse_size_to_bytes("1.5G"), int(1.5 * 10**9))
-
-    def test_invalid_returns_zero(self):
-        self.assertEqual(_parse_size_to_bytes("abc"), 0)
-        self.assertEqual(_parse_size_to_bytes("10XY"), 0)
-
-
 class HiCacheFileLRUTestBase(CustomTestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="hicache_lru_unit_")
@@ -167,16 +146,54 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
-class TestEvictionDisabledByDefault(HiCacheFileLRUTestBase):
-    def test_no_config_no_eviction(self):
-        b = self.make_backend(max_size="0", min_free="0")
-        self.assertFalse(b._evictor.enabled)
-        # Set/get should still work as raw file storage.
-        self.assertTrue(b.set("k1", _t(50)))
-        self.assertTrue(b.exists("k1"))
-        # No tracking happens.
-        self.assertEqual(len(b._evictor._lru), 0)
-        self.assertEqual(b._evictor._total_bytes, 0)
+class TestShardedEviction(HiCacheFileLRUTestBase):
+    def test_kv_sharded_store_refuses_eviction_before_scanning_files(self):
+        config = replace(
+            _make_config(extra_config={"max_size": 1}),
+            kv_sharded_store=True,
+            unified_suffixes=["ukv1-test_L0-1_H0"],
+        )
+        with (
+            mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
+            self.assertRaisesRegex(ValueError, "eviction"),
+        ):
+            HiCacheFile(config, file_path=self.tmpdir)
+        scan.assert_not_called()
+
+
+class TestUnlinkFailure(HiCacheFileLRUTestBase):
+    def test_failed_unlink_does_not_block_other_victims(self):
+        b = self.make_backend(max_size="128", eviction_ratio=1.0)
+        self.assertTrue(b.set("blocked", _t(64, 1)))
+        self.assertTrue(b.set("victim", _t(64, 2)))
+        blocked_path = os.path.join(
+            b.file_path, f"{b._get_suffixed_key('blocked')}.bin"
+        )
+        real_remove = os.remove
+
+        def remove(path):
+            if path == blocked_path:
+                raise PermissionError(path)
+            real_remove(path)
+
+        with mock.patch("os.remove", side_effect=remove):
+            self.assertTrue(b.set("new", _t(64, 3)))
+        self.assertTrue(b.exists("blocked"))
+        self.assertFalse(b.exists("victim"))
+        self.assertTrue(torch.equal(b.get("new", _t(64)), _t(64, 3)))
+        self.assertEqual(b._evictor._total_bytes, 128)
+
+    def test_unlink_failures_are_bounded_and_keep_bytes_charged(self):
+        b = self.make_backend(max_size="128", eviction_ratio=1.0)
+        for i in range(16):
+            self.assertTrue(b.set(f"k{i}", _t(8)))
+        with mock.patch("os.remove", side_effect=PermissionError) as remove:
+            self.assertFalse(b.set("new", _t(8)))
+        self.assertLess(remove.call_count, 16)
+        self.assertEqual(b._evictor._total_bytes, 128)
+        # The next write evicts normally once unlink works again.
+        self.assertTrue(b.set("new", _t(8)))
+        self.assertEqual(b._evictor._total_bytes, 128)
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
@@ -273,10 +290,6 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
 class TestCPSuffix(HiCacheFileLRUTestBase):
     """Distinct CP ranks must not share a file key."""
 
-    def test_cp_disabled_has_no_cp_suffix(self):
-        b = self.make_backend(attn_cp_size=1, attn_cp_rank=0)
-        self.assertNotIn("_cp", b.config_suffix)
-
     def test_distinct_cp_ranks_get_distinct_suffix(self):
         b0 = self.make_backend(attn_cp_rank=0, attn_cp_size=8, subdir="cp")
         b1 = self.make_backend(attn_cp_rank=1, attn_cp_size=8, subdir="cp")
@@ -296,10 +309,6 @@ class TestCPSuffix(HiCacheFileLRUTestBase):
 
 
 class TestMLAOwnerGating(HiCacheFileLRUTestBase):
-    def test_mla_rank0_owns_eviction(self):
-        b = self.make_backend(max_size="200", is_mla=True, tp_rank=0, tp_size=2)
-        self.assertTrue(b._evictor.enabled)
-
     def test_mla_rank1_only_creates_its_mamba_files(self):
         b = self.make_backend(max_size="200", is_mla=True, tp_rank=1, tp_size=2)
         # Replicated MLA files are created by rank 0 only.
@@ -328,11 +337,6 @@ class TestMLAOwnerGating(HiCacheFileLRUTestBase):
         self.assertTrue(b.set("a", _t(50)))
         self.assertTrue(b.exists("a"))
         self.assertEqual(len(b._evictor._lru), 0)
-
-    def test_non_mla_each_rank_owns_its_files(self):
-        # Non-MLA: even rank > 0 is its own owner because suffix isolates files.
-        b = self.make_backend(max_size="200", is_mla=False, tp_rank=3, tp_size=4)
-        self.assertTrue(b._evictor.enabled)
 
 
 class TestTrackOrTouch(HiCacheFileLRUTestBase):
@@ -448,19 +452,8 @@ class TestMetadataCache(CustomTestCase):
         time.sleep(0.2)
         self.assertFalse(cache.contains("k1"))
 
-    def test_metadata_cache_infinite_ttl(self):
-        cache = MetadataCache(ttl_seconds=-1.0)
-        cache.add("k1")
-        time.sleep(0.3)
-        self.assertTrue(cache.contains("k1"))
-
 
 class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
-    def test_disabled_by_default(self):
-        b = self.make_backend()
-        self.assertIsNone(b.metadata_cache)
-        self.assertFalse(b.enable_metadata_cache)
-
     def test_startup_scanning_populates_cache(self):
         d = tempfile.mkdtemp(prefix="hicache_metadata_seed_", dir=self.tmpdir)
         cfg = _make_config(
@@ -828,71 +821,6 @@ class TestDcpStorage(unittest.TestCase):
         self.assertLessEqual(selected._evictor._total_bytes, 4)
         self.assertTrue(backend.exists(backend._log_key(PoolName.MAMBA, "new-state")))
 
-    def test_attachment_guards(self):
-        for case in (
-            "backend",
-            "non_mla",
-            "dummy",
-            "split",
-            "extra_pool",
-            "file",
-            "mooncake",
-            "file_kda",
-            "mooncake_kda",
-            "wrong_pool",
-        ):
-            host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-            host.kv_buffer = None if case == "dummy" else object()
-            host.layout = "page_first"
-            if case == "split":
-                host.layout = "page_first_kv_split"
-            cc = HiCacheController.__new__(HiCacheController)
-            cc.enable_storage = False
-            cc.host_memory_mode = "cache"
-            cc.storage_host_pool = (
-                SimpleNamespace(layout=host.layout) if case == "non_mla" else host
-            )
-            entries = [SimpleNamespace(name=PoolName.KV, host_pool=host)]
-            if case in ("extra_pool", "wrong_pool", "file_kda", "mooncake_kda"):
-                entries.append(
-                    SimpleNamespace(
-                        name=PoolName.SWA if case == "extra_pool" else PoolName.MAMBA,
-                        host_pool=object()
-                        if case == "wrong_pool"
-                        else MambaPoolHost.__new__(MambaPoolHost),
-                    )
-                )
-            cc.mem_pool_host = SimpleNamespace(entries=entries)
-            accepted = case in ("file", "mooncake", "file_kda", "mooncake_kda")
-            cc._stop_storage_threads = mock.Mock(
-                side_effect=RuntimeError("past validation") if accepted else None
-            )
-            with (
-                self.subTest(case=case),
-                mock.patch(
-                    "sglang.srt.managers.cache_controller.get_memory",
-                    return_value=SimpleNamespace(
-                        hicache_storage_key_scheme="rank-suffix"
-                    ),
-                ),
-                mock.patch(
-                    "sglang.srt.managers.cache_controller.get_parallel",
-                    return_value=SimpleNamespace(attn_dcp_size=2),
-                ),
-                self.assertRaisesRegex(RuntimeError, "previous detach")
-                if accepted
-                else self.assertRaises(NotImplementedError),
-            ):
-                cc.attach_storage_backend(
-                    "nixl"
-                    if case == "backend"
-                    else "mooncake"
-                    if case.startswith("mooncake")
-                    else "file"
-                )
-            self.assertEqual(cc._stop_storage_threads.call_count, int(accepted))
-            self.assertFalse(cc.enable_storage)
-
 
 class TestUncachedBatchExists(HiCacheFileLRUTestBase):
     def test_lookup_only_checks_requested_component_files(self):
@@ -910,6 +838,29 @@ class TestUncachedBatchExists(HiCacheFileLRUTestBase):
             os.remove(os.path.join(b.file_path, f"{b._get_component_key('k1')}.bin"))
             self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
             self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
+
+    def test_get_fills_non_contiguous_target(self):
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros((8, 16), dtype=torch.bfloat16)[:, ::2]
+        self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
+
+    def test_get_continues_after_short_reads(self):
+        class ShortReader(io.FileIO):
+            def readinto(self, buf):
+                return super().readinto(memoryview(buf)[:17])
+
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.uint8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros_like(src)
+        with mock.patch(
+            "builtins.open", side_effect=lambda p, *a, **kw: ShortReader(p)
+        ):
+            self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ use axum::routing::{any, get, post, MethodRouter};
 use axum::Router;
 use std::sync::{Arc, OnceLock};
 use tower_http::catch_panic::CatchPanicLayer;
+use tracing::Instrument;
 
 /// Infra endpoints whose *successful* polls are logged at DEBUG rather than
 /// INFO. They are polled constantly — Prometheus scrapes `/metrics`, the kubelet
@@ -128,8 +129,17 @@ async fn access_log_and_record(
 
     ctx.metrics.record_ingress(&route, method_label);
     let inflight = ctx.inflight_http.enter();
-    let resp = next.run(req).await;
+    // No span for an infra path: they are polled constantly and would be
+    // most of the exported volume.
+    let span = if is_infra_path(&path) {
+        tracing::Span::none()
+    } else {
+        crate::server::spans::http_span(&method, req.uri(), &route, req.headers())
+    };
+    let resp = next.run(req).instrument(span.clone()).await;
     let status = resp.status();
+    crate::server::spans::set_response_status(&span, status.as_u16());
+    let trace_ids = crate::server::spans::trace_ids(&span);
     let latency_ms = start.elapsed().as_millis() as u64;
     ctx.metrics
         .record_response(&route, method_label, status.as_u16());
@@ -169,10 +179,16 @@ async fn access_log_and_record(
             videos = log_ctx.map_or(0, |c| c.media.videos),
             audios = log_ctx.map_or(0, |c| c.media.audios),
             latency_ms,
+            trace_id = %trace_ids.trace_id(),
+            span_id = %trace_ids.span_id(),
             "http_request",
         );
     }
-    resp.map(|body| crate::server::inflight::track_body(body, inflight))
+    // The root span rides the body too: for a streaming completion the handler
+    // returning is the start of the wait, not the end.
+    resp.map(|body| {
+        crate::server::inflight::track_body(crate::server::spans::trace_body(body, span), inflight)
+    })
 }
 
 /// Middleware: log 413 PAYLOAD_TOO_LARGE responses with the request method and
@@ -229,6 +245,17 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
             get(crate::server::routes::models::list_models),
         )
         .route(
+            "/workers",
+            get(crate::server::routes::workers::list_workers)
+                .post(crate::server::routes::workers::create_worker),
+        )
+        .route(
+            "/workers/{*id}",
+            get(crate::server::routes::workers::get_worker)
+                .put(crate::server::routes::workers::replace_worker)
+                .delete(crate::server::routes::workers::remove_worker),
+        )
+        .route(
             "/v1/tokenize",
             post(crate::server::routes::tokenize::tokenize),
         )
@@ -239,6 +266,12 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
         .route(
             "/v1/chat/completions",
             post(crate::server::routes::chat::chat_completions)
+                .layer(DefaultBodyLimit::max(max_body_bytes))
+                .layer(middleware::from_fn(log_413)),
+        )
+        .route(
+            "/v1/responses",
+            post(crate::server::routes::responses::responses)
                 .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
@@ -307,15 +340,6 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
         .route(
             "/health_generate",
             get(crate::server::routes::worker_info::health_generate),
-        )
-        // The `/get_` names are the engine's older aliases.
-        .route(
-            "/get_server_info",
-            get(crate::server::routes::worker_info::server_info),
-        )
-        .route(
-            "/get_model_info",
-            get(crate::server::routes::worker_info::model_info),
         );
     let router = crate::server::routes::unsupported::UNSUPPORTED_PATHS
         .iter()

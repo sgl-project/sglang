@@ -118,7 +118,7 @@ install_with_retry() {
   local max_attempts=3
   local cmd=("$@")
 
-  for attempt in $(seq 1 $max_attempts); do
+  for attempt in $(seq 1 "$max_attempts"); do
     printf 'Attempt %s/%s:' "$attempt" "$max_attempts"
     printf ' %q' "${cmd[@]}"
     printf '\n'
@@ -127,11 +127,11 @@ install_with_retry() {
       return 0
     fi
 
-    if [ $attempt -lt $max_attempts ]; then
+    if [ "$attempt" -lt "$max_attempts" ]; then
       echo "Failed, retrying in 5 seconds..."
       sleep 5
       # Try with alternative PyPI index on retry
-      if [[ " ${cmd[*]} " == *" pip install "* ]] && [ $attempt -eq 2 ]; then
+      if [[ " ${cmd[*]} " == *" pip install "* ]] && [ "$attempt" -eq 2 ]; then
         cmd+=(--index-url https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com)
         printf 'Using fallback PyPI mirror:'
         printf ' %q' "${cmd[@]}"
@@ -152,6 +152,14 @@ install_with_retry() {
 # Call this as the LAST pip operation so nothing can downgrade httpx afterwards.
 ensure_httpx() {
   install_with_retry docker exec "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache --upgrade 'httpx>=0.25.0'
+}
+
+# What this job runs on: every pip package, with the commit of the ones
+# installed from git. Never fails the job.
+print_env() {
+  echo "::group::pip freeze"
+  docker exec "$CI_CONTAINER_NAME" pip freeze || true
+  echo "::endgroup::"
 }
 
 # shellcheck source=scripts/ci/utils/git_clone_with_retry.sh
@@ -326,19 +334,19 @@ elif docker exec "$CI_CONTAINER_NAME" test -d /sgl-workspace/mori; then
     # gfx1250 additionally needs the SDK's own cmake trees on the prefix path:
     # that is what lets hsakmt-config.cmake resolve find_dependency(NUMA)
     # without patching MORI's CMakeLists. Same split as docker/rocm.Dockerfile.
-    ROCM_SYSDEPS="\${ROCM_HOME:-/opt/rocm}/lib/rocm_sysdeps"
-    if [ '${IMAGE_GFX}' = 'gfx1250' ] && [ -d "\${ROCM_SYSDEPS}" ]; then
-      export PATH="\${ROCM_HOME}/bin:\${PATH}"
-      export CMAKE_PREFIX_PATH="\${ROCM_SYSDEPS}/lib/cmake:\${ROCM_SYSDEPS}:\${ROCM_HOME}/lib/cmake:\${ROCM_HOME}\${CMAKE_PREFIX_PATH:+:\${CMAKE_PREFIX_PATH}}"
-      export CPATH="\${ROCM_SYSDEPS}/include\${CPATH:+:\${CPATH}}"
-      export LIBRARY_PATH="\${ROCM_SYSDEPS}/lib\${LIBRARY_PATH:+:\${LIBRARY_PATH}}"
-      echo "\${ROCM_SYSDEPS}/lib" > /etc/ld.so.conf.d/rocm-sysdeps.conf
+    ROCM_SYSDEPS=\"\${ROCM_HOME:-/opt/rocm}/lib/rocm_sysdeps\"
+    if [ '${IMAGE_GFX}' = 'gfx1250' ] && [ -d \"\${ROCM_SYSDEPS}\" ]; then
+      export PATH=\"\${ROCM_HOME}/bin:\${PATH}\"
+      export CMAKE_PREFIX_PATH=\"\${ROCM_SYSDEPS}/lib/cmake:\${ROCM_SYSDEPS}:\${ROCM_HOME}/lib/cmake:\${ROCM_HOME}\${CMAKE_PREFIX_PATH:+:\${CMAKE_PREFIX_PATH}}\"
+      export CPATH=\"\${ROCM_SYSDEPS}/include\${CPATH:+:\${CPATH}}\"
+      export LIBRARY_PATH=\"\${ROCM_SYSDEPS}/lib\${LIBRARY_PATH:+:\${LIBRARY_PATH}}\"
+      echo \"\${ROCM_SYSDEPS}/lib\" > /etc/ld.so.conf.d/rocm-sysdeps.conf
       ldconfig
-    elif [ '${IMAGE_STAGE_SUFFIX}' = '-rocm1000' ] && [ -d "\${ROCM_SYSDEPS}" ]; then
-      export CMAKE_PREFIX_PATH="\${ROCM_SYSDEPS}\${CMAKE_PREFIX_PATH:+:\${CMAKE_PREFIX_PATH}}"
-      export CPATH="\${ROCM_SYSDEPS}/include\${CPATH:+:\${CPATH}}"
-      export LIBRARY_PATH="\${ROCM_SYSDEPS}/lib\${LIBRARY_PATH:+:\${LIBRARY_PATH}}"
-      echo "\${ROCM_SYSDEPS}/lib" > /etc/ld.so.conf.d/rocm-sysdeps.conf
+    elif [ '${IMAGE_STAGE_SUFFIX}' = '-rocm1000' ] && [ -d \"\${ROCM_SYSDEPS}\" ]; then
+      export CMAKE_PREFIX_PATH=\"\${ROCM_SYSDEPS}\${CMAKE_PREFIX_PATH:+:\${CMAKE_PREFIX_PATH}}\"
+      export CPATH=\"\${ROCM_SYSDEPS}/include\${CPATH:+:\${CPATH}}\"
+      export LIBRARY_PATH=\"\${ROCM_SYSDEPS}/lib\${LIBRARY_PATH:+:\${LIBRARY_PATH}}\"
+      echo \"\${ROCM_SYSDEPS}/lib\" > /etc/ld.so.conf.d/rocm-sysdeps.conf
       ldconfig
     fi
     python3 setup.py develop
@@ -350,6 +358,7 @@ fi
 
 if [[ -n "${SKIP_AITER_BUILD}" ]]; then
   ensure_httpx
+  print_env
   exit 0
 fi
 
@@ -380,7 +389,7 @@ case "${IMAGE_GFX}" in
     *)       _from_line="FROM \$BASE_IMAGE_942${IMAGE_BASE_ARG_SUFFIX} AS gfx942${IMAGE_STAGE_SUFFIX}" ;;
 esac
 echo "[CI-AITER-CHECK] Using ${_from_line} from Dockerfile..."
-REPO_AITER_COMMIT=$(grep -F -A20 "${_from_line}" docker/rocm.Dockerfile \
+REPO_AITER_COMMIT=$(grep -F -A20 "${_from_line}" "$DOCKERFILE" \
                     | grep 'AITER_COMMIT_DEFAULT=' \
                     | head -n1 \
                     | sed 's/.*AITER_COMMIT_DEFAULT="\([^"]*\)".*/\1/')
@@ -521,6 +530,14 @@ PY
         "
     fi
 
+    # The editable install leaves the AITER JIT cache cold. Warm it before the
+    # scheduler's watchdog starts, using the same container and build target.
+    echo "[CI-AITER-CHECK] === AITER KERNEL WARMUP START ==="
+    docker exec -e GPU_ARCHS="${IMAGE_GFX:-$GPU_ARCH_LIST}" "$CI_CONTAINER_NAME" \
+        python3 /sglang-checkout/scripts/ci/amd/amd_ci_warmup_aiter.py \
+        || echo "[CI-AITER-CHECK] AITER warmup did not complete; continuing"
+    echo "[CI-AITER-CHECK] === AITER KERNEL WARMUP COMPLETE ==="
+
     echo "[CI-AITER-CHECK] === AITER REBUILD COMPLETE ==="
 fi
 
@@ -530,13 +547,4 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 # construct its httpx transport (see ensure_httpx definition above).
 ensure_httpx
 
-
-# # Clear pre-built AITER kernels from Docker image to avoid segfaults
-# # The Docker image may contain pre-compiled kernels incompatible with the current environment
-# echo "Clearing pre-built AITER kernels from Docker image..."
-# docker exec "$CI_CONTAINER_NAME" find /sgl-workspace/aiter/aiter/jit -name "*.so" -delete 2>/dev/null || true
-# docker exec "$CI_CONTAINER_NAME" ls -la /sgl-workspace/aiter/aiter/jit/ 2>/dev/null || echo "jit dir empty or not found"
-
-# # Pre-build AITER kernels to avoid timeout during tests
-# echo "Warming up AITER JIT kernels..."
-# docker exec -e SGLANG_USE_AITER=1 "$CI_CONTAINER_NAME" python3 /sglang-checkout/scripts/ci/amd/amd_ci_warmup_aiter.py || echo "AITER warmup completed (some kernels may not be available)"
+print_env

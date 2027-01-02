@@ -14,6 +14,7 @@ from diffusers.models.autoencoders.vae import (
 from diffusers.models.embeddings import PixArtAlphaCombinedTimestepSizeEmbeddings
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.ltx_video import LTXVideoVAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -31,6 +32,48 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     ParallelTiledVAE,
     can_install_spatial_shard_parallel_decode,
     should_run_spatial_shard_parallel_decode,
+)
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if current_platform.is_cuda():
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_conv_bias_epilogue,
+            can_use_pixel_norm_silu,
+            conv_bias_epilogue,
+            pixel_norm_silu,
+        )
+    except ImportError:  # pragma: no cover
+        conv_bias_epilogue = None
+        can_use_conv_bias_epilogue = None
+        pixel_norm_silu = None
+        can_use_pixel_norm_silu = None
+else:
+    conv_bias_epilogue = None
+    can_use_conv_bias_epilogue = None
+    pixel_norm_silu = None
+    can_use_pixel_norm_silu = None
+
+if current_platform.is_cuda() or current_platform.is_npu():
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_ltx2_pixel_norm_adaln_silu,
+            ltx2_pixel_norm_adaln_silu,
+        )
+    except ImportError:  # pragma: no cover
+        can_use_ltx2_pixel_norm_adaln_silu = None
+        ltx2_pixel_norm_adaln_silu = None
+else:
+    can_use_ltx2_pixel_norm_adaln_silu = None
+    ltx2_pixel_norm_adaln_silu = None
+
+logger = init_logger(__name__)
+
+# Bit-exact by construction; the gate only catches a platform whose aten
+# dispatch differs from the one the kernel replays.
+_NORM_SILU_FUSION = BitExactFusionGate(
+    "LTX video VAE pixel norm + SiLU", per_signature=True
 )
 
 
@@ -85,6 +128,19 @@ class PerChannelRMSNorm(nn.Module):
         # Normalize by the root-mean-square (RMS).
         rms = torch.sqrt(mean_sq + self.eps)
         return x / rms
+
+
+def _norm_chain_conv_dtype(x: torch.Tensor) -> Optional[torch.dtype]:
+    """Dtype a conv reads ``silu(norm(x))`` in when the norm chain runs in fp32.
+
+    Under autocast ``pow`` promotes ``x`` to fp32 and the conv casts the fp32
+    activation to the autocast dtype. Without autocast only an fp32 ``x`` keeps
+    the chain in fp32.
+    """
+    if torch.is_autocast_enabled(x.device.type):
+        dtype = torch.get_autocast_dtype(x.device.type)
+        return dtype if dtype in (torch.bfloat16, torch.float16) else None
+    return torch.float32 if x.dtype == torch.float32 else None
 
 
 # Like LTXCausalConv3d, but whether causal inference is performed can be specified at runtime
@@ -160,17 +216,174 @@ class LTX2VideoCausalConv3d(nn.Module):
             )
         return out
 
+    def _norm_silu_temporal_pad(
+        self,
+        hidden_states: torch.Tensor,
+        norm: nn.Module,
+        causal: bool,
+        conv_cache: Optional[dict],
+        cache_key: Optional[str],
+    ) -> Optional[torch.Tensor]:
+        """``silu(norm(hidden_states))`` written straight into this conv's
+        temporally padded channels_last_3d input, in the dtype the conv reads.
+
+        Bit-identical to the eager norm -> SiLU -> pad -> autocast cast chain:
+        the fp32 activation is rounded once either way. ``None`` when the fused
+        kernel does not apply.
+        """
+        if (
+            pixel_norm_silu is None
+            or type(norm) is not PerChannelRMSNorm
+            or norm.channel_dim != 1
+            or not hidden_states.is_cuda
+        ):
+            return None
+        out_dtype = _norm_chain_conv_dtype(hidden_states)
+        sig = (
+            hidden_states.dtype,
+            out_dtype,
+            hidden_states.is_contiguous(memory_format=torch.channels_last_3d),
+        )
+        if out_dtype is None or not _NORM_SILU_FUSION.can_attempt(sig):
+            return None
+
+        time_kernel_size = self.kernel_size[0]
+        if causal:
+            left, right = time_kernel_size - 1, 0
+        else:
+            left = right = (time_kernel_size - 1) // 2
+        use_cache = (
+            causal and conv_cache is not None and cache_key is not None and left > 0
+        )
+        b, c, t, h, w = hidden_states.shape
+        padded = torch.empty(
+            (b, c, t + left + right, h, w),
+            dtype=out_dtype,
+            device=hidden_states.device,
+            memory_format=torch.channels_last_3d,
+        )
+        body = padded[:, :, left : left + t]
+        if not can_use_pixel_norm_silu(hidden_states, norm.eps, body):
+            return None
+        try:
+            pixel_norm_silu(hidden_states, norm.eps, body)
+        except Exception as exc:
+            _NORM_SILU_FUSION.on_exception(exc, logger=logger)
+            return None
+        if not _NORM_SILU_FUSION.is_verified(sig):
+            reference = F.silu(norm(hidden_states)).to(out_dtype)
+            accepted = _NORM_SILU_FUSION.accept_or_fallback(
+                body, reference, sig=sig, logger=logger
+            )
+            if accepted is not body:
+                return None
+
+        if left:
+            prev = conv_cache.get(cache_key) if use_cache else None
+            padded[:, :, :left].copy_(body[:, :, :1] if prev is None else prev)
+        if right:
+            padded[:, :, left + t :].copy_(body[:, :, -1:])
+        if use_cache:
+            conv_cache[cache_key] = padded[:, :, -left:].detach().clone()
+        return padded
+
+    def _conv_bias_residual(
+        self,
+        hidden_states: torch.Tensor,
+        use_channels_last_pad: bool,
+        residual: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """``conv(hidden_states) [+ residual]`` on the temporally padded input.
+
+        cuDNN does not fuse the bias: aten adds it with a broadcast ``add_``
+        that is not vectorised on channels_last_3d outputs. Run the conv without
+        bias and apply bias (and residual) in one pass with aten's arithmetic.
+        """
+        conv = self.conv
+        if type(conv) is not nn.Conv3d:
+            out = conv(hidden_states)
+            return out if residual is None else out + residual
+
+        reflect = (
+            use_channels_last_pad
+            and hidden_states.is_cuda
+            and conv.padding_mode == "reflect"
+        )
+        if reflect:
+            # reflection_pad3d converts NCDHW inputs to contiguous storage, even
+            # when cuDNN will immediately convert them back to channels-last.
+            # In NDHWC order, reflect H/W and leave C unpadded to keep that layout.
+            _, height_pad, width_pad = conv.padding
+            hidden_states = F.pad(
+                hidden_states.permute(0, 2, 3, 4, 1),
+                (0, 0, width_pad, width_pad, height_pad, height_pad),
+                mode="reflect",
+            ).permute(0, 4, 1, 2, 3)
+
+        def run(bias: Optional[torch.Tensor]) -> torch.Tensor:
+            if reflect:
+                return F.conv3d(
+                    hidden_states,
+                    conv.weight,
+                    bias,
+                    conv.stride,
+                    0,
+                    conv.dilation,
+                    conv.groups,
+                )
+            return conv._conv_forward(hidden_states, conv.weight, bias)
+
+        bias = conv.bias
+        if (
+            conv_bias_epilogue is None
+            or bias is None
+            or not hidden_states.is_cuda
+            or not torch.backends.cudnn.enabled
+            or torch.compiler.is_compiling()
+        ):
+            out = run(bias)
+            return out if residual is None else out + residual
+
+        # The conv output is a temporary this call owns: finish it in place,
+        # like aten's bias ``add_``, instead of holding a second full output.
+        out = run(None)
+        if residual is not None and can_use_conv_bias_epilogue(out, bias, residual):
+            return conv_bias_epilogue(out, bias, residual, inplace=True)
+        if can_use_conv_bias_epilogue(out, bias):
+            out = conv_bias_epilogue(out, bias, inplace=True)
+        else:
+            # Same ops aten runs inside conv3d: bias cast to the activation
+            # dtype (autocast), fp32 add, one rounding.
+            out = out.add_(bias.to(out.dtype).view(1, -1, 1, 1, 1))
+        return out if residual is None else out + residual
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         causal: bool = True,
         conv_cache: Optional[dict] = None,
         cache_key: Optional[str] = None,
+        *,
+        norm: Optional[nn.Module] = None,
+        residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``norm``: the conv input is ``silu(norm(hidden_states))``.
+        ``residual``: added to the conv output."""
         time_kernel_size = self.kernel_size[0]
         use_channels_last_pad = (
             hidden_states.dim() == 5 and self._weight_is_channels_last_3d()
         )
+
+        if norm is not None:
+            if use_channels_last_pad and type(self.conv) is nn.Conv3d:
+                padded = self._norm_silu_temporal_pad(
+                    hidden_states, norm, causal, conv_cache, cache_key
+                )
+                if padded is not None:
+                    return self._conv_bias_residual(
+                        padded, use_channels_last_pad, residual
+                    )
+            hidden_states = F.silu(norm(hidden_states))
 
         if causal:
             left, right = time_kernel_size - 1, 0
@@ -233,33 +446,7 @@ class LTX2VideoCausalConv3d(nn.Module):
                     )
                 hidden_states = torch.concatenate(parts, dim=2)
 
-        if (
-            use_channels_last_pad
-            and hidden_states.is_cuda
-            and type(self.conv) is nn.Conv3d
-            and self.conv.padding_mode == "reflect"
-        ):
-            # reflection_pad3d converts NCDHW inputs to contiguous storage, even
-            # when cuDNN will immediately convert them back to channels-last.
-            # In NDHWC order, reflect H/W and leave C unpadded to keep that layout.
-            _, height_pad, width_pad = self.conv.padding
-            hidden_states = F.pad(
-                hidden_states.permute(0, 2, 3, 4, 1),
-                (0, 0, width_pad, width_pad, height_pad, height_pad),
-                mode="reflect",
-            ).permute(0, 4, 1, 2, 3)
-            return F.conv3d(
-                hidden_states,
-                self.conv.weight,
-                self.conv.bias,
-                self.conv.stride,
-                0,
-                self.conv.dilation,
-                self.conv.groups,
-            )
-
-        hidden_states = self.conv(hidden_states)
-        return hidden_states
+        return self._conv_bias_residual(hidden_states, use_channels_last_pad, residual)
 
 
 def _make_spatial_parallel_conv3d(conv: nn.Conv3d) -> SpatialParallelConv3d:
@@ -379,23 +566,49 @@ class LTX2VideoResnetBlock3d(nn.Module):
         cache_key: Optional[str] = None,
     ) -> torch.Tensor:
         hidden_states = inputs
+        # Without timestep conditioning each conv reads ``silu(norm(x))``
+        # directly, so the conv can take the pair as a fused prologue.
+        norm_in_conv = (
+            pixel_norm_silu is not None
+            and self.scale_shift_table is None
+            and type(self.nonlinearity) is nn.SiLU
+            and (self.dropout.p == 0.0 or not self.training)
+        )
 
-        hidden_states = self.norm1(hidden_states)
-
-        if self.scale_shift_table is not None:
-            temb = (
-                temb.unflatten(1, (4, -1))
-                + self.scale_shift_table[None, ..., None, None, None]
+        shift_1 = scale_1 = shift_2 = scale_2 = None
+        use_triton_norm = False
+        if not norm_in_conv:
+            gate = getattr(self, "_sgl_gate", None)
+            use_triton_norm = (
+                ltx2_pixel_norm_adaln_silu is not None
+                and gate is not None
+                and gate.enabled
+                and (self.dropout.p == 0.0 or not self.training)
             )
-            shift_1, scale_1, shift_2, scale_2 = temb.unbind(dim=1)
-            hidden_states = hidden_states * (1 + scale_1) + shift_1
+            if self.scale_shift_table is not None:
+                temb = (
+                    temb.unflatten(1, (4, -1))
+                    + self.scale_shift_table[None, ..., None, None, None]
+                )
+                shift_1, scale_1, shift_2, scale_2 = temb.unbind(dim=1)
 
-        hidden_states = self.nonlinearity(hidden_states)
+            if use_triton_norm and can_use_ltx2_pixel_norm_adaln_silu(
+                hidden_states, scale_1
+            ):
+                hidden_states = ltx2_pixel_norm_adaln_silu(
+                    hidden_states, self.norm1.eps, scale_1, shift_1
+                )
+            else:
+                hidden_states = self.norm1(hidden_states)
+                if scale_1 is not None:
+                    hidden_states = hidden_states * (1 + scale_1) + shift_1
+                hidden_states = self.nonlinearity(hidden_states)
         hidden_states = self.conv1(
             hidden_states,
             causal=causal,
             conv_cache=conv_cache,
             cache_key=None if cache_key is None else f"{cache_key}.conv1",
+            norm=self.norm1 if norm_in_conv else None,
         )
 
         if self.per_channel_scale1 is not None:
@@ -411,18 +624,37 @@ class LTX2VideoResnetBlock3d(nn.Module):
                 + (spatial_noise * self.per_channel_scale1)[None, :, None, ...]
             )
 
-        hidden_states = self.norm2(hidden_states)
+        if not norm_in_conv:
+            if use_triton_norm and can_use_ltx2_pixel_norm_adaln_silu(
+                hidden_states, scale_2
+            ):
+                hidden_states = ltx2_pixel_norm_adaln_silu(
+                    hidden_states, self.norm2.eps, scale_2, shift_2
+                )
+            else:
+                hidden_states = self.norm2(hidden_states)
 
-        if self.scale_shift_table is not None:
-            hidden_states = hidden_states * (1 + scale_2) + shift_2
+                if self.scale_shift_table is not None:
+                    hidden_states = hidden_states * (1 + scale_2) + shift_2
 
-        hidden_states = self.nonlinearity(hidden_states)
-        hidden_states = self.dropout(hidden_states)
+                hidden_states = self.nonlinearity(hidden_states)
+                hidden_states = self.dropout(hidden_states)
+
+        if self.norm3 is not None:
+            inputs = self.norm3(inputs.movedim(1, -1)).movedim(-1, 1)
+
+        if self.conv_shortcut is not None:
+            inputs = self.conv_shortcut(inputs)
+
+        # conv2 folds its bias and the residual add into one pass, unless noise
+        # is injected in between.
         hidden_states = self.conv2(
             hidden_states,
             causal=causal,
             conv_cache=conv_cache,
             cache_key=None if cache_key is None else f"{cache_key}.conv2",
+            norm=self.norm2 if norm_in_conv else None,
+            residual=inputs if self.per_channel_scale2 is None else None,
         )
 
         if self.per_channel_scale2 is not None:
@@ -437,14 +669,8 @@ class LTX2VideoResnetBlock3d(nn.Module):
                 hidden_states
                 + (spatial_noise * self.per_channel_scale2)[None, :, None, ...]
             )
+            hidden_states = hidden_states + inputs
 
-        if self.norm3 is not None:
-            inputs = self.norm3(inputs.movedim(1, -1)).movedim(-1, 1)
-
-        if self.conv_shortcut is not None:
-            inputs = self.conv_shortcut(inputs)
-
-        hidden_states = hidden_states + inputs
         return hidden_states
 
 
@@ -551,28 +777,10 @@ class LTXVideoUpsampler3d(nn.Module):
             else:
                 conv_cache[f"{cache_key}.trim_applied"] = True
 
-        if self.residual:
-            residual = hidden_states.reshape(
-                batch_size,
-                -1,
-                self.stride[0],
-                self.stride[1],
-                self.stride[2],
-                num_frames,
-                height,
-                width,
-            )
-            residual = (
-                residual.permute(0, 1, 5, 2, 6, 3, 7, 4)
-                .flatten(6, 7)
-                .flatten(4, 5)
-                .flatten(2, 3)
-            )
-            repeats = (
-                self.stride[0] * self.stride[1] * self.stride[2]
-            ) // self.upscale_factor
-            residual = residual.repeat(1, repeats, 1, 1, 1)
-            residual = residual[:, :, trim_start:]
+        # Defer materializing the upsampled residual until after self.conv so the
+        # 8x-expanded residual does not coexist with conv intermediates and cuDNN
+        # workspaces at peak memory.
+        residual_input = hidden_states if self.residual else None
 
         hidden_states = self.conv(
             hidden_states, causal=causal, conv_cache=conv_cache, cache_key=cache_key
@@ -595,8 +803,39 @@ class LTXVideoUpsampler3d(nn.Module):
         )
         hidden_states = hidden_states[:, :, trim_start:]
 
-        if self.residual:
-            hidden_states = hidden_states + residual
+        if residual_input is not None:
+            residual = residual_input.reshape(
+                batch_size,
+                -1,
+                self.stride[0],
+                self.stride[1],
+                self.stride[2],
+                num_frames,
+                height,
+                width,
+            )
+            residual = (
+                residual.permute(0, 1, 5, 2, 6, 3, 7, 4)
+                .flatten(6, 7)
+                .flatten(4, 5)
+                .flatten(2, 3)
+            )
+            repeats = (
+                self.stride[0] * self.stride[1] * self.stride[2]
+            ) // self.upscale_factor
+            residual = residual.repeat(1, repeats, 1, 1, 1)
+            residual = residual[:, :, trim_start:]
+            is_dense = hidden_states.is_contiguous() or hidden_states.is_contiguous(
+                memory_format=torch.channels_last_3d
+            )
+            if (
+                not torch.is_grad_enabled()
+                and is_dense
+                and hidden_states.dtype == residual.dtype
+            ):
+                hidden_states = hidden_states.add_(residual)
+            else:
+                hidden_states = hidden_states + residual
 
         return hidden_states
 
@@ -637,8 +876,6 @@ class LTX2VideoDownBlock3D(nn.Module):
         is_causal (`bool`, defaults to `True`):
             Whether this layer behaves causally (future frames depend only on past frames) or not.
     """
-
-    _supports_gradient_checkpointing = True
 
     def __init__(
         self,
@@ -712,8 +949,6 @@ class LTX2VideoDownBlock3D(nn.Module):
                     )
                 )
 
-        self.gradient_checkpointing = False
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -724,12 +959,7 @@ class LTX2VideoDownBlock3D(nn.Module):
         r"""Forward method of the `LTXDownBlock3D` class."""
 
         for i, resnet in enumerate(self.resnets):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                hidden_states = self._gradient_checkpointing_func(
-                    resnet, hidden_states, temb, generator, causal
-                )
-            else:
-                hidden_states = resnet(hidden_states, temb, generator, causal=causal)
+            hidden_states = resnet(hidden_states, temb, generator, causal=causal)
 
         if self.downsamplers is not None:
             for downsampler in self.downsamplers:
@@ -758,8 +988,6 @@ class LTX2VideoMidBlock3d(nn.Module):
         is_causal (`bool`, defaults to `True`):
             Whether this layer behaves causally (future frames depend only on past frames) or not.
     """
-
-    _supports_gradient_checkpointing = True
 
     def __init__(
         self,
@@ -796,8 +1024,6 @@ class LTX2VideoMidBlock3d(nn.Module):
             )
         self.resnets = nn.ModuleList(resnets)
 
-        self.gradient_checkpointing = False
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -820,19 +1046,14 @@ class LTX2VideoMidBlock3d(nn.Module):
             temb = temb.view(hidden_states.size(0), -1, 1, 1, 1)
 
         for i, resnet in enumerate(self.resnets):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                hidden_states = self._gradient_checkpointing_func(
-                    resnet, hidden_states, temb, generator, causal
-                )
-            else:
-                hidden_states = resnet(
-                    hidden_states,
-                    temb,
-                    generator,
-                    causal=causal,
-                    conv_cache=conv_cache,
-                    cache_key=None if cache_key is None else f"{cache_key}.resnets.{i}",
-                )
+            hidden_states = resnet(
+                hidden_states,
+                temb,
+                generator,
+                causal=causal,
+                conv_cache=conv_cache,
+                cache_key=None if cache_key is None else f"{cache_key}.resnets.{i}",
+            )
 
         return hidden_states
 
@@ -929,8 +1150,6 @@ class LTX2VideoUpBlock3d(nn.Module):
             Whether this layer behaves causally (future frames depend only on past frames) or not.
     """
 
-    _supports_gradient_checkpointing = True
-
     def __init__(
         self,
         in_channels: int,
@@ -1000,8 +1219,6 @@ class LTX2VideoUpBlock3d(nn.Module):
             )
         self.resnets = nn.ModuleList(resnets)
 
-        self.gradient_checkpointing = False
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1043,19 +1260,14 @@ class LTX2VideoUpBlock3d(nn.Module):
                 )
 
         for i, resnet in enumerate(self.resnets):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                hidden_states = self._gradient_checkpointing_func(
-                    resnet, hidden_states, temb, generator, causal
-                )
-            else:
-                hidden_states = resnet(
-                    hidden_states,
-                    temb,
-                    generator,
-                    causal=causal,
-                    conv_cache=conv_cache,
-                    cache_key=None if cache_key is None else f"{cache_key}.resnets.{i}",
-                )
+            hidden_states = resnet(
+                hidden_states,
+                temb,
+                generator,
+                causal=causal,
+                conv_cache=conv_cache,
+                cache_key=None if cache_key is None else f"{cache_key}.resnets.{i}",
+            )
 
         return hidden_states
 
@@ -1176,8 +1388,6 @@ class LTX2VideoEncoder3d(nn.Module):
             spatial_padding_mode=spatial_padding_mode,
         )
 
-        self.gradient_checkpointing = False
-
     def forward(
         self, hidden_states: torch.Tensor, causal: Optional[bool] = None
     ) -> torch.Tensor:
@@ -1206,20 +1416,10 @@ class LTX2VideoEncoder3d(nn.Module):
         hidden_states = hidden_states.permute(0, 1, 3, 7, 5, 2, 4, 6).flatten(1, 4)
         hidden_states = self.conv_in(hidden_states, causal=causal)
 
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for down_block in self.down_blocks:
-                hidden_states = self._gradient_checkpointing_func(
-                    down_block, hidden_states, None, None, causal
-                )
+        for down_block in self.down_blocks:
+            hidden_states = down_block(hidden_states, causal=causal)
 
-            hidden_states = self._gradient_checkpointing_func(
-                self.mid_block, hidden_states, None, None, causal
-            )
-        else:
-            for down_block in self.down_blocks:
-                hidden_states = down_block(hidden_states, causal=causal)
-
-            hidden_states = self.mid_block(hidden_states, causal=causal)
+        hidden_states = self.mid_block(hidden_states, causal=causal)
 
         hidden_states = self.norm_out(hidden_states)
         hidden_states = self.conv_act(hidden_states)
@@ -1233,6 +1433,51 @@ class LTX2VideoEncoder3d(nn.Module):
 
 
 # Like LTX 1.0 LTXVideoDecoder3d, but has only 3 symmetric up blocks which are causal and residual with upsample_factor 2
+def _apply_decoder_norm_out(
+    hidden_states: torch.Tensor,
+    norm_out: nn.Module,
+    conv_act: nn.Module,
+    time_embedder: Optional[nn.Module],
+    scale_shift_table: Optional[nn.Parameter],
+    temb: Optional[torch.Tensor],
+    gate: Optional[object],
+) -> torch.Tensor:
+    shift = scale = None
+    if time_embedder is not None:
+        # Under autocast, eager norm_out promotes hidden_states to fp32 before
+        # time_embedder runs; pass the matching hidden_dtype once for both paths.
+        embed_dtype = (
+            torch.float32
+            if torch.is_autocast_enabled(hidden_states.device.type)
+            else hidden_states.dtype
+        )
+        temb_out = time_embedder(
+            timestep=temb.flatten(),
+            resolution=None,
+            aspect_ratio=None,
+            batch_size=hidden_states.size(0),
+            hidden_dtype=embed_dtype,
+        )
+        temb_out = temb_out.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(
+            1, (2, -1)
+        )
+        temb_out = temb_out + scale_shift_table[None, ..., None, None, None]
+        shift, scale = temb_out.unbind(dim=1)
+
+    if (
+        ltx2_pixel_norm_adaln_silu is not None
+        and gate is not None
+        and gate.enabled
+        and can_use_ltx2_pixel_norm_adaln_silu(hidden_states, scale)
+    ):
+        return ltx2_pixel_norm_adaln_silu(hidden_states, norm_out.eps, scale, shift)
+
+    hidden_states = norm_out(hidden_states)
+    if scale is not None:
+        hidden_states = hidden_states * (1 + scale) + shift
+    return conv_act(hidden_states)
+
+
 class LTX2VideoDecoder3d(nn.Module):
     r"""
     The `LTXVideoDecoder3d` layer of a variational autoencoder that decodes its latent representation into an output
@@ -1365,8 +1610,6 @@ class LTX2VideoDecoder3d(nn.Module):
                 torch.randn(2, output_channel) / output_channel**0.5
             )
 
-        self.gradient_checkpointing = False
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1387,54 +1630,44 @@ class LTX2VideoDecoder3d(nn.Module):
         if self.timestep_scale_multiplier is not None:
             temb = temb * self.timestep_scale_multiplier
 
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            hidden_states = self._gradient_checkpointing_func(
-                self.mid_block, hidden_states, temb, None, causal
-            )
+        hidden_states = self.mid_block(
+            hidden_states,
+            temb,
+            causal=causal,
+            conv_cache=conv_cache,
+            cache_key=_ck("mid_block"),
+        )
 
-            for up_block in self.up_blocks:
-                hidden_states = self._gradient_checkpointing_func(
-                    up_block, hidden_states, temb, None, causal
-                )
-        else:
-            hidden_states = self.mid_block(
+        for i, up_block in enumerate(self.up_blocks):
+            hidden_states = up_block(
                 hidden_states,
                 temb,
                 causal=causal,
                 conv_cache=conv_cache,
-                cache_key=_ck("mid_block"),
+                cache_key=_ck(f"up_blocks.{i}"),
             )
 
-            for i, up_block in enumerate(self.up_blocks):
-                hidden_states = up_block(
-                    hidden_states,
-                    temb,
-                    causal=causal,
-                    conv_cache=conv_cache,
-                    cache_key=_ck(f"up_blocks.{i}"),
-                )
-
-        hidden_states = self.norm_out(hidden_states)
-
-        if self.time_embedder is not None:
-            temb = self.time_embedder(
-                timestep=temb.flatten(),
-                resolution=None,
-                aspect_ratio=None,
-                batch_size=hidden_states.size(0),
-                hidden_dtype=hidden_states.dtype,
+        norm_in_conv = (
+            pixel_norm_silu is not None
+            and self.time_embedder is None
+            and type(self.conv_act) is nn.SiLU
+        )
+        if not norm_in_conv:
+            hidden_states = _apply_decoder_norm_out(
+                hidden_states,
+                self.norm_out,
+                self.conv_act,
+                self.time_embedder,
+                self.scale_shift_table,
+                temb,
+                getattr(self, "_sgl_gate", None),
             )
-            temb = temb.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(1, (2, -1))
-            temb = temb + self.scale_shift_table[None, ..., None, None, None]
-            shift, scale = temb.unbind(dim=1)
-            hidden_states = hidden_states * (1 + scale) + shift
-
-        hidden_states = self.conv_act(hidden_states)
         hidden_states = self.conv_out(
             hidden_states,
             causal=causal,
             conv_cache=conv_cache,
             cache_key=_ck("conv_out"),
+            norm=self.norm_out if norm_in_conv else None,
         )
 
         p = self.patch_size
@@ -1607,23 +1840,26 @@ class LTX23VideoDecoder3d(nn.Module):
             else:
                 hidden_states = up_block(hidden_states, causal=causal)
 
-        hidden_states = self.norm_out(hidden_states)
-
-        if self.time_embedder is not None and temb is not None:
-            temb = self.time_embedder(
-                timestep=temb.flatten(),
-                resolution=None,
-                aspect_ratio=None,
-                batch_size=hidden_states.size(0),
-                hidden_dtype=hidden_states.dtype,
+        norm_in_conv = (
+            pixel_norm_silu is not None
+            and (self.time_embedder is None or temb is None)
+            and type(self.conv_act) is nn.SiLU
+        )
+        if not norm_in_conv:
+            hidden_states = _apply_decoder_norm_out(
+                hidden_states,
+                self.norm_out,
+                self.conv_act,
+                self.time_embedder if temb is not None else None,
+                self.scale_shift_table,
+                temb,
+                getattr(self, "_sgl_gate", None),
             )
-            temb = temb.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(1, (2, -1))
-            temb = temb + self.scale_shift_table[None, ..., None, None, None]
-            shift, scale = temb.unbind(dim=1)
-            hidden_states = hidden_states * (1 + scale) + shift
-
-        hidden_states = self.conv_act(hidden_states)
-        hidden_states = self.conv_out(hidden_states, causal=causal)
+        hidden_states = self.conv_out(
+            hidden_states,
+            causal=causal,
+            norm=self.norm_out if norm_in_conv else None,
+        )
 
         p = self.patch_size
         p_t = self.patch_size_t
@@ -1648,7 +1884,6 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
     for all models (such as downloading or saving).
     """
 
-    _supports_gradient_checkpointing = False
     supports_decode_on_frames = True
 
     def __init__(self, config: LTXVideoVAEConfig):
@@ -1869,7 +2104,7 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
 
         batch_size, num_channels, num_frames, height, width = x.shape
 
-        if self.use_framewise_decoding and num_frames > self.tile_sample_min_num_frames:
+        if self.use_framewise_encoding and num_frames > self.tile_sample_min_num_frames:
             return self._temporal_tiled_encode(x, causal=causal)
 
         if self.use_tiling and (
@@ -2011,10 +2246,18 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
         """
         if self.use_slicing and z.shape[0] > 1:
             if temb is not None:
-                decoded_slices = [
-                    self._decode(z_slice, t_slice, causal=causal).sample
-                    for z_slice, t_slice in (z.split(1), temb.split(1))
-                ]
+                if temb.ndim == 0 or temb.shape[0] == 1:
+                    decoded_slices = [
+                        self._decode(z_slice, temb, causal=causal).sample
+                        for z_slice in z.split(1)
+                    ]
+                else:
+                    decoded_slices = [
+                        self._decode(z_slice, t_slice, causal=causal).sample
+                        for z_slice, t_slice in zip(
+                            z.split(1), temb.split(1), strict=True
+                        )
+                    ]
             else:
                 decoded_slices = [
                     self._decode(z_slice, causal=causal).sample

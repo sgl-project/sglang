@@ -536,6 +536,8 @@ def test_deterministic(args):
                 responses = full_responses[prompt_idx]
 
                 if len(responses) < 2:
+                    print("  ✗ Need at least two responses to compare logprobs")
+                    logprob_results.append(0)
                     continue
 
                 # Compare all responses against the first one
@@ -547,7 +549,10 @@ def test_deterministic(args):
                     ref_logprobs = reference["meta_info"]["output_token_logprobs"]
                     resp_logprobs = resp["meta_info"]["output_token_logprobs"]
 
-                    match, msg = compare_logprobs(ref_logprobs, resp_logprobs)
+                    if not ref_logprobs or not resp_logprobs:
+                        match, msg = False, "Missing output logprobs"
+                    else:
+                        match, msg = compare_logprobs(ref_logprobs, resp_logprobs)
 
                     if not match:
                         print(f"  ✗ Sample {j + 1}: {msg}")
@@ -569,6 +574,8 @@ def test_deterministic(args):
             else:
                 print("✗✗✗ Some logprobs differ across batch sizes! ✗✗✗")
 
+            results.extend(logprob_results)
+
         return results
 
     elif args.test_mode == "radix_cache":
@@ -581,12 +588,12 @@ def test_deterministic(args):
         )
 
         # We noticed that we cannot call flush cache before any request, otherwise it will hang.
-        warmup_response = send_single(
+        send_single(
             args, input_ids=[1] * 64, max_new_tokens=65, return_full_response=True
         )
 
         # Flush cache first to make sure there is no cache hit from previous tests
-        flush_response = requests.post(f"http://{args.host}:{args.port}/flush_cache")
+        requests.post(f"http://{args.host}:{args.port}/flush_cache")
 
         prefix_len = 100
         print(f"Step 1: Generating random {prefix_len} token IDs...")
@@ -638,12 +645,22 @@ def test_deterministic(args):
         cached_logprob = cached_token_data[0]
         cached_token_id = cached_token_data[1]
 
+        # Without a hit here, both sides of the comparison take the same path.
+        cached_prefix_len = cached_response["meta_info"]["cached_tokens"]
+        if cached_prefix_len == 0:
+            print(
+                "✗✗✗ TEST INCONCLUSIVE - request 2 did not hit the radix cache "
+                "(cached_tokens=0) ✗✗✗"
+            )
+            return [0]
+        print(f"  Cache hit: {cached_prefix_len}/{len(prefix_token_ids)} tokens reused")
+
         print(f"✓ Generated with cache:")
         print(f"  Token ID: {cached_token_id}")
         print(f"  Logprob:  {cached_logprob:.10f}")
 
         print(f"\nStep 4: Flushing cache...")
-        flush_response = requests.post(f"http://{args.host}:{args.port}/flush_cache")
+        requests.post(f"http://{args.host}:{args.port}/flush_cache")
 
         print(
             f"\nStep 5: Generating without cache (same 164 tokens prefill, no cache)..."
@@ -661,6 +678,15 @@ def test_deterministic(args):
         uncached_token_data = uncached_logprobs[0]
         uncached_logprob = uncached_token_data[0]
         uncached_token_id = uncached_token_data[1]
+
+        # If the flush did not take, this reuses the same KV as request 2.
+        uncached_prefix_len = uncached_response["meta_info"]["cached_tokens"]
+        if uncached_prefix_len != 0:
+            print(
+                f"✗✗✗ TEST INCONCLUSIVE - request 3 reused {uncached_prefix_len} "
+                "tokens, the flush did not take ✗✗✗"
+            )
+            return [0]
 
         print(f"✓ Generated without cache:")
         print(f"  Token ID: {uncached_token_id}")

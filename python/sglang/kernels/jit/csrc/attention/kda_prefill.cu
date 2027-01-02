@@ -33,9 +33,9 @@
 //
 // Build (torch cpp_extension JIT):
 //   -O3 -std=c++20 -gencode arch=compute_{100a,103a},code=sm_{100a,103a}
-//   (the device's arch) -use_fast_math -lineinfo, link -lcuda
-//   (cuTensorMapEncodeTiled). Only the tcgen05 cta_group::1 subset that sm_100a
-//   and sm_103a share is used, so both B200 and B300 run it.
+//   (the device's arch) -use_fast_math -lineinfo. Only the tcgen05
+//   cta_group::1 subset that sm_100a and sm_103a share is used, so both B200
+//   and B300 run it.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -527,7 +527,7 @@ struct K1Smem {
       bf16 upT_l[2 * K][56];
     } f;
   } sp;
-  uint64_t mb_f;
+  uint64_t mb_f, mb_tma;  // mma commits; pTt TMA
   uint32_t s_taddr;
 };
 struct ChainSmem {
@@ -539,8 +539,9 @@ struct ChainSmem {
   // u0 chunk tile via TMA riding mb_tma (measured: this stage was memory-
   // latency-bound on u0's 16 fp32 LDGs — a 100MB L2-spilling stream)
   __align__(1024) float sU0[2][BT][K];
+  // mb_tma[buf]: chunk TMA into buffer buf (one each, so no waiter falls two phases behind)
   // mb_pre/mb_preC: prefix L/c TMA; mb_cmL/mb_cmC: prefix mma-batch commits
-  uint64_t mb_tma, mb_p1, mb_p2, mb_o, mb_pre, mb_preC, mb_cmL, mb_cmC;
+  uint64_t mb_tma[2], mb_p1, mb_p2, mb_o, mb_pre, mb_preC, mb_cmL, mb_cmC;
   uint32_t s_taddr;
 };
 
@@ -667,6 +668,7 @@ __device__ static void k1_body(
   auto& qw = sp.a.qw;
   auto& kz = sp.a.kz;
   auto& mb_f = S.mb_f;
+  auto& mb_tma = S.mb_tma;
   auto& s_taddr = S.s_taddr;
   // RAW: the row reciprocal norms park in sU's dead pad columns (the rhs
   // owns [0, 2K); 2K..2K+3 is the row-stride pad, written by nothing) — live
@@ -674,7 +676,10 @@ __device__ static void k1_body(
   auto rn2 = [&](int i) -> float2& { return *reinterpret_cast<float2*>(&sU[i][2 * K]); };
   if (pieceL) {  // fused-tail tmem/mbar once (re-init of a live mbar is
     // UB; re-alloc after relinquish faults)
-    if (tid == 0) ptx::mbar_init(&mb_f, 1);
+    if (tid == 0) {
+      ptx::mbar_init(&mb_f, 1);
+      ptx::mbar_init(&mb_tma, 1);
+    }
     if (warp == 0) ptx::tcgen05_alloc(ptx::to_shared(&s_taddr), 512);
   }
   int mbph = 0;       // mb_f phase counter (one wait per committed batch)
@@ -1129,13 +1134,13 @@ __device__ static void k1_body(
     // [tok][kc] global IS the W mma's MN-major B image (probe-verified: SWZ128
     // box == the swz128b staging bytes; 2 boxes = the 2 MN atoms at LBO
     // 8192). Bytes are the former in-smem pack's sign-flipped, so the
-    // product lands -W; the L drain folds the sign exactly. The mb_f
+    // product lands -W; the L drain folds the sign exactly. The mb_tma
     // phase is waited by ALL threads before the W mma.
     if (tid == 0) {
       ptx::fence_async_global();  // P sts -> async proxy (TMA)
-      ptx::mbar_arrive_expect_tx(&mb_f, uint32_t(sizeof(sp.b.pTt)));
-      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[0][0]), ptm, 0, (c * H + h) * BT, &mb_f);
-      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[64][0]), ptm, 64, (c * H + h) * BT, &mb_f);
+      ptx::mbar_arrive_expect_tx(&mb_tma, uint32_t(sizeof(sp.b.pTt)));
+      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[0][0]), ptm, 0, (c * H + h) * BT, &mb_tma);
+      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[64][0]), ptm, 64, (c * H + h) * BT, &mb_tma);
     }
     const size_t cbase = ((size_t)c * H + h) * BT * K;
 #pragma unroll
@@ -1166,10 +1171,9 @@ __device__ static void k1_body(
     const uint32_t idwm = ptx::mma_inst_desc_dense<ptx::MmaDenseKind::F16>(
         128, 128, ptx::F16Type::BF16, ptx::F16Type::BF16, ptx::DType::F32, ptx::Major::K, ptx::Major::MN);
     const uint32_t tp = (sub & 1) ? 256u : 0u;  // this chunk's pair
-    // pTt TMA landed. ALL threads consume the phase: skipping an open
-    // phase would alias the next parity wait against the previous completed
-    ptx::mbar_wait_parity(&mb_f, mbph & 1);
-    ++mbph;
+    // pTt TMA landed. Not on mb_f: the W/w0 commit below could also complete
+    // before a late warp waits here, and parity only spans two phases.
+    ptx::mbar_wait_parity(&mb_tma, sub & 1);
     if (tid == 0) {
       ptx::tcgen05_fence_after_thread_sync();
       // W-D at tp+[0,128): -W[kc_out][kc_in] = kdecT @ P via MN-major B
@@ -1449,7 +1453,8 @@ __device__ static void chain_body(
   auto& mb_o = S.mb_o;
   auto& s_taddr = S.s_taddr;
   if (tid == 0) {
-    ptx::mbar_init(&mb_tma, 1);
+    ptx::mbar_init(&mb_tma[0], 1);
+    ptx::mbar_init(&mb_tma[1], 1);
     ptx::mbar_init(&mb_p1, 1);  // spine: P1 only
     ptx::mbar_init(&mb_p2, 1);  // spine: P2 only
     ptx::mbar_init(&mb_o, 2);   // o-pipe: P3 + P4
@@ -1586,15 +1591,16 @@ __device__ static void chain_body(
   }
   auto tma_issue = [&](int cc) {
     const int bu2 = (cc - c0) & 1;
-    ptx::mbar_arrive_expect_tx(&mb_tma, 6 * 64 * 64 * 2 + 128 * 64 * 2 + BT * K * 4);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][0][0][0]), &pneg_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][1][0][0]), &pneg_map, 64, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sKdT[bu2][0][0]), &kdt_map, 0, (cc * H + h) * K, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][0][0][0]), &qd_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][1][0][0]), &qd_map, 64, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAh[bu2][0][0]), &aqh_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAl[bu2][0][0]), &aql_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sU0[bu2][0][0]), &u0f_map, 0, (cc * H + h) * BT, &mb_tma);
+    uint64_t* const bar = &mb_tma[bu2];
+    ptx::mbar_arrive_expect_tx(bar, 6 * 64 * 64 * 2 + 128 * 64 * 2 + BT * K * 4);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][0][0][0]), &pneg_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][1][0][0]), &pneg_map, 64, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sKdT[bu2][0][0]), &kdt_map, 0, (cc * H + h) * K, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][0][0][0]), &qd_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][1][0][0]), &qd_map, 64, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAh[bu2][0][0]), &aqh_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAl[bu2][0][0]), &aql_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sU0[bu2][0][0]), &u0f_map, 0, (cc * H + h) * BT, bar);
   };
   if (tid == 0 && (!VL || per_seg > 0)) tma_issue(c0);
   // running gC chunk pointer (chunks are H*K apart — same addresses,
@@ -1663,9 +1669,10 @@ __device__ static void chain_body(
     // below need the cross-proxy visibility this mbarrier's completion
     // gives its waiters (non-issuer threads previously just idled into
     // the mb_p1 wait from here, so no overlap is lost)
-    ptx::mbar_wait_parity(&mb_tma, (c - c0) & 1);
+    ptx::mbar_wait_parity(&mb_tma[buf_idx], ((c - c0) >> 1) & 1);
     if (tid == 0 || tid == 32) {  // dual issuers, disjoint D regions
-      // phase closed: arm the next chunk into the other buffer
+      // arm the next chunk into the other buffer and its own mbarrier: other
+      // warps may not have run their wait on this one yet
       if (tid == 0 && c + 1 < c0 + per_seg) tma_issue(c + 1);
       ptx::tcgen05_fence_after_thread_sync();
       const uint32_t idesc1 = ptx::mma_inst_desc_dense<ptx::MmaDenseKind::F16>(
@@ -3073,15 +3080,25 @@ __global__ void __launch_bounds__(512) k2_chain_tc_vl(
 
 // Host side: tensor-map encoders, cached workspace, torch entry point.
 
-#define KDA_CU_CHECK(expr)                                                                             \
-  do {                                                                                                 \
-    CUresult _e = (expr);                                                                              \
-    if (_e != CUDA_SUCCESS) {                                                                          \
-      const char* _s = nullptr;                                                                        \
-      cuGetErrorString(_e, &_s);                                                                       \
-      TORCH_CHECK(false, "CUDA driver call failed at ", __FILE__, ":", __LINE__, ": ", _s ? _s : "?"); \
-    }                                                                                                  \
+#define KDA_CU_CHECK(expr)                                                                                       \
+  do {                                                                                                           \
+    CUresult _e = (expr);                                                                                        \
+    TORCH_CHECK(                                                                                                 \
+        _e == CUDA_SUCCESS, "CUDA driver call failed at ", __FILE__, ":", __LINE__, ": ", static_cast<int>(_e)); \
   } while (0)
+
+// cuTensorMapEncodeTiled, resolved through the runtime so the extension does not link libcuda.
+template <typename... Args>
+static CUresult encode_tiled(Args... args) {
+  static const auto fn = [] {
+    void* sym = nullptr;
+    cudaDriverEntryPointQueryResult status;
+    C10_CUDA_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
+    TORCH_CHECK(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuTensorMapEncodeTiled unavailable");
+    return reinterpret_cast<decltype(&::cuTensorMapEncodeTiled)>(sym);
+  }();
+  return fn(args...);
+}
 
 // TMA maps over K1's bf16 outputs (128B swizzle, K-major tiles)
 static CUtensorMap enc2d(void* ptr, uint64_t rows, uint64_t cols, uint32_t brows, uint32_t bcols) {
@@ -3090,7 +3107,7 @@ static CUtensorMap enc2d(void* ptr, uint64_t rows, uint64_t cols, uint32_t brows
   cuuint32_t bdim[2] = {bcols, brows};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
       2,
@@ -3114,7 +3131,7 @@ static CUtensorMap enc2df(void* ptr, uint64_t rows, uint64_t cols) {
   cuuint32_t bdim[2] = {8, 128};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
       2,
@@ -3138,7 +3155,7 @@ static CUtensorMap enc2dfn(void* ptr, uint64_t rows, uint64_t cols) {
   cuuint32_t bdim[2] = {(cuuint32_t)cols, BT};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
       2,
@@ -3163,7 +3180,7 @@ static CUtensorMap enc2dgb(void* ptr, uint64_t rows, uint64_t cols) {
   cuuint32_t bdim[2] = {K, BT};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
       2,

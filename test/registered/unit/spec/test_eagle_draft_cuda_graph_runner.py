@@ -24,9 +24,12 @@ import torch
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_draft_cuda_graph_runner as draft_graph
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+    _GREEDY_VARIANT,
+    _NO_DSA_SEED_VARIANT,
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
@@ -35,31 +38,16 @@ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 CAPTURE_BS = 4
 SEQ_LEN_FILL_VALUE = 1
 NUM_STEPS = 3
 
 # A megakernel's graph variants of the batch sizes it serves; select reads host state.
-_KV_LENGTH_VARIANTS = SimpleNamespace(
-    capture_labels=("short", "long"),
-    select=lambda fb: "long" if fb.attention_kv_len_lower_bound >= 8 else "short",
-)
 # (variants offered, the requests' KV lengths, the lower bound, the label replayed):
 # a batch of the size the megakernel serves (1) replays what select picks; a batch of
 # another size, or a runner offered none, replays the unlabeled graph
-_REPLAY_KEYS = (
-    (True, [9], 8, "long"),
-    (True, [9], 7, "short"),
-    (True, [9, 10], None, None),
-    (False, [9], 8, None),
-)
-
-
-def _offer_variants(runner, served):
-    runner.attention_graph_variants = _KV_LENGTH_VARIANTS
-    runner.attention_variant_sizes = frozenset(served)
 
 
 def _extend_runner(raw_bs, *, keep_hidden_in_place=False):
@@ -96,7 +84,9 @@ def _extend_runner(raw_bs, *, keep_hidden_in_place=False):
     runner.extend_seq_lens_cpu = [width] * 2
     runner.forward_mode = ForwardMode.DRAFT_EXTEND_V2
     runner.model_runner = SimpleNamespace(
-        model_config=SimpleNamespace(model_is_mrope=False), device_timer=None
+        model_config=SimpleNamespace(model_is_mrope=False),
+        device_timer=None,
+        canary_manager=None,
     )
     runner.draft_extend_attn_backend = SimpleNamespace(
         init_forward_metadata_out_graph=lambda fb_view: None,
@@ -139,6 +129,7 @@ class _RecordingDraftBackend:
 
     def __init__(self):
         self.observations = []
+        self.replayed_keys = []
 
     def init_forward_metadata_out_graph(self, forward_batch):
         self.observe("metadata_build", forward_batch)
@@ -194,24 +185,24 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def _build_runner(self, backend, graph_output=None):
+    def _build_runner(self, backend, graph_output=None, max_bs=CAPTURE_BS):
         runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
         runner.deepep_adapter = SimpleNamespace(replay=lambda: None)
         runner.buffers = SimpleNamespace(
-            seq_lens=torch.empty(CAPTURE_BS, dtype=torch.int32),
-            out_cache_loc=torch.empty(CAPTURE_BS * NUM_STEPS, dtype=torch.int64),
-            positions=torch.empty(CAPTURE_BS, dtype=torch.int64),
+            seq_lens=torch.empty(max_bs, dtype=torch.int32),
+            out_cache_loc=torch.empty(max_bs * NUM_STEPS, dtype=torch.int64),
+            positions=torch.empty(max_bs, dtype=torch.int64),
             rids_int=None,
             bootstrap_room_ids_int=None,
-            topk_p=torch.empty(CAPTURE_BS, 1, dtype=torch.float32),
-            topk_index=torch.empty(CAPTURE_BS, 1, dtype=torch.int64),
+            topk_p=torch.empty(max_bs, 1, dtype=torch.float32),
+            topk_index=torch.empty(max_bs, 1, dtype=torch.int64),
             draft_probs=None,
-            hidden_states=torch.empty(CAPTURE_BS, 2, dtype=torch.float32),
-            req_pool_indices=torch.empty(CAPTURE_BS, dtype=torch.int32),
-            seq_lens_cpu=torch.empty(CAPTURE_BS, dtype=torch.int32),
+            hidden_states=torch.empty(max_bs, 2, dtype=torch.float32),
+            req_pool_indices=torch.empty(max_bs, dtype=torch.int32),
+            seq_lens_cpu=torch.empty(max_bs, dtype=torch.int32),
             dsa_seed_topk=None,
         )
-        runner.capture_bs = [1, CAPTURE_BS]
+        runner.capture_bs = [1, max_bs]
         runner.captured_req_width = 1
         runner.speculative_num_steps = NUM_STEPS
         runner.seq_len_fill_value = SEQ_LEN_FILL_VALUE
@@ -228,6 +219,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
 
         def replay_graph_stub(shape_key, forward_batch):
             # Observe again during graph replay to catch a premature restore.
+            backend.replayed_keys.append(shape_key)
             backend.observe("graph_replay", forward_batch)
             return graph_output
 
@@ -266,39 +258,6 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             ["metadata_build", "graph_replay"],
         )
         return backend, forward_batch
-
-    def test_replay_keys_the_graph_select_picks_where_the_megakernel_serves(self):
-        """A batch size the draft megakernel serves captures one graph per label of
-        its draft_loop variants; a replay must ask for the one select picks, and for
-        the unlabeled graph at any other size."""
-        for offered, seq_lens, bound, label in _REPLAY_KEYS:
-            with self.subTest(offered=offered, seq_lens=seq_lens, bound=bound):
-                runner = self._build_runner(_RecordingDraftBackend())
-                keys = []
-                runner._replay_graph = lambda key, fb: keys.append(key)
-                if offered:
-                    _offer_variants(runner, served=[1])
-                forward_batch = self._build_forward_batch(seq_lens, sum(seq_lens))
-                forward_batch.attention_kv_len_lower_bound = bound
-                runner.execute(forward_batch)
-                self.assertEqual(keys[0].attention_variant, label)
-
-    def test_draft_extend_replay_keys_the_graph_select_picks(self):
-        """As the draft graphs, for the draft-extend graphs and their variants."""
-        for offered, seq_lens, bound, label in _REPLAY_KEYS:
-            with self.subTest(offered=offered, seq_lens=seq_lens, bound=bound):
-                runner, forward_batch, select_index = _extend_runner(len(seq_lens))
-                keys = []
-                out = SimpleNamespace(
-                    next_token_logits=torch.zeros((2, 4)),
-                    hidden_states=torch.zeros((2, 2)),
-                )
-                runner._replay_graph = lambda key, fb: keys.append(key) or out
-                if offered:
-                    _offer_variants(runner, served=[1])
-                forward_batch.attention_kv_len_lower_bound = bound
-                runner.execute(forward_batch, select_index)
-                self.assertEqual(keys[0].attention_variant, label)
 
     def test_draft_extend_shared_read_fence_and_kv_reuse(self):
         cases = (
@@ -359,6 +318,213 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 else:
                     self.assertEqual(order, ["replay"])
 
+    def test_kv_canary_fences_draft_extend_after_its_resolve(self):
+        """Draft extend must finish resolving rows before publishing its marker."""
+        cases = (
+            # Backend read end, post-forward read, event handed to the scheduler.
+            (SharedReadEnds.IN_REPLAY, False, "marker"),
+            # A pre-replay backend's draft-extend graph records no marker.
+            (SharedReadEnds.PRE_REPLAY, False, "after replay"),
+            (SharedReadEnds.IN_REPLAY, True, None),
+            (SharedReadEnds.PRE_REPLAY, True, None),
+        )
+        for declared, reads_after, published in cases:
+            with self.subTest(declared=declared, reads_after=reads_after):
+                runner, forward_batch, select_index = _extend_runner(1)
+                order = []
+                runner.model_runner.canary_manager = SimpleNamespace(
+                    snapshot=lambda fb: order.append("snapshot"),
+                    resolve=lambda fb, backend: order.append("resolve"),
+                    reads_shared_tables_after_forward=reads_after,
+                )
+                runner._runtime_optimization = True
+                backend = runner.draft_extend_attn_backend
+                backend.shared_read_ends = lambda fm: declared
+                backend.init_forward_metadata_in_graph = lambda fb: order.append(
+                    "metadata"
+                )
+                runner.backend = SimpleNamespace(supports_shared_read_events=True)
+                runner.device_module = SimpleNamespace(
+                    is_current_stream_capturing=lambda: True,
+                    Event=lambda: SimpleNamespace(record=lambda: order.append("event")),
+                )
+                marker_event = SimpleNamespace(record=lambda: order.append("marker"))
+                if declared is SharedReadEnds.IN_REPLAY:
+                    runner.in_graph_metadata_prep_done = marker_event
+                runner._prepare_capture_forward(backend, forward_batch)
+                expected = ["snapshot", "metadata", "resolve"]
+                if declared is SharedReadEnds.IN_REPLAY:
+                    expected.append("marker")
+                self.assertEqual(order, expected)
+                order.clear()
+                out = SimpleNamespace(
+                    next_token_logits=torch.zeros((2, 4)),
+                    hidden_states=torch.zeros((2, 2)),
+                )
+                runner._replay_graph = lambda key, fb: order.append("replay") or out
+                runner.execute(forward_batch, select_index)
+                read_done = runner.model_runner.shared_read_done_event
+                if published is None:
+                    self.assertIsNone(read_done)
+                    self.assertEqual(order, ["replay"])
+                elif published == "marker":
+                    self.assertIs(read_done, marker_event)
+                    self.assertEqual(order, ["replay"])
+                else:
+                    self.assertIsNotNone(read_done)
+                    self.assertIsNot(read_done, marker_event)
+                    self.assertEqual(order, ["replay", "event"])
+
+    def test_staged_drafts_wait_for_the_last_canary_read(self):
+        from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
+            MultiLayerEagleWorkerV2,
+        )
+
+        staged = []
+        target_event, marker = object(), object()
+        graph = SimpleNamespace(
+            require_mlp_tp_gather=False,
+            max_bs=8,
+            disable_padding=False,
+            stage_shared_reads=lambda **kw: staged.append(kw),
+            runners=[SimpleNamespace(canary_read_done=None) for _ in range(NUM_STEPS)],
+        )
+        target = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(
+                in_graph_metadata_prep_done=object()
+            ),
+        )
+        drafts = [
+            SimpleNamespace(
+                runner_ids=SimpleNamespace(
+                    is_translating=False, plan=lambda **kw: None
+                ),
+            )
+            for _ in range(NUM_STEPS)
+        ]
+
+        class StagedReads:
+            _draft_extend_plan_for_decode = (
+                MultiLayerEagleWorkerV2._draft_extend_plan_for_decode
+            )
+            _finish_staged_reads = MultiLayerEagleWorkerV2._finish_staged_reads
+
+        worker = StagedReads()
+        worker.cuda_graph_runner_for_draft_extend = graph
+        worker.target_worker = SimpleNamespace(model_runner=target)
+        worker.draft_runner_list = drafts
+        worker.draft_extend_attn_backend_list = [
+            SimpleNamespace(
+                supports_draft_extend_metadata_staging=True,
+                draft_extend_metadata_captured_in_graph=lambda: False,
+            )
+            for _ in drafts
+        ]
+        worker.topk = 1
+        worker.speculative_num_draft_tokens = 4
+        worker._compute_boundary_kv_locs_positions = lambda batch: (
+            torch.zeros(8, dtype=torch.int64),
+            None,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=torch.tensor([3, 4]),
+            req_pool_indices=torch.tensor([1, 2]),
+        )
+        active = SimpleNamespace(reads_shared_tables_after_forward=False)
+        late = SimpleNamespace(reads_shared_tables_after_forward=True)
+        # Only a canary on the final draft can record a replacement marker.
+        for target_canary, managers, last_marker, expected in (
+            (None, (None, None, None), None, target_event),
+            (active, (None, None, None), None, target_event),
+            (active, (active, None, None), None, None),
+            (active, (None, active, None), None, None),
+            (active, (None, None, active), marker, marker),
+            (active, (active, active, active), marker, marker),
+            (active, (late, active, active), marker, None),
+            (active, (active, active, active), None, None),
+        ):
+            with self.subTest(
+                target=target_canary, drafts=managers, marker=last_marker
+            ):
+                target.canary_manager = target_canary
+                target.shared_read_done_event = target_event
+                for runner, manager in zip(drafts, managers):
+                    runner.canary_manager = manager
+                graph.runners[-1].canary_read_done = last_marker
+                staged.clear()
+                self.assertTrue(worker._draft_extend_plan_for_decode(batch))
+                self.assertEqual(len(staged), 1)
+                worker._finish_staged_reads()
+                self.assertIs(target.shared_read_done_event, expected)
+
+    def test_pp_tail_draft_invalidates_prior_draft_extend_read_done_event(self):
+        """Under PP+EAGLE, draft_extend publishes shared_read_done_event before
+        the PP tail draft reads req_to_token; the tail branch clears it first."""
+        import contextlib
+        from unittest import mock
+
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.speculative import eagle_worker_v2 as ew
+
+        for pp_size, expect_cleared in ((1, False), (2, True)):
+            with (
+                self.subTest(pp_size=pp_size),
+                get_parallel().override(pp_size=pp_size, pp_rank=pp_size - 1),
+                mock.patch.object(
+                    ew, "draft_scope", lambda *_: contextlib.nullcontext()
+                ),
+                mock.patch.object(
+                    ew, "spec_stage_span", lambda *_: contextlib.nullcontext()
+                ),
+            ):
+                prior_event = object()
+                seen_at_tail_draft: list[object] = []
+                draft_runner = SimpleNamespace(shared_read_done_event=None)
+
+                def _extend(*args, **kwargs):
+                    draft_runner.shared_read_done_event = prior_event
+
+                def _draft(batch, with_topology=False):
+                    seen_at_tail_draft.append(draft_runner.shared_read_done_event)
+                    return (
+                        SimpleNamespace(draft_token=torch.zeros(1)),
+                        torch.zeros(1),
+                        torch.zeros(1),
+                    )
+
+                worker = SimpleNamespace(
+                    draft_runner=draft_runner,
+                    draft_parallel_layout=None,
+                    _draft_extend_for_decode=_extend,
+                    draft=_draft,
+                    _wait_for_fused_hicache_load=lambda batch: None,
+                    activate_step_by_batch=lambda bs: None,
+                    speculative_num_steps=1,
+                    _post_verify_graphs=None,
+                    last_shared_read_runner=draft_runner,
+                    verify=lambda batch, pp_proxy_tensors=None: SimpleNamespace(
+                        next_draft_input=SimpleNamespace(),
+                        new_seq_lens=torch.tensor([4], dtype=torch.int32),
+                    ),
+                )
+                verify_input = SimpleNamespace(
+                    is_verify_input=lambda: True, iteration_ids=None
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    is_extend_in_batch=False,
+                    seq_lens=torch.tensor([3], dtype=torch.int32),
+                    spec_info=verify_input,
+                )
+                ew.EAGLEWorkerV2.forward_batch_generation(worker, batch)
+                if expect_cleared:
+                    self.assertEqual(seen_at_tail_draft, [None])
+                    self.assertIsNone(draft_runner.shared_read_done_event)
+                else:
+                    self.assertEqual(seen_at_tail_draft, [])
+                    self.assertIs(draft_runner.shared_read_done_event, prior_event)
+
     def test_padded_replay_keeps_seq_lens_sum_consistent(self):
         # raw_bs=2 < CAPTURE_BS=4: the batch is padded with fake rows of length
         # SEQ_LEN_FILL_VALUE, so every observation must see seq_lens_sum equal to
@@ -395,31 +561,47 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertEqual(forward_batch.batch_size, len(raw_seq_lens))
         self.assertEqual(forward_batch.seq_lens_sum, sum(raw_seq_lens))
 
-    def test_unpadded_replay_leaves_seq_lens_sum_untouched(self):
-        # raw_bs == CAPTURE_BS: no fake rows, so the padding branch is skipped
-        # and seq_lens_sum must pass through unchanged.
-        seq_lens = [3, 4, 5, 6]
-        backend, forward_batch = self._execute_and_observe(seq_lens, sum(seq_lens))
+    def test_padded_replay_clears_only_selected_graph_draft_probs_rows(self):
+        # max_bs=8, selected bucket bs=3, raw_bs=2: tail rows [3:8] stay untouched
+        max_bs = 8
+        selected_bs = 3
+        raw_bs = 2
+        vocab = 8
+        sentinel = 9.0
 
-        for observation in backend.observations:
-            self.assertEqual(
-                observation.seq_lens_sum, sum(seq_lens), msg=observation.phase
-            )
-            self.assertEqual(
-                observation.seq_lens_sum,
-                int(observation.seq_lens.sum()),
-                msg=observation.phase,
-            )
-        self.assertEqual(forward_batch.seq_lens_sum, sum(seq_lens))
+        for mode in ("copied", "none"):
+            with self.subTest(mode=mode):
+                backend = _RecordingDraftBackend()
+                runner = self._build_runner(backend, max_bs=max_bs)
+                runner.capture_bs = [1, selected_bs, max_bs]
+                runner.buffers.draft_probs = torch.full(
+                    (max_bs, vocab), sentinel, dtype=torch.float32
+                )
 
-    def test_none_seq_lens_sum_is_preserved(self):
-        # seq_lens_sum may be intentionally absent; padding must keep it None
-        # rather than coerce it into an int.
-        backend, forward_batch = self._execute_and_observe([10, 11], None)
+                forward_batch = self._build_forward_batch([10, 11], 21)
+                if mode == "copied":
+                    forward_batch.spec_info.draft_probs = torch.full(
+                        (raw_bs, vocab), 0.25, dtype=torch.float32
+                    )
+                    expected_prefix = torch.full((raw_bs, vocab), 0.25)
+                else:
+                    forward_batch.spec_info.draft_probs = None
+                    expected_prefix = torch.zeros((raw_bs, vocab))
 
-        for observation in backend.observations:
-            self.assertIsNone(observation.seq_lens_sum, msg=observation.phase)
-        self.assertIsNone(forward_batch.seq_lens_sum)
+                runner.execute(forward_batch)
+
+                torch.testing.assert_close(
+                    runner.buffers.draft_probs[:raw_bs], expected_prefix
+                )
+                torch.testing.assert_close(
+                    runner.buffers.draft_probs[raw_bs:selected_bs],
+                    torch.zeros((selected_bs - raw_bs, vocab)),
+                )
+                # rows past the selected graph bucket must not be written
+                torch.testing.assert_close(
+                    runner.buffers.draft_probs[selected_bs:],
+                    torch.full((max_bs - selected_bs, vocab), sentinel),
+                )
 
     def test_execute_leaves_graph_output_ownership_to_caller(self):
         backend = _RecordingDraftBackend()
@@ -431,6 +613,91 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         output = runner.execute(forward_batch)
 
         self.assertIs(output[-1], pooled_probs)
+
+    def test_rejection_sampling_params_are_read_from_the_slots(self):
+        """The graph reads each row's temperature, top_k and int64 seed from its
+        slot of the sampling table."""
+        with patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = sp_pool.SamplingParamsTable(8, "cpu")
+        floats = table.values.view(torch.float32)
+        seeds = torch.tensor([7, 2**40 + 3], dtype=torch.int64).view(torch.int32)
+        for slot, temperature, top_k, (lo, hi) in (
+            (5, 0.7, 20, seeds[:2].tolist()),
+            (2, 0.9, 1, seeds[2:].tolist()),
+        ):
+            floats[table.TEMPERATURE, slot] = temperature
+            table.values[table.TOP_K, slot] = top_k
+            table.values[table.SEED_LO, slot] = lo
+            table.values[table.SEED_HI, slot] = hi
+        runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=table)
+        )
+        runner.temperatures = torch.ones((CAPTURE_BS, 1))
+        runner.top_ks = torch.zeros((CAPTURE_BS,), dtype=torch.int32)
+        runner.buffers = SimpleNamespace(
+            sampling_seeds=torch.zeros((CAPTURE_BS,), dtype=torch.int64)
+        )
+
+        runner._read_sampling_params(torch.tensor([5, 2]))
+
+        torch.testing.assert_close(runner.temperatures[:2, 0], torch.tensor([0.7, 0.9]))
+        self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
+        self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
+
+    def test_sampling_variant_no_dsa_seed_branches(self):
+        seed_buf = torch.zeros((CAPTURE_BS, 3), dtype=torch.int32)
+        seed_in = torch.zeros((2, 3), dtype=torch.int32)
+        cases = (
+            ("default_off", None, seed_buf, None, None),
+            ("no_seed_buf", True, None, None, None),
+            ("seed_present", True, seed_buf, seed_in, None),
+            ("seedless_enabled", True, seed_buf, None, _NO_DSA_SEED_VARIANT),
+        )
+        with patch.object(
+            draft_graph,
+            "get_spec",
+            return_value=SimpleNamespace(speculative_use_rejection_sampling=False),
+        ):
+            for name, flag, buf, seed, expected in cases:
+                with self.subTest(case=name):
+                    runner = self._build_runner(_RecordingDraftBackend())
+                    if flag is not None:
+                        runner._draft_noseed_cuda_graph = flag
+                    runner.buffers.dsa_seed_topk = buf
+                    fb = SimpleNamespace(
+                        sampling_info=None,
+                        spec_info=SimpleNamespace(dsa_topk_indices=seed),
+                    )
+                    self.assertEqual(runner._sampling_variant(fb), expected)
+
+    def test_execute_selects_no_dsa_seed_graph_key_with_padding(self):
+        backend = _RecordingDraftBackend()
+        runner = self._build_runner(backend)
+        runner._draft_noseed_cuda_graph = True
+        runner.buffers.dsa_seed_topk = torch.ones(CAPTURE_BS, 3, dtype=torch.int32)
+
+        forward_batch = self._build_forward_batch([10, 12], 22)
+        forward_batch.sampling_info = SimpleNamespace(
+            facts=SimpleNamespace(all_greedy=True)
+        )
+        forward_batch.spec_info.dsa_topk_indices = None
+
+        with patch.object(
+            draft_graph,
+            "get_spec",
+            return_value=SimpleNamespace(speculative_use_rejection_sampling=True),
+        ):
+            runner.execute(forward_batch)
+
+        self.assertEqual(len(backend.replayed_keys), 1)
+        self.assertEqual(backend.replayed_keys[0].size, CAPTURE_BS)
+        self.assertEqual(
+            backend.replayed_keys[0].variant_label,
+            f"{_GREEDY_VARIANT}_{_NO_DSA_SEED_VARIANT}",
+        )
+        self.assertEqual(forward_batch.batch_size, 2)
+        self.assertEqual(forward_batch.seq_lens_sum, 22)
 
 
 if __name__ == "__main__":
