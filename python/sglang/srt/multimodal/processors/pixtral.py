@@ -1,3 +1,4 @@
+import contextvars
 import copy
 import math
 from typing import Any, List, Optional, Tuple, Union
@@ -21,6 +22,10 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
+)
+
+_MISTRAL_COMMON_IMAGES: contextvars.ContextVar[Optional[List[Any]]] = (
+    contextvars.ContextVar("_MISTRAL_COMMON_IMAGES", default=None)
 )
 
 
@@ -80,7 +85,18 @@ class PixtralProcessor(BaseMultimodalProcessor):
             self._img_break_id,
             self._img_end_id,
         } - {None, tokenizer.unk_token_id}
-        self._mistral_common_image_encoder = mistral_common_image_encoder(tokenizer)
+        encoder = mistral_common_image_encoder(tokenizer)
+        self._mistral_common_image_encoder = encoder
+        # The tokenizer's encoder only renders placeholders; this one computes pixels.
+        if encoder is not None:
+            from mistral_common.tokens.tokenizers.image import ImageEncoder
+
+            self._mistral_common_pixel_encoder = ImageEncoder(
+                encoder.image_config,
+                encoder.special_ids,
+            )
+        else:
+            self._mistral_common_pixel_encoder = None
         tokenizer.add_special_tokens(
             {
                 "pad_token": getattr(hf_config, "pad_token", self.PAD_TOKEN),
@@ -150,9 +166,10 @@ class PixtralProcessor(BaseMultimodalProcessor):
         for image in mm_data.images:
             cols, rows = self._mistral_common_image_encoder._image_to_num_tokens(image)
             grids.append((rows, cols))
+        source_images = mm_data.images
         mm_data.images = self._fit_images_to_grids(mm_data.images, grids)
         mm_items, grid_ids, _ = await self.process_and_combine_mm_data_async(
-            mm_data, self.mm_tokens
+            mm_data, self.mm_tokens, mistral_common_images=source_images
         )
         grid_ids = grid_ids.tolist()
         actual_grids = self._prompt_grids(grid_ids)
@@ -166,6 +183,58 @@ class PixtralProcessor(BaseMultimodalProcessor):
             input_ids=input_ids,
             im_token_id=self.IM_TOKEN_ID,
         )
+
+    def process_mm_data(
+        self, input_text, images=None, mistral_common_images=None, **kwargs
+    ) -> dict:
+        if (
+            mistral_common_images is None
+            or self.image_config
+            or kwargs.get("images_kwargs")
+        ):
+            return super().process_mm_data(input_text, images=images, **kwargs)
+        token = _MISTRAL_COMMON_IMAGES.set(mistral_common_images)
+        try:
+            return super().process_mm_data(input_text, images=images, **kwargs)
+        finally:
+            _MISTRAL_COMMON_IMAGES.reset(token)
+
+    def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+        result = super()._call_processor(
+            processor, input_text, processor_device, kwargs
+        )
+        mistral_common_images = _MISTRAL_COMMON_IMAGES.get()
+        if mistral_common_images is not None:
+            # Run inside BaseMultimodalProcessor's CPU retry boundary on CUDA OOM.
+            result["pixel_values"] = self._mistral_common_pixel_values(
+                images=mistral_common_images,
+                pixel_values=result["pixel_values"],
+                image_sizes=result["image_sizes"],
+            )
+        return result
+
+    def _mistral_common_pixel_values(
+        self,
+        images: List[Any],
+        pixel_values: torch.Tensor,
+        image_sizes: Any,
+    ) -> torch.Tensor:
+        from mistral_common.protocol.instruct.messages import ImageChunk
+
+        pixels = pixel_values.clone()
+        for idx, (image, size) in enumerate(zip(images, image_sizes, strict=True)):
+            encoded = torch.from_numpy(
+                self._mistral_common_pixel_encoder(ImageChunk(image=image)).image
+            )
+            height, width = (int(v) for v in size)
+            if encoded.shape != (3, height, width):
+                raise ValueError(
+                    f"mistral-common pixels {tuple(encoded.shape)} do not match the "
+                    f"image grid (3, {height}, {width})"
+                )
+            # Keep HF padding untouched for slots outside the image grid.
+            pixels[idx, :, :height, :width] = encoded.to(pixels)
+        return pixels
 
     def _expand_image_placeholders(
         self,

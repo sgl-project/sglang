@@ -3,10 +3,16 @@
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
+from mistral_common.protocol.instruct.messages import ImageChunk
+from mistral_common.tokens.tokenizers.image import (
+    ImageConfig,
+    ImageEncoder,
+    SpecialImageIDs,
+)
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -27,7 +33,10 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
 )
-from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
+from sglang.srt.multimodal.processors.pixtral import (
+    _MISTRAL_COMMON_IMAGES,
+    PixtralProcessor,
+)
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
 )
@@ -103,6 +112,105 @@ class TestPixtralProcessor(CustomTestCase):
                 torch.testing.assert_close(
                     result["pixel_values"][0], expected["pixel_values"][0]
                 )
+
+    def test_mistral_common_pixels_replace_processor_pixels(self):
+        """Mistral-format checkpoints take pixels from mistral-common, keeping the padded layout."""
+        processor = self._make_processor()
+        encoder = ImageEncoder(
+            ImageConfig(image_patch_size=14, max_image_size=1540, spatial_merge_size=2),
+            SpecialImageIDs(img=10, img_break=12, img_end=13),
+        )
+        processor._mistral_common_pixel_encoder = encoder
+        rng = np.random.default_rng(0)
+        images = [
+            Image.fromarray(rng.integers(0, 256, (61, 99, 3), dtype=np.uint8)),
+            Image.fromarray(rng.integers(0, 256, (30, 45, 3), dtype=np.uint8)),
+        ]
+        expected = [
+            torch.from_numpy(encoder(ImageChunk(image=image)).image) for image in images
+        ]
+        image_sizes = [list(pixels.shape[1:]) for pixels in expected]
+        max_h = max(h for h, _ in image_sizes)
+        max_w = max(w for _, w in image_sizes)
+        processor_pixels = torch.full((len(images), 3, max_h, max_w), 7.0)
+
+        pixels = processor._mistral_common_pixel_values(
+            images=images,
+            pixel_values=processor_pixels,
+            image_sizes=image_sizes,
+        )
+
+        for actual, (height, width), want in zip(pixels, image_sizes, expected):
+            torch.testing.assert_close(actual[:, :height, :width], want)
+        self.assertTrue((pixels[1, :, image_sizes[1][0] :] == 7.0).all())
+        self.assertTrue((processor_pixels == 7.0).all())
+        with self.assertRaisesRegex(ValueError, "do not match the image grid"):
+            processor._mistral_common_pixel_values(
+                images=images[:1],
+                pixel_values=processor_pixels[:1],
+                image_sizes=[[28, 28]],
+            )
+
+    def test_mistral_common_pixels_respect_image_config_override(self):
+        """Explicit mm_process_config image overrides keep HF pixels instead of defaults."""
+        processor = self._make_processor()
+        processor.image_config = {"do_normalize": False}
+        pixels = torch.zeros((1, 3, 28, 28))
+        seen_context = []
+
+        def fake_super_process_mm_data(input_text, images=None, **kwargs):
+            seen_context.append(_MISTRAL_COMMON_IMAGES.get())
+            return {"pixel_values": pixels, "image_sizes": [[28, 28]]}
+
+        with patch(
+            "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data",
+            side_effect=fake_super_process_mm_data,
+        ):
+            out = processor.process_mm_data(
+                "prompt", images=[object()], mistral_common_images=[object()]
+            )
+
+        self.assertEqual(seen_context, [None])
+        self.assertIsNone(_MISTRAL_COMMON_IMAGES.get())
+        self.assertIs(out["pixel_values"], pixels)
+
+    def test_mistral_common_pixels_run_inside_call_processor(self):
+        """Pixel replacement runs inside _call_processor so CPU OOM retry covers it."""
+        processor = self._make_processor()
+        processor.image_config = {}
+        sentinel = object()
+        replaced = torch.ones((1, 3, 28, 28))
+        seen_context = []
+        processor._mistral_common_pixel_values = MagicMock(return_value=replaced)
+
+        def fake_super_call_processor(proc, input_text, processor_device, kwargs):
+            seen_context.append(_MISTRAL_COMMON_IMAGES.get())
+            return {
+                "pixel_values": torch.zeros((1, 3, 28, 28)),
+                "image_sizes": [[28, 28]],
+            }
+
+        def fake_super_process_mm_data(input_text, images=None, **kwargs):
+            return processor._call_processor(None, input_text, "cuda", kwargs)
+
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data",
+                side_effect=fake_super_process_mm_data,
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor._call_processor",
+                side_effect=fake_super_call_processor,
+            ),
+        ):
+            out = processor.process_mm_data(
+                "prompt", images=[sentinel], mistral_common_images=[sentinel]
+            )
+
+        self.assertEqual(seen_context, [[sentinel]])
+        self.assertIsNone(_MISTRAL_COMMON_IMAGES.get())
+        self.assertIs(out["pixel_values"], replaced)
+        processor._mistral_common_pixel_values.assert_called_once()
 
     def test_multi_image_features_are_split_before_transport(self):
         """CUDA IPC dispatch must receive per-image tensors, not a bundled proxy."""
