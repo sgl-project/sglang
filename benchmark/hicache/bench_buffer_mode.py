@@ -328,7 +328,7 @@ def run_longctx(server, args):
         for prefix in prefixes:
             for tail in tails:
                 start = time.perf_counter()
-                res = requests.post(
+                response = requests.post(
                     f"{server.base_url}/generate",
                     json={
                         "text": prefix + tail,
@@ -339,7 +339,9 @@ def run_longctx(server, args):
                         },
                     },
                     timeout=600,
-                ).json()
+                )
+                response.raise_for_status()
+                res = response.json()
                 latencies.append(time.perf_counter() - start)
                 meta = res.get("meta_info", {})
                 cached += int(meta.get("cached_tokens", 0))
