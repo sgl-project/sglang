@@ -241,6 +241,13 @@ pub(crate) async fn score_request(
     received: impl Fn() -> ReceivedAs,
     request: &api::OpenAiScoreRequest,
 ) -> Result<Scored, (StatusCode, String)> {
+    let temperature = request.temperature.unwrap_or(1.0);
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(bad("temperature must be a positive finite number"));
+    }
+    if temperature != 1.0 && !request.apply_softmax {
+        return Err(bad("temperature requires apply_softmax=True"));
+    }
     let Some((prompts, labels)) = prompts_and_labels(request, server_args.model_config.vocab_size)?
     else {
         return Ok(Scored {
@@ -249,10 +256,6 @@ pub(crate) async fn score_request(
             prompt_tokens: 0,
         });
     };
-    let temperature = request.temperature.unwrap_or(1.0);
-    if !temperature.is_finite() || temperature <= 0.0 {
-        return Err(bad("temperature must be a positive finite number"));
-    }
     let rids = match request.rid.as_deref() {
         Some(rid) => expand_base_rid(rid, prompts.len())?
             .into_iter()
@@ -442,7 +445,7 @@ mod tests {
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"query": "Q", "items": ["a", "b"], "label_token_ids": [5, 7],
-                            "apply_softmax": true, "return_token_logprobs": true,
+                            "apply_softmax": true, "temperature": 2.0, "return_token_logprobs": true,
                             "item_first": true, "rid": "r"}"#,
                     ))
                     .unwrap(),
@@ -491,12 +494,17 @@ mod tests {
         let scores = body["scores"].as_array().unwrap();
         assert_eq!(scores.len(), 2);
         let row = scores[0].as_array().unwrap();
-        // label 5 -> -2.0, label 7 -> -1.0: softmax favours 7.
-        assert!(row[1].as_f64().unwrap() > row[0].as_f64().unwrap());
+        // Temperature 2.0 scales the logprob difference from 1.0 to 0.5.
+        let expected = 1.0 / (1.0 + (-0.5_f64).exp());
+        assert!((row[1].as_f64().unwrap() - expected).abs() < 1e-9);
         assert!((row[0].as_f64().unwrap() + row[1].as_f64().unwrap() - 1.0).abs() < 1e-9);
         assert_eq!(body["token_logprobs"][0], serde_json::json!([-2.0, -1.0]));
 
         for (body, message) in [
+            (
+                r#"{"query": "Q", "items": [], "label_token_ids": [5], "temperature": 2.0}"#,
+                "temperature requires apply_softmax=True",
+            ),
             (
                 r#"{"query": "Q", "items": ["a"]}"#,
                 "label_token_ids is required",
