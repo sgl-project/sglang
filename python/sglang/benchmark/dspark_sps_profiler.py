@@ -287,7 +287,6 @@ def run_profile(
         batch_sizes=batch_sizes,
         settings=settings,
         repeats=repeats,
-        rounds=rounds,
         fracs=fracs,
     )
     logger.info(
@@ -1335,7 +1334,6 @@ def write_manifest(
     batch_sizes: list[int],
     settings: RoundSettings,
     repeats: int,
-    rounds: list[RoundOutcome],
     fracs: Optional[list[float]],
 ) -> None:
     manifest = {
@@ -1356,9 +1354,7 @@ def write_manifest(
         "static_conditioning_caveat": STATIC_CONDITIONING_CAVEAT,
         "records_jsonl": records_path.name,
         "rounds_jsonl": rounds_path.name,
-        "round_summaries": [
-            round_summary_dict(outcome=outcome, repeat=0) for outcome in rounds
-        ],
+        "round_summaries": load_round_summaries(rounds_path=rounds_path),
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
