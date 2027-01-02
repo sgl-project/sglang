@@ -61,7 +61,7 @@ def _queue():
     def create_receiver_and_enqueue(req, is_rebootstrap=False):
         entry = DecodeRequest(
             req=req,
-            kv_receiver=Mock(conclude_state=None),
+            kv_receiver=Mock(conclude_state=None, bootstrap_room=req.bootstrap_room),
             is_rebootstrap=is_rebootstrap,
         )
         queue.created.append(entry)
@@ -122,6 +122,32 @@ class TestRebootstrapPrefillDpRankPinning(CustomTestCase):
         self.assertFalse(second.awaiting_prefill_dp_rank)
         self.assertTrue(second.is_rebootstrap)
         second.kv_receiver.init.assert_called_once_with(3)
+
+    def test_rebootstrap_uses_a_fresh_room_on_every_rank(self):
+        # Metadata can reach prefill before the recompute POST. Reusing the
+        # closed room would make that metadata look like a late transfer.
+        def rooms_for_rank():
+            queue = _queue()
+            req = _req()
+            original = req.bootstrap_room
+            DecodePreallocQueue.add(queue, req)
+            first = queue.created[0]
+            self.assertEqual(first.kv_receiver.bootstrap_room, original)
+            queue._init_receiver(first, 3)
+            rooms = [original]
+            for _ in range(2):
+                DecodePreallocQueue.add(queue, req, is_rebootstrap=True)
+                room = queue.created[-1].kv_receiver.bootstrap_room
+                payload = req.build_rebootstrap_payload()
+                self.assertEqual(payload["bootstrap_room"], room)
+                self.assertEqual(payload["routed_dp_rank"], 3)
+                self.assertNotIn(room, rooms)
+                self.assertGreater(room, 0)
+                self.assertLess(room, 1 << 63)
+                rooms.append(room)
+            return rooms
+
+        self.assertEqual(rooms_for_rank(), rooms_for_rank())
 
 
 if __name__ == "__main__":

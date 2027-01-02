@@ -266,6 +266,19 @@ class KvVmmBufferOwner:
 
     # -- accessors / teardown -------------------------------------------------
 
+    def get_final_buffer_spans(self) -> dict[int, int]:
+        """Return registration spans at finalized capacity."""
+        if self._final_num_tokens is None:
+            raise RuntimeError(
+                "Cannot register post-capture KV before finalizing backing."
+            )
+        return {
+            tensor.data_ptr(): spec.desc.final_span_bytes(
+                self._final_num_tokens, self.page_size
+            )
+            for tensor, spec in zip(self.tensors, self._specs, strict=True)
+        }
+
     @property
     def backed_bytes(self) -> int:
         return self._arena.backed_bytes if self._arena is not None else 0

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.server import conftest, test_server_common
 from sglang.multimodal_gen.test.server.gpu_cases import TWO_GPU_CASES
 from sglang.multimodal_gen.test.server.testcase_configs import (

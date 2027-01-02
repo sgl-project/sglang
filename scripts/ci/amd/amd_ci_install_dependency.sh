@@ -530,6 +530,14 @@ PY
         "
     fi
 
+    # The editable install leaves the AITER JIT cache cold. Warm it before the
+    # scheduler's watchdog starts, using the same container and build target.
+    echo "[CI-AITER-CHECK] === AITER KERNEL WARMUP START ==="
+    docker exec -e GPU_ARCHS="${IMAGE_GFX:-$GPU_ARCH_LIST}" "$CI_CONTAINER_NAME" \
+        python3 /sglang-checkout/scripts/ci/amd/amd_ci_warmup_aiter.py \
+        || echo "[CI-AITER-CHECK] AITER warmup did not complete; continuing"
+    echo "[CI-AITER-CHECK] === AITER KERNEL WARMUP COMPLETE ==="
+
     echo "[CI-AITER-CHECK] === AITER REBUILD COMPLETE ==="
 fi
 
@@ -540,14 +548,3 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 ensure_httpx
 
 print_env
-
-
-# # Clear pre-built AITER kernels from Docker image to avoid segfaults
-# # The Docker image may contain pre-compiled kernels incompatible with the current environment
-# echo "Clearing pre-built AITER kernels from Docker image..."
-# docker exec "$CI_CONTAINER_NAME" find /sgl-workspace/aiter/aiter/jit -name "*.so" -delete 2>/dev/null || true
-# docker exec "$CI_CONTAINER_NAME" ls -la /sgl-workspace/aiter/aiter/jit/ 2>/dev/null || echo "jit dir empty or not found"
-
-# # Pre-build AITER kernels to avoid timeout during tests
-# echo "Warming up AITER JIT kernels..."
-# docker exec -e SGLANG_USE_AITER=1 "$CI_CONTAINER_NAME" python3 /sglang-checkout/scripts/ci/amd/amd_ci_warmup_aiter.py || echo "AITER warmup completed (some kernels may not be available)"

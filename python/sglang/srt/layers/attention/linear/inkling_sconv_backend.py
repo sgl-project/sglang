@@ -418,6 +418,10 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             his_kwargs = dict(his_mode=HIS_ONES, draft_token_num=draft_token_num)
         else:
             T = forward_batch.extend_num_tokens
+            if not on_graph_path and forward_batch.forward_mode.is_draft_extend_v2():
+                # DP padding grows the fused kernel's token grid while
+                # extend_num_tokens still counts only the live draft tokens.
+                T = forward_batch.input_ids.shape[0]
             spec_info = forward_batch.spec_info
             if (
                 isinstance(spec_info, EagleDraftExtendInput)
@@ -731,6 +735,9 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
     capability surface stays visible through the wrapper; and the MTP-verify commit
     is Inkling's own, not the generic mamba scatter.
     """
+
+    # The convolution sequence map covers padded tokens even on full-attention layers.
+    replan_draft_extend_after_padding = True
 
     @property
     def supports_draft_extend_metadata_staging(self) -> bool:

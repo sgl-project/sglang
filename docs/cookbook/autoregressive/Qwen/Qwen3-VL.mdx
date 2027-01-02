@@ -66,7 +66,7 @@ import { config } from "/src/snippets/configs/Qwen/qwen3-vl.jsx";
 **Example with full multimodal optimizations:**
 ```bash Command
 SGLANG_VLM_CACHE_SIZE_MB=0 \
-python -m sglang.launch_server \
+sglang serve \
   --mm-feature-transport cuda_ipc \
   --model-path Qwen/Qwen3-VL-235B-A22B-Instruct \
   --host 0.0.0.0 \
@@ -302,7 +302,7 @@ Generated text: A person wearing blue gloves is using a microscope. They are adj
 Qwen3-VL-Thinking supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-VL-235B-A22B-Thinking \
   --reasoning-parser qwen3 \
   --tp 8 \
@@ -379,7 +379,7 @@ The answer is 36. To find 15% of 240, we multiply 240 by 0.15, which equals 36.
 Qwen3-VL supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-VL-235B-A22B-Thinking \
   --reasoning-parser qwen3 \
   --tool-call-parser qwen \
@@ -561,7 +561,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-VL-235B-A22B-Instruct \
   --tp 8 \
   --host 0.0.0.0 \
@@ -633,7 +633,7 @@ For further TTFT optimization, enable CUDA IPC Transport for multimodal features
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --mm-feature-transport cuda_ipc \
   --model Qwen/Qwen3-VL-235B-A22B-Instruct \
   --tp 8 \
@@ -706,7 +706,7 @@ Max ITL (ms):                            42.36
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-VL-235B-A22B-Instruct \
   --tp 8 \
   --host 0.0.0.0 \

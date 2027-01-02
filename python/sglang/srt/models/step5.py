@@ -46,6 +46,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKOutputFormat
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -57,7 +58,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import pad_mm_tokens, prepare_mm_inputs
+from sglang.srt.managers.mm_utils import (
+    pad_mm_tokens,
+    prepare_mm_inputs,
+    require_vision_tower,
+)
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -70,11 +75,15 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.step3_vl import embed_step3_image_items
 from sglang.srt.models.step3p7 import (
     build_step_vision_modules,
-    is_step3p7_vision_weight,
     step3p7_vision_weight_name,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    get_spec,
+    should_skip_vision_tower,
+)
 
 
 class Step5RMSNorm(GemmaRMSNorm):
@@ -307,6 +316,14 @@ class Step5MLP(nn.Module):
         return output
 
 
+def _local_mega_moe():
+    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+        from sglang.srt.hardware_backend.sail.moe import step5
+
+        return step5
+    return None
+
+
 class Step5MoE(nn.Module):
     def __init__(
         self,
@@ -340,10 +357,14 @@ class Step5MoE(nn.Module):
             output_format=TopKOutputFormat.STANDARD,
             layer_id=layer_id,
         )
-        keep_bf16 = quant_config is None or is_layer_skipped(
-            add_prefix("experts.w13_weight", prefix), quant_config.ignored_layers
-        )
-        self.experts = FusedMoE(
+        if local := _local_mega_moe():
+            experts_cls, keep_bf16 = local.select_experts(quant_config, prefix)
+        else:
+            experts_cls = FusedMoE
+            keep_bf16 = quant_config is None or is_layer_skipped(
+                add_prefix("experts.w13_weight", prefix), quant_config.ignored_layers
+            )
+        self.experts = experts_cls(
             num_experts=config.moe_num_experts,
             top_k=config.moe_top_k,
             layer_id=layer_id,
@@ -626,11 +647,15 @@ def final_norm_with_pre_norm(
 
 
 def _step5_stage_facts(config: Step5Config, layer_id: int):
+    # Both local MXFP4 and ignored BF16 experts consume all rows. The BF16
+    # StandardDispatcher also drops nonlocal routes, so the FFN boundary sums
+    # either partial together with the TP-sharded shared expert exactly once.
+    sparse_layers = () if _local_mega_moe() else config.moe_layer_list
     return (
         declare_attn(),
         declare_ffn(
-            sparse=layer_id in config.moe_layer_list,
-            next_layer_sparse=layer_id + 1 in config.moe_layer_list,
+            sparse=layer_id in sparse_layers,
+            next_layer_sparse=layer_id + 1 in sparse_layers,
         ),
     )
 
@@ -781,9 +806,15 @@ _EXPERT_PARAMS_MAPPING = (
 )
 
 
+def _expert_params_mapping():
+    if local := _local_mega_moe():
+        return _EXPERT_PARAMS_MAPPING + local.MXFP4_SCALES
+    return _EXPERT_PARAMS_MAPPING
+
+
 def _required_shards(name: str) -> frozenset:
     for mapping, matches in (
-        (_EXPERT_PARAMS_MAPPING, lambda param: name.endswith(f".experts.{param}")),
+        (_expert_params_mapping(), lambda param: name.endswith(f".experts.{param}")),
         (_STACKED_PARAMS_MAPPING, lambda param: f".{param}." in name),
     ):
         shards = frozenset(shard for param, _, shard in mapping if matches(param))
@@ -872,7 +903,7 @@ class Step5ForCausalLM(nn.Module):
         head, marker, tail = name.rpartition(".moe.")
         if not marker:
             return None
-        for param_name, source, shard in _EXPERT_PARAMS_MAPPING:
+        for param_name, source, shard in _expert_params_mapping():
             if tail != source:
                 continue
             target = f"{head}.moe.experts.{param_name}"
@@ -935,6 +966,8 @@ class Step5ForCausalLM(nn.Module):
 
 
 class Step5ForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = ("vision_model.", "vit_large_projector.")
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config: Step5VLConfig
@@ -955,7 +988,7 @@ class Step5ForConditionalGeneration(nn.Module):
         )
         self.vision_model = None
         self.vit_large_projector = None
-        if not config.language_model_only:
+        if not should_skip_vision_tower(config):
             self.vision_model, self.vit_large_projector = build_step_vision_modules(
                 config, prefix=prefix
             )
@@ -975,13 +1008,15 @@ class Step5ForConditionalGeneration(nn.Module):
         return self.language_model.get_embed_and_head()
 
     def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        vision_model = require_vision_tower(self.vision_model, type(self).__name__)
+
         def encode(pixels: torch.Tensor) -> torch.Tensor:
-            features, _ = self.vit_large_projector(self.vision_model(pixels))
+            features, _ = self.vit_large_projector(vision_model(pixels))
             return features
 
         return embed_step3_image_items(
             items,
-            dtype=self.vision_model.dtype,
+            dtype=vision_model.dtype,
             device=self.vit_large_projector.weight.device,
             encode=encode,
         )
@@ -1040,7 +1075,9 @@ class Step5ForConditionalGeneration(nn.Module):
 
         def iter_language_weights():
             for name, weight in weights:
-                if not is_step3p7_vision_weight(name):
+                if not name.removeprefix("model.").startswith(
+                    self.vision_weight_prefixes
+                ):
                     yield name, weight
                     continue
                 if self.vision_model is None:

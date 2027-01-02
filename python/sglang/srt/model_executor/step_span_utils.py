@@ -22,7 +22,10 @@ that forward.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Tuple
+from collections import deque
+from typing import TYPE_CHECKING, Deque, List, NamedTuple, Tuple
+
+import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -40,6 +43,10 @@ _DETAILED_ANNOTATIONS_ENABLED = False
 def set_detailed_annotations_enabled(enabled: bool) -> None:
     global _DETAILED_ANNOTATIONS_ENABLED
     _DETAILED_ANNOTATIONS_ENABLED = bool(enabled)
+    if not enabled:
+        # Before the profiler stops (where a stop path toggles first) or a no-op
+        # after it; either way nothing staged outlives the profile.
+        emit_staged_seq_lens(wait=True)
 
 
 def detailed_annotations_enabled() -> bool:
@@ -143,3 +150,75 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
         )
 
     return ""
+
+
+class _StagedSeqLens(NamedTuple):
+    stage: str
+    forward_id: int
+    query_width: int
+    seq_lens: torch.Tensor  # pinned host copy, valid once ``ready`` completes
+    ready: torch.cuda.Event
+
+
+# Generation steps whose sequence lengths live only on the device (an overlap
+# schedule whose attention backends set ``needs_cpu_seq_lens=False``). Filled
+# only while detailed annotations are on; drained in launch order.
+_STAGED_SEQ_LENS: Deque[_StagedSeqLens] = deque()
+
+
+def stage_generation_seq_lens(
+    forward_batch: ForwardBatch, stage: str, forward_id: int
+) -> bool:
+    """Copy a generation step's device sequence lengths for a later ``step_lens`` span.
+
+    A no-sync stand-in for the host mirror: the copy is queued on the forward's
+    own stream behind whatever produced ``seq_lens``, so it reads exactly the
+    lengths this step's attention reads. Returns whether a copy was staged.
+    """
+    mode = forward_batch.forward_mode
+    if mode != ForwardMode.DECODE and mode != ForwardMode.TARGET_VERIFY:
+        return False
+    if forward_batch.seq_lens_cpu is not None or forward_batch.batch_size == 0:
+        return False
+    seq_lens = forward_batch.seq_lens
+    if not seq_lens.is_cuda or torch.cuda.is_current_stream_capturing():
+        return False
+    host = torch.empty(
+        forward_batch.batch_size, dtype=seq_lens.dtype, device="cpu", pin_memory=True
+    )
+    host.copy_(seq_lens[: forward_batch.batch_size], non_blocking=True)
+    ready = torch.cuda.Event()
+    ready.record()
+    _STAGED_SEQ_LENS.append(
+        _StagedSeqLens(
+            stage, forward_id, _decode_query_width(forward_batch), host, ready
+        )
+    )
+    return True
+
+
+def emit_staged_seq_lens(wait: bool = False) -> int:
+    """Emit ``step_lens[STAGE bs=B forward_id=F g_*...]`` for each staged copy that has landed.
+
+    The span carries the ``g_*`` sums the step label would have carried with a
+    host mirror; trace readers join it to the step by stage and ``forward_id``.
+    Without ``wait`` it stops at the first copy still in flight, so it never
+    blocks the host; ``wait`` (profile stop) drains them all. Returns the count.
+    """
+    emitted = 0
+    while _STAGED_SEQ_LENS:
+        staged = _STAGED_SEQ_LENS[0]
+        if wait:
+            staged.ready.synchronize()
+        elif not staged.ready.query():
+            break
+        _STAGED_SEQ_LENS.popleft()
+        nkvs = [int(x) for x in staged.seq_lens.tolist()]
+        sq, sk, sqsq, sqsk = _agg([staged.query_width] * len(nkvs), nkvs)
+        with torch.profiler.record_function(
+            f"step_lens[{staged.stage} bs={len(nkvs)} forward_id={staged.forward_id} "
+            f"g_sq={sq} g_sqsq={sqsq} g_sqsk={sqsk} g_sk={sk}]"
+        ):
+            pass
+        emitted += 1
+    return emitted

@@ -185,6 +185,7 @@ class TestPPPrefetchTicket(CustomTestCase):
         cache.linker = None
         cache.root_node_handle = Mock(return_value=0)
         cache.buffer_pipeline = Mock(spec=BufferModePipeline)
+        cache.buffer_pipeline.has_active_stream.return_value = False
         cache._handle_prefetch_result = Mock()
 
     def query_hits(self, operation, hit=8):
