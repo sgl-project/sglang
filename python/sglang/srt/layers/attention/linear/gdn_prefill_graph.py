@@ -174,6 +174,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         self.has_initial_state[bs:].fill_(False)
         if track_rows is not None:
             self.track_dst[:bs].copy_(track_rows.dst[:bs])
+            self.track_dst[bs:].fill_(PAD_SLOT_ID)
 
     def _write_host_tables(
         self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
@@ -220,6 +221,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
                 track_mode[row] = TRACK_CHUNK_STATE
             for row in track_rows.final_rows:
                 track_mode[row] = TRACK_FINAL_STATE
+                track_chunk_idx[row] = n_chunks[row]
             for row, aligned_len in track_rows.conv_rows:
                 track_conv_start[row] = cu[row] + aligned_len - track_rows.conv_len
         o = self._write(o=o, values=track_mode)

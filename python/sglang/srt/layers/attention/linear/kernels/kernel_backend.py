@@ -35,6 +35,11 @@ class LinearAttnKernelBase(ABC):
     # tracked batches loudly (NotImplementedError) keep the default False.
     supports_track_state_snapshot: bool = False
 
+    # True when extend() writes prefix-cache checkpoints directly into the state
+    # pool at track_state_indices (with track_chunk_idx holding the chunk
+    # boundary, -1 for untracked rows) without an intermediate snapshot buffer.
+    supports_direct_pool_track_state: bool = False
+
     # True when extend() reads and writes each slot's recurrent state at the
     # pool's own slot pitch, so an envelope-strided pool needs no packed copy.
     extend_honors_slot_pitch: bool = False

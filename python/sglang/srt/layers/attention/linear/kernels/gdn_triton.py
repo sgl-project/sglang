@@ -93,6 +93,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
     # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
     supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
+    supports_direct_pool_track_state: bool = (
+        not is_cpu() and not is_npu() and not is_xpu()
+    )
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
@@ -287,11 +290,16 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 )
             output_args = {"out": out, "output_indices": output_indices}
         track_args = {}
-        if self.supports_track_state_snapshot:
+        if self.supports_track_state_snapshot or self.supports_direct_pool_track_state:
             track_args = {
                 "track_state": kwargs.get("track_state"),
                 "track_chunk_idx": kwargs.get("track_chunk_idx"),
             }
+            if (
+                self.supports_direct_pool_track_state
+                and kwargs.get("track_state_indices") is not None
+            ):
+                track_args["track_state_indices"] = kwargs["track_state_indices"]
         num_state_checkpoints = kwargs.get("num_state_checkpoints") or 0
         # Remember geometry so uses_state_checkpoints stops advertising packed
         # plans for unsupported head sizes after the first extend.

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/4868b542c9dfd166662eecc4bb8be3a36a3feaa2/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py
 from functools import cache
+from typing import Optional
 
 import cutlass
 import torch
@@ -44,6 +45,7 @@ class Sm100ChunkHKernel:
         h_dtype: cutlass.Numeric = Float32,
         BT: int = 64,
         num_stages: int = 2,
+        has_track: bool = False,
     ) -> None:
         assert Hv % H == 0
         assert K_dim == V_dim == 128
@@ -55,6 +57,7 @@ class Sm100ChunkHKernel:
         self.h_dtype = h_dtype
         self.BT = BT
         self.num_stages = num_stages
+        self.has_track = has_track
         self.num_warps = 10
 
     @cute.jit
@@ -71,6 +74,8 @@ class Sm100ChunkHKernel:
         cu_seqlens: cute.Tensor,
         chunk_offsets: cute.Tensor,
         state_indices: cute.Tensor,
+        track_chunk_idx: Optional[cute.Tensor],
+        track_state_indices: Optional[cute.Tensor],
         stream: CUstream,
     ):
         tma_g2s = cpasync.CopyBulkTensorTileG2SOp()
@@ -101,6 +106,8 @@ class Sm100ChunkHKernel:
             cu_seqlens,
             chunk_offsets,
             state_indices,
+            track_chunk_idx,
+            track_state_indices,
         ).launch(grid=grid, block=block, stream=stream)
 
     @cute.kernel
@@ -117,6 +124,8 @@ class Sm100ChunkHKernel:
         cu_seqlens: cute.Tensor,
         chunk_offsets: cute.Tensor,
         state_indices: cute.Tensor,
+        track_chunk_idx: Optional[cute.Tensor],
+        track_state_indices: Optional[cute.Tensor],
     ):
         tid, _, _ = cute.arch.thread_idx()
         head_id, seq_id, _ = cute.arch.block_idx()
@@ -335,6 +344,11 @@ class Sm100ChunkHKernel:
             tid_ = tid % 128
             warp_id_ = warp_id % 4
             chunk_offset = chunk_offsets[seq_id]
+            track_chunk = Int32(-1)
+            track_slot = Int32(-1)
+            if cutlass.const_expr(self.has_track):
+                track_chunk = track_chunk_idx[seq_id]
+                track_slot = track_state_indices[seq_id]
 
             stage_id = 0
             vk_stage_id = 0
@@ -410,6 +424,10 @@ class Sm100ChunkHKernel:
                     h_src = sH if cutlass.const_expr(is_f32) else sH0
                     h_dst = tmaH[chunk_offset + chunk_id, head_id, None, None]
                     simple_tma_copy(H_tma_atom, h_src, h_dst)
+                    if cutlass.const_expr(self.has_track):
+                        if track_slot >= 0 and track_chunk == 0:
+                            track_dst = tmaHT[track_slot, head_id, None, None]
+                            simple_tma_copy(HT_tma_atom, sH0, track_dst)
                     with cute.arch.elect_one():
                         cute.arch.cp_async_bulk_commit_group()
 
@@ -453,6 +471,16 @@ class Sm100ChunkHKernel:
                     dst = cute.local_tile(sH[tid_, None], (32,), (i,))
                     cute.copy(cp_16B, h_bf16, dst)
 
+                    if cutlass.const_expr(self.has_track):
+                        if track_slot >= 0 and track_chunk == chunk_id:
+                            if cutlass.const_expr(is_f32):
+                                h_f32_rmem = cute.make_rmem_tensor(32, Float32)
+                                h_f32_rmem.store(h_f32)
+                                cute.copy(cp_16B, h_f32_rmem, sH0[tid_, (None, i)])
+                            else:
+                                sH0_dst = cute.local_tile(sH0[tid_, None], (32,), (i,))
+                                cute.copy(cp_16B, h_bf16, sH0_dst)
+
                 _tcgen05.wait_st()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(wh_in_mbar + stage_id)
@@ -476,6 +504,10 @@ class Sm100ChunkHKernel:
                 if warp_id_ == 3:
                     h_dst = tmaH[chunk_offset + chunk_id, head_id, None, None]
                     simple_tma_copy(H_tma_atom, sH, h_dst)
+                    if cutlass.const_expr(self.has_track):
+                        if track_slot >= 0 and track_chunk == chunk_id:
+                            track_dst = tmaHT[track_slot, head_id, None, None]
+                            simple_tma_copy(HT_tma_atom, sH0, track_dst)
                     with cute.arch.elect_one():
                         cute.arch.cp_async_bulk_commit_group()
 
@@ -484,6 +516,10 @@ class Sm100ChunkHKernel:
             # handle final state. reuse H0 smem.
             if warp_id_ == 0:
                 cute.arch.mbarrier_wait(vk_done_mbar + vk_stage_id, vk_parity)
+            elif warp_id_ == 3:
+                if cutlass.const_expr(self.has_track):
+                    with cute.arch.elect_one():
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
             cute.arch.barrier(barrier_id=1, number_of_threads=128)
             _tcgen05.fence_after_thread_sync()
 
@@ -501,10 +537,19 @@ class Sm100ChunkHKernel:
                     cute.copy(cp_16B, h_bf16, sH0_dst)
 
             cute.arch.barrier(barrier_id=1, number_of_threads=128)
+            fence_before_tma_store()
 
             if warp_id_ == 0:
                 ht_dst = tmaHT[state_slot, head_id, None, None]
                 simple_tma_copy(HT_tma_atom, sH0, ht_dst)
+                if cutlass.const_expr(self.has_track):
+                    if (
+                        track_slot >= 0
+                        and track_chunk == num_chunks
+                        and track_slot != state_slot
+                    ):
+                        track_dst = tmaHT[track_slot, head_id, None, None]
+                        simple_tma_copy(HT_tma_atom, sH0, track_dst)
                 with cute.arch.elect_one():
                     cute.arch.cp_async_bulk_commit_group()
             if warp_id_ == 1:
@@ -644,6 +689,7 @@ class Sm100ChunkHKernel:
         h_dtype: cutlass.Numeric = Float32,
         BT: int = 64,
         num_stages: int = 2,
+        has_track: bool = False,
     ):
         total_t = cute.sym_int()
         pad_t = cute.sym_int()
@@ -669,8 +715,20 @@ class Sm100ChunkHKernel:
         cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
         chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
         state_indices = make_fake_tensor(Int32, (num_sequences,), divisibility=1)
+        track_chunk_idx = (
+            make_fake_tensor(Int32, (num_sequences,), divisibility=1)
+            if has_track
+            else None
+        )
+        track_state_indices = (
+            make_fake_tensor(Int32, (num_sequences,), divisibility=1)
+            if has_track
+            else None
+        )
 
-        kernel = Sm100ChunkHKernel(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)
+        kernel = Sm100ChunkHKernel(
+            H, Hv, K_dim, V_dim, h_dtype, BT, num_stages, has_track=has_track
+        )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
             kernel,
@@ -685,6 +743,8 @@ class Sm100ChunkHKernel:
             cu_seqlens,
             chunk_offsets,
             state_indices,
+            track_chunk_idx,
+            track_state_indices,
             stream,
             options="--enable-tvm-ffi",
         )
@@ -704,6 +764,8 @@ def h_cutedsl(
     state_indices: torch.Tensor,
     BT: int = 64,
     num_stages: int = 2,
+    track_chunk_idx: Optional[torch.Tensor] = None,
+    track_state_indices: Optional[torch.Tensor] = None,
 ) -> None:
     """Compute H/V_new with the same argument order as the CUDA wrapper.
 
@@ -711,14 +773,19 @@ def h_cutedsl(
     each sequence to its row, so state gather/scatter fuses into the kernel's
     TMA load/store (no per-call state intermediates).
     """
-
+    assert (track_chunk_idx is None) == (track_state_indices is None), (
+        "track_chunk_idx and track_state_indices must be passed together"
+    )
+    has_track = track_chunk_idx is not None
     _, H, K_dim = K.shape
     _, Hv, V_dim = V.shape
     h_dtype = {
         torch.bfloat16: BFloat16,
         torch.float32: Float32,
     }[h0.dtype]
-    Sm100ChunkHKernel.compile(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)(
+    Sm100ChunkHKernel.compile(
+        H, Hv, K_dim, V_dim, h_dtype, BT, num_stages, has_track=has_track
+    )(
         K,
         V,
         W,
@@ -730,4 +797,6 @@ def h_cutedsl(
         cu_seqlens,
         chunk_offsets,
         state_indices,
+        track_chunk_idx,
+        track_state_indices,
     )
