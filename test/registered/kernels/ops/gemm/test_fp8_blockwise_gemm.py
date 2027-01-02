@@ -89,12 +89,14 @@ def test_accuracy(M, N, K, out_dtype):
 @pytest.mark.skipif(
     not is_sm120_supported(), reason="fp8_blockwise_scaled_mm requires SM120 (>= 12.0)"
 )
+@pytest.mark.parametrize("prequantized", [False, True])
 @pytest.mark.parametrize("M", [3, 32])
-def test_linear_takes_mn_major_weight_scale(M):
+def test_linear_takes_mn_major_weight_scale(M, prequantized):
     """The block-FP8 linear must accept an MN-major weight_scale: DSpark's stacked
     wkv weight carries one, and DeepSeek-V4 DSpark prefill crashed on it on SM120."""
     from sglang.srt.layers.quantization.fp8_utils import (
         cutlass_w8a8_block_fp8_linear_with_fallback,
+        sglang_per_token_group_quant_fp8_row_padded,
     )
 
     N, K = 1536, 4096
@@ -104,13 +106,21 @@ def test_linear_takes_mn_major_weight_scale(M):
     scale = torch.rand(N // 128, K // 128, device="cuda") * 1e-2 + 1e-3
     mn_major = scale.t().contiguous().t()
     assert mn_major.stride(-2) == 1
+    x_scale = None
+    if prequantized:
+        x, x_scale = sglang_per_token_group_quant_fp8_row_padded(x, 128)
 
     def run(weight_scale):
         return cutlass_w8a8_block_fp8_linear_with_fallback(
-            input=x, weight=weight, block_size=[128, 128], weight_scale=weight_scale
+            input=x,
+            weight=weight,
+            block_size=[128, 128],
+            weight_scale=weight_scale,
+            input_scale=x_scale,
         )
 
     torch.testing.assert_close(run(mn_major), run(scale), rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
