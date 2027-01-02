@@ -175,6 +175,7 @@ pub fn into_requests(
         image_data,
         encoder_handoff,
         mm_hashes,
+        mm_metadata,
         video_data,
         audio_data,
         lora_path,
@@ -659,6 +660,25 @@ pub fn into_requests(
         }
         g.mm_buffers
             .push(Buffer::inline("epd.handoff", handoff.into_bytes()));
+    }
+    if let Some(meta) = mm_metadata
+        && !meta.items.is_empty()
+    {
+        if is_batch
+            || requests
+                .iter()
+                .any(|g| g.input_ids.is_none() || g.mm.is_some())
+        {
+            return Err(Error::Validation(
+                "mm_metadata requires a single tokenized prompt with no raw media".into(),
+            ));
+        }
+        let encoded = serde_json::to_vec(&meta)
+            .map_err(|e| Error::Validation(format!("invalid mm_metadata: {e}")))?;
+        for g in &mut requests {
+            g.mm_buffers
+                .push(Buffer::inline("mm.metadata", encoded.clone()));
+        }
     }
     // Single requests only (batches rejected above). Malformed entries are
     // dropped here and warned about in `mm::apply_caller_hashes`, never a 400.

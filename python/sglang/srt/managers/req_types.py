@@ -50,6 +50,10 @@ _MM_IDENTITY_BYTES = 32
 _MM_WIDE_PAD_TAG = b"sglang-mm-wide-pad-v1"
 # Keep MM_PAD_SHIFT_VALUE + sentinel below 2**63 so it fits an int64 token ID.
 _MM_WIDE_PAD_MASK = (1 << 62) - 1
+# Shared wire prefix with external T / kv-lookup / P / D canonical MM hashing.
+_CANONICAL_MM_IDENTITY_PREFIX = b"sglang-mm-v1|"
+_CALLER_MM_HASH_HEX_LEN = 64
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +108,52 @@ def _compute_pad_values(identity: bytes) -> Tuple[int, ...]:
     )
 
 
+def validate_caller_mm_hash(content_hash: str) -> str:
+    """Validate a 64-char hex SHA-256 caller MM content hash and return lowercase."""
+    if not isinstance(content_hash, str):
+        raise ValueError(
+            f"Caller multimodal hash must be a 64-char hex string, got {type(content_hash).__name__}"
+        )
+    if len(content_hash) != _CALLER_MM_HASH_HEX_LEN or not all(
+        ch in _HEX_CHARS for ch in content_hash
+    ):
+        raise ValueError(
+            "Caller multimodal hash must be exactly 64 hexadecimal SHA-256 characters"
+        )
+    return content_hash.lower()
+
+
+def compute_canonical_mm_identity(
+    modality: Union[str, Modality], content_hash: str
+) -> bytes:
+    """Derive the 32-byte canonical multimodal identity from modality and SHA-256 hex hash."""
+    if isinstance(modality, Modality):
+        modality_str = modality.name.lower()
+    elif isinstance(modality, str) and modality:
+        modality_str = modality.lower()
+    else:
+        raise ValueError(f"Invalid multimodal modality: {modality!r}")
+    normalized_hash = validate_caller_mm_hash(content_hash)
+    return hashlib.sha256(
+        _CANONICAL_MM_IDENTITY_PREFIX
+        + modality_str.encode("utf-8")
+        + b"|"
+        + normalized_hash.encode("utf-8")
+    ).digest()
+
+
+def canonical_mm_pad_values(
+    modality: Union[str, Modality], content_hash: str
+) -> Tuple[int, ...]:
+    """Derive the 4-element wide int64 pad sentinel cycle for a canonical caller MM hash."""
+    return _compute_pad_values(compute_canonical_mm_identity(modality, content_hash))
+
+
+def canonical_mm_pad_value(modality: Union[str, Modality], content_hash: str) -> int:
+    """Derive the primary int64 pad sentinel for a canonical caller MM hash."""
+    return canonical_mm_pad_values(modality, content_hash)[0]
+
+
 # Any processor-owned value. Msgpack IPC pickles the ones it would not decode
 # back unchanged (tuples, dataclasses, transport proxies); see map_object_fields.
 MultimodalDataValue: TypeAlias = object
@@ -152,6 +202,12 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     routing_label: Optional[str] = None
     # True once a streaming session has evicted this item's feature payload.
     session_mm_released: bool = False
+    # Optional caller-supplied 64-char hex SHA-256 content hash (honored only
+    # when --trust-caller-mm-hashes is enabled).
+    content_hash: Optional[str] = None
+    # True when identity/pad_values derive from a trusted caller content_hash;
+    # keeps identity independent of processor_fingerprint across T/kv-lookup/P/D.
+    uses_canonical_caller_identity: bool = False
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -211,11 +267,22 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     def clear_identity(self) -> None:
         """Invalidate all derived state after slicing or replacing a feature."""
         self.hash = self.identity = self.pad_value = self.pad_values = None
+        self.uses_canonical_caller_identity = False
+
+    def set_canonical_caller_identity(self, content_hash: str) -> None:
+        """Derive identity and pad sentinels strictly from modality and caller SHA-256 hash."""
+        normalized = validate_caller_mm_hash(content_hash)
+        self.content_hash = normalized
+        self.processor_fingerprint = None
+        self.uses_canonical_caller_identity = True
+        self.set_identity(compute_canonical_mm_identity(self.modality, normalized))
 
     def bind_processor_fingerprint(self, fingerprint: str) -> bool:
         """Scope caches to the serving processor, once per request-owned item."""
         from sglang.srt.multimodal.cache.digest import structured_digest
 
+        if self.uses_canonical_caller_identity:
+            return False
         if self.processor_fingerprint == fingerprint:
             return False
         if self.processor_fingerprint is not None:

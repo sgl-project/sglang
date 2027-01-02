@@ -21,6 +21,7 @@ from sglang.srt.multimodal.cache import (
 )
 from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.runtime_context import get_context, get_mm
 from sglang.srt.utils import is_hip
 
 _CALLER_IDENTITY_KEYS = ("hash", "pad_value", "pad_values", "identity")
@@ -108,8 +109,16 @@ class KimiGridMMDataMixin:
 
     @staticmethod
     def reject_caller_image_identity(image_data, request_obj) -> None:
-        """Image identities must come from this processor, never from callers."""
-        if isinstance(request_obj, GenerateReqInput) and request_obj.mm_hashes:
+        """Image identities must come from this processor unless caller MM hashes are trusted."""
+        trust_caller = (
+            get_context().is_config_namespace_published("mm")
+            and get_mm().trust_caller_mm_hashes
+        )
+        if (
+            isinstance(request_obj, GenerateReqInput)
+            and request_obj.mm_hashes
+            and not trust_caller
+        ):
             raise ValueError("Caller-supplied mm_hashes are not supported for Kimi.")
         for item in image_data or []:
             if isinstance(item, Mapping):

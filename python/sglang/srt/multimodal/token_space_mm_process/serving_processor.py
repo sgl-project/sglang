@@ -50,7 +50,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
-from sglang.srt.runtime_context import get_exec, get_mm, get_serving
+from sglang.srt.runtime_context import get_context, get_exec, get_mm, get_serving
 from sglang.srt.utils import is_cuda, is_cuda_alike
 
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
@@ -355,10 +355,18 @@ class TokenSpaceSGLangProcessor:
         return changed
 
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
+        canonical_changed = False
         if (
-            self._bind_cache_namespaces(output.mm_items)
-            and output.padded_input_ids is not None
+            get_context().is_config_namespace_published("mm")
+            and get_mm().trust_caller_mm_hashes
         ):
+            for item in output.mm_items:
+                if item.content_hash is not None:
+                    item.set_canonical_caller_identity(item.content_hash)
+                    canonical_changed = True
+        if (
+            self._bind_cache_namespaces(output.mm_items) or canonical_changed
+        ) and output.padded_input_ids is not None:
             output.padded_input_ids = output.build_padded_input_ids(
                 output.input_ids, output.mm_items
             )

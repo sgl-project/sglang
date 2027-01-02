@@ -412,6 +412,8 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
 /// must decline to the full chat handler.
 const UNSUPPORTED_NON_BOOL_FIELDS: &[&str] = &[
     "input_ids",
+    "mm_metadata",
+    "encoder_handoff",
     "sampling_logprobs_mode",
     "video_config",
     "max_dynamic_patch",
