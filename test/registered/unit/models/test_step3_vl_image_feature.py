@@ -4,7 +4,9 @@ import unittest
 from types import SimpleNamespace
 
 import torch
+from PIL import Image
 from torch import nn
+from torchvision.transforms.functional import pil_to_tensor
 from transformers.activations import ACT2FN
 
 from sglang.srt.configs.step3_vl import Step3VisionEncoderConfig
@@ -19,13 +21,14 @@ from sglang.srt.models.step3_vl_10b import (
     StepVLForConditionalGeneration,
 )
 from sglang.srt.models.step3p7 import Step3p7ForConditionalGeneration
+from sglang.srt.multimodal.processors.step3_vl import ImagePatcher
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import parallel_scope, publish
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, stage="weekly", runner_config="cpu")
 
 PATCH_SIZE = 14
 THUMBNAIL_SIDE = 4 * PATCH_SIZE
@@ -99,6 +102,17 @@ class TestStep3ImageFeature(CustomTestCase):
             role="test",
         )
         torch.manual_seed(5)
+
+    def test_tensor_crops_match_pil_at_short_edge(self):
+        """Tiles that extend past the image must keep the same padding on both decode paths."""
+        patcher = ImagePatcher()
+        for size in ((1008, 336), (336, 1008)):
+            image = Image.new("RGB", size, "white")
+            _, expected, _ = patcher(image)
+            _, actual, _ = patcher(pil_to_tensor(image))
+            self.assertEqual(len(actual), 2)
+            for tile, reference in zip(actual, expected, strict=True):
+                torch.testing.assert_close(tile, pil_to_tensor(reference))
 
     def test_sliced_image_yields_patch_and_thumbnail_tokens(self):
         """An image item that carries patch_pixel_values must embed; the patch

@@ -159,8 +159,6 @@ provenance = {
     "private_work_root": os.environ["SGLANG_CI_ROOTLESS_WORK_ROOT"],
 }
 Path("test/nvidia-gb300-native-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
-    stream.write(f"SGLANG_CI_TEST_SOURCE_SHA={source_sha}\n")
 PYTHON
 python3 "$ROOTLESS_SCRIPT_DIR/probe_gb300_capabilities.py" python
 python3 "$ROOTLESS_SCRIPT_DIR/probe_gb300_capabilities.py" media

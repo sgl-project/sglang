@@ -79,7 +79,7 @@ Launch a server with MindSpore backend:
 <CodeGroup>
 ```bash Launch Server
 # Basic server startup
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/your/model \
     --host 0.0.0.0 \
     --device npu \
@@ -95,7 +95,7 @@ For distributed server with multiple nodes:
 <CodeGroup>
 ```bash Multi-node Distributed
 # Multi-node distributed server
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/your/model \
     --host 0.0.0.0 \
     --device npu \
@@ -117,7 +117,7 @@ Enable SGLang debug logging by log-level argument.
 
 <CodeGroup>
 ```bash Debug Mode
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/your/model \
     --host 0.0.0.0 \
     --device npu \

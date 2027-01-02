@@ -327,4 +327,4 @@ def test_lazy_node_registration(monkeypatch, first):
     assert module.NODE_CLASS_MAPPINGS is nodes.NODE_CLASS_MAPPINGS
     assert module.NODE_DISPLAY_NAME_MAPPINGS is nodes.NODE_DISPLAY_NAME_MAPPINGS
     with pytest.raises(AttributeError):
-        module.unknown_attribute
+        _ = module.unknown_attribute

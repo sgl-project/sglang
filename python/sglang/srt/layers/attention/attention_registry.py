@@ -89,7 +89,6 @@ def register_oot_linear_attention_backend(backend_class_name, factory, platform_
 def _check_runner_linear_attn_facts(runner) -> None:
     """Fail unless this runner's model, and the recurrent state it binds, are
     the ones its role's linear-attention kernels were resolved for."""
-    from sglang.srt.configs.model_execution import model_execution_config
     from sglang.srt.layers.attention.linear.selection import (
         LinearAttnFamily,
         linear_attn_model_facts,
@@ -98,7 +97,7 @@ def _check_runner_linear_attn_facts(runner) -> None:
     from sglang.srt.utils import is_cuda
 
     role = runner.model_role.value
-    entry = model_execution_config(runner.model_role)
+    entry = runner.execution_config
     if entry is None or entry.linear_attn_backends is None:
         raise RuntimeError(
             f"No linear-attention kernel choice was resolved for the {role} "
@@ -281,6 +280,11 @@ def create_ascend_backend(runner):
 
 @register_attention_backend("dsa")
 def create_dsa_backend(runner):
+    if getattr(runner.model_config, "ling_sparse_config", None) is not None:
+        from sglang.srt.layers.attention.ling.csa_attention import LingCSABackend
+
+        return LingCSABackend(runner)
+
     if _is_sail:
         from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
             SailDeepseekSparseAttnBackend,
@@ -300,6 +304,13 @@ def create_qsa_backend(runner):
     )
 
     return QwenSparseAttnBackend(runner)
+
+
+@register_attention_backend("sparse_mqa")
+def create_sparse_mqa_backend(runner):
+    from sglang.srt.layers.attention.sparse_mqa_backend import SparseMqaAttnBackend
+
+    return SparseMqaAttnBackend(runner)
 
 
 @register_attention_backend("dsv4")

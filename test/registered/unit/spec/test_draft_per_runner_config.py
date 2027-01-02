@@ -9,9 +9,7 @@ one constructor each — so they travel as arguments to the runner that owns the
 """
 
 import unittest
-from types import SimpleNamespace
 
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.model_runner import (
     ModelRunner,
     resolve_draft_attention_backend,
@@ -38,11 +36,6 @@ class TestDraftPerRunnerConfig(CustomTestCase):
         return server_args
 
     # -- the draft load format is the draft runner's own resolved value --------
-
-    def _load_format_of(self, *, is_draft_worker: bool):
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.is_draft_worker = is_draft_worker
-        return runner._resolve_draft_load_format()
 
     def test_the_draft_format_is_published_while_the_draft_loads(self):
         """Model code reads the load format off the bag as it builds."""
@@ -123,22 +116,6 @@ class TestDraftPerRunnerConfig(CustomTestCase):
             )
         )
         self.assertEqual((draft.prefill, draft.decode), ("triton", "triton"))
-
-    # -- the scheduler hands over the process's own config ---------------------
-
-    def _scheduler(self, server_args, create_worker):
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.server_args = server_args
-        scheduler.tp_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(model_config=SimpleNamespace(context_len=4096))
-        )
-        scheduler.nccl_port = 0
-        scheduler.spec_algorithm = SimpleNamespace(
-            is_none=lambda: False,
-            is_ngram=lambda: False,
-            create_worker=create_worker,
-        )
-        return scheduler
 
 
 if __name__ == "__main__":

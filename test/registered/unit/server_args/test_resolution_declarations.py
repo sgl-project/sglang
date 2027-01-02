@@ -19,6 +19,7 @@ import msgspec
 import msgspec.structs
 
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -103,6 +104,9 @@ class TestResolutionDeclarations(CustomTestCase):
 
         self.addCleanup(restore)
 
+    @unittest.mock.patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+    )
     def _resolve(self, extra):
         """A fully-resolved config: a real config.json, so the pipeline runs
         past its dummy-model early return."""
@@ -558,6 +562,9 @@ class TestDeclaredValuesAreNotEditedLater(CustomTestCase):
 
         self.addCleanup(restore)
 
+    @unittest.mock.patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+    )
     def _resolve_recording_each_entry(self, **supplied):
         """Resolve, deep-copying every stash entry the moment it is appended.
 

@@ -23,7 +23,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.runtime_context import get_context, get_exec
-from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
+from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_gfx1250_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
 
@@ -352,8 +352,8 @@ class AiterRunnerCore(MoeRunnerCore):
         if self.config.activation == "situ":
             from aiter.ops.flydsl.moe_common import GateMode
 
-            # gfx95: a GU-interleaved w13 passes INTERLEAVE in fused_moe_kwargs
-            if not (is_gfx95 and "gate_mode" in extra):
+            # gfx95, gfx1250: a GU-interleaved w13 passes INTERLEAVE in fused_moe_kwargs
+            if not ((is_gfx95 or is_gfx1250_supported()) and "gate_mode" in extra):
                 extra["gate_mode"] = GateMode.SEPARATED.value
             if self.config.gemm1_alpha is not None:
                 extra["beta"] = float(self.config.gemm1_alpha)
@@ -914,8 +914,6 @@ def post_permute_aiter_to_standard(
 
 def _post_permute_aiter_to_deepep(
     runner_output: AiterRunnerOutput,
-    quant_info: AiterMoeQuantInfo,
-    runner_config: MoeRunnerConfig,
     running_state: dict,
     is_normal: bool,
 ) -> CombineInput:
@@ -948,9 +946,7 @@ def post_permute_aiter_to_deepep_normal(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> CombineInput:
-    return _post_permute_aiter_to_deepep(
-        runner_output, quant_info, runner_config, running_state, is_normal=True
-    )
+    return _post_permute_aiter_to_deepep(runner_output, running_state, is_normal=True)
 
 
 @register_post_permute("aiter", "deepep_ll")
@@ -960,6 +956,4 @@ def post_permute_aiter_to_deepep_ll(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> CombineInput:
-    return _post_permute_aiter_to_deepep(
-        runner_output, quant_info, runner_config, running_state, is_normal=False
-    )
+    return _post_permute_aiter_to_deepep(runner_output, running_state, is_normal=False)
