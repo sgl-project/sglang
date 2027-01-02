@@ -63,10 +63,11 @@ class MoriTransport(Transport):
     wait_all() and wait() block in the engine.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, backend: str = "rdma"):
         # One engine per KVManager, owned here: close() drops it.
         self._engine = engine
         self._engine_desc = engine.get_engine_desc()
+        self.backend = backend
         # The MemoryDesc each key is registered with; None for a zero-length key.
         self._registrations: Dict[BufferKey, Optional[MemoryDesc]] = {}
         # The protocol writes one ranges array to every layer, and Mori offsets
@@ -77,6 +78,12 @@ class MoriTransport(Transport):
     def create(
         cls, *, engine_key: str, host: str, ib_device: str, init_timeout_s: float
     ) -> MoriTransport:
+        backend = envs.SGLANG_MORI_BACKEND.get()
+        if backend not in ("rdma", "xgmi"):
+            raise ValueError(
+                f"SGLANG_MORI_BACKEND must be rdma or xgmi, got {backend!r}"
+            )
+
         if ib_device:
             os.environ["MORI_RDMA_DEVICES"] = ib_device
 
@@ -87,6 +94,19 @@ class MoriTransport(Transport):
             timeout_s=init_timeout_s,
             what=f"Mori IOEngine({engine_key!r}, host={host!r})",
         )
+
+        if backend == "xgmi":
+            from mori.io import XgmiBackendConfig
+
+            # XGMI binds no port, so the RDMA port check below does not apply.
+            engine.create_backend(BackendType.XGMI, XgmiBackendConfig())
+            logger.debug(
+                "Initialized Mori IOEngine %s at %s (backend=xgmi)",
+                engine_key,
+                host,
+            )
+            return cls(engine=engine, backend=backend)
+
         poll_mode = PollCqMode.POLLING
 
         qp_per_transfer = envs.SGLANG_MORI_QP_PER_TRANSFER.get()
@@ -112,7 +132,7 @@ class MoriTransport(Transport):
             num_worker_threads,
             poll_mode.name,
         )
-        return cls(engine=engine)
+        return cls(engine=engine, backend=backend)
 
     @property
     def engine_key(self) -> str:

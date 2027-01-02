@@ -9,8 +9,10 @@ import numpy as np
 from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
+from sglang.srt.disaggregation.mori import transport as mori_transport
 from sglang.srt.disaggregation.mori.buffers import BufferKeys
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -180,6 +182,53 @@ class TestMoriLocalRegistration(CustomTestCase):
         register = self._register(state_len=0)
         self.assertEqual(register.call_count, 3)
         self.assertEqual(register.call_args.kwargs["length"], 0)
+
+
+class TestMoriBackendSelection(unittest.TestCase):
+    def _create(self, backend, *, port=12345):
+        engine = Mock()
+        engine.get_engine_desc.return_value = SimpleNamespace(port=port, key="test")
+        with (
+            patch.object(mori_transport, "IOEngine", return_value=engine),
+            envs.SGLANG_MORI_BACKEND.override(backend),
+        ):
+            transport = mori_transport.MoriTransport.create(
+                engine_key="test",
+                host="127.0.0.1",
+                ib_device=None,
+                init_timeout_s=1,
+            )
+        return engine, transport
+
+    def test_xgmi_creates_the_xgmi_backend_without_a_port(self):
+        from mori.io import XgmiBackendConfig
+
+        engine, transport = self._create("xgmi", port=0)
+        (backend_type, config), _ = engine.create_backend.call_args
+        self.assertEqual(backend_type, mori_transport.BackendType.XGMI)
+        self.assertIsInstance(config, XgmiBackendConfig)
+        self.assertEqual(transport.backend, "xgmi")
+
+    def test_rdma_still_creates_the_rdma_backend(self):
+        engine, transport = self._create("rdma")
+        (backend_type, config), _ = engine.create_backend.call_args
+        self.assertEqual(backend_type, mori_transport.BackendType.RDMA)
+        self.assertIsInstance(config, mori_transport.RdmaBackendConfig)
+        self.assertEqual(transport.backend, "rdma")
+
+    def test_unknown_backend_is_rejected_before_creating_the_engine(self):
+        with (
+            patch.object(mori_transport, "IOEngine") as io_engine,
+            envs.SGLANG_MORI_BACKEND.override("tcp"),
+        ):
+            with self.assertRaisesRegex(ValueError, "SGLANG_MORI_BACKEND"):
+                mori_transport.MoriTransport.create(
+                    engine_key="test",
+                    host="127.0.0.1",
+                    ib_device=None,
+                    init_timeout_s=1,
+                )
+        io_engine.assert_not_called()
 
 
 class TestMoriDsaStateElision(unittest.TestCase):
