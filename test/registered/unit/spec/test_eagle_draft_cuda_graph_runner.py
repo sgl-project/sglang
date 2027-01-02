@@ -488,7 +488,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 def _draft(batch, with_topology=False):
                     seen_at_tail_draft.append(draft_runner.shared_read_done_event)
                     return (
-                        SimpleNamespace(draft_token=torch.zeros(1)),
+                        torch.zeros(1, dtype=torch.int64),
                         torch.zeros(1),
                         torch.zeros(1),
                     )
@@ -502,6 +502,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     activate_step_by_batch=lambda bs: None,
                     speculative_num_steps=1,
                     _post_verify_graphs=None,
+                    _tail_draft_needs_cpu_seq_lens=True,
                     last_shared_read_runner=draft_runner,
                     verify=lambda batch, pp_proxy_tensors=None: SimpleNamespace(
                         next_draft_input=SimpleNamespace(),
