@@ -280,7 +280,7 @@ mod tests {
             }
         );
         let req = json!({"messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "original"}},
             {"type": "text", "text": " and "},
             {"type": "image_url", "image_url": "https://example.com/b.png"},
         ]}]});
@@ -300,6 +300,7 @@ mod tests {
         assert_eq!(rendered.media.len(), 2);
         assert_eq!(rendered.media[0].kind, MediaKind::Image);
         assert_eq!(rendered.media[0].source, "https://example.com/a.png");
+        assert_eq!(rendered.media[0].options["detail"], "original");
         assert_eq!(rendered.media[1].source, "https://example.com/b.png");
 
         let spoofed = json!({"messages": [{"role": "user", "content": [

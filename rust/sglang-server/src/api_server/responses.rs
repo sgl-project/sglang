@@ -1121,6 +1121,12 @@ impl Responses<'_> {
             ));
         };
         let plan = self.plan(request, stream)?;
+        // Only HTTP sends the plan through Chat, which attaches media to generation.
+        if sglang_processor::has_media_parts(&plan.chat_body["messages"]) {
+            return Err(ResponsesFailure::invalid(
+                "gRPC Responses does not support media input",
+            ));
+        }
         let entries = CHAT_REQUEST_KEYS.iter().filter_map(|&key| {
             plan.chat_body
                 .get(key)
@@ -2162,6 +2168,44 @@ mod tests {
             panic!("expected generate request");
         };
         (reasoning_options.force_reasoning, generate)
+    }
+
+    #[tokio::test]
+    async fn grpc_responses_rejects_images_before_generation() {
+        use crate::api_server::http::openai::test_utils::intake_core_handle;
+
+        let server_args = ServerArgs::default();
+        let (core, rx) = intake_core_handle(&server_args);
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{% for m in messages %}{% for p in m.content %}{% if p.type == 'image_url' %}<image>{% endif %}{% endfor %}{% endfor %}"
+        })).unwrap();
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        let req = serde_json::from_value(json!({
+            "store": false, "input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "original"}
+            ]}]
+        })).unwrap();
+        let plan = responses.plan(&req, false).unwrap();
+        assert_eq!(
+            plan.chat_body["messages"][0]["content"][0]["image_url"]["detail"],
+            "original"
+        );
+        let error = responses
+            .submit(&req, false)
+            .await
+            .err()
+            .expect("image was silently dropped");
+        assert_eq!(
+            error.grpc_status().code(),
+            Code::InvalidArgument,
+            "{error:?}"
+        );
+        assert!(error.message.contains("media"), "{error:?}");
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]

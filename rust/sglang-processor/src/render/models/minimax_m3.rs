@@ -693,13 +693,13 @@ mod tests {
     #[test]
     fn images_come_back_with_their_options() {
         let formatter = checkpoint(IMAGE_TEMPLATE);
-        let capped = json!({"url": "a", "max_long_side_pixel": 448, "detail": "high"});
+        let capped = json!({"url": "a", "max_long_side_pixel": 448, "detail": "default"});
         let request = json!({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": capped},
             image("b"),
             {"type": "image_url", "image_url": "c"},
         ]}]});
-        let expected_options = json!({"max_long_side_pixel": 448, "detail": "high"})
+        let expected_options = json!({"max_long_side_pixel": 448, "detail": "auto"})
             .as_object()
             .unwrap()
             .clone();

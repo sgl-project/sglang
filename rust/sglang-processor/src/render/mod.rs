@@ -232,6 +232,13 @@ impl ValidatedChat {
         Ok((Self(body), tools))
     }
 
+    /// Resolve image aliases before Dynamo deserializes a multimodal chat.
+    pub fn normalize_image_details(&mut self) {
+        if let Some(Value::Array(messages)) = self.0.get_mut("messages") {
+            messages.iter_mut().for_each(media::normalize_image_details);
+        }
+    }
+
     pub fn body(&self) -> &Value {
         &self.0
     }
