@@ -3830,10 +3830,15 @@ def _captures_cudnn_attention(
     )
 
 
-def _has_extra_attention_inputs(args: tuple, kwargs: dict) -> bool:
+def _has_extra_attention_inputs(
+    args: tuple,
+    kwargs: dict,
+    *,
+    allow_replicated_counts: bool = False,
+) -> bool:
     if any(arg is not None for arg in args[3:]):
         return True
-    return any(
+    if any(
         kwargs.get(key) is not None
         for key in (
             "attn_mask",
@@ -3846,15 +3851,19 @@ def _has_extra_attention_inputs(args: tuple, kwargs: dict) -> bool:
             "k_prefix",
             "v_prefix",
         )
-    ) or any(
-        bool(kwargs.get(key))
-        for key in (
+    ):
+        return True
+    flag_keys = (
+        ("qkv_pre_all_to_all",)
+        if allow_replicated_counts
+        else (
             "num_replicated_prefix",
             "num_replicated_suffix",
             "num_replicated_kv_prefix",
             "qkv_pre_all_to_all",
         )
     )
+    return any(bool(kwargs.get(key)) for key in flag_keys)
 
 
 def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
@@ -3908,7 +3917,9 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             isinstance(attn_impl, _fa_mod.FlashAttentionImpl)
             and _fa_mod.fa_ver == 3
             and not attn_impl._request_skip_softmax_threshold()[0]
-            and not _has_extra_attention_inputs(args, kwargs)
+            and not _has_extra_attention_inputs(
+                args, kwargs, allow_replicated_counts=True
+            )
         )
 
     # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
