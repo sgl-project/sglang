@@ -45,6 +45,13 @@ def could_start_header(text: str) -> bool:
         return True
     if not (stripped.startswith("to=") or "to=".startswith(stripped[:3])):
         return False
+    # Padding is valid only directly before a complete or partial self delimiter.
+    self_header = f"to={REASONING_RECIPIENT}"
+    if stripped.startswith(self_header):
+        tail = stripped[len(self_header) :]
+        if tail[:1].isspace():
+            marker = tail.lstrip()
+            return marker.startswith(MESSAGE) or MESSAGE.startswith(marker)
     if MESSAGE in stripped:
         return True
     recipient, angle, marker = stripped[3:].partition("<")
