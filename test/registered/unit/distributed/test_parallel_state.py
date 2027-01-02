@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -200,6 +201,101 @@ def test_lm_head_vp_groups_alias_or_stay_inside_a_pp_stage(tp, dp, pp, vp, alias
                 assert all(len({r // tp for r in ranks}) == 1 for ranks in groups)
         finally:
             parallel_state.destroy_model_parallel()
+
+
+@pytest.fixture
+def coordinator():
+    with (
+        patch.object(dist, "get_rank", return_value=0),
+        patch.object(dist, "new_group", side_effect=[Mock(), Mock()]),
+        patch.object(parallel_state, "_register_group"),
+        patch.object(
+            parallel_state,
+            "_group_coordinator_device",
+            return_value=torch.device("cpu"),
+        ),
+        patch.object(
+            parallel_state, "get_torch_distributed_pg_options", return_value=None
+        ),
+    ):
+        return parallel_state.GroupCoordinator(
+            group_ranks=[[0, 1]],
+            local_rank=0,
+            torch_distributed_backend="gloo",
+            group_name="test_quick_reduce",
+            use_pynccl=False,
+            use_mscclpp=False,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_all_reduce=False,
+            use_hpu_communicator=False,
+            use_xpu_communicator=False,
+        )
+
+
+def test_quick_allreduce_precedes_custom_allreduce_and_symmetric_memory(coordinator):
+    coordinator.qr_comm = Mock(disabled=False)
+    coordinator.qr_comm.should_quick_allreduce.return_value = True
+    coordinator.ca_comm = Mock(disabled=False)
+    coordinator.ca_comm.should_custom_ar.return_value = True
+    coordinator.pynccl_comm = Mock()
+    coordinator.pynccl_comm.change_state.return_value = nullcontext()
+    coordinator.is_symmetric_memory_enabled = Mock(return_value=True)
+    coordinator.debug_check_symmetric_mempool = Mock()
+    input_ = Mock(is_cpu=False)
+    quick_output = object()
+
+    with (
+        patch.object(parallel_state.torch.compiler, "is_compiling", return_value=False),
+        patch.object(parallel_state, "is_hip", return_value=True),
+        patch.object(
+            parallel_state, "outplace_all_reduce", return_value=quick_output
+        ) as outplace_all_reduce,
+    ):
+        output = coordinator.all_reduce(input_)
+
+    assert output is quick_output
+    outplace_all_reduce.assert_called_once_with(
+        input_,
+        group_name=coordinator.unique_name,
+        outplace_all_reduce_method="qr",
+    )
+    coordinator.ca_comm.should_custom_ar.assert_called_once_with(input_)
+    coordinator.pynccl_comm.all_reduce.assert_not_called()
+
+
+def test_auto_outplace_resolution_prefers_quick_allreduce(coordinator):
+    coordinator.qr_comm = Mock(disabled=False)
+    coordinator.qr_comm.should_quick_allreduce.return_value = True
+    coordinator.ca_comm = Mock(disabled=False)
+    coordinator.ca_comm.should_custom_ar.return_value = True
+    input_ = Mock()
+
+    with patch.object(parallel_state, "is_hip", return_value=True):
+        method = coordinator._resolve_outplace_all_reduce_method(input_)
+
+    assert method == "qr"
+
+
+@pytest.mark.parametrize("has_quick_allreduce", [False, True])
+def test_destroy_handles_quick_allreduce_before_process_groups(
+    coordinator, has_quick_allreduce
+):
+    events = []
+    if has_quick_allreduce:
+        coordinator.qr_comm = Mock()
+        coordinator.qr_comm.close.side_effect = lambda: events.append("qr")
+    device_group, cpu_group = coordinator.device_group, coordinator.cpu_group
+
+    with patch.object(
+        parallel_state.torch.distributed,
+        "destroy_process_group",
+        side_effect=lambda group: events.append(group),
+    ):
+        coordinator.destroy()
+
+    expected = ["qr"] if has_quick_allreduce else []
+    assert events == [*expected, device_group, cpu_group]
+    assert getattr(coordinator, "qr_comm", None) is None
 
 
 @pytest.mark.parametrize("custom_allreduce_enabled", [False, True])

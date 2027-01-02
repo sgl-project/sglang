@@ -602,8 +602,7 @@ class GroupCoordinator:
         self.debug_check_symmetric_mempool = debug_check_symmetric_mempool
         if is_hip():
             from sglang.srt.distributed.device_communicators.quick_all_reduce import (
-                QuickAllReduce,
-                qr_rocm_arch_available,
+                create_quick_allreduce,
             )
 
         self.pynccl_comm: Optional[PyNcclCommunicator] = None
@@ -623,7 +622,7 @@ class GroupCoordinator:
             )
 
         self.ca_comm: Optional[Any] = None
-        self.qr_comm: Optional[QuickAllReduce] = None
+        self.qr_comm: Optional[Any] = None
         self.tlx_ar_comm: Optional[Any] = None
         self._on_destroy: List[Callable[[], None]] = []
 
@@ -673,18 +672,17 @@ class GroupCoordinator:
                     group=self.cpu_group, device=self.device, world_size=self.world_size
                 )
 
-            if self.use_quick_allreduce and is_hip():
-                try:
-                    # Initialize a custom quick all-reduce implementation for AMD
-                    # when rocm >= gfx942. Quick reduce is designed as a
-                    # complement to custom allreduce.
-                    # Based on quickreduce (https://github.com/mk1-project/quickreduce).
-                    if qr_rocm_arch_available():
-                        self.qr_comm = QuickAllReduce(
-                            group=self.cpu_group, device=self.device
-                        )
-                except Exception as e:
-                    logger.warning(f"Failed to initialize QuickAllReduce: {e}")
+                # QuickReduce codecs are lossy, and whether a message uses one
+                # depends on its size, so deterministic runs must not use it.
+                if (
+                    self.use_quick_allreduce
+                    and not self._deterministic_collectives_enabled()
+                ):
+                    # Constructor failures must propagate to prevent ranks from
+                    # selecting different collective implementations.
+                    self.qr_comm = create_quick_allreduce(
+                        group=self.cpu_group, device=self.device
+                    )
         elif self.world_size > 1 and is_hip():
             logger.info("[AR] All-reduce call path: NCCL (custom AR disabled)")
 
@@ -928,10 +926,17 @@ class GroupCoordinator:
         ) or (
             self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
         )
+        should_use_quick_allreduce = (
+            is_hip()
+            and self.qr_comm is not None
+            and not self.qr_comm.disabled
+            and self.qr_comm.should_quick_allreduce(input_)
+        )
         if (
             pynccl_comm is not None
             and self.is_symmetric_memory_enabled()
             and not should_use_pymscclpp_allreduce
+            and not should_use_quick_allreduce
             and not should_use_custom_allreduce
         ):
             self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
@@ -945,6 +950,7 @@ class GroupCoordinator:
         outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
             input_=input_,
             should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
+            should_use_quick_allreduce=should_use_quick_allreduce,
         )
         if outplace_all_reduce_method is not None:
             return outplace_all_reduce(
@@ -1124,7 +1130,9 @@ class GroupCoordinator:
         self,
         input_: torch.Tensor,
         should_use_pymscclpp_allreduce: Optional[bool] = None,
+        should_use_quick_allreduce: Optional[bool] = None,
     ) -> Optional[str]:
+        is_rocm = is_hip()
         if should_use_pymscclpp_allreduce is None:
             should_use_pymscclpp_allreduce = (
                 self.pymscclpp_comm is not None
@@ -1137,6 +1145,15 @@ class GroupCoordinator:
             and self.tlx_ar_comm.should_all_reduce(input_)
         ):
             return "tlx"
+        if should_use_quick_allreduce is None:
+            should_use_quick_allreduce = (
+                is_rocm
+                and self.qr_comm is not None
+                and not self.qr_comm.disabled
+                and self.qr_comm.should_quick_allreduce(input_)
+            )
+        if is_rocm and should_use_quick_allreduce:
+            return "qr"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1154,12 +1171,6 @@ class GroupCoordinator:
             and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
         ):
             return "pcie_ipc"
-        if (
-            self.qr_comm is not None
-            and not self.qr_comm.disabled
-            and self.qr_comm.should_quick_allreduce(input_)
-        ):
-            return "qr"
         if self.pymscclpp_comm is not None and should_use_pymscclpp_allreduce:
             return "pymscclpp"
         if (
@@ -2418,6 +2429,10 @@ class GroupCoordinator:
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
+        qr_comm = getattr(self, "qr_comm", None)
+        if qr_comm is not None:
+            qr_comm.close()
+            self.qr_comm = None
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
