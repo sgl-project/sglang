@@ -13,8 +13,10 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
-from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.embed_types import PositionalEmbeds
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InitLoadBackParams,
@@ -39,7 +41,10 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaCacheSpan,
     MediaPrefixIdentity,
 )
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kits.unified_radix_cache.config import CacheConfig
+from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.test_utils import fork_ranks
 from sglang.test.tree_slots import index_slots
 
@@ -893,6 +898,68 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         collector.log_storage_prefetch_unfulfilled_tokens.assert_called_once_with(
             6, "unservable_prefix"
         )
+
+
+class TestEmbedOverrideStagedPrefetch(unittest.TestCase):
+    def _admit_after_l3_hit(self, positional_embed_overrides):
+        # Returns (prefix_len, host_hit_length) after a staged L3 fetch.
+        cache, _, _ = build_fixture(
+            CacheConfig(
+                page_size=4,
+                components=(ComponentType.FULL,),
+                kv_size=64,
+                max_context_len=64,
+            )
+        )
+        cache.cache_controller = SimpleNamespace(
+            mem_pool_host=SimpleNamespace(anchor_entry=SimpleNamespace(host_pool=None))
+        )
+        cache.hicache_storage_pass_prefix_keys = False
+        pipeline = BufferModePipeline(cache, None, write_backlog_cap=1 << 20)
+
+        def stage_l3_hit(request, last_host_node, new_input_tokens, *args, **kwargs):
+            # The completed fetch, keyed as _build_staged_prefetch keys it.
+            prefix_tokens = list(kwargs["matched_prefix_tokens"])
+            pipeline.staged_prefetches[request] = _StagedPrefetch(
+                request=request,
+                key_tokens=array("q", prefix_tokens + list(new_input_tokens)),
+                extra_key=kwargs["extra_key"],
+                cache_salt=kwargs["cache_salt"],
+                matched_len=len(prefix_tokens),
+                num_tokens=len(new_input_tokens),
+                occupied_tokens=len(new_input_tokens),
+                host_indices=torch.arange(len(new_input_tokens)),
+                aux_xfers=[],
+                hash_values=[],
+                operation_id=1,
+            )
+            return True
+
+        cache.prefetch_from_storage = stage_l3_hit
+        scheduler = SimpleNamespace(
+            enable_unified_cache_external_linker=False,
+            enable_hicache_storage=True,
+            enable_lmcache=False,
+            tree_cache=cache,
+        )
+        req = Req(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=array("q", list(range(100, 117))),
+            sampling_params=SamplingParams(max_new_tokens=1),
+            positional_embed_overrides=positional_embed_overrides,
+        )
+        Scheduler._prefetch_kvcache(scheduler, req)
+        req.init_next_round_input(cache)
+        self.assertTrue(pipeline.prepare_staged_prefetch(req))
+        return req.prefix_len, req.host_hit_length
+
+    def test_embed_override_request_takes_no_staged_storage_hit(self):
+        """Same token ids with other override vectors must not reuse cached KV,
+        also through a buffer_only staged L3 fetch."""
+        self.assertEqual(self._admit_after_l3_hit(None), (0, 16))
+        overrides = PositionalEmbeds(embeds=torch.randn(1, 16), positions=[2])
+        self.assertEqual(self._admit_after_l3_hit(overrides), (0, 0))
 
 
 if __name__ == "__main__":
