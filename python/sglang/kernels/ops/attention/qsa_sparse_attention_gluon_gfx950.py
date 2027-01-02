@@ -77,7 +77,7 @@ def _attention_metadata(grid, kernel, args):
     value_dim = args["VALUE_DIM"]
     kv_bytes = args["k_cache"].element_size()
     splits = args["num_splits"]
-    out_bytes = heads * value_dim * 2 * splits
+    out_bytes = heads * value_dim * args["partial_out"].element_size() * splits
     return {
         "name": kernel.name,
         "flops16": 2 * rows * heads * width * (head_dim + value_dim),
@@ -95,9 +95,11 @@ def _merge_metadata(grid, kernel, args):
     rows_heads = grid[0] * grid[1]
     value_dim = args["VALUE_DIM"]
     splits = args["num_splits"]
+    partial_bytes = args["partial_out"].element_size()
     return {
         "name": kernel.name,
-        "bytes": rows_heads * (splits * (value_dim * 2 + 4) + value_dim * 2),
+        "bytes": rows_heads
+        * (splits * (value_dim * partial_bytes + 4) + value_dim * 2),
     }
 
 
@@ -463,7 +465,7 @@ def gluon_qsa_sparse_attention_gfx950(
         ) * num_splits + split
         gl.store(
             partial_out + part[:, None] * VALUE_DIM + o_d[None, :],
-            out.to(gl.float16),
+            out.to(partial_out.dtype.element_ty),
             mask=head_mask,
         )
         # Base-2 log-sum-exp; -inf marks a split without valid slots.
@@ -607,9 +609,11 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     )
     use_split = num_splits > 1
     if use_split:
+        # BF16 values can exceed the FP16 range; FP8 values cannot.
+        fp8_cache = k_cache.dtype == torch.float8_e4m3fn
         partial_out = torch.empty(
             (rows, num_heads, num_splits, value_dim),
-            dtype=torch.float16,
+            dtype=torch.float16 if fp8_cache else torch.float32,
             device=q.device,
         )
         partial_lse = torch.empty(

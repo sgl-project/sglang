@@ -103,6 +103,8 @@ class TestQSASparseAttentionGfx950(CustomTestCase):
         ):
             with self.subTest(rows=rows, kv_dtype=kv_dtype):
                 q, k, v, selection = _inputs(rows, seed=0, kv_dtype=kv_dtype)
+                if kv_dtype == torch.bfloat16:
+                    v *= 1e7  # Averages of these values exceed the FP16 range.
                 out = _launch(q, k, v, selection)
                 slots = _slots(*selection)
                 ref = qsa_sparse_attention_reference(q, k, v, slots, _DIM**-0.5)
