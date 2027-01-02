@@ -1931,6 +1931,51 @@ def _checkpoint_shard_rank() -> int:
     return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
+# Workaround for #64031: on integrated GPUs (GB10), copying a memory-mapped
+# safetensors tensor straight into CUDA is ~70x slower than copying from
+# anonymous CPU memory.
+_SHARDED_COPY_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+def _copy_loaded_tensor(
+    destination: torch.Tensor,
+    source: torch.Tensor,
+    chunk_bytes: int = _SHARDED_COPY_CHUNK_BYTES,
+) -> None:
+    if (
+        source.device.type != "cpu"
+        or destination.device.type != "cuda"
+        or not get_platform().is_integrated_gpu
+    ):
+        destination.copy_(source)
+        return
+    nbytes = source.numel() * source.element_size()
+    if source.dim() == 0 or nbytes <= chunk_bytes or source.shape[0] <= 1:
+        destination.copy_(source.clone())
+        return
+    row_bytes = (source.numel() // source.shape[0]) * source.element_size()
+    if row_bytes == 0 or row_bytes > chunk_bytes:
+        destination.copy_(source.clone())
+        return
+    rows = chunk_bytes // row_bytes
+    for start in range(0, source.shape[0], rows):
+        end = min(start + rows, source.shape[0])
+        destination[start:end].copy_(source[start:end].clone())
+
+
+def _loaded_tensor_to(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    device = torch.device(device)
+    if (
+        tensor.device.type == "cpu"
+        and device.type == "cuda"
+        and get_platform().is_integrated_gpu
+    ):
+        out = torch.empty_like(tensor, device=device)
+        _copy_loaded_tensor(out, tensor)
+        return out
+    return tensor.to(device)
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
@@ -2135,7 +2180,7 @@ class ShardedStateLoader(BaseModelLoader):
                             key,
                             param_shape,
                         )
-                    param_data.copy_(tensor)
+                    _copy_loaded_tensor(param_data, tensor)
                     state_dict.pop(key)
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
@@ -2173,7 +2218,7 @@ class ShardedStateLoader(BaseModelLoader):
             source.chunk(num_parts, dim=split_dim),
             destination.chunk(num_parts, dim=split_dim),
         ):
-            dst.narrow(split_dim, 0, src.shape[split_dim]).copy_(src)
+            _copy_loaded_tensor(dst.narrow(split_dim, 0, src.shape[split_dim]), src)
 
     @staticmethod
     def save_model(
@@ -2975,7 +3020,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                         delattr(module, attr_name)
                     except AttributeError:
                         pass
-                setattr(module, attr_name, tensor.to(target_device))
+                setattr(module, attr_name, _loaded_tensor_to(tensor, target_device))
                 continue
             if r["name"] not in state_dict:
                 continue
@@ -2992,7 +3037,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                     "Re-dump with matching quant/parallel config, or set "
                     "verify_on_load and check process_weights_after_loading."
                 )
-            param_data.copy_(tensor)
+            _copy_loaded_tensor(param_data, tensor)
             loaded_param_keys.add(r["name"])
 
         cached.clear()
