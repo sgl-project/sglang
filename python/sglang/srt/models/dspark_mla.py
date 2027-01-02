@@ -560,6 +560,10 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
         if isinstance(self.markov_head, MistralLarge4RNNHead):
             self.markov_head.refresh_split_joint_weights()
 
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        self._refresh_derived_weights()
+
     def _refresh_after_direct_weight_update(self) -> None:
         # Direct tensor updates write param.data without going through load_weights.
         self._refresh_derived_weights()
