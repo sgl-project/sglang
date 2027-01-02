@@ -138,6 +138,16 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         self.tool_close_token_ids = tool_close_token_ids(
             get_serving().tool_call_parser, self.tokenizer
         )
+        if (
+            get_serving().tool_call_parser == "apertus2509"
+            and self.tokenizer is not None
+        ):
+            # The Apertus tool closer also serves as an EOS token.
+            suffix_ids = self.tokenizer.encode(
+                "<|tools_suffix|>", add_special_tokens=False
+            )
+            if len(suffix_ids) == 1:
+                self.tool_close_token_ids |= {suffix_ids[0]}
 
         self.soft_watchdog = Watchdog.create(
             debug_name="DetokenizerManager",
