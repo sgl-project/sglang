@@ -1199,6 +1199,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 intermediate_size=self.intermediate_size_per_partition,
                 is_gated=base_layer.moe_runner_config.is_gated,
             )
+            from sglang.srt.layers.quantization.modelopt_quant import (
+                warn_if_up_scale_ratio_unused,
+            )
+
+            warn_if_up_scale_ratio_unused(self._quant_info)
         elif runner_backend.is_triton():
             assert base_layer.quant_method is not None, "Quant method must be set"
             self._quant_info = base_layer.quant_method.get_triton_quant_info(base_layer)

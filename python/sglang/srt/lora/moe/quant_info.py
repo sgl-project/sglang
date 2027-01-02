@@ -461,6 +461,11 @@ class MoeLoraNvFp4MarlinQuantInfo(MoeLoraMarlinQuantInfo):
 
     @classmethod
     def from_layer(cls, base_layer: FusedMoE) -> MoeLoraNvFp4MarlinQuantInfo:
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            warn_if_up_scale_ratio_unused,
+        )
+
+        warn_if_up_scale_ratio_unused(base_layer)
         return cls(
             w13_global_scale=base_layer.w13_weight_scale_2,
             w2_global_scale=base_layer.w2_weight_scale_2,

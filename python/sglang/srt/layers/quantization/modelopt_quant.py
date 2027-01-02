@@ -59,7 +59,6 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
     apply_fp4_marlin_linear,
-    check_gated_w13_scale_collapse_for_marlin,
     prepare_moe_nvfp4_layer_for_marlin,
     prepare_nvfp4_layer_for_marlin,
 )
@@ -2737,6 +2736,17 @@ def _share_w13_scale(
     return shared
 
 
+def warn_if_up_scale_ratio_unused(source) -> None:
+    """The LoRA MoE runners call the Marlin kernels with the gate's global scale
+    only, so they do not apply the w13_up_scale_ratio of ``source``, a Marlin
+    quant info or a loaded MoE layer."""
+    if getattr(source, "w13_up_scale_ratio", None) is not None:
+        logger.warning_once(
+            "w1_weight_scale_2 must match w3_weight_scale_2 for NVFP4 MoE LoRA. "
+            "Accuracy may be affected."
+        )
+
+
 def _worker_device_capability() -> Tuple[int, int]:
     # The GPU this worker runs on, which is not device 0 under --base-gpu-id.
     return get_device_capability(torch.cuda.current_device())
@@ -3245,35 +3255,30 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
-            # Marlin supports only a single shared w1/w3 weight scale, so collapse
-            # the gate/up columns to the gate scale here (a shard Marlin pads
-            # refuses columns that are not exactly equal instead). FlashInfer
-            # CUTLASS and CuTe DSL fold the halves onto one scale below
-            # (_share_w13_scale); TRT-LLM keeps both (see _compute_gemm1_alphas)
-            # and folds them only under a GEMM1 clamp.
-            if layer.moe_runner_config.is_gated:
-                if layer.w13_weight_scale_2.dim() == 1:
-                    # Some checkpoints store a shared scale for w1/w3.
-                    w13_weight_scale_2 = layer.w13_weight_scale_2
-                else:
-                    if layer.w13_weight_scale_2.shape[1] >= 2:
-                        check_gated_w13_scale_collapse_for_marlin(
-                            intermediate_size=layer.w13_weight.shape[1] // 2,
-                            w1_global_scale=layer.w13_weight_scale_2[:, 0],
-                            w3_global_scale=layer.w13_weight_scale_2[:, 1],
+            # The Marlin kernel takes a single w1/w3 weight scale per expert, so
+            # it gets the gate's. Where the up scale differs, the Marlin runner
+            # rescales the up half of the GEMM1 output by up / gate (see
+            # w13_up_scale_ratio). Other backends keep the raw scale and split
+            # the halves later (see _compute_gemm1_alphas).
+            layer.w13_up_scale_ratio = None
+            w13_weight_scale_2 = layer.w13_weight_scale_2
+            if layer.moe_runner_config.is_gated and w13_weight_scale_2.dim() > 1:
+                gate_scale = w13_weight_scale_2[:, 0]
+                if w13_weight_scale_2.shape[1] >= 2:
+                    up_scale = w13_weight_scale_2[:, 1]
+                    if get_exec().moe.enable_paged_experts:
+                        # Every chunk needs the same per-expert parameter layout.
+                        ratio = torch.where(
+                            up_scale == gate_scale,
+                            1.0,
+                            up_scale.float() / gate_scale.float(),
                         )
-                        if not torch.allclose(
-                            layer.w13_weight_scale_2[:, 0],
-                            layer.w13_weight_scale_2[:, 1],
-                        ):
-                            logger.warning_once(
-                                "w1_weight_scale_2 must match w3_weight_scale_2. "
-                                "Accuracy may be affected."
-                            )
-
-                    w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0]
-            else:
-                w13_weight_scale_2 = layer.w13_weight_scale_2[:]
+                        copy_or_rebind_param(layer, "w13_up_scale_ratio", ratio)
+                    elif not torch.equal(up_scale, gate_scale):
+                        layer.w13_up_scale_ratio = (
+                            up_scale.float() / gate_scale.float()
+                        ).contiguous()
+                w13_weight_scale_2 = gate_scale
             copy_or_rebind_param(
                 layer,
                 "w13_weight_scale_2",
@@ -3772,6 +3777,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             weight_bits=4,
             w13_global_scale=layer.w13_weight_scale_2,
             w2_global_scale=layer.w2_weight_scale_2,
+            w13_up_scale_ratio=getattr(layer, "w13_up_scale_ratio", None),
             expert_map=expert_map,
             global_num_experts=global_num_experts,
         )
