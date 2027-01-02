@@ -509,7 +509,10 @@ class Magi2MultiHeadRouter(nn.Module):
             return routed
         from sglang.kernels.ops.diffusion import magi2_route_post_exact
 
-        return magi2_route_post_exact(
+        return magi2_route_post_exact(*self._base_route_inputs(tokens))
+
+    def _base_route_inputs(self, tokens: torch.Tensor):
+        return (
             self._base_logits(tokens),
             self.expert_bias,
             self.top_k,
@@ -2610,13 +2613,19 @@ class Magi2MultiHeadMoE(nn.Module):
             prefetch_args = {}
             release = None
             if self.ep_size in (1, 2):
+                from sglang.kernels.ops.diffusion.routing.magi2_route_triton import (
+                    _route_post_exact_cuda,
+                )
+
                 # SM120 consumes head-local IDs directly from the Base router.
                 packed, release, take_head = acquire_experts(fp4)
                 if packed is not None:
                     prefetch_args["packed"] = packed
                 if take_head is not None:
                     prefetch_args["take_head"] = take_head
-                ids, weights, _, _ = self.router.route_base_ranked(owned)
+                ids, weights = _route_post_exact_cuda(
+                    *self.router._base_route_inputs(owned)
+                )
                 tokens = owned
             else:
                 routed = self.router.route_ranked(owned, with_ranks=False)
