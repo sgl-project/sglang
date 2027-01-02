@@ -724,7 +724,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) pa_cmb(const P p) {
   const int nf = C >= G2 ? r.z - k + 2 : 0;
   // no empty chunk (C >= G2): the count is known, thread 32 waits while the list is built
   if (tid == 32 && nf)
-    while (ld_acquire(NC(p) + 2 * u + rk) < 12 * nf)
+    while (ld_acquire(NC(p) + 2 * u + rk) < (4 * CW) * nf)
       __nanosleep(32);
   // pieces in tree order: thread i takes chunk k - 1 + i of slice i & 3
   {
@@ -757,7 +757,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) pa_cmb(const P p) {
   __syncthreads();
   const int n = cnt[0] + cnt[1] + cnt[2] + cnt[3];
   if (tid == 0 && !nf)
-    while (ld_acquire(NC(p) + 2 * u + rk) < 12 * n)
+    while (ld_acquire(NC(p) + 2 * u + rk) < (4 * CW) * n)
       __nanosleep(32);
   // one acquire; the barrier orders all partial reads after it
   if (!nf) __syncthreads();
