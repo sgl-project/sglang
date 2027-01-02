@@ -582,6 +582,60 @@ class TestInkling2DataParallelism(_IsolatedPublish):
         resolve(arch="InklingForConditionalGeneration", attn_dp_size=2)
 
 
+class TestInkling2RocmDeterministicPrefillGraph(_IsolatedPublish):
+    """ROCm's Triton full-graph prefill has no deterministic mode: the Inkling2
+    default selected it and the first capture raised NotImplementedError."""
+
+    _CONFIG = {
+        "architectures": ["Inkling2ForConditionalGeneration"],
+        "model_type": "inkling2",
+        "text_config": {},
+        "vision_config": {},
+    }
+
+    def _prefill_backend(self, gfx="gfx942", **flags):
+        with tempfile.TemporaryDirectory() as model_dir:
+            with open(os.path.join(model_dir, "config.json"), "w") as f:
+                json.dump(self._CONFIG, f)
+            args = ServerArgs(
+                model_path=model_dir, device="cuda", tp_size=8, ep_size=8, **flags
+            )
+            with (
+                patch.dict(os.environ),
+                override_platform(
+                    is_hip=True,
+                    is_cuda=False,
+                    is_gfx942=gfx == "gfx942",
+                    is_gfx95=gfx == "gfx950",
+                ),
+            ):
+                args.resolve_once()
+        return resolution_result(args, "cuda_graph_config").prefill.backend
+
+    def test_default_is_eager_under_determinism(self):
+        for gfx in ("gfx942", "gfx950"):
+            with self.subTest(gfx=gfx):
+                self.assertEqual(self._prefill_backend(gfx), Backend.FULL)
+                self.assertEqual(
+                    self._prefill_backend(gfx, enable_deterministic_inference=True),
+                    Backend.DISABLED,
+                )
+        # Turns determinism on only after the graph default is chosen.
+        self.assertEqual(
+            self._prefill_backend(rl_on_policy_target="fsdp"), Backend.DISABLED
+        )
+
+    def test_explicit_full_graph_is_refused_under_determinism(self):
+        for flags in (
+            {"cuda_graph_backend_prefill": "full"},
+            {"cuda_graph_config": {"prefill": {"backend": "full"}}},
+        ):
+            with self.subTest(**flags):
+                self.assertEqual(self._prefill_backend(**flags), Backend.FULL)
+                with self.assertRaisesRegex(ValueError, "no full prefill CUDA graph"):
+                    self._prefill_backend(enable_deterministic_inference=True, **flags)
+
+
 class TestGoldenModelOverrides(_IsolatedPublish):
     """Per-arch golden diff for migrated families: the declarative path must
     reproduce the legacy imperative writes byte-identically in the resolution
@@ -784,6 +838,49 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
         ):
             page_size(spec="DSPARK")
+
+    def test_inkling2_moe_tp_opt_in_is_rocm_only(self):
+        """SGLANG_OPT_INKLING2_MOE_TP=1 ends at ep_size 1 on ROCm, and is refused
+        where the launch would end in expert parallelism or CUDA expert kernels."""
+
+        # not _construct: Inkling2MMConfig rejects its top-level text keys
+        config_dir = tempfile.mkdtemp(prefix="inkling2_moe_tp_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as f:
+            config = {
+                "architectures": ["Inkling2ForConditionalGeneration"],
+                "model_type": "inkling2",
+                "quantization_config": {"quant_method": "inkling2"},
+            }
+            json.dump(config, f)
+
+        def resolved_ep(**kwargs):
+            sa = ServerArgs(model_path=config_dir, device="cuda", tp_size=8, **kwargs)
+            sa.resolve_once()
+            return self._resolved(sa, "ep_size")
+
+        rocm = dict(is_cuda=False, is_hip=True, is_gfx95=False, is_gfx942=True)
+        cuda = dict(is_cuda=True, is_hip=False, is_sm120=False)
+        blackwell = dict(cuda, device_sm=100, is_sm100=True, is_sm90=False)
+        hopper = dict(cuda, device_sm=90, is_sm100=False, is_sm90=True)
+        sm120 = dict(cuda, device_sm=120, is_sm100=False, is_sm90=False, is_sm120=True)
+
+        with override_platform(**blackwell):
+            self.assertEqual(resolved_ep(), 8)
+        with override_platform(**rocm):
+            self.assertEqual(resolved_ep(), 8)
+        with envs.SGLANG_OPT_INKLING2_MOE_TP.override(True):
+            with override_platform(**rocm):
+                self.assertEqual(resolved_ep(), 1)
+            for facts, fields, error in (
+                (blackwell, {}, "only on ROCm"),
+                (hopper, {}, "only on ROCm"),
+                (sm120, {}, "only on ROCm"),
+                (rocm, {"moe_a2a_backend": "deepep"}, "moe-a2a-backend none"),
+            ):
+                with self.subTest(**facts, **fields), override_platform(**facts):
+                    with self.assertRaisesRegex(ValueError, error):
+                        resolved_ep(**fields)
 
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(

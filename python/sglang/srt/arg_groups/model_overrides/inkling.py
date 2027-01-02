@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
@@ -31,6 +32,20 @@ def _mega_moe_fits(text_config: Any) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _check_moe_tp(cfg: Any) -> None:
+    """Where SGLANG_OPT_INKLING2_MOE_TP=1 can end in MoE tensor parallelism."""
+    if not get_platform().is_hip:
+        raise ValueError(
+            "SGLANG_OPT_INKLING2_MOE_TP=1 is supported only on ROCm, whose expert "
+            "kernels take the per-rank widths; unset it."
+        )
+    if cfg.moe_a2a_backend != "none":
+        raise ValueError(
+            "SGLANG_OPT_INKLING2_MOE_TP=1 needs --moe-a2a-backend none: "
+            f"{cfg.moe_a2a_backend} forces expert parallelism."
+        )
 
 
 @_register_for(
@@ -88,9 +103,12 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         if megamoe:
             overrides["disable_attn_tp_gather"] = True
         # NVFP4 experts need expert parallelism. ep_size == 1 is the field
-        # default; any other value is the user's and wins.
+        # default; any other value is the user's and wins, as does the MoE TP opt-in.
         if cfg.ep_size == 1 and moe_ranks > 1:
-            overrides["ep_size"] = moe_ranks
+            if not envs.SGLANG_OPT_INKLING2_MOE_TP.get():
+                overrides["ep_size"] = moe_ranks
+            elif not cfg.encoder_only:
+                _check_moe_tp(cfg)
         # SM120 hosts may lack PCIe P2P, and the default assumes it works:
         # custom all-reduce would exchange IPC handles before finding out.
         if get_platform().is_sm120:

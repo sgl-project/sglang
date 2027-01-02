@@ -2642,6 +2642,14 @@ class Envs:
     # experts are requantized to MXFP4 at load and activations MX-quantized per row,
     # which changes numerics. False keeps SGLang's own ROCm experts path.
     SGLANG_OPT_USE_INKLING2_AITER_MOE = EnvBool(True)
+    # Run Inkling2's routed experts tensor-parallel across the MoE ranks (each rank
+    # holds a slice of every expert) instead of the default expert parallelism;
+    # balanced by construction, which shortens small-batch decode. MXFP8 only;
+    # ROCm only (measured on gfx942), with --moe-a2a-backend none. AITER's fused
+    # MoE runs at EP8 only, so with this the experts stay on SGLang's own kernels.
+    # An env var because ep_size 1 is also the field default, which the model
+    # override cannot tell from an explicit --ep 1.
+    SGLANG_OPT_INKLING2_MOE_TP = EnvBool(False)
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
