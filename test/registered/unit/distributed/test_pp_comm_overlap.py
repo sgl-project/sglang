@@ -370,6 +370,102 @@ class TestPPCommOverlap(CustomTestCase):
             with self.assertRaises(AssertionError):
                 g1.recv_tensor_dict(all_gather_group=None)
 
+    def test_pp_tp_cuda_prewarms_nccl_groups(self):
+        from sglang.srt.distributed import bootstrap
+
+        self.addCleanup(bootstrap.reset_parallel_initialised)
+
+        def noop(*_args, **_kwargs):
+            return None
+
+        exec_ctx = SimpleNamespace(
+            comm=SimpleNamespace(pre_warm_nccl=False),
+            moe=SimpleNamespace(enable_eplb=False, elastic_ep_backend=None),
+        )
+        base_patches = {
+            "_resolve_backend": lambda device: "nccl",
+            "_resolve_dist_init_method": lambda dist_port: "env://",
+            "_set_all_reduce_flags": noop,
+            "_init_parallel_groups": noop,
+            "_bind_threads_if_cpu": noop,
+            "_init_cpu_threads_env": noop,
+            "maybe_init_shared_mooncake_transfer_engine": noop,
+            "is_npu": lambda: False,
+            "lm_head_vp_spans_replicas": lambda: False,
+            "get_exec": lambda: exec_ctx,
+            "get_device": lambda: SimpleNamespace(gpu_id=0),
+            "get_foundry_adapter": lambda: SimpleNamespace(before_parallel_init=noop),
+        }
+        with (
+            patch.multiple(bootstrap, **base_patches),
+            patch.object(bootstrap.current_platform, "is_rocm", return_value=False),
+            patch.object(
+                torch,
+                "get_device_module",
+                return_value=SimpleNamespace(set_device=noop),
+            ),
+            patch.object(bootstrap, "_prewarm_nccl") as prewarm,
+        ):
+            for pp, tp, dev, disagg, expect in (
+                (2, 2, "cuda", "null", 1),
+                (2, 2, "cuda", "prefill", 1),
+                (2, 2, "cuda", "decode", 0),
+                (1, 2, "cuda", "null", 0),
+                (2, 1, "cuda", "null", 0),
+                (2, 2, "cpu", "null", 0),
+            ):
+                bootstrap.reset_parallel_initialised()
+                prewarm.reset_mock()
+                par = SimpleNamespace(
+                    pp_size=pp,
+                    tp_size=tp,
+                    moe_ep_size=1,
+                    enable_p2p_check=True,
+                    enable_tp_lm_head_all_to_all=False,
+                )
+                with (
+                    patch.object(bootstrap, "get_parallel", return_value=par),
+                    patch.object(
+                        bootstrap,
+                        "get_disagg",
+                        return_value=SimpleNamespace(disaggregation_mode=disagg),
+                    ),
+                ):
+                    bootstrap.init_parallel_runtime(
+                        server_args=None, device=dev, dist_port=1
+                    )
+                self.assertEqual(prewarm.call_count, expect)
+
+        tp_g = SimpleNamespace(device_group="tp_pg", world_size=4)
+        for attn_g, expected in (
+            (
+                SimpleNamespace(device_group="attn_pg", world_size=2),
+                ["tp_pg", "attn_pg"],
+            ),
+            (tp_g, ["tp_pg"]),
+            (SimpleNamespace(device_group="attn_1", world_size=1), ["tp_pg"]),
+        ):
+            seen = []
+            with (
+                patch.multiple(
+                    bootstrap,
+                    get_parallel=lambda: SimpleNamespace(
+                        tp_size=4, pp_size=2, moe_ep_size=1
+                    ),
+                    get_tp_group=lambda: tp_g,
+                    get_attn_tp_group=lambda: attn_g,
+                ),
+                patch.object(torch.cuda, "current_device", return_value="cpu"),
+                patch.object(
+                    bootstrap.dist,
+                    "all_reduce",
+                    side_effect=lambda t, group: seen.append(group),
+                ),
+                patch.object(bootstrap.current_platform, "synchronize"),
+            ):
+                bootstrap._prewarm_nccl()
+            self.assertEqual(seen, expected)
+
 
 class _StreamIdOnlyStream:
     """Like torch.xpu.Stream: names its pool slot by ``stream_id``, has no ``cuda_stream``."""
