@@ -71,7 +71,8 @@
                 "outer_persist=2, chrnt=l2_l3, slc=byp, persist=0, " \
                 "stride_add_first=0"                                 \
                 : "=R"(dst)                                          \
-                : "R"(addr));                                        \
+                : "R"(addr)                                          \
+                : "memory");                                         \
    return dst;
 
      #define ATTR_ALIGNED(v) __attribute__((aligned(v)))
@@ -413,12 +414,12 @@
       for (size_t j = n_idx; j < N; j += n_step) {
         ComputeVec x_vec;
         SrcVec curr, res_vec, fused_vec;
-        #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 220))
-            curr = *(SrcVec *)(p_src+j);
-            res_vec = *(SrcVec *)(p_res+j);
-        #elif ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
+        #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
             curr = SrcVec::load_byp_slc(p_src, j);
             res_vec = SrcVec::load_byp_slc(p_res, j);
+        #else
+            curr = *(SrcVec *)(p_src + j);
+            res_vec = *(SrcVec *)(p_res + j);
         #endif
         #pragma unroll
         for (int k = 0; k < vlen; k++) {
@@ -442,10 +443,10 @@
           SrcVec weight_val, dst;
           ComputeVec x_vec;
           x_vec = *(ComputeVec *)(smem + j);
-          #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 220))
-            weight_val = *(SrcVec *)(weight + j);
-          #elif ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
+          #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
             weight_val = SrcVec::load_byp_slc(weight, j);
+          #else
+            weight_val = *(SrcVec *)(weight + j);
           #endif
   #pragma unroll
           for (int k = 0; k < vlen; k++) {
@@ -496,13 +497,21 @@ void musa_fused_add_rms_norm(
     double epsilon,
     bool enable_pdl) {
 
+    TORCH_CHECK(
+        input.is_contiguous() && residual.is_contiguous() && weight.is_contiguous(),
+        "input, residual, and weight must be contiguous");
+
     int m = input.size(0);
     int n = input.size(1);
+    if (m == 0) {
+        return;
+    }
 
     const at::musa::OptionalMUSAGuard device_guard(device_of(input));
 
     if (input.scalar_type() == at::ScalarType::BFloat16)
     {
+        TORCH_CHECK(n % 8 == 0, "hidden size must be divisible by 8 for BFloat16, got ", n);
         rms_fused_add_rms_norm<__mt_bfloat16>(
             static_cast<__mt_bfloat16*>(input.data_ptr()),
             static_cast<__mt_bfloat16*>(residual.data_ptr()),
@@ -513,6 +522,7 @@ void musa_fused_add_rms_norm(
     }
     else if (input.scalar_type() == at::ScalarType::Half)
     {
+        TORCH_CHECK(n % 8 == 0, "hidden size must be divisible by 8 for Half, got ", n);
         rms_fused_add_rms_norm<__half>(
             static_cast<__half*>(input.data_ptr()),
             static_cast<__half*>(residual.data_ptr()),
@@ -523,6 +533,7 @@ void musa_fused_add_rms_norm(
     }
     else if (input.scalar_type() == at::ScalarType::Float)
     {
+        TORCH_CHECK(n % 4 == 0, "hidden size must be divisible by 4 for Float, got ", n);
         rms_fused_add_rms_norm<float>(
             static_cast<float*>(input.data_ptr()),
             static_cast<float*>(residual.data_ptr()),
