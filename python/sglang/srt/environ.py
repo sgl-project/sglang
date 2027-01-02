@@ -1579,6 +1579,15 @@ class Envs:
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
+    # Opt-in approximate cross-layer DSA top-k index reuse on Ascend NPU.
+    # Stride <= 1 disables; stride = 2 reuses every preceding even anchor layer's
+    # top-k on middle odd layers outside the shallow/deep guard bands.
+    SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE = EnvInt(0)
+    SGLANG_NPU_DECODE_SKIP_GUARD = EnvInt(4)
+    # Unified workers can reuse a subset of the decode layers. Disaggregated
+    # prefill must write index-K for every possible decode peer.
+    SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE = EnvInt(0)
+    SGLANG_NPU_PREFILL_SKIP_GUARD = EnvInt(8)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa

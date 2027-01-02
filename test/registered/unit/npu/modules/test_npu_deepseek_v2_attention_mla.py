@@ -31,6 +31,7 @@ from sglang.srt.hardware_backend.npu.modules import (  # noqa: E402
 from sglang.srt.layers.dcp.metadata import (  # noqa: E402
     DecodeContextParallelMetadata,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 
 _TOKENS = 2
 _Q_LORA = 4
@@ -742,7 +743,7 @@ class TestForwardMlaCore(CustomTestCase):
 
 
 class TestForwardDsaPrepare(CustomTestCase):
-    def _run(self, m, prev_topk: Any = None):
+    def _run(self, m, prev_topk: Any = None, **batch_attrs):
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
@@ -770,7 +771,7 @@ class TestForwardDsaPrepare(CustomTestCase):
                 m,
                 positions=torch.arange(_TOKENS),
                 hidden_states=_zeros(_TOKENS, 8),
-                forward_batch=_forward_batch(),
+                forward_batch=_forward_batch(**batch_attrs),
                 zero_allocator="zero",
                 input_on_attn_tp_slices=False,
                 prev_topk_indices=prev_topk,
@@ -802,6 +803,35 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(zero_allocator, "zero")
         self.assertFalse(mla_preprocess_used)
         m.indexer.assert_called_once()
+
+    def test_disaggregated_prefill_runs_indexer_for_remote_decode(self):
+        # With guard 4, layer 13 reuses at local stride 2 but is an anchor
+        # for a decode peer at stride 3. It needs its own index-K rows.
+        m = _module(layer_id=13)
+        m.indexer = MagicMock(return_value="fresh")
+        role = SimpleNamespace(disaggregation_mode="prefill")
+        pool = SimpleNamespace(start_layer=0, end_layer=61, layer_num=61)
+        with (
+            patch.object(mod, "get_disagg", return_value=role),
+            patch.object(mod, "get_token_to_kv_pool", return_value=pool),
+            mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE.override(2),
+            mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.override(2),
+            mod.envs.SGLANG_NPU_PREFILL_SKIP_GUARD.override(8),
+            mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD.override(4),
+        ):
+            for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                with self.subTest(mode=mode):
+                    m.indexer.reset_mock()
+                    out = self._run(m, prev_topk="previous", forward_mode=mode)
+                    m.indexer.assert_called_once()
+                    self.assertEqual(out[4], "fresh")
+
+            role.disaggregation_mode = "decode"
+            with mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.override(3):
+                for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                    batch = _forward_batch(forward_mode=mode)
+                    self.assertFalse(mod._is_npu_skip_topk_layer(13, False, batch))
+                    self.assertTrue(mod._is_npu_skip_topk_layer(14, False, batch))
 
     def test_skip_topk_reuses_previous_indices(self):
         m = _module(skip_topk=True)
@@ -1005,6 +1035,255 @@ class TestForwardDsaCore(CustomTestCase):
         gather.assert_called_once()
         self.assertIsNone(metadata.extend_kv)
         self.assertEqual(tuple(result[0].shape), (_TOKENS, 6))
+
+
+@patch.object(mod, "get_disagg", lambda: SimpleNamespace(disaggregation_mode="null"))
+class TestCrossLayerTopkReuse(CustomTestCase):
+    def _pool(self, layer_num: int, start_layer: int = 0):
+        return SimpleNamespace(
+            start_layer=start_layer,
+            layer_num=layer_num,
+            end_layer=start_layer + layer_num,
+        )
+
+    def test_disabled_by_default(self):
+        fb_dec = _forward_batch(forward_mode=ForwardMode.DECODE)
+        fb_ext = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        with patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)):
+            for lid in range(61):
+                self.assertFalse(mod._is_npu_skip_topk_layer(lid, False, fb_dec))
+                self.assertFalse(mod._is_npu_skip_topk_layer(lid, False, fb_ext))
+
+    def test_decode_only_stride2_guard4_skips_26_odd_layers(self):
+        fb_dec = _forward_batch(forward_mode=ForwardMode.DECODE)
+        fb_ver = _forward_batch(forward_mode=ForwardMode.TARGET_VERIFY)
+        fb_ext = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=4),
+            patch.object(
+                mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE, "get", return_value=0
+            ),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            dec_skipped = [
+                lid
+                for lid in range(61)
+                if mod._is_npu_skip_topk_layer(lid, False, fb_dec)
+            ]
+            ver_skipped = [
+                lid
+                for lid in range(61)
+                if mod._is_npu_skip_topk_layer(lid, False, fb_ver)
+            ]
+            ext_skipped = [
+                lid
+                for lid in range(61)
+                if mod._is_npu_skip_topk_layer(lid, False, fb_ext)
+            ]
+        expected = list(range(5, 56, 2))
+        self.assertEqual(len(expected), 26)
+        self.assertEqual(dec_skipped, expected)
+        self.assertEqual(ver_skipped, expected)
+        self.assertEqual(ext_skipped, [])
+
+    def test_full_lifecycle_enforces_prefill_strict_subset_of_decode(self):
+        fb_dec = _forward_batch(forward_mode=ForwardMode.DECODE)
+        fb_ext = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        fb_mix = _forward_batch(forward_mode=ForwardMode.MIXED)
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=4),
+            patch.object(
+                mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_PREFILL_SKIP_GUARD, "get", return_value=8),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            dec_set = {
+                lid
+                for lid in range(61)
+                if mod._is_npu_skip_topk_layer(lid, False, fb_dec)
+            }
+            ext_set = {
+                lid
+                for lid in range(61)
+                if mod._is_npu_skip_topk_layer(lid, False, fb_ext)
+            }
+            mix_set = {
+                lid
+                for lid in range(61)
+                if mod._is_npu_skip_topk_layer(lid, False, fb_mix)
+            }
+        self.assertEqual(sorted(ext_set), list(range(9, 52, 2)))
+        self.assertEqual(len(ext_set), 22)
+        self.assertEqual(mix_set, ext_set)
+        self.assertTrue(ext_set.issubset(dec_set))
+
+    def test_safety_guards_misconfig_nextn_shallow_and_stage_entry(self):
+        fb_ext = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        fb_dec = _forward_batch(forward_mode=ForwardMode.DECODE)
+
+        # Prefill skip with decode skip off MUST stay disabled.
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=0
+            ),
+            patch.object(
+                mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            self.assertFalse(mod._is_npu_skip_topk_layer(11, False, fb_ext))
+
+        # Mismatched prefill/decode strides MUST disable prefill skipping.
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(
+                mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE, "get", return_value=3
+            ),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            self.assertFalse(mod._is_npu_skip_topk_layer(11, False, fb_ext))
+            self.assertTrue(mod._is_npu_skip_topk_layer(11, False, fb_dec))
+
+        # Smaller prefill guard is clamped up to decode guard (S_prefill <= S_decode).
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=6),
+            patch.object(
+                mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_PREFILL_SKIP_GUARD, "get", return_value=2),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            self.assertFalse(mod._is_npu_skip_topk_layer(5, False, fb_ext))
+            self.assertTrue(mod._is_npu_skip_topk_layer(7, False, fb_ext))
+
+        # NextN, shallow model, and PP stage entry layer are never skipped.
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=4),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            self.assertFalse(mod._is_npu_skip_topk_layer(11, True, fb_dec))
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=4),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(6)),
+        ):
+            self.assertFalse(
+                any(mod._is_npu_skip_topk_layer(i, False, fb_dec) for i in range(6))
+            )
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=4),
+            patch.object(
+                mod, "get_token_to_kv_pool", return_value=self._pool(30, start_layer=31)
+            ),
+        ):
+            self.assertFalse(mod._is_npu_skip_topk_layer(31, False, fb_dec))
+
+    def test_prepare_and_core_wire_prev_topk_dynamically(self):
+        fb_dec = _forward_batch(forward_mode=ForwardMode.DECODE)
+        m_anchor = _module(
+            layer_id=4, skip_topk=False, next_skip_topk=False, is_nextn=False
+        )
+        m_reuse = _module(
+            layer_id=5, skip_topk=False, next_skip_topk=False, is_nextn=False
+        )
+        m_reuse.indexer = MagicMock(
+            side_effect=AssertionError("indexer must be skipped")
+        )
+
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE, "get", return_value=2
+            ),
+            patch.object(mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD, "get", return_value=4),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+            patch.object(mod, "_dsa_dcp_extend_gathers_kv", return_value=False),
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
+            patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=_dcp_backend()),
+            patch.object(
+                mod,
+                "forward_mla_attention_npu",
+                return_value=_zeros(_TOKENS, _HEADS, _KV_LORA),
+            ),
+            patch.object(
+                mod,
+                "batch_matmul_transpose",
+                MagicMock(
+                    side_effect=lambda x, w, **kw: _zeros(_TOKENS, _HEADS, _KV_LORA)
+                ),
+            ),
+            patch.object(
+                mod, "maybe_capture_indexer_topk", side_effect=lambda lid, tk: tk
+            ),
+        ):
+            # Layer 4 core forwards its topk_indices because Layer 5 will reuse it.
+            _, forwarded_topk = mod.forward_dsa_core_npu(
+                m_anchor,
+                q_pe=_zeros(_TOKENS, _HEADS, _ROPE),
+                k_pe=_zeros(_TOKENS, 1, _ROPE),
+                q_nope_out=_zeros(_TOKENS, _HEADS, _KV_LORA),
+                k_nope=_zeros(_TOKENS, 1, _KV_LORA),
+                topk_indices="layer4-topk",
+                forward_batch=fb_dec,
+                zero_allocator="zero",
+                positions=torch.arange(_TOKENS),
+                mla_preprocess_used=False,
+            )
+            self.assertEqual(forwarded_topk, "layer4-topk")
+
+            # Layer 5 prepare skips m_reuse.indexer and returns forwarded_topk.
+            prep_out = mod.forward_dsa_prepare_npu(
+                m_reuse,
+                positions=torch.arange(_TOKENS),
+                hidden_states=_zeros(_TOKENS, 8),
+                forward_batch=fb_dec,
+                zero_allocator="zero",
+                input_on_attn_tp_slices=False,
+                prev_topk_indices=forwarded_topk,
+            )
+            self.assertEqual(prep_out[4], "layer4-topk")
+            m_reuse.indexer.assert_not_called()
+
+            # Layer 5 core drops topk_indices because Layer 6 is an anchor layer.
+            _, next_topk = mod.forward_dsa_core_npu(
+                m_reuse,
+                q_pe=_zeros(_TOKENS, _HEADS, _ROPE),
+                k_pe=_zeros(_TOKENS, 1, _ROPE),
+                q_nope_out=_zeros(_TOKENS, _HEADS, _KV_LORA),
+                k_nope=_zeros(_TOKENS, 1, _KV_LORA),
+                topk_indices=prep_out[4],
+                forward_batch=fb_dec,
+                zero_allocator="zero",
+                positions=torch.arange(_TOKENS),
+                mla_preprocess_used=False,
+            )
+            self.assertIsNone(next_topk)
 
 
 if __name__ == "__main__":

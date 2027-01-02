@@ -45,6 +45,7 @@ from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metada
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -54,6 +55,43 @@ if TYPE_CHECKING:
     from sglang.srt.utils import BumpAllocator
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
+
+
+def _is_npu_skip_topk_layer(
+    layer_id: int,
+    is_nextn: bool,
+    forward_batch: "ForwardBatch",
+) -> bool:
+    """Reuse an anchor's indices only when decode can skip this layer too."""
+    if is_nextn:
+        return False
+    stride = envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.get()
+    if stride <= 1:
+        return False
+
+    fm = forward_batch.forward_mode
+    decode_guard = max(0, envs.SGLANG_NPU_DECODE_SKIP_GUARD.get())
+    if fm in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        guard = decode_guard
+    elif fm.is_extend_or_draft_extend_or_mixed():
+        # PD bootstrap does not negotiate the peer's skip policy. Populate
+        # every index-K row that a remote decoder might need.
+        if get_disagg().disaggregation_mode != "null":
+            return False
+        if envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE.get() != stride:
+            return False
+        guard = max(decode_guard, envs.SGLANG_NPU_PREFILL_SKIP_GUARD.get())
+    else:
+        return False
+
+    pool = get_token_to_kv_pool()
+    # The first layer on each PP stage has no local predecessor. Both
+    # phases use the decode anchor offset even with a wider prefill guard.
+    return (
+        layer_id > pool.start_layer
+        and guard <= layer_id < pool.start_layer + pool.layer_num - guard
+        and (layer_id - decode_guard) % stride != 0
+    )
 
 
 def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
@@ -583,7 +621,12 @@ def forward_dsa_prepare_npu(
                 latent_cache, forward_batch, k_nope, k_pe
             )
 
-    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+    dyn_skip_topk = prev_topk_indices is not None and _is_npu_skip_topk_layer(
+        m.layer_id, m.is_nextn, forward_batch
+    )
+    if (not m.skip_topk and not dyn_skip_topk) or (
+        m.is_nextn and prev_topk_indices is None
+    ):
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -1018,10 +1061,11 @@ def forward_dsa_core_npu(
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
-    if not m.next_skip_topk:
-        return output, None
-    else:
+    if m.next_skip_topk or _is_npu_skip_topk_layer(
+        m.layer_id + 1, m.is_nextn, forward_batch
+    ):
         return output, topk_indices
+    return output, None
 
 
 def npu_mla_preprocess(
