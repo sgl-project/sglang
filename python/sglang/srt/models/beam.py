@@ -15,6 +15,8 @@
 import atexit
 import logging
 import math
+import re
+from collections.abc import Set
 from functools import partial
 from typing import Iterable, Optional, Tuple
 
@@ -91,6 +93,13 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.weight_layout import (
+    Experts,
+    ModelLayout,
+    PackedExperts,
+    Shards,
+    Source,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import (
     get_exec,
@@ -1323,7 +1332,47 @@ def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ..
     }.get(quant_scheme, ())
 
 
+def _beam_weight_layout(experts: Source) -> ModelLayout:
+    return ModelLayout(
+        names={
+            "qkv_gate_proj": Shards(
+                {0: "q_proj", 1: "k_proj", 2: "v_proj", 3: "gate_proj"}
+            ),
+            "qkv_proj": Shards({"q": "q_proj", "k": "k_proj", "v": "v_proj"}),
+            "gate_up_proj": Shards({0: "gate_proj", 1: "up_proj"}),
+        },
+        weights={"model.layers.{layer}.mlp.experts": experts},
+        ignore=["*rotary_emb.inv_freq"],
+    )
+
+
+_PER_EXPERT_LAYOUT = _beam_weight_layout(
+    Experts(
+        "model.layers.{layer}.mlp.experts.{expert}",
+        w1="gate_proj",
+        w2="down_proj",
+        w3="up_proj",
+    )
+)
+_PACKED_LAYOUT = _beam_weight_layout(
+    PackedExperts(
+        w13="model.layers.{layer}.mlp.experts.gate_up_proj",
+        w2="model.layers.{layer}.mlp.experts.down_proj",
+    )
+)
+
+
 class BeamForCausalLM(nn.Module):
+    @staticmethod
+    def weight_layout(config: BeamConfig, names: Set[str]) -> Optional[ModelLayout]:
+        packed_names = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
+        packed = any(name.endswith(packed_names) for name in names)
+        separate = any(re.search(r"\.mlp\.experts\.\d+\.", name) for name in names)
+        if packed and separate:
+            # No layout is for a mix, such as packed weights with a scale per expert.
+            return None
+        return _PACKED_LAYOUT if packed else _PER_EXPERT_LAYOUT
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

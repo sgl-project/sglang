@@ -20,11 +20,11 @@ built model, values say where they come from in the checkpoint::
     )
 
 ``{layer}`` stands for every layer of the built model. A string is another name for the
-same tensor. ``ByDtype``, ``Concat``, ``Shards``, ``Experts``, ``Hook`` and ``Init`` are the
-other sources. **The longest key that matches a parameter or a module above it decides**, and
-the rest of the path stays as it is, except for what ``names`` changes. A parameter that no
-key matches has the same name in the checkpoint. A key ending in ``?`` may be switched off in
-the model, and its tensors are then skipped.
+same tensor. ``ByDtype``, ``Concat``, ``Shards``, ``Experts``, ``PackedExperts``, ``Hook``
+and ``Init`` are the other sources. **The longest key that matches a parameter or a module
+above it decides**, and the rest of the path stays as it is, except for what ``names``
+changes. A parameter that no key matches has the same name in the checkpoint. A key ending
+in ``?`` may be switched off in the model, and its tensors are then skipped.
 
 A model whose checkpoints come in several formats sets ``weight_layout`` to a function of
 the config and the checkpoint's tensor names, which returns the layout to use. It cannot
@@ -50,7 +50,7 @@ The way from a layout to the weights, one module for each step:
 ``paths`` has the names that all of them use.
 """
 
-from sglang.srt.model_loader.weight_layout.experts import Experts
+from sglang.srt.model_loader.weight_layout.experts import Experts, PackedExperts
 from sglang.srt.model_loader.weight_layout.layout import (
     ModelLayout,
     choose_weight_layout,
@@ -75,6 +75,7 @@ __all__ = [
     "Init",
     "LoadPlan",
     "ModelLayout",
+    "PackedExperts",
     "Shards",
     "Source",
     "choose_weight_layout",

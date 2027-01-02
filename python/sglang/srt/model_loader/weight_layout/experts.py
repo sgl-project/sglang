@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The source for the experts of a ``FusedMoE``, and all that a layout knows about it.
+"""Sources for the experts of a ``FusedMoE``, and all that a layout knows about it.
 
 The module holds one parameter per kind of tensor: ``w13_weight`` has the ``weight`` of
 the projections w1 and w3, for every expert that this rank owns. Its loader takes one
@@ -33,11 +33,24 @@ _BECOMES_FP4 = {
 }
 
 
+class _ExpertSource(Source):
+    """A source for the experts of a FusedMoE. Its key names that module."""
+
+    def child(self, part, rules):
+        return _ExpertParameter(self, part, rules)
+
+    def projection_steps(
+        self, projection: str, *, field: str, param: ModelParam, rules: Rules
+    ) -> Iterable[LoadStep]:
+        """The steps for w1, w2 or w3 of every expert, into the parameter for ``field``."""
+        raise NotImplementedError
+
+
 class _ExpertParameter(Source):
     """One parameter of a FusedMoE, such as ``w13_weight``, filled projection by
     projection."""
 
-    def __init__(self, experts: Experts, name: str, rules: Rules):
+    def __init__(self, experts: _ExpertSource, name: str, rules: Rules):
         self.names = experts.names
         self.experts, self.name, self.rules = experts, name, rules
 
@@ -57,12 +70,11 @@ class _ExpertParameter(Source):
             )
 
 
-class Experts(Source):
+class Experts(_ExpertSource):
     """All experts of a FusedMoE, from one tensor per expert and projection.
 
-    Its key names that module. ``routed`` has an ``{expert}`` where the checkpoint has the
-    number of the expert. ``shared`` takes the slot after the routed experts when the build
-    fuses it.
+    ``routed`` has an ``{expert}`` where the checkpoint has the number of the expert.
+    ``shared`` takes the slot after the routed experts when the build fuses it.
     """
 
     def __init__(
@@ -89,13 +101,7 @@ class Experts(Source):
                 raise ValueError(f"Experts: {name!r} is not a checkpoint name")
         self.projections = {k: name for k, name in named.items() if name is not None}
 
-    def child(self, part, rules):
-        return _ExpertParameter(self, part, rules)
-
-    def projection_steps(
-        self, projection: str, *, field: str, param: ModelParam, rules: Rules
-    ) -> Iterable[LoadStep]:
-        """The steps for w1, w2 or w3 of every expert, into the parameter for ``field``."""
+    def projection_steps(self, projection, *, field, param, rules):
         moe, tensor = param.module, param.tensor
         if projection not in self.projections:
             raise Mismatch(f"the entry names no {projection}")
@@ -110,11 +116,7 @@ class Experts(Source):
             experts += shared
         # The slots of the parameter that take each expert, as FusedMoE counts them. An
         # expert of another rank has none here, and no slot may stay without an expert.
-        slots = [
-            set(moe._weight_loader_expert_ids(tensor, i)) for i in range(len(experts))
-        ]
-        if empty := tensor.shape[0] - len(set().union(*slots)):
-            raise Mismatch(f"{empty} slots get no {projection}")
+        slots = _check_expert_slots(moe, tensor, len(experts), projection)
 
         leaf = join(self.projections[projection], plain_name(field, rules))
         fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
@@ -154,12 +156,85 @@ class Experts(Source):
         return f"Experts({', '.join(parts)})"
 
 
+class PackedExperts(_ExpertSource):
+    """All routed experts of a FusedMoE, from one tensor per projection.
+
+    ``w13`` is ``[expert, gate rows then up rows, hidden]`` and ``w2`` is
+    ``[expert, hidden, intermediate]``. Both are full names, as such a tensor often has
+    no ``.weight`` at its end.
+    """
+
+    def __init__(self, *, w13: str, w2: str):
+        super().__init__(w13, w2)
+
+    def projection_steps(self, projection, *, field, param, rules):
+        moe, tensor = param.module, param.tensor
+        if moe.num_fused_shared_experts or not moe.moe_runner_config.is_gated:
+            raise Mismatch(
+                "packed experts need a gated MoE without a fused shared expert"
+            )
+        if field != "weight":
+            raise Mismatch(f"packed experts have no {field}")
+        fused = getattr(moe, "weight_loader_fused", None)
+        if fused is not None and getattr(tensor, "weight_loader", None) == fused:
+            raise Mismatch("packed experts do not support weight_loader_fused")
+        _check_expert_slots(moe, tensor, _num_routed_experts(moe), projection)
+        w13, w2 = self.names
+
+        def store(experts):
+            moe.load_stacked_expert_weights(tensor, experts, param.path, projection)
+
+        def check_sizes(experts):
+            _check_sizes(projection, field, param, experts[0])
+
+        yield LoadStep(
+            fills=f"{param.path}.{projection}",
+            inputs=(w2 if projection == "w2" else w13,),
+            store=store,
+            checks=[partial(check_dtype, tensor), check_sizes],
+            convert=partial(_unpack, projection, moe),
+            via="PackedExperts",
+        )
+
+
+def _check_expert_slots(
+    moe: nn.Module, tensor: nn.Parameter, num_experts: int, projection: str
+) -> list[set[int]]:
+    """The local slots filled by each expert. Refuses any slot left without an expert."""
+    slots = [set(moe._weight_loader_expert_ids(tensor, i)) for i in range(num_experts)]
+    filled = set().union(*slots) if slots else set()
+    if empty := tensor.shape[0] - len(filled):
+        raise Mismatch(f"{empty} slots get no {projection}")
+    return slots
+
+
 def _num_routed_experts(moe: nn.Module) -> int:
     """How many the checkpoint has. The build may add copies of them, and shared ones."""
     locations = get_global_expert_location_metadata()
     if moe.uses_expert_location and locations is not None:
         return locations.num_logical_experts
     return moe._num_global_routed
+
+
+def _unpack(projection: str, moe: nn.Module, packed: torch.Tensor) -> torch.Tensor:
+    """One projection of all experts. Refuses another number or order of dimensions."""
+    order, hidden = "gate and up rows, hidden", 2
+    if projection == "w2":
+        order, hidden = "hidden, intermediate", 1
+    num_experts = _num_routed_experts(moe)
+    if (
+        packed.dim() != 3
+        or packed.shape[0] != num_experts
+        or packed.shape[hidden] != moe.hidden_size
+    ):
+        raise Mismatch(
+            f"{tuple(packed.shape)} is not [expert, {order}] for {num_experts} "
+            f"experts of hidden size {moe.hidden_size}"
+        )
+    if projection == "w2":
+        return packed
+    gate, up = packed.unflatten(1, (2, -1)).unbind(1)
+    return gate if projection == "w1" else up
 
 
 class _SameShape:
