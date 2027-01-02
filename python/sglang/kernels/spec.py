@@ -66,6 +66,7 @@ class DeviceType(str, Enum):
     NPU = "npu"  # Ascend NPU (torch_npu / sgl_kernel_npu)
     CPU = "cpu"
     MLU = "mlu"
+    MPS = "mps"
     # TODO(RFC #29630): XPU / ... as backends land.
 
 
@@ -139,6 +140,8 @@ class PlatformInfo(msgspec.Struct, frozen=True):
                     cuda_arch_major=major,
                     cuda_arch_minor=minor,
                 )
+            if torch.backends.mps.is_available():
+                return cls(device_type="mps")
         except Exception:
             pass
         return cls()
@@ -178,6 +181,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     NPU: ClassVar[CapabilityRequirement]
     MLU: ClassVar[CapabilityRequirement]
     CPU: ClassVar[CapabilityRequirement]
+    MPS: ClassVar[CapabilityRequirement]
 
     @classmethod
     def cuda(
@@ -206,9 +210,11 @@ CapabilityRequirement.MUSA = CapabilityRequirement(device=DeviceType.MUSA)
 CapabilityRequirement.NPU = CapabilityRequirement(device=DeviceType.NPU)
 CapabilityRequirement.MLU = CapabilityRequirement(device=DeviceType.MLU)
 CapabilityRequirement.CPU = CapabilityRequirement(device=DeviceType.CPU)
+CapabilityRequirement.MPS = CapabilityRequirement(device=DeviceType.MPS)
 
 CUDA_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.CUDA})
 HIP_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.HIP})
+MPS_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.MPS})
 CUDA_OR_HIP = CUDA_ONLY | HIP_ONLY
 
 # Keep exact SMs, bounded families and open-ended minimums distinct.

@@ -177,6 +177,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
+    is_mps,
     is_npu,
     is_xpu,
     use_intel_amx_backend,
@@ -189,6 +190,7 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
+_is_mps = is_mps()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
 # qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
@@ -230,7 +232,8 @@ _is_xpu = is_xpu()
 # layouts are handled by the Triton kernel's per-head walk (the CPU fused op
 # still requires a power-of-two group). Other backends keep the original
 # tuple so their control flow is unchanged. Plain extend batches skip the fused
-# kernel on both CUDA and HIP and use qwen3_5_gdn_prefill_projection_views.
+# kernel on both CUDA and HIP and use qwen3_5_gdn_prefill_projection_views; MPS
+# uses those views for decode and extend alike.
 _GDN_FUSED_QKVZBA_RATIOS = (
     (1, 2, 3, 4, 8)
     if _use_aiter
@@ -1043,7 +1046,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
         )
-        use_fused_contiguous_unpack = (
+        use_fused_contiguous_unpack = _is_mps or (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
         if use_fused_proj_conv:
@@ -1063,11 +1066,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # HIP Triton conv1d, fused_qkv_split_gdn_prefill, fused_gdn_gating,
             # and 3D-Z rms_norm_gated already honor these strides.
             # Speculative extend/verify still unpacks.
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            # On CUDA/HIP the strided views feed only prefill GDN; DP-relabeled
+            # decode rows run the decode kernels, so pick the layout from the
+            # logical mode. The MPS conv and recurrence kernels take row
+            # strides in decode and extend alike.
+            use_strided_prefill_z = _is_mps or (
+                (_is_cuda or _is_hip)
+                and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z
@@ -1737,6 +1743,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
+            elif _is_mps:
+                attn_output = attn_output * torch.sigmoid(gate).flatten(-2)
             elif not _is_npu:
                 block_fp8_layout = (
                     get_block_fp8_tuple_input_layout(
