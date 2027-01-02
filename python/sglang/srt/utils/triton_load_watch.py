@@ -28,13 +28,19 @@ import logging
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.utils.device import get_available_gpu_memory, is_gfx1250_supported
+from sglang.srt.platforms import current_platform
+from sglang.srt.utils.device import (
+    get_available_gpu_memory,
+    is_device_stream_capturing,
+    is_gfx1250_supported,
+)
 
 logger = logging.getLogger(__name__)
 
 _serving_started = False
 _prev_compile_listener = None
 _installed = False
+_load_retry_installed = False
 
 
 def install() -> None:
@@ -42,6 +48,12 @@ def install() -> None:
     global _installed, _prev_compile_listener
     if _installed:
         return
+    try:
+        from triton.compiler.compiler import CompiledKernel
+    except ImportError:
+        pass
+    else:
+        install_load_retry(CompiledKernel)
     try:
         import triton.knobs as knobs
     except ImportError:
@@ -124,3 +136,52 @@ def _on_kernel_load(module, function, name, metadata_group, hash) -> None:
     if should_crash:
         raise RuntimeError(msg)
     logger.warning(msg)
+
+
+def install_load_retry(compiled_kernel_cls: type) -> None:
+    """Retry a kernel's device load once after emptying the allocator's unused
+    cache when the first load runs out of memory.
+
+    Only an out-of-memory error retries, never during a graph capture (freeing
+    is not allowed there). Any other failure re-raises.
+    """
+    global _load_retry_installed
+    if _load_retry_installed:
+        return
+    original = getattr(compiled_kernel_cls, "_init_handles", None)
+    if original is None:
+        logger.warning(
+            "Triton load retry not installed: CompiledKernel._init_handles not found"
+        )
+        return
+
+    def _init_handles(self, *args, **kwargs):
+        try:
+            return original(self, *args, **kwargs)
+        except RuntimeError as e:
+            from sglang.srt.multimodal.serving_preprocessing import (
+                is_cuda_out_of_memory,
+            )
+
+            if not is_cuda_out_of_memory(e) or is_device_stream_capturing(
+                torch.device(current_platform.device_type)
+            ):
+                raise
+            logger.warning(
+                "Triton kernel '%s' ran out of device memory on its device load "
+                "after serving started; releasing the allocator's unused cache "
+                "and retrying once",
+                self.name,
+            )
+            # Keep the error, drop the traceback that pins the failed attempt.
+            e.__traceback__ = None
+            failure = e
+        # Outside the except: the failed attempt's frames can be released.
+        try:
+            current_platform.empty_cache()
+        except RuntimeError as cache_error:
+            raise failure from cache_error
+        return original(self, *args, **kwargs)
+
+    compiled_kernel_cls._init_handles = _init_handles
+    _load_retry_installed = True

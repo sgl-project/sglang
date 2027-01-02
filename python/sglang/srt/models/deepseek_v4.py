@@ -5975,6 +5975,26 @@ class DeepseekV4ForCausalLM(
                 [m for m in self.modules() if isinstance(m, MQALayer)]
             )
 
+    def _prewarm_candidate_row_lens(self) -> None:
+        """Load the candidate row-length kernel before the KV cache is sized.
+
+        A first device load during serving can fail for lack of memory outside
+        the pools. Rank-uniform: the early return reads only config and platform.
+        """
+        if not _is_cuda or self.config.candidate_topk_blocks <= 0:
+            return
+        from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+            candidate_row_lens,
+        )
+
+        # Any input loads the kernel's single binary.
+        tic = time.perf_counter()
+        candidate_row_lens(torch.ones(1, dtype=torch.int32, device="cuda"), 1)
+        logger.info(
+            "DeepSeek V4 candidate_row_lens prewarm at load: %.1fs",
+            time.perf_counter() - tic,
+        )
+
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
 
@@ -6450,6 +6470,7 @@ class DeepseekV4ForCausalLM(
                 if getattr(layer, "engram", None) is not None:
                     layer.engram.embed.finish_load(label=f"layer {i}")
             self._prewarm_mhc_kernels()
+            self._prewarm_candidate_row_lens()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
