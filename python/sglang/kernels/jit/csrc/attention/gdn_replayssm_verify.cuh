@@ -961,6 +961,7 @@ __global__ void __launch_bounds__(LayoutS<kSets>::threads, 1) verify_kernel_sets
   sets_body<kSets>(p, smem, *s_tmem, tid, blockIdx.x, blockIdx.y);
   tcgen05::fence_before_thread_sync();
   __syncthreads();
+  device::PDLTriggerSecondary<kUsePDL>();
   if (issuer) {
     tcgen05::fence_after_thread_sync();
     tcgen05::dealloc(*s_tmem, Lay::tmem_cols);
@@ -992,6 +993,7 @@ __global__ void __launch_bounds__(kThreads, 4) verify_kernel(const __grid_consta
   unit_body(p, smem, *s_tmem, tid, blockIdx.x, blockIdx.y);
   tcgen05::fence_before_thread_sync();
   __syncthreads();
+  device::PDLTriggerSecondary<kUsePDL>();
   if (issuer) {
     tcgen05::fence_after_thread_sync();
     tcgen05::dealloc(*s_tmem, kTmemCols);

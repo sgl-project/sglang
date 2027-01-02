@@ -64,17 +64,20 @@ def layer_norm_gated_fwd_kernel(
     stride_g_tok=0,
     stride_g_head=0,
 ):
-    # PDL: x is the producer's output (e.g. the fused KDA verify kernel, which
-    # triggers its dependents right after the o store), so every load sits
-    # behind the wait; the launch/prologue overlaps the producer's tail.
+    # PDL: prefetch immutable norm weights before gdc_wait so loads overlap the
+    # producer's tail; x and other producer outputs remain behind the wait.
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
+    if HAS_WEIGHT:
+        b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
+    if HAS_BIAS:
+        b_b = tl.load(b + o_d, mask=m_d).to(tl.float32)
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
 
     i_t = tl.program_id(0).to(tl.int64)
 
     o_t = i_t * BT + tl.arange(0, BT)
-    o_d = tl.arange(0, BD)
-    m_d = o_d < D
     m_t = o_t < T
     m_x = m_t[:, None] & m_d[None, :]
 
@@ -100,10 +103,6 @@ def layer_norm_gated_fwd_kernel(
     p_rstd = rstd + o_t
     tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
 
-    if HAS_WEIGHT:
-        b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
-    if HAS_BIAS:
-        b_b = tl.load(b + o_d, mask=m_d).to(tl.float32)
     b_x_hat = (
         (b_x - b_mean[:, None]) * b_rstd[:, None]
         if not IS_RMS_NORM

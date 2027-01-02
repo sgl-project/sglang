@@ -146,9 +146,6 @@ def _layer_norm_fwd_1pass_kernel(
     stride_s_tok=0,
     stride_s_grp=0,
 ):
-    if USE_GDC:
-        tl.extra.cuda.gdc_wait()
-
     # Map the program id to the starting row of X and Y it should compute.
     # int64: rows * stride overflows int32.
     row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
@@ -157,6 +154,15 @@ def _layer_norm_fwd_1pass_kernel(
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
     rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
     cols = tl.arange(0, BLOCK_N)
+    # Prefetch immutable norm weights before gdc_wait to overlap producer tail.
+    w_offsets = cols + group * N
+    w_mask = cols < N
+    w = tl.load(W + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        b = tl.load(B + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
+
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
 
     # Compute offsets for 2D tile
     row_offsets = rows[:, None] * stride_x_row
@@ -209,14 +215,6 @@ def _layer_norm_fwd_1pass_kernel(
         rstd_offsets = group * M + rows
         rstd_mask = rows < M
         tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
-
-    # Load weights and biases (broadcast across rows)
-    w_offsets = cols + group * N
-    w_mask = cols < N
-    w = tl.load(W + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
-
-    if HAS_BIAS:
-        b = tl.load(B + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
 
     # Normalize and apply linear transformation
     if not IS_RMS_NORM:
