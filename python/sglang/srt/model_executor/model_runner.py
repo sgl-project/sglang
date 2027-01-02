@@ -521,6 +521,7 @@ class ModelRunner:
             validate_mega_moe_token_budget_for_model(server_args, draft_runner=self)
         self.is_generation = model_config.is_generation
         self.device_timer = None
+        self.decode_graph_rows_reporter: Optional[Callable[[int, int], None]] = None
         self.is_multimodal = model_config.is_multimodal
         self.spec_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
