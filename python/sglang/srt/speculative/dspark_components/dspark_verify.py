@@ -815,7 +815,9 @@ class TargetVerifyExecutor:
             and not batch.return_logprob
             and info.sampling_mask_batch_indices is None
             and self._simulated_num_correct_drafts is None
-            and _accepts_on_shards(draft_block, facts, self._block_verification)
+            and _accepts_on_shards(
+                draft_block, facts, self._block_verification, target_on_shard=True
+            )
             and layout.vocab.start == shard.start
             and logits.shape[-1] == shard.width
             and logits.dtype == torch.float32
@@ -1509,15 +1511,19 @@ def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.T
 
 
 def _accepts_on_shards(
-    draft_block: DraftBlockResult, facts: SamplingFacts, block_verification: bool
+    draft_block: DraftBlockResult,
+    facts: SamplingFacts,
+    block_verification: bool,
+    target_on_shard: bool,
 ) -> bool:
-    # The sharded accept is a Triton chain rule on temperature-only target
-    # probabilities; block verification and truncated sampling need the whole vocab.
+    # The sharded accept is a Triton chain or block rule on temperature-only target
+    # probabilities; truncated sampling needs the whole vocab, and block verification
+    # takes the shards only where the target logits stay on them too.
     return (
         draft_block.vocab_shard is not None
         and not draft_block.greedy_draft
         and not facts.seeded
-        and not block_verification
+        and (target_on_shard or not block_verification)
         and not facts.truncates
     )
 
@@ -1541,6 +1547,16 @@ def _note_blockwise_rejection() -> None:
     if not _blockwise_rejection_noted:
         _blockwise_rejection_noted = True
         logger.info("DSpark: sampled verify accepts use block-wise rejection")
+
+
+_sharded_block_verification_noted = False
+
+
+def _note_sharded_block_verification() -> None:
+    global _sharded_block_verification_noted
+    if not _sharded_block_verification_noted:
+        _sharded_block_verification_noted = True
+        logger.info("DSpark: block verification accepts on the vocab shards")
 
 
 def _blockwise_rejection_applies(
@@ -1658,9 +1674,10 @@ def accept_draft_tokens(
     """target_shard_align: None, target_logits hold the whole vocab; else they are this rank's vocab shard
     (column 0 = draft_block.vocab_shard.start), which only the sharded sampling accept reads, with this row
     alignment hint (dspark_sharded_accept._target_row)."""
-    if target_shard_align is not None:
+    target_on_shard = target_shard_align is not None
+    if target_on_shard:
         assert not sampling_info.facts.any_greedy and _accepts_on_shards(
-            draft_block, sampling_info.facts, block_verification
+            draft_block, sampling_info.facts, block_verification, target_on_shard=True
         ), "a vocab-shard verify needs the sharded sampling accept"
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1684,9 +1701,16 @@ def accept_draft_tokens(
                 target_logits, sampling_info, prefix_lens, verify_num_draft_tokens
             ),
         )
-    elif _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
+    elif _accepts_on_shards(
+        draft_block,
+        sampling_info.facts,
+        block_verification,
+        target_on_shard=target_on_shard,
+    ):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
-        # same chain rule and reads the draft logits on the local shard.
+        # same chain (or block) rule and reads the draft logits on the local shard.
+        if block_verification:
+            _note_sharded_block_verification()
         shard = draft_block.vocab_shard
         vp_group = (
             lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
@@ -1710,6 +1734,7 @@ def accept_draft_tokens(
                 target_logits=target_logits,
                 draft_logits=draft_block.corrected_logits,
                 temperatures=draft_block.temperatures,
+                target_temperatures=sampling_info.temperatures.reshape(-1).contiguous(),
                 vocab_start=shard.start,
                 width=shard.width,
                 gather_stacked=shard.gather.gather_stacked,
@@ -1722,6 +1747,7 @@ def accept_draft_tokens(
                 target_row_align=1
                 if target_shard_align is None
                 else target_shard_align,
+                block_verification=block_verification,
             )
     elif _blockwise_rejection_applies(
         facts=sampling_info.facts,
