@@ -516,7 +516,7 @@ def _declare_speculative_max_running_requests(
 def _should_auto_enable_hip_rejection_sampling(
     *,
     is_hip: bool,
-    use_rejection_sampling: bool,
+    use_rejection_sampling: Optional[bool],
     algorithm: Optional[str],
     token_map: Optional[str],
     eagle_topk: int,
@@ -539,7 +539,7 @@ def _should_auto_enable_hip_rejection_sampling(
     """
     return (
         is_hip
-        and not use_rejection_sampling
+        and use_rejection_sampling is None
         and algorithm == "EAGLE"
         and token_map is None
         and eagle_topk == 1

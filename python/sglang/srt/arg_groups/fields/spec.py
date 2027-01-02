@@ -137,8 +137,14 @@ class Spec(msgspec.Struct):
         "The accept probability of a draft token is raised from its target probability p to min(1, p / threshold_acc).",
     ] = 1.0
     speculative_use_rejection_sampling: A[
-        bool, "Use rejection sampling for speculative decoding (requires topk=1)."
-    ] = False
+        Optional[bool],
+        Arg(
+            help="Use rejection sampling for speculative decoding (requires topk=1). "
+            "Enabled by default for eligible EAGLE runs on ROCm.",
+            resolvable=True,
+            fallback=False,
+        ),
+    ] = None
     speculative_use_block_verification: A[
         bool,
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "

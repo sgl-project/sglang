@@ -1,3 +1,4 @@
+import argparse
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -31,6 +32,21 @@ class TestBlockVerificationArgs(unittest.TestCase):
         for key, value in overrides.items():
             setattr(args, key, value)
         return args
+
+    def test_rejection_sampling_cli(self):
+        """Omitting rejection sampling must remain distinct from opting out."""
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for flags, expected in (
+            ([], None),
+            (["--speculative-use-rejection-sampling"], True),
+            (["--no-speculative-use-rejection-sampling"], False),
+        ):
+            with self.subTest(flags=flags):
+                args = ServerArgs.from_cli_args(
+                    parser.parse_args(["--model-path", "dummy", *flags])
+                )
+                self.assertIs(args.speculative_use_rejection_sampling, expected)
 
     def test_supported_algorithms(self):
         for algorithm in ("EAGLE", "EAGLE3", "NEXTN"):
@@ -93,8 +109,8 @@ class TestBlockVerificationArgs(unittest.TestCase):
                 self.assertTrue(
                     resolution_result(args, "speculative_use_block_verification")
                 )
-                self.assertFalse(
-                    resolution_result(args, "speculative_use_rejection_sampling")
+                self.assertIs(
+                    resolution_result(args, "speculative_use_rejection_sampling"), False
                 )
 
     def test_other_verification_modes_unchanged(self):
