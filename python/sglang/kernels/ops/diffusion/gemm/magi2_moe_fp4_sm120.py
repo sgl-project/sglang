@@ -17,6 +17,7 @@ from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_blackwell import (
     _exact_fp4_weight_quant_scope,
     _pack_projection,
 )
+from sglang.kernels.ops.diffusion.routing.magi2_route_triton import _head_expert_ranks
 
 
 @triton.jit
@@ -161,11 +162,13 @@ class Magi2Sm120Experts(torch.nn.Module):
         prev = 0
         for lo, hi in protected:
             if prev < lo:
-                spans.append((slice(prev, lo), False))
-            spans.append((slice(lo, hi), True))
+                spans.append((slice(prev, lo), None))
+            # Base IDs are already sorted. A16 scatter positions restart in each span.
+            sl = slice(lo, hi)
+            spans.append((sl, _head_expert_ranks(ids[:, sl], 256)))
             prev = hi
         if prev < n:
-            spans.append((slice(prev, n), False))
+            spans.append((slice(prev, n), None))
 
         # FlashInfer 0.7.1 reads both FC1 scales' version counters, which
         # inference tensors lack. Keep distinct live slices for all heads so
@@ -192,17 +195,18 @@ class Magi2Sm120Experts(torch.nn.Module):
                     alpha2[rows],
                 )
             a4 = a16 = None
-            for sl, bf16 in spans:
+            for sl, ranked in spans:
                 tokens = x[sl, h].contiguous()
                 local, scales = ids[h, sl], weights[h, sl]
-                if bf16:
+                if ranked is not None:
+                    ranks, counts = ranked
                     if a16 is None:
                         a16 = _bf16(*bank[:3], gate=True), _bf16(*bank[3:], gate=False)
                     y = magi2_moe_bf16_ranked(
                         tokens,
                         local,
-                        None,
-                        None,
+                        ranks[h],
+                        counts[h],
                         scales,
                         *a16,
                         MAGI2_SWIGLU7_ALPHA,

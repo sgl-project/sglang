@@ -648,6 +648,7 @@ def _head_expert_ranks_kernel(
     ranks_ptr,
     counts_ptr,
     n_per_head,
+    ids_head_stride,
     E: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -655,7 +656,7 @@ def _head_expert_ranks_kernel(
     i = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     m = i < n_per_head
     off = h * n_per_head + i
-    expert = tl.load(ids_ptr + off, mask=m, other=0)
+    expert = tl.load(ids_ptr + h * ids_head_stride + i, mask=m, other=0)
     rank = tl.atomic_add(counts_ptr + h * E + expert, 1, mask=m, sem="relaxed")
     tl.store(ranks_ptr + off, rank, mask=m)
 
@@ -1276,6 +1277,7 @@ def _head_expert_ranks_cta_kernel(
     ranks_ptr,
     counts_ptr,
     n_per_head,
+    ids_head_stride,
     E: tl.constexpr,
     BLOCK: tl.constexpr,
     SHIFT: tl.constexpr,
@@ -1290,7 +1292,7 @@ def _head_expert_ranks_cta_kernel(
     idx = tl.arange(0, BLOCK)
     m = (block_start + idx) < n_per_head
     base = h * n_per_head + block_start
-    expert = tl.load(ids_ptr + base + idx, mask=m, other=E)
+    expert = tl.load(ids_ptr + h * ids_head_stride + block_start + idx, mask=m, other=E)
     local_cnt = tl.histogram(expert, E, mask=m)
     e = tl.arange(0, E)
     exp_start = tl.cumsum(local_cnt, axis=0) - local_cnt
@@ -1333,14 +1335,14 @@ def magi2_route_post_exact(
         return None
     logits = logits.contiguous()
     expert_bias = expert_bias.float().contiguous()
-    dev = logits.device
-    ids = torch.empty((heads, tokens, top_k), dtype=torch.int32, device=dev)
-    weights = torch.empty((heads, tokens, top_k), dtype=torch.float32, device=dev)
-    ranks = torch.empty((heads, tokens, top_k), dtype=torch.int32, device=dev)
-    counts = torch.zeros((heads, experts), dtype=torch.int32, device=dev)
-    if tokens == 0:
-        return ids, weights, ranks, counts
     if torch.version.hip is not None:
+        dev = logits.device
+        ids = torch.empty((heads, tokens, top_k), dtype=torch.int32, device=dev)
+        weights = torch.empty_like(ids, dtype=torch.float32)
+        ranks = torch.empty_like(ids)
+        counts = ids.new_zeros((heads, experts))
+        if not tokens:
+            return ids, weights, ranks, counts
         from sglang.kernels.ops.diffusion.routing.magi2_route_gfx950_jit import (
             device_context,
         )
@@ -1358,6 +1360,27 @@ def magi2_route_post_exact(
                 route_norm,
                 norm_eps,
             )
+
+    ids, weights = _route_post_exact_cuda(
+        logits, expert_bias, top_k, route_scale, route_norm, norm_eps
+    )
+    return ids, weights, *_head_expert_ranks(ids, experts)
+
+
+def _route_post_exact_cuda(
+    logits: torch.Tensor,
+    expert_bias: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    heads, tokens, experts = logits.shape
+    dev = logits.device
+    ids = torch.empty((heads, tokens, top_k), dtype=torch.int32, device=dev)
+    weights = torch.empty_like(ids, dtype=torch.float32)
+    if not tokens:
+        return ids, weights
 
     max_ties = 64
     tie_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
@@ -1411,6 +1434,17 @@ def magi2_route_post_exact(
         TOP_K=top_k,
         num_warps=1,
     )
+    return ids, weights
+
+
+def _head_expert_ranks(
+    ids: torch.Tensor, experts: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    heads, tokens, top_k = ids.shape
+    ranks = ids.new_empty(ids.shape)
+    counts = ids.new_zeros((heads, experts))
+    if not tokens:
+        return ranks, counts
     n_per_head = tokens * top_k
     if experts <= 512:
         _head_expert_ranks_cta_kernel[(heads, triton.cdiv(n_per_head, 512))](
@@ -1418,6 +1452,7 @@ def magi2_route_post_exact(
             ranks,
             counts,
             n_per_head,
+            ids.stride(0),
             E=experts,
             BLOCK=512,
             SHIFT=9,
@@ -1425,6 +1460,6 @@ def magi2_route_post_exact(
         )
     else:
         _head_expert_ranks_kernel[(heads, triton.cdiv(n_per_head, 256))](
-            ids, ranks, counts, n_per_head, E=experts, BLOCK=256
+            ids, ranks, counts, n_per_head, ids.stride(0), E=experts, BLOCK=256
         )
-    return ids, weights, ranks, counts
+    return ranks, counts
