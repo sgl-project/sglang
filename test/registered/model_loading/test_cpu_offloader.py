@@ -127,9 +127,29 @@ class TestCpuOffloader(CustomTestCase):
                 for projection in projections:
                     offloader.maybe_offload_to_cpu(projection)
 
-                with patch(
-                    "sglang.srt.models.qwen3_5.get_lora",
-                    return_value=SimpleNamespace(enable_lora=False, lora_paths=None),
+                exec_config = SimpleNamespace(
+                    features=SimpleNamespace(enable_memory_saver=False),
+                    deterministic=SimpleNamespace(enable_deterministic_inference=False),
+                )
+                model_config = SimpleNamespace(
+                    remote_instance_weight_loader_start_seed_via_transfer_engine=False,
+                    load_format="auto",
+                )
+                with (
+                    patch(
+                        "sglang.srt.models.qwen3_5.get_lora",
+                        return_value=SimpleNamespace(
+                            enable_lora=False, lora_paths=None
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.models.qwen3_5.get_exec",
+                        return_value=exec_config,
+                    ),
+                    patch(
+                        "sglang.srt.models.qwen3_5.get_model",
+                        return_value=model_config,
+                    ),
                 ):
                     Qwen3_5GatedDeltaNet.finalize_fused_in_proj(model)
 

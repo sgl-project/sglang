@@ -28,6 +28,26 @@ BA = 2 * 16
 TOL = 8e-3
 
 
+def _exec_config(memory_saver=False, deterministic=False):
+    return types.SimpleNamespace(
+        features=types.SimpleNamespace(enable_memory_saver=memory_saver),
+        deterministic=types.SimpleNamespace(
+            enable_deterministic_inference=deterministic
+        ),
+    )
+
+
+def _model(load_format="auto", backend="nccl", te_seed=False):
+    return types.SimpleNamespace(
+        load_format=load_format,
+        remote_instance_weight_loader_backend=backend,
+        remote_instance_weight_loader_start_seed_via_transfer_engine=te_seed,
+    )
+
+
+_LOADED = _model()
+
+
 class _Linear(torch.nn.Module):
     """Stand-in for the unquantized column-parallel projections."""
 
@@ -55,6 +75,7 @@ class _GDN:
         self._fused_in_proj_qkvz_width = None
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale = None
+        self._fused_in_proj_mxfp4 = False
         self._fused_in_proj_sources = None
         self.alt_stream = None
         self._fused_input_proj_cpu_enabled = types.SimpleNamespace(value=False)
@@ -76,12 +97,17 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         )
         lora.start()
         cls.addClassCleanup(lora.stop)
+        for name, config in (("get_exec", _exec_config()), ("get_model", _LOADED)):
+            accessor = patch.object(qwen3_5, name, return_value=config)
+            accessor.start()
+            cls.addClassCleanup(accessor.stop)
         cls.module = qwen3_5
         cls.gdn_cls = qwen3_5.Qwen3_5GatedDeltaNet
         torch.manual_seed(0)
         cls.gdn = _GDN(torch.device("cuda", 0))
         for name in (
             "_finalize_fused_fp8_in_proj",
+            "_finalize_fused_mxfp4_in_proj",
             "_fused_fp8_in_proj_sources_valid",
             "_forward_input_proj_fused_quant_amd",
         ):
@@ -113,6 +139,7 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
             in_proj_ba=linear(4),
             _fused_in_proj_weight=None,
             _finalize_fused_fp8_in_proj=lambda: False,
+            _finalize_fused_mxfp4_in_proj=lambda: False,
         )
 
     def test_rocm_packing_is_limited_to_allowlist(self):
@@ -131,6 +158,35 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
                 if not supported:
                     self.assertEqual(
                         [weight.data_ptr() for weight in original], pointers
+                    )
+
+    def test_packing_skipped_when_storage_must_not_move(self):
+        for case, exec_config, model_config, packs in (
+            ("transfer_engine_seed", _exec_config(), _model(te_seed=True), False),
+            (
+                "modelexpress",
+                _exec_config(),
+                _model("remote_instance", "modelexpress"),
+                False,
+            ),
+            # A plain remote-instance client publishes no addresses.
+            ("nccl_client", _exec_config(), _model("remote_instance", "nccl"), True),
+            ("memory_saver", _exec_config(memory_saver=True), _LOADED, False),
+            ("deterministic", _exec_config(deterministic=True), _LOADED, False),
+        ):
+            with self.subTest(case=case):
+                gdn = self._scope_gdn("qwen3_5_moe_text")
+                weights = (gdn.in_proj_qkvz.weight, gdn.in_proj_ba.weight)
+                pointers = [weight.data_ptr() for weight in weights]
+                with (
+                    patch.object(self.module, "get_exec", return_value=exec_config),
+                    patch.object(self.module, "get_model", return_value=model_config),
+                ):
+                    self.gdn_cls.finalize_fused_in_proj(gdn)
+                self.assertEqual(gdn._fused_in_proj_weight is not None, packs)
+                if not packs:
+                    self.assertEqual(
+                        [weight.data_ptr() for weight in weights], pointers
                     )
 
     def test_cuda_packing_keeps_qwen4_support(self):

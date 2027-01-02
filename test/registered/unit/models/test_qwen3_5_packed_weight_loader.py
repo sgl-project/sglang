@@ -20,6 +20,7 @@ import torch
 
 from sglang.srt.layers.parameter import PerTensorScaleParameter
 from sglang.srt.models.qwen3_5 import (
+    Qwen3_5ForConditionalGeneration,
     Qwen3_5GatedDeltaNet,
     Qwen3_5MoeForConditionalGeneration,
 )
@@ -180,6 +181,30 @@ class TestFusedExpertScaleLoading(CustomTestCase):
         for expert_id in range(num_experts):
             gate_up = torch.cat([loaded["w1", expert_id], loaded["w3", expert_id]])
             self.assertTrue(torch.equal(gate_up, scale[expert_id]))
+
+
+class _RecordingBackbone:
+    """Stands in for the text backbone, which owns the graph-capture hook."""
+
+    def __init__(self):
+        self.model_runners = []
+
+    def prepare_before_cuda_graph_capture(self, model_runner):
+        self.model_runners.append(model_runner)
+
+
+class TestGraphCapturePrepareForwarding(CustomTestCase):
+    def test_dense_vl_entry_forwards_to_backbone(self):
+        """The model runner calls prepare_before_cuda_graph_capture on the
+        entry class only, so the dense VL entry class has to forward it or the
+        GDN in_proj packing in the text backbone silently never runs."""
+        backbone, model_runner = _RecordingBackbone(), object()
+
+        Qwen3_5ForConditionalGeneration.prepare_before_cuda_graph_capture(
+            SimpleNamespace(model=backbone), model_runner
+        )
+
+        self.assertEqual(backbone.model_runners, [model_runner])
 
 
 if __name__ == "__main__":
