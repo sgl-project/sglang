@@ -125,6 +125,128 @@ class TestZyphraXmlDetector(CustomTestCase):
             bad_items.extend(items)
         self.assertEqual(bad_items, [])
 
+    def test_combinator_and_cyclic_local_schema_refs(self):
+        schema = {
+            "$defs": {
+                "FilterOpts": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "score": {"type": "number", "multipleOf": 0.1},
+                    },
+                    "required": ["enabled", "score"],
+                    "additionalProperties": False,
+                },
+                "Flag": {"type": "boolean"},
+                "Rating": {
+                    "type": "number",
+                    "$anchor": "rating_def",
+                    "multipleOf": 0.1,
+                },
+                "ZipCode": {"type": "string"},
+                "NullableNote": {"type": ["string", "null"]},
+                "Count": {"type": "integer"},
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]},
+                    },
+                    "required": ["label", "next"],
+                    "additionalProperties": False,
+                },
+            },
+            "type": "object",
+            "properties": {
+                "opts": {"anyOf": [{"$ref": "#/$defs/FilterOpts"}, {"type": "null"}]},
+                "flag": {"anyOf": [{"$ref": "#/$defs/Flag"}, {"type": "null"}]},
+                "rating": {"oneOf": [{"$ref": "#rating_def"}, {"type": "null"}]},
+                "zipcode": {"anyOf": [{"$ref": "#/$defs/ZipCode"}, {"type": "null"}]},
+                "note": {"$ref": "#/$defs/NullableNote"},
+                "count": {"allOf": [{"$ref": "#/$defs/Count"}]},
+                "node": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]},
+            },
+            "required": ["opts", "flag", "rating", "zipcode", "note", "count", "node"],
+            "additionalProperties": False,
+        }
+        xml = (
+            "<zyphra_tool_call><function=search>"
+            '<parameter=opts>{"enabled": true, "score": 0.3}</parameter>'
+            "<parameter=flag>true</parameter>"
+            "<parameter=rating>0.3</parameter>"
+            "<parameter=zipcode>12345</parameter>"
+            "<parameter=note>null</parameter>"
+            "<parameter=count>7</parameter>"
+            '<parameter=node>{"label": "root", "next": null}</parameter>'
+            "</function></zyphra_tool_call>"
+        )
+        expected = {
+            "opts": {"enabled": True, "score": 0.3},
+            "flag": True,
+            "rating": 0.3,
+            "zipcode": "12345",
+            "note": None,
+            "count": 7,
+            "node": {"label": "root", "next": None},
+        }
+        for strict in (False, True):
+            tool = Tool(
+                type="function",
+                function=Function(name="search", strict=strict, parameters=schema),
+            )
+            parser = FunctionCallParser(tools=[tool], tool_call_parser="zyphra_xml")
+            _, calls = parser.parse_non_stream(xml)
+            self.assertEqual(len(calls), 1, f"strict={strict}")
+            self.assertEqual(json.loads(calls[0].parameters), expected)
+
+            stream_parser = FunctionCallParser(
+                tools=[tool], tool_call_parser="zyphra_xml"
+            )
+            stream_calls = []
+            for idx in range(0, len(xml), 19):
+                _, chunk_calls = stream_parser.parse_stream_chunk(xml[idx : idx + 19])
+                stream_calls.extend(chunk_calls)
+            _, end_calls = stream_parser.parse_stream_end()
+            stream_calls.extend(end_calls)
+            self.assertEqual(len(stream_calls), 1, f"stream strict={strict}")
+            self.assertEqual(json.loads(stream_calls[0].parameters), expected)
+
+        openapi_tool = Tool(
+            type="function",
+            function=Function(
+                name="annotate",
+                strict=False,
+                parameters={
+                    "$defs": {"OpenApiNote": {"type": "string", "nullable": True}},
+                    "type": "object",
+                    "properties": {"note": {"$ref": "#/$defs/OpenApiNote"}},
+                },
+            ),
+        )
+        _, openapi_calls = FunctionCallParser(
+            tools=[openapi_tool], tool_call_parser="zyphra_xml"
+        ).parse_non_stream(
+            "<zyphra_tool_call><function=annotate>"
+            "<parameter=note>null</parameter>"
+            "</function></zyphra_tool_call>"
+        )
+        self.assertEqual(len(openapi_calls), 1)
+        self.assertEqual(json.loads(openapi_calls[0].parameters), {"note": None})
+
+        strict_tool = Tool(
+            type="function",
+            function=Function(name="search", strict=True, parameters=schema),
+        )
+        strict_parser = FunctionCallParser(
+            tools=[strict_tool], tool_call_parser="zyphra_xml"
+        )
+        bad_decimal_xml = xml.replace(
+            "<parameter=rating>0.3</parameter>",
+            "<parameter=rating>0.30000000000000001</parameter>",
+        )
+        _, bad_calls = strict_parser.parse_non_stream(bad_decimal_xml)
+        self.assertEqual(bad_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
