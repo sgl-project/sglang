@@ -14,6 +14,7 @@
 """Tests for OpenAI API protocol models"""
 
 import json
+import logging
 import unittest
 from typing import List, Optional
 
@@ -34,6 +35,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    ResponsesRequest,
     TokenizeRequest,
     Tool,
     ToolCall,
@@ -982,6 +984,61 @@ class TestThinkingObject(unittest.TestCase):
     def test_explicit_none_effort_survives_a_thinking_object(self):
         request = self._request(reasoning_effort="none", thinking={"keep": "all"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+
+_PROTOCOL_LOGGER = "sglang.srt.entrypoints.openai.protocol"
+
+
+class TestRoutedDpRankLegacyKey(CustomTestCase):
+    """sglang-router <= 0.3 --dp-aware sends the rank as `data_parallel_rank`.
+
+    Dropping it silently sends every session turn through the DP load balancer
+    instead of to the rank that holds its prefix.
+    """
+
+    def _requests(self, extra):
+        return [
+            ChatCompletionRequest.model_validate(
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra}
+            ),
+            CompletionRequest.model_validate({"model": "m", "prompt": "hi", **extra}),
+            ResponsesRequest.model_validate({"model": "m", "input": "hi", **extra}),
+        ]
+
+    def test_legacy_key_sets_routed_dp_rank(self):
+        for request in self._requests({"data_parallel_rank": 1}):
+            self.assertEqual(request.routed_dp_rank, 1, type(request).__name__)
+            self.assertEqual(request.pd_routing_kwargs()["routed_dp_rank"], 1)
+
+    def test_routed_dp_rank_wins_over_legacy_key(self):
+        for request in self._requests({"routed_dp_rank": 0, "data_parallel_rank": 1}):
+            self.assertEqual(request.routed_dp_rank, 0, type(request).__name__)
+
+    def test_legacy_key_warns_once(self):
+        logging.Logger.warning_once.cache_clear()
+        with self.assertLogs(_PROTOCOL_LOGGER, "WARNING") as logs:
+            self._requests({"data_parallel_rank": 1})
+            self._requests({"data_parallel_rank": 0})
+        self.assertEqual(
+            sum("data_parallel_rank" in line for line in logs.output), 1, logs.output
+        )
+
+    def test_field_name_does_not_warn(self):
+        logging.Logger.warning_once.cache_clear()
+        with self.assertNoLogs(_PROTOCOL_LOGGER, "WARNING"):
+            self._requests({"routed_dp_rank": 1})
+
+    def test_field_name_still_accepted(self):
+        request = ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], routed_dp_rank=1
+        )
+        self.assertEqual(request.routed_dp_rank, 1)
+        self.assertEqual(
+            ChatCompletionRequest.model_validate(
+                request.model_dump(by_alias=True)
+            ).routed_dp_rank,
+            1,
+        )
 
 
 if __name__ == "__main__":

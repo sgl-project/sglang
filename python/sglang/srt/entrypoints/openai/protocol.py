@@ -61,6 +61,7 @@ from openai.types.responses.response_function_tool_call_param import (
 from openai.types.shared.response_format_json_object import ResponseFormatJSONObject
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -345,10 +346,25 @@ class PDRoutingFields(BaseModel):
     bootstrap_port: Optional[Union[List[Optional[int]], int]] = None
     bootstrap_room: Optional[Union[List[int], int]] = None
 
-    # For DP routing -- external router assigns a specific DP worker
-    routed_dp_rank: Optional[int] = None
+    # For DP routing -- external router assigns a specific DP worker.
+    # `data_parallel_rank` is the legacy body key that sglang-router <= 0.3
+    # (--dp-aware) sends; without the alias the rank is silently dropped.
+    routed_dp_rank: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("routed_dp_rank", "data_parallel_rank"),
+    )
     # For PD disagg -- hint telling decode which prefill DP worker has the KV cache
     disagg_prefill_dp_rank: Optional[int] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_legacy_dp_rank_key(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "data_parallel_rank" in data:
+            logger.warning_once(
+                "The request body key `data_parallel_rank` is deprecated and will be "
+                "removed; send `routed_dp_rank` or the `X-Data-Parallel-Rank` header."
+            )
+        return data
 
     def pd_routing_kwargs(self) -> Dict[str, Any]:
         return {name: getattr(self, name) for name in PDRoutingFields.model_fields}
