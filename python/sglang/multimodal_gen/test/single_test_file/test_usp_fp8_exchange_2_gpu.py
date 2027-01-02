@@ -138,8 +138,13 @@ def _worker() -> int:
 
 class TestUSPFp8Exchange(CustomTestCase):
     def test_fp8_exchange_tracks_bf16(self):
-        if not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD:
-            self.skipTest(f"needs {_WORLD} CUDA GPUs")
+        if (
+            not torch.cuda.is_available()
+            or torch.version.hip is not None
+            or torch.cuda.device_count() < _WORLD
+            or any(torch.cuda.get_device_capability(i) < (8, 9) for i in range(_WORLD))
+        ):
+            self.skipTest(f"needs {_WORLD} SM89+ CUDA GPUs")
         procs = []
         for rank in range(_WORLD):
             env = os.environ.copy()
