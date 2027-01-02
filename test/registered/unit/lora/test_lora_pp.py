@@ -52,7 +52,7 @@ def _req(lora_id, finished=False):
 
 
 def _batch(*reqs):
-    return SimpleNamespace(reqs=list(reqs))
+    return SimpleNamespace(reqs=list(reqs), launched_reqs=())
 
 
 def _lora_manager(slots):
@@ -152,6 +152,8 @@ class TestAllPPLoras(CustomTestCase):
             running_mbs=[first, second],
             mbs=[first, second],
             running_reqs=KeyedReqList(ListKind.DECODING),
+            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
+            enable_continuous_input_polling=False,
             waiting_queue=waiting_queue,
             lora_drainer=LoRADrainer(max_device_loras=2, max_wait_time_secs=3),
             enable_lora=True,
