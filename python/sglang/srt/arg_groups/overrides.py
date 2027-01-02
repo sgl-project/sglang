@@ -44,6 +44,7 @@ from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
+    has_routed_experts,
     intel_xpu_serves_model,
     is_attention_backend_not_set,
     mamba_extra_buffer_of,
@@ -1628,7 +1629,6 @@ def _block_fp8_tp_shard_aligned(
 def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
     import torch
 
-    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
@@ -1643,7 +1643,7 @@ def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
         return False
     if model_config.is_fp4_experts:
         return False
-    if not _has_routed_experts(model_config):
+    if not has_routed_experts(model_config):
         return False
     if model_config.dtype != torch.bfloat16:
         return False
@@ -1661,7 +1661,6 @@ def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
 
 
 def _needs_triton_det_fp8_fallback(view: Any) -> bool:
-    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
@@ -1674,7 +1673,7 @@ def _needs_triton_det_fp8_fallback(view: Any) -> bool:
         mc = model_config_of(view)
     except Exception:
         return False
-    if mc.is_fp4_experts or not _has_routed_experts(mc):
+    if mc.is_fp4_experts or not has_routed_experts(mc):
         return False
     if effective_quant == "modelopt_fp8":
         return True
@@ -2428,6 +2427,45 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
                 moe_runner_backend,
             )
             moe_runner_backend = mxfp8_default
+        # trtllm-gen MoE has no kernels for consumer Blackwell. The batched-GEMM
+        # runner of the pinned flashinfer keeps only configs whose cubin arch
+        # matches the device (isArchCompatible: Sm100a->100, Sm100f->100/103,
+        # Sm103a->103, Sm107a->107 in its Rubin build), and fused_moe/api.py names
+        # the set outright: _TRTLLM_ROUTED_ARCHS and _TRTLLM_ROUTED_FP8_ARCHS are
+        # both (100, 103, 107) at every pin since 0.7.2 except that FP8 tuple, which
+        # was (100, 103) there -- re-read at 0.7.7 and 0.7.8, and 0.7.8 is what main
+        # pins now. It is also why the batch-invariant runner #60094 wired up for
+        # mxfp8 is no alternative here: its own MOE_MXFP8_ARCHS is ((10, 0), (10, 3),
+        # (10, 7)). "The outer JIT module compiles for major 12 as well, but those
+        # cubins fail at runtime on SM120/121", and SM110/120/121 "need upstream
+        # cubins first". The launcher's own gate admits major 12, so the
+        # refusal lands at the first MoE call, in that runner's constructor
+        # (trtllm_batched_gemm_runner.cu): "the trtllm-gen batched GEMM cubin
+        # manifest contains no kernels runnable on sm120". The modelopt_fp4 arm
+        # below already reads the same limit. Checked after the device-free
+        # `allowed` handling so a request that does not end on a trtllm backend
+        # keeps its current answer, and only for a checkpoint that declares routed
+        # experts: this pass resolves the runner for every mxfp8 launch, so without
+        # that a dense model would be refused for a runner it never builds a layer
+        # for. The shared predicate is the one LoRA MoE routing already needs, and
+        # carries the per-family spellings and the dense configs that still declare
+        # an expert count.
+        if (
+            moe_runner_backend in ("flashinfer_trtllm", "flashinfer_trtllm_routed")
+            and (get_platform().is_sm110 or get_platform().is_sm120)
+            and has_routed_experts(model_config_of(view))
+        ):
+            raise ValueError(
+                f"--quantization mxfp8 resolves the MoE runner to "
+                f"{moe_runner_backend}, which dispatches flashinfer's trtllm-gen "
+                "MoE kernels; its batched-GEMM runner accepts SM100/SM103 (plus "
+                f"SM107 on its Rubin build), not SM{get_platform().device_sm}, "
+                "where the first MoE call fails in that runner's constructor for "
+                "lack of a runnable cubin. The remaining "
+                "MXFP8_MOE_RUNNER_BACKEND_CHOICES are not what this pass picks on "
+                "CUDA and are not validated for mxfp8 here."
+            )
+
     if (
         moe_runner_backend == "auto"
         and view.quantization == "modelopt_fp4"
