@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/utils.py
 
+import collections
 import contextlib
+import csv
 import ctypes
 import functools
 import gc
 import importlib.metadata
+import inspect
 import os
+import re
 import signal
 import sys
 import threading
@@ -100,11 +104,53 @@ def init_gpu_drivers() -> None:
         ctypes.CDLL("libcuda.so.1").cuInit(0)
 
 
+def _distribution_name(dist: importlib.metadata.Distribution) -> str:
+    # dist.metadata["Name"] parses all other headers too.
+    text = dist.read_text("METADATA") or dist.read_text("PKG-INFO") or ""
+    found = re.search(r"^Name:[ \t]*(\S+)[ \t]*$", text, re.IGNORECASE | re.MULTILINE)
+    return found[1] if found else dist.metadata["Name"]
+
+
+def _packages_distributions() -> dict[str, list[str]]:
+    # To learn the top-level names of a distribution without top_level.txt,
+    # importlib.metadata.packages_distributions looks up each of its files on disk.
+    # One existing file of a name is enough.
+    packages = collections.defaultdict(list)
+    for dist in importlib.metadata.distributions():
+        names = (dist.read_text("top_level.txt") or "").split()
+        if not names:
+            record = dist.read_text("RECORD")
+            paths = (
+                [row[0] for row in csv.reader(record.splitlines())]
+                if record
+                else map(str, dist.files or ())
+            )
+            names = set()
+            for path in paths:
+                top, nested, _ = path.partition("/")
+                name = top if nested else inspect.getmodulename(path)
+                if (
+                    name
+                    and "." not in name
+                    and name not in names
+                    and dist.locate_file(path).exists()
+                ):
+                    names.add(name)
+        if names:
+            dist_name = _distribution_name(dist)
+        for name in names:
+            packages[name].append(dist_name)
+    return dict(packages)
+
+
 @contextlib.contextmanager
 def cache_package_distributions() -> Iterator[None]:
     """Share the expensive distribution scan during worker imports only."""
     original = importlib.metadata.packages_distributions
-    cached = functools.cache(original)
+    # Python 3.10 reads one file per distribution, which is faster still.
+    cached = functools.cache(
+        _packages_distributions if sys.version_info >= (3, 11) else original
+    )
 
     def snapshot():
         if cached is None:

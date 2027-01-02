@@ -12,12 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sglang.multimodal_gen.runtime.managers import worker_bootstrap
+from sglang.multimodal_gen.runtime.utils import process as process_utils
 
 WORKER_MODULE = "sglang.multimodal_gen.runtime.managers.gpu_worker"
 GENERATOR_MODULE = "sglang.multimodal_gen.runtime.entrypoints.diffusion_generator"
@@ -149,15 +151,34 @@ class TestTqdmThreadLock(unittest.TestCase):
 
 
 class TestPackageDistributionsCache(unittest.TestCase):
-    def test_transformers_and_diffusers_share_one_mapping(self):
-        from sglang.multimodal_gen.runtime.utils.process import (
-            cache_package_distributions,
-        )
+    def test_only_files_that_exist_name_a_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wheel = pathlib.Path(folder, "zipped-1.0-py3-none-any.whl")
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("zipped/__init__.py", "")
+                archive.writestr("zipped-1.0.dist-info/METADATA", "Name: zipped\n")
+                archive.writestr(
+                    "zipped-1.0.dist-info/RECORD", "zipped/__init__.py,,\n"
+                )
+            info = pathlib.Path(folder, "single-1.0.dist-info")
+            info.mkdir()
+            (info / "METADATA").write_text("Name: single\n")
+            (info / "RECORD").write_text("single.py,,\nremoved/__init__.py,,\n")
+            pathlib.Path(folder, "single.py").touch()
+            with patch.object(sys, "path", [str(wheel), folder]):
+                self.assertEqual(
+                    process_utils._packages_distributions(),
+                    {"zipped": ["zipped"], "single": ["single"]},
+                )
 
-        with patch.object(
-            importlib.metadata, "packages_distributions", return_value={"pkg": ["dist"]}
-        ) as build:
-            with cache_package_distributions():
+    def test_transformers_and_diffusers_share_one_mapping(self):
+        # Python 3.10 uses the standard function.
+        build = Mock(return_value={"pkg": ["dist"]})
+        with (
+            patch.object(process_utils, "_packages_distributions", build),
+            patch.object(importlib.metadata, "packages_distributions", build),
+        ):
+            with process_utils.cache_package_distributions():
                 lookup = importlib.metadata.packages_distributions
                 lookup()["pkg"].clear()
                 self.assertEqual(
