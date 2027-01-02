@@ -474,6 +474,43 @@ class TestAllocationIntegration(CustomTestCase):
             self.prefill._handle_bootstrap_message([b"ABORT", b"2", b"decode", b"2"])
             self.assertEqual(sender.poll(), KVPoll.Failed)
 
+    def test_source_sends_leave_state_and_completion_to_the_last_chunk(self):
+        """A repeated source cannot resend its buffers or consume the page cursor."""
+        sender = self.sender()
+        mgr = self.prefill
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.attn_tp_size = 1
+        mgr.kv_args.kv_data_ptrs = [1000, 2000]
+        mgr.kv_args.state_types = [StateType.SWA]
+        mgr.kv_args.state_item_lens = [[16]]
+        chunks = []
+        mgr.transfer_queues = [SimpleNamespace(put=chunks.append)]
+        peers = attach_mooncake_transport(
+            mgr, engine_writes(lambda *_: 0), sessions=("decode:2",)
+        )
+        mgr.transfer_infos[1] = {
+            peers["decode:2"]: SimpleNamespace(dst_device_kv_indices=None)
+        }
+        mgr.update_status(1, KVPoll.WaitingForInput)
+        sender.init(2, aux_index=7)
+        pages = torch.tensor([3, 5])
+        self.assertTrue(sender.can_send_sources(pages))
+        for _ in range(2):
+            sender.send_source(pages, None, None, frozenset({0, 1}))
+        sender.send(pages, state_indices=[[4]])
+
+        early, last = chunks
+        self.assertEqual(early.kv_entries, {0, 1})
+        self.assertEqual(last.kv_entries, set())
+        self.assertEqual(early.index_slice, last.index_slice)
+        self.assertFalse(early.is_last_chunk)
+        self.assertIsNone(early.state_indices)
+        self.assertIsNone(early.prefill_aux_index)
+        self.assertTrue(last.is_last_chunk)
+        self.assertEqual(last.state_indices, [[4]])
+        self.assertEqual(last.prefill_aux_index, 7)
+
     def test_fake_warmup_sender_never_registers_deferred_bootstrap(self):
         sender = FakeKVSender(self.prefill, "fake:0", 0)
         sender.init(0)
