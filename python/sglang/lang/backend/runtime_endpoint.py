@@ -383,6 +383,7 @@ class Runtime:
         # client code without installing SRT server and its dependency if they want.
         from sglang.srt.entrypoints.http_server import launch_server
         from sglang.srt.server_args import ServerArgs
+        from sglang.srt.utils.auth import bearer_auth_headers
         from sglang.srt.utils.network import is_port_available
 
         # Pre-allocate a port before building the config, so the config is born
@@ -406,6 +407,7 @@ class Runtime:
 
         self.url = self.server_args.url()
         self.generate_url = self.url + "/generate"
+        self._headers = bearer_auth_headers(self.server_args.api_key)
 
         # NOTE: We store pid instead of proc to fix some issues during __delete__
         self.pid = None
@@ -503,7 +505,9 @@ class Runtime:
 
         timeout = aiohttp.ClientTimeout(total=3 * 3600)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-            async with session.post(self.generate_url, json=json_data) as response:
+            async with session.post(
+                self.generate_url, json=json_data, headers=self._headers
+            ) as response:
                 # A chunk can hold several events, or part of one.
                 buffer = b""
                 async for chunk, _ in response.content.iter_chunks():
@@ -548,6 +552,7 @@ class Runtime:
         response = requests.post(
             self.url + "/generate",
             json=json_data,
+            headers=self._headers,
         )
         return json.dumps(response.json())
 
@@ -556,12 +561,16 @@ class Runtime:
         prompt: Union[str, List[str], List[Dict], List[List[Dict]]],
     ):
         json_data = {"text": prompt}
-        response = requests.post(self.url + "/encode", json=json_data)
+        response = requests.post(
+            self.url + "/encode", json=json_data, headers=self._headers
+        )
         return json.dumps(response.json())
 
     async def get_server_info(self):
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"{self.url}/server_info") as response:
+            async with session.get(
+                f"{self.url}/server_info", headers=self._headers
+            ) as response:
                 if response.status == 200:
                     return await response.json()
                 else:
