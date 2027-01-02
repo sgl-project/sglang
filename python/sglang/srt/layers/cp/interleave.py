@@ -52,11 +52,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 # Stage CP gather inputs without a zero fill and cache the gather index.
-# TODO: try gfx950/gfx942.
-_FAST_CP_GATHER = is_gfx1250_supported()
+# TODO(perf): try gfx942.
+_FAST_CP_GATHER = is_gfx95_supported() or is_gfx1250_supported()
 
 
 def _rows_for_gather(x: torch.Tensor, n: int, n_valid: int) -> torch.Tensor:
@@ -94,6 +94,9 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     gather_index: Optional[torch.Tensor] = None
     # Read only by the CP all-gather; the reorders keep their own index path.
     cp_gather_index: Optional[torch.Tensor] = None
+    cp_gather_index_key: Optional[tuple] = None
+    cp_gather_index_stream: Optional[Any] = None
+    cp_gather_index_event: Optional[Any] = None
     local_index: Optional[torch.Tensor] = None
     moe_local_token_count: Optional[torch.Tensor] = None
     # Only sequence-dependent graph segments use this capacity. Eager cache
@@ -336,6 +339,46 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 
+        equal_logical_shards = total_tokens == self.cp_size * physical_rank_len and all(
+            int(n) == physical_rank_len for n in logical_rank_lens
+        )
+        gather_indices = metadata.gather_index
+        if gather_indices is None and not equal_logical_shards:
+            is_capturing = x.is_cuda and (
+                is_in_breakable_cuda_graph() or torch.cuda.is_current_stream_capturing()
+            )
+            cur_stream = (
+                torch.cuda.current_stream(x.device)
+                if (x.is_cuda and not is_capturing)
+                else None
+            )
+            cache_key = (total_tokens, physical_rank_len, self.cp_size, x.device)
+            if (
+                not is_capturing
+                and metadata.cp_gather_index is not None
+                and metadata.cp_gather_index_key == cache_key
+            ):
+                gather_indices = metadata.cp_gather_index
+                if (
+                    cur_stream is not None
+                    and metadata.cp_gather_index_stream is not None
+                    and cur_stream != metadata.cp_gather_index_stream
+                ):
+                    cur_stream.wait_event(metadata.cp_gather_index_event)
+                    gather_indices.record_stream(cur_stream)
+            else:
+                flat_indices = torch.arange(total_tokens, device=x.device)
+                gather_indices = (
+                    flat_indices % self.cp_size
+                ) * physical_rank_len + flat_indices // self.cp_size
+                if _FAST_CP_GATHER and not is_capturing:
+                    metadata.cp_gather_index = gather_indices
+                    metadata.cp_gather_index_key = cache_key
+                    metadata.cp_gather_index_stream = cur_stream
+                    metadata.cp_gather_index_event = (
+                        cur_stream.record_event() if cur_stream is not None else None
+                    )
+
         # Equal shards already have the collective shape. Avoid a zero fill
         # and D2D staging copy before launching the attention KV collective.
         if _FAST_CP_GATHER:
@@ -352,34 +395,20 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
         attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
 
-        if metadata.gather_index is not None:
-            return gathered.index_select(0, metadata.gather_index)
+        if gather_indices is not None:
+            return gathered.index_select(0, gather_indices)
 
         # Equal per-rank lengths: one interleave copy restores the original
         # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
-            if _use_interleave_rows(gathered):
-                from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+        if _use_interleave_rows(gathered):
+            from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 
-                return interleave_rows(gathered, self.cp_size, total_tokens)
-            return (
-                gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
-                .transpose(0, 1)
-                .reshape(total_tokens, *x.shape[1:])
-            )
-
-        if metadata.cp_gather_index is not None:
-            return gathered.index_select(0, metadata.cp_gather_index)
-        flat_indices = torch.arange(total_tokens, device=x.device)
-        gather_indices = (
-            flat_indices % self.cp_size
-        ) * physical_rank_len + flat_indices // self.cp_size
-        if _FAST_CP_GATHER:
-            metadata.cp_gather_index = gather_indices
-        return gathered.index_select(0, gather_indices)
+            return interleave_rows(gathered, self.cp_size, total_tokens)
+        return (
+            gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
+            .transpose(0, 1)
+            .reshape(total_tokens, *x.shape[1:])
+        )
 
     def get_supported_attention_backend(self):
         return [CPAttentionBackendKind.DSA]
