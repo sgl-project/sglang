@@ -45,6 +45,7 @@ class StreamingASRState:
     emitted_text: str = ""
     full_transcript: str = ""
     chunk_index: int = 0
+    finish_reason: Optional[str] = None
 
     def get_prefix_text(self) -> str:
         if self.chunk_index < self.unfixed_chunk_num or not self.emitted_text:
@@ -205,6 +206,10 @@ async def process_asr_chunk(
     text = normalize_whitespace(adapter.postprocess_text(ret.get("text", "")))
 
     if is_last:
+        # Each chunk includes all preceding audio, so only the final decode
+        # determines whether the transcript hit the generation limit.
+        reason = ret.get("meta_info", {}).get("finish_reason")
+        state.finish_reason = reason.get("type") if reason else None
         state.full_transcript = text
         return state.finalize()
     return state.update(text)
