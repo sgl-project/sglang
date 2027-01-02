@@ -1817,6 +1817,15 @@ class TestNixlUnifiedMemory(CustomTestCase):
         ]
         self.assertEqual(sources, [[0x1000, 0x3000], [0x2000, 0x3000]])
 
+    def test_plain_registration_missing_a_state_component(self):
+        """A decode missing the Mamba pool cannot accept the last prefill chunk."""
+        mgr = self._manager()
+        mgr.enable_unified_memory = False
+        reg = self._registration(mgr, state=((0x40000,),), state_item_lens=[[128]])
+
+        self.assertIn("mamba", mgr._validate_registration(reg))
+        self.assertIsNone(mgr._validate_registration(self._registration(mgr)))
+
     def test_plain_layout_rejection_does_not_prevent_next_peer(self):
         """Reject incompatible rows and preserve the stride of padded host pages."""
         mgr = self._manager()

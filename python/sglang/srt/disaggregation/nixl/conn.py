@@ -1896,6 +1896,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         layout = registration.layout
         try:
             self._validate_unified_peer(registration)
+            state_types = self.kv_args.state_types or []
+            registered = len(registration.keys.state)
+            if registered < len(state_types):
+                missing = ", ".join(st.value for st in state_types[registered:])
+                raise ValueError(
+                    f"NIXL state layout mismatch: prefill sends {len(state_types)} "
+                    f"components, decode registered {registered} (missing {missing})"
+                )
             src_format = self.kv_args.dsa_kv_format
             dst_format = layout.dsa_kv_format
             if src_format and dst_format and src_format != dst_format:
