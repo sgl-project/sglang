@@ -200,6 +200,32 @@ def test_gemma_fused_add_rmsnorm(batch_size, hidden_size, dtype):
     torch.testing.assert_close(residual_fused, residual_native, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize(
+    "op, fused",
+    [
+        (sgl_kernel.rmsnorm, False),
+        (sgl_kernel.gemma_rmsnorm, False),
+        (sgl_kernel.fused_add_rmsnorm, True),
+        (sgl_kernel.gemma_fused_add_rmsnorm, True),
+    ],
+)
+def test_norm_empty_batch_does_not_launch(op, fused):
+    input = torch.empty(0, 64, dtype=torch.bfloat16, device="cuda")
+    weight = torch.ones(64, dtype=torch.bfloat16, device="cuda")
+
+    if not fused:
+        output = op(input, weight)
+        assert output.shape == input.shape
+        assert output.dtype == input.dtype
+
+        preallocated = torch.empty_like(input)
+        returned = op(input, weight, out=preallocated)
+        assert returned is preallocated
+    else:
+        residual = torch.empty_like(input)
+        assert op(input, residual, weight) is None
+
+
 def test_bench_rmsnorm_verify_reports_match():
     """`bench_rmsnorm.py --verify_only` must report a pass when the implementations agree."""
     bench_path = Path(__file__).parents[1] / "benchmark" / "bench_rmsnorm.py"
