@@ -21,8 +21,12 @@ import torch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dsv4_attention import (  # noqa: E402
+    DSV4_INDEX_TOPK,
     DSV4_PAGE_SIZE,
     DSV4AttentionCase,
+    MockDSV4ModelRunner,
+    TinyDSV4ModelConfig,
+    _make_forward_batch,
     make_dsv4_cases,
     run_dsv4_attention_case,
     run_dsv4_compress_attention_case,
@@ -311,6 +315,122 @@ class TestDSV4AttentionBackendCorrectness(CustomTestCase):
                     force_gpu_only_seq_lens=True,
                 )
 
+    def test_low_ratio_decode_cuda_graph_war_barrier_ordering(self):
+        """Low-ratio decode graph replay reading live req_to_token must fence
+        schedule_stream at POST_REPLAY so concurrent mutations cannot race top-k."""
+        from sglang.kernels.ops.kvcache import dsv4_fp4_index_k_cache as fp4_kv
+        from sglang.srt.layers.attention import deepseek_v4_backend as dsv4_be
+        from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+        from sglang.srt.model_executor.runner_utils import shared_read_event
+
+        d, n_seq, cr, fm = "cuda", 1152, [0, 2, 1, 1], ForwardMode.DECODE
+        case = DSV4AttentionCase("dsv41_war", "dsv4", fm, 64, 256, (1151, 1151))
+        mcfg = TinyDSV4ModelConfig(
+            num_heads=64, context_len=1280, compression_ratios=cr
+        )
+        cfg = mcfg.hf_config
+        cfg.model_type, cfg.index_n_heads = "deepseek_v41", 32
+        cfg.kv_source_layer_ids, cfg.candidate_source_layer_id = [1, 2], 2
+        cfg.candidate_topk_blocks, cfg.candidate_block_size = 4, 8
+        runner = MockDSV4ModelRunner(
+            case=case,
+            model_config=mcfg,
+            dtype=torch.bfloat16,
+            device=d,
+            max_context_len=1280,
+            swa_size=4096,
+            disable_cuda_graph=False,
+            compression_ratios=cr,
+        )
+        self.addCleanup(runner._server_args_override.restore)
+        be = dsv4_be.DeepseekV4AttnBackend(runner)
+        be.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+
+        fb = _make_forward_batch(case, runner, max_context_len=1280, device=d)
+        req0, p_b, p_new = [
+            torch.arange(o, o + n_seq, dtype=torch.int32, device=d)
+            for o in (256, 1536, 2816)
+        ]
+        req_t, pool = runner.req_to_token_pool.req_to_token, runner.token_to_kv_pool
+        req_t[0, :n_seq], req_t[1, :n_seq] = req0, p_b
+        fb.out_cache_loc = torch.tensor([int(req0[-1]), int(p_b[-1])], device=d)
+        topk, cand = DSV4_INDEX_TOPK, 32
+        kbuf, kps = pool.get_index_k_with_scale_buffer, pool.get_index_k_page_size
+        store_k = fp4_kv.store_fp4_index_k_cache
+        for r, lid in ((2, 1), (1, 2)):
+            n = n_seq // r
+            locs = (torch.cat([req0[::r], p_b[::r], p_new[::r]]) // r).contiguous()
+            keys = torch.full((3 * n, 128), -2.0, dtype=torch.bfloat16, device=d)
+            keys[:topk] = keys[n : n + topk] = keys[2 * n + topk :] = 2.0
+            keys[:cand] = keys[n : n + cand] = keys[3 * n - cand :] = 6.0
+            store_k(keys, kbuf(lid), locs, page_size=kps(r), rne=True)
+
+        freqs = torch.ones((1281, 32), dtype=torch.complex64, device=d)
+        q = torch.ones((2, 32, 128), dtype=torch.bfloat16, device=d)
+        w = torch.ones((2, 32), dtype=torch.bfloat16, device=d)
+
+        class _L:
+            compressor, freqs_cis = None, freqs
+            n_heads = n_local_heads = 32
+            index_head_dim, index_topk, head_weight_scale = 128, topk, 1.0
+            queries = staticmethod(lambda ql, _f: ql)
+            wq_b = staticmethod(lambda ql: (ql.reshape(ql.shape[0], -1), None))
+            head_weights = head_weights_raw = staticmethod(lambda x: x)
+
+            def __init__(self, lid):
+                self.layer_id, self.compress_ratio, self.indexer = lid, cr[lid], self
+                self.is_candidate_source, self.uses_candidates = lid == 2, lid == 3
+
+        layers = [_L(1), _L(2), _L(3)]
+        kw = {"x": w, "q_lora": q, "positions": fb.positions, "forward_batch": fb}
+        fwd_s, sched_s = torch.cuda.Stream(), torch.cuda.Stream()
+        in_done = shared_read_event.make_external_event(torch.cuda)
+        self.assertIsNotNone(in_done)
+        torch.cuda.synchronize()
+        be.init_forward_metadata_out_graph(fb, in_capture=True)
+        for _ in range(2):
+            with torch.cuda.stream(fwd_s):
+                be.init_forward_metadata_in_graph(fb)
+                for lyr in layers:
+                    be.forward_low_ratio_sources(layer=lyr, **kw, run_compressor=False)
+            fwd_s.synchronize()
+            be.on_after_cuda_graph_warmup()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=fwd_s):
+            be.init_forward_metadata_in_graph(fb)
+            in_done.record()
+            torch.cuda._sleep(50_000_000)
+            for lyr in layers:
+                be.forward_low_ratio_sources(layer=lyr, **kw, run_compressor=False)
+        cm = be.forward_metadata.core_metadata
+        cap_c1, cap_c2 = cm.c1_sparse_page_indices, cm.c2_sparse_page_indices
+
+        with torch.cuda.stream(fwd_s):
+            be.init_forward_metadata_out_graph(fb, in_capture=False)
+            graph.replay()
+        torch.cuda.synchronize()
+        ref_c1, ref_c2 = cap_c1.sort(-1).values.clone(), cap_c2.sort(-1).values.clone()
+        self.assertTrue(((ref_c1[1] >= 1536) & (ref_c1[1] < 2688)).any().item())
+
+        read_end = be.shared_read_ends(fm)
+        with torch.cuda.stream(fwd_s):
+            be.init_forward_metadata_out_graph(fb, in_capture=False)
+            graph.replay()
+            if read_end is SharedReadEnds.IN_REPLAY:
+                read_done = in_done
+            else:
+                self.assertIs(read_end, SharedReadEnds.POST_REPLAY)
+                read_done = torch.cuda.Event()
+                read_done.record(fwd_s)
+        with torch.cuda.stream(sched_s):
+            sched_s.wait_event(read_done)
+            req_t[1, :n_seq].copy_(p_new, non_blocking=True)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(req_t[1, :n_seq], p_new))
+        self.assertTrue(torch.equal(cap_c1.sort(-1).values, ref_c1))
+        self.assertTrue(torch.equal(cap_c2.sort(-1).values, ref_c2))
+
 
 class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
     """CPU-only checks for the DSV4 BCG metadata replay contract."""
@@ -590,6 +710,69 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         self.assertIs(
             backend.shared_read_ends(ForwardMode.EXTEND), SharedReadEnds.UNKNOWN
         )
+
+    def test_shared_read_ends_decode_and_verify_matrix(self):
+        from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.layers.attention.dsv4 import v41_indexer
+        from sglang.srt.layers.deep_gemm_wrapper import configurer
+        from sglang.srt.runtime_context import get_exec
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        case = DSV4AttentionCase("barrier", "dsv4", ForwardMode.DECODE, 64, 256, (15,))
+        early, late = SharedReadEnds.IN_REPLAY, SharedReadEnds.POST_REPLAY
+        verify = ForwardMode.TARGET_VERIFY
+        # SM100 uses sparse tables, SM120 uses DeepGEMM with dense candidates.
+        for ratios, sm, hisparse, blocks, expected in (
+            ([4, 128], 90, False, 0, early),
+            ([4, 128], 90, True, 0, late),
+            ([1, 2], 90, False, 4, late),
+            ([1, 2], 100, False, 4, early),
+            ([1, 2], 120, False, 4, late),
+            ([1, 2], 120, False, 0, early),
+            ([0], 90, False, 4, early),  # DSPARK draft
+        ):
+            model = TinyDSV4ModelConfig(
+                num_heads=64, context_len=256, compression_ratios=ratios
+            )
+            cfg = model.hf_config
+            if blocks or 1 in ratios:
+                cfg.model_type = "deepseek_v41"
+                cfg.candidate_source_layer_id = 1
+                cfg.candidate_topk_blocks, cfg.candidate_block_size = blocks, 8
+            runner = MockDSV4ModelRunner(
+                case=case,
+                model_config=model,
+                dtype=torch.bfloat16,
+                device="cpu",
+                max_context_len=256,
+                swa_size=512,
+                compression_ratios=ratios,
+            )
+            self.addCleanup(runner._server_args_override.restore)
+            runner.hisparse_coordinator = object() if hisparse else None
+            runner.is_draft_worker = ratios == [0]
+            runner.spec_algorithm = SpeculativeAlgorithm.DSPARK
+            with (
+                self.subTest(ratios=ratios, sm=sm, hisparse=hisparse, blocks=blocks),
+                # FlashInfer selection avoids creating a CUDA overlap stream on CPU.
+                get_exec().kernel.override(dsa_topk_backend="flashinfer"),
+                mock.patch.object(v41_indexer, "is_sm100", return_value=sm == 100),
+                mock.patch.object(
+                    v41_indexer, "is_sm100_or_newer", return_value=sm >= 100
+                ),
+                mock.patch.object(
+                    v41_indexer, "_use_deep_gemm_prefill", return_value=False
+                ),
+                mock.patch.object(configurer, "DEEPGEMM_PAGED_SPARSE_MQA_LOGITS", True),
+            ):
+                backend = DeepseekV4AttnBackend(runner)
+                self.assertIs(backend.shared_read_ends(ForwardMode.DECODE), expected)
+                self.assertIs(backend.shared_read_ends(verify), expected)
+                runner.spec_algorithm = SpeculativeAlgorithm.NONE
+                self.assertIs(backend.shared_read_ends(verify), late)
 
     def test_snapshot_builds_cache_only_for_sparse_prefill(self):
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
