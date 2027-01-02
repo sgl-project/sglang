@@ -799,33 +799,34 @@ class TestGenerateAlibiBias(CustomTestCase):
         self.assertEqual(result.dtype, torch.bfloat16)
 
 
+def _make_prefill_backend(page_size):
+    from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
+
+    runner = MagicMock(device="cpu", is_draft_worker=True, page_size=page_size)
+    runner.model_config.attention_arch = mod.AttentionArch.MHA
+    runner.model_config.hf_config = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    runner.modelslim_cache_layout = None
+    runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
+    runner.is_hybrid_swa = runner.use_mla_backend = False
+    runner.spec_algorithm.is_dspark.return_value = False
+    parallel = SimpleNamespace(attn_tp_size=1, attn_cp_size=1)
+    # Keep the constructor's NPU-only speculative offset on CPU.
+    offset = torch.tensor(1)
+    with (
+        patch.object(mod.torch, "tensor", return_value=offset),
+        patch.object(mod, "AscendAttnMaskBuilder"),
+        patch.object(mod, "get_parallel", return_value=parallel),
+        patch.object(mod, "get_flags"),
+        patch.object(mod, "get_spec"),
+        patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
+        patch.object(mod.DllmConfig, "from_server_args", return_value=None),
+    ):
+        return AscendAttnBackend(runner)
+
+
 class TestPrefillMetadata(CustomTestCase):
     def test_prefill_metadata_uses_host_lengths(self):
-        from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
-
-        runner = MagicMock(device="cpu", is_draft_worker=True, page_size=64)
-        runner.model_config.attention_arch = mod.AttentionArch.MHA
-        runner.model_config.hf_config = SimpleNamespace(
-            architectures=["LlamaForCausalLM"]
-        )
-        runner.modelslim_cache_layout = None
-        runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
-        runner.is_hybrid_swa = runner.use_mla_backend = False
-        runner.spec_algorithm.is_dspark.return_value = False
-        parallel = SimpleNamespace(attn_tp_size=1, attn_cp_size=1)
-        # Keep the constructor's NPU-only speculative offset on CPU.
-        offset = torch.tensor(1)
-        with (
-            patch.object(mod.torch, "tensor", return_value=offset),
-            patch.object(mod, "AscendAttnMaskBuilder"),
-            patch.object(mod, "get_parallel", return_value=parallel),
-            patch.object(mod, "get_flags"),
-            patch.object(mod, "get_spec"),
-            patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
-            patch.object(mod.DllmConfig, "from_server_args", return_value=None),
-        ):
-            backend = AscendAttnBackend(runner)
-
+        backend = _make_prefill_backend(page_size=64)
         lengths = torch.tensor([128, 129], dtype=torch.int32)
         device_lengths = MagicMock(wraps=lengths.clone())
         device_lengths.max.side_effect = AssertionError("device scalar read")
@@ -851,6 +852,127 @@ class TestPrefillMetadata(CustomTestCase):
             metadata.extend_seq_lens_cpu_int, torch.tensor([128, 1], dtype=torch.int32)
         )
         self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
+
+
+class TestPagedFiaPrefill(CustomTestCase):
+    def _run(
+        self,
+        *,
+        enabled=True,
+        prefix=128,
+        tokens=128,
+        padding=1,
+        batch_size=1,
+        mode=ForwardMode.EXTEND,
+        dtype=torch.bfloat16,
+        head_dim=256,
+        kv_heads=2,
+        page=128,
+        cross_attention=False,
+    ):
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend as ab
+
+        heads = 4
+        total = tokens * batch_size
+        q = torch.randn(total + padding, heads, head_dim, dtype=dtype)
+        k = torch.empty(total + padding, kv_heads, head_dim, dtype=dtype)
+        v = torch.empty_like(k)
+        cache = torch.empty(4, page, kv_heads, head_dim, dtype=dtype)
+        values = torch.empty_like(cache)
+        table = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32)[:batch_size]
+        mask = torch.ones(2048, 2048, dtype=torch.bool).triu(1)
+        backend = _make_prefill_backend(page_size=page)
+        backend.use_fia = True
+        backend.use_bnsd_prefill = enabled
+        backend.fia_mask = mask
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_key_buffer=lambda _: cache, get_value_buffer=lambda _: values
+        )
+        backend.forward_metadata = ForwardMetadata(
+            block_tables=table,
+            seq_lens_list_cumsum=[tokens * (i + 1) for i in range(batch_size)],
+            seq_lens_cpu_int=torch.full(
+                (batch_size,), tokens + prefix, dtype=torch.int32
+            ),
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=heads,
+            tp_k_head_num=kv_heads,
+            tp_v_head_num=kv_heads,
+            qk_head_dim=head_dim,
+            v_head_dim=head_dim,
+            scaling=head_dim**-0.5,
+            is_cross_attention=cross_attention,
+        )
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            batch_size=batch_size,
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=total,
+        )
+        with (
+            patch.object(ab, "is_mla_preprocess_enabled", return_value=False),
+            patch.object(
+                ab,
+                "fused_infer_attention_score",
+                side_effect=lambda **kw: (kw["query"], None),
+            ) as fia,
+        ):
+            result = backend.forward_extend(q, k, v, layer, batch, save_kv_cache=False)
+
+        args = fia.call_args.kwargs
+        self.assertIs(args["block_table"], table)
+        self.assertEqual(args["key"].data_ptr(), cache.data_ptr())
+        self.assertEqual(args["value"].data_ptr(), values.data_ptr())
+        self.assertEqual(args["key"].shape, (4, page, kv_heads * head_dim))
+        self.assertEqual(args["sparse_mode"], 3)
+        # The kernel returns its input. Check token order and restored DP padding.
+        self.assertEqual(result.shape, (total + padding, heads * head_dim))
+        self.assertTrue(result.is_contiguous())
+        torch.testing.assert_close(result[:total], q[:total].flatten(1))
+        self.assertEqual(result[total:].count_nonzero().item(), 0)
+        return args, q[:total], mask
+
+    def test_bnsd_restores_token_order_without_cat(self):
+        for padding in (0, 3):
+            with (
+                self.subTest(padding=padding),
+                patch.object(torch, "cat", wraps=torch.cat) as cat,
+            ):
+                args, _, _ = self._run(padding=padding)
+                self.assertEqual(args["input_layout"], "BNSD")
+                cat.assert_not_called()
+
+    def test_single_sequence_cold_and_cached(self):
+        for prefix in (0, 128):
+            with self.subTest(prefix=prefix):
+                args, q, mask = self._run(prefix=prefix)
+                self.assertEqual(args["input_layout"], "BNSD")
+                self.assertTrue(args["query"].is_contiguous())
+                torch.testing.assert_close(args["query"][0], q.transpose(0, 1))
+                torch.testing.assert_close(args["atten_mask"], mask[None, None])
+                self.assertEqual(args["actual_seq_lengths"], [128])
+                self.assertEqual(args["actual_seq_lengths_kv"], [128 + prefix])
+
+    def test_preserves_packed_layout(self):
+        for case in (
+            {"enabled": False},
+            {"batch_size": 2},
+            {"tokens": 127},
+            {"mode": ForwardMode.MIXED},
+            {"dtype": torch.float16},
+            {"head_dim": 192},
+            {"kv_heads": 4},
+            {"page": 256},
+            {"cross_attention": True},
+            {"prefix": -1},
+        ):
+            with self.subTest(**case):
+                args, q, mask = self._run(**case)
+                self.assertEqual(args["input_layout"], "TND")
+                self.assertIs(args["atten_mask"], mask)
+                torch.testing.assert_close(args["query"], q)
 
 
 class TestMlaPrefixCacheDcp(CustomTestCase):
