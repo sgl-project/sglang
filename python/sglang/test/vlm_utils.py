@@ -80,6 +80,10 @@ def resolve_media_url(url: str) -> str:
     """
     if not media_url_is_proxied(url):
         return url
+    return _media_data_uri(url)
+
+
+def _media_data_uri(url: str) -> str:
     file_path = get_or_download_file(url)
     mime_type = (
         mimetypes.guess_type(urllib.parse.urlsplit(url).path)[0]
@@ -291,7 +295,7 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
                         "content": [
                             {
                                 "type": "image_url",
-                                "image_url": {"url": self.resolve_media_url(url)},
+                                "image_url": {"url": url},
                             },
                             {
                                 "type": "text",
@@ -309,13 +313,17 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
             assert isinstance(content, str) and content
             return content
 
+        # Keep the four cache probes independent of server-side network fetches.
+        original = _media_data_uri(IMAGE_MAN_IRONING_URL)
+        alternate = _media_data_uri(IMAGE_SGL_LOGO_URL)
+
         # miss -> compute, then hit -> reuse the identical image's prefix
-        first = describe(IMAGE_MAN_IRONING_URL)
-        repeat = describe(IMAGE_MAN_IRONING_URL)
+        first = describe(original)
+        repeat = describe(original)
         # a different image must be computed on its own, not reuse `first`'s KV
-        other = describe(IMAGE_SGL_LOGO_URL)
+        other = describe(alternate)
         # the original image again, after a different one occupied the cache
-        first_again = describe(IMAGE_MAN_IRONING_URL)
+        first_again = describe(original)
 
         self.assertEqual(
             first,
