@@ -328,6 +328,47 @@ def finalize_norm_weighted_sum_kernel(
     )
 
 
+def finalize_norm_weighted_sum(
+    y: torch.Tensor,  # [M * topk, H] bf16, or fp32 K-partial slabs of it (split_k > 1)
+    scores: torch.Tensor,  # [M, topk] fp32, contiguous
+    ids: torch.Tensor,  # [M, topk] int32 global expert ids, contiguous
+    local_expert_start: int,
+    num_local_experts: int,
+    post_norm_weight: torch.Tensor | None,
+    eps: float,
+    post_norm_gain: float,
+    has_norm: bool,
+    split_k: int = 1,
+    stride_yk: int = 0,
+) -> torch.Tensor:
+    """Per-expert RMSNorm and routing-weighted sum of the per-slot expert rows, bf16 [M, H]."""
+    M, topk = ids.shape
+    H = y.shape[-1]
+    out = torch.empty((M, H), dtype=torch.bfloat16, device=y.device)
+    has_scale = has_norm and post_norm_weight is not None
+    w_arg = post_norm_weight if has_scale else out  # dummy pointer when unused
+    finalize_norm_weighted_sum_kernel[(M,)](
+        y,
+        w_arg,
+        scores,
+        ids,
+        out,
+        H,
+        local_expert_start,
+        num_local_experts,
+        eps,
+        float(post_norm_gain),
+        stride_yk,
+        TOP_K=topk,
+        HAS_NORM=has_norm,
+        HAS_SCALE=has_scale,
+        BLOCK_H=triton.next_power_of_2(H),
+        SPLIT_K=split_k,
+        num_warps=4,
+    )
+    return out
+
+
 # ------------------------------------------------------------------- block alignment
 def moe_align_block_size_torch(
     topk_ids: torch.Tensor,
@@ -925,29 +966,19 @@ def muse_moe_triton(
         )
         stride_yk = 0
 
-    out = torch.empty((M, H), dtype=hidden_states.dtype, device=dev)
-    has_scale = has_norm and post_norm_weight is not None
-    w_arg = post_norm_weight if has_scale else out  # dummy pointer when unused
-    finalize_norm_weighted_sum_kernel[(M,)](
+    return finalize_norm_weighted_sum(
         y,
-        w_arg,
         scores32,
         ids32,
-        out,
-        H,
         local_expert_start,
         E,
+        post_norm_weight,
         eps,
-        float(post_norm_gain),
+        post_norm_gain,
+        has_norm,
+        split_k,
         stride_yk,
-        TOP_K=topk,
-        HAS_NORM=has_norm,
-        HAS_SCALE=has_scale,
-        BLOCK_H=triton.next_power_of_2(H),
-        SPLIT_K=split_k,
-        num_warps=4,
     )
-    return out
 
 
 # ----------------------------------------------------------------- MXFP4 reference
