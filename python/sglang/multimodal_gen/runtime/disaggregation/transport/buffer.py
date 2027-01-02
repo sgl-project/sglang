@@ -54,7 +54,12 @@ class TransferTensorBuffer:
         actual_size = self._allocator.pool_size
 
         if device == "cpu":
-            self._pool = torch.empty(actual_size, dtype=torch.uint8, pin_memory=True)
+            try:
+                self._pool = torch.empty(
+                    actual_size, dtype=torch.uint8, pin_memory=True
+                )
+            except RuntimeError:
+                self._pool = torch.empty(actual_size, dtype=torch.uint8)
         else:
             self._pool = torch.empty(actual_size, dtype=torch.uint8, device=device)
         self._pool_ptr = self._pool.data_ptr()
@@ -112,7 +117,10 @@ class TransferTensorBuffer:
         stream: torch.Stream | None = None,
     ) -> int:
         """Copy a tensor into the pool slot. Returns bytes written."""
-        src_tensor = tensor.contiguous()
+        src_tensor = tensor.detach()
+        if self._pool.device.type == "cpu" and src_tensor.device.type != "cpu":
+            src_tensor = src_tensor.cpu()
+        src_tensor = src_tensor.contiguous()
         nbytes = src_tensor.numel() * src_tensor.element_size()
 
         if byte_offset + nbytes > handle.size:
@@ -130,7 +138,7 @@ class TransferTensorBuffer:
             with torch.get_device_module().stream(stream):
                 dst.copy_(src_bytes, non_blocking=True)
         else:
-            dst.copy_(src_bytes, non_blocking=True)
+            dst.copy_(src_bytes, non_blocking=False)
 
         return nbytes
 

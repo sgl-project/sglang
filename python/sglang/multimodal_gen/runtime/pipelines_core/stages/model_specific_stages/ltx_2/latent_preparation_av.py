@@ -4,6 +4,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
     is_ltx23_native_variant,
 )
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
@@ -29,6 +30,10 @@ class LTX2AVLatentPreparationStage(LatentPreparationStage):
     """
     LTX-2 specific latent preparation stage that handles both video and audio latents.
     """
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.ENCODER
 
     def __init__(self, scheduler, transformer=None, audio_vae=None):
         super().__init__(scheduler, transformer)

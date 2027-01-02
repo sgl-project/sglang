@@ -1,6 +1,7 @@
 import torch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -15,6 +16,10 @@ class LTX2TextConnectorStage(PipelineStage):
     Stage for applying LTX-2 Text Connectors to split/transform text embeddings
     into video and audio contexts.
     """
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.ENCODER
 
     def __init__(self, connectors):
         super().__init__()
