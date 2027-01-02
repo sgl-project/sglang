@@ -63,6 +63,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_parallel,
@@ -232,10 +233,8 @@ class SchedulerPPMixin:
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
-    # The copy-engine PP transport, when chosen (made before KV sizing, kept across
-    # loop re-entry), and the staging-done event of the proxy sent since the last commit.
+    # Staging is allocated before KV sizing and survives loop re-entry.
     pp_copy_engine: Optional[PPCopyEngineTransport] = None
-    _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
     _pp_checked_allocator: Optional[ChainAllocator] = None
@@ -1381,13 +1380,22 @@ class SchedulerPPMixin:
                 world_size=parallel.pp_group.world_size,
                 staging_bytes=staging_bytes,
                 device=device,
+                forward_stream=model_runner.forward_stream,
             )
+        requested = parallel.pp_transport_backend
+        # Readers of the setting see the transport in use.
+        get_context().override(
+            "pp_transport",
+            pp_transport_backend="nccl"
+            if self.pp_copy_engine is None
+            else "copy_engine",
+        )
         if refusal is None:
             logger.info(
                 "PP transport: copy_engine, %.1f MiB of staging",
                 staging_bytes / (1 << 20),
             )
-        elif parallel.pp_transport_backend == "copy_engine":
+        elif requested == "copy_engine":
             logger.warning("PP transport: nccl (%s)", refusal)
         else:
             logger.info("PP transport: nccl")
@@ -1423,8 +1431,6 @@ class SchedulerPPMixin:
     def _pp_send_proxy_by_copy_engine(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
-        *,
-        ready_event: torch.Event,
     ) -> Optional[List[P2PWork]]:
         """Stage the dict's device tensors for the next rank and send the rest, with
         the staging descriptor, on the CPU channel; None to use the NCCL path."""
@@ -1433,13 +1439,14 @@ class SchedulerPPMixin:
             for key, value in tensor_dict.items()
             if isinstance(value, torch.Tensor) and not value.is_cpu
         ]
-        staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
-        if staged is None:
+        descriptor = self.pp_copy_engine.send(tensors)
+        if descriptor is None:
             logger.warning_once(
                 "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
             )
             return None
-        descriptor, self._pp_copy_engine_proxy_staged = staged
+        # Staging precedes the next replay on the same stream.
+        self.send_proxy_requires_forward_fence = False
         message = {
             key: value
             for key, value in tensor_dict.items()
@@ -1480,13 +1487,6 @@ class SchedulerPPMixin:
             self.send_proxy_work,
             fence_next_forward=self.send_proxy_requires_forward_fence,
         )
-        if (
-            self.send_proxy_requires_forward_fence
-            and self._pp_copy_engine_proxy_staged is not None
-        ):
-            # The graph's output buffers are free once staged.
-            self.pp_send_done_event = self._pp_copy_engine_proxy_staged
-        self._pp_copy_engine_proxy_staged = None
         self.send_proxy_requires_forward_fence = False
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
@@ -1700,9 +1700,7 @@ class SchedulerPPMixin:
             )
         tensor_dict["__msg_type__"] = msg_type
         if self.pp_copy_engine is not None and msg_type == "proxy":
-            p2p_work = self._pp_send_proxy_by_copy_engine(
-                tensor_dict, ready_event=ready_event
-            )
+            p2p_work = self._pp_send_proxy_by_copy_engine(tensor_dict)
             if p2p_work is not None:
                 return p2p_work
         p2p_work = []
@@ -1731,6 +1729,7 @@ class SchedulerPPMixin:
     def _pp_send_proxy_to_next_stage(
         self: Scheduler, result: GenerationBatchResult
     ) -> None:
+        self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
         with torch.profiler.record_function("send_proxy_dict_to_next_stage"):
             self.send_proxy_work = self._pp_send_dict_to_next_stage(
                 result.pp_hidden_states_proxy_tensors.tensors,
@@ -1738,7 +1737,6 @@ class SchedulerPPMixin:
                 msg_type="proxy",
                 ready_event=self.launch_event,
             )
-        self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
 
     def _pp_recv_typed_dict(
         self: Scheduler,

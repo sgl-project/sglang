@@ -19,7 +19,10 @@ import torch.nn.functional as F
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -68,8 +71,15 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
+    is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -1154,6 +1164,40 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         self.forward_metadata = metadata
 
+    def _can_use_prefill_snapshot(self, forward_batch) -> bool:
+        metadata = self.forward_metadata
+        if (
+            self.runner is None
+            or not is_cuda()
+            or get_parallel().tp_size != 1
+            or get_parallel().pp_size == 1
+            # An NCCL send holds the schedule stream behind the forward anyway.
+            or get_parallel().pp_transport_backend != "copy_engine"
+            or not forward_batch.seq_lens.is_cuda
+            or forward_batch.logical_forward_mode != ForwardMode.EXTEND
+            or forward_batch.eager_mixed_as_extend
+            or is_in_breakable_cuda_graph()
+            or is_in_tc_piecewise_cuda_graph()
+            or metadata is None
+            or metadata.is_cuda_graph
+        ):
+            return False
+
+        # Paged prefill falls back to the live table if the copied rows are too short.
+        lengths = metadata.indexer_metadata.prefill_sequence_lengths_cpu
+        table = metadata.token_slot_table
+        return (
+            lengths is not None
+            and table.device == forward_batch.seq_lens.device
+            and table.shape[0] >= len(forward_batch.seq_lens_cpu)
+            and table.shape[1] >= max(lengths, default=1)
+        )
+
+    def _snapshot_prefill_shared_reads(self, forward_batch) -> SharedReadEnds:
+        if self._can_use_prefill_snapshot(forward_batch):
+            return SharedReadEnds.PRE_REPLAY
+        return SharedReadEnds.UNKNOWN
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch,
@@ -2195,14 +2239,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-        req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices
-        if self._kv_shard_pool is not None:
-            # The getters return the KV-shard scratch; address it by batch row.
-            req_to_token = self._resolve_metadata(forward_batch).kv_shard_slot_table
+        if self._kv_shard_pool is not None or self._can_use_prefill_snapshot(
+            forward_batch
+        ):
+            # Both the shard scratch and the eager snapshot use batch-local rows.
+            req_to_token = (
+                self._resolve_metadata(forward_batch).kv_shard_slot_table
+                if self._kv_shard_pool is not None
+                else metadata.token_slot_table
+            )
             req_indices = torch.arange(
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
+        else:
+            req_to_token = self.req_to_token_pool.req_to_token
         if fp4_kv is None:
             k_cache = pool.layer_router.read(layer.layer_id).key()
             v_cache = pool.layer_router.read(layer.layer_id).value()
