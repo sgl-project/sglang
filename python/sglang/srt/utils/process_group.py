@@ -23,13 +23,14 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.utils.common import torch_release
-from sglang.srt.utils.device import is_musa
+from sglang.srt.utils.device import is_musa, is_xpu
 
 __all__ = [
     "monkey_patch_p2p_access_check",
     "broadcast_pyobj",
     "point_to_point_pyobj",
     "init_custom_process_group",
+    "sync_new_process_group",
 ]
 
 
@@ -278,3 +279,16 @@ def init_custom_process_group(
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
 
     return pg
+
+
+def sync_new_process_group(group, device: torch.device) -> None:
+    """Wait until every rank of a freshly built group has joined it."""
+    if is_xpu():
+        # Workaround for oneCCL 2022.1.1 (torch 2.14.0+xpu): with
+        # CCL_SYCL_ALLREDUCE_ARC=1, on by default on Arc, a barrier on a long-lived
+        # process's second group hangs both ranks; a broadcast does not. Drop once
+        # two nccl clients in a row can fork from one seed with a barrier here.
+        dist.broadcast(torch.zeros(1, device=device), src=0, group=group)
+        torch.xpu.synchronize(device)
+    else:
+        dist.barrier(group=group)

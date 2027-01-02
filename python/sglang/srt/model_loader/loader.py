@@ -19,6 +19,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import tempfile
 import threading
@@ -42,6 +43,7 @@ from typing import (
 
 import huggingface_hub
 import numpy as np
+import psutil
 import torch
 
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
@@ -127,7 +129,7 @@ from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
 )
-from sglang.srt.utils.device import is_cuda_alike
+from sglang.srt.utils.device import is_cuda_alike, is_xpu
 
 # Constants for memory management
 DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
@@ -3716,6 +3718,17 @@ class GGUFModelLoader(BaseModelLoader):
         return model
 
 
+def _init_send_group_or_abort(*seed_args) -> None:
+    ok, message = trigger_init_weights_send_group_for_remote_instance_request(
+        *seed_args
+    )
+    if not ok:
+        # The client ranks keep waiting in their group rendezvous after the seed
+        # gives up, so fail the server now, as a scheduler exception does.
+        logger.error(f"{message} (aborting the remote instance weight load)")
+        psutil.Process().parent().send_signal(signal.SIGQUIT)
+
+
 class RemoteInstanceModelLoader(BaseModelLoader):
     """Model loader that can load Tensors from remote sglang instance."""
 
@@ -3881,9 +3894,47 @@ class RemoteInstanceModelLoader(BaseModelLoader):
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-        cfg = self.load_config
         self._verify_nccl_param_names_digest(model)
+        if not (is_xpu() and get_exec().features.enable_memory_saver):
+            self._receive_weights_from_remote_instance_by_nccl(
+                model, client, model_config, device_config, staged=False
+            )
+        else:
+            # Workaround for oneCCL < 2022.3.0: memory saver's XPU allocator returns
+            # Level Zero virtual-memory mappings, and receiving into them hangs or
+            # crashes. Its pool routes allocations per thread, so receive on a helper
+            # thread, which gets the normal allocator, via staging buffers. Drop once
+            # torch's oneCCL is >= 2022.3.0 (torch 2.16 ships 2022.2.1, still broken).
+            errors = []
 
+            def receive():
+                try:
+                    torch.xpu.set_device(device_config.gpu_id)
+                    self._receive_weights_from_remote_instance_by_nccl(
+                        model, client, model_config, device_config, staged=True
+                    )
+                except BaseException as e:
+                    errors.append(e)
+
+            receiver = threading.Thread(target=receive, name="rfork-xccl-receive")
+            receiver.start()
+            receiver.join()
+            if errors:
+                raise errors[0]
+        # Runs on the loading thread: anything it allocates stays in the region.
+        with set_default_torch_dtype(model_config.dtype):
+            post_load_weights(model)
+
+    def _receive_weights_from_remote_instance_by_nccl(
+        self,
+        model,
+        client,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        *,
+        staged: bool,
+    ) -> None:
+        cfg = self.load_config
         instance_ip = NetworkAddress.resolve_host(socket.gethostname())
         seed_args = (
             cfg.remote_instance_weight_loader_seed_instance_ip,
@@ -3893,15 +3944,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
         can_trigger = cfg.tp_rank == 0 and all(seed_args[:3])
         if can_trigger:
-            init_fn = trigger_init_weights_send_group_for_remote_instance_request
-            threading.Thread(target=init_fn, args=seed_args).start()
+            threading.Thread(target=_init_send_group_or_abort, args=seed_args).start()
 
         start_build_group_tic = time.time()
-        client.build_group(
+        ok, message = client.build_group(
             gpu_id=device_config.gpu_id,
             tp_rank=cfg.tp_rank,
             instance_ip=instance_ip,
         )
+        if not ok:
+            raise RuntimeError(
+                f"Cannot load weights from the remote instance: {message}"
+            )
         current_platform.synchronize()
         end_build_group_tic = time.time()
         logger.debug(
@@ -3917,16 +3971,17 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
             for name, tensor in model.named_parameters():
+                received = torch.empty_like(tensor.data) if staged else tensor.data
                 torch.distributed.broadcast(
-                    tensor.data,
+                    received,
                     src=0,
                     group=client._model_update_group,
                 )
+                if staged:
+                    tensor.data.copy_(received)
                 if post_recv is not None:
                     post_recv(name, tensor.data)
             current_platform.synchronize()
-
-            post_load_weights(model)
         end_get_weights_tic = time.time()
         logger.debug(
             f"finish getting all weights from remote instance, time used: {(end_get_weights_tic - start_get_weights_tic):.4f}s"
