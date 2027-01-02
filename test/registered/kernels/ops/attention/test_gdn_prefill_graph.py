@@ -282,6 +282,136 @@ class TestGDNPrefillGraph(CustomTestCase):
                         seed=100 + i,
                     )
 
+    def test_unaligned_checkpoint_preserves_fp32_precision_in_default_mode(self):
+        """Default mode must write unaligned FP32 prefix-cache checkpoints
+        directly into the state pool without BF16 rounding through per-chunk h,
+        for both eager extend and captured prefill CUDA graphs."""
+        self._setup(torch.float32)
+        meta, graph, _ = self._capture()
+
+        # Two sequences: row 0 extends 100 tokens with tracked boundary at 64
+        # (chunk 1, unaligned), row 1 extends 192 tokens with tracked boundary
+        # at 128 (chunk 2, unaligned) and row 2 is untracked.
+        lens, prefixes, track = [100, 192, 70], [0, 64, 0], {0: 70, 1: 130}
+        total = sum(lens)
+        g = torch.Generator(device="cuda").manual_seed(41351)
+        self.mixed.copy_(torch.randn(BUCKET, DIM, generator=g, device="cuda"))
+        self.a.copy_(torch.randn(BUCKET, V_HEADS, generator=g, device="cuda"))
+        self.b.copy_(torch.randn(BUCKET, V_HEADS, generator=g, device="cuda"))
+        for row, prefix in enumerate(prefixes):
+            if prefix == 0:
+                self.conv_pool[row + 1].zero_()
+                self.ssm_pool[row + 1].zero_()
+
+        init_conv, init_ssm = self.conv_pool.clone(), self.ssm_pool.clone()
+
+        # Truncated reference: run row 0 for its exact 64-token prefix and row 1
+        # for its exact 128-token prefix so their final FP32 states sit in slots 1 and 2.
+        trunc_conv, trunc_ssm = init_conv.clone(), init_ssm.clone()
+        trunc_backend = _backend(trunc_conv, trunc_ssm)
+        trunc_batch = _batch([64, 128], [0, 64], track=None)
+        trunc_mixed = torch.cat([self.mixed[:64], self.mixed[100 : 100 + 128]], dim=0)
+        trunc_a = torch.cat([self.a[:64], self.a[100 : 100 + 128]], dim=0)
+        trunc_b = torch.cat([self.b[:64], self.b[100 : 100 + 128]], dim=0)
+        trunc_backend.init_forward_metadata(trunc_batch)
+        trunc_backend.forward_extend(
+            self.layer, trunc_batch, trunc_mixed, trunc_a, trunc_b
+        )
+
+        # Eager unaligned tracking in default (non-batch-invariant) mode.
+        eager_conv, eager_ssm = init_conv.clone(), init_ssm.clone()
+        eager_backend = _backend(eager_conv, eager_ssm)
+        eager_batch = _batch(lens, prefixes, track=track)
+        eager_backend.init_forward_metadata(eager_batch)
+        eager_backend.forward_extend(
+            self.layer,
+            eager_batch,
+            self.mixed[:total],
+            self.a[:total],
+            self.b[:total],
+        )
+
+        # Captured CUDA-graph unaligned tracking in default mode.
+        graph_batch = _batch(lens, prefixes, track=track)
+        self._fill(meta, graph_batch)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        for row in (0, 1):
+            track_slot = NUM_SLOTS // 2 + row
+            ref_fp32 = trunc_ssm[row + 1]
+            eager_ckpt = eager_ssm[track_slot]
+            graph_ckpt = self.ssm_pool[track_slot]
+            self.assertTrue(
+                torch.equal(eager_ckpt, ref_fp32),
+                f"eager FP32 checkpoint mismatch on row {row}: "
+                f"max_abs={(eager_ckpt - ref_fp32).abs().max().item()}",
+            )
+            self.assertTrue(
+                torch.equal(graph_ckpt, ref_fp32),
+                f"graph FP32 checkpoint mismatch on row {row}: "
+                f"max_abs={(graph_ckpt - ref_fp32).abs().max().item()}",
+            )
+            # Confirm the checkpoint actually preserves precision beyond BF16.
+            self.assertFalse(
+                torch.equal(eager_ckpt, eager_ckpt.to(torch.bfloat16).float())
+            )
+        # Untracked row 2 must leave its track slot untouched.
+        self.assertTrue(
+            torch.equal(eager_ssm[NUM_SLOTS // 2 + 2], init_ssm[NUM_SLOTS // 2 + 2])
+        )
+        self.assertTrue(
+            torch.equal(self.ssm_pool[NUM_SLOTS // 2 + 2], init_ssm[NUM_SLOTS // 2 + 2])
+        )
+
+    def test_direct_pool_track_preserves_envelope_strided_pool(self):
+        """Direct-pool FP32 tracking must honor stride(0) on non-contiguous
+        envelope-strided state pools without mutating interstitial or untracked rows."""
+        self._setup(torch.float32)
+        envelope = torch.randn(
+            NUM_SLOTS * 2,
+            V_HEADS,
+            HEAD_DIM,
+            HEAD_DIM,
+            device="cuda",
+            dtype=torch.float32,
+        )
+        strided_ssm = envelope[::2]
+        self.assertFalse(strided_ssm.is_contiguous())
+        strided_ssm.copy_(self.ssm_pool)
+        sentinel_odd = envelope[1::2].clone()
+
+        lens, prefixes, track = [100, 128], [0, 0], {0: 70, 1: 128}
+        total = sum(lens)
+        g = torch.Generator(device="cuda").manual_seed(41352)
+        mixed = torch.randn(
+            total, DIM, generator=g, device="cuda", dtype=torch.bfloat16
+        )
+        a = torch.randn(
+            total, V_HEADS, generator=g, device="cuda", dtype=torch.bfloat16
+        )
+        b = torch.randn(
+            total, V_HEADS, generator=g, device="cuda", dtype=torch.bfloat16
+        )
+
+        ref_conv, ref_ssm = self.conv_pool.clone(), self.ssm_pool.clone()
+        ref_backend = _backend(ref_conv, ref_ssm)
+        ref_batch = _batch(lens, prefixes, track=track)
+        ref_backend.init_forward_metadata(ref_batch)
+        ref_out = ref_backend.forward_extend(self.layer, ref_batch, mixed, a, b)
+
+        strided_conv = self.conv_pool.clone()
+        strided_backend = _backend(strided_conv, strided_ssm)
+        strided_batch = _batch(lens, prefixes, track=track)
+        strided_backend.init_forward_metadata(strided_batch)
+        strided_out = strided_backend.forward_extend(
+            self.layer, strided_batch, mixed, a, b
+        )
+
+        self.assertTrue(torch.equal(strided_out, ref_out))
+        self.assertTrue(torch.equal(strided_ssm, ref_ssm))
+        self.assertTrue(torch.equal(envelope[1::2], sentinel_odd))
+
     def test_eager_metadata_with_tracking_does_not_sync(self):
         """Prefill metadata is built while the previous forward still runs; a host
         sync there holds the scheduler until that forward ends."""

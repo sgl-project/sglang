@@ -224,6 +224,127 @@ class TestLinearStatePoolPadding(CustomTestCase):
         torch.testing.assert_close(ssm_states[4], fake_h[0, 1].float())
         torch.testing.assert_close(ssm_states[5], fake_h[0, 4].float())
 
+    def test_cutedsl_gdn_extend_direct_pool_track_state(self):
+        """CuteDSL GDN extend passes track_chunk_idx and track_state_indices
+        directly to the Blackwell kernel without allocating intermediate h."""
+        from sglang.srt.layers.attention.linear.kernels.gdn_cutedsl import (
+            CuteDSLGDNKernel,
+        )
+
+        kernel = CuteDSLGDNKernel()
+        kernel._l2norm_fn = lambda t: t
+        kernel._prepare_meta_fn = lambda cu_seqlens, total_len, chunk_size=64: (
+            torch.zeros((5, 2), dtype=torch.int32),
+            torch.tensor([0, 2, 5], dtype=torch.int32),
+        )
+        seen = {}
+
+        def fake_extend(**kw):
+            seen.update(kw)
+            return torch.zeros((1, 10, 1, 4), dtype=torch.bfloat16), kw["initial_state"]
+
+        kernel._extend_fn = fake_extend
+        ssm_states = torch.zeros((8, 1, 4, 4), dtype=torch.float32)
+        qkv = torch.ones((1, 10, 1, 4), dtype=torch.bfloat16)
+        gate = torch.zeros((1, 10, 1), dtype=torch.float32)
+        cache_indices = torch.tensor([1, 2], dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 4, 10], dtype=torch.int32)
+        track_chunk_idx = torch.tensor([1, -1], dtype=torch.int64)
+        track_state_indices = torch.tensor([4, 5], dtype=torch.int64)
+
+        _, _, h = kernel.extend(
+            qkv,
+            qkv,
+            qkv,
+            gate,
+            gate,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            needs_track_state=False,
+            track_chunk_idx=track_chunk_idx,
+            track_state_indices=track_state_indices,
+        )
+        self.assertIsNone(h)
+        self.assertNotIn("return_intermediate_states", seen)
+        self.assertEqual(seen["track_chunk_idx"].dtype, torch.int32)
+        self.assertEqual(seen["track_state_indices"].dtype, torch.int32)
+        torch.testing.assert_close(
+            seen["track_chunk_idx"], torch.tensor([1, -1], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            seen["track_state_indices"], torch.tensor([4, 5], dtype=torch.int32)
+        )
+
+    def test_use_direct_pool_track_state_capability_flags(self):
+        """Only kernels whose extend() writes FP32 checkpoints directly into the
+        state pool advertise direct-pool tracking, and state-checkpoint planning
+        disables it."""
+        from sglang.srt.layers.attention.linear.gdn_backend import (
+            use_direct_pool_track_state,
+        )
+        from sglang.srt.layers.attention.linear.kernels.gdn_cutedsl import (
+            CuteDSLGDNKernel,
+        )
+        from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
+            FlyDSLGDNKernel,
+        )
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        self.assertTrue(use_direct_pool_track_state(CuteDSLGDNKernel()))
+        self.assertFalse(use_direct_pool_track_state(_kernel()))
+        with patch(
+            "sglang.srt.layers.attention.linear.kernels.gdn_flydsl._load_aiter_flydsl_gdn",
+            return_value=(None, None, None),
+        ):
+            self.assertFalse(use_direct_pool_track_state(FlyDSLGDNKernel()))
+        try:
+            from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
+                XpuGDNKernel,
+            )
+        except ImportError:
+            pass
+        else:
+            self.assertFalse(use_direct_pool_track_state(XpuGDNKernel()))
+
+        triton_kernel = TritonGDNKernel()
+        triton_kernel.supports_direct_pool_track_state = True
+        with patch.object(
+            TritonGDNKernel,
+            "uses_state_checkpoints",
+            new_callable=lambda: property(lambda self: False),
+        ):
+            self.assertTrue(use_direct_pool_track_state(triton_kernel))
+        with patch.object(
+            TritonGDNKernel,
+            "uses_state_checkpoints",
+            new_callable=lambda: property(lambda self: True),
+        ):
+            self.assertFalse(use_direct_pool_track_state(triton_kernel))
+
+    def test_track_mamba_state_extend_skips_h_copy_when_direct_pool_tracked(self):
+        """When h_track_buf is ssm_states, unaligned checkpoints were written
+        in-kernel so _track_mamba_state_extend only copies chunk-aligned finals."""
+        ssm_states = torch.zeros((8, 1, 4, 4), dtype=torch.float32)
+        ssm_states[1].fill_(3.25)
+        ssm_states[4].fill_(7.5)  # already written in-kernel at unaligned boundary
+        metadata = SimpleNamespace(
+            has_mamba_track_mask=True,
+            track_ssm_h_src=torch.tensor([1], dtype=torch.int64),
+            track_ssm_h_dst=torch.tensor([4], dtype=torch.int64),
+            track_ssm_h_batch_src=torch.tensor([0], dtype=torch.int64),
+            track_ssm_recompute_dst=None,
+            track_ssm_final_src=torch.tensor([1], dtype=torch.int64),
+            track_ssm_final_dst=torch.tensor([5], dtype=torch.int64),
+        )
+        MambaAttnBackendBase._track_mamba_state_extend(
+            None, None, None, ssm_states, metadata, h_track_buf=ssm_states
+        )
+        torch.testing.assert_close(ssm_states[4], torch.full((1, 4, 4), 7.5))
+        torch.testing.assert_close(ssm_states[5], torch.full((1, 4, 4), 3.25))
+
 
 if __name__ == "__main__":
     unittest.main()

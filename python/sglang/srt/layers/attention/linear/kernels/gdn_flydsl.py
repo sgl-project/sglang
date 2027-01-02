@@ -88,6 +88,7 @@ def _load_aiter_flydsl_gdn():
 class FlyDSLGDNKernel(TritonGDNKernel):
     """GDN prefill via AITER FlyDSL. Decode and verify stay on Triton."""
 
+    supports_direct_pool_track_state: bool = False
     _logged_triton_fallback = False
     _indices_batch = None
 
