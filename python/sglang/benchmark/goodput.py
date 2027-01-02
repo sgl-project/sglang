@@ -55,9 +55,9 @@ def calculate_goodput(
     )
 
 
-def print_goodput(goodput: GoodputMetrics) -> None:
+def print_goodput(goodput: GoodputMetrics, *, name: str | None = None) -> None:
     slos = " ".join(f"{name}:{slo:g}" for name, slo in goodput.goodput_slos_ms.items())
-    print_section("Goodput")
+    print_section(f"Goodput ({name})" if name else "Goodput")
     print_rows(
         [
             ("SLOs (ms):", slos, ""),
