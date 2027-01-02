@@ -67,5 +67,6 @@ def prepare_kv_shard_forward(
         req_pool_indices,
         prefix_lens,
         seq_lens,
+        forward_batch.kv_shard_block_pages,
     )
     return True

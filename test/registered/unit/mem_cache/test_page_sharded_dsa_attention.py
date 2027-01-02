@@ -283,6 +283,7 @@ class TestShardedDSAMetadata(unittest.TestCase):
             extend_seq_lens=torch.ones(3, dtype=torch.int32),
             extend_seq_lens_cpu=[1, 1, 1],
             extend_prefix_lens_cpu=[128, 64, 192],
+            kv_shard_block_pages=None,
             attn_cp_metadata=object(),
         )
         pool = _MetadataShardPool()
