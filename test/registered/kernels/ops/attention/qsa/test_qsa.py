@@ -363,6 +363,59 @@ def test_qsa_triton_packed_decode_arch_and_smem_gate(
 
 
 @pytest.mark.parametrize(
+    ("decode_backend_str", "capability", "sm121", "has_fa2", "expected"),
+    [
+        ("triton", (9, 0), False, True, True),
+        ("triton", (8, 9), False, True, True),
+        ("triton", (12, 1), True, False, False),
+        ("fa3", (9, 0), False, False, False),
+        (None, (9, 0), False, False, False),
+    ],
+    ids=[
+        "triton-sm90-with-fa2",
+        "triton-sm89-with-fa2",
+        "triton-sm121-exempt",
+        "fa3-sm90-default-gate",
+        "none-sm90-default-gate",
+    ],
+)
+def test_qsa_triton_packed_decode_explicit_backend(
+    monkeypatch, decode_backend_str, capability, sm121, has_fa2, expected
+):
+    smem_gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
+    fa2_gate = qsa_backend_module._has_external_flash_attn
+    smem_gate.cache_clear()
+    fa2_gate.cache_clear()
+    if has_fa2:
+        flash_attn = ModuleType("flash_attn")
+        flash_attn.flash_attn_varlen_func = object()
+        monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
+    else:
+        monkeypatch.setitem(sys.modules, "flash_attn", None)
+    monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: False)
+    monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: sm121)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _idx=None: capability
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=None: SimpleNamespace(shared_memory_per_block_optin=232448),
+    )
+
+    try:
+        assert (
+            qsa_backend_module._use_triton_packed_decode(
+                torch.device("cuda", 0), decode_backend_str
+            )
+            is expected
+        )
+    finally:
+        smem_gate.cache_clear()
+        fa2_gate.cache_clear()
+
+
+@pytest.mark.parametrize(
     "num_q_heads,num_kv_heads",
     [(24, 2), (12, 1), (6, 1), (3, 1)],
     ids=["tp1", "tp2", "tp4", "tp8"],

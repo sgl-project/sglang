@@ -329,12 +329,20 @@ def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
     return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
 
 
-def _use_triton_packed_decode(device: torch.device) -> bool:
-    """Use Triton packed decode on HIP and SM < 9.0 CuTe fallbacks under 128 KiB."""
+def _use_triton_packed_decode(
+    device: torch.device,
+    decode_backend_str: Optional[str] = None,
+) -> bool:
+    """Use Triton packed decode on HIP, when `--attention-backend triton` is
+    requested (except on SM121), and on SM < 9.0 CuTe fallbacks under 128 KiB."""
     if is_hip():
         return True
     if device.type != "cuda":
         return False
+    if decode_backend_str == "triton":
+        from sglang.srt.utils import is_sm121
+
+        return not is_sm121()
     if not _has_insufficient_smem_for_fa4_sm80(device.index):
         return False
     return not _has_external_flash_attn()
@@ -530,6 +538,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         self.req_to_token = getattr(req_pool, "req_to_token", None)
         self.req_to_token_pool = req_pool
+        self._requested_decode_backend = getattr(
+            runner, "decode_attention_backend_str", None
+        )
         self.forward_metadata: Optional[QwenSparseAttnMetadata] = None
         self._cuda_graph_metadata: Dict[
             Tuple[ForwardMode, int], QwenSparseAttnMetadata
@@ -3002,7 +3013,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if _use_triton_packed_decode(q.device):
+        if _use_triton_packed_decode(q.device, self._requested_decode_backend):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
