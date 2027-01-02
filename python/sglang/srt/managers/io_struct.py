@@ -252,6 +252,19 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+def derive_parallel_sample_bootstrap_room(base_room: int, sample_index: int) -> int:
+    # SplitMix64 on bits [10..62] preserving low 10 bits for power-of-two DP; matches Rust request.rs.
+    if sample_index == 0:
+        return base_room
+    m, s = (1 << 64) - 1, 0x9E3779B97F4A7C15
+    x = (((base_room & m) ^ (((sample_index & m) * s) & m)) + s) & m
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & m
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & m
+    x ^= x >> 31
+    derived = (x & (((1 << 53) - 1) << 10)) | (base_room & 0x3FF)
+    return derived ^ 0x400 if derived in (base_room, 0) else derived
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -1137,6 +1150,10 @@ class GenerateReqInput:
         elif not isinstance(self.bootstrap_host, list):
             self.bootstrap_host = [self.bootstrap_host] * num
         elif isinstance(self.bootstrap_host, list):
+            if len(self.bootstrap_host) != self.batch_size:
+                raise ValueError(
+                    "The length of bootstrap_host should be equal to the batch size."
+                )
             self.bootstrap_host = self.bootstrap_host * self.parallel_sample_num
 
         # Normalize bootstrap_port
@@ -1150,10 +1167,24 @@ class GenerateReqInput:
         # Normalize bootstrap_room
         if self.bootstrap_room is None:
             self.bootstrap_room = [None] * num
-        elif not isinstance(self.bootstrap_room, list):
-            self.bootstrap_room = [self.bootstrap_room + i for i in range(num)]
-        elif isinstance(self.bootstrap_room, list):
-            self.bootstrap_room = self.bootstrap_room * self.parallel_sample_num
+        else:
+            if isinstance(self.bootstrap_room, list):
+                if len(self.bootstrap_room) != self.batch_size:
+                    raise ValueError(
+                        "The length of bootstrap_room should be equal to the batch size."
+                    )
+                prompt_rooms = list(self.bootstrap_room)
+            else:
+                prompt_rooms = [self.bootstrap_room + i for i in range(self.batch_size)]
+            self.bootstrap_room = (
+                [
+                    None if r is None else derive_parallel_sample_bootstrap_room(r, s)
+                    for s in range(self.parallel_sample_num)
+                    for r in prompt_rooms
+                ]
+                if self.parallel_sample_num > 1
+                else prompt_rooms
+            )
 
         # Normalize bootstrap_pair_key
         if self.bootstrap_pair_key is None:

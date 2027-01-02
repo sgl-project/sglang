@@ -289,6 +289,11 @@ impl CoreHandle {
         self.inner.multimodal
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_role_switch_for_test(&self, new_role: &str) {
+        self.inner.frontend.note_role_switch(new_role);
+    }
+
     /// Whether the installed processor offloads ([`MmProcessor::offload_limit`]).
     pub(crate) fn uses_async_offload(&self) -> bool {
         self.mm_offload_limit().is_some()

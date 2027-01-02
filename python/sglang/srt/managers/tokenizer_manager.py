@@ -82,7 +82,12 @@ from sglang.srt.configs.nemotron_decision import (
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
+from sglang.srt.disaggregation.utils import (
+    TransferBackend,
+    lacks_decode_peer,
+    needs_pd_kv_handshake,
+    validate_pd_parallel_sample_rooms,
+)
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
@@ -1429,27 +1434,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
-    def _shares_kv_handshake_room(self, obj: GenerateReqInput) -> bool:
-        # The n>1 fan-out copies one bootstrap_room into every sample; only a
-        # request the prefill answers alone or the fake backend registers none.
-        if self.disaggregation_mode not in (
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-        ):
-            return False
-        if obj.parallel_sample_num == 1:
-            return False
-        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
-        if transfer_backend == TransferBackend.FAKE:
-            return False
-        return not all(
-            lacks_decode_peer(
-                obj[i],
-                disaggregation_mode=self.disaggregation_mode,
-                transfer_backend=transfer_backend,
+    def _validate_pd_parallel_sample_rooms(self, obj: Any) -> None:
+        if isinstance(obj, GenerateReqInput):
+            validate_pd_parallel_sample_rooms(
+                obj, disaggregation_mode=self.disaggregation_mode
             )
-            for i in range(obj.batch_size)
-        )
 
     async def generate_request(
         self,
@@ -1474,13 +1463,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--enable-strict-thinking"
             )
 
-        if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
-            raise ValueError(
-                "Parallel sampling (n > 1) is not supported under PD "
-                "disaggregation; send n separate requests instead."
-            )
-
         self._validate_routed_dp_rank(obj)
+        self._validate_pd_parallel_sample_rooms(obj)
 
         self._init_req_state(obj, request)
         request_states = {
@@ -1512,6 +1496,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await self._await_elastic_shrink_gate(obj)
             # Again: a shrink may have narrowed the width while this request waited.
             self._validate_routed_dp_rank(obj)
+            self._validate_pd_parallel_sample_rooms(obj)
 
             async with self.model_update_lock.reader_lock:
                 await self._validate_and_resolve_lora(obj)
@@ -4271,8 +4256,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     pool=self.mm_processor.cudaipc_mmfeature_pool,
                 )
 
-            # Cache the common prefix for parallel sampling
+            # Skip PD warmup when it would open an extra transfer on a sample's room.
             for i in range(batch_size):
+                if needs_pd_kv_handshake(
+                    objs[i].bootstrap_host,
+                    disaggregation_mode=self.disaggregation_mode,
+                ):
+                    continue
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release
                 # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
@@ -4321,6 +4311,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for sample_index in range(obj.parallel_sample_num):
                     tmp_obj = copy.copy(objs[i])
                     tokenized_obj = copy.copy(tokenized_objs[i])
+                    room = obj.bootstrap_room[i + sample_index * batch_size]
+                    if room is not None:
+                        tmp_obj.bootstrap_room = tokenized_obj.bootstrap_room = room
                     tokenized_obj.sampling_params = (
                         tokenized_obj.sampling_params.for_sample(sample_index)
                     )

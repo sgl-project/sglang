@@ -301,7 +301,10 @@ pub(super) fn answering_app_state_built(
     tokio::spawn(async move {
         // Held open, so an unfinished answer stays unfinished.
         let mut open = Vec::new();
-        while let Ok(TmEvent::Intake { request, admission }) = intake_rx.recv_async().await {
+        while let Ok(event) = intake_rx.recv_async().await {
+            let TmEvent::Intake { request, admission } = event else {
+                continue;
+            };
             assert!(admission.try_accept());
             let item = match &request.kind {
                 crate::message::request::RequestKind::Tokenize(_) => {

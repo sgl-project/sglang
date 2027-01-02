@@ -743,6 +743,9 @@ async fn chat_completions(
     ) {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
+    if let Err(error) = routing.validate_for_state(choices_per_prompt, &state).await {
+        return openai_error(StatusCode::BAD_REQUEST, error, false);
+    }
     // Chat normalizes one prompt, so each bootstrap column has one entry.
     let bootstrap_host = &routing.bootstrap.bootstrap_hosts[0];
     let bootstrap_port = routing.bootstrap.bootstrap_ports[0];
@@ -837,7 +840,9 @@ async fn chat_completions(
             return_text_in_logprobs: want_logprobs.then_some(true),
             bootstrap_host: bootstrap_host.clone(),
             bootstrap_port,
-            bootstrap_room,
+            bootstrap_room: bootstrap_room.map(|room| {
+                crate::message::request::derive_parallel_sample_bootstrap_room(room, index)
+            }),
             routed_dp_rank: routing.routed_dp_rank,
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // Python's thinking mode: the grammar starts after the reasoning,
