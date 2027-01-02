@@ -142,6 +142,11 @@ _EMBEDDING_ARCHITECTURES = {
         EmbeddingExecution.ENCODER_ONLY,
         PoolingStrategy.MODEL_DEFINED,
     ),
+    "Lfm2BidirectionalModel": (
+        "lfm2_bidirectional",
+        EmbeddingExecution.ENCODER_ONLY,
+        PoolingStrategy.CLS,
+    ),
     "LlamaEmbeddingModel": (
         "llama_embedding",
         EmbeddingExecution.DECODER_POOLING,
@@ -159,13 +164,16 @@ _EMBEDDING_ARCHITECTURES = {
     ),
 }
 
-_CLASSIFICATION_ARCHITECTURES = {
+_BIDIRECTIONAL_CLASSIFICATION_ARCHITECTURES = {
     "BertForSequenceClassification",
+    "XLMRobertaForSequenceClassification",
+}
+
+_CAUSAL_CLASSIFICATION_ARCHITECTURES = {
     "LlamaForSequenceClassification",
     "LlamaForSequenceClassificationWithNormal_Weights",
     "Qwen2ForSequenceClassification",
     "Qwen3ForSequenceClassification",
-    "XLMRobertaForSequenceClassification",
 }
 
 
@@ -263,14 +271,15 @@ def _beam_token_classification_spec() -> EmbeddingModelSpec:
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
+    bidirectional = execution == EmbeddingExecution.ENCODER_ONLY
+    # CLIP's causal text tower never reads cached K/V.
+    needs_full_prompt = execution != EmbeddingExecution.DECODER_POOLING
     return EmbeddingModelSpec(
         family=family,
         task=EmbeddingTask.EMBED,
         execution=execution,
         attention=(
-            AttentionPattern.CAUSAL
-            if execution == EmbeddingExecution.DECODER_POOLING
-            else AttentionPattern.BIDIRECTIONAL
+            AttentionPattern.BIDIRECTIONAL if bidirectional else AttentionPattern.CAUSAL
         ),
         pooling=pooling,
         normalize=True,
@@ -281,19 +290,27 @@ def _native_embedding_spec(
         supports_multimodal=execution == EmbeddingExecution.MULTIMODAL,
         requires_embedding_flag=False,
         auto_enable_embedding=True,
-        bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
+        bidirectional_attention=bidirectional,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=needs_full_prompt,
+        safe_disable_chunked_prefill=needs_full_prompt,
     )
 
 
 def _classification_spec(
-    *, family: str, task: EmbeddingTask, requires_embedding_flag: bool
+    *,
+    family: str,
+    task: EmbeddingTask,
+    requires_embedding_flag: bool,
+    bidirectional: bool = False,
 ) -> EmbeddingModelSpec:
     return EmbeddingModelSpec(
         family=family,
         task=task,
         execution=EmbeddingExecution.CLASSIFICATION,
-        attention=AttentionPattern.NONE,
+        attention=(
+            AttentionPattern.BIDIRECTIONAL if bidirectional else AttentionPattern.NONE
+        ),
         pooling=PoolingStrategy.MODEL_DEFINED,
         normalize=False,
         postprocessor="model_defined",
@@ -303,8 +320,10 @@ def _classification_spec(
         supports_multimodal=False,
         requires_embedding_flag=requires_embedding_flag,
         auto_enable_embedding=False,
-        bidirectional_attention=False,
+        bidirectional_attention=bidirectional,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=bidirectional,
+        safe_disable_chunked_prefill=bidirectional,
     )
 
 
@@ -403,11 +422,13 @@ def resolve_embedding_model_spec(
     if architecture_set == {"BeamForTokenClassification"}:
         return _beam_token_classification_spec()
 
-    if architecture_set & _CLASSIFICATION_ARCHITECTURES:
+    bidirectional = bool(architecture_set & _BIDIRECTIONAL_CLASSIFICATION_ARCHITECTURES)
+    if bidirectional or architecture_set & _CAUSAL_CLASSIFICATION_ARCHITECTURES:
         return _classification_spec(
             family="sequence_classification",
             task=EmbeddingTask.CLASSIFY,
             requires_embedding_flag=False,
+            bidirectional=bidirectional,
         )
 
     for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():

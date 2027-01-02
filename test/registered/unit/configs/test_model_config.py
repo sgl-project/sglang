@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from transformers import (
+    AutoConfig,
     Cohere2Config,
     Gemma2Config,
     Gemma3TextConfig,
@@ -15,6 +16,8 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.arg_groups.model_hook import handle_model_capability_adjustments
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -256,6 +259,40 @@ class TestExternalModelConfig(CustomTestCase):
         self.assertFalse(ordinary.is_multimodal_breakable_cuda_graph_supported)
         self.assertIs(type(external), ExternalConfig)
         self.assertTrue(external.is_multimodal_breakable_cuda_graph_supported)
+
+
+class TestEmbeddingPrefill(CustomTestCase):
+    def test_full_prompt_required(self):
+        """Reusing a prefix or splitting prefill drops context for encoders and CLIP."""
+        for model_type, architecture, needs_full_prompt in (
+            ("bert", "BertModel", True),
+            ("bert", "Contriever", True),
+            ("xlm-roberta", "XLMRobertaModel", True),
+            ("lfm2", "Lfm2BidirectionalModel", True),
+            ("clip", "CLIPModel", True),
+            ("bert", "BertForSequenceClassification", True),
+            ("xlm-roberta", "XLMRobertaForSequenceClassification", True),
+            ("llama", "LlamaEmbeddingModel", False),
+            ("mistral", "MistralModel", False),
+            ("llama", "LlamaForSequenceClassification", False),
+            ("qwen3", "Qwen3ForSequenceClassification", False),
+            ("llama", "LlamaForCausalLM", False),
+        ):
+            with self.subTest(architecture=architecture), TemporaryDirectory() as path:
+                AutoConfig.for_model(
+                    model_type, architectures=[architecture]
+                ).save_pretrained(path)
+                args = ServerArgs(
+                    model_path=path,
+                    is_embedding=architecture == "LlamaForCausalLM",
+                    chunked_prefill_size=16,
+                )
+                handle_model_capability_adjustments(args)
+                cfg = resolving_view(args)
+                self.assertEqual(cfg.disable_radix_cache, needs_full_prompt)
+                self.assertEqual(
+                    cfg.chunked_prefill_size, -1 if needs_full_prompt else 16
+                )
 
 
 class TestDecisionCheckpointConfig(CustomTestCase):
