@@ -86,6 +86,22 @@ class TestScaleDownStateMachine(CustomTestCase):
         self.assertIn("announce_departure", driver.calls)
         self.assertEqual(sm.state, ScaleDownState.EXIT)
 
+    def test_drain_holds_the_barrier_until_the_prestage_settles(self):
+        """The prestage moves experts between forward passes, which stop soon after
+        the barrier; a held rank keeps serving and burns no post attempts."""
+        for is_retiree in (False, True):
+            with self.subTest(is_retiree=is_retiree):
+                sm = make_sm(is_retiree=is_retiree)
+                driver = RecordingDriver(prestage_ready=False)
+                run(sm, driver, 5)
+                self.assertEqual(sm.state, ScaleDownState.DRAIN)
+                self.assertNotIn("post_drain_barrier", driver.calls)
+                self.assertEqual(sm._drain_post_attempts, 0)
+                driver.prestage_ready = True
+                run(sm, driver)
+                self.assertTrue(sm.is_terminal())
+                self.assertFalse(sm.is_failed())
+
     def test_drain_barrier_is_posted_once_per_cycle(self):
         sm, driver = make_sm(is_retiree=False), RecordingDriver(barrier_ready=False)
         run(sm, driver, 6)

@@ -531,6 +531,41 @@ class TestDPShutdownVote(CustomTestCase):
         info.finalize_local()
         self.assertTrue(info.any_shutting_down)
 
+    def test_shrink_drain_is_gathered_and_an_absent_slot_never_holds_it(self):
+        from sglang.srt.elastic_ep.elastic_ep import (
+            shrink_drain_aligned,
+            shrink_drain_mark,
+            shrink_drain_observe,
+        )
+
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=1,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=False,
+            local_forward_mode=ForwardMode.IDLE.value,
+        )
+        self.addCleanup(shrink_drain_mark, False)
+        self.addCleanup(shrink_drain_observe, False)
+        local = info._get_local_tensor(device="cpu")
+        self.assertEqual(local.numel(), info._get_fallback_tensor(device="cpu").numel())
+        self.assertEqual(local[17].item(), 1)
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[17].item(), 0)
+        info.live_scale_target = 5
+        live = info._get_local_tensor(device="cpu")
+        self.assertEqual((live[17].item(), live[-2].item()), (1, 5))
+        info.live_scale_target = None
+        shrink_drain_mark(True)
+        self.assertEqual(info._get_local_tensor(device="cpu")[17].item(), 0)
+        info.finalize_local()
+        self.assertTrue(shrink_drain_aligned())
+
 
 class TestDPStepCounter(CustomTestCase):
     """A step that every attention-DP rank launches together gets the same id
