@@ -18,7 +18,6 @@ export const config = (() => {
 
   const extraFlagsOf = (gpus) => {
     if (gpus === 8)
-    if (gpus === 8)
       return ["--pipeline-config-path {{PIPELINE_CONFIG}}", "--performance-mode speed"];
     if (gpus === 2)
       return [
