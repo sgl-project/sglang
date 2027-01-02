@@ -777,6 +777,7 @@ def _block_accept(
 @triton.jit
 def _block_split_mass_kernel(
     Candidates,
+    UniformSamples,
     TargetProbs,
     DraftProbs,
     Mass,
@@ -797,15 +798,20 @@ def _block_split_mass_kernel(
     BLOCK_REDUCE: tl.constexpr,
     MASS_TILES: tl.constexpr,
 ):
-    """One BLOCK_REDUCE tile of the residual mass sum(max(r_i * p_i - q_i, 0)) of one
-    prefix i, as one iteration of the classic kernel's reduction loop computes it."""
+    """One BLOCK_REDUCE tile across all needed prefixes of one request.
+
+    Skips prefixes that ``_block_accept`` can never consume: either the prefix itself
+    cannot pass ``coin < r_i`` with ``0 < r_i < 1``, or a longer prefix is guaranteed
+    to accept without needing a residual mass. Scanning prefixes inside one CTA per
+    ``(request, tile)`` avoids launching ``(NUM_SLOTS - 2)`` redundant CTAs that
+    recompute the same scalar recurrence and exit early.
+    """
     pid = tl.program_id(0)
-    prefix = tl.program_id(1) + 1
-    tile = tl.program_id(2)
-    v_offsets = tile * BLOCK_REDUCE + tl.arange(0, BLOCK_REDUCE)
-    mask = v_offsets < VOCAB_SIZE
+    tile = tl.program_id(1)
     prefix_prob = 1.0
-    for step in tl.static_range(1, NUM_SLOTS - 1):
+    prefix_probs = ()
+    coins = ()
+    for step in tl.static_range(1, NUM_SLOTS):
         prefix_prob = _block_prefix_prob(
             Candidates,
             TargetProbs,
@@ -822,29 +828,41 @@ def _block_split_mass_kernel(
             stride_dp_v,
             step,
         )
-        # A constexpr row keeps the classic address form, whose alignment picks the
-        # register layout and with it the summation order of tl.sum.
-        if prefix == step:
-            p_next = tl.load(
-                TargetProbs
-                + pid * stride_tp_b
-                + step * stride_tp_s
-                + v_offsets * stride_tp_v,
-                mask=mask,
-                other=0.0,
-            )
-            q_next = tl.load(
-                DraftProbs
-                + pid * stride_dp_b
-                + step * stride_dp_s
-                + v_offsets * stride_dp_v,
-                mask=mask,
-                other=0.0,
-            )
-            tl.store(
-                Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile,
-                tl.sum(tl.maximum(prefix_prob * p_next - q_next, 0.0)),
-            )
+        coin = tl.load(UniformSamples + pid * stride_uni_b + (step - 1) * stride_uni_s)
+        prefix_probs += (prefix_prob,)
+        coins += (coin,)
+
+    v_offsets = tile * BLOCK_REDUCE + tl.arange(0, BLOCK_REDUCE)
+    mask = v_offsets < VOCAB_SIZE
+    dominated = coins[NUM_SLOTS - 2] < prefix_probs[NUM_SLOTS - 2]
+    # Walk longest-to-shortest so dominated stops all shorter prefix scans at once.
+    for step in tl.static_range(NUM_SLOTS - 2, 0, -1):
+        if not dominated:
+            r_step = prefix_probs[step - 1]
+            c_step = coins[step - 1]
+            if (c_step < r_step) & (r_step > 0.0) & (r_step < 1.0):
+                p_next = tl.load(
+                    TargetProbs
+                    + pid * stride_tp_b
+                    + step * stride_tp_s
+                    + v_offsets * stride_tp_v,
+                    mask=mask,
+                    other=0.0,
+                )
+                q_next = tl.load(
+                    DraftProbs
+                    + pid * stride_dp_b
+                    + step * stride_dp_s
+                    + v_offsets * stride_dp_v,
+                    mask=mask,
+                    other=0.0,
+                )
+                tl.store(
+                    Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile,
+                    tl.sum(tl.maximum(r_step * p_next - q_next, 0.0)),
+                )
+            elif (r_step >= 1.0) & (c_step < r_step):
+                dominated = True
 
 
 @triton.jit
@@ -1081,8 +1099,9 @@ def _chain_speculative_sampling_block_split(
     consts = dict(NUM_SLOTS=num_slots, VOCAB_SIZE=vocab_size, MASS_TILES=mass_tiles)
     # Only prefixes 1 .. num_slots - 2 have a residual mass; the last accepts on r alone.
     if num_slots > 2:
-        _block_split_mass_kernel[(batch_size, num_slots - 2, mass_tiles)](
+        _block_split_mass_kernel[(batch_size, mass_tiles)](
             candidates,
+            uniform_samples,
             target_probs,
             draft_probs,
             mass,
@@ -1151,14 +1170,10 @@ def chain_speculative_sampling_triton(
 
     # The split path keeps partial sums in fp32 scratch, which is the classic kernel's
     # accumulation type, and so its result bit for bit, only for fp32 p and q.
-    # From 128 requests the split path stops paying off; measured
-    # split/classic kernel time at batch 128 on GB300, cold L2, vocab 129280-163840,
-    # was 0.82-1.65 at 5 slots and 1.39-3.47 at 9 slots (random to all-accept coins).
-    if (
-        block_verification
-        and target_probs.dtype == draft_probs.dtype == torch.float32
-        and batch_size < 128
-    ):
+    # Because _block_split_mass_kernel skips dominated/ineligible prefixes across all
+    # slots in one CTA per (request, tile), it also wins at large batch sizes
+    # (1.91-3.50x at batch 128 and 2.05-2.85x at batch 256 on GB300, V=151936).
+    if block_verification and target_probs.dtype == draft_probs.dtype == torch.float32:
         _chain_speculative_sampling_block_split(
             predicts,
             accept_index,
