@@ -17,6 +17,7 @@ from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_runtime_hooks,
 )
 from sglang_simulator.simulation.sglang.parallel import (
+    iter_folded_parallel_layouts,
     model_parallel_layout,
     simulation_server_args,
 )
@@ -632,3 +633,702 @@ def test_moe_validation_and_redundant_experts_meta_memory(tmp_path, monkeypatch)
     assert deepep_0 - none_0 == one_expert_bytes * 3 // 4
     # 16 -> 20 experts across EP=4 adds 1 local BF16 routed expert.
     assert deepep_4 - deepep_0 == one_expert_bytes
+
+
+def test_iter_folded_parallel_layouts_enumerates_replica_lanes():
+    from sglang.srt.runtime_context import get_parallel
+
+    topology = SimpleNamespace(
+        tp_size=8,
+        ep_size=2,
+        attn_dp_size=2,
+        attn_cp_size=2,
+        dcp_size=1,
+        enable_cp_tp_group_sharing=False,
+        ep_join_rank_offset=0,
+    )
+    server_args = SimpleNamespace(_simulator_parallel=topology)
+    seen = []
+    with get_parallel().override(
+        pp_size=1,
+        pp_rank=0,
+        tp_size=2,
+        tp_rank=1,
+        attn_dp_size=2,
+        attn_dp_rank=1,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        tp_group=SimpleNamespace(world_size=2, ranks=[0, 1]),
+        attn_tp_group=SimpleNamespace(),
+        attn_cp_group=SimpleNamespace(),
+        moe_ep_group=SimpleNamespace(),
+        moe_tp_group=SimpleNamespace(),
+    ):
+        for ctx in iter_folded_parallel_layouts(server_args):
+            with ctx:
+                p = get_parallel()
+                seen.append((p.tp_rank, p.attn_cp_rank, p.attn_tp_rank, p.attn_tp_size))
+
+    assert seen == [(4, 0, 0, 2), (5, 0, 1, 2), (6, 1, 0, 2), (7, 1, 1, 2)]
+
+
+def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from queue import Queue
+
+    import sglang_simulator.simulation.sglang.cache_controller as cc_mod
+    import torch
+    from sglang_simulator.simulation.manager import StateManager
+    from sglang_simulator.simulation.sglang.cache_controller import (
+        C_HiCacheController,
+        _complete_sidecar_prefetch,
+        _intra_stage_hits_sync_groups,
+    )
+    from sglang_simulator.simulation.sglang.req_stats_manager import (
+        request_stats_manager,
+    )
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+        install_load_utils_stub,
+    )
+
+    install_load_utils_stub()
+    from sglang.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+        PoolTransferResult,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    released = []
+
+    class _MiniController:
+        page_size = 16
+
+        def __init__(self):
+            self.enable_storage = True
+            self.backup_skip = True
+            self.prefetch_threshold = 32
+            self.prefetch_queue = Queue()
+            self.prefetch_hit_queue = Queue()
+            self.prefetch_buffer = None
+            self.backup_queue = Queue()
+            self.ack_backup_queue = Queue()
+            self.prefetch_hits_sync_groups = []
+            self.mem_pool_host = SimpleNamespace(size_per_token=100)
+            self.storage_backend = SimpleNamespace(
+                batch_set=lambda keys, vals, extra: len(keys) == len(vals),
+                batch_get_v2=lambda transfers: {
+                    t.name: [True] * len(t.keys or ()) for t in transfers
+                },
+            )
+
+        def reset(self):
+            self.prefetch_queue.queue.clear()
+            self.prefetch_hit_queue.queue.clear()
+
+        def _stop_storage_threads(self):
+            for q_name in (
+                "prefetch_queue",
+                "backup_queue",
+                "prefetch_buffer",
+                "prefetch_sync_queue",
+            ):
+                q = getattr(self, q_name, None)
+                if q is not None:
+                    q.put_nowait(None)
+
+        def terminate_prefetch(self, op):
+            op._terminated_flag = True
+            return op.completed_tokens, op.hash_value
+
+        def _storage_hit_query(self, op):
+            return ["h0", "h1", "h2", "h3"], op._hit_tokens
+
+        def _sync_trailing_keys(self, transfers, hashes, hit_pages):
+            pass
+
+        def _resolve_sidecar_nonkv_derived_pool_transfers(self, _op):
+            pass
+
+        def append_host_mem_release(self, host_indices=None, extra_pools=None):
+            released.append((host_indices, extra_pools))
+
+        def get_attn_cp_rank_and_size(self):
+            return 0, 1
+
+        def _generate_storage_config(
+            self, model_name=None, storage_backend_extra_config=None, **kwargs
+        ):
+            cp_rank, cp_size = self.get_attn_cp_rank_and_size()
+            return SimpleNamespace(
+                tp_rank=get_parallel().tp_rank,
+                attn_cp_rank=cp_rank,
+                attn_cp_size=cp_size,
+            )
+
+        def _generic_page_set(self, hash_values, host_indices, extra_info=None):
+            return False
+
+    C_HiCacheController.hook(_MiniController)
+    ctrl = _MiniController()
+    assert ctrl._generic_page_set(["h0", "h1"], torch.arange(32))
+
+    monkeypatch.setattr(
+        ConfigManager, "get_scheduler_config", classmethod(lambda cls: None)
+    )
+    with get_parallel().override(tp_rank=0):
+        assert ctrl._generate_storage_config().attn_cp_size == 1
+
+    topology = SimpleNamespace(
+        tp_size=4,
+        ep_size=1,
+        attn_dp_size=1,
+        attn_cp_size=2,
+        dcp_size=1,
+        enable_cp_tp_group_sharing=False,
+        ep_join_rank_offset=0,
+    )
+    monkeypatch.setattr(
+        ConfigManager,
+        "get_scheduler_config",
+        classmethod(
+            lambda cls: SimpleNamespace(
+                server_info=SimpleNamespace(_simulator_parallel=topology)
+            )
+        ),
+    )
+    groups = {
+        f"{name}_group": SimpleNamespace(world_size=1, ranks=[0])
+        for name in ("tp", "attn_tp", "attn_cp", "moe_ep", "moe_tp")
+    }
+    with get_parallel().override(
+        pp_size=1,
+        pp_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        attn_dp_size=1,
+        attn_dp_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        **groups,
+    ):
+        folded_cfg = ctrl._generate_storage_config()
+    assert [
+        (c.tp_rank, c.attn_cp_rank, c.attn_cp_size)
+        for c in folded_cfg._sim_folded_configs
+    ] == [(0, 0, 2), (1, 0, 2), (2, 1, 2), (3, 1, 2)]
+
+    # Decode-side "__storage_hit_query__" probes must not create phantom RequestStats,
+    # and below-threshold hits still flow through prefetch_hit_queue.
+    request_stats_manager.reset()
+    StateManager.reset()
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setattr(C_HiCacheController, "DISK_READ_BANDWIDTH_BYTES", 2560.0)
+    StateManager.set_global_clock(0.0)
+    probe_op = SimpleNamespace(
+        request_id="__storage_hit_query__",
+        _terminated_flag=False,
+        _hit_tokens=16,
+        hash_value=[],
+        storage_hit_count=0,
+    )
+    ctrl.prefetch_queue.put(probe_op)
+    ctrl.handle_prefetch_operation()
+    assert ctrl.prefetch_hit_queue.get_nowait() is probe_op
+    assert "__storage_hit_query__" not in request_stats_manager.stats
+
+    # Base operations without pool_transfers, sidecar completion, and chunked release.
+    ctrl.prefetch_sync_queue = Queue()
+    ctrl._stop_storage_threads()
+    assert (
+        ctrl.prefetch_queue.empty()
+        and ctrl.backup_queue.empty()
+        and ctrl.prefetch_buffer.empty()
+        and ctrl.prefetch_sync_queue.empty()
+    )
+    base_backup = SimpleNamespace(id=1)
+    ctrl.backup_queue.put(None)
+    ctrl.backup_queue.put(base_backup)
+    ctrl.handle_backup_operation()
+    assert ctrl.ack_backup_queue.get_nowait() is base_backup
+
+    swa_transfer = PoolTransfer(
+        name=PoolName.SWA,
+        keys=["h0", "h1"],
+        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        host_indices=torch.arange(32),
+    )
+    sidecar_op = SimpleNamespace(
+        completed_tokens=32,
+        hash_value=["h0", "h1"],
+        sidecar_hash_values=None,
+        sidecar_hit_pages=0,
+        pool_transfers=[swa_transfer],
+        pool_storage_result=PoolTransferResult.empty(),
+        pool_transfers_done=False,
+    )
+    _complete_sidecar_prefetch(ctrl, sidecar_op)
+    assert sidecar_op.pool_transfers_done is True
+    assert sidecar_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
+
+    partial_sidecar_op = SimpleNamespace(
+        completed_tokens=16,
+        hash_value=["h0", "h1"],
+        sidecar_hash_values=None,
+        sidecar_hit_pages=0,
+        pool_transfers=[swa_transfer],
+        pool_storage_result=PoolTransferResult.empty(),
+        pool_transfers_done=False,
+    )
+    assert _complete_sidecar_prefetch(ctrl, partial_sidecar_op) is None
+    assert partial_sidecar_op.pool_transfers_done is False
+
+    sidecar = [PoolTransfer(name=PoolName.SWA, host_indices=torch.arange(16))]
+    chunk_op = SimpleNamespace(
+        request_id="r_chunk",
+        _terminated_flag=False,
+        completed_tokens=0,
+        host_indices=torch.arange(64),
+        hash_value=["h0", "h1", "h2", "h3"],
+        pool_transfers=sidecar,
+        pool_transfers_done=False,
+    )
+    chunk_op.mark_terminate = lambda: setattr(chunk_op, "_terminated_flag", True)
+    ctrl.reset()
+    StateManager.set_global_clock(5.0)
+    ctrl.prefetch_buffer.put(chunk_op)
+    # Initial OFFLINE arrival tick (and repeated ticks without clock advance) transfers 0 tokens.
+    ctrl.handle_prefetch_operation()
+    assert chunk_op.completed_tokens == 0
+    ctrl.handle_prefetch_operation()
+    assert chunk_op.completed_tokens == 0
+    StateManager.set_global_clock(6.0)
+    ctrl.handle_prefetch_operation()
+    assert chunk_op.completed_tokens == 16
+    chunk_op.mark_terminate()
+    # Terminated chunked operation retires immediately even with 0 elapsed virtual clock.
+    ctrl.handle_prefetch_operation()
+    assert released[-1][0].tolist() == list(range(16, 64))
+    assert released[-1][1] is sidecar
+    ctrl.reset()
+    assert ctrl.sim_prefetch_buffer.empty() and ctrl.chunked_prefetch_operation is None
+
+    # Logical-only KV anchor (size_per_token == 0) paces L3 prefetches by sidecar pool bytes.
+    ctrl.mem_pool_host = SimpleNamespace(
+        size_per_token=0,
+        entry_map={
+            PoolName.SWA: SimpleNamespace(host_pool=SimpleNamespace(size_per_token=100))
+        },
+    )
+    logical_op = SimpleNamespace(
+        request_id="r_logical",
+        _terminated_flag=False,
+        completed_tokens=0,
+        host_indices=torch.arange(64),
+        hash_value=["h0", "h1", "h2", "h3"],
+        pool_transfers=[PoolTransfer(name=PoolName.SWA, host_indices=torch.arange(64))],
+        pool_transfers_done=False,
+    )
+    logical_op.mark_terminate = lambda: setattr(logical_op, "_terminated_flag", True)
+    StateManager.set_global_clock(10.0)
+    ctrl.prefetch_buffer.put(logical_op)
+    ctrl.handle_prefetch_operation()
+    StateManager.set_global_clock(11.0)
+    ctrl.handle_prefetch_operation()
+    assert logical_op.completed_tokens == 16
+    ctrl.reset()
+    ctrl.mem_pool_host = SimpleNamespace(size_per_token=100)
+
+    # BLOCKING mode paces cold-engine L3 prefetches on monotonic wall-clock deltas.
+    with monkeypatch.context() as blk_mp:
+        blk_mp.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+        clock_ticks = iter([10.0, 11.0, 12.5])
+        blk_mp.setattr(cc_mod.time, "monotonic", lambda: next(clock_ticks))
+        blk_op = SimpleNamespace(
+            request_id="r_blk",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_transfers=None,
+            pool_transfers_done=True,
+        )
+        blk_op.mark_terminate = lambda: setattr(blk_op, "_terminated_flag", True)
+        ctrl.prefetch_buffer.put(blk_op)
+        ctrl.handle_prefetch_operation()
+        assert blk_op.completed_tokens == 0 and ctrl.sim_last_prefetch_wall_ts == 10.0
+        ctrl.handle_prefetch_operation()
+        assert blk_op.completed_tokens == 16
+        ctrl.handle_prefetch_operation()
+        assert blk_op.completed_tokens == 32 and blk_op._terminated_flag is True
+        assert ctrl.sim_last_prefetch_wall_ts is None
+
+    # Multi-stage PP OFFLINE prefetch advances on non-zero PP stages (even when
+    # current_inference_dur is 0.0), commits via ack_prefetch_queue when
+    # prefetch_completion_sync_groups is active, and signals pp_prefetch_states
+    # for buffer_only PP ticketed operations.
+    import threading
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setattr(StateManager, "get_current_inference_dur", lambda: 0.0)
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: False)
+    ctrl.ack_prefetch_queue = Queue()
+    ctrl.prefetch_completion_sync_groups = [object()]
+    pp_cache_op = SimpleNamespace(
+        request_id="r_pp_cache",
+        _terminated_flag=False,
+        completed_tokens=0,
+        host_indices=torch.arange(32),
+        hash_value=["h0", "h1"],
+        sidecar_hash_values=None,
+        sidecar_hit_pages=0,
+        pool_transfers=[swa_transfer],
+        pool_storage_result=PoolTransferResult.empty(),
+        pool_transfers_done=False,
+        ack_releases_incomplete_host_indices=True,
+    )
+    pp_cache_op.mark_terminate = lambda: setattr(pp_cache_op, "_terminated_flag", True)
+    ctrl.prefetch_buffer.put(pp_cache_op)
+    ctrl.handle_prefetch_operation()
+    pp_ack = ctrl.ack_prefetch_queue.get_nowait()
+    assert pp_ack.completed_req is True and pp_ack.completed_tokens == 32
+    assert pp_ack.pool_hits == {PoolName.SWA: 2}
+    # Under multi-rank sync, operation fields remain untouched until _drain_ack_prefetch
+    # commits them in lockstep, avoiding PP0 vs PP1 divergence on early termination.
+    assert pp_cache_op.completed_tokens == 0
+    assert pp_cache_op.pool_transfers_done is False
+    assert pp_cache_op._terminated_flag is False
+
+    # Scheduler-thread hit queries filter out the cross-PP sync group (which
+    # would deadlock event_loop_pp when PP0 ingests a request ahead of PP1)
+    # while preserving intra-stage TP/CP sync groups.
+    import torch.distributed as dist
+
+    tp_pg, pp_pg = object(), object()
+    rank_map = {tp_pg: [0, 1], pp_pg: [0, 2]}
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda g: len(rank_map[g]))
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda g: rank_map[g])
+    ctrl.pp_group = pp_pg
+    ctrl.prefetch_hits_sync_groups = [tp_pg, pp_pg]
+    intra_groups = _intra_stage_hits_sync_groups(ctrl)
+    assert intra_groups == [tp_pg]
+    assert _intra_stage_hits_sync_groups(ctrl) is intra_groups
+    ctrl.pp_group = None
+    ctrl.prefetch_hits_sync_groups = []
+    empty_groups = _intra_stage_hits_sync_groups(ctrl)
+    assert empty_groups == [] and _intra_stage_hits_sync_groups(ctrl) is empty_groups
+
+    # OFFLINE UnifiedRadixCache prefetch timeout uses virtual global clock rather
+    # than wall-clock PollTimer, while BLOCKING retains native wall-clock timing.
+    from sglang_simulator.simulation.sglang.unified_radix_cache import (
+        C_UnifiedRadixCacheHook,
+    )
+
+    class _MiniWaitTimer:
+        def __init__(self):
+            self.started_at = None
+
+        @property
+        def running(self):
+            return self.started_at is not None
+
+        def observe(self, ready: bool):
+            if not ready and not self.running:
+                self.started_at = 999.0
+
+        def elapsed(self):
+            return 100.0 if self.running else 0.0
+
+    class _MiniUnifiedCache:
+        page_size = 16
+        prefetch_stop_policy = "timeout"
+        prefetch_timeout_base = 1.0
+        prefetch_timeout_per_page = 0.25
+
+        def __init__(self):
+            self._storage_prefetch_wait = {}
+            self.cache_controller = None
+            self.committed_tokens = None
+
+        def check_hicache_events(self):
+            return None
+
+        def _all_reduce_storage_drain(self, vote):
+            # Simulate PP0 propagating 16 salvaged tokens while PP1 pre-queued 32.
+            vote[0] = 16
+
+        def _handle_prefetch_result(self, operation):
+            self.committed_tokens = operation.completed_tokens
+
+        def _drain_storage_control_queues_impl(
+            self,
+            n_storage_hit=None,
+            n_ack_prefetch=None,
+            n_backup=None,
+            n_release=None,
+            extra_release_counts=None,
+            log_metrics=False,
+        ):
+            return n_storage_hit
+
+        def _start_storage_prefetch_wait(self, request, requested_tokens):
+            if request not in self._storage_prefetch_wait:
+                w = SimpleNamespace(
+                    timeout_s=self.prefetch_timeout_base
+                    + (requested_tokens // self.page_size)
+                    * self.prefetch_timeout_per_page,
+                    expired=False,
+                    timer=_MiniWaitTimer(),
+                )
+                w.timer.observe(ready=False)
+                self._storage_prefetch_wait[request] = w
+
+        def _storage_prefetch_wait_expired(self, request):
+            w = self._storage_prefetch_wait.get(request)
+            return w is not None and (
+                w.expired or (w.timer.running and w.timer.elapsed() > w.timeout_s)
+            )
+
+    C_UnifiedRadixCacheHook.hook(_MiniUnifiedCache)
+    ucache = _MiniUnifiedCache()
+    ucache.cache_controller = ctrl
+    ctrl.ack_prefetch_queue.put(pp_ack)
+    ucache._handle_prefetch_result(pp_cache_op)
+    assert ucache.committed_tokens == 16 and pp_cache_op.completed_tokens == 16
+    assert pp_ack.completed_tokens == 16 and pp_ack.pool_hits is None
+    assert pp_cache_op.pool_transfers_done is False
+    ctrl.ack_prefetch_queue.get_nowait()
+
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: True)
+    hit_op = SimpleNamespace(
+        request_id="r_pp_asym",
+        storage_hit_count=32,
+        hash_value=["h0", "h1"],
+        query_pool_hit_pages={PoolName.KV: 2, PoolName.SWA: 2},
+    )
+    # Two-way controller._all_reduce across prefetch_completion_sync_groups clamps
+    # PP0's hit count, query_pool_hit_pages, and recv_storage_hit_len when PP1 misses.
+    ctrl._all_reduce = lambda tensor, _op, _groups: tensor.fill_(0)
+    try:
+        ctrl.prefetch_hit_queue.put(hit_op)
+        assert ucache._drain_storage_control_queues_impl(n_storage_hit=1) == 1
+        assert hit_op.storage_hit_count == 0 and hit_op.hash_value == []
+        assert hit_op.query_pool_hit_pages == {PoolName.KV: 0, PoolName.SWA: 0}
+        assert (
+            request_stats_manager.get_req_stats("r_pp_asym").recv_storage_hit_len == 0
+        )
+        ctrl.prefetch_hit_queue.get_nowait()
+    finally:
+        del ctrl._all_reduce
+
+    # Multi-stage PP delegates hit-query reduction to _sync_prefetch_hit_query
+    # (preserving sparse TRAILING_PAGES checkpoints) and MIN-reduces sidecar
+    # pool_hits across ranks when full KV hits on every rank.
+    ucache.pp_size = 2
+    sparse_op = SimpleNamespace(
+        request_id="r_pp_sparse",
+        storage_hit_count=48,
+        all_hash_values=["h0", "h1", "h2"],
+        hash_value=["h0", "h1", "h2"],
+    )
+    ctrl._sync_prefetch_hit_query = lambda _op, _count: 16
+    ctrl._host_pool_schema = lambda _groups: [PoolName.SWA]
+    ctrl._all_reduce = lambda tensor, _op, _groups: (
+        tensor.__setitem__(0, 0) if tensor.numel() == 1 else None
+    )
+    try:
+        ctrl.prefetch_hit_queue.put(sparse_op)
+        assert ucache._drain_storage_control_queues_impl(n_storage_hit=1) == 1
+        assert sparse_op.storage_hit_count == 16 and sparse_op.hash_value == ["h0"]
+        assert (
+            request_stats_manager.get_req_stats("r_pp_sparse").recv_storage_hit_len
+            == 16
+        )
+        ctrl.prefetch_hit_queue.get_nowait()
+
+        full_kv_op = SimpleNamespace(
+            request_id="r_pp_sidecar_min",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=False,
+        )
+        full_ack = SimpleNamespace(
+            operation=full_kv_op,
+            completed_tokens=32,
+            pool_hits={PoolName.SWA: 2},
+        )
+        ctrl.ack_prefetch_queue.put(full_ack)
+        ucache._handle_prefetch_result(full_kv_op)
+        assert full_ack.pool_hits == {PoolName.SWA: 0}
+        assert full_kv_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 0}
+        ctrl.ack_prefetch_queue.get_nowait()
+
+        # Asymmetric PP hybrid stage (PP0 holds only KV; PP1 holds KV + SWA) must
+        # contribute _NO_POOL_VERDICT on PP0 rather than wiping PP1's SWA hits.
+        ctrl._host_pool_schema = lambda _groups: [PoolName.KV, PoolName.SWA]
+        seen_sidecar_votes = []
+
+        def _asym_pp_reduce(tensor, _op, _groups):
+            if tensor.numel() == 2:
+                tensor[1] = -1
+            else:
+                seen_sidecar_votes.append(int(tensor[0].item()))
+                tensor[0] = min(int(tensor[0].item()), 2)
+
+        ctrl._all_reduce = _asym_pp_reduce
+        ctrl.mem_pool_host = SimpleNamespace(
+            size_per_token=100, entry_map={PoolName.KV: object()}
+        )
+        pp0_op = SimpleNamespace(
+            request_id="r_pp_asym_stage0",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=True,
+        )
+        pp0_ack = SimpleNamespace(operation=pp0_op, completed_tokens=32, pool_hits=None)
+        ctrl.ack_prefetch_queue.put(pp0_ack)
+        ucache._handle_prefetch_result(pp0_op)
+        assert seen_sidecar_votes == [1 << 30] and pp0_ack.pool_hits is None
+        ctrl.ack_prefetch_queue.get_nowait()
+
+        ctrl.mem_pool_host = SimpleNamespace(
+            size_per_token=100,
+            entry_map={PoolName.KV: object(), PoolName.SWA: object()},
+        )
+        pp1_op = SimpleNamespace(
+            request_id="r_pp_asym_stage1",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=False,
+        )
+        pp1_ack = SimpleNamespace(
+            operation=pp1_op, completed_tokens=32, pool_hits={PoolName.SWA: 2}
+        )
+        ctrl.ack_prefetch_queue.put(pp1_ack)
+        ucache._handle_prefetch_result(pp1_op)
+        assert pp1_ack.pool_hits == {PoolName.SWA: 2}
+        assert pp1_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
+        ctrl.ack_prefetch_queue.get_nowait()
+        ctrl.mem_pool_host = SimpleNamespace(size_per_token=100)
+    finally:
+        ucache.pp_size = 1
+        del ctrl._sync_prefetch_hit_query
+        del ctrl._host_pool_schema
+        del ctrl._all_reduce
+
+    # assume_stored=True verifies L3 presence on transfer and fails soft on L3 clear.
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: True)
+    ctrl.ack_prefetch_queue = None
+    ctrl.prefetch_completion_sync_groups = []
+    ctrl.storage_backend.batch_exists = lambda keys: 1
+    assumed_op = SimpleNamespace(
+        request_id="r_assumed",
+        _terminated_flag=False,
+        assume_stored=True,
+        completed_tokens=0,
+        host_indices=torch.arange(32),
+        hash_value=["h0", "h1"],
+        pool_transfers=sidecar,
+        pool_transfers_done=False,
+    )
+    assumed_op.mark_terminate = lambda: setattr(assumed_op, "_terminated_flag", True)
+    StateManager.set_global_clock(20.0)
+    ctrl.prefetch_buffer.put(assumed_op)
+    ctrl.handle_prefetch_operation()
+    StateManager.set_global_clock(22.0)
+    ctrl.handle_prefetch_operation()
+    assert assumed_op.completed_tokens == 16
+    assert assumed_op.pool_transfers_done is False
+    assert released[-1][0].tolist() == list(range(16, 32))
+    assert released[-1][1] is sidecar
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: False)
+    StateManager.set_global_clock(0.0)
+    ucache._start_storage_prefetch_wait("req_off", 32)
+    assert ucache._storage_prefetch_wait["req_off"].timer.started_at == 0.0
+    # Even though wall-clock elapsed() returns 100.0s, virtual clock is 1.4s <= 1.5s.
+    StateManager.set_global_clock(1.4)
+    assert ucache._storage_prefetch_wait_expired("req_off") is False
+    StateManager.set_global_clock(1.6)
+    assert ucache._storage_prefetch_wait_expired("req_off") is True
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    ucache._start_storage_prefetch_wait("req_blk", 32)
+    assert ucache._storage_prefetch_wait["req_blk"].timer.started_at == 999.0
+    assert ucache._storage_prefetch_wait_expired("req_blk") is True
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    StateManager.reset()
+
+    from sglang_simulator.simulation.sglang.cache_controller import (
+        C_HybridCacheController,
+    )
+
+    class _MiniHybridController(_MiniController):
+        def is_pp_prefetch_ready(self, rid):
+            st = self.pp_prefetch_states.get(rid)
+            return st is not None and not st.consumed and st.ready_event.is_set()
+
+        def take_ready_pp_prefetch(self, rid):
+            st = self.pp_prefetch_states.get(rid)
+            if st is None or st.consumed or not st.ready_event.is_set():
+                return None
+            st.consumed = True
+            return st
+
+    C_HybridCacheController.hook(_MiniHybridController)
+    hctrl = _MiniHybridController()
+    hctrl.prefetch_hit_queue = Queue()
+    hctrl.prefetch_buffer = Queue()
+    ready_ev = threading.Event()
+    hctrl.pp_prefetch_state_lock = threading.Lock()
+    pp_bcast_op = SimpleNamespace(
+        request_id="r_pp_buf",
+        _terminated_flag=False,
+        is_pp_broadcast=True,
+        completed_tokens=0,
+        storage_hit_count=0,
+        host_indices=torch.arange(32),
+        hash_value=["h0", "h1"],
+        pool_transfers=None,
+        pool_transfers_done=True,
+    )
+    hctrl.pp_prefetch_states = {
+        "r_pp_buf": SimpleNamespace(
+            operation=pp_bcast_op,
+            ready_event=ready_ev,
+            release_requested=False,
+            consumed=False,
+        )
+    }
+    hctrl.prefetch_buffer.put(pp_bcast_op)
+    assert hctrl.is_pp_prefetch_ready("r_pp_buf") is True
+    assert ready_ev.is_set() and pp_bcast_op.storage_hit_count == 32
+    assert hctrl.take_ready_pp_prefetch("r_pp_buf") is not None
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: True)
+
+    # Missing or non-positive disk_read_bandwidth_gb fails with a clear ValueError.
+    monkeypatch.setattr(C_HiCacheController, "DISK_READ_BANDWIDTH_BYTES", None)
+    monkeypatch.setattr(
+        ConfigManager,
+        "get_platform_config",
+        classmethod(lambda cls: SimpleNamespace(disk_read_bandwidth=None)),
+    )
+    ctrl.prefetch_queue.put(probe_op)
+    with pytest.raises(ValueError, match="disk_read_bandwidth_gb"):
+        ctrl.handle_prefetch_operation()
