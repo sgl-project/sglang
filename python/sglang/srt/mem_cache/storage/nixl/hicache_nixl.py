@@ -136,10 +136,16 @@ class HiCacheNixl(HiCacheStorage):
         self._backup_bandwidth: List[float] = []
 
         model_name = "-".join(model_name.split("/")) if model_name else ""
-        self.tp_config_suffix = f"_{model_name}_{tp_rank}_{tp_size}"
+        # PP stages hold disjoint layers; same shard suffix as HiCacheFile.
+        pp_suffix = (
+            f"_{storage_config.pp_size}_{storage_config.pp_rank}"
+            if storage_config.pp_size > 1
+            else ""
+        )
+        self.tp_config_suffix = f"_{model_name}_{tp_rank}_{tp_size}{pp_suffix}"
 
         if self.is_mla_model:
-            self.config_suffix = f"_{model_name}"
+            self.config_suffix = f"_{model_name}{pp_suffix}"
         else:
             self.config_suffix = self.tp_config_suffix
 
