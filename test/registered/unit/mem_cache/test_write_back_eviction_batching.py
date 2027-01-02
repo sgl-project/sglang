@@ -164,6 +164,7 @@ class _SharedHostController(InstantWriteBackController):
     _alloc_shared_host_requests_with_reclaim = (
         HybridCacheController._alloc_shared_host_requests_with_reclaim
     )
+    _reclaim_each_pool_for_itself = HybridCacheController._reclaim_each_pool_for_itself
     storage_backend = None
     layer_done_counter = None
 
