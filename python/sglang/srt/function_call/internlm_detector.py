@@ -185,24 +185,22 @@ class InternlmDetector(BaseFormatDetector):
         # Check if we have a complete tool call (with end marker)
         end = current_text.find(self.eot_token)
         if end != -1:
-            # We have a complete tool call
-            # Initialize state if this is the first tool call
-            if self.current_tool_id == -1:
-                self.current_tool_id = 0
-                self.prev_tool_call_arr = []
-                self.streamed_args_for_tool = [""]
-
-            # Ensure we have enough entries in our tracking arrays
-            while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                self.prev_tool_call_arr.append({})
-            while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                self.streamed_args_for_tool.append("")
-
             # Use detect_and_parse on the complete tool call
             complete_section = current_text[: end + len(self.eot_token)]
             result = self.detect_and_parse(complete_section, tools=tools)
 
             if result.calls:
+                # Allocate a slot only for an emitted call; an empty slot makes
+                # the final flush send "{}" for an index whose name was not sent.
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
+                    self.prev_tool_call_arr = []
+                    self.streamed_args_for_tool = [""]
+                while len(self.prev_tool_call_arr) <= self.current_tool_id:
+                    self.prev_tool_call_arr.append({})
+                while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                    self.streamed_args_for_tool.append("")
+
                 # Update the tool call index
                 result.calls[0].tool_index = self.current_tool_id
                 # Store the parsed tool call for reference
