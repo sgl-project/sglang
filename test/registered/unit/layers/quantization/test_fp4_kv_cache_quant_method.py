@@ -192,6 +192,87 @@ class TestFP4E4M3Block16KVCacheMethod(CustomTestCase):
         self.assertTrue(torch.equal(out.flatten(), expected))
 
 
+class TestFP8KFP4V(CustomTestCase):
+    def test_triton_access_and_storage(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            KVCacheAttentionAccessKind,
+            get_kv_cache_quant_method,
+            resolve_kv_cache_quant,
+        )
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+        label, dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype="fp8k_fp4v",
+            quant_config=None,
+            model_dtype=torch.bfloat16,
+            is_draft_worker=False,
+            is_dflash=False,
+            speculative_draft_attention_backend=None,
+        )
+        self.assertEqual(dtype, torch.float4_e2m1fn_x2)
+        method = get_kv_cache_quant_method(resolve_kv_cache_quant(label))
+        method.configure_attention_backends("triton", "triton")
+        prefill, decode = method.active_attention_accesses()
+        self.assertEqual(prefill.attention_kv_dtype, torch.bfloat16)
+        self.assertEqual(decode.kind, KVCacheAttentionAccessKind.FUSED)
+        self.assertFalse(method.needs_dequant_workspace())
+        self.assertIsNone(method.resolve_attention_access("decode", "flashinfer"))
+        with self.assertRaisesRegex(ValueError, "triton"):
+            method.configure_attention_backends("fa4", "triton")
+
+    def test_paged_round_trip(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP8KFP4VKVCacheMethod,
+        )
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolFP8KFP4V
+
+        generator = torch.Generator().manual_seed(54780)
+        for dim in (64, 128):
+            pool = MHATokenToKVPoolFP8KFP4V(
+                size=32,
+                page_size=16,
+                dtype=torch.float4_e2m1fn_x2,
+                head_num=2,
+                head_dim=dim,
+                layer_num=2,
+                start_layer=3,
+                end_layer=5,
+                device="cpu",
+                enable_memory_saver=False,
+                quant_method=FP8KFP4VKVCacheMethod(),
+            )
+            slots = torch.tensor([*range(32, 48), 16])
+            keys, values = torch.randn(2, 17, 2, dim, generator=generator)
+            keys[0, 0, :4] = torch.tensor([0.0, 2**-10, -(2**-10), 1e6])
+            values[0, 0, :16] = 0
+            values[0, 0, 16:32] = 6 * 2**-9
+            values[0, 0, 32:48] = -1e6
+            values[0, 0, 48:64] = torch.tensor(
+                [0.25, -0.75, 1.25, 1.75, 2.5, 3.5, 5, 6] * 2
+            )
+            pool.set_kv_buffer(
+                SimpleNamespace(layer_id=4), slots, keys, values, k_scale=0.5
+            )
+            raw_keys, packed, _, scales = pool.get_raw_kv_buffer(4)
+            self.assertEqual(raw_keys[32, 0, :4].tolist(), [0, 1, 129, 126])
+            self.assertEqual(scales[32, 0, :4].tolist(), [0, 1, 126, 56])
+            self.assertEqual(packed[32, 0, 24:28].tolist(), [0xA0, 0x42, 0x64, 0x76])
+            restored_k, restored_v = pool.get_kv_buffer(4)
+            self.assertEqual(restored_v[0].count_nonzero(), 0)
+            torch.testing.assert_close(
+                restored_k[slots].float(),
+                (keys / 0.5).clamp(-448, 448).to(torch.float8_e4m3fn).float(),
+                rtol=0,
+                atol=0,
+            )
+            self.assertEqual(restored_v[32, 0, 32].item(), -2688)
+            error = restored_v[slots[1:]].float() - values[1:]
+            self.assertLess(error.norm() / values[1:].norm(), 0.12)
+            self.assertEqual(
+                sum(pool.get_kv_size_bytes()), 48 * 2 * 2 * (dim * 25 // 16)
+            )
+
+
 class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
     """Test the existing block-16 FP4 FP4MXBlock16KVQuantizeUtil roundtrip."""
 

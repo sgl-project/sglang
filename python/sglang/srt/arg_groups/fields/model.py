@@ -295,6 +295,8 @@ class Model(msgspec.Struct):
                 "FP4 E2M1 recipe with E4M3 scales and no global scale (Qwen4-Exp QSA "
                 'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
                 "All require CUDA 12.8+ and PyTorch 2.8.0+. "
+                '"fp8k_fp4v" stores E4M3 keys and E2M1 values with one E4M3 '
+                "scale per 16 values (Triton, CUDA SM86+, head dim 64 or 128). "
                 '"mxfp4" stores Ascend A5 DSA latents in groups of 32 with BF16 RoPE. '
                 '"hif8" uses ModelSlim per-tensor DSA KV on Ascend 950. '
                 'On Ascend NPUs, "int8" stores the DSA MLA KV as a packed INT8 '

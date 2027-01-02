@@ -199,6 +199,8 @@ def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
         return "the memory saver owns the KV allocation"
     if inputs.prefill_only_disable_kv_cache:
         return "the KV cache is disabled for prefill-only serving"
+    if inputs.kv_cache_dtype == "fp8k_fp4v":
+        return "the asymmetric FP8 key / FP4 value pool allocates eagerly"
     if (
         inputs.mla_enabled
         and not inputs.enable_unified_memory
