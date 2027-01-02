@@ -123,11 +123,204 @@ class JointThresholdInDel(DllmAlgorithm):
         full_logits: torch.Tensor,
         states: List[Any],
     ) -> List[bool]:
-        batch_size = forward_batch.batch_size
+        # The model forward already persisted a committed block. Its update
+        # would find neither a mutable mask nor an editable token.
+        if self.fdfo and all(
+            s["finished"] or s["prompt_len"] == self.block_size for s in states
+        ):
+            for state in states:
+                if not state["finished"]:
+                    state["num_update_steps"] += 1
+                    state["post_edit_steps"] += 1
+                    state["finished"] = True
+            return [True] * len(states)
+        if (
+            forward_batch.batch_size > 1
+            and self.fdfo
+            and full_logits.is_cuda
+            and self.max_post_edit_steps > 0
+            and forward_batch.input_ids.dtype == torch.long
+            and sum(not s["finished"] for s in states) > 1
+        ):
+            return self._step_batched(forward_batch, full_logits, states)
+        return self._step_per_row(forward_batch, full_logits, states)
+
+    def _propose(self, ids, logits, prompt, orig, *, return_writes=False):
+        mask = ~prompt & (ids == self.mask_id)
+        original = mask & orig
+
+        # Consume each tile's logits before scanning the next one. Four
+        # LLaDA blocks occupy 76.75 MiB in FP32. At eight requests extra
+        # launches cost more than shrinking the tiles saves.
+        if ids.size(0) >= 16:
+            limit = 4 * self.block_size
+            cut = self.mask_id // 128 * 128  # Align the suffix to 128 columns.
+        else:
+            limit = 8 * self.block_size
+            cut = self.mask_id
+        tokens, scores = [], []
+        for chunk, exclude in zip(logits.split(limit), original.flatten().split(limit)):
+            tail = chunk[:, cut:].clone()
+            tail[:, self.mask_id - cut].masked_fill_(exclude, -torch.inf)
+            right, idx = tail.max(-1, keepdim=True)
+            if cut:
+                left, pos = chunk[:, :cut].max(-1, keepdim=True)
+                idx = torch.where(left >= right, pos, idx + cut)
+            del tail
+            tokens.append(idx)
+            # Masking only affects the winner. Keep the original denominator.
+            scores.append(F.softmax(chunk, dim=-1).gather(-1, idx))
+        x = (tokens[0] if len(tokens) == 1 else torch.cat(tokens)).view_as(ids)
+        p = (scores[0] if len(scores) == 1 else torch.cat(scores)).view_as(ids)
+
+        has_original = original.any(dim=1, keepdim=True)
+        k = (mask & ~orig).sum(dim=1, keepdim=True) + 1
+        high = mask & (p > self.threshold)
+        force = has_original & (high.sum(dim=1, keepdim=True) < k)
+
+        # Sorting supplies the cutoff, not the tie order of per-row topk(k).
+        confidence = p.masked_fill(~mask, -torch.inf)
+        ranked = confidence.sort(dim=1, descending=True).values
+        cutoff = ranked.gather(1, (k - 1).clamp_max(self.block_size - 1))
+        best = mask & (p >= cutoff)
+        tie = force & (best.sum(dim=1, keepdim=True) != k)
+        unmask = torch.where(has_original, torch.where(force, best, high), mask)
+        edit = ~mask & ~prompt & (ids != x) & (p > self.edit_threshold)
+        selected = torch.where(unmask | edit, x, -1)
+
+        retry = p.isnan().any(dim=1, keepdim=True)
+        exact_k = torch.where(tie & ~retry, k, 0)
+        rows = torch.cat(
+            (has_original, retry, exact_k, ids, selected, orig), dim=1
+        ).tolist()
+        ties = [(i, row[2]) for i, row in enumerate(rows) if row[2]]
+        if ties:
+            # Use the reference one-dimensional topk for ambiguous cutoffs. Only
+            # its small index lists need a second transfer, shared by all ties.
+            picks = torch.cat([confidence[i].topk(n).indices for i, n in ties]).tolist()
+            offset = 0
+            for i, n in ties:
+                keep = set(picks[offset : offset + n])
+                offset += n
+                row = rows[i]
+                for j in range(self.block_size):
+                    if row[3 + j] == self.mask_id and j not in keep:
+                        row[3 + self.block_size + j] = -1
+        if return_writes:
+            return rows, None if ties else selected
+        return rows
+
+    def _step_batched(self, forward_batch, full_logits, states):
+        size = self.block_size
+        ids = forward_batch.input_ids.view(len(states), size)
+        proposals, writes = self._propose(
+            ids=ids,
+            return_writes=True,
+            logits=full_logits[: ids.numel()],
+            prompt=torch.stack([s["prompt_index"] for s in states]),
+            orig=torch.stack([s["is_orig_mask"] for s in states]),
+        )
+        done = [False] * len(states)
+        retry_rows = []
+        updates = [row[3 : 3 + size] for row in proposals]
+        changed = False
+        moved_rows, markers = [], []
+        for i, (state, proposal) in enumerate(zip(states, proposals)):
+            if state["finished"]:
+                writes = None
+                done[i] = True
+                continue
+            has_original, retry = proposal[:2]
+            old = updates[i]
+            key = tuple(old)
+            post = state["post_edit_steps"] + (not has_original)
+            cleanup = (
+                post >= self.max_post_edit_steps
+                or state["num_update_steps"] >= self.max_regular_update_steps
+            )
+            selected = proposal[3 + size : 3 + 2 * size]
+            if cleanup:
+                # The final round fills every mask and scrubs special tokens.
+                # A literal prompt MASK conservatively takes the reference path.
+                retry = retry or any(
+                    token in (self.mask_id, self.delete_token_id, self.split_token_id)
+                    or (token < 0 and old[j] == self.mask_id)
+                    for j, token in enumerate(selected)
+                )
+            elif not retry and key in state["seen_input_keys"]:
+                # Removing other tokens cannot change an allowed argmax.
+                # If any changing winner is banned, retain the reference's
+                # lowest-confidence tie break and history update.
+                history = state["sampled_history"]
+                retry = any(
+                    token >= 0 and token != old[j] and token in history.get(j, ())
+                    for j, token in enumerate(selected)
+                )
+            if retry:
+                retry_rows.append(i)
+                continue
+
+            state["num_update_steps"] += 1
+            state["post_edit_steps"] = post
+            if max(selected) < 0:
+                state["finished"] = done[i] = True
+                continue
+
+            state["seen_input_keys"].add(key)
+            block = old.copy()
+            history = state["sampled_history"]
+            for pos, token in enumerate(selected):
+                if token >= 0:
+                    history.setdefault(pos, set()).add(token)
+                    block[pos] = token
+            if self.delete_token_id in selected or self.split_token_id in selected:
+                block, orig = self._apply_edit_operations(
+                    block, old, proposal[-size:], state["prompt_len"]
+                )
+                moved_rows.append(i)
+                markers.append(orig)
+            if cleanup:
+                state["finished"] = True
+                done[i] = block == old
+            updates[i] = block
+            changed = True
+
+        # All retries still hold their original input. Commit before replay so a
+        # partial update cannot overwrite a row that took the reference path.
+        if changed:
+            if writes is not None and not moved_rows and not retry_rows:
+                torch.where(writes >= 0, writes, ids, out=ids)
+            else:
+                values = torch.tensor(updates, dtype=ids.dtype, device="cpu")
+                ids.copy_(values, non_blocking=True)
+        if moved_rows:
+            flags = torch.tensor(markers, dtype=torch.bool, device="cpu").to(
+                device=ids.device, non_blocking=True
+            )
+            for i, flag in zip(moved_rows, flags):
+                states[i]["is_orig_mask"] = flag
+
+        if retry_rows:
+            results = self._step_per_row(
+                forward_batch, full_logits, states, rows=retry_rows
+            )
+            for i, result in zip(retry_rows, results):
+                done[i] = result
+        return done
+
+    def _step_per_row(
+        self,
+        forward_batch: ForwardBatch,
+        full_logits: torch.Tensor,
+        states: List[Any],
+        rows=None,
+    ) -> List[bool]:
         device = forward_batch.input_ids.device
         done: List[bool] = []
 
-        for i in range(batch_size):
+        if rows is None:
+            rows = range(forward_batch.batch_size)
+        for i in rows:
             state = states[i]
             if state["finished"]:
                 done.append(True)
