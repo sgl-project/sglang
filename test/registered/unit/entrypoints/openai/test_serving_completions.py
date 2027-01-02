@@ -149,6 +149,25 @@ class ServingCompletionTestCase(unittest.TestCase):
 
     # ---------- prompt-handling ----------
 
+    def test_plain_ids_can_skip_executor_without_bypassing_validation(self):
+        request = CompletionRequest(prompt=[1, 2, 3], cache_salt=["tenant"])
+        self.assertTrue(self.sc._can_convert_inline(request))
+        internal, _ = self.sc._convert_to_internal_request(request)
+        self.assertEqual(internal.input_ids, [1, 2, 3])
+        with self.assertRaisesRegex(ValueError, "single request"):
+            internal.normalize_batch_and_arguments()
+
+        for prompt in ("text", ["text"], [[1, 2], [3, 4]]):
+            self.assertFalse(
+                self.sc._can_convert_inline(CompletionRequest(prompt=prompt))
+            )
+        structured = CompletionRequest(
+            prompt=[1, 2], response_format={"type": "json_object"}
+        )
+        self.assertFalse(self.sc._can_convert_inline(structured))
+        self.template_manager.completion_template_name = "template"
+        self.assertFalse(self.sc._can_convert_inline(request))
+
     def test_cache_salt_and_extra_key_remain_distinct(self):
         req = CompletionRequest(
             model="x",
