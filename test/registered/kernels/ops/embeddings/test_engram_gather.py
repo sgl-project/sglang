@@ -128,5 +128,55 @@ def test_engram_gather_rows_per_program_bit_exact(
         _assert_bits_equal(gather(rows_per_program, ids), gather(1, ids))
 
 
+def test_batched_tp_lookup_reduces_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.srt.arg_groups.engram_config import EngramConfig
+    from sglang.srt.layers.engram import EngramEmbedding, batched_tp_engram_lookup
+    from sglang.test.test_utils import published_topology
+
+    config = EngramConfig.from_dict({"lookup": "all_reduce"})
+    packed, exps = _packed_table(64)
+    table = _reference(packed, exps)
+    ids = [
+        torch.tensor([[3, 39], [31, 32]], device="cuda"),
+        torch.tensor([[42], [12]], device="cuda"),
+    ]
+    with published_topology(tp_size=2, engram_config=config):
+        layers = []
+        for i in range(2):
+            embed = EngramEmbedding(
+                64, _DIM, i, (0, 32, 64), weight_dtype=torch.uint8
+            ).cuda()
+            embed.weight.copy_(packed[:32])
+            embed.scale.view(torch.uint8).copy_(exps[:32])
+            assert embed.uses_tp_all_reduce()
+            layers.append(SimpleNamespace(embed=embed))
+
+        # Rank zero owns [0, 32). The collective may return fresh storage.
+        flat = torch.cat([idx.flatten() for idx in ids])
+        expected = table[flat]
+        remote = flat[:, None] >= 32
+        reductions = []
+
+        def reduce_rows(self, local):
+            reductions.append(local.numel())
+            torch.testing.assert_close(
+                local.view_as(expected), expected.masked_fill(remote, 0), rtol=0, atol=0
+            )
+            return local + expected.masked_fill(~remote, 0).flatten()
+
+        monkeypatch.setattr(EngramEmbedding, "_reduce_owned_rows", reduce_rows)
+        output = batched_tp_engram_lookup(layers, ids)
+        assert len(output) == len(ids)
+        for actual, idx in zip(output, ids):
+            assert actual.is_contiguous()
+            torch.testing.assert_close(actual, table[idx], rtol=0, atol=0)
+
+        empty = batched_tp_engram_lookup(layers, [idx[:0] for idx in ids])
+        assert [t.shape for t in empty] == [(0, 2, _DIM), (0, 1, _DIM)]
+        assert reductions == [expected.numel()]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
