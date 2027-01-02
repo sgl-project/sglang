@@ -94,9 +94,7 @@ def _dense_channels_last(x: torch.Tensor) -> bool:
 
 def _bias_ok(x: torch.Tensor, bias: torch.Tensor) -> bool:
     return (
-        isinstance(bias, torch.Tensor)
-        and bias.is_cuda
-        and bias.device == x.device
+        bias.device == x.device
         and bias.numel() == x.shape[1]
         and (bias.dtype == x.dtype or bias.dtype == torch.float32)
     )
@@ -110,8 +108,7 @@ def can_use_conv_bias_epilogue(
     """True when ``x.add_(bias)`` (optionally ``+ residual``) can be replaced by
     the fused kernel with identical values and layout. Never raises."""
     return (
-        isinstance(x, torch.Tensor)
-        and x.is_cuda
+        x.is_cuda
         and not (
             torch.is_grad_enabled()
             and (x.requires_grad or (residual is not None and residual.requires_grad))
@@ -124,8 +121,7 @@ def can_use_conv_bias_epilogue(
         and (
             residual is None
             or (
-                isinstance(residual, torch.Tensor)
-                and residual.device == x.device
+                residual.device == x.device
                 and residual.dtype == x.dtype
                 and residual.shape == x.shape
                 and residual.stride() == x.stride()
@@ -143,14 +139,8 @@ def conv_bias_epilogue(
 ) -> torch.Tensor:
     """``x.dtype(x + bias)`` or ``x.dtype(x.dtype(x + bias) + residual)`` on a
     dense channels_last tensor, bit-exact vs aten. ``inplace=True`` writes the
-    result into ``x`` and returns it instead of allocating a new tensor. Raises
-    on unsupported input; guard with :func:`can_use_conv_bias_epilogue`."""
-    if not can_use_conv_bias_epilogue(x, bias, residual):
-        raise ValueError(
-            "unsupported input for conv_bias_epilogue: needs a CUDA dense "
-            f"channels_last bf16/fp16/fp32 4D/5D tensor with C > 1, got shape "
-            f"{tuple(x.shape)} strides {tuple(x.stride())} dtype {x.dtype}"
-        )
+    result into ``x`` and returns it instead of allocating a new tensor. Guard
+    with :func:`can_use_conv_bias_epilogue`."""
     # Same cast autocast applies to the bias before the conv call.
     bias = bias.reshape(-1).to(x.dtype).contiguous()
     return _channel_bias_epilogue(x, bias, residual, inplace=inplace)

@@ -20,6 +20,7 @@ from sglang.multimodal_gen.configs.models.vaes.base import (
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import QwenImageVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     ImagePipelineConfig,
+    hidden_states_only,
     maybe_unpad_latents,
     pack_latents_2x2,
     pad_text_embeddings_with_mask,
@@ -83,6 +84,7 @@ def qwen_image_postprocess_text(
     return conditioning.prompt_embeds
 
 
+@hidden_states_only
 def qwen_image_edit_postprocess_text(outputs, _text_inputs):
     return qwen_image_postprocess_text(outputs, _text_inputs, drop_idx=64)
 

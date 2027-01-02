@@ -3,6 +3,7 @@
 //
 //   node docs/scripts/gen_cookbook_model_index.mjs           # rewrite, exit 1 if it changed
 //   node docs/scripts/gen_cookbook_model_index.mjs --check   # report only
+//   node docs/scripts/gen_cookbook_model_index.mjs --refresh-recency   # update dates from git first
 //
 // The generate-cookbook-model-index pre-commit hook runs it; never edit the output by hand.
 //
@@ -18,13 +19,19 @@
 // includes recipes declaring either family; neither implies VQA or video input.
 //
 // Mintlify cannot read another page's frontmatter at runtime, hence a committed index.
+//
+// scripts/cookbook_recency.json holds the date of each page's last substantive change for the
+// Recently Updated provider order. It is committed because CI clones are shallow. A page
+// missing from it is newer than the file and sorts first.
 
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DOCS = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT = "src/snippets/cookbook/model-index.jsx";
+const RECENCY = "scripts/cookbook_recency.json";
 const COOKBOOK_TAB = "Cookbook";
 
 // The index stores each page's tags in this order, so cards list them in it; the browse
@@ -399,6 +406,49 @@ export const withTagRow = (source, row) => {
   return [frontmatter.trimEnd(), row, content].join(nl + nl);
 };
 
+const loadRecency = (docsDir) => {
+  const path = join(docsDir, RECENCY);
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+};
+
+// Last commit date per page from `git log -M --name-status` output, newest commit first. Commits
+// that touch many recipes are site-wide sweeps, so they only date a page that has nothing else.
+export const recencyFromLog = (log, maxPages = 10) => {
+  const substantive = {};
+  const added = {};
+  const currentPath = new Map();
+  for (const commit of log.split("\0").slice(1)) {
+    const [date, ...rows] = commit.trim().split("\n");
+    const changes = rows.map((row) => row.split("\t")).filter((change) => change.at(-1).endsWith(".mdx"));
+    for (const [status, ...paths] of changes) {
+      if (status === "D") continue;
+      const page = currentPath.get(paths.at(-1)) || paths.at(-1);
+      added[page] = date;
+      if (status !== "R100" && changes.length <= maxPages && !(page in substantive)) substantive[page] = date;
+    }
+    for (const [status, from, to] of changes) {
+      if (status.startsWith("R")) currentPath.set(from, currentPath.get(to) || to);
+    }
+  }
+  return { ...added, ...substantive };
+};
+
+const refreshRecency = (models) => {
+  const git = (...args) => execFileSync("git", args, { cwd: DOCS, encoding: "utf8", maxBuffer: 1 << 28 });
+  if (git("rev-parse", "--is-shallow-repository").trim() === "true") {
+    console.error("cookbook model index: --refresh-recency needs full history, run git fetch --unshallow");
+    process.exit(1);
+  }
+  const root = git("rev-parse", "--show-toplevel").trim();
+  const log = git("-C", root, "log", "-M", "--format=%x00%cs", "--name-status", "--", "docs/cookbook", "docs_new/cookbook");
+  const dates = recencyFromLog(log);
+  const pages = models.map((model) => model.href.slice(1)).sort();
+  const known = Object.fromEntries(
+    pages.filter((page) => dates[`docs/${page}.mdx`]).map((page) => [page, dates[`docs/${page}.mdx`]]),
+  );
+  writeFileSync(join(DOCS, RECENCY), `${JSON.stringify(known, null, 2)}\n`);
+};
+
 export const buildIndex = (docsDir = DOCS) => {
   const failures = [];
   const fail = (where, message) => failures.push(`${where}: ${message}`);
@@ -433,6 +483,7 @@ export const buildIndex = (docsDir = DOCS) => {
     return known.filter((tag) => value.includes(tag));
   };
 
+  const recency = loadRecency(docsDir);
   const models = [];
   const updates = new Map();
   for (const { page, section, vendor } of sidebar) {
@@ -467,6 +518,7 @@ export const buildIndex = (docsDir = DOCS) => {
       modalities: tagList(where, data, "modalities", true),
       use_cases: orderedUseCases,
       ...(orderedCapabilities.length ? { capabilities: orderedCapabilities } : {}),
+      ...(recency[page] ? { updated: recency[page] } : {}),
       description: typeof description === "string" ? description : "",
     };
     models.push(model);
@@ -572,9 +624,81 @@ export const buildIndex = (docsDir = DOCS) => {
   return { source, models, failures, updates };
 };
 
+const PROVIDER_EYEBROW_BEGIN = "/* BEGIN GENERATED: provider-eyebrows */";
+const PROVIDER_EYEBROW_END = "/* END GENERATED: provider-eyebrows */";
+const PROVIDER_MARKS_JS_BEGIN = "    /* BEGIN GENERATED: provider-mark-urls */";
+const PROVIDER_MARKS_JS_END = "    /* END GENERATED: provider-mark-urls */";
+
+const loadProviderMarks = (docsDir) => {
+  const marksPath = join(docsDir, "src/snippets/cookbook/provider-marks.jsx");
+  if (!existsSync(marksPath)) return null;
+  const marksSource = readFileSync(marksPath, "utf8");
+  return Function(`${marksSource.replace(/^export const/m, "const")}\nreturn providerMarks`)();
+};
+
+// Artwork per overview, in the default shelf order, so a warmed section fills from the top.
+const buildProviderMarkPreloadJs = (models, docsDir) => {
+  const marks = loadProviderMarks(docsDir);
+  if (!marks) return null;
+  const sections = {};
+  for (const section of ["autoregressive", "diffusion"]) {
+    const counts = new Map();
+    for (const { href, vendor } of models) {
+      if (href.startsWith(`/cookbook/${section}/`)) counts.set(vendor, (counts.get(vendor) || 0) + 1);
+    }
+    const artwork = new Map([...counts.keys()]
+      .filter((vendor) => Object.hasOwn(marks, vendor))
+      .sort((a, b) => counts.get(b) - counts.get(a) || a.localeCompare(b, "en"))
+      .map((vendor) => [marks[vendor].light, [marks[vendor].light, marks[vendor].dark].filter(Boolean)]));
+    sections[section] = [...artwork.values()];
+  }
+  return [
+    PROVIDER_MARKS_JS_BEGIN,
+    `    ${JSON.stringify(sections)}`,
+    PROVIDER_MARKS_JS_END,
+  ].join("\n");
+};
+
+const buildProviderEyebrowCss = (models, docsDir) => {
+  const marks = loadProviderMarks(docsDir);
+  if (!marks) return null;
+  const pathsByVendor = new Map();
+  for (const model of models) {
+    if (!model.vendor || !model.href) continue;
+    if (!Object.hasOwn(marks, model.vendor)) continue;
+    if (!pathsByVendor.has(model.vendor)) pathsByVendor.set(model.vendor, []);
+    pathsByVendor.get(model.vendor).push(model.href);
+  }
+  // Vendors with the same artwork, such as Wan and Tongyi-MAI, share one rule.
+  const rules = new Map();
+  for (const vendor of [...pathsByVendor.keys()].sort()) {
+    const mark = marks[vendor];
+    if (!rules.has(mark.light)) rules.set(mark.light, { mark, paths: [] });
+    rules.get(mark.light).paths.push(...pathsByVendor.get(vendor));
+  }
+  const lines = [
+    PROVIDER_EYEBROW_BEGIN,
+    "/* Generated by docs/scripts/gen_cookbook_model_index.mjs from provider-marks.jsx and docs.json. */",
+  ];
+  for (const { mark, paths } of rules.values()) {
+    const hrefs = [...new Set(paths)].sort();
+    const width = Math.min(16 * (mark.ratio || 1), 36).toFixed(1).replace(/\.0$/, "");
+    const sel = hrefs.map((h) => `[data-current-path="${h}"]`).join(", ");
+    lines.push(`html:is(${sel}) { --sg-eyebrow-c: ""; --sg-eyebrow-w: ${width}px; --sg-eyebrow-img: url(${mark.light}) }`);
+    if (mark.dark) {
+      lines.push(
+        `html:is(.dark, [data-theme="dark"]):is(${sel}) { --sg-eyebrow-img: url(${mark.dark}) }`,
+      );
+    }
+  }
+  lines.push(PROVIDER_EYEBROW_END);
+  return lines.join("\n");
+};
+
 // ------------------------------------------------------------------------- main
 const main = () => {
   const check = process.argv.includes("--check");
+  if (process.argv.includes("--refresh-recency")) refreshRecency(buildIndex().models);
   const { source, models, failures, updates } = buildIndex();
   if (failures.length) {
     console.error(`cookbook model index: FAIL (${failures.length})`);
@@ -583,6 +707,30 @@ const main = () => {
   }
   const output = join(DOCS, OUTPUT);
   if (!existsSync(output) || readFileSync(output, "utf8") !== source) updates.set(OUTPUT, source);
+  const customCssPath = join(DOCS, "custom.css");
+  const eyebrowCss = buildProviderEyebrowCss(models, DOCS);
+  if (eyebrowCss && existsSync(customCssPath)) {
+    const cssText = readFileSync(customCssPath, "utf8");
+    const beginIdx = cssText.indexOf(PROVIDER_EYEBROW_BEGIN);
+    const endIdx = cssText.indexOf(PROVIDER_EYEBROW_END);
+    if (beginIdx !== -1 && endIdx !== -1 && endIdx > beginIdx) {
+      const nextCss =
+        cssText.slice(0, beginIdx) + eyebrowCss + cssText.slice(endIdx + PROVIDER_EYEBROW_END.length);
+      if (nextCss !== cssText) updates.set("custom.css", nextCss);
+    }
+  }
+  const customJsPath = join(DOCS, "custom.js");
+  const marksJs = buildProviderMarkPreloadJs(models, DOCS);
+  if (marksJs && existsSync(customJsPath)) {
+    const jsText = readFileSync(customJsPath, "utf8");
+    const beginIdx = jsText.indexOf(PROVIDER_MARKS_JS_BEGIN);
+    const endIdx = jsText.indexOf(PROVIDER_MARKS_JS_END);
+    if (beginIdx !== -1 && endIdx !== -1 && endIdx > beginIdx) {
+      const nextJs =
+        jsText.slice(0, beginIdx) + marksJs + jsText.slice(endIdx + PROVIDER_MARKS_JS_END.length);
+      if (nextJs !== jsText) updates.set("custom.js", nextJs);
+    }
+  }
   if (!updates.size) {
     console.log(`cookbook model index: ${models.length} model pages, up to date`);
     return;

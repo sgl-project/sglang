@@ -62,6 +62,8 @@ class HiCacheStorageConfig:
     kv_sharded_store: bool = False
     # Page-interleaved storage elects writers according to page placement.
     storage_writer_override: Optional[bool] = None
+    # Logical dtype, even when several FP8 formats share a uint8 host buffer.
+    kv_cache_dtype: Optional[torch.dtype] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -442,6 +444,9 @@ class HiCacheStorage(ABC):
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
     requires_rank_local_backup = False
+    # Optional per-backup handler for TP writers. Its submit() returns how many
+    # tokens this batch adds to the contiguous prefix, even after a local miss.
+    begin_shared_backup = None
     # Where HiCache does elect one writer, the backend keys MHA draft and
     # draft-SWA pools by rank, so every rank backs them up (see
     # HybridCacheController.should_backup).
@@ -497,6 +502,22 @@ class HiCacheStorage(ABC):
         if not hasattr(self, "registered_pools"):
             self.registered_pools = {}
         self.registered_pools[host_pool_name] = host_pool
+
+    def register_unified_sidecar(
+        self,
+        pool_name: str,
+        suffixes: List[str],
+        chunk_spans: List[tuple[int, int]],
+    ) -> None:
+        """Name a hybrid sidecar pool's objects under the unified key scheme.
+
+        ``suffixes`` and ``chunk_spans`` pair like ``unified_suffixes`` and
+        ``unified_chunk_spans``; called before the pool's v2 registration.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support hybrid sidecar pools under "
+            "the unified key scheme."
+        )
 
     def on_host_pools_registered(self) -> None:
         """The initial host-pool registration burst is over: the anchor pool
@@ -776,6 +797,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         return self._backend.consumes_kv_hints()
 
     @property
+    def begin_shared_backup(self):
+        return self._backend.begin_shared_backup
+
+    @property
     def requires_rank_local_backup(self) -> bool:
         return self._backend.requires_rank_local_backup
 
@@ -810,8 +835,16 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         self._backend.register_mem_host_pool_v2(host_pool, host_pool_name)
 
-    def on_host_pools_registered(self) -> None:
-        self._backend.on_host_pools_registered()
+    def register_unified_sidecar(
+        self,
+        pool_name: str,
+        suffixes: List[str],
+        chunk_spans: List[tuple[int, int]],
+    ) -> None:
+        self._backend.register_unified_sidecar(pool_name, suffixes, chunk_spans)
+
+    def on_host_pools_registered(self, **kwargs) -> None:
+        self._backend.on_host_pools_registered(**kwargs)
 
     def batch_exists_v2(
         self,
@@ -1256,12 +1289,27 @@ class HiCacheFile(HiCacheStorage):
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
         try:
             expected = target_location.numel() * target_location.element_size()
+            read_tensor = (
+                target_location
+                if target_location.is_contiguous()
+                else torch.empty_like(
+                    target_location, memory_format=torch.contiguous_format
+                )
+            )
             with open(tensor_path, "rb", buffering=0) as f:
                 if os.fstat(f.fileno()).st_size != expected:
                     raise IOError(f"Incorrect object size for {suffixed}")
-                buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
-                if f.readinto(buf) != expected:
-                    raise IOError(f"Short read for {suffixed}")
+                buf = memoryview(
+                    read_tensor.reshape(-1).view(torch.uint8).numpy()
+                ).cast("B")
+                total_read = 0
+                while total_read < expected:
+                    n = f.readinto(buf[total_read:])
+                    if not n:
+                        raise IOError(f"Short read for {suffixed}")
+                    total_read += n
+            if read_tensor is not target_location:
+                target_location.copy_(read_tensor)
             self._evictor.touch(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
