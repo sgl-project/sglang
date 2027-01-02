@@ -13,7 +13,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -131,7 +131,10 @@ class _FakeKVPool:
         return self.kv
 
 
-@unittest.skipUnless(_RUNNABLE, "requires HIP with AITER")
+@unittest.skipUnless(
+    _RUNNABLE and not is_gfx1250_supported(),
+    "requires HIP with AITER's paged_attention_ragged, which gfx1250 lacks",
+)
 class TestDecodePartitionBucketMetadata(CustomTestCase):
     """Eager and capture metadata, then the real kernel through forward_decode."""
 

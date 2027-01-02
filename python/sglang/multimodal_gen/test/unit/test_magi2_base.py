@@ -3550,3 +3550,1205 @@ def test_magi2_ipc_first_conversion_restores_live_weight_snapshot(
     ok2, msg2 = _ipc_split_lora(updater, 1, lora_a * 2.0, lora_b)
     assert ok2, msg2
     assert weight_snapshot(model) is None
+
+
+def _write_magi2_index(
+    directory, weight_key: str, shard_name: str = "model-0.safetensors"
+):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / shard_name).write_bytes(b"")
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {weight_key: shard_name}}), encoding="utf-8"
+    )
+
+
+def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(tmp_path):
+    """Official HF repos and all three local layouts must resolve to Magi2BasePipeline."""
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+    from sglang.multimodal_gen.registry import (
+        get_model_info,
+        get_non_diffusers_pipeline_name,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    get_model_info.cache_clear()
+    for repo_id in (
+        "sand-ai/MAGI-2",
+        "RadixArk/MAGI-2-INT4",
+        "mesmertech/MAGI-2-NVFP4",
+    ):
+        assert get_non_diffusers_pipeline_name(repo_id) == "Magi2BasePipeline"
+        info = get_model_info(repo_id)
+        assert info is not None
+        assert info.pipeline_cls.pipeline_name == "Magi2BasePipeline"
+        assert info.pipeline_config_cls is Magi2BasePipelineConfig
+        assert info.sampling_param_cls is Magi2BaseSamplingParams
+
+    assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+    # All three local layouts (assembled, INT4 snapshot even with -gptq dir name, flat NVFP4).
+    assembled = tmp_path / "assembled"
+    _write_magi2_index(assembled / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    int4_root = tmp_path / "magi2-gptq"
+    _write_magi2_index(
+        int4_root / "v1" / "MAGI-2-int4" / "base",
+        "block.layers.2.mlp.moe_mlp.experts.w13_q",
+    )
+    flat_nvfp4 = tmp_path / "flat-nvfp4"
+    _write_magi2_index(flat_nvfp4, "block.layers.2.mlp.moe_mlp.W_gate_up.comfy_quant")
+    non_magi2 = tmp_path / "other-model"
+    _write_magi2_index(non_magi2, "model.layers.0.mlp.gate_proj.weight")
+    preview_like = tmp_path / "preview-like"
+    _write_magi2_index(preview_like / "base", "block.layers.2.mlp.moe_mlp.W_gate")
+
+    for layout in (assembled, int4_root, flat_nvfp4):
+        assert get_non_diffusers_pipeline_name(str(layout)) == "Magi2BasePipeline"
+        info = get_model_info(str(layout))
+        assert info is not None and info.pipeline_config_cls is Magi2BasePipelineConfig
+    assert get_non_diffusers_pipeline_name(str(non_magi2)) is None
+    assert get_non_diffusers_pipeline_name(str(preview_like)) is None
+
+    # CLI ServerArgs construction must work directly on all three official HF repo IDs.
+    with (
+        mock_cuda_platform(memory_gb=80),
+        patch.object(
+            current_platform, "get_device_name", return_value="NVIDIA H100 80GB HBM3"
+        ),
+        patch.object(current_platform, "device_shares_host_memory", return_value=False),
+    ):
+        for repo_id in (
+            "sand-ai/MAGI-2",
+            "RadixArk/MAGI-2-INT4",
+            "mesmertech/MAGI-2-NVFP4",
+        ):
+            args = prepare_server_args(["--model-path", repo_id])
+            assert isinstance(args.pipeline_config, Magi2BasePipelineConfig)
+            assert args.model_path == repo_id
+
+
+def test_magi2_base_root_download_and_component_resolution_priority(
+    tmp_path, monkeypatch
+):
+    """Direct HF downloads narrow patterns; overrides beat local subdirs which beat HF companions."""
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    calls: list[tuple[str, list[str] | None, str | None]] = []
+
+    def fake_download(repo_id, revision=None, allow_patterns=None, **_kwargs):
+        calls.append((repo_id, allow_patterns, revision))
+        snap = tmp_path / "hf_cache" / repo_id.replace("/", "--")
+        snap.mkdir(parents=True, exist_ok=True)
+        if repo_id == "RadixArk/MAGI-2-INT4":
+            _write_magi2_index(
+                snap / "v1" / "MAGI-2-int4" / "base",
+                "block.layers.2.mlp.moe_mlp.experts.w13_q",
+            )
+        elif repo_id in ("sand-ai/MAGI-2", "mesmertech/MAGI-2-NVFP4"):
+            _write_magi2_index(snap, "block.layers.2.mlp.moe_mlp.W_gate_up")
+        elif repo_id == "Qwen/Qwen3.5-27B":
+            _write_magi2_index(snap, "language_model.layers.0.mlp.gate_proj.weight")
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+        elif repo_id == "sand-ai/MAGI-2-TurboVAED":
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+            (snap / "model.safetensors").write_bytes(b"")
+        elif repo_id == "custom-org/interrupted-magi2":
+            if allow_patterns == ["model-missing.safetensors"]:
+                (snap / "model-missing.safetensors").write_bytes(b"")
+            else:
+                (snap / "model.safetensors.index.json").write_text(
+                    json.dumps(
+                        {
+                            "weight_map": {
+                                "block.layers.2.mlp.moe_mlp.W_gate_up": "model-missing.safetensors"
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        return str(snap)
+
+    monkeypatch.setattr(hub_utils, "maybe_download_model", fake_download)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+
+    # Local existing path never hits the network.
+    local_root = tmp_path / "local_assembled"
+    _write_magi2_index(local_root / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    for subdir in ("text_encoder", "vae", "turbo_vae", "ear_vae"):
+        (local_root / subdir).mkdir()
+    assert ckpt.download_magi2_base_root(str(local_root)) == str(local_root)
+    assert calls == []
+
+    # Remote repo root allow_patterns skip samples/examples and require index files.
+    int4_snap = ckpt.download_magi2_base_root("RadixArk/MAGI-2-INT4", revision="rev1")
+    assert calls[-1][0] == "RadixArk/MAGI-2-INT4"
+    assert calls[-1][2] == "rev1"
+    assert "v1/MAGI-2-int4/base/*" in calls[-1][1]
+    assert "v1/MAGI-2-int4/base/model.safetensors.index.json" in calls[-1][1]
+    assert not any("samples" in p for p in calls[-1][1])
+
+    ckpt.download_magi2_base_root("mesmertech/MAGI-2-NVFP4")
+    assert calls[-1][0] == "mesmertech/MAGI-2-NVFP4"
+    assert "SHA256SUMS" in calls[-1][1]
+    assert "model.safetensors.index.json" in calls[-1][1]
+    assert not any("examples" in p for p in calls[-1][1])
+
+    ckpt.download_magi2_base_root("sand-ai/MAGI-2")
+    assert calls[-1][0] == "sand-ai/MAGI-2"
+    assert "model.safetensors.index.json" in calls[-1][1]
+
+    # Interrupted snapshot with a missing indexed shard fetches only the missing shard.
+    calls.clear()
+    interrupted = ckpt.download_magi2_base_root("custom-org/interrupted-magi2")
+    assert [c[:2] for c in calls] == [
+        ("custom-org/interrupted-magi2", None),
+        ("custom-org/interrupted-magi2", ["model-missing.safetensors"]),
+    ]
+    assert (
+        tmp_path
+        / "hf_cache"
+        / "custom-org--interrupted-magi2"
+        / "model-missing.safetensors"
+    ).is_file()
+    assert interrupted.endswith("custom-org--interrupted-magi2")
+
+    # Priority 2: local assembled subdirs win over companion HF downloads (zero network).
+    calls.clear()
+    base_args = prepare_server_args(["--model-path", str(local_root)])
+    for module_name, expected in (
+        ("transformer", local_root / "base"),
+        ("text_encoder", local_root / "text_encoder"),
+        ("tokenizer", local_root / "text_encoder"),
+        ("vae", local_root / "vae"),
+        ("turbo_vae", local_root / "turbo_vae"),
+        ("audio_vae", local_root / "ear_vae"),
+    ):
+        assert ckpt.resolve_magi2_base_component_path(
+            str(local_root), base_args, module_name
+        ) == str(expected)
+    assert calls == []
+
+    # Priority 3: HF snapshot without companion subdirs downloads narrow official companion repos.
+    int4_args = prepare_server_args(["--model-path", "RadixArk/MAGI-2-INT4"])
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "transformer"
+    ) == str(
+        tmp_path / "hf_cache" / "RadixArk--MAGI-2-INT4" / "v1" / "MAGI-2-int4" / "base"
+    )
+    assert calls == []
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "text_encoder"
+    ).endswith("Qwen--Qwen3.5-27B")
+    assert calls[-1][0] == "Qwen/Qwen3.5-27B"
+    assert "model.safetensors.index.json" in calls[-1][1]
+    assert "config.json" in calls[-1][1]
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "tokenizer"
+    ).endswith("Qwen--Qwen3.5-27B")
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "turbo_vae"
+    ).endswith("sand-ai--MAGI-2-TurboVAED")
+    assert calls[-1][:2] == (
+        "sand-ai/MAGI-2-TurboVAED",
+        ["config.json", "model.safetensors"],
+    )
+    assert ckpt.resolve_magi2_base_component_path(int4_snap, int4_args, "vae").endswith(
+        "Wan-AI--Wan2.2-TI2V-5B"
+    )
+    assert calls[-1][:2] == ("Wan-AI/Wan2.2-TI2V-5B", ["Wan2.2_VAE.pth"])
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "audio_vae"
+    ).endswith("earlab--EAR_VAE")
+    assert calls[-1][:2] == ("earlab/EAR_VAE", ["pretrained_weight/ear_vae_44k.pyt"])
+
+    # Priority 1: --component-paths overrides beat local subdirs; tokenizer inherits text_encoder.
+    calls.clear()
+    custom_te = tmp_path / "custom_qwen"
+    custom_te.mkdir()
+    custom_tok = tmp_path / "custom_tok"
+    custom_tok.mkdir()
+    override_args = prepare_server_args(
+        [
+            "--model-path",
+            str(local_root),
+            "--component-paths.text_encoder",
+            str(custom_te),
+        ]
+    )
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), override_args, "text_encoder"
+    ) == str(custom_te)
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), override_args, "tokenizer"
+    ) == str(custom_te)
+    assert calls == []
+
+    explicit_tok_args = prepare_server_args(
+        [
+            "--model-path",
+            str(local_root),
+            "--component-paths.text_encoder",
+            str(custom_te),
+            "--component-paths.tokenizer",
+            str(custom_tok),
+        ]
+    )
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), explicit_tok_args, "tokenizer"
+    ) == str(custom_tok)
+
+
+def test_magi2_base_modelslim_root_skip_and_wan_loader_overrides(tmp_path, monkeypatch):
+    """Transformer overrides skip root downloads and preserve ModelSlim roots; Wan .pth & decoder-only local paths load cleanly."""
+    from torch import nn
+
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.component_loaders import (
+        magi2_base_vae as vae_mod,
+    )
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.pipelines.magi2_base import Magi2BasePipeline
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    hub_calls: list[str] = []
+    monkeypatch.setattr(
+        hub_utils,
+        "maybe_download_model",
+        lambda repo_id, **_kw: hub_calls.append(repo_id) or str(tmp_path),
+    )
+    monkeypatch.setattr(
+        vae_mod.Magi2BaseWanLoader,
+        "target_device",
+        staticmethod(lambda _cpu: torch.device("cpu")),
+    )
+
+    # 1. Explicit --component-paths.transformer skips unused root repo download and keeps
+    # root-level ModelSlim quant_description.json intact for load_magi2_base_dit.
+    modelslim_root = tmp_path / "modelslim_export"
+    _write_magi2_index(modelslim_root / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    (modelslim_root / "quant_description.json").write_text("{}", encoding="utf-8")
+    with mock_cuda_platform(memory_gb=80):
+        tx_override_args = prepare_server_args(
+            [
+                "--model-path",
+                "RadixArk/MAGI-2-INT4",
+                "--component-paths.transformer",
+                str(modelslim_root),
+            ]
+        )
+        pipe = Magi2BasePipeline(
+            "RadixArk/MAGI-2-INT4",
+            tx_override_args,
+            loaded_modules={
+                k: nn.Identity() for k in Magi2BasePipeline.component_loaders
+            },
+        )
+        modelslim_direct_args = prepare_server_args(
+            ["--model-path", str(modelslim_root)]
+        )
+    assert pipe.model_path == "RadixArk/MAGI-2-INT4"
+    assert hub_calls == []
+    assert ckpt.resolve_magi2_base_component_path(
+        pipe.model_path, tx_override_args, "transformer"
+    ) == str(modelslim_root)
+    assert ckpt.resolve_magi2_base_component_path(
+        str(modelslim_root), modelslim_direct_args, "transformer"
+    ) == str(modelslim_root)
+    assert ckpt.resolve_magi2_base_transformer_dir(modelslim_root) == (
+        modelslim_root / "base"
+    )
+
+    # 2. Decoder-only assembled local checkpoint (no vae/) stays offline and returns _MissingWanEncoder.
+    decoder_only = tmp_path / "decoder_only_local"
+    _write_magi2_index(decoder_only / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    for subdir in ("text_encoder", "turbo_vae", "ear_vae"):
+        (decoder_only / subdir).mkdir()
+    with mock_cuda_platform(memory_gb=80):
+        decoder_only_args = prepare_server_args(["--model-path", str(decoder_only)])
+        resolved_missing_vae = ckpt.resolve_magi2_base_component_path(
+            str(decoder_only), decoder_only_args, "vae"
+        )
+        missing_vae, _ = vae_mod.Magi2BaseWanLoader().load(
+            resolved_missing_vae, decoder_only_args, "vae", "diffusers"
+        )
+    assert resolved_missing_vae == str(decoder_only / "vae")
+    assert hub_calls == []
+    assert isinstance(missing_vae, vae_mod._MissingWanEncoder)
+
+    # 3. Direct --component-paths.vae *.pth loads end-to-end through Magi2BaseWanLoader.load().
+    class _TinyWanEncoder(nn.Module):
+        def __init__(self, _config):
+            super().__init__()
+            self.quant_conv = nn.Linear(2, 2, bias=False)
+
+    custom_vae_file = tmp_path / "custom_wan.pth"
+    expected_weight = torch.full((2, 2), 3.0, dtype=torch.float32)
+    torch.save(
+        {"conv1.weight": expected_weight, "decoder.ignored": torch.zeros(1)},
+        custom_vae_file,
+    )
+    with (
+        mock_cuda_platform(memory_gb=80),
+        patch.object(vae_mod, "Magi2WanEncoder", _TinyWanEncoder),
+        patch.object(
+            vae_mod.Magi2BaseWanLoader, "_post_load_optimize", lambda *_: None
+        ),
+    ):
+        pth_args = prepare_server_args(
+            [
+                "--model-path",
+                str(decoder_only),
+                "--component-paths.vae",
+                str(custom_vae_file),
+            ]
+        )
+        resolved_vae_file = ckpt.resolve_magi2_base_component_path(
+            str(decoder_only), pth_args, "vae"
+        )
+        loaded_vae, _ = vae_mod.Magi2BaseWanLoader().load(
+            resolved_vae_file, pth_args, "vae", "diffusers"
+        )
+    assert resolved_vae_file == str(custom_vae_file)
+    assert hub_calls == []
+    assert isinstance(loaded_vae, _TinyWanEncoder)
+    assert torch.equal(loaded_vae.quant_conv.weight.cpu(), expected_weight)
+
+    # 4. Nonexistent explicit .pth override raises FileNotFoundError instead of _MissingWanEncoder.
+    missing_pth = tmp_path / "does_not_exist.pth"
+    with mock_cuda_platform(memory_gb=80):
+        bad_override_args = prepare_server_args(
+            [
+                "--model-path",
+                str(decoder_only),
+                "--component-paths.vae",
+                str(missing_pth),
+            ]
+        )
+        resolved_bad_vae = ckpt.resolve_magi2_base_component_path(
+            str(decoder_only), bad_override_args, "vae"
+        )
+        with pytest.raises(FileNotFoundError, match="does_not_exist.pth"):
+            vae_mod.Magi2BaseWanLoader().load(
+                resolved_bad_vae, bad_override_args, "vae", "diffusers"
+            )
+    assert hub_calls == []
+
+
+def test_magi2_base_hub_cache_completeness_and_remote_subfolder_repair(
+    tmp_path, monkeypatch
+):
+    """Real Hub cache checks must reject metadata-only companions and repair partial dense subfolders."""
+    from pathlib import Path
+
+    from huggingface_hub.utils import filter_repo_objects
+
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+
+    remote_repos: dict[str, dict[str, bytes]] = {
+        "Qwen/Qwen3.5-27B": {
+            "config.json": b"{}",
+            "tokenizer.json": b"{}",
+            "tokenizer_config.json": b"{}",
+            "preprocessor_config.json": b"{}",
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "language_model.layers.0.mlp.gate_proj.weight": "model-00001.safetensors",
+                        "language_model.layers.1.mlp.gate_proj.weight": "model-00002.safetensors",
+                    }
+                }
+            ).encode("utf-8"),
+            "model-00001.safetensors": b"q1",
+            "model-00002.safetensors": b"q2",
+        },
+        "sand-ai/MAGI-2-TurboVAED": {
+            "config.json": b"{}",
+            "model.safetensors": b"turbo",
+        },
+        "RadixArk/MAGI-2-INT4": {
+            "samples/demo.mp4": b"demo",
+            "v1/MAGI-2-int4/base/model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "block.layers.2.mlp.moe_mlp.experts.w13_q": "model-00001.safetensors",
+                        "block.layers.3.mlp.moe_mlp.experts.w13_q": "model-00002.safetensors",
+                    }
+                }
+            ).encode("utf-8"),
+            "v1/MAGI-2-int4/base/model-00001.safetensors": b"d1",
+            "v1/MAGI-2-int4/base/model-00002.safetensors": b"d2",
+        },
+    }
+    # Simulate an interrupted first online download omitting shard 2 for Qwen and INT4 dense.
+    drop_on_first_online = {
+        "Qwen/Qwen3.5-27B": {"model-00002.safetensors"},
+        "RadixArk/MAGI-2-INT4": {"v1/MAGI-2-int4/base/model-00002.safetensors"},
+    }
+    online_seen: set[str] = set()
+    snapshot_calls: list[tuple[str, bool, list[str] | None, str | None]] = []
+
+    def snap_root(repo_id: str) -> Path:
+        return tmp_path / "hub" / repo_id.replace("/", "--") / "snapshots" / "rev0"
+
+    # Pre-seed partial caches:
+    # 1. Qwen has only processor/config metadata (no weight index or shards).
+    qwen_snap = snap_root("Qwen/Qwen3.5-27B")
+    qwen_snap.mkdir(parents=True)
+    for meta_file in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "preprocessor_config.json",
+    ):
+        (qwen_snap / meta_file).write_bytes(b"{}")
+
+    # 2. TurboVAED has only config.json (interrupted before model.safetensors).
+    turbo_snap = snap_root("sand-ai/MAGI-2-TurboVAED")
+    turbo_snap.mkdir(parents=True)
+    (turbo_snap / "config.json").write_bytes(b"{}")
+
+    # 3. RadixArk/MAGI-2-INT4 cache has only samples/demo.mp4 (missing dense subfolder).
+    int4_snap = snap_root("RadixArk/MAGI-2-INT4")
+    (int4_snap / "samples").mkdir(parents=True)
+    (int4_snap / "samples" / "demo.mp4").write_bytes(b"demo")
+
+    def fake_snapshot_download(
+        repo_id,
+        *,
+        allow_patterns=None,
+        local_files_only=False,
+        revision=None,
+        **_kwargs,
+    ):
+        snapshot_calls.append((repo_id, local_files_only, allow_patterns, revision))
+        dest = snap_root(repo_id)
+        if local_files_only:
+            return str(dest)
+        repo_files = remote_repos[repo_id]
+        matched = list(
+            filter_repo_objects(repo_files.keys(), allow_patterns=allow_patterns)
+        )
+        skipped = (
+            drop_on_first_online.get(repo_id, set())
+            if repo_id not in online_seen
+            else set()
+        )
+        online_seen.add(repo_id)
+        for rel in matched:
+            if rel in skipped:
+                continue
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(repo_files[rel])
+        return str(dest)
+
+    monkeypatch.setattr(hub_utils, "snapshot_download", fake_snapshot_download)
+
+    args = prepare_server_args(["--model-path", "RadixArk/MAGI-2-INT4"])
+
+    # Metadata-only Qwen cache is rejected, weights downloaded, and missing shard 2 repaired.
+    qwen_dir = Path(
+        ckpt.resolve_magi2_base_component_path(str(int4_snap), args, "text_encoder")
+    )
+    assert (qwen_dir / "model.safetensors.index.json").is_file()
+    assert (qwen_dir / "model-00001.safetensors").is_file()
+    assert (qwen_dir / "model-00002.safetensors").is_file()
+    assert any(
+        repo == "Qwen/Qwen3.5-27B"
+        and not local_only
+        and pats == ["model-00002.safetensors"]
+        and rev == "rev0"
+        for repo, local_only, pats, rev in snapshot_calls
+    )
+
+    # Config-only TurboVAED cache is rejected and model.safetensors downloaded.
+    turbo_dir = Path(
+        ckpt.resolve_magi2_base_component_path(str(int4_snap), args, "turbo_vae")
+    )
+    assert (turbo_dir / "config.json").is_file()
+    assert (turbo_dir / "model.safetensors").is_file()
+    assert any(
+        repo == "sand-ai/MAGI-2-TurboVAED" and not local_only
+        for repo, local_only, _, _ in snapshot_calls
+    )
+
+    # Remote dense subfolder rejects partial RadixArk cache, fetches subfolder, and repairs shard 2.
+    dense_dir = Path(
+        ckpt.resolve_magi2_base_dense_dir("RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base")
+    )
+    assert dense_dir == int4_snap / "v1" / "MAGI-2-int4" / "base"
+    assert (dense_dir / "model.safetensors.index.json").is_file()
+    assert (dense_dir / "model-00001.safetensors").is_file()
+    assert (dense_dir / "model-00002.safetensors").is_file()
+    assert any(
+        repo == "RadixArk/MAGI-2-INT4"
+        and not local_only
+        and pats == ["v1/MAGI-2-int4/base/model-00002.safetensors"]
+        and rev == "rev0"
+        for repo, local_only, pats, rev in snapshot_calls
+    )
+
+
+def test_magi2_base_audio_stats_vae_files_and_dense_dir_resolution(
+    tmp_path, monkeypatch
+):
+    """audio_latent_stats, direct VAE weight files, and local dense_dir must resolve across all layouts."""
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    downloads: list[tuple[str, list[str] | None]] = []
+
+    def fake_download(repo_id, revision=None, allow_patterns=None, **_kwargs):
+        del revision
+        downloads.append((repo_id, allow_patterns))
+        snap = tmp_path / "dl" / repo_id.replace("/", "--")
+        snap.mkdir(parents=True, exist_ok=True)
+        if allow_patterns == ["audio_latent_stats.safetensors"]:
+            (snap / "audio_latent_stats.safetensors").write_bytes(b"stats")
+        return str(snap)
+
+    monkeypatch.setattr(hub_utils, "maybe_download_model", fake_download)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+
+    # Classic assembled dir: <root>/ear_vae + <root>/base/audio_latent_stats.safetensors.
+    assembled = tmp_path / "assembled"
+    _write_magi2_index(assembled / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    classic_stats = assembled / "base" / "audio_latent_stats.safetensors"
+    classic_stats.write_bytes(b"classic")
+    ear_classic = assembled / "ear_vae"
+    (ear_classic / "pretrained_weight").mkdir(parents=True)
+    ear_file = ear_classic / "pretrained_weight" / "ear_vae_44k.pyt"
+    ear_file.write_bytes(b"ear")
+    assert ckpt.resolve_magi2_base_audio_stats_path(ear_classic) == classic_stats
+    assert ckpt.resolve_magi2_base_audio_stats_path(ear_file) == classic_stats
+    assert ckpt.resolve_magi2_base_ear_vae_file(ear_classic) == ear_file
+    assert ckpt.resolve_magi2_base_ear_vae_file(ear_file) == ear_file
+    assert (
+        ckpt.resolve_magi2_base_ear_vae_file(ear_classic / "pretrained_weight")
+        == ear_file
+    )
+    assert downloads == []
+
+    # Separate audio_vae dir + flat transformer root (e.g. sand-ai/MAGI-2 or mesmertech/MAGI-2-NVFP4).
+    separate_ear = tmp_path / "standalone_ear"
+    separate_ear.mkdir()
+    flat_root = tmp_path / "flat_nvfp4"
+    _write_magi2_index(flat_root, "block.layers.2.mlp.moe_mlp.W_gate_up.comfy_quant")
+    flat_stats = flat_root / "audio_latent_stats.safetensors"
+    flat_stats.write_bytes(b"flat")
+    flat_args = prepare_server_args(
+        [
+            "--model-path",
+            str(flat_root),
+            "--component-paths.audio_vae",
+            str(separate_ear),
+        ]
+    )
+    assert (
+        ckpt.resolve_magi2_base_audio_stats_path(separate_ear, server_args=flat_args)
+        == flat_stats
+    )
+    assert downloads == []
+
+    # Cached remote HF repo (e.g. mesmertech/MAGI-2-NVFP4) finds its own stats without hitting sand-ai/MAGI-2.
+    cached_nvfp4_stats = tmp_path / "cached_nvfp4_audio_stats.safetensors"
+    cached_nvfp4_stats.write_bytes(b"nvfp4")
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache",
+        lambda repo_id, filename, revision=None: (
+            str(cached_nvfp4_stats)
+            if repo_id == "mesmertech/MAGI-2-NVFP4"
+            and filename == "audio_latent_stats.safetensors"
+            else None
+        ),
+    )
+    remote_nvfp4_args = prepare_server_args(["--model-path", "mesmertech/MAGI-2-NVFP4"])
+    assert (
+        ckpt.resolve_magi2_base_audio_stats_path(
+            separate_ear, server_args=remote_nvfp4_args
+        )
+        == cached_nvfp4_stats
+    )
+    assert downloads == []
+
+    # Colocated stats inside ear_vae dir wins over HF fallback when transformer omits stats.
+    int4_root = tmp_path / "int4_local"
+    _write_magi2_index(
+        int4_root / "v1" / "MAGI-2-int4" / "base",
+        "block.layers.2.mlp.moe_mlp.experts.w13_q",
+    )
+    int4_args = prepare_server_args(["--model-path", str(int4_root)])
+    colocated_ear = tmp_path / "colocated_ear"
+    colocated_ear.mkdir()
+    colocated_stats = colocated_ear / "audio_latent_stats.safetensors"
+    colocated_stats.write_bytes(b"colocated")
+    assert (
+        ckpt.resolve_magi2_base_audio_stats_path(colocated_ear, server_args=int4_args)
+        == colocated_stats
+    )
+    assert downloads == []
+
+    # INT4 without stats anywhere downloads ONLY audio_latent_stats.safetensors from sand-ai/MAGI-2.
+    empty_ear = tmp_path / "empty_ear"
+    empty_ear.mkdir()
+    fallback_stats = ckpt.resolve_magi2_base_audio_stats_path(
+        empty_ear, server_args=int4_args
+    )
+    assert fallback_stats.is_file()
+    assert fallback_stats.name == "audio_latent_stats.safetensors"
+    assert downloads == [("sand-ai/MAGI-2", ["audio_latent_stats.safetensors"])]
+
+    # Local dense_dir resolution handles nested INT4 root directly without hitting the Hub.
+    assert ckpt.resolve_magi2_base_dense_dir(str(int4_root)) == str(
+        int4_root / "v1" / "MAGI-2-int4" / "base"
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+def test_direct_ep_kernel_bit_exact_ep2_ep4_ep8():
+    """Verify 0-ULP bit-exact _put_u64 gather & scatter across EP2/EP4/EP8 and odd T."""
+    from sglang.kernels.ops.diffusion.layout.magi2_ep8_triton import (
+        _put_u64,
+        _select_put_tile,
+    )
+
+    dev = torch.device("cuda")
+    for ep_size in (2, 4, 8):
+        local_heads = 16 // ep_size
+        head_dim = 512
+        w_loc = local_heads * head_dim
+        w_loc_u64 = w_loc // 4
+        rb, cb, nw = _select_put_tile(w_loc_u64)
+        for rows in (1, 2, 3, 5, 73, 1025):
+            xs = [
+                torch.randint(
+                    -32768, 32768, (rows, 8192), dtype=torch.int16, device=dev
+                ).view(torch.bfloat16)
+                for _ in range(ep_size)
+            ]
+            bufs = [
+                torch.zeros((rows, 8192), dtype=torch.bfloat16, device=dev)
+                for _ in range(ep_size)
+            ]
+            peers = torch.tensor(
+                [b.data_ptr() for b in bufs], dtype=torch.int64, device=dev
+            )
+            n_row_tiles = (rows + rb - 1) // rb
+            grid = (min(256, n_row_tiles * (w_loc_u64 // cb) * ep_size),)
+            for r in range(ep_size):
+                _put_u64[grid](
+                    xs[r],
+                    peers,
+                    r,
+                    rows,
+                    ep_size,
+                    w_loc_u64,
+                    False,
+                    rb,
+                    cb,
+                    num_warps=nw,
+                )
+            torch.cuda.synchronize()
+            packed = [
+                x.view(rows, ep_size, local_heads, head_dim)
+                .transpose(0, 1)
+                .contiguous()
+                for x in xs
+            ]
+            for p in range(ep_size):
+                ref_owned = torch.stack(
+                    [packed[r][p] for r in range(ep_size)], dim=0
+                ).view(rows * ep_size, local_heads, head_dim)
+                got_owned = bufs[p].view(rows * ep_size, local_heads, head_dim)
+                assert torch.equal(
+                    got_owned.view(torch.int16), ref_owned.view(torch.int16)
+                ), f"EP{ep_size} gather mismatch rows={rows} peer={p}"
+
+            owned_in = [
+                b.clone().view(rows * ep_size, local_heads, head_dim) for b in bufs
+            ]
+            bufs_out = [
+                torch.zeros((rows, 8192), dtype=torch.bfloat16, device=dev)
+                for _ in range(ep_size)
+            ]
+            peers_out = torch.tensor(
+                [b.data_ptr() for b in bufs_out], dtype=torch.int64, device=dev
+            )
+            for r in range(ep_size):
+                _put_u64[grid](
+                    owned_in[r],
+                    peers_out,
+                    r,
+                    rows,
+                    ep_size,
+                    w_loc_u64,
+                    True,
+                    rb,
+                    cb,
+                    num_warps=nw,
+                )
+            torch.cuda.synchronize()
+            for r in range(ep_size):
+                assert torch.equal(
+                    bufs_out[r].view(torch.int16), xs[r].view(torch.int16)
+                ), f"EP{ep_size} scatter mismatch rows={rows} rank={r}"
+
+
+def test_direct_ep_exchange_guards_and_mounting():
+    """Verify EP2/EP4/EP8 validation, shared mounting on Magi2BaseDiT, and exact SM allowlist."""
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange, Magi2EP8Exchange
+    from sglang.kernels.ops.diffusion.common import platform as diff_platform
+    from sglang.multimodal_gen.runtime.models.dits import magi2_moe
+
+    fake_group = object()
+    for bad_size in (1, 3, 6):
+        with (
+            patch("torch.distributed.get_world_size", return_value=bad_size),
+            patch("torch.distributed.get_rank", return_value=0),
+            pytest.raises(ValueError),
+        ):
+            Magi2DirectEPExchange(fake_group)
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+        pytest.raises(ValueError),
+    ):
+        Magi2EP8Exchange(fake_group)
+
+    cfg = _tiny()
+    cfg.arch_config.num_layers = 4
+    cfg.arch_config.mm_layers = (0, 3)
+    cfg.arch_config.moe_layers = (1, 2)
+    cfg.arch_config.moe_num_heads = 4
+    cfg.arch_config.split_merge_intermediate_size = 256
+    with (
+        patch.object(torch.version, "cuda", "12.8"),
+        patch.object(torch.version, "hip", None),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        model = Magi2BaseDiT(cfg, ep_group=fake_group)
+    ex1 = model.blocks[1].mlp.moe_mlp.direct_ep
+    ex2 = model.blocks[2].mlp.moe_mlp.direct_ep
+    assert isinstance(ex1, Magi2DirectEPExchange)
+    assert ex1 is ex2
+
+    moe = model.blocks[1].mlp.moe_mlp
+    x_ten = torch.empty((16, 256), dtype=torch.bfloat16)
+    with (
+        torch.no_grad(),
+        patch.object(torch.version, "hip", None),
+        patch(
+            "torch.distributed.get_backend",
+            return_value=torch.distributed.Backend.NCCL,
+        ),
+        patch("torch.distributed.all_reduce"),
+        patch.object(magi2_moe, "_exchange_group_is_nvlink", return_value=True),
+    ):
+        for cap, expected in (
+            ((9, 0), True),
+            ((10, 0), True),
+            ((10, 3), True),
+            ((8, 0), False),
+            ((8, 9), False),
+            ((12, 0), False),
+        ):
+            magi2_moe._direct_ep_supported.cache_clear()
+            with patch.object(
+                diff_platform, "cuda_device_capability", return_value=cap
+            ):
+                assert moe._can_direct_ep(x_ten) is expected
+
+        magi2_moe._direct_ep_supported.cache_clear()
+        with (
+            patch.object(torch.version, "hip", "6.3.0"),
+            patch.object(diff_platform, "cuda_device_capability", return_value=(9, 0)),
+        ):
+            assert not moe._can_direct_ep(x_ten)
+    magi2_moe._direct_ep_supported.cache_clear()
+
+
+def test_direct_ep_asymmetric_rank_alloc_failure_coordinates_fallback():
+    """Asymmetric rank-local failure must coordinate via MIN all_reduce before rendezvous."""
+    import sys
+
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
+
+    fake_group = object()
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", side_effect=[0, 1]),
+    ):
+        exch_r0 = Magi2DirectEPExchange(fake_group, num_heads=4, head_dim=64)
+        exch_r1 = Magi2DirectEPExchange(fake_group, num_heads=4, head_dim=64)
+
+    rendezvous_calls = 0
+
+    def _fake_empty(shape, *, dtype, device):
+        # Rank 0 allocates locally, rank 1 hits local OOM.
+        if current_rank[0] == 1:
+            raise RuntimeError("simulated rank-1 symmetric OOM")
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def _fake_rendezvous(buf, group):
+        nonlocal rendezvous_calls
+        rendezvous_calls += 1
+        raise AssertionError("rendezvous must not run when any rank failed allocation")
+
+    fake_sym = SimpleNamespace(empty=_fake_empty, rendezvous=_fake_rendezvous)
+    votes: list[int] = []
+    current_rank = [0]
+
+    def _collect_vote(tensor, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        assert group is fake_group
+        votes.append(int(tensor.item()))
+        tensor.fill_(0)  # MIN across rank 0 (1) and rank 1 (0) is 0.
+
+    with (
+        patch.dict(sys.modules, {"torch.distributed._symmetric_memory": fake_sym}),
+        patch.object(torch.distributed, "_symmetric_memory", fake_sym, create=True),
+        patch.object(torch.cuda, "is_available", return_value=False),
+        patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace()),
+        patch.object(
+            torch.cuda,
+            "Stream",
+            return_value=SimpleNamespace(device=torch.device("cpu")),
+        ),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=132),
+        ),
+        patch("torch.distributed.all_reduce", side_effect=_collect_vote),
+    ):
+        current_rank[0] = 0
+        ok0 = exch_r0.ensure_reserved(16, torch.device("cpu"))
+        current_rank[0] = 1
+        ok1 = exch_r1.ensure_reserved(16, torch.device("cpu"))
+
+    assert votes == [1, 0]
+    assert rendezvous_calls == 0
+    assert not ok0 and not ok1
+    assert exch_r0._unavailable and exch_r1._unavailable
+    assert exch_r0.buffer is None and exch_r1.buffer is None
+
+
+def test_direct_ep_pinned_graph_allocations_released_on_eviction():
+    """Growing sequence lengths release old symmetric buffers as soon as captured graphs evict."""
+    import gc
+    import sys
+    import weakref
+
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
+
+    class _FakeGraphOwner:
+        def __init__(self):
+            self._segments = [object()]
+
+        def reset(self):
+            self._segments.clear()
+
+    class _FakeHandle:
+        def __init__(self, buf):
+            self._buf = buf
+            self.barriers = 0
+
+        def barrier(self, channel: int = 0):
+            self.barriers += 1
+
+        def get_buffer(self, peer: int, shape, dtype):
+            return self._buf
+
+    fake_group = object()
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        exch = Magi2DirectEPExchange(fake_group, num_heads=4, head_dim=64)
+
+    fake_sym = SimpleNamespace(
+        empty=lambda shape, *, dtype, device: torch.empty(
+            shape, dtype=dtype, device=device
+        ),
+        rendezvous=lambda buf, group: _FakeHandle(buf),
+    )
+    fake_stream = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=lambda: None,
+        wait_stream=lambda other: None,
+    )
+
+    with (
+        patch.dict(sys.modules, {"torch.distributed._symmetric_memory": fake_sym}),
+        patch.object(torch.distributed, "_symmetric_memory", fake_sym, create=True),
+        patch.object(torch.cuda, "is_available", return_value=False),
+        patch.object(torch.cuda, "current_stream", return_value=fake_stream),
+        patch.object(torch.cuda, "Stream", return_value=fake_stream),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=132),
+        ),
+        patch("torch.distributed.all_reduce"),
+    ):
+        # 1. Eager growth without graph capture never retains old buffers.
+        assert exch.ensure_reserved(8, torch.device("cpu"))
+        ref_r8 = weakref.ref(exch.buffer)
+        assert exch.ensure_reserved(16, torch.device("cpu"))
+        gc.collect()
+        assert ref_r8() is None
+        assert len(exch._pinned_graph_allocations) == 0
+
+        # 2. Capture graph G1 on rows=16, then grow to rows=32 while G1 is live.
+        g1 = _FakeGraphOwner()
+        exch._record_graph_capture(g1)
+        ref_r16 = weakref.ref(exch.buffer)
+        assert exch.ensure_reserved(32, torch.device("cpu"))
+        assert len(exch._pinned_graph_allocations) == 1
+        assert ref_r16() is not None  # Safe: G1 still references rows=16 buffer.
+
+        # 3. Capture graph G2 on rows=32, grow to rows=64, then evict G1 (GC) & reset G2.
+        g2 = _FakeGraphOwner()
+        exch._record_graph_capture(g2)
+        ref_r32 = weakref.ref(exch.buffer)
+        assert exch.ensure_reserved(64, torch.device("cpu"))
+        assert len(exch._pinned_graph_allocations) == 2
+
+        # Evicting G1 immediately releases rows=16 buffer via weakref callback, keeping G2's.
+        del g1
+        gc.collect()
+        assert len(exch._pinned_graph_allocations) == 1
+        assert ref_r16() is None
+        assert ref_r32() is not None
+
+        # Resetting G2's segments (like BCG _drop_entry / BreakableCUDAGraph.reset) releases rows=32.
+        g2.reset()
+        assert exch.prune_graph_allocations() == 1
+        gc.collect()
+        assert len(exch._pinned_graph_allocations) == 0
+        assert ref_r32() is None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+def test_cuda_moe_workspace_reuse_and_clear():
+    """Verify per-(device, stream) CUDA MoE workspace reuse and release."""
+    from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+        _MOE_WORKSPACES,
+        _get_moe_workspace,
+        clear_moe_workspace,
+    )
+
+    dev = torch.device("cuda")
+    clear_moe_workspace()
+    try:
+        ws1 = _get_moe_workspace(dev)
+        ws1["probe"] = torch.empty((16,), dtype=torch.int32, device=dev)
+        ws2 = _get_moe_workspace(dev)
+        assert ws1 is ws2 and "probe" in ws2
+        clear_moe_workspace()
+        assert len(_MOE_WORKSPACES) == 0
+    finally:
+        clear_moe_workspace()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize("seq_len", [1, 64, 384, 777])
+@torch.inference_mode()
+def test_magi2_asym_triton_merge_and_partial_rope_bitexact(seq_len):
+    """Verify 0-ULP Triton merge_two_lse_with_sink, apply_partial_rope, and Split-KV selector."""
+    from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
+        _SPLIT_KV_CUDA_CAPS,
+        _auto_split_kv_num_splits,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        apply_partial_rope,
+        magi2_merge_two_lse_with_sink,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(43 + seq_len)
+    heads, head_dim = 16, 128
+    o_a = torch.randn(
+        (1, seq_len, heads, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen,
+    )
+    o_b = torch.randn(
+        (1, seq_len, heads, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen,
+    )
+    lse_a = torch.randn(
+        (1, heads, seq_len), device="cuda", dtype=torch.float32, generator=gen
+    )
+    lse_b = torch.randn(
+        (1, heads, seq_len), device="cuda", dtype=torch.float32, generator=gen
+    )
+    lse_a[0, 0, 0] = float("-inf")
+    lse_b[0, 0, 0] = float("-inf")
+    sink = torch.randn((heads,), device="cuda", dtype=torch.float32, generator=gen)
+
+    exact_batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+    lossless_batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(quality="lossless")
+    )
+    with set_forward_context(0, None, forward_batch=exact_batch, quality="exact"):
+        ref_merge = magi2_merge_two_lse_with_sink(o_a, lse_a, o_b, lse_b, sink)
+    with set_forward_context(0, None, forward_batch=lossless_batch, quality="lossless"):
+        got_merge = magi2_merge_two_lse_with_sink(o_a, lse_a, o_b, lse_b, sink)
+    assert torch.equal(got_merge, ref_merge)
+
+    x_rope = torch.randn(
+        (seq_len, heads, head_dim), device="cuda", dtype=torch.float32, generator=gen
+    )
+    angles = torch.randn(
+        (seq_len, 48), device="cuda", dtype=torch.float32, generator=gen
+    )
+    cos, sin = angles.cos(), angles.sin()
+    with set_forward_context(0, None, forward_batch=exact_batch, quality="exact"):
+        ref_rope = apply_partial_rope(x_rope, cos, sin, out_dtype=torch.bfloat16)
+    with set_forward_context(0, None, forward_batch=lossless_batch, quality="lossless"):
+        got_rope = apply_partial_rope(x_rope, cos, sin, out_dtype=torch.bfloat16)
+    assert torch.equal(got_rope, ref_rope)
+
+    # Split-KV selector: short query against long KV splits on exact SM90/SM10x/SM110, never on short KV.
+    q_short = torch.empty((1, 256, 16, 128), device="cuda", dtype=torch.bfloat16)
+    k_long = torch.empty((1, 65536, 2, 128), device="cuda", dtype=torch.bfloat16)
+    k_short = torch.empty((1, 1024, 2, 128), device="cuda", dtype=torch.bfloat16)
+    assert _auto_split_kv_num_splits(q_short, k_short) == 1
+    cap = tuple(int(v) for v in torch.cuda.get_device_capability())
+    if cap in _SPLIT_KV_CUDA_CAPS:
+        assert _auto_split_kv_num_splits(q_short, k_long) > 1
+    else:
+        assert _auto_split_kv_num_splits(q_short, k_long) == 1
+
+
+def test_should_warmup_magi2_vae_on_load_isolates_rocm_env(monkeypatch):
+    """NVIDIA CUDA VAE load warmup must not consult SGLANG_MAGI2_ROCM_VAE_WARMUP."""
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+        should_warmup_magi2_vae_on_load,
+    )
+
+    assert not should_warmup_magi2_vae_on_load(torch.device("cpu"))
+    with patch.object(torch.cuda, "is_available", return_value=True):
+        monkeypatch.setenv("SGLANG_MAGI2_ROCM_VAE_WARMUP", "0")
+        with patch.object(torch.version, "hip", None):
+            assert should_warmup_magi2_vae_on_load(torch.device("cuda", 0))
+        with patch.object(torch.version, "hip", "6.3.0"):
+            assert not should_warmup_magi2_vae_on_load(torch.device("cuda", 0))
+        monkeypatch.setenv("SGLANG_MAGI2_ROCM_VAE_WARMUP", "1")
+        with patch.object(torch.version, "hip", "6.3.0"):
+            assert should_warmup_magi2_vae_on_load(torch.device("cuda", 0))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+@torch.inference_mode()
+def test_magi2_refiner_sm90_plus_and_turbo_upsample_cuda_fold():
+    """Verify SM90+ refiner unlock and CUDA folded TurboVAE upsample parity + exact gate."""
+    from sglang.kernels.ops.diffusion.common.magi2_cuda import (
+        REFINER_CUDA_CAPS,
+        can_use_magi2_refiner_cuda,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+        VaeFastPathGate,
+        register_vae_fast_path_gate,
+        use_vae_decode_quality,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+        Magi2TurboUpsample,
+    )
+
+    x_ref = torch.empty((16, 4096), device="cuda", dtype=torch.bfloat16)
+    assert can_use_magi2_refiner_cuda(x_ref) is (
+        torch.cuda.get_device_capability() in REFINER_CUDA_CAPS
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(67)
+    up = (
+        Magi2TurboUpsample(dim=128, temporal=False)
+        .to(device="cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    up.resample[1].weight.copy_(
+        torch.randn(
+            up.resample[1].weight.shape,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        * 0.05
+    )
+    up.resample[1].bias.copy_(
+        torch.randn(
+            up.resample[1].bias.shape,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        * 0.1
+    )
+    x = torch.randn(
+        (1, 128, 2, 16, 16), device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    ref = up(x, is_first_chunk=True)
+
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    gate.high = True
+    up._gpu_fast_gate = gate
+    register_vae_fast_path_gate(up, gate)
+    up.resample[1].weight.data = up.resample[1].weight.data.to(
+        memory_format=torch.channels_last
+    )
+    x_ndhwc = x.permute(0, 2, 3, 4, 1).contiguous().permute(0, 4, 1, 2, 3)
+
+    got = up(x_ndhwc, is_first_chunk=True)
+    assert up._sgl_folded is not None
+    mse = (got.float() - ref.float()).pow(2).mean().item()
+    assert mse < 1e-4
+
+    # _apply clears cached folded weights cleanly.
+    up.to(dtype=torch.bfloat16)
+    assert up._sgl_folded is None
+
+    # quality="exact" bypasses NHWC folded fast path without populating _sgl_folded.
+    with use_vae_decode_quality(up, "exact"):
+        got_exact = up(x_ndhwc, is_first_chunk=True)
+    assert up._sgl_folded is None
+    assert (got_exact.float() - ref.float()).abs().max().item() < 1e-2

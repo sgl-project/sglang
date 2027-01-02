@@ -16,23 +16,27 @@ from torch.nn.parameter import Parameter
 
 # Import the implementations directly: the registry wrappers resolve lazily,
 # which torch.compile cannot trace.
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
     fp8_small_m_max_tokens,
 )
+from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import use_hopper_fp8_block_gemv
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -67,6 +71,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
+    _fp8_block_gemv_enabled,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
     block_fp8_mxfp8_k_alignment,
@@ -126,6 +131,8 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
+    get_lora,
     get_model,
     get_parallel,
     get_platform,
@@ -1960,6 +1967,71 @@ class Fp8LinearMethod(LinearMethodBase):
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             use_per_token_if_dynamic=self.use_per_token_if_dynamic,
         )
+
+
+def get_block_fp8_tuple_input_layout(
+    linear: LinearBase, m: int, k: int, input_dtype: torch.dtype
+) -> tuple[bool, bool] | None:
+    """Return (packed UE8M0, column-major scales) for a group-128 FP8 producer."""
+    method = getattr(linear, "quant_method", None)
+    if not isinstance(method, Fp8LinearMethod) or not method.block_quant:
+        return None
+
+    # Branching on m first would specialize Dynamo graphs on the token count.
+    if torch.compiler.is_compiling():
+        return None
+
+    # Preserve the per-projection W8A16 cutoff before any runtime context reads.
+    if m <= getattr(linear, "small_m_w8a16_max_tokens", 0):
+        return None
+    packed = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    # B200 decode regressed at 32 rows. Keep the middle bucket unfused.
+    if packed and (16 < m <= 48 or k % 512):
+        return None
+    if (
+        method.use_marlin
+        or method.use_mxfp8
+        or (method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready)
+        or method.w8a8_block_fp8_linear
+        is not deepgemm_w8a8_block_fp8_linear_with_fallback
+        or method.weight_block_size != [128, 128]
+        or input_dtype != torch.bfloat16
+        or k <= 0
+        or k % 128
+        or _is_musa
+        or _is_sail  # SAIL needs unpadded column-major scales.
+        or hasattr(linear, "base_layer")
+        or not linear.input_is_parallel
+        or get_forward().sp_active
+        or get_fused_op_backend() is not None
+        or is_batch_invariant_mode_enabled()
+    ):
+        return None
+
+    deterministic = get_exec().deterministic
+    if (
+        deterministic.enable_deterministic_inference
+        or deterministic.rl_on_policy_target is not None
+        or get_lora().enable_lora
+    ):
+        return None
+
+    deepgemm = _deepgemm_block_fp8_supported(
+        linear.weight.shape, method.weight_block_size, input_dtype
+    )
+    if packed:
+        return (True, True) if deepgemm else None
+
+    if (
+        isinstance(method.quant_config, Fp8Config)
+        and method.quant_config.scale_fmt == "ue8m0"
+    ):
+        return None
+    if _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
+        m, linear.weight.shape[0], k, method.weight_block_size
+    ):
+        return False, False
+    return False, deepgemm
 
 
 def _tp_refined_moe_block_sizes(

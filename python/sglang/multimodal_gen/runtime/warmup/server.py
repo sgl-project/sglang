@@ -131,6 +131,8 @@ def auto_residency_skip_reason(server_args: ServerArgs) -> str | None:
         return args_reason
     if not should_run_synthetic_server_warmup(server_args):
         return "no synthetic server warmup to calibrate from"
+    if not allows_explicit_warmup_residency_calibration(server_args):
+        return "explicit warmup resolutions"
     return None
 
 

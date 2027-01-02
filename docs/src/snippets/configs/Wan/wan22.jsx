@@ -96,13 +96,15 @@ export const config = (() => {
         gpus = fast ? 8 : s.hw === "a2" ? 1 : 2;
         sp = gpus;
         if (fast) flags.push("--sp-degree 8", "--num-gpus 8");
-        else if (s.hw === "a2") flags.push("--num-gpus 1");
-        else flags.push("--tp-size 1", "--sp-degree 2", "--num-gpus 2");
+        else if (s.hw !== "a2") flags.push("--sp-degree 2", "--num-gpus 2");
       } else {
         tp = 2;
         sp = fast ? 4 : 1;
         gpus = fast ? 8 : s.hw === "a3" ? 2 : 4;
-        flags.push("--tp-size 2", "--sp-degree " + sp, "--num-gpus " + gpus);
+        flags.push("--tp-size 2");
+        // Keep --sp-degree 1 when num_gpus > tp_size so ServerArgs does not auto-enable CFG splitting.
+        if (sp > 1 || gpus > tp) flags.push("--sp-degree " + sp);
+        if (gpus > 1) flags.push("--num-gpus " + gpus);
       }
       if (fast) flags.push("--attention-backend laser_attn");
       warnings.push("Ascend recipes count NPU chips; one A3 card has two chips.");

@@ -70,6 +70,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     apply_partial_rope,
     freq_bands,
     magi2_merge_modality_attn_sink_pad,
+    magi2_merge_two_lse_with_sink,
     modality_runs,
     quantize_activation_fp8,
     register_modality_runs,
@@ -1183,6 +1184,62 @@ class _HyperConnection(nn.Module):
         return (torch.bmm(mix.bfloat16().float(), streams.float()) + spread).bfloat16()
 
 
+_SPLIT_KV_CUDA_CAPS = ((9, 0), (10, 0), (10, 3), (11, 0))
+
+
+@lru_cache(maxsize=32)
+def _cuda_device_cap_and_sms(device_index: int) -> tuple[tuple[int, int], int]:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    num_sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    return (int(major), int(minor)), int(num_sms)
+
+
+def _auto_split_kv_num_splits(q: torch.Tensor, k: torch.Tensor) -> int:
+    """Wave-efficient Split-KV selector for short-Q x long-KV CUDA attention.
+
+    Only engages on NVIDIA Hopper/Blackwell (SM90, SM100, SM103, SM110) where
+    FA3/FA4 support ``num_splits > 1`` (explicitly excludes SM120, where FA4
+    only supports ``num_splits=1``).
+    """
+    if not (q.is_cuda and torch.version.hip is None):
+        return 1
+    cap, num_sms = _cuda_device_cap_and_sms(q.device.index)
+    if cap not in _SPLIT_KV_CUDA_CAPS:
+        return 1
+    batch, s_q, h_q, _ = q.shape
+    s_kv = k.size(1)
+    h_kv = k.size(2)
+    if not (0 < s_q <= 2048 and s_kv >= 8192 and h_kv > 0 and num_sms > 0):
+        return 1
+    max_splits = min(64, s_kv // 1024)
+    if max_splits <= 1:
+        return 1
+    gqa = h_q // h_kv
+    if cap[0] in (10, 11) and gqa > 1:
+        # SM100/SM103/SM110 FA4 packs GQA heads along M with tile_m=128, q_stage=2 when packed_q > 128.
+        packed_q = s_q * gqa
+        q_stage = 2 if packed_q > 128 else 1
+        total_mblocks = batch * h_kv * math.ceil(packed_q / (q_stage * 128))
+    else:
+        total_mblocks = batch * h_q * math.ceil(s_q / 128)
+    if total_mblocks <= 0:
+        return 1
+    s_one_wave = num_sms // total_mblocks
+    if s_one_wave >= 1 and s_one_wave * total_mblocks * 100 >= 85 * num_sms:
+        return min(s_one_wave, max_splits)
+    # Multi-wave search when 1 wave leaves >15% of SMs idle.
+    search_cap = min(max_splits, max(16, (3 * num_sms) // total_mblocks))
+    best_s = 1
+    best_cost = float("inf")
+    for s in range(1, search_cap + 1):
+        waves = math.ceil((total_mblocks * s) / num_sms)
+        cost = (waves / s) * (1.0 + 0.015 * (s - 1))
+        if cost < best_cost:
+            best_cost = cost
+            best_s = s
+    return best_s
+
+
 def _merge_two_lse_with_sink(
     o_a: torch.Tensor,
     lse_a: torch.Tensor,
@@ -1199,24 +1256,7 @@ def _merge_two_lse_with_sink(
     Returns:
         ``[1, S_q, H, D]`` merged output with ``sigmoid(lse_tot - sink)`` applied.
     """
-    la = lse_a[0].float()
-    lb = lse_b[0].float()
-    m = torch.maximum(la, lb)
-    m_safe = torch.where(torch.isneginf(m), torch.zeros_like(m), m)
-    wa = torch.exp(la - m_safe)
-    wb = torch.exp(lb - m_safe)
-    denom = wa + wb
-    lse_tot = torch.where(torch.isneginf(m), m, m + torch.log(denom))
-    s_tot = torch.sigmoid(lse_tot - sink.float().view(-1, 1))
-    inv_d = torch.where(denom > 0, s_tot / denom, torch.zeros_like(denom))
-    out = (
-        (
-            wa.transpose(0, 1).unsqueeze(-1) * o_a[0].float()
-            + wb.transpose(0, 1).unsqueeze(-1) * o_b[0].float()
-        )
-        * inv_d.transpose(0, 1).unsqueeze(-1)
-    ).to(o_a.dtype)
-    return out.unsqueeze(0)
+    return magi2_merge_two_lse_with_sink(o_a, lse_a, o_b, lse_b, sink)
 
 
 def _cache_get_or_build(cache: dict | None, key: tuple, build):
@@ -2656,7 +2696,19 @@ class _Attention(nn.Module):
 
         if q_nv.is_cuda:
             self._ensure_impl(q_nv.dtype, q_nv.size(2), k_vid.size(2))
-            o_v, lse_v = self.impl.forward(q_nv, k_vid, v_vid, return_softmax_lse=True)
+            if isinstance(self.impl, FlashAttentionImpl) and request_allows("lossless"):
+                num_splits = _auto_split_kv_num_splits(q_nv, k_vid)
+                o_v, lse_v = self.impl.forward(
+                    q_nv,
+                    k_vid,
+                    v_vid,
+                    return_softmax_lse=True,
+                    num_splits=num_splits,
+                )
+            else:
+                o_v, lse_v = self.impl.forward(
+                    q_nv, k_vid, v_vid, return_softmax_lse=True
+                )
             o_n, lse_n = self.impl.forward(q_nv, k_nv, v_nv, return_softmax_lse=True)
             return _merge_two_lse_with_sink(o_v, lse_v, o_n, lse_n, sink)
 
@@ -2710,20 +2762,16 @@ class _Attention(nn.Module):
         v_local = v_raw.view(tokens, self.num_kv_heads, self.dim)[
             :, self.rank * h_kv_local : (self.rank + 1) * h_kv_local
         ]
-        q_local = (
-            apply_partial_rope(
-                self.q_norm(q_local, ids, out_dtype=torch.float32)[inv_perm], *rope
-            )
-            .bfloat16()
-            .unsqueeze(0)
-        )
-        k_local = (
-            apply_partial_rope(
-                self.k_norm(k_local, ids, out_dtype=torch.float32)[inv_perm], *rope
-            )
-            .bfloat16()
-            .unsqueeze(0)
-        )
+        q_local = apply_partial_rope(
+            self.q_norm(q_local, ids, out_dtype=torch.float32)[inv_perm],
+            *rope,
+            out_dtype=torch.bfloat16,
+        ).unsqueeze(0)
+        k_local = apply_partial_rope(
+            self.k_norm(k_local, ids, out_dtype=torch.float32)[inv_perm],
+            *rope,
+            out_dtype=torch.bfloat16,
+        ).unsqueeze(0)
         v_local = v_local[inv_perm].unsqueeze(0)
         sink = self.sinks.chunk(self.size)[self.rank]
         out_local = self._attend_nv_with_cached_video_kv(
@@ -4665,16 +4713,23 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             block.attention._sol_stats = self.sol_attn_stats
             if isinstance(block.mlp, _MoE):
                 block.mlp.moe_mlp.npu_shared_overlap = config.npu_shared_expert_overlap
-        if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8:
-            from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+        if (
+            self.size in (2, 4, 8)
+            and torch.version.cuda is not None
+            and torch.version.hip is None
+            and cfg.moe_num_heads % self.size == 0
+            and (cfg.split_merge_intermediate_size // self.size) % 8 == 0
+        ):
+            from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
 
-            if is_cuda_cap(9, 0):
-                from sglang.kernels.ops.diffusion import Magi2EP8Exchange
-
-                exchange = Magi2EP8Exchange(ep_group)
-                for block in self.blocks:
-                    if isinstance(block.mlp, _MoE):
-                        block.mlp.moe_mlp.direct_ep8 = exchange
+            exchange = Magi2DirectEPExchange(
+                ep_group,
+                num_heads=cfg.moe_num_heads,
+                head_dim=cfg.split_merge_intermediate_size // cfg.moe_num_heads,
+            )
+            for block in self.blocks:
+                if isinstance(block.mlp, _MoE):
+                    block.mlp.moe_mlp.direct_ep = exchange
         self.register_buffer("bands", freq_bands(cfg.rope_bands), persistent=False)
         self.__post_init__()
 
