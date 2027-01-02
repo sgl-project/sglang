@@ -135,6 +135,8 @@ class Trie {
   TrieNode* root_;
   std::vector<TrieNode*> path_;
   Param param_;
+  // Only buildFrequency ("PROB") reads sorted_children; "BFS" walks lru.
+  bool track_sorted_children_;
   uint64_t trie_epoch_ = 1;
 };
 
