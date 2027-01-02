@@ -9,8 +9,9 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.sm120_bf16 import (
-    linear_bf16_cublaslt,
+    Sm120Bf16SwiGLU,
     linear_bf16_quack,
+    linear_bf16_swiglu_quack,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -19,6 +20,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
+    Cosmos3GatedMLP,
     Cosmos3GenDecoderLayer,
     _Sm120LinearMethod,
 )
@@ -153,7 +155,7 @@ class TestSm120Bf16Linear(CustomTestCase):
         # Exercise the real backends on CI's SM120 5090 as well. Only the SKU
         # performance gate is relaxed; shapes, dtypes and kernel calls are real.
         for m, n, module, name in (
-            (394, 6144, AutoTuner.get(), "choose_one"),
+            (394, 6144, gemm_interface, "gemm"),
             (808, 24576, gemm_interface, "gemm"),
         ):
             with (
@@ -196,7 +198,7 @@ class TestSm120Bf16Linear(CustomTestCase):
                         method.apply(layer, x)
                         calls = actual_backend.call_count
                         self.assertGreater(calls, 0)
-                        self.assertEqual(modes[-1], n == 6144)
+                        self.assertFalse(modes[-1])
                         method.apply(layer, x)
                         self.assertFalse(modes[-1])
                         graph = torch.cuda.CUDAGraph()
@@ -222,11 +224,13 @@ class TestSm120Bf16Linear(CustomTestCase):
         for m, n, k in (
             (63, 24576, 4096),
             (2049, 24576, 4096),
-            (513, 4096, 12288),
+            (192, 4096, 12288),
+            (2049, 4096, 12288),
             (192, 6144, 4096),
             (641, 6144, 4096),
             (1023, 6144, 4096),
-            (127, 4096, 4096),
+            (192, 4096, 4096),
+            (4096, 4096, 4096),
             (224, 512, 256),
         ):
             with (
@@ -259,11 +263,12 @@ class TestSm120Bf16Linear(CustomTestCase):
             (65, 24576, 4096, linear_bf16_quack),
             (511, 4096, 12288, linear_bf16_quack),
             (193, 6144, 4096, linear_bf16_quack),
-            (385, 6144, 4096, linear_bf16_cublaslt),
+            (385, 6144, 4096, linear_bf16_quack),
             (449, 6144, 4096, linear_bf16_quack),
-            (1025, 6144, 4096, linear_bf16_quack),
-            (129, 4096, 4096, linear_bf16_quack),
-            (2047, 4096, 4096, linear_bf16_quack),
+            (3510, 6144, 4096, linear_bf16_quack),
+            (193, 4096, 4096, linear_bf16_quack),
+            (3510, 4096, 4096, linear_bf16_quack),
+            (7020, 4096, 4096, linear_bf16_quack),
         ):
             with (
                 self.subTest(m=m, n=n, k=k),
@@ -282,6 +287,241 @@ class TestSm120Bf16Linear(CustomTestCase):
                     baseline=F.linear(x, layer.weight),
                     candidate=out,
                 )
+
+    @torch.inference_mode()
+    def test_sm120_swiglu_fp64_parity_and_graph_capture(self):
+        from quack import gemm_interface
+
+        swiglu = Sm120Bf16SwiGLU()
+        for m in (65, 2048, 3510):
+            with self.subTest(m=m):
+                x = torch.randn(1, m, 4096, device="cuda", dtype=torch.bfloat16)
+                weight = (
+                    torch.randn(24576, 4096, device="cuda", dtype=torch.bfloat16)
+                    / 4096**0.5
+                )
+                out = swiglu(x, weight)
+                self.assertIsNotNone(out)
+                self.assertIn(
+                    (linear_bf16_swiglu_quack, x.device.index, m, 24576, 4096),
+                    swiglu._warmed,
+                )
+                gu_base = F.linear(x, weight)
+                g_b, u_b = gu_base.chunk(2, dim=-1)
+                baseline = F.silu(g_b) * u_b
+                gu_ref = F.linear(x.double(), weight.double())
+                g_r, u_r = gu_ref.chunk(2, dim=-1)
+                reference_fp64 = F.silu(g_r) * u_r
+                assert_error_no_worse_than_reference(
+                    reference_fp64=reference_fp64,
+                    baseline=baseline,
+                    candidate=out,
+                )
+
+        # Verify cold CUDA graph capture falls back cleanly and warmed graph replays.
+        swiglu_cold = Sm120Bf16SwiGLU()
+        x = torch.randn(1, 320, 4096, device="cuda", dtype=torch.bfloat16)
+        weight = (
+            torch.randn(24576, 4096, device="cuda", dtype=torch.bfloat16) / 4096**0.5
+        )
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with (
+            torch.cuda.stream(stream),
+            patch.object(
+                gemm_interface,
+                "gemm_gated_out",
+                wraps=gemm_interface.gemm_gated_out,
+            ) as spy,
+        ):
+            F.linear(x, weight)
+            stream.synchronize()
+            cold = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cold, stream=stream):
+                cold_out = swiglu_cold(x, weight)
+                fallback_out = F.linear(x, weight)
+            self.assertIsNone(cold_out)
+            self.assertIsNotNone(fallback_out)
+            self.assertEqual(spy.call_count, 0)
+            warm_out = swiglu_cold(x, weight)
+            self.assertIsNotNone(warm_out)
+            self.assertEqual(spy.call_count, 1)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                graph_out = swiglu_cold(x, weight)
+            self.assertEqual(spy.call_count, 2)
+            x.mul_(0.5)
+            weight.neg_()
+            graph.replay()
+            stream.synchronize()
+            gu_ref = F.linear(x.float(), weight.float())
+            g_r, u_r = gu_ref.chunk(2, dim=-1)
+            torch.testing.assert_close(
+                graph_out.float(), F.silu(g_r) * u_r, rtol=0.02, atol=0.03
+            )
+
+    @torch.inference_mode()
+    def test_gated_mlp_exact_quality_keeps_native_output(self):
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
+                return_value=SimpleNamespace(world_size=1, rank_in_group=0),
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video._sm120_gemm_device_supported",
+                return_value=True,
+            ),
+        ):
+            mlp = Cosmos3GatedMLP(hidden_size=4096, intermediate_size=12288).to(
+                device="cuda", dtype=torch.bfloat16
+            )
+            mlp.gate_up_proj.quant_method = _Sm120LinearMethod()
+            mlp.down_proj.quant_method = _Sm120LinearMethod()
+            x = torch.randn(1, 256, 4096, device="cuda", dtype=torch.bfloat16)
+            expected = F.linear(
+                mlp.act_fn(F.linear(x, mlp.gate_up_proj.weight)),
+                mlp.down_proj.weight,
+            )
+            with self.context("exact"):
+                out_exact = mlp(x)
+            self.assertTrue(torch.equal(out_exact, expected))
+            self.assertFalse(mlp._sm120_swiglu._warmed)
+            with self.context("lossless"):
+                out_lossless = mlp(x)
+            self.assertTrue(mlp._sm120_swiglu._warmed)
+            torch.testing.assert_close(
+                out_lossless.float(), expected.float(), rtol=0.03, atol=0.05
+            )
+
+    @torch.inference_mode()
+    def test_ragged_cfg_fused_kv_pack_is_bitexact(self):
+        from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
+            _apply_qwen3_qk_norm_rope,
+            _apply_qwen3_qk_norm_rope_pack_kv,
+        )
+
+        for branch_batch, round_norm in ((1, False), (1, True), (2, False)):
+            with self.subTest(branch_batch=branch_batch, round_norm=round_norm):
+                seq_gen = 64
+                seq_u, seq_c = 19, 37
+                h_q, h_kv, head_dim = 32, 8, 128
+                batch = 2 * branch_batch
+                qkv = torch.randn(
+                    batch,
+                    seq_gen,
+                    h_q + 2 * h_kv,
+                    head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                k_u = torch.randn(
+                    branch_batch,
+                    seq_u,
+                    h_kv,
+                    head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                v_u = torch.randn_like(k_u)
+                k_c = torch.randn(
+                    branch_batch,
+                    seq_c,
+                    h_kv,
+                    head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                v_c = torch.randn_like(k_c)
+                norm_q = RMSNorm(head_dim, eps=1e-6).to("cuda", dtype=torch.bfloat16)
+                norm_k = RMSNorm(head_dim, eps=1e-6).to("cuda", dtype=torch.bfloat16)
+                cos_sin = torch.randn(
+                    batch * seq_gen, head_dim, device="cuda", dtype=torch.float32
+                )
+                pos = torch.arange(batch * seq_gen, device="cuda", dtype=torch.int64)
+
+                # Reference unfused path
+                qkv_ref = qkv.clone()
+                q_ref = qkv_ref[:, :, :h_q, :]
+                k_ref = qkv_ref[:, :, h_q : h_q + h_kv, :]
+                v_ref = qkv_ref[:, :, h_q + h_kv :, :]
+                q_ref, k_ref = _apply_qwen3_qk_norm_rope(
+                    q_ref,
+                    k_ref,
+                    norm_q,
+                    norm_k,
+                    head_dim,
+                    cos_sin,
+                    pos,
+                    round_norm_before_rope=round_norm,
+                )
+                ku_ref = torch.cat((k_u, k_ref[:branch_batch]), dim=1)
+                vu_ref = torch.cat((v_u, v_ref[:branch_batch]), dim=1)
+                kc_ref = torch.cat((k_c, k_ref[branch_batch:]), dim=1)
+                vc_ref = torch.cat((v_c, v_ref[branch_batch:]), dim=1)
+
+                # Fused ragged per-branch pack_kv path
+                qkv_cand = qkv.clone()
+                q_cand = qkv_cand[:, :, :h_q, :]
+                k_cand = qkv_cand[:, :, h_q : h_q + h_kv, :]
+                v_cand = qkv_cand[:, :, h_q + h_kv :, :]
+                half_tokens = branch_batch * seq_gen
+                qu_c, ku_c, vu_c = _apply_qwen3_qk_norm_rope_pack_kv(
+                    q_cand[:branch_batch],
+                    k_cand[:branch_batch],
+                    v_cand[:branch_batch],
+                    k_u,
+                    v_u,
+                    norm_q,
+                    norm_k,
+                    head_dim,
+                    cos_sin,
+                    pos[:half_tokens],
+                    round_norm_before_rope=round_norm,
+                )
+                qc_c, kc_c, vc_c = _apply_qwen3_qk_norm_rope_pack_kv(
+                    q_cand[branch_batch:],
+                    k_cand[branch_batch:],
+                    v_cand[branch_batch:],
+                    k_c,
+                    v_c,
+                    norm_q,
+                    norm_k,
+                    head_dim,
+                    cos_sin,
+                    pos[half_tokens:],
+                    round_norm_before_rope=round_norm,
+                )
+
+                self.assertTrue(torch.equal(qu_c, q_ref[:branch_batch]))
+                self.assertTrue(torch.equal(qc_c, q_ref[branch_batch:]))
+                self.assertTrue(torch.equal(ku_c, ku_ref))
+                self.assertTrue(torch.equal(vu_c, vu_ref))
+                self.assertTrue(torch.equal(kc_c, kc_ref))
+                self.assertTrue(torch.equal(vc_c, vc_ref))
+
+    @torch.inference_mode()
+    def test_sm120_linear_apply_into_slices_matches_batched(self):
+        x, layer = self.inputs(n=4096, k=4096, m=2048)
+        x = x.view(2, 1024, 4096)
+        method = _Sm120LinearMethod()
+        out = torch.empty((2, 1024, 4096), device="cuda", dtype=torch.bfloat16)
+        with (
+            self.context("lossless"),
+            patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video._sm120_gemm_device_supported",
+                return_value=True,
+            ),
+        ):
+            r0 = method.apply_into(layer, x[:1], out[:1])
+            r1 = method.apply_into(layer, x[1:], out[1:])
+        self.assertIsNotNone(r0)
+        self.assertIsNotNone(r1)
+        assert_error_no_worse_than_reference(
+            reference_fp64=F.linear(x.double(), layer.weight.double()),
+            baseline=F.linear(x, layer.weight),
+            candidate=out,
+        )
 
 
 if __name__ == "__main__":

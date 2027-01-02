@@ -81,6 +81,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     load_action_stats,
     normalize_action,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_gen_graph import (
+    Cosmos3GenGraphRunner,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     StageValidators as V,
 )
@@ -1329,6 +1332,8 @@ class Cosmos3DenoisingStage(PipelineStage):
         # The request being denoised; bound only for one denoising loop so the
         # stage never keeps a finished request (and its tensors) alive.
         self._request_batch: Req | None = None
+        self._gen_graph_runner = Cosmos3GenGraphRunner()
+        self._gen_graph_req_gen = 0
 
         # Apply torch.compile if enabled
         if server_args is not None:
@@ -1446,35 +1451,99 @@ class Cosmos3DenoisingStage(PipelineStage):
         if current_timestep is None:
             current_timestep = int(timestep.flatten()[0].item())
         extra_kwargs = dict(self._extra_transformer_kwargs)
+        call_extra_kwargs = dict(extra_kwargs)
         if cfg_text_branches is not None:
-            extra_kwargs["cfg_text_branches"] = cfg_text_branches
+            call_extra_kwargs["cfg_text_branches"] = cfg_text_branches
+        share_vision_temporal_positions = getattr(
+            self, "_share_vision_temporal_positions", True
+        )
         with set_forward_context(
             current_timestep=current_timestep,
             attn_metadata=None,
             forward_batch=self._request_batch,
         ):
-            return self.transformer(
+
+            def _invoke_transformer(
+                *,
+                hidden_states: torch.Tensor,
+                timestep: torch.Tensor,
+                noisy_frame_mask: torch.Tensor | None,
+                sound_latents: torch.Tensor | None,
+                action_latents: torch.Tensor | None,
+                action_domain_ids: torch.Tensor | None,
+                action_noisy_mask: torch.Tensor | None,
+            ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+                return self.transformer(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=None,  # Not used by Cosmos3
+                    timestep=timestep,
+                    text_ids=text_ids,
+                    text_mask=text_mask,
+                    fps=fps,
+                    cache_key=cache_key,
+                    noisy_frame_mask=noisy_frame_mask,
+                    max_text_seq_len=max_text_seq_len,
+                    sound_latents=sound_latents,
+                    action_latents=action_latents,
+                    action_domain_ids=action_domain_ids,
+                    action_noisy_mask=action_noisy_mask,
+                    action_fps=action_fps,
+                    action_start_frame_offset=action_start_frame_offset,
+                    control_latents=control_latents,
+                    transfer_share_vision_temporal_positions=share_vision_temporal_positions,
+                    **call_extra_kwargs,
+                )
+
+            graph_runner: Cosmos3GenGraphRunner | None = getattr(
+                self, "_gen_graph_runner", None
+            )
+            if graph_runner is not None:
+                graphed_out = graph_runner.try_run(
+                    transformer=self.transformer,
+                    server_args=getattr(self, "server_args", None),
+                    req_gen=getattr(self, "_gen_graph_req_gen", 0),
+                    hidden_states=latents,
+                    timestep=timestep,
+                    fps=fps,
+                    cache_key=cache_key,
+                    noisy_frame_mask=noisy_frame_mask,
+                    sound_latents=sound_latents,
+                    action_latents=action_latents,
+                    action_domain_ids=action_domain_ids,
+                    action_noisy_mask=action_noisy_mask,
+                    action_fps=action_fps,
+                    action_start_frame_offset=action_start_frame_offset,
+                    control_latents=control_latents,
+                    transfer_share_vision_temporal_positions=share_vision_temporal_positions,
+                    cfg_text_branches=cfg_text_branches,
+                    extra_kwargs=extra_kwargs,
+                    call_transformer=_invoke_transformer,
+                )
+                if graphed_out is not None:
+                    return graphed_out
+
+            out = _invoke_transformer(
                 hidden_states=latents,
-                encoder_hidden_states=None,  # Not used by Cosmos3
                 timestep=timestep,
-                text_ids=text_ids,
-                text_mask=text_mask,
-                fps=fps,
-                cache_key=cache_key,
                 noisy_frame_mask=noisy_frame_mask,
-                max_text_seq_len=max_text_seq_len,
                 sound_latents=sound_latents,
                 action_latents=action_latents,
                 action_domain_ids=action_domain_ids,
                 action_noisy_mask=action_noisy_mask,
-                action_fps=action_fps,
-                action_start_frame_offset=action_start_frame_offset,
-                control_latents=control_latents,
-                transfer_share_vision_temporal_positions=getattr(
-                    self, "_share_vision_temporal_positions", True
-                ),
-                **extra_kwargs,
             )
+            if graph_runner is not None:
+                graph_runner.mark_warmed(
+                    hidden_states=latents,
+                    timestep=timestep,
+                    noisy_frame_mask=noisy_frame_mask,
+                    sound_latents=sound_latents,
+                    action_latents=action_latents,
+                    action_domain_ids=action_domain_ids,
+                    action_noisy_mask=action_noisy_mask,
+                    is_ragged_cfg=cfg_text_branches is not None,
+                    transfer_share_vision_temporal_positions=share_vision_temporal_positions,
+                )
+            return out
 
     def _estimate_batched_cfg_activation_bytes(
         self,
@@ -2306,6 +2375,7 @@ class Cosmos3DenoisingStage(PipelineStage):
     @contextmanager
     def _bind_request(self, batch: Req):
         self._request_batch = batch
+        self._gen_graph_req_gen = getattr(self, "_gen_graph_req_gen", 0) + 1
         try:
             yield
         finally:
