@@ -2741,6 +2741,10 @@ class Envs:
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Overlap the Ulysses all-to-all chunks with QKV / O projections on a side stream.
     SGLANG_ROCM_MUSE_ULYSSES_PIPELINE = EnvBool(True)
+    # Muse Spark Triton MoE expert tiles: "" keeps the original MI355X table.
+    # "gfx950" / "gfx942" explicitly select a built-in table; anything else is
+    # the path of a JSON table of row-bucketed configs (benchmark/kernels/muse_spark_moe writes one).
+    SGLANG_ROCM_MUSE_MOE_CONFIG = EnvStr("")
     # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
     # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)

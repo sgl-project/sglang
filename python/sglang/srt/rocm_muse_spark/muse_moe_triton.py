@@ -27,12 +27,15 @@ Everything is shape-static and free of host syncs so it can be captured in a HIP
 
 from __future__ import annotations
 
+import json
 import os
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx1250_supported
 
 
@@ -682,8 +685,111 @@ _LARGE_M_FP4 = dict(
 CONFIG_TABLE_FP4 = {"small": _SMALL_M_FP4, "mid": _MID_M_FP4, "large": _LARGE_M_FP4}
 
 
+# gfx942 (MI300X / MI325X) MXFP4 tiles as (max routed rows M * topk, config), first match wins.
+# Compile-screened seeds (Triton 3.8 static gfx942 asm), not timed: no BLOCK_M=16 candidate
+# beat the gfx950 small / mid tiles on VALU per dequantized weight element, so those stay. The
+# large tile trades BLOCK_K 128 -> 64 for BLOCK_N 64 -> 128: stage-1 occupancy 1 -> 2 and ~24%
+# fewer VALU per MAC, with BLOCK_M (expert padding) unchanged. Retune with
+# benchmark/kernels/muse_spark_moe/tuning_muse_moe_triton.py.
+_GFX942_LARGE_M_FP4 = dict(
+    BLOCK_M=64, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_warps=4, num_stages=2
+)
+GFX942_BUCKETS_FP4 = (
+    (64, _SMALL_M_FP4),
+    (6144, _MID_M_FP4),
+    (None, _GFX942_LARGE_M_FP4),
+)
+
+BUILTIN_TABLES = ("gfx950", "gfx942")
+_CFG_REQUIRED = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_M", "num_warps", "num_stages")
+# SPLIT_K replaces the MUSE_MOE_SPLITK default (<= SPLIT_K_MAX_SLOTS routed slots) for its bucket.
+_CFG_OPTIONAL = ("waves_per_eu", "matrix_instr_nonkdim", "kpack", "SPLIT_K")
+_POW2_KEYS = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "SPLIT_K")
+
+
+def _parse_buckets(entries, where: str):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{where}: expected a non-empty list of configs")
+    buckets = []
+    prev = 0
+    for i, entry in enumerate(entries):
+        at = f"{where}[{i}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{at}: expected an object")
+        unknown = set(entry) - set(_CFG_REQUIRED) - set(_CFG_OPTIONAL) - {"max_rows"}
+        if unknown:
+            raise ValueError(f"{at}: unknown keys {sorted(unknown)}")
+        missing = [k for k in (*_CFG_REQUIRED, "max_rows") if k not in entry]
+        if missing:
+            raise ValueError(f"{at}: missing keys {missing}")
+        cfg = {k: v for k, v in entry.items() if k != "max_rows"}
+        for k, v in cfg.items():
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"{at}: {k} must be a non-negative integer, got {v!r}")
+            if k in _POW2_KEYS and (v < 1 or v & (v - 1)):
+                raise ValueError(f"{at}: {k} must be a power of two, got {v}")
+        if cfg["BLOCK_M"] < 16 or cfg["BLOCK_K"] % 32 or cfg["GROUP_M"] < 1:
+            raise ValueError(
+                f"{at}: needs BLOCK_M >= 16, BLOCK_K % 32 == 0, GROUP_M >= 1"
+            )
+        max_rows = entry["max_rows"]
+        last = i == len(entries) - 1
+        if max_rows is None:
+            if not last:
+                raise ValueError(f"{at}: only the last config may have max_rows null")
+        elif last:
+            raise ValueError(
+                f"{at}: the last config must have max_rows null (catch-all)"
+            )
+        elif (
+            isinstance(max_rows, bool)
+            or not isinstance(max_rows, int)
+            or max_rows <= prev
+        ):
+            raise ValueError(
+                f"{at}: max_rows must be an integer > {prev}, got {max_rows!r}"
+            )
+        else:
+            prev = max_rows
+        buckets.append((max_rows, cfg))
+    return tuple(buckets)
+
+
+@lru_cache(maxsize=None)
+def load_config_override(path: str) -> dict:
+    """``{"mxfp4": buckets, "bf16": buckets}`` (either may be absent) from a JSON file of
+    ``{"mxfp4": [{"max_rows": int | null, "BLOCK_M": ..., ...}, ...], "bf16": [...]}``."""
+    where = f"SGLANG_ROCM_MUSE_MOE_CONFIG={path}"
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{where}: cannot read a JSON config ({e})") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"{where}: expected a JSON object")
+    unknown = set(data) - {"mxfp4", "bf16", "_metadata"}
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+    tables = {
+        k: _parse_buckets(data[k], f"{where} {k}")
+        for k in ("mxfp4", "bf16")
+        if k in data
+    }
+    if not tables:
+        raise ValueError(f"{where}: needs an 'mxfp4' and/or 'bf16' config list")
+    return tables
+
+
 def _pick_config(M: int, topk: int, num_local: int, mxfp4: bool = False):
     rows = M * topk
+    sel = envs.SGLANG_ROCM_MUSE_MOE_CONFIG.get()
+    buckets = None
+    if sel and sel not in BUILTIN_TABLES:
+        buckets = load_config_override(sel).get("mxfp4" if mxfp4 else "bf16")
+    elif mxfp4 and sel == "gfx942":
+        buckets = GFX942_BUCKETS_FP4
+    if buckets is not None:
+        return next(c for r, c in buckets if r is None or rows <= r)
     table = CONFIG_TABLE_FP4 if mxfp4 else CONFIG_TABLE
     if rows <= 64:
         return table["small"]
@@ -825,9 +931,13 @@ def muse_moe_triton(
     num_valid = M * topk
     # Decode-sized batches: the per-program K loop (K/BLOCK_K serial MFMA steps on a mostly
     # empty M tile) is latency bound, so split K across programs and reduce fp32 partials.
-    split_k = (
-        SPLIT_K_SMALL if (num_valid <= SPLIT_K_MAX_SLOTS and SPLIT_K_SMALL > 1) else 1
-    )
+    split_k = cfg.get("SPLIT_K")
+    if split_k is None:
+        split_k = (
+            SPLIT_K_SMALL
+            if (num_valid <= SPLIT_K_MAX_SLOTS and SPLIT_K_SMALL > 1)
+            else 1
+        )
     while split_k > 1 and (
         K % (split_k * cfg["BLOCK_K"]) or I % (split_k * cfg["BLOCK_K"])
     ):
