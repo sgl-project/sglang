@@ -19,13 +19,25 @@ logic stays in ``multimodal.processors``; storage and concurrency stay in
 """
 
 from sglang.srt.multimodal.media_artifacts.base import (
+    ImageArtifactItem,
+    ImagePreprocessArtifact,
     MediaArtifact,
     MediaArtifactCacheMixin,
     MediaArtifactInput,
+    build_image_artifact,
+    build_image_mm_items,
+    detach_shared_cpu_tensor,
+    using_mm_content_hashes,
 )
 
 __all__ = [
+    "ImageArtifactItem",
+    "ImagePreprocessArtifact",
     "MediaArtifact",
     "MediaArtifactCacheMixin",
     "MediaArtifactInput",
+    "build_image_artifact",
+    "build_image_mm_items",
+    "detach_shared_cpu_tensor",
+    "using_mm_content_hashes",
 ]

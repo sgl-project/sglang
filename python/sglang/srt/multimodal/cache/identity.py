@@ -172,6 +172,19 @@ def _pil_exif_orientation(image: Image.Image) -> int:
     return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
 
 
+def _sync_pil_exif_orientation(snapshot: Image.Image, orientation: int) -> None:
+    """Keep both live getexif() and raw info['exif'] aligned with orientation."""
+    if _pil_exif_orientation(snapshot) == orientation:
+        return
+    try:
+        snapshot_exif = snapshot.getexif()
+    except Exception:
+        snapshot.info.pop("exif", None)
+        snapshot_exif = snapshot.getexif()
+    snapshot_exif[ExifTags.Base.Orientation] = orientation
+    snapshot.info["exif"] = snapshot_exif.tobytes()
+
+
 def _snapshot_pil(
     image: Image.Image, *, apply_exif_orientation: bool = True
 ) -> MediaSnapshot:
@@ -181,12 +194,8 @@ def _snapshot_pil(
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
     orientation = _pil_exif_orientation(image) if apply_exif_orientation else 1
-    # keep snapshot's live getexif() and serialized info["exif"] aligned with
-    # in-memory orientation edits (including resets back to 1)
-    if apply_exif_orientation and _pil_exif_orientation(snapshot) != orientation:
-        snapshot_exif = snapshot.getexif()
-        snapshot_exif[ExifTags.Base.Orientation] = orientation
-        snapshot.info["exif"] = snapshot_exif.tobytes()
+    if apply_exif_orientation:
+        _sync_pil_exif_orientation(snapshot, orientation)
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -296,7 +305,10 @@ def fast_uncached_media_identity(
     if isinstance(data, Image.Image):
         hasher.update(b"P")
         mode_bytes = data.mode.encode()
-        hasher.update(struct.pack(">III", len(mode_bytes), data.width, data.height))
+        orientation = _pil_exif_orientation(data)
+        hasher.update(
+            struct.pack(">IIII", len(mode_bytes), data.width, data.height, orientation)
+        )
         hasher.update(mode_bytes)
         if data.palette is not None:
             pal_mode = data.palette.mode.encode()

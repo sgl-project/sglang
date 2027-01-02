@@ -25,6 +25,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 
 class PixtralProcessor(BaseMultimodalProcessor):
+    generic_image_preprocess_cache = True
     models = [
         PixtralVisionModel,
         PixtralForConditionalGeneration,
@@ -145,6 +146,7 @@ class PixtralProcessor(BaseMultimodalProcessor):
             multimodal_tokens=self.mm_tokens,
             image_data=image_data,
             return_text=True,
+            use_preprocess_cache=False,
         )
         grids = []
         for image in mm_data.images:

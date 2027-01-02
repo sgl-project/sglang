@@ -15,6 +15,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 
 class Gemma3SGLangImageProcessor(SGLangBaseProcessor):
+    generic_image_preprocess_cache = True
     models = [Gemma3ForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

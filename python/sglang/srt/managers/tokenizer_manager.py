@@ -191,6 +191,7 @@ from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
+from sglang.srt.multimodal.media_artifacts import using_mm_content_hashes
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.multimodal_processor_mixin import gpu_mm_request_slot
@@ -1944,14 +1945,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                     "falling back to local mm processing"
                                 )
                             async with gpu_mm_request_slot(self.mm_processor):
-                                mm_inputs = (
-                                    await self.mm_processor.process_mm_data_async(
-                                        image_data=obj.image_data,
-                                        audio_data=obj.audio_data,
-                                        input_text=mm_processor_input,
-                                        request_obj=obj,
+                                with using_mm_content_hashes(
+                                    obj.mm_content_hashes
+                                    if isinstance(obj, GenerateReqInput)
+                                    else None
+                                ):
+                                    mm_inputs = (
+                                        await self.mm_processor.process_mm_data_async(
+                                            image_data=obj.image_data,
+                                            audio_data=obj.audio_data,
+                                            input_text=mm_processor_input,
+                                            request_obj=obj,
+                                        )
                                     )
-                                )
                             published_mm_inputs = mm_inputs
                     elif (
                         get_disagg().language_only
@@ -1965,12 +1971,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             mm_needs_remote_encoder=self.mm_needs_remote_encoder
                         )
                         async with gpu_mm_request_slot(self.mm_processor):
-                            mm_inputs = await self.mm_processor.process_mm_data_async(
-                                image_data=obj.image_data,
-                                audio_data=obj.audio_data,
-                                input_text=mm_processor_input,
-                                request_obj=obj,
-                            )
+                            with using_mm_content_hashes(
+                                obj.mm_content_hashes
+                                if isinstance(obj, GenerateReqInput)
+                                else None
+                            ):
+                                mm_inputs = (
+                                    await self.mm_processor.process_mm_data_async(
+                                        image_data=obj.image_data,
+                                        audio_data=obj.audio_data,
+                                        input_text=mm_processor_input,
+                                        request_obj=obj,
+                                    )
+                                )
                         published_mm_inputs = mm_inputs
 
                     if mm_inputs and mm_inputs.input_ids is not None:
