@@ -1,6 +1,7 @@
 """Padded routes must contribute zero even when every expert is local."""
 
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -13,8 +14,9 @@ from sglang.srt.layers.moe.moe_runner.triton import (
     TritonRunnerCore,
     pre_permute_standard_to_triton,
 )
+from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
-from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, initialize_moe_config
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -303,6 +305,62 @@ class TestTritonMoePadding(CustomTestCase):
                 )
                 self.assertTrue(torch.isfinite(output).all())
                 torch.testing.assert_close(output, expected, rtol=0.02, atol=2e-3)
+
+    def test_ep_fp8_tensor_scale_ignores_non_local_routes(self):
+        """With EP, rows of routes to other ranks' experts must not set the
+        per-tensor dynamic FP8 scale of the down GEMM."""
+        experts, local, rows = 8, 4, 16
+        fp8 = torch.float8_e4m3fn
+
+        def quantized(*shape):
+            w = torch.randn((local, *shape), device="cuda") * 0.05
+            scale = w.abs().amax(dim=(1, 2)) / torch.finfo(fp8).max
+            return (w / scale[:, None, None]).to(fp8), scale
+
+        w13, w13_scale = quantized(2 * self.INTERMEDIATE, self.HIDDEN)
+        w2, w2_scale = quantized(self.HIDDEN, self.INTERMEDIATE)
+        x = torch.randn((rows, self.HIDDEN), device="cuda", dtype=torch.bfloat16)
+        ids = torch.stack(
+            [torch.randperm(experts, device="cuda")[: self.TOP_K] for _ in range(rows)]
+        ).to(torch.int32)
+        ids = torch.where(ids < local, ids, -1)
+        ids[:, 0] = torch.arange(rows, device="cuda") % local
+        weights = torch.softmax(torch.randn((rows, self.TOP_K), device="cuda"), -1)
+        routes = StandardTopKOutput(weights, ids, torch.zeros((rows, experts)))
+        config = MoeRunnerConfig(
+            num_experts=experts,
+            num_local_experts=local,
+            hidden_size=self.HIDDEN,
+            intermediate_size_per_partition=self.INTERMEDIATE,
+            top_k=self.TOP_K,
+            num_fused_shared_experts=0,
+            params_dtype=torch.bfloat16,
+            runner_backend=MoeRunnerBackend.TRITON,
+            inplace=False,
+        )
+        empty = torch.empty
+
+        def run(fill):
+            def filled(*args, **kwargs):
+                t = empty(*args, **kwargs)
+                return t.fill_(fill) if t.dtype in (torch.bfloat16,) else t
+
+            with mock.patch.object(torch, "empty", filled):
+                return fused_experts(
+                    x,
+                    w13,
+                    w2,
+                    routes,
+                    config,
+                    use_fp8_w8a8=True,
+                    w1_scale=w13_scale,
+                    w2_scale=w2_scale,
+                )
+
+        clean = run(0.0)
+        self.assertTrue(clean.isfinite().all())
+        for fill in (3.0e4, float("inf")):
+            torch.testing.assert_close(run(fill), clean, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
