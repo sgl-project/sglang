@@ -15,6 +15,7 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.models.registry import import_model_classes
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
@@ -329,6 +330,11 @@ class MindSporeForCausalLM(torch.nn.Module):
         logits_result = LogitsProcessorOutput(
             next_token_logits=tensor_ms2torch(logits),
             hidden_states=tensor_ms2torch(hidden_states),
+            capture_hidden_mode=(
+                forward_batch.capture_hidden_mode
+                if hidden_states is not None
+                else CaptureHiddenMode.NULL
+            ),
         )
         return logits_result
 

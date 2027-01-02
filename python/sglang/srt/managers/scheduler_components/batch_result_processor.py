@@ -48,11 +48,6 @@ from sglang.srt.mem_cache.decode_tracking import (
     settle_decode_tracking,
     settle_mixed_decode,
 )
-from sglang.srt.model_executor.forward_batch_info import (
-    get_required_capture_hidden_mode,
-    get_server_return_hidden_states_mode,
-)
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -567,9 +562,6 @@ class SchedulerBatchResultProcessor:
             self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
 
             hidden_state_offset = 0
-            prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
-                batch, result
-            )
 
             # Without prefix sharing, decode reads only the SWA window, so a
             # completed prefill can return its out-of-window rows right away.
@@ -609,7 +601,6 @@ class SchedulerBatchResultProcessor:
                         req=req,
                         logits_output=logits_output,
                         hidden_state_offset=hidden_state_offset,
-                        capture_hidden_mode=prefill_hidden_capture_mode,
                         extend_input_len=extend_input_len_per_req[i],
                         store=(should_commit_output and discard_finish_reason is None),
                     )
@@ -999,10 +990,10 @@ class SchedulerBatchResultProcessor:
         req: Req,
         logits_output: LogitsProcessorOutput,
         hidden_state_offset: int,
-        capture_hidden_mode: CaptureHiddenMode,
         extend_input_len: int,
         store: bool = True,
     ) -> int:
+        capture_hidden_mode = logits_output.capture_hidden_mode
         if capture_hidden_mode.is_full():
             start = hidden_state_offset
             hidden_state_offset += extend_input_len
@@ -1054,18 +1045,6 @@ class SchedulerBatchResultProcessor:
             req.hidden_states.extend(
                 hidden_states[start : start + accept_len].cpu().tolist()
             )
-
-    @staticmethod
-    def _get_prefill_hidden_capture_mode(
-        batch: ScheduleBatch, result: GenerationBatchResult
-    ) -> CaptureHiddenMode:
-        return get_required_capture_hidden_mode(
-            max(
-                batch.return_hidden_states_mode,
-                get_server_return_hidden_states_mode(),
-            ),
-            result.next_draft_input,
-        )
 
     def _apply_prefill_grammar(
         self, *, req: Req, next_token_id: int, advance: bool

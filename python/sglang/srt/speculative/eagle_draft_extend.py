@@ -892,6 +892,7 @@ def draft_extend_for_decode(
             draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                 select_index
             ]
+            draft_logits_output.capture_hidden_mode = CaptureHiddenMode.LAST
 
     def stock_extend_tokens():
         if can_run_decode_cuda_graph and vocab_shard_draft:

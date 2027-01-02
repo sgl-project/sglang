@@ -65,6 +65,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -1805,6 +1806,7 @@ class DFlashDraftModel(nn.Module):
         return LogitsProcessorOutput(
             next_token_logits=None,
             hidden_states=self.output_adapter(hidden_states),
+            capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):

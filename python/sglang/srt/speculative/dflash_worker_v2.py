@@ -1488,7 +1488,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._propose_selector_block(
             draft_logits_output=LogitsProcessorOutput(
-                next_token_logits=None, hidden_states=hidden
+                next_token_logits=None,
+                hidden_states=hidden,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
             ),
             bs=1,
             lm_head=unwrap_lora_layer(self._target_worker.model_runner.model.lm_head),
@@ -3974,6 +3976,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            logits_output.capture_hidden_mode = CaptureHiddenMode.NULL
             self._after_target_prefill(
                 batch,
                 extra_hidden,
@@ -4773,6 +4776,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
+        logits_output.capture_hidden_mode = CaptureHiddenMode.NULL
         self._after_target_verify(
             batch,
             extra_hidden,

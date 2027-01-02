@@ -50,6 +50,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
 from sglang.srt.models.deepseek_v4_dspark import (
     _PAD_NUM_HEADS,
@@ -378,7 +379,11 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
                 stages = ()
             for stage in stages:
                 x = stage(positions, x, forward_batch, None)
-        return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
+        return LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=x,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
 
     def compute_base_logits(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         x_post_hc = self.hc_head(x)

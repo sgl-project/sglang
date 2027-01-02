@@ -48,6 +48,7 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import (
     DFlashDecoderLayer,
@@ -1013,7 +1014,9 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             hidden_states = self.forward_embed(input_ids)
         if hidden_states.numel() == 0:
             return LogitsProcessorOutput(
-                next_token_logits=None, hidden_states=hidden_states
+                next_token_logits=None,
+                hidden_states=hidden_states,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
             )
         use_ar_fusion = flashinfer_ar_fusion_applies(hidden_states.shape[0])
         residual: Optional[torch.Tensor] = None
@@ -1044,7 +1047,9 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             self.norm, hidden_states, residual, use_ar_fusion=use_ar_fusion
         )
         return LogitsProcessorOutput(
-            next_token_logits=None, hidden_states=hidden_states
+            next_token_logits=None,
+            hidden_states=hidden_states,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
     def compute_base_logits(

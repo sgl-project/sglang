@@ -261,10 +261,10 @@ def _prefill_batch_and_result(
         routed_experts_output=None,
         indexer_topk_output=None,
         kv_weight_version_record=None,
-        logits_output=SimpleNamespace(
+        logits_output=LogitsProcessorOutput(
+            next_token_logits=None,
             hidden_states=hidden_states,
-            customized_info=None,
-            sampling_mask_output=None,
+            capture_hidden_mode=capture_mode,
         ),
         next_token_ids=torch.tensor(next_tokens),
         next_draft_input=None,

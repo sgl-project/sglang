@@ -26,6 +26,7 @@ from sglang.srt.kernel_plugins.nvidia.eagle_binding import (
     split_backend,
 )
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 if TYPE_CHECKING:
@@ -373,7 +374,9 @@ class EagleMegakernel(EagleDraftRuntime):
             )
         )
         return LogitsProcessorOutput(
-            next_token_logits=None, hidden_states=out.hidden[:bs]
+            next_token_logits=None,
+            hidden_states=out.hidden[:bs],
+            capture_hidden_mode=CaptureHiddenMode.LAST,
         )
 
     # ----- the draft worker's host calls -----

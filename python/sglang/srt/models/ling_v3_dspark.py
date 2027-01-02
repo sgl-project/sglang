@@ -24,6 +24,7 @@ from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bailing_moe_v3 import BailingMoELinearDecoderLayer
 from sglang.srt.models.dspark import (
@@ -218,7 +219,11 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         hidden = residual_batch.complete_output(hidden, forward_batch)
         if not forward_batch.forward_mode.is_idle():
             hidden = residual_batch.final_norm(hidden, forward_batch, self.norm)
-        return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+        return LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=hidden,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
 
     def compute_base_logits(self, hidden: torch.Tensor):
         if self.lm_head is None:
