@@ -32,6 +32,7 @@ class BootstrapRoom(msgspec.Struct):
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    cancelled_by_decode: bool = False
     expires_at: float = 0.0
     # time.monotonic() of the latest decode endpoint's registration, of the
     # latest readiness message, sent to each endpoint once both the source is
@@ -104,14 +105,17 @@ class DeferredBootstrap:
             if state.concluded:
                 # Decode heard Success, so this registers the room's next
                 # request; it applies once this one is released.
+                # A cancelled next request will never be promoted on close().
+                if state.failed:
+                    return [endpoint], True
+                if endpoint in state.next_endpoints:
+                    return None
                 if not state.next_endpoints:
                     state.next_fan_in = fan_in
-                if (
-                    endpoint not in state.next_endpoints
-                    and len(state.next_endpoints) < state.next_fan_in
-                ):
-                    state.next_endpoints = state.next_endpoints + [endpoint]
-                    state.next_registered_at = time.monotonic()
+                if fan_in != state.next_fan_in or len(state.next_endpoints) >= fan_in:
+                    return [endpoint], True
+                state.next_endpoints = state.next_endpoints + [endpoint]
+                state.next_registered_at = time.monotonic()
                 return None
             if endpoint in state.endpoints:
                 return self._notification(state, [endpoint])
@@ -183,11 +187,35 @@ class DeferredBootstrap:
             state.failed = True
             return self._notification(state, state.endpoints)
 
-    def cancel(self, room: int) -> None:
-        """Record decode's ABORT; on a concluded room it cancels the room's
-        next request, the only one decode can still abort."""
+    def accepts_transfer(self, room: int, endpoint: Endpoint) -> bool:
+        """Whether `endpoint` is registered to publish transfer metadata for `room`."""
         with self.lock:
-            self._room(room).failed = True
+            state = self.rooms.get(room)
+            if state is None or state.failed or state.concluded:
+                return False
+            return endpoint in state.endpoints
+
+    def cancel(self, room: int, endpoint: Endpoint) -> bool:
+        """Cancel if the sender of ABORT owns the current or pending request."""
+        with self.lock:
+            # A late ABORT must not create a failed room after successful release.
+            state = self.rooms.get(room)
+            if state is None:
+                return False
+            endpoints = state.next_endpoints if state.concluded else state.endpoints
+            if endpoint not in endpoints:
+                return False
+            if not state.failed and not state.concluded:
+                state.cancelled_by_decode = True
+            state.failed = True
+            return True
+
+    def cancelled_by_decode(self, room: int) -> bool:
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is None:
+                return False
+            return state.cancelled_by_decode
 
     def close(
         self, room: int, owner: object, *, success: bool = False
