@@ -71,13 +71,19 @@ def test_fused_modality_rmsnorm_parity(num_modality, width, out_dtype):
         assert (out - ref).abs().max().item() < 1e-5
 
 
-@pytest.mark.parametrize("num_modality", [1, 3])
+@pytest.mark.parametrize(
+    "num_modality,norm_dtype",
+    [(1, torch.bfloat16), (3, torch.bfloat16), (3, torch.float32)],
+)
 @torch.inference_mode()
-def test_fused_mhc_norm_project_and_mix_parity(num_modality):
+def test_fused_mhc_norm_project_and_mix_parity(num_modality, norm_dtype):
+    """Preview loads FP32 norm weights even with BF16 streams."""
     torch.manual_seed(23)
     t, s, c = 257, 4, 3072
     streams = torch.randn(t, s, c, device="cuda", dtype=torch.bfloat16)
-    norm = Magi2ModalityRMSNorm(s * c, num_modality=num_modality).cuda().bfloat16()
+    norm = Magi2ModalityRMSNorm(s * c, num_modality=num_modality).to(
+        device="cuda", dtype=norm_dtype
+    )
     norm.weight.normal_(1.0, 0.1)
     mhc = Magi2MHC(num_stream=s, hidden_size=c).cuda()
     mhc.phi_fused.normal_(0.0, 0.02)
