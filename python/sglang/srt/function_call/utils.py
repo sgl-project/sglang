@@ -508,11 +508,16 @@ def _escape_ctrl_chars_in_strings(text: str) -> str:
     """Escape raw control chars inside string literals of pythonic text."""
     out: List[str] = []
     quote: Optional[str] = None
+    raw_string = False
     index, length = 0, len(text)
     while index < length:
         char = text[index]
         if quote is None:
             if char in {"'", '"'}:
+                prefix_start = index
+                while prefix_start > 0 and text[prefix_start - 1].isalpha():
+                    prefix_start -= 1
+                raw_string = "r" in text[prefix_start:index].lower()
                 quote = char
             out.append(char)
         elif char == "\\" and index + 1 < length:
@@ -522,6 +527,9 @@ def _escape_ctrl_chars_in_strings(text: str) -> str:
             continue
         elif char == quote:
             quote = None
+            raw_string = False
+            out.append(char)
+        elif raw_string:
             out.append(char)
         elif char == "\n":
             out.append("\\n")
