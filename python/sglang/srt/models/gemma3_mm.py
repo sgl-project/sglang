@@ -39,7 +39,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -138,6 +138,13 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
             "up_proj",
         ],
     }
+
+    # load_weights loads the vision tower's out_proj into VisionAttention's proj.
+    # Apply the same rename to the quantization config's module lists, so that
+    # an ignore entry such as "...self_attn.out_proj" matches the module.
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_suffix={".self_attn.out_proj": ".self_attn.proj"},
+    )
 
     # LoRA specific attributes
     supported_lora_modules = [
