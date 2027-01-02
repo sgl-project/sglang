@@ -68,6 +68,10 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
     """
 
     def __init__(self, config: MoeRunnerConfig):
+        if config.apply_router_weight_on_input:
+            raise NotImplementedError(
+                "Marlin MoE with LoRA does not support apply_router_weight_on_input=True."
+            )
         self.config = config
 
     @property
