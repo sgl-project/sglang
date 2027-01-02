@@ -18,8 +18,15 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     get_prefill_num_tokens_to_capture,
 )
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    reset_context,
+)
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -300,6 +307,65 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             buffers.pp_proxy_tensors["hidden_states"][:3],
             hidden_only_proxy["hidden_states"],
         )
+
+    def test_glm_image_text_model_matches_positional_prefill_capture_order(self):
+        """GlmImageTextModel.forward accepts (input_ids, positions, forward_batch)
+        positionally for prefill graph capture as well as keyword calls."""
+        from sglang.srt.models.glm_image_vl import GlmImageTextModel
+
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
+        get_parallel().override_permanently(
+            pp_group=SimpleNamespace(
+                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
+            )
+        )
+
+        config = SimpleNamespace(
+            vocab_size=32,
+            hidden_size=4,
+            num_hidden_layers=0,
+            rms_norm_eps=1e-6,
+            output_hidden_states=False,
+        )
+        model = GlmImageTextModel(config)
+
+        class _PositionBiasLayer(torch.nn.Module):
+            def forward(self, positions, hidden_states, forward_batch):
+                if not isinstance(positions, torch.Tensor):
+                    raise TypeError(
+                        f"expected tensor positions, got {type(positions).__name__}"
+                    )
+                if not isinstance(forward_batch, SimpleNamespace):
+                    raise TypeError(
+                        f"expected forward batch, got {type(forward_batch).__name__}"
+                    )
+                return hidden_states + positions.to(hidden_states.dtype).unsqueeze(-1)
+
+        model.layers.append(_PositionBiasLayer())
+        model.norm = torch.nn.Identity()
+
+        embeds = torch.ones((2, 4), dtype=torch.float32)
+        positions = torch.tensor([1, 3], dtype=torch.int64)
+        batch_positional = SimpleNamespace(residual_stream=None)
+        batch_keyword = SimpleNamespace(residual_stream=None)
+
+        out_positional = model.forward(
+            None,
+            positions,
+            batch_positional,
+            input_embeds=embeds,
+        )
+        out_keyword = model.forward(
+            input_ids=None,
+            forward_batch=batch_keyword,
+            positions=positions,
+            input_embeds=embeds,
+        )
+        expected = embeds + positions.to(embeds.dtype).unsqueeze(-1)
+        torch.testing.assert_close(out_positional, expected)
+        torch.testing.assert_close(out_keyword, expected)
 
 
 if __name__ == "__main__":
