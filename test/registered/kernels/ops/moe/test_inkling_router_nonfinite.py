@@ -56,5 +56,25 @@ def test_sigmoid_gate_ids_stay_in_range(n):
     assert torch.equal(ids[[0, 1, 3]].long().sort(-1).values, ref.sort(-1).values)
 
 
+def test_sigmoid_gate_packed_topk_preserves_ids_and_weights():
+    """Packed top-k preserves expert IDs and bf16 weights when negative or NaN."""
+    from sglang.kernels.ops.moe.sigmoid_gate_topk_renorm import sigmoid_gate_topk_renorm
+
+    torch.manual_seed(0)
+    n = 250  # G=252 avoids the G=258 CUDA JIT dispatch
+    logits = torch.randn(2, n + 2, device="cuda")
+    logits[1] = _neg_nan().item()
+    bias = torch.randn(n, device="cuda") * 0.1
+    args = (logits, 6, 2, -2.5, torch.ones((), device="cuda"), bias)
+    packed = sigmoid_gate_topk_renorm(*args, return_packed_topk=True)[3]
+    routed_w, ids, _, _ = sigmoid_gate_topk_renorm(*args)
+    packed_w16 = (packed & 0xFFFF).to(torch.int16)
+    routed_w16 = routed_w.to(torch.bfloat16).view(torch.int16)
+    assert torch.equal(packed >> 16, ids)
+    assert torch.equal(packed_w16[0], routed_w16[0])
+    assert (routed_w16[0] < 0).all()
+    assert torch.isnan(packed_w16[1].view(torch.bfloat16)).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
