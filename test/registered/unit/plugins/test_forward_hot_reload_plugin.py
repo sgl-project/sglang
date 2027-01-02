@@ -29,6 +29,7 @@ from sglang.test.test_utils import CustomTestCase, fork_ranks, maybe_stub_sgl_ke
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import (  # noqa: E402
+    FlushCacheReqOutput,
     RpcReqInput,
     RpcReqOutput,
     msgpack_decode,
@@ -45,6 +46,9 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 PLUGIN_DIR = (
     Path(__file__).resolve().parents[4] / "examples" / "plugins" / "forward_hot_reload"
 )
+with patch.object(sys, "path", [str(PLUGIN_DIR / "tests"), *sys.path]):
+    import test_e2e_prefill as prefill
+
 PLUGIN_PACKAGE = "sglang_forward_hot_reload"
 CANDIDATE = "def make_forward(original):\n    return lambda x: original(x) + 1\n"
 # The original forward maps X to 6 and the candidate to 7.
@@ -207,6 +211,38 @@ def _recapture_shapes(rank: int, directory: str) -> None:
         assert config.decode.bs == [1, 2]
 
 
+def _prefill_replays(rank: int, directory: str) -> None:
+    # Replays before the measured request must not count toward it.
+    counter = torch.tensor([7, 0], dtype=torch.int32)
+    prefill._install_replay_check(rank, counter)
+
+    class Engine:
+        def flush_cache(self):
+            return FlushCacheReqOutput(success=True)
+
+        def collective_rpc(self, method, **parameters):
+            out = _rpc(scheduler, method, **parameters)
+            if not out.success:
+                raise RuntimeError(out.message)
+
+        def generate(self, increment):
+            counter[0] += increment
+            counter[1] = 8
+
+    with _tp_rank(rank, directory) as (scheduler, _):
+        engine = Engine()
+        case = unittest.TestCase()
+        prefill._request(engine, 1, bucket=8, increment=1)
+        prefill._request(engine, 0, increment=0)
+        for delta in (0, 2):
+            with case.assertRaisesRegex(RuntimeError, f"rank 1 replayed {delta}"):
+                prefill._request(engine, 1, increment=delta if rank == 1 else 1)
+        with case.assertRaisesRegex(RuntimeError, "expected 0"):
+            prefill._request(engine, 0, increment=1)
+        with case.assertRaisesRegex(RuntimeError, "shape 8, expected 4"):
+            prefill._request(engine, 1, bucket=4, increment=1)
+
+
 class TestForwardHotReloadPlugin(CustomTestCase):
     def _run_on_two_ranks(self, body) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
@@ -228,6 +264,25 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         Scheduler.handle_rpc_request, recaptures the original forward and leaves
         the configured batch sizes as they were."""
         self._run_on_two_ranks(_recapture_shapes)
+
+    def test_prefill_checks_each_request_and_rank(self):
+        """A missing replay cannot be offset by a double replay on the next request."""
+        self._run_on_two_ranks(_prefill_replays)
+        failed = FlushCacheReqOutput(success=False, message="busy")
+        with self.assertRaisesRegex(AssertionError, "busy"):
+            prefill._request(SimpleNamespace(flush_cache=lambda: failed), 1)
+
+    def test_prefill_attention_backend(self):
+        """CUDA needs an EXTEND-capable default without overriding HIP or the user."""
+        args = ["--cuda-graph-backend-prefill", "full"]
+        self.assertEqual(
+            prefill._server_args(args, cuda=True),
+            [*args, "--attention-backend", "flashinfer"],
+        )
+        self.assertEqual(prefill._server_args(args, cuda=False), args)
+        for override in (["--attention-backend", "fa3"], ["--attention-backend=fa3"]):
+            explicit = args + override
+            self.assertEqual(prefill._server_args(explicit, cuda=True), explicit)
 
     def test_control_calls_cross_the_messagepack_ipc(self):
         """A multimodal model carries RPCs over MessagePack, which takes only
