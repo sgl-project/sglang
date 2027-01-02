@@ -41,4 +41,9 @@ struct SparseMlaQ8Kv8PrefillParams {
   cutlass::bfloat16_t* __restrict__ out;
   float* __restrict__ max_logits;
   float* __restrict__ lse;
+
+  float* kvsplit_out;
+  float* kvsplit_m;
+  float* kvsplit_l;
+  int kvsplit_count;
 };

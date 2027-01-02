@@ -1284,6 +1284,38 @@ class _GraphBucket(enum.Enum):
         raise NotImplementedError(f"unsupported {forward_mode=}")
 
 
+def sparse_prefill_route_enabled(
+    forward_batch: ForwardBatch, *, num_qo_tokens: int, backend
+) -> bool:
+    """Whether this batch takes the sparse-prefill route on ``backend``."""
+    cp_active = is_cp_active(forward_batch)
+    cp_sparse_prefill = (
+        cp_active
+        and backend.is_dsv41
+        and get_platform().is_sm90
+        and not backend.mega_attn
+        and backend.token_to_kv_pool.request_window is None
+        and isinstance(
+            forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
+        )
+        and forward_batch.attn_cp_metadata.local_index is None
+        and not use_dsv4_q8kv8_sparse_prefill(backend.dsv4_prefill_backend)
+    )
+
+    return (
+        not backend.trtllm_attn
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and (not cp_active or cp_sparse_prefill)
+        and not get_platform().is_sm120
+        and backend.forward_metadata.late_layer_tail is None
+        and (
+            cp_sparse_prefill
+            or num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
+            or backend._prefer_sparse_prefill
+        )
+    )
+
+
 class DeepseekV4AttnBackend(
     AttentionBackend, C4IndexerBackendMixin, CompressorBackendMixin
 ):
@@ -1454,8 +1486,10 @@ class DeepseekV4AttnBackend(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires d_v=512, "
                     f"got {self.head_dim_v}."
                 )
-        self._q8kv8_qpad_buf = None
-        self._q8kv8_attn_sink_pad = None
+        # Keyed by padded head count: full prefill graphs captured for
+        # different token buckets can keep different head layouts alive.
+        self._q8kv8_qpad_bufs: dict[int, torch.Tensor] = {}
+        self._q8kv8_attn_sink_pads: dict[int, torch.Tensor] = {}
         self._q8kv8_identity_scale = None
         self.topk = get_spec().speculative_eagle_topk or 0
         assert self.topk in [0, 1], "MTP Topk > 1 not supported for DeepSeek V4"
@@ -3071,32 +3105,8 @@ class DeepseekV4AttnBackend(
     def _use_sparse_prefill(
         self, forward_batch: ForwardBatch, *, num_qo_tokens: int
     ) -> bool:
-
-        cp_active = is_cp_active(forward_batch)
-        cp_sparse_prefill = (
-            cp_active
-            and self.is_dsv41
-            and get_platform().is_sm90
-            and not self.mega_attn
-            and self.token_to_kv_pool.request_window is None
-            and isinstance(
-                forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
-            )
-            and forward_batch.attn_cp_metadata.local_index is None
-            and not use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
-        )
-
-        return (
-            not self.trtllm_attn
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and (not cp_active or cp_sparse_prefill)
-            and not get_platform().is_sm120
-            and self.forward_metadata.late_layer_tail is None
-            and (
-                cp_sparse_prefill
-                or num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
-                or self._prefer_sparse_prefill
-            )
+        return sparse_prefill_route_enabled(
+            forward_batch, num_qo_tokens=num_qo_tokens, backend=self
         )
 
     def _snapshot_prefill_shared_reads(
@@ -4969,7 +4979,7 @@ class DeepseekV4AttnBackend(
         q: torch.Tensor,
         attn_sink: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        """Pad TP-local heads to the SM90 kernel's 64-head CTA granularity."""
+        """Cast TP-local Q and pad heads only when the SM90 kernel requires it."""
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
             cast_q_fp8_for_q8kv8_prefill,
             q8kv8_padded_num_heads,
@@ -4978,11 +4988,13 @@ class DeepseekV4AttnBackend(
         num_tokens, num_heads, head_dim = q.shape
         padded_heads = q8kv8_padded_num_heads(num_heads)
 
-        qpad = getattr(self, "_q8kv8_qpad_buf", None)
+        qpad_bufs: dict[int, torch.Tensor] = getattr(self, "_q8kv8_qpad_bufs", None)
+        if qpad_bufs is None:
+            qpad_bufs = self._q8kv8_qpad_bufs = {}
+        qpad = qpad_bufs.get(padded_heads)
         if (
             qpad is None
             or qpad.shape[0] < num_tokens
-            or qpad.shape[1] != padded_heads
             or qpad.shape[2] != head_dim
             or qpad.device != q.device
         ):
@@ -4991,7 +5003,7 @@ class DeepseekV4AttnBackend(
                 dtype=fp8_dtype,
                 device=q.device,
             )
-            self._q8kv8_qpad_buf = qpad
+            qpad_bufs[padded_heads] = qpad
 
         qpad = qpad[:num_tokens]
 
@@ -5001,14 +5013,15 @@ class DeepseekV4AttnBackend(
             out=qpad,
         )
 
-        sink_pad = getattr(self, "_q8kv8_attn_sink_pad", None)
-        if (
-            sink_pad is None
-            or sink_pad.shape != (padded_heads,)
-            or sink_pad.device != q.device
-        ):
+        sink_pads: dict[int, torch.Tensor] = getattr(
+            self, "_q8kv8_attn_sink_pads", None
+        )
+        if sink_pads is None:
+            sink_pads = self._q8kv8_attn_sink_pads = {}
+        sink_pad = sink_pads.get(padded_heads)
+        if sink_pad is None or sink_pad.device != q.device:
             sink_pad = torch.zeros(padded_heads, dtype=torch.float32, device=q.device)
-            self._q8kv8_attn_sink_pad = sink_pad
+            sink_pads[padded_heads] = sink_pad
 
         sink_pad[:num_heads].copy_(attn_sink.reshape(-1)[:num_heads])
         if padded_heads > num_heads:
