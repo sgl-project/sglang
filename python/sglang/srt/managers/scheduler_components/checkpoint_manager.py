@@ -147,7 +147,7 @@ class SchedulerCheckpointManager:
         self._finish(step, error)
         if step == CheckpointReqType.RESTORE:
             out = CheckpointReqOutput(
-                success=True, message=self._error, state=self.state
+                success=error is None, message=self._error, state=self.state
             )
             for req in self._pp_restore_reqs:
                 self._send_output(out, req)

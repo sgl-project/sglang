@@ -325,5 +325,20 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertIn("another scheduler rank", replies[0].message)
 
 
+    def test_pipeline_restore_failure_answers_unsuccessful(self):
+        """A failed restore step must not answer waiting callers with
+        success=True."""
+        managers, request, iterate, calls, replies = _pipeline({}, {})
+        request(CheckpointReqType.PREPARE)
+        iterate()
+
+        managers[1]._resume_memory_occupation = MagicMock(
+            side_effect=RuntimeError("oom")
+        )
+        self.assertIsNone(request(CheckpointReqType.RESTORE))
+        iterate()
+        self.assertEqual(replies[0].state, CheckpointState.FAILED)
+        self.assertFalse(replies[0].success)
+
 if __name__ == "__main__":
     unittest.main()
