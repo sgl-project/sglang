@@ -678,7 +678,7 @@ def test_fasth3_single_file_defaults_to_its_trained_attention(
 @pytest.mark.parametrize(
     "options, device_ok",
     [
-        ({}, False),  # e.g. RTX 4090 / 5090: no VSA-H3 kernels
+        ({}, False),  # e.g. RTX 4090: no VSA-H3 kernels
         ({"enable_torch_compile": True}, True),
         ({"enable_breakable_cuda_graph": True}, True),
         ({"ring_degree": 2}, True),
