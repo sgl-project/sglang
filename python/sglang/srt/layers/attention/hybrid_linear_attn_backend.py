@@ -143,6 +143,7 @@ class MambaAttnBackendBase(AttentionBackend):
         self.pad_slot_id = PAD_SLOT_ID
         self.device = model_runner.device
         self.topk = get_spec().speculative_eagle_topk or 0
+        self.tree_verify = self.topk > 1 or model_runner.spec_algorithm.is_ngram()
         self.is_draft_worker = model_runner.is_draft_worker
         self.req_to_token_pool: HybridReqToTokenPool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
@@ -453,7 +454,7 @@ class MambaAttnBackendBase(AttentionBackend):
                         device=forward_batch.input_ids.device,
                     )
 
-                if self.topk > 1:
+                if self.tree_verify:
                     retrieve_next_token = forward_batch.spec_info.retrieve_next_token
                     retrieve_next_sibling = (
                         forward_batch.spec_info.retrieve_next_sibling
@@ -652,10 +653,10 @@ class MambaAttnBackendBase(AttentionBackend):
         self.forward_metadata = self._forward_metadata(forward_batch)
 
     def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
-        # The target verify replay prep (_replay_metadata) at topk 1 is device ops into
-        # the per-bs static buffers for unpadded replays (num_padding == 0); padded
-        # replays stay off via supports_padded_metadata_preparation_under_graph() == False.
-        if self.topk > 1:
+        # Chain target verify replay prep is device ops into the per-bs static
+        # buffers for unpadded replays (num_padding == 0); padded replays stay off
+        # via supports_padded_metadata_preparation_under_graph() == False.
+        if self.tree_verify:
             return False, "tree verify"
         if not self._fused_state_indices_ok:
             return False, "the unfused state-index path"
@@ -671,12 +672,12 @@ class MambaAttnBackendBase(AttentionBackend):
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
     ):
         # Plan-stream fixup: slot indices / static query_start_loc are
-        # draft-independent, but tree verify (topk > 1) copies the
-        # draft-produced tree links into the captured buffers on the plan
+        # draft-independent, but tree verify copies the draft-produced tree
+        # links into the captured buffers on the plan
         # stream, racing the draft — re-copy after the stream join. Eager
         # verify reads the spec_info tensors directly; parent links are
         # derived from these buffers at execution time.
-        if self.topk <= 1 or cuda_graph_bs is None:
+        if not self.tree_verify or cuda_graph_bs is None:
             return
         if (
             not isinstance(spec_info, EagleVerifyInput)
@@ -1101,7 +1102,7 @@ class MambaAttnBackendBase(AttentionBackend):
             bs, req_pool_indices
         )
 
-        if forward_mode.is_target_verify() and self.topk > 1:
+        if forward_mode.is_target_verify() and self.tree_verify:
             # retrieve_* are None during capture, so skip the copy.
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
@@ -1298,7 +1299,7 @@ class MambaAttnBackendBase(AttentionBackend):
             bs, req_pool_indices, num_padding
         )
 
-        if is_target_verify and self.topk > 1:
+        if is_target_verify and self.tree_verify:
             if (
                 spec_info is not None
                 and getattr(spec_info, "retrieve_next_token", None) is not None

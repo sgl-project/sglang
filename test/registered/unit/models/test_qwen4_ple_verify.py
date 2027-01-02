@@ -1,4 +1,4 @@
-"""Qwen4 PLE verify padding must not overwrite live request state."""
+"""Qwen4 PLE verify must preserve request state and draft-tree ancestry."""
 
 import unittest
 from contextlib import contextmanager
@@ -12,10 +12,54 @@ from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen4_exp
+from sglang.srt.speculative.ngram_info import NgramVerifyInput
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestQwen4PLETreeContexts(CustomTestCase):
+    def test_single_branch_matches_contiguous_windows(self):
+        history = torch.tensor([[90, 91]])
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        parents = torch.tensor([[-1, 0, 1, 2]])
+
+        actual = qwen4_exp._build_tree_windows(history, tokens, parents)
+        expected = torch.cat((history, tokens), dim=1).unfold(1, 3, 1)
+
+        torch.testing.assert_close(actual, expected)
+
+    def test_multi_branch_windows_follow_each_nodes_ancestors(self):
+        history = torch.tensor([[90, 91]])
+        tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        next_token = torch.tensor([[1, 3, 5, -1, -1, -1]])
+        next_sibling = torch.tensor([[-1, 2, -1, 4, -1, -1]])
+
+        parents = qwen4_exp._tree_parent_indices(next_token, next_sibling)
+        actual = qwen4_exp._build_tree_windows(history, tokens, parents)
+
+        self.assertEqual(parents.tolist(), [[-1, 0, 0, 1, 1, 2]])
+        self.assertEqual(
+            actual.tolist(),
+            [[[90, 91, 1], [91, 1, 2], [91, 1, 3], [1, 2, 4], [1, 2, 5], [1, 3, 6]]],
+        )
+
+    def test_root_boundary_and_partial_rows_use_prefix_or_eos(self):
+        eos = 17
+        history = torch.tensor([[80, 81], [90, 91]])
+        tokens = torch.tensor([[1, 2, 3, 4], [5, 6, eos, eos]])
+        parents = torch.tensor([[-1, 0, 0, 1], [-1, 0, 1, 2]])
+        valid = torch.tensor([[True, True, True, True], [True, True, False, False]])
+
+        actual = qwen4_exp._build_tree_windows(history, tokens, parents)
+        actual = torch.where(valid[:, :, None], actual, eos)
+
+        self.assertEqual(actual[0, 0].tolist(), [80, 81, 1])
+        self.assertEqual(actual[0, 2].tolist(), [81, 1, 3])
+        self.assertEqual(actual[1, 1].tolist(), [91, 5, 6])
+        self.assertEqual(actual[1, 2:].tolist(), [[eos] * 3, [eos] * 3])
 
 
 class TestQwen4QSAIdle(CustomTestCase):
@@ -71,7 +115,16 @@ class TestQwen4QSAIdle(CustomTestCase):
 
 class TestQwen4PLEVerifyPadding(CustomTestCase):
     @contextmanager
-    def _case(self, pp_spec, lengths, padding_slot=-1, with_cache_loc=True):
+    def _case(
+        self,
+        pp_spec,
+        lengths,
+        padding_slot=-1,
+        with_cache_loc=True,
+        spec_algorithm=None,
+        spec_info=None,
+        tree_links=None,
+    ):
         width, pool_size, channels, history = 3, 6, 2, 2
         conv = ShortConvPool(
             size=pool_size,
@@ -108,7 +161,8 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
             if with_cache_loc
             else None,
             extend_seq_lens=None if lengths is None else torch.tensor(lengths),
-            spec_info=SimpleNamespace(draft_token_num=width, topk=1),
+            spec_algorithm=spec_algorithm,
+            spec_info=spec_info or SimpleNamespace(draft_token_num=width, topk=1),
         )
         router = SimpleNamespace(
             read=lambda *_: SimpleNamespace(view=conv, view_layer_id=0),
@@ -118,7 +172,13 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
         backend = SimpleNamespace(
             forward_state_slots=lambda *_: SimpleNamespace(
                 working=torch.tensor([3, 5, padding_slot])
-            )
+            ),
+            linear_attn_backend=SimpleNamespace(
+                forward_metadata=SimpleNamespace(
+                    retrieve_next_token=None if tree_links is None else tree_links[0],
+                    retrieve_next_sibling=None if tree_links is None else tree_links[1],
+                )
+            ),
         )
         with (
             envs.SGLANG_ENABLE_PP_SPEC.override(pp_spec),
@@ -138,6 +198,63 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                 fb.input_ids, fb, ngram_size=history + 1, ngram_eos_token_id=17
             )
             yield SimpleNamespace(fb=fb, batch=batch, conv=conv, ngram=ngram)
+
+    def test_ngram_tree_topk_greater_than_one_uses_branch_contexts(self):
+        next_token = torch.tensor([[1, -1, -1], [1, -1, -1], [1, -1, -1]])
+        next_sibling = torch.tensor([[-1, 2, -1], [-1, 2, -1], [-1, 2, -1]])
+        spec_info = NgramVerifyInput(
+            custom_mask=torch.ones(27, dtype=torch.bool),
+            retrieve_next_token=next_token,
+            retrieve_next_sibling=next_sibling,
+            draft_token_num=3,
+        )
+        with self._case(
+            False,
+            [3, 2, 0],
+            spec_algorithm=SpeculativeAlgorithm.NGRAM,
+            spec_info=spec_info,
+            tree_links=(next_token, next_sibling),
+        ) as case:
+            self.assertEqual(case.batch.tree_parent_indices.tolist(), [[-1, 0, 0]] * 3)
+            self.assertEqual(
+                case.batch.ngram_context[0].tolist(),
+                [[6, 7, 1], [7, 1, 2], [7, 1, 3]],
+            )
+            self.assertEqual(
+                case.batch.ngram_context[1].tolist(),
+                [[10, 11, 4], [11, 4, 5], [17, 17, 17]],
+            )
+            self.assertEqual(case.batch.ngram_context[2].tolist(), [[17] * 3] * 3)
+
+            x = torch.arange(1, 19, dtype=torch.float32).reshape(9, 2)
+            layer = SimpleNamespace(
+                layer_id=0,
+                conv_channels=2,
+                short_conv_state_len=2,
+                short_conv_dilation=1,
+                conv1d=SimpleNamespace(weight=torch.ones(2, 1, 3)),
+            )
+            qwen4_exp.Qwen4ExpPLELayer._short_conv(layer, x, case.fb, case.batch)
+            self.assertEqual(
+                case.conv.layer_intermediate_cache(0)[0].tolist(),
+                [[[13, 1], [15, 2]], [[1, 3], [2, 4]], [[1, 5], [2, 6]]],
+            )
+            self.assertEqual(
+                case.conv.layer_intermediate_cache(0)[1].tolist(),
+                [[[21, 7], [23, 8]], [[7, 9], [8, 10]], [[0, 0], [0, 0]]],
+            )
+
+            qwen4_exp._commit_ple_batch(case.batch, case.fb)
+            torch.testing.assert_close(
+                case.ngram.intermediate_context[:3],
+                case.batch.ngram_context[:, :, 1:],
+            )
+
+    def test_non_ngram_tree_remains_rejected(self):
+        spec_info = SimpleNamespace(draft_token_num=3, topk=2)
+        with self.assertRaisesRegex(NotImplementedError, "supports only topk=1"):
+            with self._case(False, [3, 3, 0], spec_info=spec_info):
+                pass
 
     def test_verify_padding_masks_tokens_without_length_metadata(self):
         for padding_slot, with_cache_loc in ((-1, True), (5, True), (-1, False)):
