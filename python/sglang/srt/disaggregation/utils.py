@@ -487,7 +487,7 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def kv_layout_signature(kv_args: KVArgs) -> int:
+def kv_layout_signature(kv_args: KVArgs, dcp_size: int = 1) -> int:
     """Identify the KV layout a checksum digests.
 
     Two sides can compare digests only if they cover the same bytes. A prefill
@@ -495,9 +495,10 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
     layer-sharded prefill owns fewer buffers; the same byte sizes under another
     dtype or page layout (fp16 vs bf16, two V4 layouts) hold other bytes; a
     prefill keeping a longer window tail than its decode digests more of that
-    window's pages. Shipped beside the digest, so those become one logged skip
-    instead of a mismatch on every request. Positive int64 and never 0, which
-    marks "no digest" in the metadata row.
+    window's pages; a decode under DCP holds one rank's share of each page a
+    DCP1 prefill digests whole. Shipped beside the digest, so those become one
+    logged skip instead of a mismatch on every request. Positive int64 and
+    never 0, which marks "no digest" in the metadata row.
     """
     layout = (
         kv_args.page_size,
@@ -509,6 +510,11 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
         [list(lens) for lens in kv_args.state_item_lens],
         list(getattr(kv_args, "state_window_tails", None) or ()),
     )
+    if dcp_size > 1:
+        # Only a width that shards the pages extends the layout: a DCP1 peer
+        # keeps the encoding of a build without this field, so a mixed pair
+        # still compares the digests it can compare.
+        layout = (*layout, dcp_size)
     raw = hashlib.blake2b(repr(layout).encode(), digest_size=8).digest()
     return int.from_bytes(raw, "big") >> 1 | 1
 

@@ -99,7 +99,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
+from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens, dsa_shards_index_k
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import (
     DecodePressure,
@@ -832,7 +832,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
-            self.kv_checksum_signature = kv_layout_signature(kv_args)
+            self.kv_checksum_signature = kv_layout_signature(
+                kv_args, get_parallel().attn_dcp_size
+            )
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
                 kv_args, torch.device(f"cuda:{get_device().gpu_id}")
             )
@@ -942,6 +944,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
+        )
+        # NPU decodes lay out a DCP index-K by their own page-interleaved rule.
+        kv_args.dsa_index_k_replicated = (
+            not _is_npu
+            and get_parallel().attn_dcp_size > 1
+            and StateType.DSA in (kv_args.state_types or [])
+            and not dsa_shards_index_k()
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool

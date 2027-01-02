@@ -12,6 +12,7 @@ import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import (
     TransferInfo as MooncakeTransferInfo,
@@ -147,6 +148,14 @@ class TestLateTransferInfo(CustomTestCase):
         sender.conclude_state = KVPoll.Success
         sender._owns_bootstrap_room = True
         return sender
+
+    @staticmethod
+    def _open_sender(mgr, room):
+        with patch(
+            "sglang.srt.disaggregation.common.conn.get_parallel",
+            return_value=SimpleNamespace(num_dp_ranks=1),
+        ):
+            return CommonKVSender(mgr, "127.0.0.1:9000", room)
 
     def _close_room(self, mgr, room):
         mgr.request_status[room] = KVPoll.Success
@@ -336,6 +345,51 @@ class TestLateTransferInfo(CustomTestCase):
                     self.assertEqual(mgr.request_status, {})
                     self.assertEqual(mgr.transfer_infos, {})
                     self.assertEqual(mgr.req_to_decode_prefix_len, {})
+
+    def test_an_abort_retires_metadata_no_sender_will_clear(self):
+        """A rebootstrap cancelled before its /generate leaves a stage with the
+        metadata and no sender, so clear() never runs for the room."""
+        spec = self._backend_specs()[0]
+        abort = AbortNotification(room=201, decode_ip=None, decode_port=None)
+
+        for name, required in (("complete", 1), ("partial", 2)):
+            with self.subTest(metadata=name):
+                mgr = self._make_manager(spec.manager_class)
+                mgr._on_transfer(
+                    self._make_info(spec, 201, required_dst_info_num=required)
+                )
+                self.assertIn(201, mgr.transfer_infos)
+
+                mgr._on_abort_notification(abort)
+
+                self.assertEqual(mgr.transfer_infos, {})
+
+        # A /generate that was only late still finds its room failed.
+        mgr = self._make_manager(spec.manager_class)
+        mgr._on_transfer(self._make_info(spec, 201))
+        mgr._on_abort_notification(abort)
+        sender = self._open_sender(mgr, 201)
+        self.assertEqual(mgr.request_status[201], KVPoll.Failed)
+        sender.clear()
+        self._assert_room_absent(mgr, 201)
+
+    def test_an_abort_keeps_metadata_a_sender_still_needs(self):
+        """The sender names every decode rank of the room from the metadata when
+        it reports the failure, and retires it in clear()."""
+        spec = self._backend_specs()[0]
+        mgr = self._make_manager(spec.manager_class)
+        sender = self._open_sender(mgr, 202)
+        mgr._on_transfer(self._make_info(spec, 202))
+
+        mgr._on_abort_notification(
+            AbortNotification(room=202, decode_ip=None, decode_port=None)
+        )
+
+        self.assertEqual(mgr.request_status[202], KVPoll.Failed)
+        self.assertEqual(mgr._room_notify_targets(202), [("127.0.0.1", 9000)])
+        sender.clear()
+        self._assert_room_absent(mgr, 202)
+        self.assertFalse(mgr._sender_rooms)
 
 
 if __name__ == "__main__":

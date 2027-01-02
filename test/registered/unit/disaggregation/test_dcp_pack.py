@@ -322,6 +322,101 @@ class TestTryDcpPack(CustomTestCase):
         self.assertEqual(copy_mock.call_args.args[3], [8, 12])
 
 
+class TestGatherOrdering(CustomTestCase):
+    """The gather waits on the calling thread's current stream unless the
+    caller already ordered it, as the PD transfer worker does by synchronizing
+    TransferKVChunk.wait_event before it reads the source KV."""
+
+    def _waited_streams(self, **kwargs) -> list:
+        pack = torch.zeros(64, dtype=torch.uint8)
+        waited = []
+        gather_stream = SimpleNamespace(
+            wait_stream=waited.append, synchronize=lambda: None
+        )
+        buf = SimpleNamespace(
+            buffer=pack,
+            fits=lambda n: n <= pack.numel(),
+            get_ptr=lambda: 0x1000,
+            get_size=lambda: pack.numel(),
+            get_gather_stream=lambda: gather_stream,
+            producer_stream=lambda: "producer",
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp.pack.device_stream_context",
+                return_value=nullcontext(),
+            ),
+            patch("sglang.srt.disaggregation.common.dcp.pack.copy_mla_rows_into_pack"),
+        ):
+            try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000],
+                src_token_indices=np.array([0, 1], dtype=np.int64),
+                token_item_lens=[8],
+                **kwargs,
+            )
+        return waited
+
+    def test_the_gather_waits_on_the_producer_by_default(self):
+        self.assertEqual(self._waited_streams(), ["producer"])
+
+    def test_a_src_ready_caller_skips_the_wait(self):
+        self.assertEqual(self._waited_streams(src_ready=True), [])
+
+
+class TestGatherStreamPriority(CustomTestCase):
+    """Only a PD DCP pack buffer gathers at high priority. Every other staging
+    buffer, including a TP-up SWA gather, keeps the default, where a gather
+    must not jump the next forward."""
+
+    def test_only_a_dcp_pack_buffer_on_cuda_takes_a_priority(self):
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            StagingBuffer,
+            gather_stream_priority,
+        )
+
+        self.assertEqual(gather_stream_priority("cuda", True), -1)
+        self.assertIsNone(gather_stream_priority("cuda", False))
+        self.assertIsNone(gather_stream_priority("npu", True))
+
+        # NPU's pack buffer skips StagingBuffer.__init__, so the flag has to
+        # be a class attribute or its first gather raises.
+        class _Subclass(StagingBuffer):
+            def __init__(self):
+                pass
+
+        self.assertFalse(_Subclass().high_priority_gather)
+
+    def test_pack_buffers_are_built_with_it(self):
+        from sglang.srt.disaggregation.common import dcp
+
+        made = {}
+
+        def fake_allocate(register_fn, make_buffer, count, size_bytes, max_tokens):
+            made.update(make_buffer.keywords)
+            return []
+
+        with patch.object(dcp.pack, "allocate_registered_pack_buffers", fake_allocate):
+            dcp.pack.init_dcp_pack_buffers(
+                None,
+                SimpleNamespace(
+                    kv_item_lens=[16],
+                    page_size=1,
+                    num_draft_entries=0,
+                    gpu_id=0,
+                    state_types=[],
+                    state_item_lens=[],
+                    dsa_index_k_token_bytes=None,
+                ),
+                1,
+                2,
+                8,
+                device_type="cuda",
+            )
+
+        self.assertTrue(made["high_priority_gather"])
+
+
 class TestDcpTransferPlanPartitionsAcrossDecodeRanks(CustomTestCase):
     """PD + DCP, without a transport: does every prefill token reach the one
     decode rank that will later read it?

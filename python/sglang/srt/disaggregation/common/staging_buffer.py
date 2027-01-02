@@ -385,6 +385,15 @@ def _cached_scatter_i64(key: tuple, values: list[int], device) -> torch.Tensor:
     return tensor
 
 
+def gather_stream_priority(device_type: str, high_priority: bool) -> Optional[int]:
+    """The gather stream's priority, or None for the device default. A PD DCP
+    pack buffer's gathers are short copies a send waits on, which at the
+    default priority queue behind the forward's kernels; every other buffer
+    keeps it, where a gather must not jump the next forward. The driver clamps
+    a priority the device does not offer, so -1 is safe everywhere."""
+    return -1 if high_priority and device_type == "cuda" else None
+
+
 class StagingBuffer:
     """Pre-allocated GPU staging buffer for bulk KV transfer.
 
@@ -393,14 +402,20 @@ class StagingBuffer:
     NVLink/MNNVL transport (requires cuMemCreate-backed memory).
     """
 
+    # See gather_stream_priority. Set in __init__; the class default covers a
+    # subclass with its own constructor, such as NPU's pack buffer.
+    high_priority_gather: bool = False
+
     def __init__(
         self,
         size_bytes: int,
         device: str,
         gpu_id: int,
         custom_mem_pool=None,
+        high_priority_gather: bool = False,
     ):
         self.size_bytes = size_bytes
+        self.high_priority_gather = high_priority_gather
         self.nixl_poisoned = False
         if isinstance(device, str):
             device = torch.device(device)
@@ -488,7 +503,15 @@ class StagingBuffer:
 
     def get_gather_stream(self) -> torch.Stream:
         if self._gather_stream is None:
-            self._gather_stream = self.create_stream()
+            priority = gather_stream_priority(
+                self.device.type, self.high_priority_gather
+            )
+            if priority is None:
+                self._gather_stream = self.create_stream()
+            else:
+                self._gather_stream = torch.cuda.Stream(
+                    device=self.device, priority=priority
+                )
         return self._gather_stream
 
 

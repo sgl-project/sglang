@@ -3,6 +3,7 @@ import ctypes
 import unittest
 from collections import defaultdict
 from functools import partial
+from itertools import product
 from queue import SimpleQueue
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -19,7 +20,10 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    dcp_replicated_index_k_pages,
+)
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -721,24 +725,36 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
             ),
             dcp_token_item_lens=[width, width],
         )
-        with (
-            patch(
-                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
-                side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
-            ),
-            concurrent.futures.ThreadPoolExecutor() as executor,
-        ):
-            result = MooncakeKVManager.send_kvcache_dcp(
-                manager,
-                peers["session"],
-                src_pages,
-                np.array([2], dtype=np.int32),
-                src_page_offset=0,
-                decode_prefix_len=0,
-                num_kv_tokens=tokens,
-                executor=executor,
-                pack_buffer=SimpleNamespace(get_ptr=lambda: 500000),
-            )
+        # Every pack this send issues, and whether it was told the source
+        # writes are already ordered against the gather.
+        src_ready_seen = []
+
+        def record(**kwargs):
+            src_ready_seen.append(kwargs["src_ready"])
+            return pack(**{"pack_offset_bytes": 0, **kwargs})
+
+        def send(**kwargs):
+            with (
+                patch(
+                    "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
+                    side_effect=record,
+                ),
+                concurrent.futures.ThreadPoolExecutor() as executor,
+            ):
+                return MooncakeKVManager.send_kvcache_dcp(
+                    manager,
+                    peers["session"],
+                    src_pages,
+                    np.array([2], dtype=np.int32),
+                    src_page_offset=0,
+                    decode_prefix_len=0,
+                    num_kv_tokens=tokens,
+                    executor=executor,
+                    pack_buffer=SimpleNamespace(get_ptr=lambda: 500000),
+                    **kwargs,
+                )
+
+        result = send()
         self.assertEqual(result, 0)
         owned = np.arange(1, tokens, dcp)
         src_rows = src_pages[owned // page_size] * page_size + owned % page_size
@@ -749,6 +765,14 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
             draft.reshape(-1, width)[src_rows],
         )
         self.assertEqual(len(draft_blocks), 1)
+        # A direct caller has ordered nothing, so every pack keeps the gather's
+        # producer wait; only transfer_worker, which synchronizes
+        # TransferKVChunk.wait_event first, may hand the promise down.
+        self.assertEqual(src_ready_seen, [False] * len(src_ready_seen))
+        self.assertTrue(src_ready_seen)
+        src_ready_seen.clear()
+        send(src_ready=True)
+        self.assertEqual(src_ready_seen, [True] * len(src_ready_seen))
 
 
 class TestDcpDsaIndexKTransfer(unittest.TestCase):
@@ -772,8 +796,8 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                 start = page_size * value_bytes + off * scale_bytes
                 pages[page, start : start + scale_bytes] = scale
 
-        for dst_rank in range(dcp):
-            with self.subTest(dst_rank=dst_rank):
+        for replicated, dst_rank in product((False, True), range(dcp)):
+            with self.subTest(replicated=replicated, dst_rank=dst_rank):
                 layers = {500000: None, 600000: None}
                 src_buffers = {10000: np.zeros(1024 * 8, dtype=np.uint8)}
                 for base in layers:
@@ -781,14 +805,20 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                     write(src, src_rows, keys, scales)
                     src_buffers[base] = src
                 dst_buffers = {
-                    base: np.zeros(8 * page_bytes, dtype=np.uint8)
+                    # A replicated decode holds dcp times the pages of one rank.
+                    base: np.zeros(24 * page_bytes, dtype=np.uint8)
                     for base in (1000000, 5000000, 6000000)
                 }
+
+                # Which destination buffers the send wrote to at all; the
+                # main KV source here is zeroed, so its bytes prove nothing.
+                touched = set()
 
                 def transfer(session, blocks):
                     for src, dst, size in blocks:
                         src_base = max(b for b in src_buffers if b <= src)
                         dst_base = max(b for b in dst_buffers if b <= dst)
+                        touched.add(dst_base)
                         dst_buffers[dst_base][
                             dst - dst_base : dst - dst_base + size
                         ] = src_buffers[src_base][
@@ -814,7 +844,11 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                     attn_tp_size=8,
                     max_transfer_batch_indices=0,
                     enable_custom_mem_pool=False,
-                    get_mla_kv_ptrs_with_pp=lambda src, dst, *_: (src, dst, len(src)),
+                    get_mla_kv_ptrs_with_pp=lambda src, dst, *_: (
+                        src,
+                        dst,
+                        len(src),
+                    ),
                 )
                 peer = attach_mooncake_transport(
                     manager,
@@ -827,6 +861,11 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         state_item_lens=[[page_bytes, page_bytes]],
                         dcp_size=dcp,
                         dcp_rank=dst_rank,
+                        dsa_index_k_replicated=replicated,
+                        # Without this the planner gives every rank a draft row
+                        # per token, so no plan is ever empty and the short
+                        # window below never reaches the index-K-only send.
+                        draft_rows_dcp_collapsed=True,
                     ),
                     dcp_token_item_lens=[8],
                 )["session"]
@@ -844,13 +883,57 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         dsa_index_k=index_k,
                     )
                 self.assertEqual(result, 0)
-                owned = np.arange(dst_rank, tokens, dcp)
-                expected = np.zeros(8 * page_bytes, dtype=np.uint8)
-                write(
-                    expected, 2 * page_size + owned // dcp, keys[owned], scales[owned]
-                )
+                expected = np.zeros(24 * page_bytes, dtype=np.uint8)
+                if replicated:
+                    # Every rank scores all of index-K, so it gets every page
+                    # whole: prefill page j lands on decode page dst * dcp + j.
+                    pages = expected.reshape(-1, page_bytes)
+                    source = src_buffers[500000].reshape(-1, page_bytes)
+                    for j, src_page in enumerate(src_pages):
+                        pages[2 * dcp + j] = source[src_page]
+                else:
+                    owned = np.arange(dst_rank, tokens, dcp)
+                    write(
+                        expected,
+                        2 * page_size + owned // dcp,
+                        keys[owned],
+                        scales[owned],
+                    )
                 for base in (5000000, 6000000):
                     np.testing.assert_array_equal(dst_buffers[base], expected)
+
+                if not replicated:
+                    continue
+                # A short final window: ranks past it own no target row, so
+                # the send carries index-K alone, and still carries all of it.
+                for base in dst_buffers:
+                    dst_buffers[base][:] = 0
+                touched.clear()
+                with concurrent.futures.ThreadPoolExecutor() as executor:
+                    self.assertEqual(
+                        MooncakeKVManager.send_kvcache_dcp(
+                            manager,
+                            peer,
+                            src_pages[:1],
+                            np.array([2], dtype=np.int32),
+                            src_page_offset=0,
+                            decode_prefix_len=0,
+                            num_kv_tokens=3,
+                            executor=executor,
+                            dsa_index_k=index_k,
+                        ),
+                        0,
+                    )
+                short = np.zeros(24 * page_bytes, dtype=np.uint8)
+                short.reshape(-1, page_bytes)[2 * dcp] = src_buffers[500000].reshape(
+                    -1, page_bytes
+                )[src_pages[0]]
+                for base in (5000000, 6000000):
+                    np.testing.assert_array_equal(dst_buffers[base], short)
+                # Three tokens over dcp_size 8: only ranks 0-2 own one. The
+                # rest have an empty plan, carry no main KV at all, and must
+                # still receive index-K.
+                self.assertEqual(1000000 in touched, dst_rank < 3)
 
 
 class TestDcpVectorizedDescriptors(CustomTestCase):
@@ -879,7 +962,11 @@ class TestDcpPackLifetime(CustomTestCase):
             enable_custom_mem_pool=True
         )
         manager.kv_args = SimpleNamespace(
-            page_size=1, kv_layer_ids=[], kv_data_ptrs=[1000, 2000], num_draft_entries=0
+            page_size=1,
+            kv_layer_ids=[],
+            kv_data_ptrs=[1000, 2000],
+            num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         source = np.array([11], dtype=np.uint8)
         observed = []
@@ -1122,6 +1209,63 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         self.assertEqual(manager.request_status[1], KVPoll.Failed)
         manager.maybe_send_extra.assert_not_called()
         manager.send_aux.assert_not_called()
+
+
+class TestReplicatedDcpDsaIndexKTransfer(CustomTestCase):
+    """A GLM-5.x DCP decode scores the whole index-K on every rank, so the
+    prefill sends every page to every rank instead of the rank's own tokens."""
+
+    PAGE = 64
+    DCP = 4
+
+    def _pages(self, *, src_page_offset, num_kv_tokens, src_pages, dst_pages):
+        return dcp_replicated_index_k_pages(
+            np.array(src_pages, dtype=np.int32),
+            np.array(dst_pages, dtype=np.int32),
+            src_page_offset=src_page_offset,
+            num_kv_tokens=num_kv_tokens,
+            physical_page_size=self.PAGE,
+            dcp_size=self.DCP,
+        )
+
+    def test_replicated_index_k_gets_every_page(self):
+        """Prefill page j lands on decode page dst[j // dcp] * dcp + j % dcp:
+        a decode virtual page spans dcp pages of the prefill's size."""
+        src, dst = self._pages(
+            src_page_offset=0,
+            num_kv_tokens=8 * self.PAGE,
+            src_pages=range(100, 108),
+            dst_pages=[10, 20],
+        )
+
+        np.testing.assert_array_equal(src, np.arange(100, 108))
+        np.testing.assert_array_equal(dst, [40, 41, 42, 43, 80, 81, 82, 83])
+
+    def test_a_chunk_starting_mid_page_keeps_its_offset(self):
+        """src_page_offset is the chunk's first page within the request, so a
+        chunk that starts inside a decode virtual page stays aligned to it."""
+        src, dst = self._pages(
+            src_page_offset=2,
+            num_kv_tokens=4 * self.PAGE,
+            src_pages=range(200, 204),
+            dst_pages=[10, 20],
+        )
+
+        np.testing.assert_array_equal(src, np.arange(200, 204))
+        np.testing.assert_array_equal(dst, [42, 43, 80, 81])
+
+    def test_a_partial_page_still_transfers_whole(self):
+        """AITER preshuffles keys inside a page, so a chunk shorter than a page
+        still moves the whole page."""
+        src, dst = self._pages(
+            src_page_offset=0,
+            num_kv_tokens=2,
+            src_pages=[100, 101],
+            dst_pages=[10],
+        )
+
+        np.testing.assert_array_equal(src, [100])
+        np.testing.assert_array_equal(dst, [40])
 
 
 if __name__ == "__main__":

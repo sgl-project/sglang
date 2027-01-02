@@ -416,6 +416,12 @@ class CommonKVManager(BaseKVManager):
     # Room -> perf_counter() when its transfer finished (Success with no staging
     # chunk outstanding); None when this manager does not time its transfers.
     _success_times: Optional[Dict[int, float]] = None
+    # Bootstrap address -> the rooms that found its cached /route answer
+    # unusable; the last of them to clear drops the entry. Created on first use.
+    _stale_route_rooms: Optional[Dict[str, Set[int]]] = None
+    # Rooms a local sender has open: its clear() retires their transfer_infos.
+    # Created on first use.
+    _sender_rooms: Optional[Set[int]] = None
 
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
@@ -1115,6 +1121,15 @@ class CommonKVManager(BaseKVManager):
         self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
         self.update_status(bootstrap_room, KVPoll.Failed)
 
+    def _drop_unopened_transfer_info(self, room: int) -> None:
+        """Decode aborted the room. Without a sender nothing here sends it and
+        no clear() retires its transfer info, so drop it now. A sender still
+        reads the info to notify the room's other decode ranks. The Failed
+        status stays: a sender that opens the room later must find it."""
+        with self._status_lock:
+            if room not in (self._sender_rooms or ()):
+                self.transfer_infos.pop(room, None)
+
     def _add_staging_outstanding(
         self, room: int, delta: int, *, if_counted: bool = False
     ) -> int:
@@ -1298,6 +1313,12 @@ class CommonKVManager(BaseKVManager):
                 failure_reason=reason,
             )
 
+    def registration_unsupported_reason(self, version: WireVersion) -> Optional[str]:
+        """Why this decode cannot register over `version`; None when it can.
+        A backend overrides it when a layout it reports needs a version the
+        peer did not negotiate."""
+        return None
+
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
         return self.build_receiver_registration_message()
@@ -1461,6 +1482,17 @@ class CommonKVManager(BaseKVManager):
         if self._success_times is None:
             return None
         return self._success_times.pop(bootstrap_room, None)
+
+    def note_stale_route(self, bootstrap_addr: str, bootstrap_room: int) -> None:
+        """This room could not use the cached /route answer for the address.
+
+        Dropping it here would fail the sibling rooms of the same batch in
+        init(), so the drop waits until every room that reported it has left
+        the address; see CommonKVReceiver._clear.
+        """
+        if self._stale_route_rooms is None:
+            self._stale_route_rooms = {}
+        self._stale_route_rooms.setdefault(bootstrap_addr, set()).add(bootstrap_room)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """A room's send record, shared by bootstrap and the transfer worker."""
@@ -2091,7 +2123,10 @@ class CommonKVManager(BaseKVManager):
         registration. Combining them yields ``http://{host}:{prefill_http_port}``
         with no router-injected ``pd_rebootstrap_prefill_url``.
         """
-        prefill_info = self.prefill_info_table.get(kv_receiver.bootstrap_addr)
+        # The receiver's own answer, bound in init() before any policy can get
+        # here: a timeout or a replacement elsewhere at this address must not
+        # move a request that is already talking to one prefill.
+        prefill_info = kv_receiver.prefill_info
         if prefill_info is None or prefill_info.prefill_http_port is None:
             return None
         host = NetworkAddress.parse(kv_receiver.bootstrap_addr).host
@@ -2129,6 +2164,15 @@ class CommonKVManager(BaseKVManager):
         ranks fall back to the per-request waiting-timeout safety net).
         """
         if self.attn_tp_rank != 0 or self.attn_cp_rank != 0 or self.pp_rank != 0:
+            return
+        if self.check_status(kv_receiver.bootstrap_room) == KVPoll.Failed:
+            # A heartbeat can fail the room after its metadata went out, and the
+            # bound route would still let the POST land. Without deferred KV
+            # release the decode may already have given those pages away.
+            self._fail_prefill_recompute(
+                kv_receiver,
+                "PD retract rebootstrap: the room failed before its /generate.",
+            )
             return
         prefill_url = self._resolve_rebootstrap_prefill_url(kv_receiver)
         if not prefill_url:
@@ -3316,6 +3360,9 @@ class CommonKVSender(BaseKVSender):
                 mgr.update_status(bootstrap_room, KVPoll.Failed)
                 self.conclude_state = KVPoll.Failed
                 return
+        if mgr._sender_rooms is None:
+            mgr._sender_rooms = set()
+        mgr._sender_rooms.add(bootstrap_room)
         if self.kv_mgr.is_dummy_cp_rank:
             # Non-authoritative CP ranks are dummy participants.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
@@ -3725,6 +3772,8 @@ class CommonKVSender(BaseKVSender):
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
+        if self.kv_mgr._sender_rooms is not None:
+            self.kv_mgr._sender_rooms.discard(self.bootstrap_room)
 
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
@@ -3940,6 +3989,11 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
             if time.time() - self._prefill_wait_start >= self.kv_mgr.waiting_timeout:
+                # Same reasons as the transfer timeout: the pooled endpoints may
+                # be gone, and the peer may no longer speak the version the
+                # cached /route answer negotiated.
+                self.invalidate_cached_bootstrap_infos()
+                self.kv_mgr.note_stale_route(self.bootstrap_addr, self.bootstrap_room)
                 self.abort()
                 self.kv_mgr.record_failure(
                     self.bootstrap_room, "Timed out waiting for prefill completion"
@@ -3974,9 +4028,16 @@ class CommonKVReceiver(BaseKVReceiver):
             and _pinfo.enable_cp_tp_group_sharing
             and _pinfo.enable_dsa_cache_layer_split
         )
+        # The cached entry carries a registration made over the version in
+        # force when it was cached, so a peer that renegotiates registers again
+        # instead of reusing one the new wire never sent.
+        version = self.wire_version
         for target_cp_rank in self.target_cp_ranks:
             key_tp_rank = target_cp_rank if cp_paired_tp else self.target_tp_rank
-            bootstrap_key = f"{self.bootstrap_addr}_{self.prefill_dp_rank}_{target_cp_rank}_{key_tp_rank}"
+            bootstrap_key = (
+                f"{self.bootstrap_addr}_{self.prefill_dp_rank}_{target_cp_rank}"
+                f"_{key_tp_rank}_{version.header_ver}.{version.transport_ver}"
+            )
 
             with self.kv_mgr.connection_lock:
                 cached_bootstrap_infos = self.kv_mgr.connection_pool.get(bootstrap_key)
@@ -4201,6 +4262,20 @@ class CommonKVReceiver(BaseKVReceiver):
         if not self.bootstrap_infos:
             return True
 
+        reason = self.kv_mgr.registration_unsupported_reason(self.wire_version)
+        if reason is not None:
+            self.kv_mgr.record_failure(self.bootstrap_room, reason)
+            # Tell a prefill that has already bound the room, which otherwise
+            # waits out its bootstrap timeout. One that binds it later ignores
+            # the abort under `early` and waits anyway; only it can fix that.
+            self.ensure_abort_notified()
+            # The answer named the version this peer refuses, so the next
+            # request at this address renegotiates instead of repeating it.
+            self.kv_mgr.note_stale_route(self.bootstrap_addr, self.bootstrap_room)
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            return False
+
         message = self.kv_mgr.build_registration_frames(version=self.wire_version)
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
@@ -4329,6 +4404,10 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         self.conclude_state = KVPoll.Failed
         self.invalidate_cached_bootstrap_infos()
+        # Bootstrapped and sent, then silence: the peer may no longer speak the
+        # version the cached answer negotiated, and the version rides along
+        # with that answer, so the endpoints alone are not enough.
+        self.kv_mgr.note_stale_route(self.bootstrap_addr, self.bootstrap_room)
         if not self.abort_notified and self.bootstrap_infos is not None:
             self._send_abort_notification()
             self.abort_notified = True
@@ -4366,6 +4445,16 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
+        # The refused route outlives the room that refused it. Only its own
+        # cohort decides when it goes: a request that binds the address later
+        # would otherwise keep the refused version cached under steady traffic.
+        stale = self.kv_mgr._stale_route_rooms
+        cohort = stale.get(self.bootstrap_addr) if stale else None
+        if cohort is not None:
+            cohort.discard(self.bootstrap_room)
+            if not cohort:
+                stale.pop(self.bootstrap_addr, None)
+                self.kv_mgr.prefill_info_table.pop(self.bootstrap_addr, None)
         self._sent_metadata = None  # the KV indices: the room is not bound again
         if self.kv_mgr.defer_decode_allocation:
             self._owns_bootstrap_room = False

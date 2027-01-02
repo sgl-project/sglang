@@ -243,6 +243,32 @@ class _DcpIndexK(msgspec.Struct, frozen=True):
     page_bytes: int
 
 
+def dcp_replicated_index_k_pages(
+    src_pages: npt.NDArray[np.int32],
+    dst_pages: npt.NDArray[np.int32],
+    *,
+    src_page_offset: int,
+    num_kv_tokens: int,
+    physical_page_size: int,
+    dcp_size: int,
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Prefill index-K pages and the decode pages they fill when the decode
+    replicates index-K over its widened slots.
+
+    A decode virtual page spans ``dcp_size`` index-K pages of the prefill's
+    size, so every prefill page maps whole onto one of them and the copy keeps
+    whatever layout the page holds (AITER preshuffles its keys).
+    """
+    num_pages = -(-num_kv_tokens // physical_page_size)
+    local = src_page_offset + np.arange(num_pages, dtype=np.int64)
+    src = np.asarray(src_pages, dtype=np.int64)[:num_pages]
+    dst = (
+        np.asarray(dst_pages, dtype=np.int64)[local // dcp_size] * dcp_size
+        + local % dcp_size
+    )
+    return src, dst
+
+
 def _dcp_draft_slice_copies(
     slices: Sequence[_DcpDraftSlice],
     *,
@@ -291,7 +317,7 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -1932,6 +1958,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_rows: npt.NDArray[np.int64],
         pack_buffer,
         pack_offset_bytes: int,
+        src_ready: bool = False,
     ) -> List[_DcpEntryCopy]:
         page_bytes = index_k.page_bytes
         page_size = self.kv_args.page_size
@@ -1969,6 +1996,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     src_token_indices=src_units,
                     token_item_lens=[width] * len(index_k.src_ptrs),
                     pack_offset_bytes=pack_offset_bytes,
+                    src_ready=src_ready,
                 )
                 if packed is not None:
                     packed_ptrs, src_units = packed
@@ -2052,6 +2080,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         executor: concurrent.futures.ThreadPoolExecutor,
         pack_buffer=None,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        # Set by a caller that has already ordered the gather against the
+        # writes to the source KV, as transfer_worker does by synchronizing
+        # TransferKVChunk.wait_event; any other caller keeps the gather's wait.
+        src_ready: bool = False,
     ) -> int:
         layout = peer.layout
         dcp_token_item_lens = peer.dcp_token_item_lens
@@ -2098,11 +2130,43 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=layout.draft_rows_dcp_collapsed,
         )
-        if plan.empty():
-            return 0
-
         # Other ranks of a TP-down group come here only for their draft heads.
         skip_target = num_draft > 0 and self._skips_replicated_target_kv(layout)
+        index_k_copies: List[_DcpEntryCopy] = []
+        if (
+            dsa_index_k is not None
+            and layout.dsa_index_k_replicated
+            and num_kv_tokens
+            and not skip_target
+        ):
+            # Every decode rank scores all of index-K, so each one gets every
+            # token, not only the ones it owns.
+            units = contiguous_units(
+                *dcp_replicated_index_k_pages(
+                    prefill_kv_indices,
+                    dst_kv_indices,
+                    src_page_offset=src_page_offset,
+                    num_kv_tokens=num_kv_tokens,
+                    physical_page_size=physical_page_size,
+                    dcp_size=layout.dcp_size,
+                )
+            )
+            index_k_copies = [
+                _DcpEntryCopy(
+                    src=src,
+                    src_offset=0,
+                    dst=dst,
+                    dst_offset=0,
+                    token_bytes=dsa_index_k.page_bytes,
+                    units=units,
+                )
+                for src, dst in zip(dsa_index_k.src_keys, dsa_index_k.dst_keys)
+            ]
+        if plan.empty():
+            if not index_k_copies:
+                return 0
+            return self._transfer_copies(peer, [c.to_copy() for c in index_k_copies])
+
         entry_copies = (
             []
             if skip_target
@@ -2113,10 +2177,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 token_bytes=dcp_token_item_lens[:num_target],
                 src_keys=src_keys[:num_target],
                 dst_keys=dst_keys[:num_target],
+                src_ready=src_ready,
             )
         )
+        if index_k_copies:
+            entry_copies += index_k_copies
         if (
             dsa_index_k is not None
+            and not layout.dsa_index_k_replicated
             and plan.target_src_token_indices.size
             and not skip_target
         ):
@@ -2131,6 +2199,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     + plan.draft_src_token_indices.size
                     * sum(dcp_token_item_lens[num_target:])
                 ),
+                src_ready=src_ready,
             )
         draft_slices: List[_DcpDraftSlice] = []
         if num_draft > 0 and plan.draft_src_token_indices.size:
@@ -2159,6 +2228,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_keys=dst_keys,
                     pack_offset_bytes=plan.target_src_token_indices.size
                     * sum(dcp_token_item_lens[:num_target]),
+                    src_ready=src_ready,
                 )
                 if packed:
                     entry_copies += packed
@@ -2223,6 +2293,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         token_bytes: Sequence[int],
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        src_ready: bool = False,
     ) -> List[_DcpEntryCopy]:
         """Copies of the target entries, read from the pack buffer when they fit."""
         src_token_indices = plan.target_src_token_indices
@@ -2237,6 +2308,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 kv_data_ptrs=src_ptrs,
                 src_token_indices=src_token_indices,
                 token_item_lens=token_bytes,
+                src_ready=src_ready,
             )
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
@@ -2358,6 +2430,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_ptrs: Sequence[int],
         dst_keys: Sequence[MooncakeBufferKey],
         pack_offset_bytes: int,
+        src_ready: bool = False,
     ) -> Optional[List[_DcpEntryCopy]]:
         """Gather the draft head slices behind the packed target tokens, or None
         when they do not fit."""
@@ -2370,6 +2443,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             token_item_lens=[s.copy_bytes for s in slices],
             src_token_item_lens=[s.src_token_bytes for s in slices],
             pack_offset_bytes=pack_offset_bytes,
+            src_ready=src_ready,
         )
         if packed is None:
             return None
@@ -3833,6 +3907,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     executor=executor,
                                     pack_buffer=pack_buffer,
                                     dsa_index_k=self.dsa_index_k_dcp_entries(peer),
+                                    src_ready=True,
                                 )
                                 if ret != 0:
                                     break
@@ -4075,6 +4150,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._handle_deferred_abort_notification(notification, room_active)
         else:
             self._handle_legacy_abort_notification(notification, room_active)
+        self._drop_unopened_transfer_info(room)
 
     def _handle_deferred_abort_notification(
         self, notification: AbortNotification, room_active: bool
@@ -4541,6 +4617,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
                 num_draft_entries=self.kv_args.num_draft_entries,
                 needs_full_draft_kv=self.decode_enable_radix_cache,
+                dsa_index_k_replicated=self.kv_args.dsa_index_k_replicated,
                 staging_total_size=staging_total_size,
                 staging_slot_layer_ids=list(staging_slots.get("slot_layer_ids") or []),
             ),
@@ -4549,10 +4626,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_receiver_registration_message(self) -> List[bytes]:
         return mooncake_legacy.encode_register(self._registration())
 
+    def registration_unsupported_reason(self, version: WireVersion) -> Optional[str]:
+        """Why this decode cannot register over `version`, for the caller to
+        fail the room with; None when it can."""
+        if not self.kv_args.dsa_index_k_replicated:
+            return None
+        if (
+            version.header_ver == 0
+            or version.transport_ver < mooncake_v1.TRANSPORT_VER_2
+        ):
+            return (
+                "a DCP decode that replicates its DSA index-K needs Mooncake "
+                f"Transport Ver {mooncake_v1.TRANSPORT_VER_2}, but this peer "
+                f"negotiated {version}. An older prefill sends each rank only "
+                "the tokens it owns, so the indexer scores slots nothing wrote "
+                "and nothing reports it. Upgrade the prefill."
+            )
+        return None
+
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

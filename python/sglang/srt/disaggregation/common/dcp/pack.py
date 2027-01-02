@@ -47,6 +47,10 @@ def try_pack_dcp_src(
     src_token_item_lens: Optional[Sequence[int]] = None,
     pack_offset_bytes: int = 0,
     pack_capacity_bytes: Optional[int] = None,
+    # Set by a caller that has already ordered this gather against the writes to
+    # kv_data_ptrs, as the PD transfer worker does by synchronizing
+    # TransferKVChunk.wait_event; otherwise the gather waits on the caller's stream.
+    src_ready: bool = False,
 ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
     if pack_offset_bytes < 0:
         raise ValueError(
@@ -77,9 +81,6 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
-    row_indices = torch.as_tensor(
-        src_token_indices, device=pack.device, dtype=torch.int64
-    )
     active_ptrs = [kv_data_ptrs[i] for i in active]
     active_lens = [token_item_lens[i] for i in active]
     active_src_lens = (
@@ -88,8 +89,14 @@ def try_pack_dcp_src(
         else None
     )
     gather_stream = pack_buffer.get_gather_stream()
-    gather_stream.wait_stream(pack_buffer.producer_stream())
+    if not src_ready:
+        gather_stream.wait_stream(pack_buffer.producer_stream())
+    # The row-index copy goes on the gather stream, still before the gather it
+    # feeds, so it does not need the edge a src_ready caller skips.
     with device_stream_context(gather_stream):
+        row_indices = torch.as_tensor(
+            src_token_indices, device=pack.device, dtype=torch.int64
+        )
         if pack.device.type == "npu":
             pack_buffer.pack_rows(
                 active_ptrs, row_indices, pack, active_lens, active_src_lens
@@ -185,7 +192,12 @@ def init_dcp_pack_buffers(
     device = f"{device_type}:{gpu_id}"
     custom_mem_pool, _ = _get_custom_mem_pool(device)
     make_buffer = partial(
-        StagingBuffer, size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool
+        StagingBuffer,
+        size_bytes,
+        device,
+        gpu_id,
+        custom_mem_pool=custom_mem_pool,
+        high_priority_gather=True,
     )
     return allocate_registered_pack_buffers(
         register_fn, make_buffer, count, size_bytes, max_tokens

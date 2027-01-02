@@ -55,6 +55,7 @@ def _manager(manager_class=CommonKVManager):
     """Construct control-plane state without creating an engine or worker threads."""
     manager = manager_class.__new__(manager_class)
     manager.request_status = {}
+    manager.prefill_info_table = {}
     manager.prefill_response_tracker = {}
     manager.required_prefill_response_num_table = {}
     manager.addr_to_rooms_tracker = defaultdict(set)
@@ -73,8 +74,10 @@ def _receiver(connection_pool, entries):
     receiver.kv_mgr = SimpleNamespace(
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
+        note_stale_route=lambda addr, room: None,
     )
     receiver._connection_pool_entries = entries
+    receiver.bootstrap_addr = "prefill:8998"
     return receiver
 
 
@@ -129,11 +132,10 @@ def _fetching_receiver(connection_pool):
 class TestReceiverConnectionPool(CustomTestCase):
     def test_next_receiver_refetches_after_invalidation(self):
         stale = [{"rank_ip": "10.0.0.1", "rank_port": 1001}]
-        connection_pool = {"prefill:8998_0_0_0": stale}
-        stale_receiver = _receiver(
-            connection_pool,
-            {"prefill:8998_0_0_0": stale},
-        )
+        # The key carries the negotiated version; this receiver is on legacy.
+        key = "prefill:8998_0_0_0_0.0"
+        connection_pool = {key: stale}
+        stale_receiver = _receiver(connection_pool, {key: stale})
         stale_receiver.invalidate_cached_bootstrap_infos()
 
         receiver = _fetching_receiver(connection_pool)
@@ -141,10 +143,25 @@ class TestReceiverConnectionPool(CustomTestCase):
 
         self.assertEqual(receiver.fetch_count, 1)
         self.assertEqual(receiver.bootstrap_infos[0]["rank_port"], 2001)
-        self.assertIs(
-            connection_pool["prefill:8998_0_0_0"],
-            receiver._connection_pool_entries["prefill:8998_0_0_0"],
-        )
+        self.assertIs(connection_pool[key], receiver._connection_pool_entries[key])
+
+    def test_a_renegotiated_version_registers_again(self):
+        """A cached entry carries the registration made over the version in
+        force when it was cached. After a rollback renegotiates a lower one,
+        reusing it would skip a REGISTER the new wire never sent, and the next
+        transfer fails as unregistered."""
+        cached = [{"rank_ip": "10.0.0.1", "rank_port": 1001, "generation": 0}]
+        cached_under_tv2 = "prefill:8998_0_0_0_1.2"
+
+        def receiver_at(transport_ver):
+            receiver = _fetching_receiver({cached_under_tv2: cached})
+            receiver.prefill_info.header_ver = 1
+            receiver.prefill_info.transport_ver = transport_ver
+            receiver._setup_bootstrap_infos()
+            return receiver
+
+        self.assertEqual(receiver_at(2).fetch_count, 0)
+        self.assertEqual(receiver_at(1).fetch_count, 1)
 
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):
@@ -240,6 +257,7 @@ class TestReceiverControlMessages(CustomTestCase):
             gpu_id=0,
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
         from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
@@ -306,6 +324,161 @@ class TestReceiverControlMessages(CustomTestCase):
         fake_engine = SimpleNamespace(unpack=lambda b: SimpleNamespace(key=b.decode()))
         with patch.object(self.mori_legacy, "EngineDesc", fake_engine):
             return self.mori_legacy.parse_register(frames[1:])
+
+    def test_a_refused_registration_tells_every_waiting_prefill(self):
+        """A prefill that has bound the room is told while the decode still
+        holds the endpoints. The cached route answer carried the refused
+        version, and every room of the batch is bound to the address while each
+        is refused, so the last of them to clear is the one that drops it."""
+        receiver, sent = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        mgr.prefill_info_table["prefill:8998"] = object()
+        # The second room of the same batch, bound by its own constructor.
+        sibling = CommonKVReceiver(mgr, "prefill:8998", 18)
+        sibling.required_dst_info_num = 3
+        sibling.bootstrap_infos = receiver.bootstrap_infos
+        sibling._connect_to_bootstrap_server = receiver._connect_to_bootstrap_server
+        mgr.registration_unsupported_reason = lambda version: "nope"
+        mgr.record_failure = Mock()
+        mgr.update_status = Mock()
+
+        self.assertFalse(receiver._register_kv_args())
+
+        mgr.record_failure.assert_called_once_with(17, "nope")
+        mgr.update_status.assert_called_once_with(17, KVPoll.Failed)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        # One abort per endpoint, and no registration.
+        self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
+        self.assertTrue(all(len(frames) <= 4 for _, frames in sent))
+
+        # _resolve_pending_reqs() initializes every room of a batch before any
+        # of them clears, so both refusals see a sibling still bound.
+        self.assertFalse(sibling._register_kv_args())
+        self.assertIn("prefill:8998", mgr.prefill_info_table)
+        # A request that binds the address after the refusal does not hold the
+        # refused answer: under steady traffic it would never be dropped.
+        CommonKVReceiver(mgr, "prefill:8998", 19)
+        receiver.clear()
+        self.assertIn("prefill:8998", mgr.prefill_info_table)
+
+        sibling.clear()
+
+        self.assertNotIn("prefill:8998", mgr.prefill_info_table)
+        self.assertEqual(len(sent), 6)
+
+    def test_a_timed_out_room_renegotiates_the_route(self):
+        """Bootstrapped, sent, then silence: the peer at this address may no
+        longer speak the version the cached answer negotiated, and only a fresh
+        /route can say. Dropping the endpoints alone leaves the version."""
+        receiver, _ = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.connection_pool, mgr.connection_lock = {}, threading.Lock()
+        mgr.waiting_timeout = 0.0
+        mgr.record_failure = Mock()
+        mgr.update_status = Mock()
+        sibling = CommonKVReceiver(mgr, "prefill:8998", 18)
+        for room in (receiver, sibling):
+            room.init_time = 0.0
+            room.abort_notified = True
+            self.assertEqual(room._check_waiting_timeout(), KVPoll.Failed)
+
+        # Both timed out against the same answer, so the first one out leaves
+        # it for the other; the last one drops it.
+        receiver.clear()
+        self.assertIn("prefill:8998", mgr.prefill_info_table)
+
+        sibling.clear()
+
+        self.assertNotIn("prefill:8998", mgr.prefill_info_table)
+
+    def test_a_room_waiting_out_its_prefill_renegotiates_too(self):
+        """Under a deferred policy the room waits in Bootstrapping instead, so
+        the same reasoning has to reach that timeout: a tv1 prefill drops the
+        tv2 BOOTSTRAP and the room never gets as far as the transfer."""
+        receiver, _ = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.connection_pool, mgr.connection_lock = {}, threading.Lock()
+        mgr.waiting_timeout = 0.0
+        mgr.request_status = {17: KVPoll.Bootstrapping}
+        mgr.record_failure = Mock()
+        receiver.abort = lambda: None
+        receiver._prefill_wait_start = 0.0
+
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+        receiver.clear()
+        self.assertNotIn("prefill:8998", mgr.prefill_info_table)
+
+    def test_a_room_waiting_out_its_prefill_drops_the_endpoints_too(self):
+        """A prefill that restarted unnoticed left its old endpoints pooled. The
+        renegotiated route names the same version, hence the same pool key, so
+        every later room would wait on the dead endpoints again."""
+        receiver, sent = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        stale = receiver.bootstrap_infos
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.connection_pool, mgr.connection_lock = {"key": stale}, threading.Lock()
+        receiver._connection_pool_entries = {"key": stale}
+        mgr.waiting_timeout = 0.0
+        mgr.request_status = {17: KVPoll.Bootstrapping}
+        mgr.record_failure = Mock()
+        receiver._prefill_wait_start = 0.0
+
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+        self.assertEqual(mgr.connection_pool, {})
+        # The room's own endpoints still get its ABORT.
+        self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
+
+    def test_a_bound_rebootstrap_keeps_its_own_route(self):
+        """A timeout or a replacement at the same address rewrites the shared
+        /route answer. A request already bound to that address still has to
+        reach the prefill it bootstrapped under, so its own copy decides."""
+        mgr = _manager()
+        # A replacement prefill has already registered at this address.
+        mgr.prefill_info_table["prefill:8998"] = SimpleNamespace(
+            prefill_http_port=30001
+        )
+        receiver = SimpleNamespace(
+            bootstrap_addr="prefill:8998",
+            prefill_info=SimpleNamespace(prefill_http_port=30000),
+        )
+
+        self.assertEqual(
+            CommonKVManager._resolve_rebootstrap_prefill_url(mgr, receiver),
+            "http://prefill:30000",
+        )
+
+    def test_a_failed_room_skips_the_rebootstrap_post(self):
+        """A heartbeat can fail the room after its metadata went out. The route
+        is still bound, so the POST would reach the prefill and have it write
+        pages the decode may already have given to another request."""
+        mgr = _manager()
+        mgr.attn_tp_rank = mgr.attn_cp_rank = mgr.pp_rank = 0
+        mgr.request_status = {7: KVPoll.Failed}
+        mgr.failure_records, mgr.failure_lock = {}, threading.Lock()
+        posted = []
+        mgr._ensure_prefill_recompute_executor = lambda: SimpleNamespace(
+            submit=lambda *args: posted.append(args)
+        )
+        aborted = []
+        receiver = SimpleNamespace(
+            bootstrap_room=7,
+            bootstrap_addr="prefill:8998",
+            prefill_info=SimpleNamespace(prefill_http_port=30000),
+            _lifecycle_lock=threading.Lock(),
+            _owns_bootstrap_room=True,
+            conclude_state=KVPoll.Failed,
+            abort=lambda: aborted.append(7),
+        )
+
+        CommonKVManager.submit_prefill_recompute(mgr, receiver, {"rid": "r"})
+
+        self.assertEqual(posted, [])
+        self.assertEqual(aborted, [7])
+        self.assertIn("failed before its /generate", mgr.failure_records[7])
 
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")

@@ -441,6 +441,7 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         # ABORT for an unknown room takes the "ignoring" branch and still
         # ACKs, giving a side-effect-free probe of the receive loop.
         m.request_status = {}
+        m.transfer_infos = {}
         m._socket_send_locks = {}
 
         def _connect(endpoint, is_ipv6=False):
