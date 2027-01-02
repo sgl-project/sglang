@@ -9,10 +9,6 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.activations import get_activation
-from diffusers.models.autoencoders.vae import (
-    DecoderOutput,
-    DiagonalGaussianDistribution,
-)
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import QwenImageVAEConfig
@@ -35,6 +31,8 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     split_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DecoderOutput,
+    DiagonalGaussianDistribution,
     ParallelTiledVAE,
     can_install_spatial_shard_parallel_decode,
     has_decode_parallel_world,

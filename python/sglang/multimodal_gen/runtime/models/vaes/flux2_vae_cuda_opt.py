@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CUDA fast paths for KL VAE decoders built on the diffusers ``Decoder``.
+"""CUDA fast paths for the 2D KL VAE ``Decoder``.
 
 Covers the FLUX.2 VAE (``AutoencoderKLFlux2``) and the generic
 ``AutoencoderKL`` (FLUX.1 / Z-Image / SD3); both share the exact same
@@ -632,7 +632,7 @@ def _install_decoder_fast_paths(
     vectorize_conv_bias: bool = False,
     wide_attention: bool = False,
 ) -> nn.Module:
-    """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
+    """Install the quality-gated fast paths on a KL ``Decoder`` VAE."""
     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
     from diffusers.models.resnet import ResnetBlock2D
     from diffusers.models.upsampling import Upsample2D
@@ -704,13 +704,13 @@ def _install_decoder_fast_paths(
 
 def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
     """Install the CUDA FLUX.2 VAE encoder and decoder fast paths."""
-    from diffusers.models.autoencoders.vae import Decoder, Encoder
     from diffusers.models.resnet import ResnetBlock2D
 
     from sglang.kernels.arch import current_arch
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_flux2 import (
         AutoencoderKLFlux2,
     )
+    from sglang.multimodal_gen.runtime.models.vaes.kl_blocks import Decoder, Encoder
 
     if not isinstance(vae, AutoencoderKLFlux2) or type(vae.decoder) is not Decoder:
         return vae
@@ -731,10 +731,9 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
 def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
     """Install the quality-gated CUDA fast paths on the generic
     ``AutoencoderKL`` decoder (FLUX.1 / Z-Image / SD3)."""
-    from diffusers.models.autoencoders.vae import Decoder
-
     from sglang.kernels.arch import current_arch
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
+    from sglang.multimodal_gen.runtime.models.vaes.kl_blocks import Decoder
 
     if not isinstance(vae, AutoencoderKL) or type(vae.decoder) is not Decoder:
         return vae
