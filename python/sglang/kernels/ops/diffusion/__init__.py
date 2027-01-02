@@ -275,6 +275,7 @@ _EXPORTS: dict[str, str] = {
     "fused_snake_bitexact": "activation.snake_bitexact",
     "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
     "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
+    "magi2_swiglu7_split": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
@@ -745,6 +746,7 @@ for _symbol in (
     "magi2_qkv_norm_rope_perm",
     "magi2_swiglu7_contiguous",
     "magi2_swiglu7_contiguous_fp8",
+    "magi2_swiglu7_split",
     "magi2_moe_combine",
     "magi2_moe_unpack_scatter_head_major_fp8",
 ):

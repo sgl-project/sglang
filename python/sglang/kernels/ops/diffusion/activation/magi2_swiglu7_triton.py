@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused Triton kernel for MAGI-2 contiguous-halves clamped SwiGLU7.
+"""Fused Triton kernels for MAGI-2 clamped SwiGLU7.
 
 Computes ``g = clamp(gate, max=limit); u = clamp(up, -limit, limit);``
 ``out = (g * sigmoid(alpha * g) * (u + 1)).to(x.dtype)`` in FP32 in a single
-pass over ``x [..., 2 * F]``, avoiding the full FP32 intermediate allocations of
-eager ``_swiglu``. Portable across CUDA and ROCm (HIP).
+pass over packed or separate gate and up projections, avoiding the FP32
+intermediates of eager ``_swiglu``. Portable across CUDA and ROCm (HIP).
 """
 
 from __future__ import annotations
@@ -15,11 +15,11 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 
-@triton.jit(do_not_specialize=["rows", "F"])
+@triton.jit(do_not_specialize=["F"])
 def _magi2_swiglu7_contiguous_kernel(
     x_ptr,
+    up_ptr,
     out_ptr,
-    rows,
     F,
     alpha,
     limit,
@@ -32,9 +32,14 @@ def _magi2_swiglu7_contiguous_kernel(
     mask = (col_base + col_offs) < F
     F64 = F.to(tl.int64)
 
-    base_x = x_ptr + row * (2 * F64) + col_base
-    gate = tl.load(base_x + col_offs, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(base_x + F64 + col_offs, mask=mask, other=0.0).to(tl.float32)
+    if up_ptr is None:
+        base_gate = x_ptr + row * (2 * F64) + col_base
+        base_up = base_gate + F64
+    else:
+        base_gate = x_ptr + row * F64 + col_base
+        base_up = up_ptr + row * F64 + col_base
+    gate = tl.load(base_gate + col_offs, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(base_up + col_offs, mask=mask, other=0.0).to(tl.float32)
 
     gate = tl.minimum(gate, limit)
     up = tl.minimum(tl.maximum(up, -limit), limit)
@@ -63,7 +68,25 @@ def magi2_swiglu7_contiguous(
         raise ValueError(f"Expected even last dimension, got {x.shape[-1]}")
     if not x.is_contiguous():
         x = x.contiguous()
-    half = x.shape[-1] // 2
+    return _swiglu7(x, None, x.shape[-1] // 2, alpha, limit)
+
+
+def magi2_swiglu7_split(
+    gate: torch.Tensor, up: torch.Tensor, *, alpha: float, limit: float
+) -> torch.Tensor:
+    """Consume two contiguous expert projections without packing them first."""
+    if (
+        gate.shape != up.shape
+        or gate.device != up.device
+        or gate.dtype != up.dtype
+        or not gate.is_contiguous()
+        or not up.is_contiguous()
+    ):
+        raise ValueError("SwiGLU7 requires matching contiguous gate and up projections")
+    return _swiglu7(gate, up, gate.shape[-1], alpha, limit)
+
+
+def _swiglu7(x, up, half, alpha, limit):
     out_shape = (*x.shape[:-1], half)
     out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
     rows = out.numel() // half if half > 0 else 0
@@ -73,8 +96,8 @@ def magi2_swiglu7_contiguous(
     block_n = 2048 if half >= 2048 else min(1024, triton.next_power_of_2(half))
     _magi2_swiglu7_contiguous_kernel[(rows, triton.cdiv(half, block_n))](
         x,
+        up,
         out,
-        rows,
         half,
         float(alpha),
         float(limit),

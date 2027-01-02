@@ -1100,7 +1100,10 @@ class Magi2MultiHeadExperts(nn.Module):
             and is_cuda_cap(12, 0, tokens.device)
         )
         if fuse_pointwise:
-            from sglang.kernels.ops.diffusion import magi2_moe_combine
+            from sglang.kernels.ops.diffusion import (
+                magi2_moe_combine,
+                magi2_swiglu7_split,
+            )
 
         n = self.num_heads
         out = (
@@ -1123,14 +1126,19 @@ class Magi2MultiHeadExperts(nn.Module):
                     continue
                 part = slice(start, start + count)
                 w = w13[expert]
-                gate = F.linear(inputs[part], w[::2]).float().clamp(max=SWIGLU7_LIMIT)
-                up = (
-                    F.linear(inputs[part], w[1::2])
-                    .float()
-                    .clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
-                )
-                activation = gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
-                values[part] = F.linear(activation.to(tokens.dtype), w2[expert])
+                gate = F.linear(inputs[part], w[::2])
+                up = F.linear(inputs[part], w[1::2])
+                if fuse_pointwise:
+                    activation = magi2_swiglu7_split(
+                        gate, up, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT
+                    )
+                else:
+                    gate = gate.float().clamp(max=SWIGLU7_LIMIT)
+                    up = up.float().clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
+                    activation = (
+                        gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
+                    ).to(tokens.dtype)
+                values[part] = F.linear(activation, w2[expert])
                 start += count
             probs = weights[head::n].flatten()[order]
             # Invert the expert-major permutation. Sorting each token's positions
