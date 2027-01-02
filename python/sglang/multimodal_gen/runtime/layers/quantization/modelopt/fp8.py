@@ -32,6 +32,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.fp8_sm90_dispatch import (
+    maybe_apply_sm90_fp8_linear,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
 )
@@ -322,6 +325,21 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         x = x.contiguous()
         if layer.use_flashinfer_bmm and request_allows_lossless():
             return _apply_pertensor_fp8_bmm(layer, x, bias)
+
+        pre_quant_output_dtype = getattr(layer, "params_dtype", None)
+        if self.cutlass_fp8_supported and layer.input_scale is not None:
+            out = maybe_apply_sm90_fp8_linear(
+                qinput=x,
+                weight=layer.weight,
+                x_scale=layer.input_scale,
+                weight_scale=layer.weight_scale,
+                output_dtype=(pre_quant_output_dtype or torch.bfloat16)
+                if x.dtype is torch.float8_e4m3fn
+                else x.dtype,
+                bias=bias,
+            )
+            if out is not None:
+                return out
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
@@ -329,5 +347,5 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             input_scale=layer.input_scale,
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
-            pre_quant_output_dtype=getattr(layer, "params_dtype", None),
+            pre_quant_output_dtype=pre_quant_output_dtype,
         )
