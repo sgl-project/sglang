@@ -10,10 +10,31 @@ from torch.nn import Module
 
 from sglang.srt.layers.quantization.utils import (
     _FALLBACK_FUSED_SHARDS,
+    is_equal_or_regex_match,
 )
-from sglang.srt.layers.quantization.utils import (
-    is_equal_or_regex_match as _is_equal_or_regex_match,
-)
+
+
+def _normalize_vlm_prefix(name: str) -> str:
+    return name.replace("model.language_model.", "model.").replace(
+        "language_model.model.", "model."
+    )
+
+
+def _match_target(value: str, target: str, check_contains: bool = False) -> bool:
+    if check_contains:
+        return is_equal_or_regex_match(value, target, check_contains=True)
+    norm = _normalize_vlm_prefix(value)
+    candidates = [value]
+    if norm != value:
+        candidates.append(norm)
+    if norm.startswith("model.layers."):
+        hf_vlm = norm.replace("model.layers.", "model.language_model.layers.", 1)
+        if hf_vlm not in candidates:
+            candidates.append(hf_vlm)
+    if target.startswith("re:"):
+        return any(is_equal_or_regex_match(c, target) for c in candidates)
+    target_norm = _normalize_vlm_prefix(target)
+    return any(c == target or c == target_norm for c in candidates)
 
 
 def is_activation_quantization_format(format: str) -> bool:
@@ -111,9 +132,13 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
     """
     for target in targets:
         if target.startswith("re:"):
-            if _is_equal_or_regex_match(layer_name, target):
+            if _match_target(layer_name, target):
                 return True
-        elif target == layer_name or layer_name.endswith("." + target):
+        elif (
+            target == layer_name
+            or layer_name.endswith("." + target)
+            or _normalize_vlm_prefix(target) == _normalize_vlm_prefix(layer_name)
+        ):
             return True
     return False
 
@@ -137,10 +162,10 @@ def find_matched_target(
     (or regexes corresponding to layer names) or names of torch Modules.
 
     First, we try to match the layer_name with a target
-    Second, we try to match the module's name with a target
-    Third, we try to map the layer_name to a list of fused module names.
+    Second, we try to map the layer_name to a list of fused module names.
         *All* component module names must match in order for a match to be
         successful. A successful match returns the first component target
+    Third, we try to match the module's name with a target
 
     :param layer_name: layer name
     :param module: module instance, or its class before construction
@@ -157,16 +182,16 @@ def find_matched_target(
 
     matched_target = (
         _find_first_match(layer_name, targets)
-        or _find_first_match(
-            module.__name__ if isinstance(module, type) else module.__class__.__name__,
-            targets,
-            True,
-        )
         or _match_fused_layer(
             layer_name=layer_name,
             target_layers=targets,
             fused_mapping=fused_mapping,
             scheme_key=scheme_key,
+        )
+        or _find_first_match(
+            module.__name__ if isinstance(module, type) else module.__class__.__name__,
+            targets,
+            True,
         )
     )
 
@@ -193,7 +218,7 @@ def _find_first_match(
     """
 
     for target in targets:
-        if _is_equal_or_regex_match(value, target, check_contains=check_contains):
+        if _match_target(value, target, check_contains=check_contains):
             return target
     return None
 
@@ -235,7 +260,7 @@ def _match_fused_layer(
     unfused_matches: List[Optional[str]] = []
     for unfused in unfused_paths:
         for target in target_layers:
-            if _is_equal_or_regex_match(unfused, target):
+            if _match_target(unfused, target):
                 unfused_matches.append(target)
                 break
         else:

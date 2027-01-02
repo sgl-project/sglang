@@ -724,5 +724,116 @@ class TestNestedConfigGroupsAndW4AFP8(CustomTestCase):
             self.assertEqual(tuple(head.weight_scale.shape), (4, 2))
 
 
+class TestFusedTargetPrecedenceAndVlmPrefixes(CustomTestCase):
+    """Per-shard fused targets must take precedence over class-name catch-alls,
+    and VLM text-model prefixes must match across HF and SGLang spellings."""
+
+    W8A16_GROUP = {
+        **WNA16_GROUP,
+        "weights": {**WNA16_GROUP["weights"], "num_bits": 8},
+    }
+
+    FUSED_MAPPING = {
+        "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
+    def test_fused_shard_targets_beat_class_name_fallback(self):
+        hf_prefix = "model.language_model.layers.0"
+        qc = CompressedTensorsConfig.from_config(
+            _mixed_precision_config(
+                {**WNA16_GROUP, "targets": ["Linear"]},
+                {
+                    **self.W8A16_GROUP,
+                    "targets": [
+                        f"{hf_prefix}.linear_attn.in_proj_qkv",
+                        f"{hf_prefix}.linear_attn.in_proj_z",
+                        f"{hf_prefix}.self_attn.q_proj",
+                        f"{hf_prefix}.self_attn.k_proj",
+                        f"{hf_prefix}.self_attn.v_proj",
+                        f"{hf_prefix}.mlp.shared_expert.gate_proj",
+                        f"{hf_prefix}.mlp.shared_expert.up_proj",
+                    ],
+                },
+            )
+        )
+        qc.update_packed_modules_mapping(self.FUSED_MAPPING)
+        linear = torch.nn.Linear(1, 1)
+
+        for prefix in ("language_model.model.layers.0", "model.layers.0"):
+            for fused in (
+                "linear_attn.in_proj_qkvz",
+                "self_attn.qkv_proj",
+                "mlp.shared_expert.gate_up_proj",
+            ):
+                layer_name = f"{prefix}.{fused}"
+                with self.subTest(layer_name=layer_name):
+                    self.assertEqual(
+                        qc.get_scheme_dict(linear, layer_name)["weights"].num_bits, 8
+                    )
+
+        for fallback in (
+            "language_model.model.layers.1.self_attn.qkv_proj",
+            "model.layers.0.mlp.experts.0.down_proj",
+        ):
+            with self.subTest(fallback=fallback):
+                self.assertEqual(
+                    qc.get_scheme_dict(linear, fallback)["weights"].num_bits, 4
+                )
+
+    def test_anchored_vlm_regex_matches_sglang_prefixes(self):
+        qc = CompressedTensorsConfig.from_config(
+            _mixed_precision_config(
+                {**WNA16_GROUP, "targets": ["Linear"]},
+                {
+                    **self.W8A16_GROUP,
+                    "targets": [
+                        r"re:^model\.language_model\.layers\.22\.mlp\.experts\..*$"
+                    ],
+                },
+            )
+        )
+        linear = torch.nn.Linear(1, 1)
+
+        for layer_name in (
+            "language_model.model.layers.22.mlp.experts.0.gate_proj",
+            "model.layers.22.mlp.experts.0.gate_proj",
+        ):
+            with self.subTest(layer_name=layer_name):
+                self.assertEqual(
+                    qc.get_scheme_dict(linear, layer_name)["weights"].num_bits, 8
+                )
+        self.assertEqual(
+            qc.get_scheme_dict(
+                linear, "language_model.model.layers.21.mlp.experts.0.gate_proj"
+            )["weights"].num_bits,
+            4,
+        )
+
+    def test_vlm_prefix_ignore_list(self):
+        ignore = [
+            f"model.language_model.layers.0.self_attn.{proj}"
+            for proj in ("q_proj", "k_proj", "v_proj")
+        ]
+        for layer_name in (
+            "language_model.model.layers.0.self_attn.qkv_proj",
+            "model.layers.0.self_attn.qkv_proj",
+        ):
+            self.assertTrue(
+                should_ignore_layer(
+                    layer_name, ignore=ignore, fused_mapping=self.FUSED_MAPPING
+                ),
+                layer_name,
+            )
+        self.assertFalse(
+            should_ignore_layer(
+                "model.layers.1.self_attn.qkv_proj",
+                ignore=ignore,
+                fused_mapping=self.FUSED_MAPPING,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
