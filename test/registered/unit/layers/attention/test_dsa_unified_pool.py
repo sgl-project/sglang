@@ -238,7 +238,8 @@ class TestLatentWrites(CustomTestCase):
             use_mha=False,
             forward_metadata=None,
             _resolve_kpool_tail_backend=lambda indices, impl: impl,
-            _check_kpool_tail_backend=lambda *args: None,
+            _uses_aiter_sparse_prefill=lambda *args: False,
+            _check_kpool_tail_backend=lambda *args, **kwargs: None,
         )
         return backend
 

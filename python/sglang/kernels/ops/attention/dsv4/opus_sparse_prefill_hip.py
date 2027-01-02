@@ -1,16 +1,23 @@
-"""DeepSeek-V4 sparse prefill attention on gfx950 through aiter's OPUS kernel.
+"""Sparse MLA prefill attention on gfx950 through aiter's OPUS kernel.
 
 OPUS attends over two bf16 row sources, each addressed by a CSR index list. The
-caller dequantizes rows into bf16 workspaces and builds padded per-query lists
-(``SparsePrefillChunkCache``); this module turns those lists into CSR and runs
-the kernel.
+DeepSeek-V4 caller dequantizes rows into bf16 workspaces and builds padded
+per-query lists (``SparsePrefillChunkCache``); the DSA backend passes its
+page-size-1 top-k table. This module turns those lists into CSR and runs the
+kernel.
 """
 
-from typing import Optional, Tuple
+import functools
+import importlib
+import inspect
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
+from typing import Callable, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 
 # (int32 indices, int32 indptr [T + 1])
 Csr = Tuple[torch.Tensor, torch.Tensor]
@@ -69,20 +76,107 @@ def combined_to_csr(
     return csr, indptr
 
 
+# The first aiter release whose pa_sparse_prefill_opus takes num_kv_splits.
+_NUM_KV_SPLITS_SINCE = Version("0.1.25")
+
+
+def _aiter_release_takes_num_kv_splits() -> bool:
+    try:
+        return Version(package_version("amd-aiter")) >= _NUM_KV_SPLITS_SINCE
+    except (PackageNotFoundError, InvalidVersion):
+        return False
+
+
+def _takes_num_kv_splits(entry: Callable) -> bool:
+    try:
+        params = inspect.signature(entry).parameters.values()
+    except (TypeError, ValueError):
+        params = ()
+    if any(p.name == "num_kv_splits" for p in params):
+        return True
+    # aiter releases before 0.1.30 hide the signature behind a (*args, **kwargs)
+    # torch_compile_guard wrapper, and Python cannot read every callable's;
+    # then the release decides.
+    hidden = all(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params)
+    return hidden and _aiter_release_takes_num_kv_splits()
+
+
+@functools.cache
+def _sink_free_entry() -> Optional[Tuple[Callable, bool]]:
+    """aiter's entry for a sink-free call, and whether it takes attn_sink=None.
+
+    Such a call pins num_kv_splits=1, so an entry without that keyword (aiter
+    0.1.24's pa_sparse_prefill_opus) gives None.
+    """
+    for module, name, takes_no_sink in (
+        ("aiter.ops.mla_sparse_prefill", "mla_sparse_prefill", True),
+        ("aiter.ops.pa_sparse_prefill_opus", "pa_sparse_prefill_opus", False),
+    ):
+        try:
+            entry = getattr(importlib.import_module(module), name)
+        except (ImportError, AttributeError):
+            continue
+        if _takes_num_kv_splits(entry):
+            return entry, takes_no_sink
+    return None
+
+
+def opus_sparse_prefill_without_sink_available() -> bool:
+    """Whether opus_sparse_prefill can run with attn_sink=None."""
+    return _sink_free_entry() is not None
+
+
+@functools.cache
+def _no_sink(num_heads: int, device: torch.device) -> torch.Tensor:
+    # exp(-1e30 - max) is 0, so the sink adds nothing to the softmax denominator
+    return torch.full((num_heads,), -1e30, dtype=torch.float32, device=device)
+
+
 def opus_sparse_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
     csr: Csr,
-    attn_sink: torch.Tensor,
+    attn_sink: Optional[torch.Tensor],
     softmax_scale: float,
     extend_kv: Optional[torch.Tensor] = None,
     extend_csr: Optional[Csr] = None,
 ) -> torch.Tensor:
     """Attention of q [T, H, 512] bf16 over the bf16 rows of kv [R, 512] named by
-    csr, then those of extend_kv named by extend_csr, with a per-head sink."""
+    csr, then those of extend_kv named by extend_csr, with a per-head sink, or
+    none when attn_sink is None. A row with no keys gives zeros."""
+    indices, indptr = csr
+    splits = {}
+    if attn_sink is None:
+        sink_free = _sink_free_entry()
+        if sink_free is None:
+            raise RuntimeError(
+                "this aiter's OPUS sparse prefill cannot run without a sink; "
+                "check opus_sparse_prefill_without_sink_available() first"
+            )
+        entry, takes_no_sink = sink_free
+        # Rows with no keys (the DSA caller's padding rows) must give zeros;
+        # aiter's split-key kernel can leave them non-finite.
+        splits = {"num_kv_splits": 1}
+        if takes_no_sink:
+            if extend_kv is None:
+                # an empty extend list, so aiter may pick a single-source kernel
+                extend_kv = kv[:1]
+                extend_csr = (indices[:0], torch.zeros_like(indptr))
+            return entry(
+                q.contiguous(),
+                kv,
+                indices,
+                indptr,
+                extend_kv,
+                *extend_csr,
+                None,
+                softmax_scale,
+                **splits,
+            )
+        attn_sink = _no_sink(q.shape[1], q.device)
+
     from aiter.ops.pa_sparse_prefill_opus import pa_sparse_prefill_opus
 
-    indices, indptr = csr
     if extend_kv is None:
         # every query reads an empty row of the unused extend source
         extend_kv = kv[:1]
@@ -98,4 +192,5 @@ def opus_sparse_prefill(
         extend_indptr,
         attn_sink,
         softmax_scale,
+        **splits,
     )
