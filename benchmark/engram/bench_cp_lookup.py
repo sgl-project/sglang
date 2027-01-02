@@ -20,7 +20,10 @@ import torch.distributed as dist
 
 from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.distributed import init_distributed_environment
-from sglang.srt.distributed.parallel_state import initialize_model_parallel
+from sglang.srt.distributed.parallel_state import (
+    initialize_model_parallel,
+    set_custom_all_reduce,
+)
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.layers.engram import EngramEmbedding, EngramLayout
@@ -56,6 +59,7 @@ def main():
         attn_cp_size=world,
         disable_custom_all_reduce=True,
     )
+    set_custom_all_reduce(False)
     initialize_model_parallel()
     get_context().override(
         "cp-benchmark", engram_config=EngramConfig(placement="cpu", lookup="all_reduce")
@@ -97,7 +101,7 @@ def main():
     strategy = InterleaveCPStrategy(world)
     cp, tp = get_parallel().attn_cp_group, get_parallel().tp_group
     cases = [(n, False) for n in (16, 32, 48, 64, 96, 128, 256, 1024, 2048)]
-    for n, tail in [*cases, (2048, True)]:
+    for n, tail in [*cases, (64, True), (128, True), (2048, True)]:
         torch.manual_seed(420 + n)
         total = n * world - int(tail)
         metadata = strategy.build_metadata(total, [total])
@@ -158,7 +162,8 @@ def main():
                 patch.object(tp, "all_reduce", wraps=tp.all_reduce) as ar,
             ):
                 run()
-            use_a2a = mode == "all_to_all" and not padded and (force or n >= 64)
+            eligible = min(logical) >= 64 and (not padded or total >= 1024)
+            use_a2a = mode == "all_to_all" and (force or eligible)
             assert (ag.call_count, ar.call_count, a2a.call_count) == (
                 1,
                 int(not use_a2a),
@@ -166,7 +171,7 @@ def main():
             )
             fallback_reason = None
             if mode == "all_to_all" and not use_a2a:
-                fallback_reason = "cp_padding" if padded else "below_64_rows"
+                fallback_reason = "short_padded_batch" if padded else "below_64_rows"
             paths[mode] = dict(
                 requested_lookup=mode,
                 effective_lookup="all_to_all" if use_a2a else "all_reduce",
