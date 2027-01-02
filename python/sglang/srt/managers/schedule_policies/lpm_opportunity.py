@@ -45,7 +45,7 @@ def _token_array(req):
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
-def competition_opportunity(requests, capacity, *, include_pairs=True):
+def competition_opportunity(requests, capacity, *, include_pairs=True, risk_fn=None):
     """Queue-only interference proxy, not predicted cache savings.
 
     Count long-prefix reuse pairs whose intervening unique input working set,
@@ -53,12 +53,50 @@ def competition_opportunity(requests, capacity, *, include_pairs=True):
     prevent false sharing.
     """
     import time
-    from collections import defaultdict
 
     start = time.perf_counter()
     if capacity <= 0 or len(requests) > 64:
         return dict(allowed=False, reason="invalid_capacity_or_window")
     vectorized = _vectorizable(requests)
+    if risk_fn is not None and vectorized and not include_pairs:
+        risk = _native_risk(requests, capacity, risk_fn)
+        pairs = []
+    else:
+        risk, pairs = _scan_pairs(requests, capacity, vectorized, include_pairs)
+    return dict(
+        allowed=2 * risk >= 3 * capacity,
+        risk_tokens=risk,
+        ratio=risk / capacity,
+        threshold=1.5,
+        capacity=capacity,
+        pairs=pairs,
+        elapsed_s=time.perf_counter() - start,
+    )
+
+
+def _native_risk(requests, capacity, risk_fn):
+    long_rows = sum(
+        len(r.origin_input_ids) + len(r.output_ids) >= PREFIX_TOKENS for r in requests
+    )
+    if long_rows < 2:
+        return 0
+    namespace_ids = {}
+    rows = []
+    for r in requests:
+        namespace = (r.extra_key, r.cache_salt)
+        tokens = _token_array(r) if len(r.output_ids) else r.origin_input_ids
+        if type(tokens) is np.ndarray and not (
+            tokens.flags.c_contiguous and tokens.flags.aligned
+        ):
+            tokens = tokens.copy()
+        namespace_id = namespace_ids.setdefault(namespace, len(namespace_ids))
+        rows.append((namespace_id, tokens))
+    return risk_fn(rows, PREFIX_TOKENS, capacity)
+
+
+def _scan_pairs(requests, capacity, vectorized, include_pairs):
+    from collections import defaultdict
+
     if vectorized:
         sequences = [_token_array(r) for r in requests]
     else:
@@ -159,12 +197,4 @@ def competition_opportunity(requests, capacity, *, include_pairs=True):
                         threatened=threatened,
                     )
                 )
-    return dict(
-        allowed=2 * risk >= 3 * capacity,
-        risk_tokens=risk,
-        ratio=risk / capacity,
-        threshold=1.5,
-        capacity=capacity,
-        pairs=pairs,
-        elapsed_s=time.perf_counter() - start,
-    )
+    return risk, pairs

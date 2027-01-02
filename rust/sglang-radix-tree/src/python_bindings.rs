@@ -235,6 +235,7 @@ pub fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<V
 }
 
 mod cache_action;
+mod lpm;
 
 /// Convert cache actions into a Python list of tagged tuples.
 pub fn cache_actions_to_py(py: Python<'_>, actions: CacheActions) -> PyResult<Py<PyList>> {
@@ -4298,6 +4299,7 @@ fn get_hash_str(
 fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TlruFloatConfigBinding>()?;
     m.add_function(wrap_pyfunction!(get_hash_str, m)?)?;
+    m.add_function(wrap_pyfunction!(lpm::lpm_risk_tokens, m)?)?;
     m.add_class::<TreeCoreInitParamsBinding>()?;
     m.add_class::<MatchParamsBinding>()?;
     m.add_class::<InsertParamsBinding>()?;

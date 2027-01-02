@@ -498,6 +498,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def __init__(self, params: CacheInitParams):
         assert params.tree_slots is not None
         self.tree_components = params.tree_components
+        self.lpm_risk_tokens = vars(self._bindings).get("lpm_risk_tokens")
         families = {slot.family for slot in params.tree_slots}
         # Each family's slot id: the adapter names a slot by its family, never
         # by a kind.
