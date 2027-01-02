@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
+from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.lora_hook import (
@@ -13,7 +16,9 @@ from sglang.srt.arg_groups.lora_hook import (
     resolve_lora_moe_runner_backend,
 )
 from sglang.srt.arg_groups.model_override_base import ResolvedView
+from sglang.srt.configs.inkling import InklingModelConfig
 from sglang.srt.configs.nemotron_h import NemotronHConfig
+from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.moe.families import family_of_config
 from sglang.srt.server_args import ServerArgs
@@ -117,6 +122,357 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         self.assertEqual(
             _resolve(**kwargs), {"moe_runner_backend": backend} if backend else {}
         )
+
+    def test_mixtral_regex_uses_block_sparse_moe(self):
+        """Mixtral exposes routed experts under block_sparse_moe."""
+        config = PretrainedConfig(num_hidden_layers=2, num_local_experts=8)
+        config.model_type = "mixtral"
+        with tempfile.TemporaryDirectory() as directory:
+            for parent, backend in (
+                ("block_sparse_moe", "lora_cutedsl"),
+                ("mlp", None),
+            ):
+                adapter = _adapter(
+                    directory,
+                    parent,
+                    rf"model\.layers\.1\.{parent}\.experts\.7\.(gate|up|down)_proj",
+                )
+                self.assert_runner(backend, hf_text_config=config, lora_paths=[adapter])
+
+    def test_shared_preloads_keep_native_fp8_runner(self):
+        """A shared down list and shared gate regex must keep the native runner for DeepEP."""
+        for shared, fields in (
+            ("shared_experts", dict(n_shared_experts=1)),
+            ("shared_expert", dict(shared_expert_intermediate_size=64)),
+        ):
+            config = PretrainedConfig(num_hidden_layers=2, num_experts=8, **fields)
+            with tempfile.TemporaryDirectory() as directory:
+                gate = _adapter(directory, "gate", rf".*\.{shared}\.(gate|up)_proj")
+                for parent, runner in (
+                    (shared, None),
+                    (f"model.layers.1.mlp.{shared}", None),
+                    ("experts", "lora_marlin"),
+                ):
+                    with self.subTest(parent=parent, shared=shared):
+                        down = _adapter(directory, parent, [f"{parent}.down_proj"])
+                        self.assert_runner(
+                            runner,
+                            quantization="fp8",
+                            hf_text_config=config,
+                            lora_paths=[down, gate],
+                        )
+
+    def test_inkling_fused_shared_sink_selects_lora_runner(self):
+        """triton_v2 fails at startup when Inkling's fused shared sink keeps the native runner."""
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        save_file(
+            {shared: torch.ones(2, 4)},
+            Path(self.moe_adapter) / "adapter_model.safetensors",
+        )
+        for interleaved, quantization, backend in (
+            (False, None, "lora_cutedsl"),
+            (True, "modelopt_fp4", "lora_marlin"),
+            (True, None, None),
+        ):
+            with self.subTest(interleaved=interleaved, quantization=quantization):
+                config = InklingModelConfig(
+                    n_routed_experts=8,
+                    n_shared_experts=1,
+                    shared_expert_sink=True,
+                    inference_moe_w13_interleaved=interleaved,
+                )
+                self.assert_runner(
+                    backend,
+                    quantization=quantization,
+                    hf_text_config=config,
+                    lora_paths=[self.moe_adapter],
+                )
+
+    def test_wildcard_uses_preloaded_expert_weights(self):
+        """A shared-only wildcard also matches the synthetic packed down projection.
+        Selecting a routed runner for that adapter would reject DeepEP at startup.
+        """
+
+        config = PretrainedConfig(
+            num_hidden_layers=2, n_routed_experts=8, n_shared_experts=1
+        )
+        pattern = r".*\.mlp\.([^.]+\.down_proj|shared_experts\.(gate|up)_proj)"
+        prefix = "base_model.model.model.layers.1.mlp."
+        with tempfile.TemporaryDirectory() as directory:
+            for parent, runner in (
+                ("shared_experts", None),
+                ("experts", "lora_marlin"),
+            ):
+                with self.subTest(parent=parent):
+                    adapter = _adapter(directory, parent, pattern)
+                    down_shape = (8, 2, 4) if parent == "experts" else (2, 4)
+                    gate_key = f"{prefix}shared_experts.gate_proj.lora_A.weight"
+                    down_key = f"{prefix}{parent}.down_proj.lora_A.weight"
+                    save_file(
+                        {gate_key: torch.ones(2, 4), down_key: torch.ones(down_shape)},
+                        str(Path(adapter) / "adapter_model.safetensors"),
+                    )
+                    self.assert_runner(
+                        runner,
+                        quantization="fp8",
+                        hf_text_config=config,
+                        lora_paths=[adapter],
+                    )
+
+    def test_dense_gate_completes_packed_expert_pair(self):
+        """Dropping the dense projection leaves triton_v2 on an incompatible runner."""
+
+        config = PretrainedConfig(
+            num_hidden_layers=2,
+            first_k_dense_replace=1,
+            n_routed_experts=8,
+            n_shared_experts=1,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+
+            def preload(label, target, key, shape, binary=False):
+                path = _adapter(directory, label, target)
+                name = f"base_model.model.model.layers.{key}.lora_A.weight"
+                weights = {name: torch.ones(shape)}
+                if binary:
+                    torch.save(weights, Path(path) / "adapter_model.bin")
+                else:
+                    save_file(weights, str(Path(path) / "adapter_model.safetensors"))
+                return path
+
+            down = preload(
+                "down", ["experts.down_proj"], "1.mlp.experts.down_proj", (8, 2, 4)
+            )
+            shared = preload(
+                "shared", ["down_proj"], "1.mlp.shared_experts.down_proj", (2, 4)
+            )
+            shared_bin = preload(
+                "shared_bin",
+                ["down_proj"],
+                "1.mlp.shared_experts.down_proj",
+                (2, 4),
+                binary=True,
+            )
+            routed_bin = preload(
+                "routed_bin",
+                ["down_proj"],
+                "1.mlp.experts.down_proj",
+                (8, 2, 4),
+                binary=True,
+            )
+            for label, pattern in (
+                ("optional", r".*\.mlp\.(?:experts\.)?(gate|up)_proj"),
+                ("dense", r".*\.mlp\.(gate|up)_proj"),
+            ):
+                gate = preload(label, pattern, "0.mlp.gate_proj", (2, 4))
+                for paths, runner in (
+                    ([gate, down], "lora_marlin"),
+                    ([down, gate], "lora_marlin"),
+                    ([gate, shared], None),
+                    ([gate, shared_bin], None),
+                    ([gate, routed_bin], "lora_marlin"),
+                ):
+                    with self.subTest(pattern=pattern, paths=paths):
+                        self.assert_runner(
+                            runner,
+                            quantization="fp8",
+                            hf_text_config=config,
+                            lora_paths=paths,
+                        )
+
+    def test_cached_binary_shared_adapter_keeps_native_runner_offline(self):
+        """A missing Hub connection must not force shared-only FP8 adapters onto Marlin."""
+
+        adapter = Path(self.moe_adapter)
+        name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
+        torch.save({name: torch.ones(2, 4)}, adapter / "adapter_model.bin")
+
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
+            ),
+            patch(
+                "sglang.srt.model_loader.weight_utils.find_local_repo_dir",
+                return_value=str(adapter),
+            ),
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+        ):
+            self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
+
+    def test_adapter_index_does_not_hide_routed_shard(self):
+        """Only the model index can exclude a separate routed shard at load time."""
+
+        adapter = Path(self.moe_adapter)
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        routed = "model.layers.0.mlp.experts.down_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        save_file({routed: torch.ones(8, 2, 4)}, adapter / "experts.safetensors")
+        index = adapter / "adapter_model.safetensors.index.json"
+        index.write_text(
+            json.dumps({"weight_map": {shared: "adapter_model.safetensors"}})
+        )
+        self.assert_runner(
+            "lora_marlin", quantization="fp8", lora_paths=[self.moe_adapter]
+        )
+        index.rename(adapter / "model.safetensors.index.json")
+        self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
+
+    def test_packed_3d_routed_factors_select_lora_runner(self):
+        """Packed 3D routed factors count as routed even without an `experts.` key."""
+
+        adapter = Path(self.moe_adapter)
+        routed = "model.layers.0.mlp.routed_experts.gate_up_proj.lora_A.weight"
+        save_file({routed: torch.ones(8, 2, 4)}, adapter / "adapter_model.safetensors")
+        self.assert_runner(
+            "lora_marlin", quantization="fp8", lora_paths=[self.moe_adapter]
+        )
+
+    def test_3d_weight_outside_layers_keeps_native_runner(self):
+        """Kimi-VL's 3D position embedding must not make a shared-only adapter routed."""
+
+        adapter = Path(self.moe_adapter)
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        pos_emb = "vision_tower.patch_embed.pos_emb.weight"
+        save_file(
+            {shared: torch.ones(2, 4), pos_emb: torch.ones(4, 4, 8)},
+            adapter / "adapter_model.safetensors",
+        )
+        self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
+
+    def test_pt_preload_ignores_shared_safetensors(self):
+        """A shared safetensors file must not hide routed weights selected by --load-format pt."""
+
+        adapter = Path(self.moe_adapter)
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        routed = "model.layers.0.mlp.experts.down_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        torch.save({routed: torch.ones(8, 2, 4)}, adapter / "experts.pt")
+        self.assert_runner(
+            "lora_marlin",
+            quantization="fp8",
+            load_format="pt",
+            lora_paths=[self.moe_adapter],
+        )
+
+    def test_presharded_and_mistral_preload_read_adapter_files_as_auto(self):
+        """Presharded and Mistral load formats (any case) must probe PEFT adapter files."""
+
+        adapter = Path(self.moe_adapter)
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        for load_format in ("presharded", "MISTRAL"):
+            with self.subTest(load_format=load_format):
+                self.assert_runner(
+                    None,
+                    quantization="fp8",
+                    load_format=load_format,
+                    lora_paths=[self.moe_adapter],
+                )
+
+    def test_staggered_weight_file_order_does_not_need_parallel_config(self):
+        """SGLANG_SORT_WEIGHT_FILES > 0 must not make the runner probe read the TP rank."""
+
+        adapter = Path(self.moe_adapter)
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        with envs.SGLANG_SORT_WEIGHT_FILES.override(2):
+            self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
+            self.assertEqual(envs.SGLANG_SORT_WEIGHT_FILES.get(), 2)
+
+    def test_hub_adapter_includes_separate_routed_weights(self):
+        """Probing a single Hub file can leave the loader with a partial snapshot."""
+
+        adapter = Path(self.moe_adapter)
+        shared = {
+            "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight": torch.ones(
+                2, 4
+            )
+        }
+        routed = {
+            "model.layers.0.mlp.experts.down_proj.lora_A.weight": torch.ones(8, 2, 4)
+        }
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.download_weights_from_hf",
+                return_value=str(adapter),
+            ) as download,
+            patch(
+                "sglang.srt.model_loader.loader.download_safetensors_index_file_from_hf"
+            ),
+        ):
+            for ext, save in (("bin", torch.save), ("safetensors", save_file)):
+                with self.subTest(ext=ext):
+                    save(shared, str(adapter / f"adapter_model.{ext}"))
+                    self.assert_runner(
+                        None, quantization="fp8", lora_paths=["org/split"]
+                    )
+                    save(routed, str(adapter / f"experts.{ext}"))
+                    self.assert_runner(
+                        "lora_marlin", quantization="fp8", lora_paths=["org/split"]
+                    )
+                    self.assertIn(f"*.{ext}", download.call_args.args[2])
+
+    def test_modelscope_shared_adapter_skips_hub_weight_download(self):
+        """A Hub weight timeout must not block a ModelScope adapter preload."""
+
+        adapter = Path(self.moe_adapter)
+        name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
+        torch.save({name: torch.ones(2, 4)}, adapter / "adapter_model.bin")
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.DefaultModelLoader._maybe_download_from_modelscope",
+                return_value=str(adapter),
+            ) as resolve,
+            patch(
+                "sglang.srt.model_loader.loader.download_weights_from_hf",
+                side_effect=TimeoutError,
+            ) as download,
+        ):
+            self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
+        resolve.assert_called_once_with("org/shared", None)
+        download.assert_not_called()
+
+    def test_hub_adapter_download_failure_stops_runner_selection(self):
+        """Startup must not reuse a partial snapshot after a shard download fails."""
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download",
+                return_value=self.moe_adapter,
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.download_weights_from_hf",
+                side_effect=TimeoutError("experts.bin"),
+            ) as download,
+            self.assertRaisesRegex(TimeoutError, "experts.bin"),
+        ):
+            _resolve(
+                quantization="fp8",
+                lora_paths=["org/split"],
+                download_dir=self.moe_adapter,
+            )
+        self.assertEqual(download.call_args.args[1], self.moe_adapter)
+
+    def test_minimax_m3_null_moe_layer_freq(self):
+        config = PretrainedConfig(
+            num_hidden_layers=2, num_experts=8, moe_layer_freq=None
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            attention = _adapter(
+                directory, "attention", r"^model\.layers\.0\.self_attn\.q_proj$"
+            )
+            routed = _adapter(
+                directory, "routed", r"^model\.layers\.1\.mlp\.experts\.7\.down_proj$"
+            )
+            self.assert_runner(None, hf_text_config=config, lora_paths=[attention])
+            self.assert_runner(
+                "lora_cutedsl", hf_text_config=config, lora_paths=[routed]
+            )
 
     def test_family_default_vendor(self):
         cases = [

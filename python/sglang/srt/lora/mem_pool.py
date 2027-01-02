@@ -22,7 +22,11 @@ from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.eviction_policy import get_eviction_policy
-from sglang.srt.lora.layers import BaseLayerWithLoRA, unwrap_lora_layer
+from sglang.srt.lora.layers import (
+    BaseLayerWithLoRA,
+    FusedMoEWithLoRA,
+    unwrap_lora_layer,
+)
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import (
     DSV41_COMPRESSOR_LORA_NAMES,
@@ -262,7 +266,7 @@ class LoRAMemoryPool:
             if config.lora_added_tokens_size > self.lora_added_tokens_size:
                 return False
             target_module_names = get_normalized_target_modules(
-                config.target_modules, self.base_hf_config
+                config.target_modules, self.base_hf_config, base_model=self.base_model
             )
             if "all" in target_module_names:
                 return True
@@ -617,8 +621,14 @@ class LoRAMemoryPool:
         self._num_experts_local: int = self._get_num_local_experts(base_model)
         dense_layer_ids = {
             name: self._get_dense_module_layer_ids(base_model, name)
-            for name in self.target_modules & {"gate_up_proj", "down_proj"}
+            for name in self.target_modules
+            & {"gate_up_proj", "down_proj", "kv_a_proj_with_mqa"}
         }
+        # Shared-expert wrappers (InklingSharedFusedMoE) keep their own buffers.
+        has_wrapped_moe = any(
+            isinstance(m, FusedMoEWithLoRA) and not m.base_layer.is_shared_fused_moe
+            for m in base_model.modules()
+        )
         # Only KV source layers own compressor projections. C2 may fuse both.
         compressor_ids = {
             name: set() for name in self.target_modules & DSV41_COMPRESSOR_LORA_NAMES
@@ -683,9 +693,10 @@ class LoRAMemoryPool:
                             module_name, get_lora_shape_fn, layer_ids
                         )
 
-                    # MoE expert version (4D)
-                    moe_key = f"{module_name}_moe"
-                    buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
+                    # MoE expert version (4D): only allocate when routed experts are wrapped.
+                    if has_wrapped_moe:
+                        moe_key = f"{module_name}_moe"
+                        buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
 
                     # Shared-expert MoE version (4D, separate sink namespace).
                     if self._has_shared_fused_moe(base_model):
@@ -694,9 +705,12 @@ class LoRAMemoryPool:
                             shared_moe_key, get_lora_shape_fn
                         )
                 else:
-                    # Standard allocation for unambiguous modules
                     buffer[module_name] = alloc_per_layer(
-                        module_name, get_lora_shape_fn, compressor_ids.get(module_name)
+                        module_name,
+                        get_lora_shape_fn,
+                        dense_layer_ids.get(
+                            module_name, compressor_ids.get(module_name)
+                        ),
                     )
 
         def init_embedding_buffer(
@@ -1034,6 +1048,11 @@ class LoRAMemoryPool:
                     )
                 elif expert_match or ("experts" in name and weights.dim() == 3):
                     target_module += "_moe"
+                    if target_module not in temp_A_buffer:
+                        raise ValueError(
+                            f"Cannot load LoRA weight {name!r}: layer {layer_id} has no "
+                            f"routed-MoE buffer for '{target_module}'."
+                        )
 
                 # A packed outer factor can arrive before its numbered inner
                 # factors. Initialize only the side that owns this weight.

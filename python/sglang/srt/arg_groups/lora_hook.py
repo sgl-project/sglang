@@ -4,13 +4,19 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+from collections.abc import Iterator
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
+from sglang.srt.configs.inkling import InklingModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import (
+    MOE_LORA_PROJECTIONS,
     get_normalized_target_modules,
+    is_routed_moe_lora_factor,
     load_adapter_config,
 )
 from sglang.srt.lora.lora_registry import LoRARef
@@ -210,13 +216,187 @@ def resolve_lora_targets(cfg: Any, base_hf_config=None) -> set[str]:
     return names
 
 
-def _targets_routed_experts(cfg: Any) -> bool:
-    names = resolve_lora_targets(cfg)
+def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
+    freq = getattr(text_config, "moe_layer_freq", None)
+    if freq is None:
+        freq = 1
+    if isinstance(freq, list):
+        return layer < len(freq) and bool(freq[layer])
+    return (
+        layer >= (getattr(text_config, "first_k_dense_replace", None) or 0)
+        and layer % freq == 0
+        and layer not in (getattr(text_config, "mlp_only_layers", None) or ())
+        and (layer + 1) % (getattr(text_config, "decoder_sparse_step", None) or 1) == 0
+    )
+
+
+def _mlp_projection_names(model_config: Any) -> Iterator[str]:
+    text_config = model_config.hf_text_config
+    num_experts = _routed_expert_count(model_config)
+    mlp = (
+        "block_sparse_moe"
+        if getattr(text_config, "model_type", None) == "mixtral"
+        else "mlp"
+    )
+    shared = None
+    if getattr(text_config, "n_shared_experts", None):
+        shared = "shared_experts"
+    elif getattr(text_config, "shared_expert_intermediate_size", None):
+        shared = "shared_expert"
+    for layer in range(text_config.num_hidden_layers):
+        if not _is_routed_moe_layer(text_config, layer):
+            for proj in MOE_LORA_PROJECTIONS:
+                yield f"model.layers.{layer}.mlp.{proj}"
+            continue
+        base = f"model.layers.{layer}.{mlp}.experts"
+        for proj in MOE_LORA_PROJECTIONS:
+            if shared:
+                yield f"model.layers.{layer}.{mlp}.{shared}.{proj}"
+            yield f"{base}.{proj}"
+            for expert in range(num_experts):
+                yield f"{base}.{expert}.{proj}"
+
+
+def _preload_tensor_ndims(files: list[str], use_safetensors: bool) -> dict[str, int]:
+    import torch
+    from safetensors import safe_open
+
+    ndims = {}
+    for file in files:
+        if use_safetensors:
+            with safe_open(file, framework="pt", device="cpu") as shard:
+                for key in shard.keys():
+                    ndims[key] = len(shard.get_slice(key).get_shape())
+        else:
+            state = torch.load(file, map_location="meta", weights_only=True)
+            for key, tensor in state.items():
+                ndims[key] = tensor.dim() if isinstance(tensor, torch.Tensor) else 0
+    return ndims
+
+
+def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
+    from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+    from sglang.srt.layers.utils import get_layer_id
+    from sglang.srt.model_loader.loader import DefaultModelLoader
+
+    # Use the loader's shard selection. An adapter index can omit routed weights.
+    load_config = LoadConfig(load_format=cfg.load_format, download_dir=cfg.download_dir)
+    # Adapters load as auto: LoRAAdapter.initialize_weights maps mistral, and
+    # PreshardedModelLoader resets presharded before adapters load.
+    if load_config.load_format in (LoadFormat.MISTRAL, LoadFormat.PRESHARDED):
+        load_config.load_format = LoadFormat.AUTO
+    loader = DefaultModelLoader(load_config)
+    try:
+        # Only the file set matters here; staggering by TP rank needs the parallel
+        # config, which is published after server args resolve.
+        with envs.SGLANG_SORT_WEIGHT_FILES.override(0):
+            _, files, use_safetensors = loader._prepare_weights(
+                path, revision=None, fall_back_to_pt=True, verify_checksum=False
+            )
+    except RuntimeError:
+        # Local config-only adapters rely on target modules. Propagate download
+        # failures so startup cannot reuse a partially downloaded snapshot.
+        if not os.path.isdir(path):
+            raise
+        return True
+
+    try:
+        ndims = _preload_tensor_ndims(files, use_safetensors=use_safetensors)
+        # LoRAAdapter._process_weight never loads routed factors without a layer ID.
+        return not ndims or any(
+            get_layer_id(key) is not None and is_routed_moe_lora_factor(key, ndim)
+            for key, ndim in ndims.items()
+        )
+    except Exception:
+        logger.debug("Unable to inspect LoRA tensor names for %s", path, exc_info=True)
+        return True
+
+
+def _matching_mlp_projection_names(pattern: str, model_config: Any) -> Iterator[str]:
+    regex = re.compile(pattern)
+    # Multimodal wrappers nest the text model under `language_model.`.
+    prefixes = (
+        ("",)
+        if model_config.hf_config is model_config.hf_text_config
+        else ("", "language_model.")
+    )
+    for name in _mlp_projection_names(model_config):
+        if any(regex.fullmatch(prefix + name) for prefix in prefixes):
+            yield name
+
+
+def _may_fuse_shared_sink(model_config: Any) -> bool:
+    # Mirrors use_inkling_shared_fused_moe with LoRA on: triton_v2 serves that sink only
+    # through a LoRA runner. Any quantization counts, since layer exclusions pick FP4.
+    config = model_config.hf_text_config
+    return (
+        isinstance(config, InklingModelConfig)
+        and config.n_shared_experts > 0
+        and config.shared_expert_sink
+        and (
+            not config.inference_moe_w13_interleaved
+            or model_config.quantization is not None
+        )
+    )
+
+
+def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
+    if cfg.lora_target_modules:
+        names = get_normalized_target_modules(cfg.lora_target_modules)
+    else:
+        # The manager pairs projections across preloads.
+        # Dense and shared projections can complete a pair but cannot select a runner.
+        targets = set()
+        has_routed = False
+        for path in _adapter_paths(cfg.lora_paths):
+            target = load_adapter_config(path).get("target_modules") or []
+            is_regex = isinstance(target, str)
+            if is_regex:
+                if target in ("all", "all-linear"):
+                    return True
+                target = _matching_mlp_projection_names(target, model_config)
+            routed = None
+            for name in target:
+                parts = name.rsplit(".", 2)
+                parent = parts[-2] if len(parts) > 1 else ""
+                targets.add(parts[-1] if is_regex else name)
+                if parent in ("shared_experts", "shared_expert", "mlp"):
+                    continue
+                if parts[-1] not in MOE_LORA_PROJECTIONS:
+                    continue
+                if routed is None:
+                    routed = _preload_may_have_routed_weights(path, cfg)
+                if routed:
+                    if is_regex and parent.isdigit():
+                        return True
+                    has_routed = True
+        names = get_normalized_target_modules(targets)
+        if (
+            not has_routed
+            and "all" not in names
+            and not _may_fuse_shared_sink(model_config)
+        ):
+            return False
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 
 # Text model types treated as dense regardless of expert-count fields.
 _DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def _routed_expert_count(model_config: Any) -> int:
+    text_config = model_config.hf_text_config
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return value
+    return 0
 
 
 def _has_routed_experts(model_config: Any) -> bool:
@@ -229,17 +409,7 @@ def _has_routed_experts(model_config: Any) -> bool:
         return "moe" in text_config.layers_block_type
     if text_model_type in ("gemma4", "gemma4_text"):
         return bool(getattr(text_config, "enable_moe_block", False))
-    for config in (text_config, model_config.hf_config):
-        for field in (
-            "num_experts",
-            "num_local_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-        ):
-            value = getattr(config, field, None)
-            if isinstance(value, int) and value > 0:
-                return True
-    return False
+    return _routed_expert_count(model_config) > 0
 
 
 @register_post_process
@@ -252,7 +422,9 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
     ):
         return {}
     model_config = model_config_of(view)
-    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+    if not _has_routed_experts(model_config) or not _targets_routed_experts(
+        view, model_config
+    ):
         return {}
     family = family_of_config(model_config)
     if family is None:
