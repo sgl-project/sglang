@@ -109,6 +109,8 @@ def topk_transform_bf16_small(
     bf16 bytes locate the k-th largest value); which of the elements equal to
     it fill the last slots is arbitrary. NaN scores are not supported.
     """
+    if scores.shape[0] == 0:
+        return
     _jit_topk_bf16_small_module().topk_transform(
         scores, seq_lens, page_table, out_page_indices, page_size
     )
