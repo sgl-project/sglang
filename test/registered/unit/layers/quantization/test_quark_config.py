@@ -14,7 +14,10 @@ from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _build_mixed_precision_layer_quant_config,
     _mixed_precision_layer_map,
+    _parse_nvfp4_excludes,
 )
+from sglang.srt.layers.quantization.quark.utils import check_equal_or_regex_match
+from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -177,6 +180,31 @@ class TestFusedExpertConfig(CustomTestCase):
 
     def test_experts_without_per_expert_entries_fall_through_to_global(self):
         self.assertEqual(self._lookup({})["weight"]["dtype"], "fp4")
+
+
+class TestNvfp4ExcludesUnderModelMapper(CustomTestCase):
+    def test_glob_matching_sglang_names_survives_the_model_mapper(self):
+        # Qwen3-VL maps `model.language_model.` to `language_model.model.` but
+        # builds its layers under `model.language_model.`: the glob as written
+        # must keep matching them after the mapper renames it.
+        config = QuarkConfig(
+            quant_config=QuarkConfig._create_online_mxfp4_config(
+                model_type="qwen3_vl_moe",
+                source_excludes=_parse_nvfp4_excludes(
+                    {"ignore": ["model.language_model.layers.*.self_attn.o_proj"]}
+                ),
+            ),
+            hf_config=SimpleNamespace(model_type="qwen3_vl_moe"),
+        )
+        config.apply_weight_name_mapper(
+            Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
+        )
+        self.assertTrue(
+            check_equal_or_regex_match(
+                "model.language_model.layers.0.self_attn.o_proj",
+                config.exclude_layers,
+            )
+        )
 
 
 class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):

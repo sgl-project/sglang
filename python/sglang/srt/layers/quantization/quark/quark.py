@@ -55,8 +55,13 @@ if TYPE_CHECKING:
 __all__ = ["QuarkLinearMethod", "QuarkFusedMoEMethod"]
 
 
+def _exclude_glob_to_regex(pattern: str) -> str:
+    """An fnmatch-style exclude as a `re:` entry; a `re:` entry is returned as is."""
+    return pattern if pattern.startswith("re:") else "re:" + fnmatch.translate(pattern)
+
+
 def _parse_nvfp4_excludes(hf_quant_config: Dict[str, Any]) -> List[str]:
-    """Extract NVFP4 producer-declared excludes as `re:` patterns.
+    """Extract NVFP4 producer-declared excludes as written.
 
     Reads the producer-specific key:
       - `ignore`          - ModelOpt (config.json)
@@ -66,8 +71,7 @@ def _parse_nvfp4_excludes(hf_quant_config: Dict[str, Any]) -> List[str]:
     Entries are usually fnmatch-style (literal strings work too), but ModelOpt
     `ignore` lists may already carry `re:`-prefixed regexes (e.g.
     `re:.*linear_attn\\.in_proj_a$`); those are passed through untouched.
-    Wrapping an already-`re:` entry with another `re:` + `fnmatch.translate`
-    yields a pattern that never matches, silently un-excluding the layer.
+    `_create_online_mxfp4_config` turns them into `re:` entries.
     Returns [] if no key present.
     """
     pats = (
@@ -76,7 +80,7 @@ def _parse_nvfp4_excludes(hf_quant_config: Dict[str, Any]) -> List[str]:
         or hf_quant_config.get("exclude")
         or []
     )
-    return [p if p.startswith("re:") else "re:" + fnmatch.translate(p) for p in pats]
+    return list(pats)
 
 
 def _detect_nvfp4_source(config: Dict[str, Any]) -> Optional["Nvfp4SourceConfig"]:
@@ -359,6 +363,10 @@ class QuarkConfig(QuantizationConfig):
         self.kv_cache_config = kv_cache_config
         self.pack_method = pack_method
         self.exclude_layers = cast(list[str], self.quant_config.get("exclude", []))
+        # {`re:` entry: the producer glob it was translated from}
+        self._exclude_globs = cast(
+            dict[str, str], self.quant_config.get("exclude_globs", {})
+        )
         # Both are consumed by _is_draft_layer(), which has to tell an appended
         # MTP/NextN draft layer from a target-model one. "No draft stack" is
         # spelled None as often as it is spelled absent -- ModelConfig defaults
@@ -405,17 +413,40 @@ class QuarkConfig(QuantizationConfig):
         return "quark"
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper):
-        mapped = hf_to_sglang_mapper.apply_list(self.exclude_layers)
+        exclude_globs = getattr(self, "_exclude_globs", {})
         expanded = []
-        for name in mapped:
-            expanded.append(name)
-            if name.startswith("language_model."):
-                expanded.append(name.removeprefix("language_model."))
+        for entry in self.exclude_layers:
+            glob = exclude_globs.get(entry)
+            if glob is not None:
+                # a producer glob names checkpoint modules: rename it as
+                # written, then translate it, since the mapper cannot see
+                # into a regex; the unmapped entry stays, so a glob that
+                # already matched SGLang's names keeps matching them, unless
+                # the mapper narrowed the glob to what it named in the checkpoint
+                if hf_to_sglang_mapper.keeps_unmapped_glob(glob):
+                    expanded.append(entry)
+                expanded.extend(
+                    _exclude_glob_to_regex(name)
+                    for name in hf_to_sglang_mapper.map_fnmatch_glob(glob)
+                )
+                continue
+            for name in hf_to_sglang_mapper.apply_list([entry]):
+                expanded.append(name)
+                if name.startswith("language_model."):
+                    expanded.append(name.removeprefix("language_model."))
         self.exclude_layers = list(dict.fromkeys(expanded))
+        self._exclude_globs = {}
 
         layer_quant_config = self.quant_config.get("layer_quant_config")
         if layer_quant_config:
-            layer_quant_config = hf_to_sglang_mapper.apply_dict(layer_quant_config)
+            # keys are fnmatch globs, tried in order: a key the mapper expands
+            # puts each of its names where the key stood, and a name two keys
+            # map to keeps the first key's spec
+            mapped_layer_quant_config = {}
+            for pattern, spec in layer_quant_config.items():
+                for name in hf_to_sglang_mapper.map_fnmatch_glob(pattern):
+                    mapped_layer_quant_config.setdefault(name, spec)
+            layer_quant_config = mapped_layer_quant_config
             # DeepSeek-V4 fuses wq_a + wkv into one wqkv_a module that has no spec
             # of its own; both halves share one, so mirror it.
             for name in list(layer_quant_config):
@@ -735,8 +766,13 @@ class QuarkConfig(QuantizationConfig):
             "re:.*embed_tokens",
         ]
 
+        exclude_globs = {}
         if source_excludes:
-            exclude.extend(source_excludes)
+            for pattern in source_excludes:
+                entry = _exclude_glob_to_regex(pattern)
+                exclude.append(entry)
+                if entry != pattern:
+                    exclude_globs[entry] = pattern
         elif layer_quant_config is None:
             # Exclusion for accuracy adapted from
             # https://huggingface.co/amd/DeepSeek-V3.2-mxfp4/blob/main/config.json
@@ -767,6 +803,7 @@ class QuarkConfig(QuantizationConfig):
         return {
             "packed_modules_mapping": packed_modules_mapping or {},
             "exclude": exclude,
+            "exclude_globs": exclude_globs,
             "global_quant_config": {
                 "weight": {
                     "dtype": "fp4",
