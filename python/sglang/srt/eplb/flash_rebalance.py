@@ -249,7 +249,7 @@ def _changed_layer_maps(old, new, layer_ids):
     return changed
 
 
-def try_flash_rebalance(
+def _validate_transfer(
     weights,
     before,
     after,
@@ -257,17 +257,17 @@ def try_flash_rebalance(
     nnodes,
     rank,
     *,
-    log_metrics=False,
-    enabled=True,
+    enabled,
+    log_metrics,
+    max_layers_per_batch=None,
 ):
-    """Return False only before transfers start, with all ranks taking the same path."""
     if not _is_supported_runtime(nnodes, layer_ids):
-        return False
+        return None
     world = dist.get_world_size()
     # Skip the WORLD collective when EP spans only a subset of WORLD (e.g. PP > 1),
     # because different pipeline stages pass stage-local layer IDs.
     if before.ep_size != world or after.ep_size != world:
-        return False
+        return None
     device = torch.device("cuda", torch.cuda.current_device())
     old = before.physical_to_logical_map_cpu
     new = after.physical_to_logical_map_cpu
@@ -295,7 +295,7 @@ def try_flash_rebalance(
     digest = hashlib.blake2b(digest_size=8)
     for x in (old, new):
         digest.update(x.numpy().tobytes())
-    digest.update(str((list(layer_ids), nnodes)).encode())
+    digest.update(str((list(layer_ids), nnodes, max_layers_per_batch)).encode())
     tag = int.from_bytes(digest.digest(), "little", signed=True)
     wire = int.from_bytes(
         hashlib.blake2b(str(fmt).encode(), digest_size=8).digest(),
@@ -309,9 +309,39 @@ def try_flash_rebalance(
     if any(t != tag for _, t, _ in rows):
         raise RuntimeError("Ranks disagree on the expert migration layout")
     if not all(active and signature == wire for active, _, signature in rows):
-        return False
+        return None
     # Reuse the eligibility bit so neither vote needs a fresh CUDA allocation.
-    ready = local[:1]
+    return local[:1], fmt, changed
+
+
+def try_flash_rebalance(
+    weights,
+    before,
+    after,
+    layer_ids,
+    nnodes,
+    rank,
+    *,
+    log_metrics=False,
+    enabled=True,
+):
+    """Return False only before transfers start, with all ranks taking the same path."""
+    agreed = _validate_transfer(
+        weights,
+        before,
+        after,
+        layer_ids,
+        nnodes,
+        rank,
+        enabled=enabled,
+        log_metrics=log_metrics,
+    )
+    if agreed is None:
+        return False
+    ready, _, changed = agreed
+    world = dist.get_world_size()
+    old = before.physical_to_logical_map_cpu
+    new = after.physical_to_logical_map_cpu
     if not _run_chunk(
         weights, old, new, layer_ids, rank, world // nnodes, ready, changed=changed
     ):
