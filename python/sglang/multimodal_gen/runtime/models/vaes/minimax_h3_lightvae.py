@@ -90,6 +90,8 @@ def _load_decoder_weights(
 class MiniMaxH3LightVAE(LightDecoder):
     """Decode diffusion-space H3 latents to unit-range BCTHW video."""
 
+    net: MiniMaxH3VideoVAE
+
     def __init__(self, vae, *, dtype, disable_autocast=False):
         super().__init__("lightvae", vae)
         self.is_video = True
@@ -108,6 +110,10 @@ class MiniMaxH3LightVAE(LightDecoder):
                 ).reshape(1, 24, 1, 1, 1),
                 persistent=False,
             )
+
+    @property
+    def spatial_upscale(self) -> int:
+        return self.net.vae_ratio
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor, **_) -> torch.Tensor:
