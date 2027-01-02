@@ -43,23 +43,14 @@ _MATH_DELIM_RE = re.compile(
 def _ocr_to_html(text: str) -> str:
     """
     Convert raw OCR output to readable HTML.
-    Preserves LaTeX delimiters for MathJax, strips bounding-box annotations,
-    and wraps block-level elements in <p> tags.
+    Preserves LaTeX delimiters for MathJax and strips bounding-box annotations.
     """
     lines = text.splitlines()
     out_lines = []
     for line in lines:
         # Strip bounding box annotations like  text[[x1, y1, x2, y2]]
         line = re.sub(r"^\s*\w[\w_]*\[\[\d+,\s*\d+,\s*\d+,\s*\d+\]\]\s*", "", line)
-        # HTML-escape everything EXCEPT LaTeX delimiters
-        parts = _MATH_DELIM_RE.split(line)
-        escaped = ""
-        for i, part in enumerate(parts):
-            if i % 2 == 0:
-                escaped += html.escape(part)
-            else:
-                escaped += part  # LaTeX — pass through for MathJax
-        out_lines.append(escaped)
+        out_lines.append(html.escape(line))
     return "<br>".join(out_lines)
 
 
@@ -215,7 +206,7 @@ def _render_sample(sample: dict, failures_only: bool) -> str:
                 parts.append(f"<pre>{html.escape(latex)}</pre>")
                 if latex:
                     parts.append(
-                        f'<div class="rendered">{_latex_to_display(latex)}</div>'
+                        f'<div class="rendered">{html.escape(_latex_to_display(latex))}</div>'
                     )
             elif ttype in ("present", "absent", "text_presence", "text_absence"):
                 parts.append(f"<pre>{html.escape(ti.get('text', ''))}</pre>")
@@ -233,7 +224,7 @@ def _render_sample(sample: dict, failures_only: bool) -> str:
                 matches = _MATH_DELIM_RE.findall(ocr_output)
                 if matches:
                     for m in matches[:6]:  # show at most 6 matches
-                        parts.append(f'<div class="rendered">{m}</div>')
+                        parts.append(f'<div class="rendered">{html.escape(m)}</div>')
                     if len(matches) > 6:
                         parts.append(
                             f'<p style="color:#888;font-size:0.8em">… and {len(matches) - 6} more</p>'
