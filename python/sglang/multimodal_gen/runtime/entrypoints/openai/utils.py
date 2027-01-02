@@ -1026,7 +1026,7 @@ async def process_generation_batch(
             save_file_path_list = save_outputs(
                 result.output,
                 batch.data_type,
-                batch.fps,
+                result.fps if result.fps is not None else batch.fps,
                 batch.save_output,
                 lambda idx: str(batch.output_file_path(num_outputs, idx)),
                 audio=result.audio,
