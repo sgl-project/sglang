@@ -202,8 +202,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search does not support return_logprob."
         if recv_req.return_hidden_states:
             return "Beam search does not support return_hidden_states."
-        if recv_req.return_sampling_mask or recv_req.return_routed_experts:
-            return "Beam search does not support sampling-mask/routed-experts returns."
+        if recv_req.return_sampling_logprobs or recv_req.return_routed_experts:
+            return (
+                "Beam search does not support return_sampling_logprobs, "
+                "return_sampling_mask or return_routed_experts."
+            )
         if any(
             x is not None
             for x in (

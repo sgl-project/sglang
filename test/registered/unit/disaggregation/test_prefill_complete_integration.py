@@ -683,7 +683,12 @@ class TestAllocationIntegration(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         req = Req(
-            "retry", "", array("q", range(32)), SamplingParams(), return_logprob=True
+            "retry",
+            "",
+            array("q", range(32)),
+            SamplingParams(),
+            return_logprob=True,
+            return_sampling_logprobs=True,
         )
         req.prefill_attempt_count = 1
         req.pending_bootstrap = True
@@ -693,6 +698,9 @@ class TestAllocationIntegration(CustomTestCase):
         req.grammar.accept_token(42)
         req.output_ids.append(42)
         req.logprob.output_token_logprobs_idx.append(42)
+        req.sampling_mask_rows.append(
+            -0.5, np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+        )
         req.kv.cache_protected_len = 16
         req.logprob_start_len = -1
         req.storage_prefetch_retry_attempts = 3
@@ -707,6 +715,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(req.prefill_attempt_count, 2)
         self.assertEqual(list(req.output_ids), [])
         self.assertEqual(req.logprob.output_token_logprobs_idx, [])
+        self.assertEqual(req.sampling_mask_rows.view().selected_logprobs.size, 0)
         self.assertEqual(req.cache_request_handle.attempt_id, 1)
         self.assertEqual(req.grammar.state, 0)
         self.assertTrue(req.pending_bootstrap)

@@ -199,9 +199,13 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "startup. Known difference: Python still 400s a "
         "`routed_experts_start_len` outside the prompt; Rust accepts it.",
     ),
+    "return_sampling_logprobs": (
+        RustServer.REFUSED,
+        "The Rust server does not return sampled-token logprobs.",
+    ),
     "sampling_logprobs_mode": (
         RustServer.REFUSED,
-        "Python 400s it without `return_sampling_mask`, which Rust refuses.",
+        "Both servers reject the removed mode when non-null.",
     ),
     "token_ids_logprob_rows": (
         RustServer.REFUSED,

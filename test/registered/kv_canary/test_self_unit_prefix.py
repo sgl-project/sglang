@@ -652,7 +652,7 @@ class TestBeamAdmission(CustomTestCase):
                     session_params=None,
                     return_logprob=False,
                     return_hidden_states=False,
-                    return_sampling_mask=False,
+                    return_sampling_logprobs=False,
                     return_routed_experts=False,
                 )
                 error = coord.validate_and_init(req, recv)

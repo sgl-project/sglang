@@ -34,6 +34,7 @@ use sglang_processor::{
 };
 
 use super::super::auth::DeclaredRoute;
+use super::super::native_api::SAMPLING_LOGPROBS_MODE_REMOVED;
 use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
@@ -528,6 +529,25 @@ async fn chat_completions(
     }
     if let Some(message) = model_error(&request.model, &state.core.served_model_name().await) {
         return openai_error(StatusCode::BAD_REQUEST, message, false);
+    }
+    if !raw["sampling_logprobs_mode"].is_null() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            SAMPLING_LOGPROBS_MODE_REMOVED,
+            false,
+        );
+    }
+    // This typed path cannot return sampling outputs, so it refuses a request
+    // for them rather than answering 200 without the requested fields.
+    if let Some(name) = ["return_sampling_logprobs", "return_sampling_mask"]
+        .into_iter()
+        .find(|name| sglang_processor::pydantic_bool(&raw[*name]) == Ok(true))
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            format!("{name} is not supported by this server's chat completions route"),
+            false,
+        );
     }
     let multimodal = state.server_args.model_config.is_multimodal;
     let (images, videos) = match if input_ids.is_some() {

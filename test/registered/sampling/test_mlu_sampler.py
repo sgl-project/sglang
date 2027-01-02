@@ -148,6 +148,9 @@ class TestMLUSampler(CustomTestCase):
                                 msgspec.structs.replace(
                                     info,
                                     sampling_mask_batch_indices=seeds.new_tensor([0]),
+                                    sampling_support_logprobs_capture_indices=(
+                                        seeds.new_tensor([0])
+                                    ),
                                 )
                                 if capture
                                 else info
@@ -202,6 +205,11 @@ class TestMLUSampler(CustomTestCase):
                     ),
                     sampling_mask_batch_indices=(
                         torch.tensor(mask_rows, device="mlu") if mask_rows else None
+                    ),
+                    sampling_support_logprobs_capture_indices=(
+                        torch.arange(len(mask_rows), device="mlu")
+                        if mask_rows
+                        else None
                     ),
                 )
                 ids, out = _sample(

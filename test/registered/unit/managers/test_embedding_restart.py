@@ -44,6 +44,7 @@ class TestEmbeddingRestart(CustomTestCase):
             SamplingParams(),
             input_embeds=[[0.0]] * 3,
             return_logprob=True,
+            return_sampling_logprobs=True,
             return_sampling_mask=True,
             top_logprobs_num=1,
             token_ids_logprob=[5],
@@ -63,6 +64,7 @@ class TestEmbeddingRestart(CustomTestCase):
                 token_ids_logprobs_val=[[-token / 10]],
             )
             req.sampling_mask_rows.append(
+                -token / 100,
                 np.array([token], dtype=np.int32),
                 np.array([-token / 100], dtype=np.float32),
             )

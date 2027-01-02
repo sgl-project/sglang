@@ -333,6 +333,7 @@ pub fn into_requests(
     // a value Python reads as set is a 400, and one it reads as unset passes:
     // `null`, `false`, an empty processor name, or a batch's list of those.
     let batch = is_batch.then_some(n);
+    let return_sampling_mask = return_sampling_mask.and_then(wire::bool_or_list);
     let unsupported = [
         (
             "custom_logit_processor",
@@ -344,11 +345,11 @@ pub fn into_requests(
         ),
         (
             "return_sampling_mask",
-            is_set(
-                return_sampling_mask.and_then(wire::bool_or_list),
-                batch,
-                |&on| on,
-            ),
+            // Python refuses a list shorter than the batch, and any list for a single prompt.
+            matches!(
+                &return_sampling_mask,
+                Some(OneOrMany::Many(flags)) if batch.is_none_or(|n| flags.len() < n)
+            ) || is_set(return_sampling_mask, batch, |&on| on),
         ),
     ];
     if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
@@ -1825,7 +1826,8 @@ mod tests {
     /// silently change the answer: `custom_logit_processor` and
     /// `return_sampling_mask` are a 400 when Python reads them as set, and
     /// pass when it reads them as unset (`null`, `false`, `""`, or a batch's
-    /// list of those; a list sent with one prompt is set).
+    /// list of those; a list sent with one prompt is set, and so is a
+    /// `return_sampling_mask` list shorter than the batch).
     #[test]
     fn unported_generate_req_input_fields_are_ignored() {
         for field in [
@@ -1869,12 +1871,16 @@ mod tests {
                 r#""text": ["a", "b"], "return_sampling_mask": [false, true]"#,
             ),
             (
+                "return_sampling_mask",
+                r#""text": ["a", "b"], "return_sampling_mask": [false]"#,
+            ),
+            (
                 "custom_logit_processor",
                 r#""text": "hi", "custom_logit_processor": [null]"#,
             ),
             (
                 "return_sampling_mask",
-                r#""text": "hi", "return_sampling_mask": [false]"#,
+                r#""text": "hi", "return_sampling_mask": []"#,
             ),
         ] {
             let err = requests(&format!("{{{body}}}")).unwrap_err().to_string();

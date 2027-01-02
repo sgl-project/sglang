@@ -419,17 +419,14 @@ class TestStepBuilds(CustomTestCase):
         publish_sampling_context(self)
 
     def test_mask_rows(self):
-        """Mask rows index the batch; support rows index the mask rows."""
         reqs = [
             make_sampling_req(top_k=5),
+            make_sampling_req(top_k=7, return_sampling_logprobs=True),
             make_sampling_req(
-                top_k=7, return_sampling_mask=True, sampling_logprobs_mode="full"
+                top_k=50, return_sampling_logprobs=True, return_sampling_mask=True
             ),
             make_sampling_req(
-                top_k=50, return_sampling_mask=True, sampling_logprobs_mode="support"
-            ),
-            make_sampling_req(
-                top_k=3, return_sampling_mask=True, sampling_logprobs_mode="support"
+                top_k=3, return_sampling_logprobs=True, return_sampling_mask=True
             ),
         ]
         info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
@@ -437,7 +434,7 @@ class TestStepBuilds(CustomTestCase):
         self.assertEqual(
             info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
-        self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
+        self.assertEqual(info.sampling_mask_top_ks, [0, 0, 50, 3])
 
         info = SamplingBatchInfo.for_launch(
             reqs[:2], vocab_size=VOCAB_SIZE, device=DEVICE

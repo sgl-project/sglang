@@ -1,7 +1,6 @@
 """CPU-only tests for Ascend sampling dispatch and mask export contracts."""
 
 import unittest
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -115,17 +114,17 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
                 sampling_mask_batch_indices=torch.tensor([0]),
             ),
         )
-        for cap, mode in product((3, 2), ("support", "selected")):
-            with self.subTest(cap=cap, mode=mode):
+        for cap in (3, 2):
+            with self.subTest(cap=cap):
                 self.sampler.sampling_mask_max_tokens = cap
                 packed = self.sampler._build_sampling_mask_output(
-                    token, capture, torch.tensor([0]) if mode == "support" else None
+                    token, capture, torch.tensor([0])
                 )
                 output = LogitsProcessorOutput(
                     next_token_logits=None, sampling_mask_output=packed
                 )
                 req = make_sampling_req(
-                    return_sampling_mask=True, sampling_logprobs_mode=mode
+                    return_sampling_logprobs=True, return_sampling_mask=True
                 )
                 SchedulerBatchResultProcessor.materialize_sampling_mask_output(
                     [req], output

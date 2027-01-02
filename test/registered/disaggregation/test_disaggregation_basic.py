@@ -191,7 +191,7 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
             "text": "The capital of France is",
             "sampling_params": {"temperature": 0, "max_new_tokens": 1},
             "return_sampling_mask": True,
-            "sampling_logprobs_mode": "support",
+            "return_sampling_logprobs": True,
         }
         response = requests.post(
             self.prefill_url + "/generate", json=payload, timeout=60
@@ -200,9 +200,10 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         result = response.json()
         (sampled_token,) = result["output_ids"]
         self.assertEqual(
-            result["meta_info"]["output_token_sampling_mask"], [[sampled_token]]
+            result["meta_info"]["output_sampling_mask_logprobs"],
+            [[[0.0, sampled_token]]],
         )
-        self.assertEqual(result["meta_info"]["output_token_sampling_logprobs"], [[0.0]])
+        self.assertEqual(result["meta_info"]["output_token_sampling_logprobs"], [0.0])
 
         empty = requests.post(
             self.prefill_url + "/generate",
@@ -215,7 +216,7 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         self.assertEqual(empty.status_code, 200, empty.text)
         result = empty.json()
         self.assertEqual(result["output_ids"], [])
-        self.assertEqual(result["meta_info"]["output_token_sampling_mask"], [])
+        self.assertEqual(result["meta_info"]["output_sampling_mask_logprobs"], [])
         self.assertEqual(result["meta_info"]["output_token_sampling_logprobs"], [])
 
         for budget in (0, 1):
@@ -235,15 +236,15 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
 
     def test_sampling_mask_real_pd_zero_output(self):
         """An internal handoff token must not appear as a sampling row in zero output."""
-        for mode in ("selected", "support"):
-            with self.subTest(mode=mode):
+        for mask in (False, True):
+            with self.subTest(mask=mask):
                 response = requests.post(
                     self.lb_url + "/generate",
                     json={
                         "text": "The capital of France is",
                         "sampling_params": {"top_p": 0.7, "max_new_tokens": 0},
-                        "return_sampling_mask": True,
-                        "sampling_logprobs_mode": mode,
+                        "return_sampling_mask": mask,
+                        "return_sampling_logprobs": True,
                     },
                     timeout=60,
                 )
@@ -251,7 +252,12 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
                 data = response.json()
                 self.assertEqual(data["output_ids"], [])
                 self.assertEqual(data["meta_info"]["completion_tokens"], 0)
-                self.assertEqual(data["meta_info"]["output_token_sampling_mask"], [])
+                if mask:
+                    self.assertEqual(
+                        data["meta_info"]["output_sampling_mask_logprobs"], []
+                    )
+                else:
+                    self.assertNotIn("output_sampling_mask_logprobs", data["meta_info"])
                 self.assertEqual(
                     data["meta_info"]["output_token_sampling_logprobs"], []
                 )

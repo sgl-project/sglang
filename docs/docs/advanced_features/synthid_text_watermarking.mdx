@@ -52,7 +52,7 @@ A watermarked row is sampled as follows:
 3. The tournament reweights the remaining candidates by their g-values for the row's context.
 4. The stock sampler draws from the result.
 
-Unwatermarked rows in the same batch draw the same tokens as on a server without watermarking. Returned logprobs describe the logits before the watermark; an unwatermarked row's match a server without watermarking up to float rounding (about 1e-7). `SGLANG_RETURN_ORIGINAL_LOGPROB` keeps its meaning. A returned sampling mask describes the watermarked support the token was drawn from.
+Unwatermarked rows in the same batch draw the same tokens as on a server without watermarking. Returned logprobs describe the logits before the watermark; an unwatermarked row's match a server without watermarking up to float rounding (about 1e-7). `SGLANG_RETURN_ORIGINAL_LOGPROB` keeps its meaning. Returned sampling logprobs and sampling masks describe the watermarked distribution the token was drawn from.
 
 ## Speculative decoding
 

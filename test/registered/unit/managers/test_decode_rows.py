@@ -66,8 +66,8 @@ class TestDecodeRows(CustomTestCase):
             make_sampling_req(
                 slot=2,
                 temperature=0.25,
+                return_sampling_logprobs=True,
                 return_sampling_mask=True,
-                sampling_logprobs_mode="support",
             ),
             make_sampling_req(
                 slot=3,

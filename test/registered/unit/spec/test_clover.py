@@ -344,6 +344,7 @@ class TestCloverConfig(CustomTestCase):
         fields = dict(
             tokenizer=None,
             return_logprob=False,
+            return_sampling_logprobs=False,
             return_sampling_mask=False,
             custom_logit_processor=None,
             input_embeds=None,

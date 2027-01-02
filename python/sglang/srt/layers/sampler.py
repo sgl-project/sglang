@@ -621,7 +621,12 @@ class Sampler(nn.Module):
                     statuses, op=dist.ReduceOp.MAX, group=self.cp_sync_group
                 )
 
-        packed_size = min(self.sampling_mask_max_tokens, weights.shape[-1])
+        # Nothing to pack when no row returns its mask.
+        packed_size = (
+            min(self.sampling_mask_max_tokens, weights.shape[-1])
+            if support_capture_indices is not None
+            else 0
+        )
         if token_ids is None:
             packed_weights, packed_positions = torch.topk(
                 weights, k=packed_size, dim=-1, largest=True, sorted=True

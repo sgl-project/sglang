@@ -71,7 +71,7 @@ from sglang.srt.managers.req_types import (  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,
-    _add_sampling_mask_to_meta_info,
+    _add_sampling_output_to_meta_info,
 )
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
@@ -382,6 +382,7 @@ def _make_req_state(rid: str = "test_rid") -> ReqState:
     obj.stream = False
     obj.return_logprob = False
     obj.return_routed_experts = False
+    obj.return_sampling_logprobs = False
     obj.return_sampling_mask = False
     obj.lora_path = None
     obj.log_metrics = False
@@ -661,18 +662,20 @@ class TestAbortOutputPayload(CustomTestCase):
     """An abort chunk is often the only thing a client sees;
     it must carry the same optional fields as a normal finish chunk."""
 
-    def test_abort_returns_the_sampling_masks_of_the_tokens_so_far(self):
+    def test_abort_returns_the_sampling_output_of_the_tokens_so_far(self):
         """A retracted request aborted from the waiting queue still has output tokens."""
         chunk = SamplingMaskChunk(
+            selected_logprobs=np.asarray([-0.5, -1.0], dtype=np.float32),
             lengths=np.asarray([3, 1], dtype=np.int32),
             token_ids=np.asarray([5, 7, 9, 2], dtype=np.int32),
-            logprobs=np.asarray([-0.5, -1.0], dtype=np.float32),
+            support_logprobs=np.asarray([-0.5, -1.5, -2.0, -1.0], dtype=np.float32),
         )
         for flat, routed_experts in itertools.product((False, True), repeat=2):
             with self.subTest(flat=flat, routed_experts=routed_experts):
                 tm = _make_tokenizer_manager(self)
                 obj = GenerateReqInput(
                     text="hi",
+                    return_sampling_logprobs=True,
                     return_sampling_mask=True,
                     return_flat_raw_sampling_mask=flat,
                     return_routed_experts=routed_experts,
@@ -686,16 +689,22 @@ class TestAbortOutputPayload(CustomTestCase):
                     time_stats=APIServerReqTimeStats(),
                 )
                 state.output_ids = [5, 2]
-                _add_sampling_mask_to_meta_info({}, state, chunk, finished=False)
+                _add_sampling_output_to_meta_info({}, state, chunk, finished=False)
                 tm.rid_to_state[obj.rid] = state
 
                 tm._handle_abort_req(_make_abort_req(obj.rid))
 
                 meta_info = state.out_list[-1]["meta_info"]
+                num_tokens = len(state.out_list[-1]["output_ids"])
                 self.assertEqual(
-                    meta_info["output_token_sampling_mask_length"],
-                    len(state.out_list[-1]["output_ids"]),
+                    len(meta_info["output_token_sampling_logprobs"]), num_tokens
                 )
+                mask_rows = meta_info[
+                    "output_sampling_mask_logprobs_row_lengths"
+                    if flat
+                    else "output_sampling_mask_logprobs"
+                ]
+                self.assertEqual(len(mask_rows), num_tokens)
 
     def test_abort_includes_prompt_token_ids_only_when_requested(self):
         """The abort chunk carries prompt_token_ids captured at tokenization,
@@ -715,7 +724,14 @@ class TestAbortOutputPayload(CustomTestCase):
     def test_abort_output_ids_match_the_streaming_mode(self):
         """Only incremental streaming collapses the abort chunk to the last
         token; cumulative chunks supersede, so they carry the whole generation.
+        The sampling metadata covers the same tokens.
         """
+        chunk = SamplingMaskChunk(
+            selected_logprobs=np.asarray([-0.5, -1.0, -2.0], dtype=np.float32),
+            lengths=np.asarray([1, 1, 1], dtype=np.int32),
+            token_ids=np.asarray([5, 6, 7], dtype=np.int32),
+            support_logprobs=np.asarray([-0.5, -1.0, -2.0], dtype=np.float32),
+        )
         cases = [
             ("incremental stream", True, True, [7]),
             ("cumulative stream", True, False, [5, 6, 7]),
@@ -728,14 +744,25 @@ class TestAbortOutputPayload(CustomTestCase):
                 rid = f"abort_output_ids_{name}"
                 state = _make_req_state(rid)
                 state.obj.stream = is_stream
+                state.obj.return_sampling_logprobs = True
+                state.obj.return_sampling_mask = True
+                state.obj.return_flat_raw_sampling_mask = False
                 state.output_ids = [5, 6, 7]
+                _add_sampling_output_to_meta_info({}, state, chunk, finished=False)
                 tm.rid_to_state[rid] = state
 
                 tm._handle_abort_req(_make_abort_req(rid))
 
                 out = state.out_list[0]
                 self.assertEqual(out["output_ids"], expected)
-                self.assertEqual(out["meta_info"]["completion_tokens"], 3)
+                meta_info = out["meta_info"]
+                self.assertEqual(meta_info["completion_tokens"], 3)
+                logprobs = [-0.5, -1.0, -2.0][-len(expected) :]
+                self.assertEqual(meta_info["output_token_sampling_logprobs"], logprobs)
+                self.assertEqual(
+                    meta_info["output_sampling_mask_logprobs"],
+                    [[pair] for pair in zip(logprobs, expected)],
+                )
 
     def test_abort_with_routed_experts_returns_no_output(self):
         """An abort echo has no routed-experts rows, so a request that asked
