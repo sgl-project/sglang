@@ -437,6 +437,24 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         self.assertEqual(compact_launcher.call_count, 1)
         self.assertEqual(finish_launcher.call_count, 1)
 
+    def test_bound_checkpoint_commit_stays_on_shared_path(self):
+        pla_mod, calls = _make_fake_pla_module()
+        kwargs = _make_commit_inputs(
+            state_dtype=torch.bfloat16, with_residuals=True, with_tracking=True
+        )
+
+        def owned_commit():
+            raise RuntimeError("owned commit ran")
+
+        with (
+            self._pla_env(pla_mod=pla_mod, enabled=True),
+            self.assertRaisesRegex(RuntimeError, "owned commit ran"),
+        ):
+            sail_mod.SailGDNReplaySSMDispatcher.create().commit_circular(
+                **kwargs, compact_commit=owned_commit
+            )
+        self.assertEqual(calls, {})
+
     def test_after_verify_raw_conv_indices_stay_on_shared_path(self):
         pla_mod, calls = _make_fake_pla_module()
         kwargs = _make_after_verify_inputs()
@@ -464,6 +482,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             dispatcher.commit_after_verify(**kwargs)
         self.assertIn("after_verify", calls)
         self.assertNotIn("conv_raw_indices", calls["after_verify"])
+        self.assertNotIn("compact_commit", calls["after_verify"])
         self.assertIs(
             calls["after_verify"]["src_indices_raw"], kwargs["src_indices_raw"]
         )
