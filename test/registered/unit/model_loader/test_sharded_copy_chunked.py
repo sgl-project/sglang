@@ -89,6 +89,32 @@ class TestShardedCopyChunked(unittest.TestCase):
                     self.assertTrue(torch.equal(destination._tensor, cases[key]), key)
             del handle
 
+    def test_integrated_gpu_copy_splits_rows_wider_than_chunk(self):
+        cases = {
+            "single_row": torch.arange(40, dtype=torch.float32).reshape(1, 40),
+            "two_rows": torch.arange(80, dtype=torch.float32).reshape(2, 40),
+            "three_d": torch.arange(240, dtype=torch.float32).reshape(2, 3, 40),
+        }
+        expected_sizes = {
+            "single_row": [64, 64, 32],
+            "two_rows": [64, 64, 32] * 2,
+            "three_d": [64, 64, 32] * 6,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            handle, loaded = _mmap_tensors(directory, cases)
+            with override_platform(is_integrated_gpu=True):
+                for key, source in loaded.items():
+                    destination = _CudaDestination(torch.zeros_like(source))
+                    _copy_loaded_tensor(destination, source, chunk_bytes=64)
+                    self.assertTrue(torch.equal(destination._tensor, cases[key]), key)
+                    sizes = [n for _, n in destination.log]
+                    self.assertEqual(sizes, expected_sizes[key], key)
+                    for n in sizes:
+                        self.assertLessEqual(n, 64, key)
+                    for ptr, _ in destination.log:
+                        self.assertNotEqual(ptr, source.data_ptr(), key)
+            del handle
+
     def test_discrete_gpu_keeps_direct_copy(self):
         source = torch.arange(160, dtype=torch.float32).reshape(10, 16)
         destination = _CudaDestination(torch.zeros_like(source))

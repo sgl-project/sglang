@@ -1950,12 +1950,13 @@ def _copy_loaded_tensor(
         destination.copy_(source)
         return
     nbytes = source.numel() * source.element_size()
-    if source.dim() == 0 or nbytes <= chunk_bytes or source.shape[0] <= 1:
+    if source.dim() == 0 or nbytes <= chunk_bytes:
         destination.copy_(source.clone())
         return
-    row_bytes = (source.numel() // source.shape[0]) * source.element_size()
-    if row_bytes == 0 or row_bytes > chunk_bytes:
-        destination.copy_(source.clone())
+    row_bytes = nbytes // source.shape[0]
+    if row_bytes > chunk_bytes:
+        for i in range(source.shape[0]):
+            _copy_loaded_tensor(destination[i], source[i], chunk_bytes)
         return
     rows = chunk_bytes // row_bytes
     for start in range(0, source.shape[0], rows):
