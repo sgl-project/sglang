@@ -815,12 +815,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                     tp_group=get_parallel().tp_group,
                 )
         # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
-        # the projected rows (ROCm only, where the Muse Spark target is the ROCm model).
+        # the projected rows instead of [N, K * H].
         if (
             is_muse_spark_architecture(
                 target_worker.model_runner.model_config.hf_config.architectures[0]
             )
             and self.draft_model.token_shards_context_fc
+            # A worker that splits the target hidden itself needs the raw captures.
+            and type(self)._split_target_hidden is DFlashWorkerV2._split_target_hidden
         ):
             target_worker.model_runner.model.set_dflash_context_projector(
                 self.draft_model.project_context_shard
