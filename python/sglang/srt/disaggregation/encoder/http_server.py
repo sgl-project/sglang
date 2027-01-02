@@ -25,6 +25,7 @@ from fastapi.responses import Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder.load import load_headers
 from sglang.srt.disaggregation.encoder.runtime import (
     MINIMUM_PNG_PICTURE_BASE64,
     DPDispatcher,
@@ -277,6 +278,18 @@ async def _drain_health_encode(
 
 @app.post("/encode")
 async def handle_encode_request(request: dict):
+    response = await _handle_encode_request(request)
+    if dp_dispatcher is not None:
+        snapshot = dp_dispatcher.get_load()
+    elif encoder_scheduler is not None:
+        snapshot = encoder_scheduler.load.snapshot()
+    else:
+        snapshot = {"pending": 0, "queue_wait_ms": 0.0}
+    response.headers.update(load_headers(snapshot))
+    return response
+
+
+async def _handle_encode_request(request: dict):
     if err := validate_encode_request(request):
         return ORJSONResponse(
             status_code=HTTPStatus.BAD_REQUEST,
