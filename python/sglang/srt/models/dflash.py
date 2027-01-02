@@ -74,6 +74,7 @@ from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
+    dflash_fused_kernels,
     muse_gfx95_like,
     unsharded_head_vocab_size,
 )
@@ -102,7 +103,7 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
-if muse_gfx95_like:
+if dflash_fused_kernels:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
@@ -120,6 +121,8 @@ if muse_gfx95_like:
 # the gate/up from 33 to 128 rows on hipBLASLt, since aiter's tuned table picks a slower split-K kernel there with
 # HBM-resident weights (63.5 vs 48.5 us at 64 rows, with the SiLU-and-mul).
 _GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
+# gfx942: hipBLASLt is as fast on the QKV weight.
+_GFX942_ROWMAJOR_WEIGHTS = ((8192, 7168), (14336, 8192))
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
 if TYPE_CHECKING:
@@ -913,7 +916,7 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = ReplicatedLinear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
-        # MI355X: the projection's row-major split-K partials are summed inside the
+        # Fused kernels: the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         # Only extend the existing power-of-two path to Kimi's tested draft shape.
         self.fused_any_num_groups = False
@@ -927,7 +930,7 @@ class DFlashGroupedConv(nn.Module):
             self.fused_any_num_groups = hip is not None and hip.gcn_arch == "gfx950"
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
-        return muse_gfx95_like and conv_applies(
+        return dflash_fused_kernels and conv_applies(
             hidden_states,
             block_size=self.block_size,
             taps=self.taps,
@@ -1112,7 +1115,7 @@ class DFlashDecoderLayer(nn.Module):
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if muse_gfx95_like:
+        if dflash_fused_kernels:
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
@@ -1464,9 +1467,13 @@ class DFlashDraftModel(nn.Module):
         self.input_adapter = _width_adapter(self.input_embeds_hidden_size, hidden_size)
         self.output_adapter = _width_adapter(hidden_size, self.target_hidden_size)
 
-        if muse_gfx95_like:
+        if dflash_fused_kernels:
             register_gfx950_unquantized_gemm_shapes(
-                rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
+                rowmajor_weights=(
+                    _GFX950_ROWMAJOR_WEIGHTS
+                    if muse_gfx95_like
+                    else _GFX942_ROWMAJOR_WEIGHTS
+                )
             )
 
         def grouped_conv():
@@ -1678,8 +1685,7 @@ class DFlashDraftModel(nn.Module):
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))
         elif (
-            self.shards_context_fc
-            and muse_gfx95_like
+            self._splits_context_fc_on_this_gpu()
             and get_parallel().tp_size > 1
             and not get_parallel().attn_dp_enabled
             and self.fc.out_features % get_parallel().tp_size == 0
@@ -1688,6 +1694,18 @@ class DFlashDraftModel(nn.Module):
         else:
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
+
+    def _splits_context_fc_on_this_gpu(self) -> bool:
+        if not self.shards_context_fc:
+            return False
+        if muse_gfx95_like:
+            return True
+        # gfx942: only where every TP rank projects the same rows.
+        return (
+            dflash_fused_kernels
+            and self.supports_fc_tp_split
+            and get_parallel().attn_cp_size == 1
+        )
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -1735,7 +1753,7 @@ class DFlashDraftModel(nn.Module):
         parallel = get_parallel()
         rows = weight.shape[0] // parallel.tp_size
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
-        if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
+        if dflash_fused_kernels and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
@@ -2436,11 +2454,11 @@ class DFlash2DraftModel(DFlashDraftModel):
         # draft proposes only hot tokens; the target still verifies over the full vocab.
         self.hot_token_ids: Optional[torch.Tensor] = None
         self.hot_head_weight: Optional[torch.Tensor] = None
-        # MI355X: under TP the ranks' candidates
-        # travel in one all-gather and one kernel merges them and applies the transform.
+        # Fused kernels: under TP the ranks' candidates travel in one all-gather and one kernel
+        # merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
         self.merge_candidates_fused = (
-            muse_gfx95_like and int(config.vocab_size) < MAX_PACKED_ID
+            dflash_fused_kernels and int(config.vocab_size) < MAX_PACKED_ID
         )
         # gfx950 (SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD): a sequence-parallel Muse Spark target projects each rank's
         # token rows of its packed captures with this fc and gathers [N, hidden] rows instead of
