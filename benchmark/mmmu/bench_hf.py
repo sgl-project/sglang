@@ -19,8 +19,11 @@ def eval_mmmu(args):
     eval_args = EvalArgs.from_cli_args(args)
 
     sampling_params = get_sampling_params(eval_args)
+    max_new_tokens = sampling_params.get(
+        "max_completion_tokens", sampling_params.get("max_new_tokens", 30)
+    )
     generation_config = GenerationConfig(
-        max_new_tokens=sampling_params["max_new_tokens"],
+        max_new_tokens=max_new_tokens,
         do_sample=False,
     )
 
@@ -47,7 +50,7 @@ def eval_mmmu(args):
                     trust_remote_code=True,
                 )
                 generation_config_internvl = dict(
-                    max_new_tokens=sampling_params["max_new_tokens"], do_sample=False
+                    max_new_tokens=max_new_tokens, do_sample=False
                 )
 
             else:
@@ -142,7 +145,7 @@ def eval_mmmu(args):
                 msgs=messages,
                 tokenizer=processor.tokenizer,
                 sampling=False,
-                max_new_tokens=sampling_params["max_new_tokens"],
+                max_new_tokens=max_new_tokens,
                 use_tts_template=False,
                 generate_audio=False,
                 temperature=0.0,
