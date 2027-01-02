@@ -1137,7 +1137,6 @@ MODEL_TYPE_TO_TEMPLATE = {
     "deepseek-ocr": "deepseek-ocr",
     "unlimited-ocr": "unlimited-ocr",
     "unlimited_ocr": "unlimited-ocr",
-    "paddleocr_vl": "paddle-ocr",
     "whisper": "whisper",
 }
 
@@ -1267,9 +1266,12 @@ def match_unlimited_ocr(model_path: str):
 
 @register_conv_template_matching_function
 def match_paddle_ocr(model_path: str):
-    if "paddleocr" in model_path.lower():
-        return "paddle-ocr"
     model_type = get_model_type(model_path)
+    if "paddleocr" in model_path.lower() or model_type == "paddleocr_vl":
+        # Built-in fallback for checkpoints without a chat template.
+        # TemplateManager prefers the loaded tokenizer/processor template for
+        # PaddleOCR-VL checkpoints when one is available.
+        return "paddle-ocr"
     return MODEL_TYPE_TO_TEMPLATE.get(model_type)
 
 
