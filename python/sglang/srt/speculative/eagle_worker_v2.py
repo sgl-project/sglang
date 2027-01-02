@@ -734,6 +734,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             capture_bs=capture_bs,
         )
 
+    def _prepare_draft_decode_batch(self, batch: ScheduleBatch) -> ScheduleBatch:
+        """The batch whose write window the draft decode uses; ``batch`` itself
+        when it is the target's."""
+        return batch
+
     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
         draft_input: EagleDraftInput = batch.spec_info
         if (
@@ -744,15 +749,21 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self.draft_attn_backend.remap_dsa_seed(
                 batch.reqs, draft_input.dsa_topk_indices
             )
+        draft_batch = self._prepare_draft_decode_batch(batch)
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
             draft_input,
             self.req_to_token_pool,
-            batch,
+            draft_batch,
             self.cuda_graph_runner,
             self.draft_runner,
             self.topk,
             self.speculative_num_steps,
-            target_translator=self.target_worker.model_runner.runner_ids,
+            # The iteration plan covers one window, so a shifted draft plans its own.
+            target_translator=(
+                self.target_worker.model_runner.runner_ids
+                if draft_batch is batch
+                else None
+            ),
             num_draft_tokens=self.speculative_num_draft_tokens,
         )
         # A rank-local eager fallback can deadlock draft MoE collectives

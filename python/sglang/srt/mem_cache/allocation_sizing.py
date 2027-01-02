@@ -70,7 +70,8 @@ def decode_ahead_for_config(
         write_len = max(
             num_new_pages_per_topk * alloc_page_size * spec_topk, max_draft_tokens
         )
-    return 2 * write_len
+    # The STANDALONE draft writes one slot past the target (standalone_utils).
+    return 2 * write_len + int(spec_algo.is_standalone())
 
 
 def get_decode_ahead() -> int:
