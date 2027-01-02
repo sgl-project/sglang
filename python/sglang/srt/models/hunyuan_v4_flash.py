@@ -1388,6 +1388,8 @@ def _takes_fp8_group_pair(linear) -> bool:
 
 
 class HYV4FlashAttention(HYV4Attention):
+    use_npu_transpose_bmm = True
+
     def __init__(
         self,
         config: HYV4FlashTextConfig,
