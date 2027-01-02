@@ -3,7 +3,6 @@
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -187,6 +186,7 @@ def test_shared_step_metadata_needs_identical_steps(
 )
 def test_dcp_sharded_topk_max_rows_bound(
     tmp_path,
+    monkeypatch,
     adaptive,
     cfg_data,
     draft_tokens,
@@ -225,37 +225,26 @@ def test_dcp_sharded_topk_max_rows_bound(
         args.update(
             speculative_algorithm="EAGLE", speculative_num_draft_tokens=draft_tokens
         )
+
+    def _max_decode_logits_rows():
+        if capture_rows is None:
+            raise AssertionError(
+                "max_decode_logits_rows must not be called when decode graphs are disabled"
+            )
+        return capture_rows
+
     runner = SimpleNamespace(
         max_running_requests=max_reqs,
-        max_decode_logits_rows=MagicMock(
-            return_value=capture_rows if capture_rows is not None else 999999
-        ),
+        max_decode_logits_rows=_max_decode_logits_rows,
     )
-    backend = DSA.__new__(DSA)
-    backend.speculative_num_draft_tokens = draft_tokens
-    backend.dsa_index_topk = 2048
-    backend.physical_page_size = 64
-    backend.max_kv_len = 8192
-    with (
-        get_context().override_server_args(**args),
-        patch.object(dp_attention, "require_mlp_sync", return_value=mlp_sync_tp > 1),
-        patch.object(
-            dsa_backend,
-            "get_parallel",
-            return_value=SimpleNamespace(attn_tp_size=mlp_sync_tp),
-        ),
-        patch.object(dsa_backend, "init_dcp_topk_merge", return_value=False) as merge,
-        patch.object(dsa_backend, "init_dcp_candidate_all_gather") as gather,
-        patch.object(dsa_backend, "init_dcp_fused_topk") as fused,
-        patch.object(dsa_backend, "_IS_GFX95", False),
-        dsa_backend.envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.override(True),
-    ):
-        backend._init_dcp_sharded_topk(runner)
-    merge.assert_called_once_with(expected, 2048)
-    gather.assert_called_once_with(expected, 2048)
-    fused.assert_called_once_with(expected, 2048, 64, 8192)
-    if capture_rows is None:
-        runner.max_decode_logits_rows.assert_not_called()
+    monkeypatch.setattr(dp_attention, "require_mlp_sync", lambda: mlp_sync_tp > 1)
+    monkeypatch.setattr(
+        dsa_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_tp_size=mlp_sync_tp),
+    )
+    with get_context().override_server_args(**args):
+        assert dsa_backend._dcp_topk_max_rows(runner, draft_tokens) == expected
 
 
 if __name__ == "__main__":
