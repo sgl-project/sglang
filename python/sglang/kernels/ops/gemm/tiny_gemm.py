@@ -376,6 +376,10 @@ def tiny_gemm_bf16(
     :param w: Shape [n, k], BF16 or FP32; never downcast
     """
     n = w.size(0)
+    if not w.is_contiguous():
+        # gfx115x weight padding keeps same-shape views with a padded row stride;
+        # the tiny GEMM kernels require a contiguous [n, k] weight.
+        w = w.contiguous()
     if out is None:
         out_dtype = torch.bfloat16 if out_dtype is None else out_dtype
         out = torch.empty((x.shape[0], n), dtype=out_dtype, device=x.device)
