@@ -1122,7 +1122,11 @@ def handle_eplb_and_dispatch(server_args: Any):
         )
 
     if cfg.enable_eplb and not ep_offset_joiner_of(cfg):
-        assert resolved_view(server_args).ep_size > 1
+        if resolved_view(server_args).ep_size <= 1:
+            raise ValueError(
+                "--enable-eplb requires expert parallelism. "
+                "Set --ep-size to a value greater than 1."
+            )
 
 
 def handle_expert_distribution_metrics(server_args: Any):
