@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 from abc import ABC, abstractmethod
+from math import isqrt
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -159,6 +160,11 @@ class IndexedReqList(ReqList):
         self._on_leave = on_leave
         self._track_predicate = track_predicate
         self._tracked: set[Req] = set()
+        self._wait_entry_floor = 0.0
+        self._wait_pending = 0
+        self._wait_head = 0
+        self._abort_width = 0
+        self._abort_index: Optional[Dict[str, List[Req]]] = None
         # May still hold items whose request left: a leave only clears the
         # owner; the next iteration, index, join or reorder drops them in one
         # pass.
@@ -178,12 +184,15 @@ class IndexedReqList(ReqList):
                 item for item in self._items if self._req_of(item).owner_list is self
             ]
             self._num_left = 0
+            self._abort_index = None
 
     def _join(self, items: Iterable, *, at: Optional[int] = None) -> None:
         """Add the given items in order: at the back, or before position `at`."""
         items = list(items)
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
+        self._abort_width = 0
+        self._abort_index = None
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
         if self._track_predicate is not None:
@@ -192,17 +201,23 @@ class IndexedReqList(ReqList):
                     self._tracked.add(req)
         if at is None:
             self._items.extend(items)
+            if self._wait_entry_floor > 0:
+                self._wait_pending += len(items)
         else:
+            self._wait_entry_floor = 0.0
             self._items[at:at] = items
 
     def reorder(self, items: Iterable) -> None:
         """Hold the same items in the order given."""
         items = list(items)
+        self._abort_index = None
         self._compact()
         if len(items) != len(self._items) or {
             id(self._req_of(item)) for item in items
         } != {id(self._req_of(item)) for item in self._items}:
             raise RuntimeError(f"A reorder of {self.kind.name} changed its requests")
+        if self._wait_pending or self._wait_head:
+            self._wait_entry_floor = 0.0
         self._items = items
 
     def _leave(self, reqs: Iterable[Req]) -> None:
@@ -220,6 +235,62 @@ class IndexedReqList(ReqList):
     def abort(self, recv_req: AbortReq) -> None:
         if self._abort is not None:
             self._abort(recv_req)
+
+    def waiting_before(self, deadline: float) -> List[Req]:
+        """Return timed-out requests in queue order, even after priority changes."""
+        full_scan = deadline > self._wait_entry_floor
+        if full_scan:
+            waiting = iter(self)
+            earliest = float("inf")
+            self._wait_head = 0
+        else:
+            if not self._wait_head and not self._wait_pending:
+                return []
+            self._compact()
+            # Departures can shrink either unchecked end. Clip overlapping
+            # ranges so a waiter is never reported twice.
+            start = max(self._wait_head, len(self) - self._wait_pending)
+            ends = self._items[: self._wait_head] + self._items[start:]
+            waiting = map(self._req_of, ends)
+            earliest = self._wait_entry_floor
+        self._wait_pending = 0
+        expired = []
+        for i, req in enumerate(waiting):
+            entry = req.time_stats.wait_queue_entry_time
+            if 0 < entry < deadline:
+                expired.append(req)
+                # With one FIFO expiry per poll, balance the prefix scan
+                # against the cost of periodically rescanning the queue.
+                if full_scan and i == 0:
+                    self._wait_head = isqrt(len(self))
+            if entry < earliest and i >= self._wait_head:
+                earliest = entry
+        self._wait_entry_floor = earliest
+        return expired
+
+    def matching_abort(self, abort: AbortReq) -> List[Req]:
+        """Return targets in queue order, before retirement changes their owners."""
+        # A single abort needs only a scan. Bursts of timeouts usually have
+        # equal-length IDs, but even a full ID can name a group by prefix.
+        width = 0 if abort.abort_all else len(abort.rid)
+        if not width or width != self._abort_width:
+            self._abort_width = width
+            self._abort_index = None
+            return [r for r in self if abort.matches(r.rid)]
+
+        if self._abort_index is None:
+            index = {}
+            for r in self:
+                index.setdefault(r.rid[:width], []).append(r)
+            self._abort_index = index
+
+        # Departures leave tombstones until compaction. A join or reorder
+        # invalidates the buckets before a request can return or move.
+        return [
+            r
+            for r in self._abort_index.get(abort.rid, ())
+            if r.owner_list is self and abort.matches(r.rid)
+        ]
 
     def req_of(self, item) -> Req:
         return self._req_of(item)
