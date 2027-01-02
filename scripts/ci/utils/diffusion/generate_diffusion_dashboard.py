@@ -298,6 +298,10 @@ def generate_dashboard(
 
     Returns the markdown string.
     """
+    current_run_id = current.get("run_id")
+    if current_run_id and current_run_id != "local":
+        # A CI rerun may already have published an older result for this run.
+        history = [run for run in history if run.get("run_id") != current_run_id]
     history_count = len(history)
     history = [
         run
