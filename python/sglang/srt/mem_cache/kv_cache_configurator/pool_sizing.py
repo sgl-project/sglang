@@ -79,6 +79,7 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
     QUANT_MODE_TOKEN_INT8,
+    check_fp4_hybrid_swa_supported,
     kv_cache_dtype_skip_layers_swa_dtype,
     mxfp8_kv_via_bf16,
     resolve_indexer_quant_mode,
@@ -108,6 +109,9 @@ if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
         BudgetPlan,
         SparseKVHBMSizing,
+    )
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        KVCacheQuantMethodBase,
     )
     from sglang.srt.mem_cache.kv_cache_configurator.configurator import (
         KVCacheConfigurator,
@@ -1144,6 +1148,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._swa_per_token = swa_kv_elements * swa_kv_size
             self._full_per_token += _step5_index_key_bytes_per_token(model_config)
 
+        fp4_method = None
         if self.kv_cache_dtype_str == "mxfp8":
             scale_block_size = 32
             self._full_per_token += (
@@ -1154,6 +1159,35 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 model_config.get_swa_num_kv_heads(tp_size)
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
             ) // scale_block_size
+        elif (
+            is_float4_e2m1fn_x2(kv_cache_dtype)
+            and model_config.attention_arch != AttentionArch.MLA
+        ):
+            from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                get_kv_cache_quant_method,
+                resolve_kv_cache_quant,
+            )
+
+            fp4_method = get_kv_cache_quant_method(
+                resolve_kv_cache_quant(kvc.kv_cache_dtype_str),
+                num_layers=1,
+                device=kvc.device,
+                page_size=kvc.page_size,
+            )
+            fp4_method.configure_attention_backends_from_server_args(kvc.server_args)
+            check_fp4_hybrid_swa_supported(
+                model_config,
+                native=fp4_method.needs_native_fp4_scales()
+                and not fp4_method.needs_dequant_workspace(),
+            )
+            # Native attention has no dequant workspace. Both sub-pools store
+            # the same packed row and one set of block scales per layer.
+            self._full_per_token = self._swa_per_token = fp4_method.compute_cell_size(
+                model_config.get_num_kv_heads(tp_size),
+                model_config.head_dim,
+                1,
+                kv_size,
+            )
         self._full_dequant_per_token = self._swa_dequant_per_token = 0
         if self.kv_cache_dtype_str == "mxfp8" and mxfp8_kv_via_bf16(
             platform=get_platform()
@@ -1184,11 +1218,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             and self._fused_full_entry is None
             and self._fused_swa_entry is None
         ):
-            self._accumulate_draft_cells(kvc)
+            self._accumulate_draft_cells(kvc, fp4_method)
 
         self._recompute_cell_size()
 
-    def _accumulate_draft_cells(self, kvc: KVCacheConfigurator) -> None:
+    def _accumulate_draft_cells(
+        self, kvc: KVCacheConfigurator, fp4_method: KVCacheQuantMethodBase | None
+    ) -> None:
         draft_tp = kvc.draft_attn_tp_size
         dcp_size = get_parallel().attn_dcp_size
         follows_swa = dflash_draft_kv_follows_target_swa(kvc)
@@ -1231,6 +1267,21 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                         pool_cls.index_k_with_scale_buffer_dtype
                     )
                 runner_swa_per_token = swa_el * draft_kv_size
+            elif fp4_method is not None and is_float4_e2m1fn_x2(
+                draft_runner.kv_cache_dtype
+            ):
+                runner_full_per_token = fp4_method.compute_cell_size(
+                    draft_mc.get_num_kv_heads(draft_tp),
+                    draft_mc.head_dim,
+                    1,
+                    draft_kv_size,
+                )
+                runner_swa_per_token = fp4_method.compute_cell_size(
+                    draft_mc.get_swa_num_kv_heads(draft_tp),
+                    draft_mc.swa_head_dim,
+                    1,
+                    draft_kv_size,
+                )
             else:
                 full_el = draft_mc.get_num_kv_heads(draft_tp) * (
                     draft_mc.head_dim + draft_mc.v_head_dim
@@ -1673,9 +1724,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         # Constrained max_total goes to the full pool; SWA stays at its cap.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         full_tokens = (max_total_num_tokens // page_size) * page_size
-        return self._make_pool_config(
-            full_tokens, min(swa_tokens, max_total_num_tokens)
-        )
+        return self._make_pool_config(full_tokens, min(swa_tokens, full_tokens))
 
 
 def _operator_swa_full_tokens_ratio() -> Optional[float]:

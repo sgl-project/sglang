@@ -490,13 +490,23 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
     def load_scales_from_model(self, model_runner) -> None:
         from sglang.srt.model_loader.utils import resolve_language_model
 
-        model = getattr(model_runner, "model", model_runner)
-        language_model = (
-            model if hasattr(model, "layers") else resolve_language_model(model)
-        )
+        # A VLM can nest a causal LM under .language_model. Check each
+        # wrapper for a decoder accessor before descending into its .model.
+        language_model = model_runner
+        seen = set()
+        while not hasattr(language_model, "layers"):
+            if hasattr(language_model, "get_layers"):
+                decoder_layers = language_model.get_layers()
+                break
+            if id(language_model) in seen:
+                raise ValueError("Cycle while resolving NVFP4 decoder layers.")
+            seen.add(id(language_model))
+            language_model = resolve_language_model(language_model)
+        else:
+            decoder_layers = language_model.layers
 
         attention_layers = []
-        for layer in language_model.layers:
+        for layer in decoder_layers:
             if hasattr(layer, "self_attn"):
                 if hasattr(layer.self_attn, "attn"):
                     attention_layers.append(layer.self_attn.attn)

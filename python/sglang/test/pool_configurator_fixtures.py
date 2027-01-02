@@ -130,6 +130,7 @@ def make_model_runner(
     swa_num_kv_heads=None,
     swa_head_dim=None,
     swa_v_head_dim=None,
+    is_hybrid_swa_compress=False,
     swa_full_tokens_ratio=0.5,
     page_size=1,
     mambaish_config=None,
@@ -173,6 +174,7 @@ def make_model_runner(
     mc = SimpleNamespace()
     mc.head_dim = head_dim
     mc.num_attention_heads = 128
+    mc.attention_chunk_size = None
     mc.v_head_dim = v_head_dim
     mc.kv_lora_rank = kv_lora_rank
     mc.qk_rope_head_dim = qk_rope_head_dim
@@ -180,6 +182,7 @@ def make_model_runner(
     mc.swa_qk_rope_head_dim = swa_qk_rope_head_dim
     mc.attention_arch = AttentionArch.MLA if use_mla_backend else AttentionArch.MHA
     mc.is_hybrid_swa = is_hybrid_swa
+    mc.is_hybrid_swa_compress = is_hybrid_swa_compress
     mc.is_compressed_kv_arch = False
     mc.full_attention_layer_ids = (
         full_attention_layer_ids
@@ -194,6 +197,7 @@ def make_model_runner(
     mc.get_num_kv_heads = lambda tp_size, dcp_size=1: num_kv_heads
     mc.get_swa_num_kv_heads = lambda tp_size: swa_num_kv_heads or num_kv_heads
     mc.hf_config = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    mc.hf_text_config = mc.hf_config
     mc.hf_config.model_type = "llama"
     mc.hf_config.get_text_config = lambda: mc.hf_config
     mc.linear_attn_registry_result = None
