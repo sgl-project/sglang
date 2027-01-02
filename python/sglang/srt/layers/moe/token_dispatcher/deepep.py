@@ -81,6 +81,12 @@ _use_aiter = use_aiter()
 logger = logging.getLogger(__name__)
 
 _NVSHMEM_QP_DEPTH_DEFAULT = 1024
+# NVSHMEM's built-in team limit is tiny (the failure in #61355 reports
+# "max = 7"); DeepEP splits NVSHMEM teams per EP subgroup, so large
+# multi-node EP groups exhaust it during buffer setup / CUDA graph capture
+# unless the user exports NVSHMEM_MAX_TEAMS by hand (the GLM-5.3 cookbook
+# snippet does, with 512). Match that proven value as a floor.
+_NVSHMEM_MAX_TEAMS_DEFAULT = 512
 
 
 def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
@@ -90,6 +96,18 @@ def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
     )
     os.environ["NVSHMEM_QP_DEPTH"] = str(
         max(current_qp_depth, _NVSHMEM_QP_DEPTH_DEFAULT, min_qp_depth)
+    )
+
+
+def _set_nvshmem_max_teams() -> None:
+    # NVSHMEM reads NVSHMEM_MAX_TEAMS at initialization, which DeepEP
+    # performs inside Buffer construction, so this must run before the
+    # Buffer is created. Never lower a larger user-provided value.
+    current_max_teams = int(
+        os.environ.get("NVSHMEM_MAX_TEAMS", _NVSHMEM_MAX_TEAMS_DEFAULT)
+    )
+    os.environ["NVSHMEM_MAX_TEAMS"] = str(
+        max(current_max_teams, _NVSHMEM_MAX_TEAMS_DEFAULT)
     )
 
 
@@ -361,6 +379,11 @@ class DeepEPBuffer:
         if use_mnnvl_fabric and cls.buffer_accepts_use_fabric():
             buffer_kwargs["use_fabric"] = True
 
+        if not _is_npu:
+            # Both normal (internode) and low-latency DeepEP split NVSHMEM
+            # teams, so raise the team limit for every mode, not just
+            # low-latency like the QP-depth floor above.
+            _set_nvshmem_max_teams()
         state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
         cls._configure_buffer(state.buffer)
         return state.buffer
