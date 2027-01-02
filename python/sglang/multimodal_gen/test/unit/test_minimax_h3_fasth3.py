@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from types import SimpleNamespace
 
@@ -10,13 +11,20 @@ import pytest
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    FastH3OmniPipelineConfig,
     FastH3PipelineConfig,
     MiniMaxH3PipelineConfig,
+    minimax_h3_local_repo_id,
 )
-from sglang.multimodal_gen.configs.sample.minimax_h3 import FastH3SamplingParams
+from sglang.multimodal_gen.configs.sample.minimax_h3 import (
+    FastH3OmniSamplingParams,
+    FastH3SamplingParams,
+    MiniMaxH3SamplingParams,
+)
 from sglang.multimodal_gen.registry import (
     get_model_info,
     get_non_diffusers_pipeline_name,
+    is_registered_diffusion_model_path,
 )
 from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
@@ -41,6 +49,108 @@ def test_registry_resolves_fasth3_configs() -> None:
         "/cache/materialized_models/FastVideo__FastVideo-FastH3-8-Step-V2-0123abcd"
     )
     assert get_model_info(materialized).sampling_param_cls is FastH3SamplingParams
+
+
+@pytest.mark.parametrize(
+    (
+        "filename",
+        "payload",
+        "expected_pipeline",
+        "expected_config",
+        "expected_sampling",
+    ),
+    [
+        (
+            "model_index.json",
+            {
+                "_class_name": "MiniMaxH3ModularPipeline",
+                "_diffusers_version": "0.36.0.dev0",
+            },
+            "MiniMaxH3Pipeline",
+            MiniMaxH3PipelineConfig,
+            MiniMaxH3SamplingParams,
+        ),
+        (
+            "fastvideo_inference.json",
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_id": FASTH3_MODEL_ID,
+                "task": "t2av",
+            },
+            "FastH3Pipeline",
+            FastH3PipelineConfig,
+            FastH3SamplingParams,
+        ),
+        (
+            "fastvideo_inference.json",
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_type": "ref2va",
+            },
+            "FastH3Pipeline",
+            FastH3OmniPipelineConfig,
+            FastH3OmniSamplingParams,
+        ),
+    ],
+)
+def test_registry_resolves_custom_local_h3_directories_from_metadata(
+    tmp_path,
+    filename,
+    payload,
+    expected_pipeline,
+    expected_config,
+    expected_sampling,
+) -> None:
+    model_dir = tmp_path / "custom-local-release"
+    model_dir.mkdir()
+    (model_dir / filename).write_text(json.dumps(payload), encoding="utf-8")
+
+    model_path = str(model_dir)
+    assert get_non_diffusers_pipeline_name(model_path) == expected_pipeline
+    assert is_registered_diffusion_model_path(model_path)
+    info = get_model_info(model_path)
+    assert info is not None
+    assert info.pipeline_cls.pipeline_name == expected_pipeline
+    assert info.pipeline_config_cls is expected_config
+    assert info.sampling_param_cls is expected_sampling
+
+
+def test_local_h3_metadata_detection_ignores_unrelated_or_malformed_dirs(
+    tmp_path,
+) -> None:
+    image_dir = tmp_path / "custom-image"
+    image_dir.mkdir()
+    (image_dir / "model_index.json").write_text(
+        json.dumps({"_class_name": "MiniMaxH3ImagePipeline"}), encoding="utf-8"
+    )
+    assert minimax_h3_local_repo_id(str(image_dir)) is None
+
+    other_schema_dir = tmp_path / "custom-other-schema"
+    other_schema_dir.mkdir()
+    (other_schema_dir / "fastvideo_inference.json").write_text(
+        json.dumps({"schema_version": "other-v1", "model_type": "ref2va"}),
+        encoding="utf-8",
+    )
+    assert minimax_h3_local_repo_id(str(other_schema_dir)) is None
+
+    malformed_dir = tmp_path / "custom-malformed"
+    malformed_dir.mkdir()
+    (malformed_dir / "fastvideo_inference.json").write_text(
+        "{not-json", encoding="utf-8"
+    )
+    assert minimax_h3_local_repo_id(str(malformed_dir)) is None
+
+
+def test_explicit_model_id_takes_precedence_over_local_h3_metadata(tmp_path) -> None:
+    model_dir = tmp_path / "custom-local-h3"
+    model_dir.mkdir()
+    (model_dir / "model_index.json").write_text(
+        json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}), encoding="utf-8"
+    )
+    info = get_model_info(str(model_dir), model_id=FASTH3_MODEL_ID)
+    assert info is not None
+    assert info.pipeline_config_cls is FastH3PipelineConfig
+    assert info.sampling_param_cls is FastH3SamplingParams
 
 
 def test_fasth3_sampling_defaults_and_task_rejection() -> None:
