@@ -1,3 +1,4 @@
+import threading
 import types
 import unittest
 from dataclasses import replace
@@ -525,6 +526,81 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             _make_store(storage_config=cfg)[0].config_prefix for cfg in variants
         ]
         self.assertEqual(len(set(prefixes)), len(variants))
+
+    def test_split_metadata_calls_keep_key_order_and_outlive_no_call(self):
+        """The master serves a call on one thread, so a long key list goes out as
+        parallel calls. Answers out of key order would restore pages the store
+        does not hold; returning before every call ended would leave the late
+        call's sessions open."""
+        store, fake_store = _make_store()
+        never = threading.Event()
+        begun, opened = [], []
+
+        def exist(keys):
+            if keys[0] == "0":
+                never.wait(0.2)
+            return [int(int(key) % 3 == 0) for key in keys]
+
+        def start(keys):
+            begun.extend(keys)
+            if keys[0] == "0":
+                raise RuntimeError("Injected session failure")
+            never.wait(0.2)
+            opened.extend(keys)
+            return [0] * len(keys)
+
+        fake_store.batch_is_exist, fake_store.batch_get_session_start = exist, start
+        keys = [str(i) for i in range(3000)]
+        self.assertEqual(
+            store._batch_exist(keys), [int(i % 3 == 0) for i in range(3000)]
+        )
+        with self.assertRaisesRegex(RuntimeError, "Injected session failure"):
+            store.start_get_sessions(keys)
+        self.assertCountEqual(opened, [key for key in begun if int(key) >= 256])
+
+    def test_split_metadata_calls_wait_for_a_hung_master_once(self):
+        """Every call to a hung master ends in its own RPC timeout. Sending the
+        rest after the first timeout would block the scheduler thread for one
+        timeout per round of parallel calls instead of one in total."""
+        store, fake_store = _make_store()
+        never, calls = threading.Event(), []
+
+        def time_out(keys):
+            calls.append(len(keys))
+            never.wait(0.2)
+            return [-901] * len(keys)
+
+        fake_store.batch_is_exist = time_out
+        result = store._batch_exist([str(i) for i in range(16 * 1024)])
+        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(len(result), 16 * 1024)
+        self.assertLess(max(result), 0)
+
+    def test_split_metadata_calls_do_not_queue_behind_another_thread(self):
+        """A load thread opening many sessions keeps every helper thread busy. The
+        scheduler thread's lookup must go on without them."""
+        store, fake_store = _make_store()
+        begun, release, ended = threading.Semaphore(0), threading.Event(), []
+
+        def start(keys):
+            begun.release()
+            release.wait(2)
+            ended.append(len(keys))
+            return [0] * len(keys)
+
+        fake_store.batch_get_session_start = start
+        fake_store.batch_is_exist = lambda keys: [1] * len(keys)
+        keys = [str(i) for i in range(3000)]
+        loader = threading.Thread(target=store.start_get_sessions, args=(keys,))
+        loader.start()
+        try:
+            for _ in range(4):
+                self.assertTrue(begun.acquire(timeout=10))
+            self.assertEqual(store._batch_exist(keys), [1] * 3000)
+            self.assertEqual(ended, [])
+        finally:
+            release.set()
+            loader.join()
 
     def test_default_local_buffer_size_is_preserved(self):
         _, fake_store = _make_store()

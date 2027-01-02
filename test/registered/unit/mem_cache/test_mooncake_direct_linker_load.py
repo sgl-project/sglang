@@ -92,6 +92,9 @@ class FakeStorage:
     def _tag_keys(self, keys):
         return keys
 
+    def start_get_sessions(self, keys):
+        return self.store.batch_get_session_start(keys)
+
 
 class RecordingCounter(LayerWiseLoadCounter):
     def __init__(self, num_layers):
