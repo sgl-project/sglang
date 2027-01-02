@@ -1685,4 +1685,6 @@ class VmmGraphInputManager:
     def close(self):
         if not self._peer_mappings:
             return
+        # cuMemUnmap does not wait for kernels that still read the mappings.
+        torch.cuda.synchronize()
         release_mappings(self._peer_mappings)
