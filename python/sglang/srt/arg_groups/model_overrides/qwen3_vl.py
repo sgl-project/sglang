@@ -133,3 +133,32 @@ def _qwen3vl_hopper_serving_overrides(server_args: Any, hf_config: Any) -> dict:
             updates,
         )
     return updates
+
+
+@_register_for(
+    "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
+)
+def _qwen3vl_blackwell_feature_transport(server_args: Any, hf_config: Any) -> dict:
+    """Keep large single-node Blackwell request batches on device."""
+    cfg = resolving_view(server_args)
+    if (
+        not get_platform().is_sm100
+        or cfg.mm_feature_transport is not None
+        or cfg.nnodes != 1
+        or cfg.encoder_only
+        or cfg.language_only
+        or cfg.disaggregation_mode != "null"
+        or cfg.max_running_requests is None
+        or cfg.max_running_requests < 400
+        or not model_config_of(server_args).is_multimodal
+    ):
+        return {}
+    gpu_mem = get_device_memory_capacity(cfg.device)
+    if gpu_mem is None or gpu_mem < 160 * 1024:
+        return {}
+
+    # A 512-request wave of 512x512 BF16 images occupies 1.5 GiB before
+    # alignment. Leave room for larger images while bounding the KV cost.
+    envs.SGLANG_MM_FEATURE_CACHE_MB.set_if_unset(3 * 1024)
+    return {"mm_feature_transport": "cuda_ipc"}

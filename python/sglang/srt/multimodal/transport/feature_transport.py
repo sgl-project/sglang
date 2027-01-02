@@ -76,8 +76,10 @@ class MultimodalFeatureTransport:
         """Bytes of GPU features this worker's transport pool holds at once."""
         if not self.keep_mm_features_on_device:
             return 0
-        if self.use_cuda_ipc and self.cudaipc_mmfeature_pool is None:
-            return 0
+        if self.use_cuda_ipc:
+            if self.cudaipc_mmfeature_pool is None:
+                return 0
+            return self.cudaipc_mmfeature_pool.memory_pool.numel()
         return get_mm_feature_pool_size_per_worker(
             MM_FEATURE_CACHE_SIZE, get_serving().tokenizer_worker_num
         )
@@ -203,8 +205,10 @@ def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
     # tokenizer workers. Each worker gets an equal share so that adding
     # workers doesn't multiply the GPU-side footprint.
     worker_num = get_serving().tokenizer_worker_num
+    # Model overrides may change the budget after cuda_ipc was imported.
+    budget_mb = envs.SGLANG_MM_FEATURE_CACHE_MB.get()
     per_worker_pool_size = get_mm_feature_pool_size_per_worker(
-        MM_FEATURE_CACHE_SIZE, worker_num
+        budget_mb << 20, worker_num
     )
     total_pool_size = per_worker_pool_size * worker_num
     logger.info(
@@ -215,7 +219,7 @@ def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
         base_gpu_id,
         per_worker_pool_size / (1024 * 1024),
         worker_num,
-        MM_FEATURE_CACHE_SIZE / (1024 * 1024),
+        budget_mb,
     )
     cudaipc_mmfeature_pool = MmItemMemoryPool(
         per_worker_pool_size,

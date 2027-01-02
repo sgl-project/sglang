@@ -4,6 +4,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
+from sglang.srt.environ import envs
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.multimodal.transport import feature_transport
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -38,6 +41,39 @@ class TestCudaIpcPoolBudget(unittest.TestCase):
             get_mm_feature_pool_size_per_worker(0, 1)
         with self.assertRaisesRegex(ValueError, "tokenizer_worker_num"):
             get_mm_feature_pool_size_per_worker(1, 0)
+
+
+class TestResolvedIpcBudget(CustomTestCase):
+    def test_pool_uses_resolved_budget_and_reports_allocated_capacity(self):
+        """Late model defaults must reach the lazy pool and its chunking limit."""
+
+        def host_pool(size, *_):
+            return SimpleNamespace(
+                memory_pool=torch.empty(size, dtype=torch.uint8, device="meta")
+            )
+
+        self.enterContext(get_parallel().override(attn_dp_enabled=False, tp_size=1))
+        self.enterContext(
+            patch.object(
+                feature_transport,
+                "get_serving",
+                return_value=SimpleNamespace(tokenizer_worker_num=3),
+            )
+        )
+        self.enterContext(
+            patch.object(feature_transport, "MmItemMemoryPool", host_pool)
+        )
+        self.enterContext(patch.object(feature_transport, "_create_cuda_context"))
+        transport = MultimodalFeatureTransport(
+            "cuda_ipc", base_gpu_id=0, skip_mm_pool=False
+        )
+        self.assertEqual(transport.device_feature_budget_bytes(), 0)
+        with envs.SGLANG_MM_FEATURE_CACHE_MB.override(17):
+            pool = transport.get_cuda_ipc_pool()
+        self.assertEqual(pool.memory_pool.nbytes, (17 << 20) // 3)
+        self.assertEqual(
+            transport.device_feature_budget_bytes(), pool.memory_pool.nbytes
+        )
 
 
 class _RecordingPool:
