@@ -5280,6 +5280,7 @@ class Scheduler(
                     aborts.append(
                         AbortReq(
                             rid=req.rid,
+                            exact_match=True,
                             abort_message="Request waiting timeout reached.",
                             finished_reason={
                                 "type": "abort",
@@ -5312,6 +5313,7 @@ class Scheduler(
                         aborts.append(
                             AbortReq(
                                 rid=req.rid,
+                                exact_match=True,
                                 abort_message="Request running timeout reached.",
                                 finished_reason={
                                     "type": "abort",

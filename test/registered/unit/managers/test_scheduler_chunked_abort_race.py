@@ -101,8 +101,8 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
 _TIMEOUT_MESSAGE = "Request running timeout reached."
 
 
-def _timeout_abort(rid: str) -> AbortReq:
-    """The abort `Scheduler._poll_timeout_aborts` emits for a request."""
+def _prefix_abort_with_timeout_reason(rid: str) -> AbortReq:
+    """A prefix abort carrying a timeout reason for the exact request ID."""
     return AbortReq(
         rid=rid,
         abort_message=_TIMEOUT_MESSAGE,
@@ -117,6 +117,69 @@ def _timeout_abort(rid: str) -> AbortReq:
 class TestPendingChunkedAbortRace(CustomTestCase):
     def setUp(self):
         enter_scope(self, published_topology())
+
+    def test_waiting_timeout_aborts_only_the_expired_request(self):
+        """A waiting request's timeout leaves live requests with longer IDs alone."""
+        expired = _FakeReq("job_1")
+        waiting = _FakeReq("job_10")
+        chunked = _FakeReq("job_11")
+        expired.finished_reason = waiting.finished_reason = None
+        expired.kv.holds_kv = waiting.kv.holds_kv = False
+        expired.time_stats.wait_queue_entry_time = 80.0
+        waiting.time_stats.wait_queue_entry_time = 95.0
+        sched = _make_scheduler(None, chunked_req=chunked, running_reqs=[])
+        move([expired, waiting], sched.waiting_queue)
+
+        with (
+            envs.SGLANG_REQ_WAITING_TIMEOUT.override(10),
+            envs.SGLANG_REQ_RUNNING_TIMEOUT.override(0),
+            patch("sglang.srt.managers.scheduler.time.perf_counter", return_value=100),
+            patch.object(sched.request_retirer, "_detach"),
+        ):
+            for abort in sched._poll_timeout_aborts():
+                sched.abort_request(abort)
+
+        self.assertEqual(list(sched.waiting_queue), [waiting])
+        self.assertIsNone(waiting.finished_reason)
+        self.assertIs(sched.chunked_req, chunked)
+        self.assertIsNone(sched._pending_chunked_abort_req)
+        (abort_req, req), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+        self.assertIs(req, expired)
+        self.assertEqual(
+            abort_req.finished_reason,
+            {
+                "type": "abort",
+                "status_code": 503,
+                "message": "Request waiting timeout reached.",
+            },
+        )
+
+    def test_running_timeout_aborts_only_the_expired_request(self):
+        """A running request's timeout leaves live requests with longer IDs alone."""
+        expired = _FakeReq("job_1")
+        running = _FakeReq("job_10")
+        chunked = _FakeReq("job_11")
+        expired.time_stats.forward_entry_time = 80.0
+        running.time_stats.forward_entry_time = 95.0
+        chunked.time_stats.forward_entry_time = 95.0
+        sched = _make_scheduler(
+            None, chunked_req=chunked, running_reqs=[expired, running]
+        )
+
+        with (
+            envs.SGLANG_REQ_WAITING_TIMEOUT.override(0),
+            envs.SGLANG_REQ_RUNNING_TIMEOUT.override(10),
+            patch("sglang.srt.managers.scheduler.time.perf_counter", return_value=100),
+        ):
+            for abort in sched._poll_timeout_aborts():
+                sched.abort_request(abort)
+
+        self.assertIsNone(running.to_finish)
+        self.assertIs(sched.chunked_req, chunked)
+        self.assertIsNone(sched._pending_chunked_abort_req)
+        self.assertIsNotNone(expired.to_finish)
+        self.assertEqual(expired.to_finish.status_code, 503)
+        self.assertEqual(expired.to_finish.message, _TIMEOUT_MESSAGE)
 
     def test_req_left_chunked_slot_is_aborted(self):
         req = _FakeReq("zombie_rid")
@@ -155,7 +218,7 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         req = _FakeReq("long_prompt")
         sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
 
-        sched.abort_request(_timeout_abort(req.rid))
+        sched.abort_request(_prefix_abort_with_timeout_reason(req.rid))
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
@@ -168,12 +231,11 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
 
     def test_timeout_abort_of_a_prefix_rid_sends_no_reason(self):
-        """A timeout of `job_1` also matches `job_10` by prefix; `job_10` must not
-        be told it timed out."""
+        """A prefix abort carries the timeout reason only to the exact ID."""
         req = _FakeReq("job_10")
         sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
 
-        sched.abort_request(_timeout_abort("job_1"))
+        sched.abort_request(_prefix_abort_with_timeout_reason("job_1"))
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
@@ -192,7 +254,7 @@ class TestPendingChunkedAbortRace(CustomTestCase):
                 sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
 
                 for rid in order:
-                    sched.abort_request(_timeout_abort(rid))
+                    sched.abort_request(_prefix_abort_with_timeout_reason(rid))
                 with (
                     patch.object(sched.request_retirer, "_detach"),
                     patch.object(retirer_mod, "release_kv_cache"),
