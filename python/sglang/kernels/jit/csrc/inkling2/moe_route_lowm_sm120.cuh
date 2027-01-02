@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/utils.cuh>
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 
 #if !defined(USE_ROCM) && defined(SGL_CUDA_ARCH) && (SGL_CUDA_ARCH < 1200 || SGL_CUDA_ARCH >= 1300)
 #error "moe_route_lowm_sm120.cuh requires SM12x (compute capability 12.x)"
@@ -38,13 +39,10 @@ SGL_DEVICE uint32_t same_lanes(int32_t expert) {
   return same;
 }
 
-inline void verify_scalar_fp32(tvm::ffi::TensorView tensor, host::SymbolicDevice const& device) {
-  DLDevice const expected = device.unwrap();
-  DLDevice const actual = tensor.device();
-  CHECK_HOST(actual.device_type == expected.device_type && actual.device_id == expected.device_id)
-      << "scalar tensor device mismatch";
-  CHECK_HOST(host::is_type<fp32_t>(tensor.dtype())) << "scalar tensor must be float32";
-  CHECK_HOST(tensor.is_contiguous() && tensor.numel() == 1) << "scalar tensor must have 1 contiguous element";
+inline void verify_scalar_fp32(tvm::ffi::TensorView tensor, host::SymbolicDevice& device) {
+  device.verify(tensor.device());
+  CHECK_HOST(host::is_type<fp32_t>(tensor.dtype()));
+  CHECK_HOST(tensor.is_contiguous() && tensor.numel() == 1);
 }
 
 }  // namespace
@@ -349,7 +347,7 @@ inline void route_topk_meta_lowm(
     tvm::ffi::TensorView dst2src,
     tvm::ffi::TensorView gammas,
     tvm::ffi::TensorView offsets,
-    double route_scale) {
+    float route_scale) {
   auto G = host::SymbolicSize{"groups"};
   auto T = host::SymbolicSize{"tokens"};
   auto N = host::SymbolicSize{"routed_rows"};
@@ -370,24 +368,41 @@ inline void route_topk_meta_lowm(
   if (global_scale.has_value()) {
     verify_scalar_fp32(global_scale.value(), device);
   }
-  host::TensorMatcher({T, kTopK}).with_dtype<int32_t>().with_device(device).verify(ids);
-  host::TensorMatcher({T, kTopK}).with_dtype<fp32_t>().with_device(device).verify(weights);
-  host::TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(src2dst).verify(dst2src);
-  host::TensorMatcher({N}).with_dtype<fp32_t>().with_device(device).verify(gammas);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  host::TensorMatcher({T, kTopK})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(ids);
+  host::TensorMatcher({T, kTopK})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(weights);
+  host::TensorMatcher({N})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(src2dst)
+      .verify(dst2src);
+  host::TensorMatcher({N})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(gammas);
+  host::TensorMatcher({kNumExperts + 1})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(offsets);
 
-  int64_t const groups = G.unwrap();
-  int64_t const tokens = T.unwrap();
-  CHECK_HOST(groups >= 1 && groups <= std::numeric_limits<int32_t>::max())
-      << "route_topk_meta_lowm: invalid groups " << groups;
-  CHECK_HOST(tokens >= 0 && tokens <= 16) << "route_topk_meta_lowm: requires 0 <= T <= 16, got " << tokens;
-  CHECK_HOST(N.unwrap() == tokens * kTopK) << "route_topk_meta_lowm: routed row count mismatch";
+  const auto groups = G.unwrap();
+  const auto tokens = T.unwrap();
+  CHECK_HOST(groups >= 1) << groups;
+  CHECK_HOST(tokens <= 16) << tokens;
+  CHECK_HOST(N.unwrap() == tokens * kTopK) << N.unwrap() << ' ' << tokens;
   if (tokens == 0) return;
+
+  const auto dev = device.unwrap();
 
   float const* bias_ptr = bias.has_value() ? static_cast<float const*>(bias.value().data_ptr()) : nullptr;
   float const* gs_ptr = global_scale.has_value() ? static_cast<float const*>(global_scale.value().data_ptr()) : nullptr;
   if (tokens <= 8) {
-    host::LaunchKernel(1, 256, device.unwrap())
+    host::LaunchKernel(1, 256, dev)
         .enable_pdl(true)(
             route_topk_meta_lowm_kernel<256, 8>,
             static_cast<float const*>(partials.data_ptr()),
@@ -399,11 +414,11 @@ inline void route_topk_meta_lowm(
             static_cast<int32_t*>(dst2src.data_ptr()),
             static_cast<float*>(gammas.data_ptr()),
             static_cast<int32_t*>(offsets.data_ptr()),
-            static_cast<float>(route_scale),
+            route_scale,
             static_cast<int32_t>(groups),
             static_cast<int32_t>(tokens));
   } else {
-    host::LaunchKernel(1, 512, device.unwrap())
+    host::LaunchKernel(1, 512, dev)
         .enable_pdl(true)(
             route_topk_meta_lowm_kernel<512, 16>,
             static_cast<float const*>(partials.data_ptr()),
@@ -415,7 +430,7 @@ inline void route_topk_meta_lowm(
             static_cast<int32_t*>(dst2src.data_ptr()),
             static_cast<float*>(gammas.data_ptr()),
             static_cast<int32_t*>(offsets.data_ptr()),
-            static_cast<float>(route_scale),
+            route_scale,
             static_cast<int32_t>(groups),
             static_cast<int32_t>(tokens));
   }
@@ -444,12 +459,14 @@ inline void route_metadata_lowm(
   host::TensorMatcher({N}).with_dtype<fp32_t>().with_device(device).verify(weights).verify(gammas);
   host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
 
-  int64_t const n = N.unwrap();
-  CHECK_HOST(n >= 0 && n <= 512) << "route_metadata_lowm: requires 0 <= n <= 512, got " << n;
+  const auto n = N.unwrap();
+  CHECK_HOST(n <= 512) << n;
   if (n == 0) return;
 
+  const auto dev = device.unwrap();
+
   if (n <= 256) {
-    host::LaunchKernel(1, 256, device.unwrap())
+    host::LaunchKernel(1, 256, dev)
         .enable_pdl(true)(
             route_metadata_lowm_kernel<256, 8>,
             static_cast<int32_t const*>(ids.data_ptr()),
@@ -460,7 +477,7 @@ inline void route_metadata_lowm(
             static_cast<int32_t*>(offsets.data_ptr()),
             static_cast<int32_t>(n));
   } else {
-    host::LaunchKernel(1, 512, device.unwrap())
+    host::LaunchKernel(1, 512, dev)
         .enable_pdl(true)(
             route_metadata_lowm_kernel<512, 16>,
             static_cast<int32_t const*>(ids.data_ptr()),

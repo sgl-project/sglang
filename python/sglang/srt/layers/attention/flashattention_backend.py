@@ -2584,6 +2584,9 @@ class FlashAttentionBackend(AttentionBackend):
                 assert forward_batch.forward_mode.is_target_verify()
                 assert not (use_local_attn or use_cascade_attn or return_lse)
                 from sglang.kernels.ops.attention.inkling2_attn import rel_bias_partials
+                from sglang.srt.batch_invariant_ops import (
+                    is_batch_invariant_mode_enabled,
+                )
 
                 result = rel_bias_decode_epilogue(
                     *rel_bias_partials(
@@ -2599,6 +2602,7 @@ class FlashAttentionBackend(AttentionBackend):
                             window_size[0] if window_size[0] >= 0 else None
                         ),
                         verify=True,
+                        batch_invariant=is_batch_invariant_mode_enabled(),
                         **self._mxfp8_kv_scales(layer),
                     )
                 )

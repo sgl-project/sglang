@@ -10,6 +10,7 @@ from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -137,6 +138,37 @@ class Inkling2DecoderLayer(nn.Module):
         )
         self.controller_weights = None
         self._qkv_norm_weight = None
+        block_size = config.n_layers_per_attn_res_block
+        attn_blocks = 0 if layer_id == 0 else (layer_id + block_size - 1) // block_size
+        mlp_blocks = 1 + layer_id // block_size
+        sm120_base = (
+            get_platform().is_sm120
+            and config.hidden_size == norm_ctrl_sm120.NORM_CTRL_HIDDEN_SIZE
+            and config.attn_res_normalize_values
+            and not config.pre_norm_pre_affine
+            and self.mlp_norm.weight.dtype == torch.bfloat16
+        )
+        self._sm120_attn_res_attn = (
+            sm120_base
+            and 1 <= attn_blocks <= norm_ctrl_sm120.NORM_CTRL_ATTN_RES_MAX_BLOCKS
+        )
+        self._sm120_attn_res_mlp = (
+            sm120_base and mlp_blocks <= norm_ctrl_sm120.NORM_CTRL_ATTN_RES_MAX_BLOCKS
+        )
+        loop_base = (
+            sm120_base
+            and self.controllers is not None
+            and config.loop_config["gate_rank"] == norm_ctrl_sm120.NORM_CTRL_GATE_RANK
+            and (config.loop_config["core_end"] - config.loop_config["core_start"])
+            // block_size
+            == norm_ctrl_sm120.NORM_CTRL_LOOP_PREV_BLOCKS
+        )
+        self._sm120_loop_attn = (
+            loop_base and 1 <= attn_blocks <= norm_ctrl_sm120.NORM_CTRL_LOOP_MAX_BLOCKS
+        )
+        self._sm120_loop_mlp = (
+            loop_base and 1 <= mlp_blocks <= norm_ctrl_sm120.NORM_CTRL_LOOP_MAX_BLOCKS
+        )
 
     def _scaled_attn_res_query(self, state, kind):
         q = state.attn_res.scaled_query(kind, self.layer_id)
@@ -181,30 +213,29 @@ class Inkling2DecoderLayer(nn.Module):
         )
 
     def _attention_input_sm120(self, state, messages):
-        if not get_platform().is_sm120 or not state.blocks:
-            return None, None
-        pre_w = (
-            self.attn_norm.pre_weight if self.is_local else self.q_input_norm.pre_weight
+        enabled, max_tokens = (
+            (self._sm120_loop_attn, norm_ctrl_sm120.NORM_CTRL_LOOP_MAX_TOKENS)
+            if messages is not None
+            else (
+                self._sm120_attn_res_attn,
+                norm_ctrl_sm120.NORM_CTRL_ATTN_RES_MAX_TOKENS,
+            )
         )
         norm_w = self.attn_norm.weight if self.is_local else self._qkv_norm_weight
-        if pre_w is not None or norm_w is None:
+        partial = state.partial
+        if (
+            not enabled
+            or norm_w is None
+            or not (0 < partial.shape[0] <= max_tokens)
+            or is_batch_invariant_mode_enabled()
+        ):
             return None, None
         norm_eps = self.attn_norm.eps if self.is_local else self.q_input_norm.eps
         attn_q = self._scaled_attn_res_query(state, "attn")
         if messages is not None:
-            if not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
-                state.blocks,
-                state.partial,
-                messages.blocks,
-                self.controller_weights,
-                norm_w,
-                self.config.loop_config["gate_rank"],
-                normalize_values=state.attn_res.normalize_values,
-            ):
-                return None, None
             out, mlp_msg = norm_ctrl_sm120.loop_pre_attn_rmsnorm(
                 state.blocks,
-                state.partial,
+                partial,
                 attn_q,
                 messages.blocks,
                 messages.scaled_queries[
@@ -216,18 +247,9 @@ class Inkling2DecoderLayer(nn.Module):
                 norm_eps=norm_eps,
             )
             return AttentionSources(*out.unbind(0)), mlp_msg
-        if not norm_ctrl_sm120.can_use_attn_res_norm_sm120(
-            state.blocks,
-            state.partial,
-            attn_q,
-            norm_w,
-            normalize_values=state.attn_res.normalize_values,
-            pre_weight=pre_w,
-        ):
-            return None, None
         out = norm_ctrl_sm120.attn_res_norm_bf16(
             state.blocks,
-            state.partial,
+            partial,
             None,
             attn_q,
             norm_w,
@@ -238,25 +260,30 @@ class Inkling2DecoderLayer(nn.Module):
         return AttentionSources(*out.unbind(0)), None
 
     def _mlp_input_sm120(self, state, attention, messages, mlp_msg):
-        if not get_platform().is_sm120 or self.mlp_norm.pre_weight is not None:
+        enabled, max_tokens = (
+            (
+                self._sm120_loop_mlp and mlp_msg is not None,
+                norm_ctrl_sm120.NORM_CTRL_LOOP_MAX_TOKENS,
+            )
+            if messages is not None
+            else (
+                self._sm120_attn_res_mlp,
+                norm_ctrl_sm120.NORM_CTRL_ATTN_RES_MAX_TOKENS,
+            )
+        )
+        partial = state.partial
+        if (
+            not enabled
+            or not (0 < partial.shape[0] <= max_tokens)
+            or is_batch_invariant_mode_enabled()
+        ):
             return None
         is_boundary = state.attn_res.is_block_boundary(self.layer_id)
-        mlp_blocks = [*state.blocks, state.partial] if is_boundary else state.blocks
-        mlp_partial = attention if is_boundary else state.partial
+        mlp_blocks = [*state.blocks, partial] if is_boundary else state.blocks
+        mlp_partial = attention if is_boundary else partial
         mlp_addend = None if is_boundary else attention
         mlp_q = self._scaled_attn_res_query(state, "mlp")
         if messages is not None:
-            if mlp_msg is None or not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
-                mlp_blocks,
-                mlp_partial,
-                messages.blocks,
-                self.controller_weights,
-                self.mlp_norm.weight,
-                self.config.loop_config["gate_rank"],
-                normalize_values=state.attn_res.normalize_values,
-                addend=mlp_addend,
-            ):
-                return None
             return norm_ctrl_sm120.loop_pre_mlp_rmsnorm(
                 mlp_blocks,
                 mlp_partial,
@@ -267,16 +294,6 @@ class Inkling2DecoderLayer(nn.Module):
                 self.mlp_norm.weight,
                 norm_eps=self.mlp_norm.eps,
             )
-        if not norm_ctrl_sm120.can_use_attn_res_norm_sm120(
-            mlp_blocks,
-            mlp_partial,
-            mlp_q,
-            self.mlp_norm.weight,
-            normalize_values=state.attn_res.normalize_values,
-            pre_weight=self.mlp_norm.pre_weight,
-            addend=mlp_addend,
-        ):
-            return None
         return norm_ctrl_sm120.attn_res_norm_bf16(
             mlp_blocks,
             mlp_partial,
@@ -495,6 +512,17 @@ class Inkling2CausalLLM(nn.Module):
             pre_affine=config.final_norm_pre_affine,
             output_dtype=torch.bfloat16,
         )
+        out_blocks = (
+            config.num_hidden_layers + config.n_layers_per_attn_res_block - 1
+        ) // config.n_layers_per_attn_res_block
+        self._sm120_output_norm = (
+            get_platform().is_sm120
+            and config.hidden_size == norm_ctrl_sm120.NORM_CTRL_HIDDEN_SIZE
+            and config.attn_res_normalize_values
+            and not config.final_norm_pre_affine
+            and self.norm.weight.dtype == torch.bfloat16
+            and out_blocks <= norm_ctrl_sm120.NORM_CTRL_ATTN_RES_MAX_BLOCKS
+        )
         self.lm_head = ParallelLMHead(
             config.padded_vocab_size,
             config.hidden_size,
@@ -539,29 +567,24 @@ class Inkling2CausalLLM(nn.Module):
                 layer(state, positions, forward_batch)
         else:
             state = self._run_loop(state, positions, forward_batch, captures)
-        hidden = None
-        if get_platform().is_sm120:
+        if (
+            self._sm120_output_norm
+            and state.partial.shape[0] <= norm_ctrl_sm120.NORM_CTRL_ATTN_RES_MAX_TOKENS
+            and not is_batch_invariant_mode_enabled()
+        ):
             out_q = self.attn_res.scaled_query("output", 0)
             if out_q is None:
                 raw_q = self.attn_res.output_query
                 out_q = raw_q.float() * (raw_q.shape[-1] ** -0.5)
-            if norm_ctrl_sm120.can_use_attn_res_norm_sm120(
+            hidden = norm_ctrl_sm120.attn_res_norm_bf16(
                 state.blocks,
                 state.partial,
+                None,
                 out_q,
                 self.norm.weight,
-                normalize_values=state.attn_res.normalize_values,
-                pre_weight=self.norm.pre_weight,
-            ):
-                hidden = norm_ctrl_sm120.attn_res_norm_bf16(
-                    state.blocks,
-                    state.partial,
-                    None,
-                    out_q,
-                    self.norm.weight,
-                    norm_eps=self.norm.eps,
-                )[0]
-        if hidden is None:
+                norm_eps=self.norm.eps,
+            )[0]
+        else:
             hidden = self.norm(state.compute_output())
         if captures is not None:
             captures.append(hidden.to(self.lm_head.weight.dtype))

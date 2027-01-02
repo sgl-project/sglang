@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #if defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH != 1200 && SGL_CUDA_ARCH != 1210
 #error "inkling2/rel_verify_mxfp8_sm120.cuh requires SM120 or SM121"
 #endif
@@ -18,7 +20,6 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <limits>
 
 namespace sglang::inkling2_rel_verify_mxfp8_sm120 {
 
@@ -934,102 +935,75 @@ inline int64_t validate_verify_inputs(
     tvm::ffi::TensorView o_part,
     tvm::ffi::TensorView m_part,
     tvm::ffi::TensorView l_part,
-    int64_t num_splits) {
+    int32_t num_splits) {
   using namespace host;
   auto B = SymbolicSize{"batch"};
   auto T = SymbolicSize{"num_tokens"};
   auto P = SymbolicSize{"num_pages"};
-  auto MaxP = SymbolicSize{"max_pages"};
   auto S = SymbolicSize{"num_splits"};
-  auto sq0 = SymbolicSize{"sq0"};
-  auto sq1 = SymbolicSize{"sq1"};
   auto sk0 = SymbolicSize{"sk0"};
   auto sk1 = SymbolicSize{"sk1"};
   auto sk2 = SymbolicSize{"sk2"};
   auto sw0 = SymbolicSize{"sw0"};
   auto sw1 = SymbolicSize{"sw1"};
-  auto sp0 = SymbolicSize{"sp0"};
-  auto sb0 = SymbolicSize{"sb0"};
-  auto sb1 = SymbolicSize{"sb1"};
   auto dev = SymbolicDevice{};
+  dev.set_options<kDLCUDA>();
 
+  CHECK_HOST(num_splits > 0 && num_splits <= kMaxSplits) << num_splits;
   S.set_value(num_splits);
-  TensorMatcher({B}).with_dtype<int32_t>().with_device<kDLCUDA>(dev).ensure_alignment(4).verify(seqused_k);
-  int64_t const batch = B.unwrap();
-  CHECK_HOST(batch > 0 && batch <= kMaxBatch) << "batch must be in [1, " << kMaxBatch << "], got " << batch;
-  CHECK_HOST(num_splits > 0 && num_splits <= kMaxSplits)
-      << "num_splits must be in [1, " << kMaxSplits << "], got " << num_splits;
+  TensorMatcher({B})  //
+      .with_dtype<int32_t>()
+      .with_device(dev)
+      .verify(seqused_k);
+  const auto batch = B.unwrap();
+  CHECK_HOST(batch > 0 && batch <= kMaxBatch) << batch;
   T.set_value(batch * kQlen);
 
-  TensorMatcher({T, kHeads, kHeadDim})
-      .with_strides({sq0, sq1, 1})
+  TensorMatcher({T, kHeads, kHeadDim})  //
+      .with_strides({-1, -1, 1})
       .with_dtype<bf16_t>()
-      .with_device<kDLCUDA>(dev)
+      .with_device(dev)
       .ensure_alignment(8)  // required by uint2 loads
       .verify(q);
-  CHECK_HOST(q.stride(0) >= 0 && q.stride(1) >= 0) << "q strides must be non-negative";
-  TensorMatcher({P, kPageSize, kKvHeads, kHeadDim})
+  TensorMatcher({P, kPageSize, kKvHeads, kHeadDim})  //
       .with_strides({sk0, sk1, sk2, 1})
       .with_dtype<fp8_e4m3_t>()
-      .with_device<kDLCUDA>(dev)
+      .with_device(dev)
       .ensure_alignment(16)  // required by cp.async
-      .verify(k_cache);
-  CHECK_HOST(P.unwrap() > 0) << "k_cache num_pages must be positive, got " << P.unwrap();
-  TensorMatcher({P, kPageSize, kKvHeads, kHeadDim})
-      .with_strides({sk0, sk1, sk2, 1})
-      .with_dtype<fp8_e4m3_t>()
-      .with_device<kDLCUDA>(dev)
-      .ensure_alignment(16)  // required by cp.async
+      .verify(k_cache)
       .verify(v_cache);
-  CHECK_HOST(
-      v_cache.stride(0) == k_cache.stride(0) && v_cache.stride(1) == k_cache.stride(1) &&
-      v_cache.stride(2) == k_cache.stride(2))
-      << "k_cache and v_cache must have identical strides";
-  CHECK_HOST(k_cache.stride(0) >= 0 && k_cache.stride(1) >= 0 && k_cache.stride(2) >= 0)
-      << "k_cache/v_cache strides must be non-negative";
+  CHECK_HOST(P.unwrap() > 0) << P.unwrap();
 
-  TensorMatcher({P, kKvHeads, kPageSize})
+  TensorMatcher({P, kKvHeads, kPageSize})  //
       .with_strides({sw0, sw1, 1})
       .with_dtype<int32_t>()
-      .with_device<kDLCUDA>(dev)
-      .ensure_alignment(4)
-      .verify(k_words);
-  TensorMatcher({P, kKvHeads, kPageSize})
-      .with_strides({sw0, sw1, 1})
-      .with_dtype<int32_t>()
-      .with_device<kDLCUDA>(dev)
-      .ensure_alignment(4)
+      .with_device(dev)
+      .verify(k_words)
       .verify(v_words);
-  CHECK_HOST(v_words.stride(0) == k_words.stride(0) && v_words.stride(1) == k_words.stride(1))
-      << "k_words and v_words must have identical strides";
-  CHECK_HOST(k_words.stride(0) >= 0 && k_words.stride(1) >= 0) << "k_words/v_words strides must be non-negative";
 
-  auto PT_B = SymbolicSize{"pt_batch"};
-  TensorMatcher({PT_B, MaxP})
-      .with_strides({sp0, 1})
+  TensorMatcher({-1, -1})  //
+      .with_strides({-1, 1})
       .with_dtype<int32_t>()
-      .with_device<kDLCUDA>(dev)
-      .ensure_alignment(4)
+      .with_device(dev)
       .verify(page_table);
-  CHECK_HOST(page_table.stride(0) >= 0) << "page_table stride must be non-negative";
-  CHECK_HOST(PT_B.unwrap() >= batch) << "page_table rows (" << PT_B.unwrap() << ") must be >= batch (" << batch << ")";
-  constexpr int64_t kMaxPages = (std::numeric_limits<int>::max() - kPageSize) / kPageSize;
-  CHECK_HOST(MaxP.unwrap() > 0 && MaxP.unwrap() <= kMaxPages)
-      << "page_table max_pages (" << MaxP.unwrap() << ") out of valid range";
-  TensorMatcher({T, kHeads, kRelExtent})
-      .with_strides({sb0, sb1, 1})
+  CHECK_HOST(page_table.size(0) >= batch) << page_table.size(0) << ' ' << batch;
+  CHECK_HOST(page_table.size(1) > 0) << page_table.size(1);
+  TensorMatcher({T, kHeads, kRelExtent})  //
+      .with_strides({-1, -1, 1})
       .with_dtype<bf16_t>()
-      .with_device<kDLCUDA>(dev)
+      .with_device(dev)
       .ensure_alignment(16)  // required by cp.async
       .verify(rel_bias);
-  CHECK_HOST(rel_bias.stride(0) >= 0 && rel_bias.stride(1) >= 0) << "rel_bias strides must be non-negative";
-  TensorMatcher({S, T, 1, kHeads, kHeadDim})
+  TensorMatcher({S, T, 1, kHeads, kHeadDim})  //
       .with_dtype<fp32_t>()
-      .with_device<kDLCUDA>(dev)
+      .with_device(dev)
       .ensure_alignment(16)  // required by float4 stores
       .verify(o_part);
-  TensorMatcher({S, T, 1, kHeads}).with_dtype<fp32_t>().with_device<kDLCUDA>(dev).ensure_alignment(4).verify(m_part);
-  TensorMatcher({S, T, 1, kHeads}).with_dtype<fp32_t>().with_device<kDLCUDA>(dev).ensure_alignment(4).verify(l_part);
+  TensorMatcher({S, T, 1, kHeads})  //
+      .with_dtype<fp32_t>()
+      .with_device(dev)
+      .verify(m_part)
+      .verify(l_part);
   return batch;
 }
 
@@ -1066,9 +1040,9 @@ inline void rel_verify_full_mxfp8(
     tvm::ffi::TensorView o_part,
     tvm::ffi::TensorView m_part,
     tvm::ffi::TensorView l_part,
-    double sm_scale,
-    int64_t num_splits) {
-  int64_t const batch = validate_verify_inputs(
+    float sm_scale,
+    int32_t num_splits) {
+  const auto batch = validate_verify_inputs(
       q, k_cache, v_cache, k_words, v_words, page_table, seqused_k, rel_bias, o_part, m_part, l_part, num_splits);
   dim3 grid(static_cast<unsigned>(batch * kKvHeads), static_cast<unsigned>(num_splits), 1);
   host::LaunchKernel(grid, kThreads, q.device())
@@ -1086,8 +1060,8 @@ inline void rel_verify_full_mxfp8(
           static_cast<float*>(m_part.data_ptr()),
           static_cast<float*>(l_part.data_ptr()),
           static_cast<int>(batch),
-          static_cast<float>(sm_scale),
-          static_cast<int>(num_splits),
+          sm_scale,
+          num_splits,
           q.stride(0),
           q.stride(1),
           k_cache.stride(0),

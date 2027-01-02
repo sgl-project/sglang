@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include "routed_quant.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 
 #if !defined(USE_ROCM) && defined(SGL_CUDA_ARCH) && (SGL_CUDA_ARCH < 1200 || SGL_CUDA_ARCH >= 1300)
 #error "moe_nvfp4_quant_lowm_sm120.cuh requires SM12x (compute capability 12.x)"
@@ -296,7 +299,7 @@ __global__ void __launch_bounds__((N / 16) * 4) nvfp4_swiglu_quant_bf16_lowm_ker
  * \param src2dst Flat [T * 8] int32 token-slot to expert-order row indices.
  * \param offsets [129] int32 CSR expert row offsets.
  * \param values Output [T * 8, K / 2] uint8 packed E2M1 values.
- * \param x_scales Output [scale_rows, K / 16] uint8 swizzled E4M3 block scales.
+ * \param x_scales Output [scale_rows, K / 16] uint8 or float8_e4m3fn swizzled E4M3 block scales.
  * \param x_amax Output [T * 8] FP32 per-row absmax.
  */
 template <int32_t K>
@@ -313,24 +316,39 @@ inline void nvfp4_quant_dedup_lowm(
   auto scale_rows = host::SymbolicSize{"scale_rows"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  host::TensorMatcher({T, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(x);
-  host::TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(ids).verify(src2dst);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
-  host::TensorMatcher({rows, K / 2}).with_dtype<uint8_t>().with_device(device).ensure_alignment(8).verify(values);
-  host::TensorMatcher({scale_rows, K / 16})  //
+  host::TensorMatcher({T, K})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(x);
+  host::TensorMatcher({rows})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(ids)
+      .verify(src2dst);
+  host::TensorMatcher({kNumExperts + 1})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(offsets);
+  host::TensorMatcher({rows, K / 2})  //
       .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(values);
+  host::TensorMatcher({scale_rows, K / 16})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
       .with_device(device)
       .ensure_alignment(4)
       .verify(x_scales);
-  host::TensorMatcher({rows}).with_dtype<fp32_t>().with_device(device).verify(x_amax);
+  host::TensorMatcher({rows})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(x_amax);
 
-  int64_t const tokens = T.unwrap();
-  int64_t const num_rows = rows.unwrap();
-  CHECK_HOST(tokens >= 0 && tokens <= std::numeric_limits<int32_t>::max())
-      << "nvfp4_quant_dedup_lowm: invalid token count " << tokens;
-  CHECK_HOST(num_rows == tokens * kTopK) << "nvfp4_quant_dedup_lowm: rows must equal tokens * 8";
-  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * int64_t{kNumExperts}, 128) * 128)
-      << "nvfp4_quant_dedup_lowm: insufficient scale rows " << scale_rows.unwrap();
+  const auto tokens = T.unwrap();
+  const auto num_rows = rows.unwrap();
+  CHECK_HOST(num_rows == tokens * kTopK) << num_rows << ' ' << tokens;
+  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * kNumExperts, 128) * 128) << scale_rows.unwrap();
   if (tokens == 0) return;
 
   constexpr int32_t kThreads = (K / 16) * 4;
@@ -355,11 +373,10 @@ inline void nvfp4_quant_dedup_lowm(
  * \param gammas Input [rows] FP32 sorted routing weights.
  * \param offsets [129] int32 CSR expert row offsets.
  * \param values Output [rows, N / 2] uint8 packed E2M1 values.
- * \param x_scales Output [scale_rows, N / 16] uint8 swizzled E4M3 block scales.
+ * \param x_scales Output [scale_rows, N / 16] uint8 or float8_e4m3fn swizzled E4M3 block scales.
  * \param act_amax Output [rows] FP32 per-row absmax.
  * \param gate_cap Gate softcap (<= 0 disables).
  * \param up_cap Up softcap (<= 0 disables).
- * \param sm_count Device SM count for grid cap.
  */
 template <int32_t N>
 inline void nvfp4_swiglu_quant_bf16_lowm(
@@ -369,9 +386,8 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
     tvm::ffi::TensorView values,
     tvm::ffi::TensorView x_scales,
     tvm::ffi::TensorView act_amax,
-    double gate_cap,
-    double up_cap,
-    int64_t sm_count) {
+    float gate_cap,
+    float up_cap) {
   auto rows = host::SymbolicSize{"routed_rows"};
   auto scale_rows = host::SymbolicSize{"scale_rows"};
   auto device = host::SymbolicDevice{};
@@ -381,27 +397,35 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
       .with_device(device)
       .ensure_alignment(16)
       .verify(w13_bf16);
-  host::TensorMatcher({rows}).with_dtype<fp32_t>().with_device(device).verify(gammas).verify(act_amax);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
-  host::TensorMatcher({rows, N / 2}).with_dtype<uint8_t>().with_device(device).ensure_alignment(8).verify(values);
-  host::TensorMatcher({scale_rows, N / 16})  //
+  host::TensorMatcher({rows})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(gammas)
+      .verify(act_amax);
+  host::TensorMatcher({kNumExperts + 1})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(offsets);
+  host::TensorMatcher({rows, N / 2})  //
       .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(values);
+  host::TensorMatcher({scale_rows, N / 16})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
       .with_device(device)
       .ensure_alignment(4)
       .verify(x_scales);
 
-  int64_t const num_rows = rows.unwrap();
-  CHECK_HOST(num_rows >= 0 && num_rows <= std::numeric_limits<int32_t>::max())
-      << "nvfp4_swiglu_quant_bf16_lowm: invalid row count " << num_rows;
-  CHECK_HOST(sm_count > 0) << "nvfp4_swiglu_quant_bf16_lowm: sm_count must be positive, got " << sm_count;
-  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * int64_t{kNumExperts}, 128) * 128)
-      << "nvfp4_swiglu_quant_bf16_lowm: insufficient scale rows " << scale_rows.unwrap();
+  const auto num_rows = rows.unwrap();
+  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * kNumExperts, 128) * 128) << scale_rows.unwrap();
   if (num_rows == 0) return;
 
   constexpr int32_t kThreads = (N / 16) * 4;
-  int64_t const max_grid = sm_count * 4;
-  int32_t const grid = static_cast<int32_t>(num_rows < max_grid ? num_rows : max_grid);
-  host::LaunchKernel(static_cast<uint32_t>(grid), kThreads, device.unwrap())
+  const auto dev = device.unwrap();
+  const auto sm_count = host::runtime::get_sm_count(dev.device_id);
+  const auto grid = static_cast<uint32_t>(std::min<int64_t>(num_rows, static_cast<int64_t>(sm_count) * 4));
+  host::LaunchKernel(grid, kThreads, dev)
       .enable_pdl(true)(
           nvfp4_swiglu_quant_bf16_lowm_kernel<N>,
           static_cast<bf16_t const*>(w13_bf16.data_ptr()),
@@ -410,8 +434,8 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
           static_cast<uint8_t*>(values.data_ptr()),
           static_cast<uint8_t*>(x_scales.data_ptr()),
           static_cast<float*>(act_amax.data_ptr()),
-          static_cast<float>(gate_cap),
-          static_cast<float>(up_cap));
+          gate_cap,
+          up_cap);
 }
 
 }  // namespace sglang::inkling2_moe_nvfp4_quant_sm120

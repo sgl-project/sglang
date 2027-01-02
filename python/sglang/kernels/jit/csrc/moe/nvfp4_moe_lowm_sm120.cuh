@@ -19,6 +19,7 @@
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <algorithm>
 #include <cstdint>
 #include <cuda_bf16.h>
 
@@ -449,30 +450,78 @@ run(tvm::ffi::TensorView x,
     tvm::ffi::TensorView g2,
     tvm::ffi::TensorView act,
     tvm::ffi::TensorView routed,
-    tvm::ffi::TensorView out,
-    int64_t max_slots) {
+    tvm::ffi::TensorView out) {
   using namespace host;
   auto M = SymbolicSize{"tokens"};
+  auto E = SymbolicSize{"num_experts"};
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({M, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(out);
-  TensorMatcher({M, kTopK}).with_dtype<int32_t>().with_device(device).verify(topk_ids);
-  TensorMatcher({M, kTopK}).with_dtype<float>().with_device(device).verify(topk_weights);
-  int const tokens = static_cast<int>(M.unwrap());
-  RuntimeCheck(tokens >= 1 && tokens <= kMaxTokens, "nvfp4_moe_lowm: 1..8 tokens");
-  RuntimeCheck(
-      w13.size(1) * w13.size(2) == kUpExpertWords && w2.size(1) * w2.size(2) == kDownExpertWords,
-      "weights are not Marlin-packed 2048x1024 / 512x2048 NVFP4 experts");
-  TensorMatcher({kMaxRoutes, kInter}).with_dtype<bf16_t>().with_device(device).verify(act);
-  TensorMatcher({kMaxRoutes, kHidden}).with_dtype<bf16_t>().with_device(device).verify(routed);
-  int const slots = static_cast<int>(max_slots);
-  int const num_experts = static_cast<int>(w13.size(0));
+  TensorMatcher({M, kHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(4)
+      .verify(x);
+  TensorMatcher({M, kHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(out);
+  TensorMatcher({M, kTopK})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(topk_ids);
+  TensorMatcher({M, kTopK})  //
+      .with_dtype<float>()
+      .with_device(device)
+      .verify(topk_weights);
+  TensorMatcher({E, kUpKTiles, kUpNTiles * kTileWords})  //
+      .with_dtype<int32_t, uint32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(w13);
+  TensorMatcher({E, kUpKTiles, 2 * kInter})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(s13);
+  TensorMatcher({E, kDownKTiles, kDownNTiles * kTileWords})  //
+      .with_dtype<int32_t, uint32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(w2);
+  TensorMatcher({E, kDownKTiles, kHidden})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(s2);
+  TensorMatcher({E})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .verify(g13)
+      .verify(g2);
+  TensorMatcher({kMaxRoutes, kInter})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(4)
+      .verify(act);
+  TensorMatcher({kMaxRoutes, kHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(routed);
+
+  const auto tokens = static_cast<int>(M.unwrap());
+  const auto num_experts = static_cast<int>(E.unwrap());
+  CHECK_HOST(tokens >= 1 && tokens <= kMaxTokens) << tokens;
+  CHECK_HOST(num_experts >= 1) << num_experts;
+
+  const auto slots = std::min(tokens * kTopK, num_experts);
   auto const dev = device.unwrap();
   auto const* ids = static_cast<const int*>(topk_ids.data_ptr());
   auto* actp = static_cast<__nv_bfloat16*>(act.data_ptr());
   bool const small = tokens <= 4;
   auto const gate_up = small ? gate_up_kernel<16, 4> : gate_up_kernel<8, 8>;
-  LaunchKernel(slots * kPairs, (tokens <= 4 ? 16 : 8) * 32, dev)
+  LaunchKernel(slots * kPairs, (small ? 16 : 8) * 32, dev)
       .enable_pdl(true)(
           gate_up,
           static_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -483,7 +532,7 @@ run(tvm::ffi::TensorView x,
           actp,
           tokens,
           num_experts);
-  LaunchKernel((slots * kDownNTiles + kWarps - 1) / kWarps, kThreads, dev)
+  LaunchKernel(div_ceil(slots * kDownNTiles, kWarps), kThreads, dev)
       .enable_pdl(true)(
           small ? down_kernel<4> : down_kernel<8>,
           static_cast<const __nv_bfloat16*>(actp),

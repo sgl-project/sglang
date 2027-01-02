@@ -352,24 +352,39 @@ def _run_flashinfer_cutlass(
         and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
         and x_sf is None
         and not enable_alltoall
-        and is_sm120()
+        and _sm120_mtp_mma_supported()
+        # Preserve FlashInfer target/draft tactic discovery during autotuning.
+        and not _flashinfer_autotune_active()
     ):
-        from sglang.kernels.ops.gemm.sm120_nvfp4_moe import try_nvfp4_moe
+        from sglang.kernels.ops.gemm import sm120_nvfp4_moe
 
-        result = try_nvfp4_moe(
-            x,
-            quant_info.w13_weight,
-            quant_info.w2_weight,
-            quant_info.quant_scales,
-            topk_ids,
-            topk_weights,
-            output_dtype=output_dtype,
-            out=output,
-            pair_w2_weight=quant_info.pair_w2_weight,
-            # Preserve FlashInfer target/draft tactic discovery during autotuning.
-            use_mtp=_sm120_mtp_mma_supported() and not _flashinfer_autotune_active(),
-        )
-        if result is not None:
+        if sm120_nvfp4_moe.use_nvfp4_moe_mtp_mma(
+            x.shape[0],
+            x.shape[1],
+            quant_info.w13_weight.shape,
+            quant_info.w2_weight.shape,
+            topk_ids.shape[1],
+            x.dtype,
+            output_dtype,
+        ):
+            scales = quant_info.quant_scales
+            assert scales is not None and len(scales) == 6
+            pair_w2 = quant_info.pair_w2_weight
+            result = sm120_nvfp4_moe.nvfp4_moe_mtp_mma(
+                x,
+                quant_info.w13_weight,
+                scales[1],
+                pair_w2 if pair_w2 is not None else quant_info.w2_weight,
+                scales[4],
+                scales[2],
+                scales[5],
+                scales[0],
+                scales[3],
+                topk_ids.to(torch.int32),
+                topk_weights,
+                out=output,
+                pair_layout=pair_w2 is not None,
+            )
             return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
     if quant_info.pair_w2_weight is not None:
         raise RuntimeError("A paired NVFP4 weight reached an unsupported MoE path")

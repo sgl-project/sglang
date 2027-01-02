@@ -4,8 +4,8 @@ from typing import Optional, Type
 import pytest
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.fp8_blockwise_gemm import fp8_blockwise_scaled_mm
-from sglang.srt.utils import is_sm120_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
@@ -76,7 +76,8 @@ def _test_accuracy_once(M, N, K, out_dtype, device):
 
 
 @pytest.mark.skipif(
-    not is_sm120_supported(), reason="fp8_blockwise_scaled_mm requires SM120 (>= 12.0)"
+    not (current_arch().is_sm(12, 0) or current_arch().is_sm(12, 1)),
+    reason="fp8_blockwise_scaled_mm requires CUDA SM120 or SM121",
 )
 @pytest.mark.parametrize("M", [1, 3, 5, 32, 48, 64, 127, 128, 512, 1024, 4096])
 @pytest.mark.parametrize("N", [128, 512, 1024, 4096, 8192])

@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-    can_use_sparse_gqa_prefill_sm120,
     sparse_gqa_prefill_sm120,
 )
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
@@ -76,7 +75,6 @@ def test_sparse_gqa_prefill_sm120_bit_exact(seqlens: list[int], topk: int, fp4: 
 
     scale = 256**-0.5
     max_seqlen = max(seqlens)
-    assert can_use_sparse_gqa_prefill_sm120(q, k, v, max_seqlen, indices, cu)
     actual = sparse_gqa_prefill_sm120(q, k, v, max_seqlen, indices, cu, scale)
     expected = sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen, indices, cu, scale)
     assert torch.equal(actual, expected)

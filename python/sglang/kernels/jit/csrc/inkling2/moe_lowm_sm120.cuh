@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <algorithm>
 #include <cstdint>
-#include <limits>
 
 #if !defined(USE_ROCM) && defined(SGL_CUDA_ARCH) && (SGL_CUDA_ARCH < 1200 || SGL_CUDA_ARCH >= 1300)
 #error "moe_lowm_sm120.cuh requires SM12x (compute capability 12.x)"
@@ -153,13 +156,10 @@ SGL_DEVICE void build_ntile_prefix(int32_t const* s_indptr, int32_t* s_ntile_pre
   if (lane == 0) s_ntile_prefix[num_groups] = run;
 }
 
-inline void verify_scalar_fp32(tvm::ffi::TensorView tensor, host::SymbolicDevice const& device) {
-  DLDevice const expected = device.unwrap();
-  DLDevice const actual = tensor.device();
-  CHECK_HOST(actual.device_type == expected.device_type && actual.device_id == expected.device_id)
-      << "scalar tensor device mismatch";
-  CHECK_HOST(host::is_type<fp32_t>(tensor.dtype())) << "scalar tensor must be float32";
-  CHECK_HOST(tensor.is_contiguous() && tensor.numel() == 1) << "scalar tensor must have 1 contiguous element";
+inline void verify_scalar_fp32(tvm::ffi::TensorView tensor, host::SymbolicDevice& device) {
+  device.verify(tensor.device());
+  CHECK_HOST(host::is_type<fp32_t>(tensor.dtype()));
+  CHECK_HOST(tensor.is_contiguous() && tensor.numel() == 1);
 }
 
 }  // namespace
@@ -628,14 +628,13 @@ __global__ void moe_combine_bf16_kernel(
  * \brief SM12x low-M NVFP4 grouped GEMM with fused baseline-faithful BF16 rescaling.
  * \param values Packed E2M1 activations [rows, K / 2] uint8.
  * \param weight Packed E2M1 expert weights [E, N, K / 2] uint8.
- * \param scales Swizzled 128x4 activation scales [scale_rows, K / 16] uint8.
- * \param weight_scales Swizzled weight scales [E, sf_n * sf_k] uint8.
+ * \param scales Swizzled 128x4 activation scales [scale_rows, K / 16] uint8 or float8_e4m3fn.
+ * \param weight_scales Swizzled weight scales [E, sf_n * sf_k] uint8 or float8_e4m3fn.
  * \param out Output [rows, N] BF16.
  * \param offsets [E + 1] int32 CSR expert row offsets.
  * \param x_amax [rows] FP32 per-row activation absmax.
  * \param w_amax [E] FP32 per-expert weight absmax.
  * \param w_denom Scalar FP32 outer scale denominator.
- * \param sm_count Device SM count.
  */
 inline void nvfp4_gemm_lowm_scaled(
     tvm::ffi::TensorView values,
@@ -646,8 +645,7 @@ inline void nvfp4_gemm_lowm_scaled(
     tvm::ffi::TensorView offsets,
     tvm::ffi::TensorView x_amax,
     tvm::ffi::TensorView w_amax,
-    tvm::ffi::TensorView w_denom,
-    int64_t sm_count) {
+    tvm::ffi::TensorView w_denom) {
   auto rows = host::SymbolicSize{"routed_rows"};
   auto E = host::SymbolicSize{"experts"};
   auto N = host::SymbolicSize{"out_features"};
@@ -659,44 +657,63 @@ inline void nvfp4_gemm_lowm_scaled(
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
 
-  host::TensorMatcher({rows, K_half}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(values);
-  host::TensorMatcher({E, N, K_half}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(weight);
-  host::TensorMatcher({scale_rows, sf_k_dim})  //
+  host::TensorMatcher({rows, K_half})  //
       .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(values);
+  host::TensorMatcher({E, N, K_half})  //
+      .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(weight);
+  host::TensorMatcher({scale_rows, sf_k_dim})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
       .with_device(device)
       .ensure_alignment(4)
       .verify(scales);
   host::TensorMatcher({E, w_sf_cols})  //
-      .with_dtype<uint8_t>()
+      .with_dtype<uint8_t, fp8_e4m3_t>()
       .with_device(device)
       .ensure_alignment(4)
       .verify(weight_scales);
-  host::TensorMatcher({rows, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
-  host::TensorMatcher({off_len}).with_dtype<int32_t>().with_device(device).verify(offsets);
-  host::TensorMatcher({rows}).with_dtype<fp32_t>().with_device(device).verify(x_amax);
-  host::TensorMatcher({E}).with_dtype<fp32_t>().with_device(device).verify(w_amax);
+  host::TensorMatcher({rows, N})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(out);
+  host::TensorMatcher({off_len})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(offsets);
+  host::TensorMatcher({rows})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(x_amax);
+  host::TensorMatcher({E})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(w_amax);
   verify_scalar_fp32(w_denom, device);
 
-  int64_t const num_groups = E.unwrap();
-  int64_t const n = N.unwrap();
-  int64_t const k = K_half.unwrap() * 2;
-  int64_t const num_rows = rows.unwrap();
-  CHECK_HOST(off_len.unwrap() == num_groups + 1) << "nvfp4_gemm_lowm_scaled: offsets length mismatch";
-  CHECK_HOST(num_groups > 0 && num_groups <= kMaxExperts)
-      << "nvfp4_gemm_lowm_scaled: unsupported experts " << num_groups;
-  CHECK_HOST(n > 0 && n % 64 == 0 && k > 0 && k % 128 == 0)
-      << "nvfp4_gemm_lowm_scaled: requires N % 64 == 0 and K % 128 == 0, got N=" << n << " K=" << k;
-  CHECK_HOST(sf_k_dim.unwrap() == k / 16) << "nvfp4_gemm_lowm_scaled: activation scale width mismatch";
-  int64_t const sf_n = ((n + 127) / 128) * 128;
-  int64_t const sf_k = (((k + 63) / 64) * 64) / 16;
-  CHECK_HOST(w_sf_cols.unwrap() == sf_n * sf_k) << "nvfp4_gemm_lowm_scaled: weight scale size mismatch";
-  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * num_groups, 128) * 128)
-      << "nvfp4_gemm_lowm_scaled: insufficient activation scale rows " << scale_rows.unwrap();
-  CHECK_HOST(sm_count > 0) << "nvfp4_gemm_lowm_scaled: sm_count must be positive, got " << sm_count;
+  const auto num_groups = E.unwrap();
+  const auto n = N.unwrap();
+  const auto k = K_half.unwrap() * 2;
+  const auto num_rows = rows.unwrap();
+  CHECK_HOST(off_len.unwrap() == num_groups + 1) << off_len.unwrap() << ' ' << num_groups;
+  CHECK_HOST(num_groups > 0 && num_groups <= kMaxExperts) << num_groups;
+  CHECK_HOST(n > 0 && n % 64 == 0 && k > 0 && k % 128 == 0) << n << ' ' << k;
+  CHECK_HOST(sf_k_dim.unwrap() == k / 16) << sf_k_dim.unwrap() << ' ' << k;
+  const auto sf_n = ((n + 127) / 128) * 128;
+  const auto sf_k = k / 16;
+  CHECK_HOST(w_sf_cols.unwrap() == sf_n * sf_k) << w_sf_cols.unwrap() << ' ' << (sf_n * sf_k);
+  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * num_groups, 128) * 128) << scale_rows.unwrap();
   if (num_rows == 0) return;
 
-  int32_t const grid = static_cast<int32_t>(sm_count * 4);
-  host::LaunchKernel(static_cast<uint32_t>(grid), 128, device.unwrap())
+  const auto dev = device.unwrap();
+  const auto sm_count = host::runtime::get_sm_count(dev.device_id);
+  const auto grid = sm_count * 4u;
+  host::LaunchKernel(grid, 128, dev)
       .enable_pdl(true)(
           nvfp4_gemm_lowm_scaled_kernel,
           static_cast<uint8_t const*>(values.data_ptr()),
@@ -715,13 +732,12 @@ inline void nvfp4_gemm_lowm_scaled(
 
 /**
  * \brief SM12x low-M MXFP8 grouped GEMM reading CuTe activation scales and raw UE8M0 weight scales.
- * \param values FP8 E4M3 activations viewed as [rows, K] uint8.
- * \param weight FP8 E4M3 weights viewed as [E, N, K] uint8.
+ * \param values FP8 E4M3 activations [rows, K] uint8 or float8_e4m3fn.
+ * \param weight FP8 E4M3 weights [E, N, K] uint8 or float8_e4m3fn.
  * \param scales_cute Contiguous [K / 128, m_padded] int32 packed UE8M0 activation scales.
  * \param weight_scales_raw Contiguous [E, N, K / 32] uint8 raw UE8M0 weight scales.
  * \param out Output [rows, N] BF16.
  * \param offsets [E + 1] int32 CSR expert row offsets.
- * \param sm_count Device SM count.
  */
 inline void mxfp8_gemm_lowm(
     tvm::ffi::TensorView values,
@@ -729,8 +745,7 @@ inline void mxfp8_gemm_lowm(
     tvm::ffi::TensorView scales_cute,
     tvm::ffi::TensorView weight_scales_raw,
     tvm::ffi::TensorView out,
-    tvm::ffi::TensorView offsets,
-    int64_t sm_count) {
+    tvm::ffi::TensorView offsets) {
   auto rows = host::SymbolicSize{"routed_rows"};
   auto E = host::SymbolicSize{"experts"};
   auto N = host::SymbolicSize{"out_features"};
@@ -742,39 +757,52 @@ inline void mxfp8_gemm_lowm(
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
 
-  host::TensorMatcher({rows, K}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(values);
-  host::TensorMatcher({E, N, K}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(weight);
+  host::TensorMatcher({rows, K})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(values);
+  host::TensorMatcher({E, N, K})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(weight);
   host::TensorMatcher({k_blocks, m_padded_sym})  //
       .with_dtype<int32_t>()
       .with_device(device)
-      .ensure_alignment(4)
       .verify(scales_cute);
   host::TensorMatcher({E, N, w_sf_k})  //
       .with_dtype<uint8_t>()
       .with_device(device)
       .ensure_alignment(4)
       .verify(weight_scales_raw);
-  host::TensorMatcher({rows, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
-  host::TensorMatcher({off_len}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  host::TensorMatcher({rows, N})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(out);
+  host::TensorMatcher({off_len})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(offsets);
 
-  int64_t const num_groups = E.unwrap();
-  int64_t const n = N.unwrap();
-  int64_t const k = K.unwrap();
-  int64_t const num_rows = rows.unwrap();
-  int64_t const m_padded = m_padded_sym.unwrap();
-  CHECK_HOST(off_len.unwrap() == num_groups + 1) << "mxfp8_gemm_lowm: offsets length mismatch";
-  CHECK_HOST(num_groups > 0 && num_groups <= kMaxExperts) << "mxfp8_gemm_lowm: unsupported experts " << num_groups;
-  CHECK_HOST(n > 0 && n % 64 == 0 && k > 0 && k % 128 == 0)
-      << "mxfp8_gemm_lowm: requires N % 64 == 0 and K % 128 == 0, got N=" << n << " K=" << k;
+  const auto num_groups = E.unwrap();
+  const auto n = N.unwrap();
+  const auto k = K.unwrap();
+  const auto num_rows = rows.unwrap();
+  const auto m_padded = m_padded_sym.unwrap();
+  CHECK_HOST(off_len.unwrap() == num_groups + 1) << off_len.unwrap() << ' ' << num_groups;
+  CHECK_HOST(num_groups > 0 && num_groups <= kMaxExperts) << num_groups;
+  CHECK_HOST(n > 0 && n % 64 == 0 && k > 0 && k % 128 == 0) << n << ' ' << k;
   CHECK_HOST(k_blocks.unwrap() == k / 128 && w_sf_k.unwrap() == k / 32)
-      << "mxfp8_gemm_lowm: scale K dimension mismatch";
-  CHECK_HOST(m_padded >= ((num_rows + 3 * num_groups) / 4) * 4 && m_padded <= std::numeric_limits<int32_t>::max())
-      << "mxfp8_gemm_lowm: invalid m_padded " << m_padded;
-  CHECK_HOST(sm_count > 0) << "mxfp8_gemm_lowm: sm_count must be positive, got " << sm_count;
+      << k_blocks.unwrap() << ' ' << w_sf_k.unwrap() << ' ' << k;
+  CHECK_HOST(m_padded >= ((num_rows + 3 * num_groups) / 4) * 4) << m_padded;
   if (num_rows == 0) return;
 
-  int32_t const grid = static_cast<int32_t>(sm_count * 4);
-  host::LaunchKernel(static_cast<uint32_t>(grid), 128, device.unwrap())
+  const auto dev = device.unwrap();
+  const auto sm_count = host::runtime::get_sm_count(dev.device_id);
+  const auto grid = sm_count * 4u;
+  host::LaunchKernel(grid, 128, dev)
       .enable_pdl(true)(
           mxfp8_gemm_lowm_kernel,
           static_cast<uint8_t const*>(values.data_ptr()),
@@ -797,7 +825,7 @@ inline void mxfp8_gemm_lowm(
  * \param top_k Experts per token (must be 8).
  */
 inline void moe_combine_bf16(
-    tvm::ffi::TensorView down_bf16, tvm::ffi::TensorView src2dst, tvm::ffi::TensorView out, int64_t top_k) {
+    tvm::ffi::TensorView down_bf16, tvm::ffi::TensorView src2dst, tvm::ffi::TensorView out, int32_t top_k) {
   auto rows = host::SymbolicSize{"routed_rows"};
   auto T = host::SymbolicSize{"tokens"};
   auto H = host::SymbolicSize{"hidden_size"};
@@ -809,17 +837,18 @@ inline void moe_combine_bf16(
   host::TensorMatcher({map_len}).with_dtype<int32_t>().with_device(device).verify(src2dst);
   host::TensorMatcher({T, H}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
 
-  int64_t const tokens = T.unwrap();
-  int64_t const hidden = H.unwrap();
-  CHECK_HOST(top_k == 8) << "moe_combine_bf16: requires top_k == 8, got " << top_k;
-  CHECK_HOST(map_len.unwrap() == tokens * top_k) << "moe_combine_bf16: src2dst length mismatch";
-  CHECK_HOST(rows.unwrap() == map_len.unwrap()) << "moe_combine_bf16: down_bf16 rows (" << rows.unwrap()
-                                                << ") must equal src2dst length (" << map_len.unwrap() << ")";
-  CHECK_HOST(hidden > 0 && hidden % 8 == 0 && hidden / 8 <= 1024)
-      << "moe_combine_bf16: requires 0 < H <= 8192 and H % 8 == 0, got " << hidden;
+  const auto tokens = T.unwrap();
+  const auto hidden = H.unwrap();
+  const auto n_map = map_len.unwrap();
+  CHECK_HOST(top_k == 8) << top_k;
+  CHECK_HOST(n_map == tokens * top_k) << n_map << ' ' << tokens;
+  CHECK_HOST(rows.unwrap() == n_map) << rows.unwrap() << ' ' << n_map;
+  CHECK_HOST(hidden > 0 && hidden % 8 == 0 && hidden / 8 <= 1024) << hidden;
   if (tokens == 0) return;
 
-  host::LaunchKernel(static_cast<uint32_t>(tokens), static_cast<uint32_t>(hidden / 8), device.unwrap())
+  // At least 8 threads are required so threads 0..7 initialize s_dst[0..7].
+  const auto block = std::max<uint32_t>(8u, static_cast<uint32_t>(hidden / 8));
+  host::LaunchKernel(static_cast<uint32_t>(tokens), block, device.unwrap())
       .enable_pdl(true)(
           moe_combine_bf16_kernel<8>,
           static_cast<bf16_t const*>(down_bf16.data_ptr()),

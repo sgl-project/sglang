@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -90,6 +91,13 @@ _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
 # works: FA3 only needs a contiguous last dim.
 _FA3_PAGE_TABLE_ALIGN = 64
+_SM120_PREFILL_HEADS = 16
+_SM120_PREFILL_KV_HEADS = 2
+_SM120_PREFILL_HEAD_DIM = 256
+# Match Triton's BLOCK_N=16 regime (>512 total query rows on non-H20 GPUs).
+_SM120_PREFILL_MIN_ROWS = 513
+_SM120_PREFILL_MAX_SEQLEN = 1 << 20
+_SM120_PREFILL_MAX_BATCH = 65535 // _SM120_PREFILL_KV_HEADS
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -494,6 +502,27 @@ class QwenSparseAttnBackend(AttentionBackend):
     needs_cpu_seq_lens: bool = False
     use_npu_qsa_block_path = False
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    _sm120_prefill_ok: bool = False
+
+    @staticmethod
+    def _supports_sm120_prefill(model_config) -> bool:
+        if not (is_sm120() and isinstance(model_config, ModelConfig)):
+            return False
+        if (
+            model_config.dtype != torch.bfloat16
+            or model_config.head_dim != _SM120_PREFILL_HEAD_DIM
+            or model_config.v_head_dim != _SM120_PREFILL_HEAD_DIM
+        ):
+            return False
+        parallel = get_parallel()
+        attn_tp_size = parallel.attn_tp_size
+        return (
+            model_config.get_num_attention_heads(attn_tp_size) == _SM120_PREFILL_HEADS
+            and model_config.get_num_kv_heads(
+                attn_tp_size, dcp_size=parallel.attn_dcp_size
+            )
+            == _SM120_PREFILL_KV_HEADS
+        )
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
@@ -509,6 +538,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.needs_cpu_seq_lens = True
         self.device = getattr(runner, "device", None)
         model_config = getattr(runner, "model_config", None)
+        self._sm120_prefill_ok = self._supports_sm120_prefill(model_config)
         config = getattr(model_config, "hf_text_config", None)
         if config is None:
             config = getattr(model_config, "hf_config", None)
@@ -2099,48 +2129,36 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
         has_prefix = any(prefix_lens)
-        # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel.
-        is_fresh_unpadded = (
-            not has_prefix
-            and _sm120_fp4_sparse_decode()
-            and q.shape[0] > 512
+        # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel
+        # (matching Triton's BLOCK_N=16 regime; batch-invariant mode uses BLOCK_N=32).
+        use_sm120_prefill = (
+            self._sm120_prefill_ok
+            and not has_prefix
+            and q.shape[0] >= _SM120_PREFILL_MIN_ROWS
             and sum(extend_lens) == q.shape[0]
+            and 0 < cu_seqlens_q.shape[0] - 1 <= _SM120_PREFILL_MAX_BATCH
+            and max_seqlen <= _SM120_PREFILL_MAX_SEQLEN
+            and not is_batch_invariant_mode_enabled()
         )
         if not has_prefix and fp4_kv is None:
             q_contig = q.contiguous()
             k_valid = k[:num_valid_rows].contiguous()
             v_valid = v[:num_valid_rows].contiguous()
-            output = None
-            if is_fresh_unpadded:
+            if use_sm120_prefill:
                 from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-                    can_use_sparse_gqa_prefill_sm120,
                     sparse_gqa_prefill_sm120,
                 )
-                from sglang.srt.batch_invariant_ops import (
-                    is_batch_invariant_mode_enabled,
-                )
 
-                if (
-                    not is_batch_invariant_mode_enabled()
-                    and can_use_sparse_gqa_prefill_sm120(
-                        q_contig,
-                        k_valid,
-                        v_valid,
-                        max_seqlen,
-                        topk_indices,
-                        cu_seqlens_q,
-                    )
-                ):
-                    output = sparse_gqa_prefill_sm120(
-                        q_contig,
-                        k_valid,
-                        v_valid,
-                        max_seqlen,
-                        topk_indices,
-                        cu_seqlens_q,
-                        layer.scaling,
-                    )
-            if output is None:
+                output = sparse_gqa_prefill_sm120(
+                    q_contig,
+                    k_valid,
+                    v_valid,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
+            else:
                 output = sparse_gqa_fwd_interface_triton(
                     q_contig,
                     k_valid,
@@ -2222,35 +2240,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             v_scales=kv_scales[1],
         )
         q_contig = q.contiguous()
-        output = None
-        if is_fresh_unpadded:
+        if use_sm120_prefill:
             from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-                can_use_sparse_gqa_prefill_sm120,
                 sparse_gqa_prefill_sm120,
             )
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-            if (
-                not is_batch_invariant_mode_enabled()
-                and can_use_sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                )
-            ):
-                output = sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                    layer.scaling,
-                )
-        if output is None:
+            output = sparse_gqa_prefill_sm120(
+                q_contig,
+                packed_k,
+                packed_v,
+                max_seqlen,
+                topk_indices,
+                cu_seqlens_q,
+                layer.scaling,
+            )
+        else:
             output = sparse_gqa_fwd_interface_triton_ck(
                 q_contig,
                 packed_k,

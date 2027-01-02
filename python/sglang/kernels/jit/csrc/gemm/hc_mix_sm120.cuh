@@ -22,9 +22,9 @@
 
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
-#include <cmath>
 #include <cstdint>
 #include <cuda.h>  // CUDA_VERSION
 #include <cuda_bf16.h>
@@ -582,12 +582,12 @@ struct Operands {
 
 template <int M, bool NORM, int EARLY, bool PREFETCH_UP, bool PDL>
 inline void launch_lowm(Operands const& o) {
-  auto const down_fn = norm_down_lowm_kernel<M, NORM, EARLY, PDL>;
+  constexpr auto down_fn = norm_down_lowm_kernel<M, NORM, EARLY, PDL>;
   constexpr int shared = M * kWidth * static_cast<int>(sizeof(bf16));
   // One row (16 KiB) fits the default limit next to the static shared memory;
   // from 3 rows (48 KiB) the launch needs the opt-in.
   if constexpr (M > 1) {
-    host::RuntimeDeviceCheck(::cudaFuncSetAttribute(down_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+    host::runtime::set_max_dynamic_smem_per_device<down_fn>(o.device, shared);
   }
   host::LaunchKernel(kRank / kLowMRowsPerBlock, kDownThreads, o.device, shared)(
       down_fn, o.x, o.norm_w, o.down, o.normed, o.t, o.eps);
@@ -631,26 +631,27 @@ inline void dispatch(
     tvm::ffi::TensorView normed,
     tvm::ffi::TensorView t,
     tvm::ffi::TensorView out,
-    double eps,
-    int64_t pdl,
-    int64_t prefetch) {
+    float eps,
+    bool use_pdl,
+    bool use_prefetch) {
   using host::TensorMatcher;
   host::SymbolicSize rows{"rows"};
   host::SymbolicDevice device;
   device.set_options<kDLCUDA>();
-  TensorMatcher({rows, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(x).verify(normed);
-  host::RuntimeCheck(rows.unwrap() >= 1 && rows.unwrap() <= kMaxRows, "hc_mix_sm120: unsupported row count");
   if constexpr (NORM) {
+    TensorMatcher({rows, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(x).verify(normed);
     TensorMatcher({kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(*norm_w);
+  } else {
+    TensorMatcher({rows, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(x);
   }
   TensorMatcher({kRank, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(down);
   TensorMatcher({kWidth, kRank}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(up);
   TensorMatcher({rows, kRank}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(t);
   TensorMatcher({rows, kHidden}).with_dtype<bf16>().with_device(device).verify(out);
 
-  int const m = static_cast<int>(rows.unwrap());
-  bool const use_pdl = pdl != 0;
-  bool const use_prefetch = prefetch != 0;
+  const auto m = rows.unwrap();
+  CHECK_HOST(m >= 1 && m <= kMaxRows) << m;
+
   Operands const o{
       static_cast<bf16 const*>(x.data_ptr()),
       NORM ? static_cast<bf16 const*>(norm_w->data_ptr()) : nullptr,
@@ -659,9 +660,9 @@ inline void dispatch(
       static_cast<bf16*>(normed.data_ptr()),
       static_cast<bf16*>(t.data_ptr()),
       static_cast<bf16*>(out.data_ptr()),
-      static_cast<float>(eps),
-      m,
-      x.device(),
+      eps,
+      static_cast<int>(m),
+      device.unwrap(),
   };
 
   if (m == 1) {
@@ -711,6 +712,9 @@ inline void dispatch(
 
 }  // namespace
 
+// Function templates defer instantiation so headers that only reuse shared
+// device kernels (e.g. hc_boundary_sm120.cuh) do not compile unused cubins.
+template <int = 0>
 inline void hc_norm_mix(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView norm_w,
@@ -719,20 +723,21 @@ inline void hc_norm_mix(
     tvm::ffi::TensorView normed,
     tvm::ffi::TensorView t,
     tvm::ffi::TensorView out,
-    double eps,
-    int64_t pdl,
-    int64_t prefetch) {
+    float eps,
+    bool pdl,
+    bool prefetch) {
   dispatch<true>(x, &norm_w, down, up, normed, t, out, eps, pdl, prefetch);
 }
 
+template <int = 0>
 inline void hc_mix(
     tvm::ffi::TensorView normed,
     tvm::ffi::TensorView down,
     tvm::ffi::TensorView up,
     tvm::ffi::TensorView t,
     tvm::ffi::TensorView out,
-    int64_t pdl) {
-  dispatch<false>(normed, nullptr, down, up, normed, t, out, 0.0, pdl, 0);
+    bool pdl) {
+  dispatch<false>(normed, nullptr, down, up, normed, t, out, 0.0f, pdl, false);
 }
 
 }  // namespace sglang::hc_mix_sm120

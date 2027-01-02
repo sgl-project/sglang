@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
 
-#include <cmath>
 #include <cstdint>
-#include <limits>
 
 #if !defined(USE_ROCM) && defined(SGL_CUDA_ARCH) && (SGL_CUDA_ARCH < 1200 || SGL_CUDA_ARCH >= 1300)
 #error "norm_ctrl_sm120.cuh requires SM12x (compute capability 12.x)"
@@ -23,6 +23,7 @@ constexpr int32_t kRank = 64;
 constexpr int32_t kBlock = 256;
 constexpr int32_t kWarps = 8;
 constexpr int32_t kElems = 9;
+constexpr int32_t kMaxLoopTokens = 32;
 constexpr size_t kSm12xMaxSmemBytes = 101376;
 
 struct Ptr4 {
@@ -483,7 +484,7 @@ inline int32_t verify_stack_blocks(
   bool seen_none = false;
   for (int32_t i = 0; i < max_blocks; ++i) {
     if (blocks[i].has_value()) {
-      CHECK_HOST(!seen_none) << "stack blocks must be packed in slots 0..n_stack-1";
+      CHECK_HOST(!seen_none);
       host::TensorMatcher({T, kD})  //
           .with_dtype<bf16_t>()
           .with_device(device)
@@ -943,8 +944,8 @@ inline void attn_res_norm_bf16(
     tvm::ffi::TensorView queries,
     tvm::ffi::TensorView norm_w,
     tvm::ffi::TensorView out,
-    double eps,
-    double norm_eps) {
+    float eps,
+    float norm_eps) {
   auto T = host::SymbolicSize{"tokens"};
   auto num_q_sym = host::SymbolicSize{"num_queries"};
   auto device = host::SymbolicDevice{};
@@ -964,9 +965,7 @@ inline void attn_res_norm_bf16(
 
   int64_t const tokens = T.unwrap();
   int64_t const num_q = num_q_sym.unwrap();
-  CHECK_HOST(tokens >= 0 && tokens <= std::numeric_limits<int32_t>::max())
-      << "attn_res_norm_bf16: invalid token count " << tokens;
-  CHECK_HOST(num_q == 1 || num_q == 3) << "attn_res_norm_bf16: requires num_q in {1, 3}, got " << num_q;
+  CHECK_HOST(num_q == 1 || num_q == 3) << num_q;
   if (tokens == 0) return;
 
   int64_t const out_q_stride = tokens * kD;
@@ -985,8 +984,8 @@ inline void attn_res_norm_bf16(
             static_cast<bf16_t*>(out.data_ptr()),
             out_q_stride,
             static_cast<int32_t>(tokens),
-            static_cast<float>(eps),
-            static_cast<float>(norm_eps));
+            eps,
+            norm_eps);
   };
   if (add_p == nullptr) {
     if (n_stack == 0)
@@ -1023,7 +1022,7 @@ inline void attn_res_norm_bf16(
  * \param mix_qkv Output [1 or 3, T, 2304] FP32 mixed destination streams.
  * \param msg_buf Output [4, T, 2304] FP32 cross-pass messages.
  * \param cat_3x Output [3, T, 4608] BF16 normalized [dest, msg] pairs for controller down GEMM.
- * \param is_swa Non-zero for local SWA layers (1 attention query broadcast to 3 controller streams).
+ * \param is_swa True for local SWA layers (1 attention query broadcast to 3 controller streams).
  * \param eps RMSNorm epsilon.
  */
 inline void pre_attn_mix_cross_s1(
@@ -1038,8 +1037,8 @@ inline void pre_attn_mix_cross_s1(
     tvm::ffi::TensorView mix_qkv,
     tvm::ffi::TensorView msg_buf,
     tvm::ffi::TensorView cat_3x,
-    int64_t is_swa,
-    double eps) {
+    bool is_swa,
+    float eps) {
   auto T = host::SymbolicSize{"tokens"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
@@ -1052,19 +1051,39 @@ inline void pre_attn_mix_cross_s1(
       .verify(partial)
       .verify(prev0)
       .verify(prev1);
-  host::TensorMatcher({q_streams, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(attn_q);
-  host::TensorMatcher({4, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(cross_q);
-  host::TensorMatcher({q_streams, T, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(mix_qkv);
-  host::TensorMatcher({4, T, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(msg_buf);
-  host::TensorMatcher({3, T, 2 * kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(cat_3x);
+  host::TensorMatcher({q_streams, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(attn_q);
+  host::TensorMatcher({4, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(cross_q);
+  host::TensorMatcher({q_streams, T, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(mix_qkv);
+  host::TensorMatcher({4, T, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(msg_buf);
+  host::TensorMatcher({3, T, 2 * kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(32)
+      .verify(cat_3x);
 
   tvm::ffi::Optional<tvm::ffi::TensorView> const blocks[3] = {b0, b1, b2};
   Ptr4 sp{};
   int32_t const n_stack = verify_stack_blocks(blocks, 3, T, device, sp);
-  CHECK_HOST(n_stack >= 1 && n_stack <= 3) << "pre_attn_mix_cross_s1: requires 1 <= n_stack <= 3, got " << n_stack;
+  CHECK_HOST(n_stack >= 1 && n_stack <= 3) << n_stack;
 
   int64_t const tokens = T.unwrap();
-  CHECK_HOST(tokens >= 0 && tokens <= 32) << "pre_attn_mix_cross_s1: requires 0 <= tokens <= 32, got " << tokens;
+  CHECK_HOST(tokens <= kMaxLoopTokens) << tokens;
   if (tokens == 0) return;
 
   dim3 const grid(static_cast<uint32_t>(tokens), is_swa ? 5u : 7u, 1u);
@@ -1082,9 +1101,9 @@ inline void pre_attn_mix_cross_s1(
             static_cast<float*>(msg_buf.data_ptr()),
             static_cast<bf16_t*>(cat_3x.data_ptr()),
             tokens * kD,
-            is_swa != 0,
+            is_swa,
             static_cast<int32_t>(tokens),
-            static_cast<float>(eps));
+            eps);
   };
   if (n_stack == 1)
     go(pre_attn_mix_cross_s1_lowm_kernel<1>);
@@ -1115,31 +1134,47 @@ inline void pre_mlp_mix_s1(
     tvm::ffi::TensorView msg_mlp,
     tvm::ffi::TensorView mix_mlp,
     tvm::ffi::TensorView cat_1x,
-    double eps) {
+    float eps) {
   auto T = host::SymbolicSize{"tokens"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
 
-  host::TensorMatcher({T, kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(partial);
+  host::TensorMatcher({T, kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(partial);
   if (addend.has_value()) {
-    host::TensorMatcher({T, kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(addend.value());
+    host::TensorMatcher({T, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(addend.value());
   }
-  host::TensorMatcher({1, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(mlp_q);
+  host::TensorMatcher({1, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(mlp_q);
   host::TensorMatcher({T, kD})  //
       .with_dtype<fp32_t>()
       .with_device(device)
       .ensure_alignment(16)
       .verify(msg_mlp)
       .verify(mix_mlp);
-  host::TensorMatcher({1, T, 2 * kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(cat_1x);
+  host::TensorMatcher({1, T, 2 * kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(32)
+      .verify(cat_1x);
 
   tvm::ffi::Optional<tvm::ffi::TensorView> const blocks[3] = {b0, b1, b2};
   Ptr4 sp{};
   int32_t const n_stack = verify_stack_blocks(blocks, 3, T, device, sp);
-  CHECK_HOST(n_stack >= 1 && n_stack <= 3) << "pre_mlp_mix_s1: requires 1 <= n_stack <= 3, got " << n_stack;
+  CHECK_HOST(n_stack >= 1 && n_stack <= 3) << n_stack;
 
   int64_t const tokens = T.unwrap();
-  CHECK_HOST(tokens >= 0 && tokens <= 32) << "pre_mlp_mix_s1: requires 0 <= tokens <= 32, got " << tokens;
+  CHECK_HOST(tokens <= kMaxLoopTokens) << tokens;
   if (tokens == 0) return;
 
   bf16_t const* add_p = addend.has_value() ? static_cast<bf16_t const*>(addend.value().data_ptr()) : nullptr;
@@ -1156,7 +1191,7 @@ inline void pre_mlp_mix_s1(
             static_cast<float*>(mix_mlp.data_ptr()),
             static_cast<bf16_t*>(cat_1x.data_ptr()),
             static_cast<int32_t>(tokens),
-            static_cast<float>(eps));
+            eps);
   };
   if (add_p == nullptr) {
     if (n_stack == 1)
@@ -1200,7 +1235,7 @@ inline void ctrl_bottleneck_rmsnorm(
     tvm::ffi::TensorView h_buf,
     tvm::ffi::TensorView fg_buf,
     tvm::ffi::TensorView out_bf16,
-    double eps) {
+    float eps) {
   auto S = host::SymbolicSize{"streams"};
   auto M = host::SymbolicSize{"tokens"};
   auto in_S = host::SymbolicSize{"in_streams"};
@@ -1208,93 +1243,94 @@ inline void ctrl_bottleneck_rmsnorm(
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
 
-  host::TensorMatcher({S, M, 2 * kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(cat);
-  host::TensorMatcher({S, kRank, 2 * kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(down);
+  host::TensorMatcher({S, M, 2 * kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(32)
+      .verify(cat);
+  host::TensorMatcher({S, kRank, 2 * kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(32)
+      .verify(down);
   host::TensorMatcher({S, kD, kRank})  //
       .with_dtype<bf16_t>()
       .with_device(device)
       .ensure_alignment(32)
       .verify(gain)
       .verify(forget);
-  host::TensorMatcher({in_S, M, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(in_f32);
-  host::TensorMatcher({S, M, kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(msg_f32);
-  host::TensorMatcher({norm_S, kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(norm_w);
-  host::TensorMatcher({S, M, kRank}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(h_buf);
-  host::TensorMatcher({S, M, 2 * kD}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(fg_buf);
-  host::TensorMatcher({S, M, kD}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out_bf16);
+  host::TensorMatcher({in_S, M, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(in_f32);
+  host::TensorMatcher({S, M, kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(msg_f32);
+  host::TensorMatcher({norm_S, kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(norm_w);
+  host::TensorMatcher({S, M, kRank})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(32)
+      .verify(h_buf);
+  host::TensorMatcher({S, M, 2 * kD})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(fg_buf);
+  host::TensorMatcher({S, M, kD})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(out_bf16);
 
   int64_t const streams = S.unwrap();
   int64_t const tokens = M.unwrap();
   int64_t const in_streams = in_S.unwrap();
   int64_t const norm_streams = norm_S.unwrap();
-  CHECK_HOST(streams == 1 || streams == 3) << "ctrl_bottleneck_rmsnorm: requires S in {1, 3}, got " << streams;
-  CHECK_HOST(tokens >= 0 && tokens <= 32) << "ctrl_bottleneck_rmsnorm: requires 0 <= M <= 32, got " << tokens;
-  CHECK_HOST(in_streams == 1 || in_streams == streams) << "ctrl_bottleneck_rmsnorm: in_f32 stream mismatch";
-  CHECK_HOST(norm_streams == 1 || norm_streams == streams) << "ctrl_bottleneck_rmsnorm: norm_w stream mismatch";
+  CHECK_HOST(streams == 1 || streams == 3) << streams;
+  CHECK_HOST(tokens <= kMaxLoopTokens) << tokens;
+  CHECK_HOST(in_streams == 1 || in_streams == streams) << in_streams << ' ' << streams;
+  CHECK_HOST(norm_streams == 1 || norm_streams == streams) << norm_streams << ' ' << streams;
   if (tokens == 0) return;
 
   int64_t const in_stride = (in_streams == 1) ? 0 : (tokens * kD);
   int64_t const norm_stride = (norm_streams == 1) ? 0 : kD;
   auto const dev = device.unwrap();
-  auto const s_u32 = static_cast<uint32_t>(streams);
-  auto const m_i32 = static_cast<int32_t>(tokens);
 
+  auto launch_gemms = [&](auto down_fn, auto up_fn) {
+    host::LaunchKernel(dim3(kRank / 4, static_cast<uint32_t>(streams), 1), kBlock, dev)
+        .enable_pdl(true)(
+            down_fn,
+            static_cast<bf16_t const*>(cat.data_ptr()),
+            static_cast<bf16_t const*>(down.data_ptr()),
+            static_cast<bf16_t*>(h_buf.data_ptr()),
+            static_cast<int32_t>(tokens),
+            kRank,
+            2 * kD);
+    host::LaunchKernel(dim3(kD / 64, 2, static_cast<uint32_t>(streams)), kBlock, dev)
+        .enable_pdl(true)(
+            up_fn,
+            static_cast<bf16_t const*>(h_buf.data_ptr()),
+            static_cast<bf16_t const*>(forget.data_ptr()),
+            static_cast<bf16_t const*>(gain.data_ptr()),
+            static_cast<float*>(fg_buf.data_ptr()),
+            static_cast<int32_t>(tokens));
+  };
   if (tokens <= 8) {
-    host::LaunchKernel(dim3(kRank / 4, s_u32, 1), 256, dev)
-        .enable_pdl(true)(
-            ctrl_down_v8_kernel<1, true>,
-            static_cast<bf16_t const*>(cat.data_ptr()),
-            static_cast<bf16_t const*>(down.data_ptr()),
-            static_cast<bf16_t*>(h_buf.data_ptr()),
-            m_i32,
-            kRank,
-            2 * kD);
-    host::LaunchKernel(dim3(kD / 64, 2, s_u32), 256, dev)
-        .enable_pdl(true)(
-            ctrl_up_k64_kernel<1, true>,
-            static_cast<bf16_t const*>(h_buf.data_ptr()),
-            static_cast<bf16_t const*>(forget.data_ptr()),
-            static_cast<bf16_t const*>(gain.data_ptr()),
-            static_cast<float*>(fg_buf.data_ptr()),
-            m_i32);
+    launch_gemms(ctrl_down_v8_kernel<1, true>, ctrl_up_k64_kernel<1, true>);
   } else if (tokens <= 16) {
-    host::LaunchKernel(dim3(kRank / 4, s_u32, 1), 256, dev)
-        .enable_pdl(true)(
-            ctrl_down_v8_kernel<1, false>,
-            static_cast<bf16_t const*>(cat.data_ptr()),
-            static_cast<bf16_t const*>(down.data_ptr()),
-            static_cast<bf16_t*>(h_buf.data_ptr()),
-            m_i32,
-            kRank,
-            2 * kD);
-    host::LaunchKernel(dim3(kD / 64, 2, s_u32), 256, dev)
-        .enable_pdl(true)(
-            ctrl_up_k64_kernel<1, false>,
-            static_cast<bf16_t const*>(h_buf.data_ptr()),
-            static_cast<bf16_t const*>(forget.data_ptr()),
-            static_cast<bf16_t const*>(gain.data_ptr()),
-            static_cast<float*>(fg_buf.data_ptr()),
-            m_i32);
+    launch_gemms(ctrl_down_v8_kernel<1, false>, ctrl_up_k64_kernel<1, false>);
   } else {
-    host::LaunchKernel(dim3(kRank / 4, s_u32, 1), 256, dev)
-        .enable_pdl(true)(
-            ctrl_down_v8_kernel<2, false>,
-            static_cast<bf16_t const*>(cat.data_ptr()),
-            static_cast<bf16_t const*>(down.data_ptr()),
-            static_cast<bf16_t*>(h_buf.data_ptr()),
-            m_i32,
-            kRank,
-            2 * kD);
-    host::LaunchKernel(dim3(kD / 64, 2, s_u32), 256, dev)
-        .enable_pdl(true)(
-            ctrl_up_k64_kernel<2, false>,
-            static_cast<bf16_t const*>(h_buf.data_ptr()),
-            static_cast<bf16_t const*>(forget.data_ptr()),
-            static_cast<bf16_t const*>(gain.data_ptr()),
-            static_cast<float*>(fg_buf.data_ptr()),
-            m_i32);
+    launch_gemms(ctrl_down_v8_kernel<2, false>, ctrl_up_k64_kernel<2, false>);
   }
-  host::LaunchKernel(dim3(static_cast<uint32_t>(tokens), s_u32, 1), 256, dev)
+  host::LaunchKernel(dim3(static_cast<uint32_t>(tokens), static_cast<uint32_t>(streams), 1), kBlock, dev)
       .enable_pdl(true)(
           ctrl_merge_rmsnorm_kernel,
           static_cast<float const*>(in_f32.data_ptr()),
@@ -1306,8 +1342,8 @@ inline void ctrl_bottleneck_rmsnorm(
           tokens * kD,
           tokens * kD,
           norm_stride,
-          m_i32,
-          static_cast<float>(eps));
+          static_cast<int32_t>(tokens),
+          eps);
 }
 
 }  // namespace sglang::inkling2_norm_ctrl_sm120

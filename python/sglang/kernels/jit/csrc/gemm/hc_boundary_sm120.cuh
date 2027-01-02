@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <tvm/ffi/optional.h>
+
 #include "hc_mix_sm120.cuh"
 
 namespace sglang::hc_boundary_sm120 {
@@ -417,12 +419,12 @@ inline void dispatch_boundary_tile(BoundaryOperands const& o) {
 
 template <int M, bool COMBINE, int EARLY>
 inline void launch_boundary(BoundaryOperands const& o) {
-  auto const down_fn = boundary_down_kernel<M, COMBINE, EARLY, true>;
+  constexpr auto down_fn = boundary_down_kernel<M, COMBINE, EARLY, true>;
   constexpr int shared = M * kWidth * static_cast<int>(sizeof(bf16));
   // One row (16 KiB) fits the default limit next to the static shared memory;
   // from 3 rows (48 KiB) the launch needs the opt-in.
   if constexpr (M > 1) {
-    host::RuntimeDeviceCheck(::cudaFuncSetAttribute(down_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+    host::runtime::set_max_dynamic_smem_per_device<down_fn>(o.device, shared);
   }
   int const blocks = kDownBlocks + (o.inject != nullptr ? kInjectBlocks : 0);
   host::LaunchKernel(blocks, kDownThreads, o.device, shared)
@@ -436,95 +438,78 @@ inline void launch_boundary(BoundaryOperands const& o) {
           , static_cast<bf16 const*>(o.t), o.up, static_cast<bf16 const*>(o.normed), o.out);
 }
 
-#ifndef HCB_EARLY_HIGH
-#define HCB_EARLY_HIGH 2
-#endif
-// Weight chunks loaded before the producer wait; more rows leave fewer registers.
-template <bool COMBINE>
-inline void dispatch_boundary(int m, BoundaryOperands const& o) {
-  switch (m) {
-    case 1:
-      return launch_boundary<1, COMBINE, kDownChunks>(o);
-    case 2:
-      return launch_boundary<2, COMBINE, kDownChunks / 2>(o);
-    case 3:
-      return launch_boundary<3, COMBINE, HCB_EARLY_HIGH>(o);
-    default:
-      return launch_boundary<4, COMBINE, HCB_EARLY_HIGH>(o);
-  }
-}
-
 }  // namespace
 
 // x: [M, 8192] hyper input, or with combine the previous residual R.
-// y: [M, 2048] previous block output and gate_in: [M, 4] previous gate dots
-// (combine only; pass combine = 0 and any tensors otherwise).
-// inject: [4, 8192] this stage's inject weight, or has_inject = 0 to skip.
+// y: [M, 2048] previous block output, gate_in: [M, 4] previous gate dots, and
+// x_out: [M, 8192] combined residual (provide all three together, or all None).
+// inject: [4, 8192] this stage's inject weight and gate_out: [M, 4] fp32
+// (provide both together, or both None).
 inline void hc_boundary(
     tvm::ffi::TensorView x,
-    tvm::ffi::TensorView y,
-    tvm::ffi::TensorView gate_in,
-    tvm::ffi::TensorView x_out,
+    tvm::ffi::Optional<tvm::ffi::TensorView> y,
+    tvm::ffi::Optional<tvm::ffi::TensorView> gate_in,
+    tvm::ffi::Optional<tvm::ffi::TensorView> x_out,
     tvm::ffi::TensorView norm_w,
     tvm::ffi::TensorView down,
     tvm::ffi::TensorView up,
-    tvm::ffi::TensorView inject,
+    tvm::ffi::Optional<tvm::ffi::TensorView> inject,
     tvm::ffi::TensorView normed,
     tvm::ffi::TensorView t,
-    tvm::ffi::TensorView gate_out,
+    tvm::ffi::Optional<tvm::ffi::TensorView> gate_out,
     tvm::ffi::TensorView out,
-    double eps,
-    int64_t combine,
-    int64_t has_inject) {
+    float eps) {
   using host::TensorMatcher;
+  const auto has_combine = y.has_value() || gate_in.has_value() || x_out.has_value();
+  CHECK_HOST(!has_combine || (y.has_value() && gate_in.has_value() && x_out.has_value()));
+  const auto has_inject = inject.has_value() || gate_out.has_value();
+  CHECK_HOST(!has_inject || (inject.has_value() && gate_out.has_value()));
+
   host::SymbolicSize rows{"rows"};
   host::SymbolicDevice device;
   device.set_options<kDLCUDA>();
-  TensorMatcher({rows, kWidth})
-      .with_dtype<bf16>()
-      .with_device(device)
-      .ensure_alignment(32)
-      .verify(x)
-      .verify(normed)
-      .verify(x_out);
-  int const m = static_cast<int>(rows.unwrap());
-  host::RuntimeCheck(m >= 1 && m <= kMaxRows, "hc_boundary_sm120: unsupported row count");
+  TensorMatcher({rows, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(x).verify(normed);
   TensorMatcher({kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(norm_w);
   TensorMatcher({kRank, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(down);
   TensorMatcher({kWidth, kRank}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(up);
   TensorMatcher({rows, kRank}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(t);
   TensorMatcher({rows, kHidden}).with_dtype<bf16>().with_device(device).verify(out);
-  if (combine) {
-    TensorMatcher({rows, kHidden}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(y);
-    TensorMatcher({rows, kInject}).with_dtype<float>().with_device(device).verify(gate_in);
+  if (has_combine) {
+    TensorMatcher({rows, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(x_out.value());
+    TensorMatcher({rows, kHidden}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(y.value());
+    TensorMatcher({rows, kInject}).with_dtype<float>().with_device(device).verify(gate_in.value());
   }
   if (has_inject) {
-    TensorMatcher({kInject, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(inject);
-    TensorMatcher({rows, kInject}).with_dtype<float>().with_device(device).verify(gate_out);
+    TensorMatcher({kInject, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(inject.value());
+    TensorMatcher({rows, kInject}).with_dtype<float>().with_device(device).verify(gate_out.value());
   }
+
+  const auto m = rows.unwrap();
+  CHECK_HOST(m >= 1 && m <= kMaxRows) << m;
+
   BoundaryOperands const o{
       static_cast<bf16 const*>(x.data_ptr()),
-      combine ? static_cast<bf16 const*>(y.data_ptr()) : nullptr,
-      combine ? static_cast<float const*>(gate_in.data_ptr()) : nullptr,
-      static_cast<bf16*>(x_out.data_ptr()),
+      has_combine ? static_cast<bf16 const*>(y.value().data_ptr()) : nullptr,
+      has_combine ? static_cast<float const*>(gate_in.value().data_ptr()) : nullptr,
+      has_combine ? static_cast<bf16*>(x_out.value().data_ptr()) : nullptr,
       static_cast<bf16 const*>(norm_w.data_ptr()),
       static_cast<bf16 const*>(down.data_ptr()),
       static_cast<bf16 const*>(up.data_ptr()),
-      has_inject ? static_cast<bf16 const*>(inject.data_ptr()) : nullptr,
+      has_inject ? static_cast<bf16 const*>(inject.value().data_ptr()) : nullptr,
       static_cast<bf16*>(normed.data_ptr()),
       static_cast<bf16*>(t.data_ptr()),
-      has_inject ? static_cast<float*>(gate_out.data_ptr()) : nullptr,
+      has_inject ? static_cast<float*>(gate_out.value().data_ptr()) : nullptr,
       static_cast<bf16*>(out.data_ptr()),
-      static_cast<float>(eps),
-      m,
-      x.device(),
+      eps,
+      static_cast<int>(m),
+      device.unwrap(),
   };
   if (m >= kTileMinRows) {
-    combine ? dispatch_boundary_tile<true>(o) : dispatch_boundary_tile<false>(o);
-  } else if (combine) {
-    dispatch_boundary<true>(m, o);
+    has_combine ? dispatch_boundary_tile<true>(o) : dispatch_boundary_tile<false>(o);
+  } else if (has_combine) {
+    launch_boundary<1, true, kDownChunks>(o);
   } else {
-    dispatch_boundary<false>(m, o);
+    launch_boundary<1, false, kDownChunks>(o);
   }
 }
 
@@ -538,7 +523,10 @@ hc_boundary_apply(tvm::ffi::TensorView y, tvm::ffi::TensorView r, tvm::ffi::Tens
   TensorMatcher({rows, kWidth}).with_dtype<bf16>().with_device(device).ensure_alignment(16).verify(r).verify(out);
   TensorMatcher({rows, kHidden}).with_dtype<bf16>().with_device(device).ensure_alignment(16).verify(y);
   TensorMatcher({rows, kInject}).with_dtype<float>().with_device(device).verify(gate);
-  host::LaunchKernel(dim3(static_cast<unsigned>(rows.unwrap()), 8, 1), 128, device.unwrap())
+
+  const auto num_rows = rows.unwrap();
+  if (num_rows == 0) return;
+  host::LaunchKernel(dim3(static_cast<unsigned>(num_rows), 8, 1), 128, device.unwrap())
       .enable_pdl(true)(
           boundary_apply_kernel<true>,
           static_cast<bf16 const*>(y.data_ptr()),
