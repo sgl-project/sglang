@@ -15,6 +15,18 @@ def causal_conv1d_fwd(
     silu_activation: bool,
     pad_slot_id: int,
 ):
+    # Reject before launch: cache_indices selects the conv-state row each
+    # request reads/writes, and the kernel indexes it unchecked. Negative
+    # ids are the documented padding sentinel (skipped by the kernel), but
+    # an id past the pool writes into adjacent memory (#64150).
+    if conv_states is not None and cache_indices is not None:
+        num_slots = conv_states.shape[0]
+        if cache_indices.numel() and (cache_indices >= num_slots).any().item():
+            raise ValueError(
+                f"cache_indices must be within [-1, {num_slots}) for "
+                f"conv_states with {num_slots} slots, got "
+                f"max={cache_indices.max().item()}"
+            )
     torch.ops.sgl_kernel.causal_conv1d_fwd(
         x,
         weight,
@@ -38,6 +50,18 @@ def causal_conv1d_update(
     conv_state_indices: Optional[torch.Tensor],
     pad_slot_id: int,
 ):
+    # Reject before launch: conv_state_indices selects the conv-state row to
+    # update, and the kernel indexes it unchecked. Negative ids mark slots
+    # with no state write (skipped by the kernel), but an id past the pool
+    # writes into adjacent memory (#64150).
+    if conv_state is not None and conv_state_indices is not None:
+        num_slots = conv_state.shape[0]
+        if conv_state_indices.numel() and (conv_state_indices >= num_slots).any().item():
+            raise ValueError(
+                f"conv_state_indices must be within [-1, {num_slots}) for "
+                f"conv_state with {num_slots} slots, got "
+                f"max={conv_state_indices.max().item()}"
+            )
     torch.ops.sgl_kernel.causal_conv1d_update(
         x,
         conv_state,
