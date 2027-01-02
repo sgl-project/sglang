@@ -177,6 +177,16 @@ class TestEndToEnd(_IsolatedRegistry):
             resolution_result(baseline, "cuda_graph_config"),
         )
 
+    def test_an_override_replaces_validate_prefill_max_requests(self):
+        @register_resolution_hook("validate_prefill_max_requests")
+        def _skip_builtin(server_args, previous):
+            server_args._test_plugin_ran = True
+
+        # This step runs before the dummy-model return, so `dummy` reaches it.
+        sa = ServerArgs(model_path="dummy", prefill_max_requests=0)
+        sa.resolve_once()  # the built-in step would reject the zero limit
+        self.assertTrue(getattr(sa, "_test_plugin_ran", False))
+
 
 if __name__ == "__main__":
     unittest.main()
