@@ -115,6 +115,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         )
 
     def clear(self):
+        self._preserve_backup_events_on_clear()
         # Logical pages l ∈ [0, shard_size) are reserved — physical page 0 of
         # every rank (loc ∈ [0, shard_size * ps) is the padded/trash range).
         # Class r's free list holds the allocatable logical pages with
@@ -183,12 +184,15 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         return max(range(self.shard_size), key=lambda r: (counts[r], -r))
 
     def merge_and_sort_free(self):
+        self._wait_armed_backup_fences()
         for r in range(self.shard_size):
             if self.class_staged_pages[r]:
                 merged = torch.cat(
                     (self.class_free_pages[r], *self.class_staged_pages[r])
                 )
-                self.class_free_pages[r], _ = torch.sort(merged)
+                self.class_free_pages[r] = (
+                    torch.sort(merged)[0] if self.need_sort else merged
+                )
                 self.class_staged_pages[r] = []
                 self.class_num_staged_pages[r] = 0
 
@@ -300,7 +304,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             total - remaining
             for total, remaining in zip(self.class_free_page_counts(), sim_counts)
         ]
-        if self.need_sort and any(
+        if (self.need_sort or any(self.class_num_staged_pages)) and any(
             needs[c] > len(self.class_free_pages[c]) for c in range(shard_size)
         ):
             self.merge_and_sort_free()
@@ -504,10 +508,12 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
                 .tolist()
             )
             grouped = torch.split(pages[torch.argsort(owners, stable=True)], counts)
+        backup_in_flight = self._note_backup_reuse_on_free()
+        stage = self.need_sort or backup_in_flight
         for r, freed in enumerate(grouped):
             if counts[r] == 0:
                 continue
-            if self.need_sort:
+            if stage:
                 # Stage the split view; merge_and_sort_free concatenates.
                 self.class_staged_pages[r].append(freed)
                 self.class_num_staged_pages[r] += counts[r]

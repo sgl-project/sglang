@@ -210,6 +210,23 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
             buffer_indices[buffer_indices >= self.hisparse_page_size]
         )
 
+    def record_backup_event(
+        self,
+        event,
+        write_fence_stream=None,
+        forward_on_fence_stream: bool = False,
+    ) -> None:
+        self.logical_attn_allocator.record_backup_event(
+            event, write_fence_stream, forward_on_fence_stream
+        )
+        self.hisparse_attn_allocator.record_backup_event(
+            event, write_fence_stream, forward_on_fence_stream
+        )
+
+    def clear_backup_event(self, event) -> None:
+        self.logical_attn_allocator.clear_backup_event(event)
+        self.hisparse_attn_allocator.clear_backup_event(event)
+
     def clear(self):
         self.logical_attn_allocator.clear()
         self.hisparse_attn_allocator.clear()
