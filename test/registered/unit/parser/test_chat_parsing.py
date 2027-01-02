@@ -1136,6 +1136,13 @@ class ToolArgCoercionTest(unittest.TestCase):
         # Non-boolean text stays a string rather than silently becoming False.
         self.assertEqual(_coerce("maybe", ("boolean",)), "maybe")
 
+    def test_coerce_integer_keeps_large_whole_number_decimals(self):
+        """Integer schemas keep whole-number decimals above 2**53 exact."""
+        self.assertEqual(_coerce("9007199254740993.0", ("integer",)), 9007199254740993)
+        self.assertEqual(_coerce("3.0", ("integer",)), 3)
+        self.assertEqual(_coerce("3.5", ("integer",)), "3.5")
+        self.assertEqual(_coerce("nan", ("integer",)), "nan")
+
 
 
 
