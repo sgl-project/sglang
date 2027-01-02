@@ -153,6 +153,11 @@ class Magi2BaseArchConfig(DiTArchConfig):
     )
 
     @property
+    def attention_head_dim(self) -> int:
+        # Projected attention head dim (128), distinct from hidden_size // num_attention_heads (96).
+        return self.head_dim
+
+    @property
     def rope_bands(self) -> int:
         # The four axes use hidden / Q heads (96), not the projected head dim (128).
         return self.hidden_size // self.num_attention_heads // 8

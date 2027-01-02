@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in CUDA Sol attention for MAGI-2 with learned sinks and protected blocks."""
+"""Opt-in Sol attention for MAGI-2 with learned sinks and protected blocks."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
 from sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn import (
     _parse_layer_ranges,
     _resolve_kv_splits,
+    parse_sol_block_tile,
+    resolve_rocm_sol_recipe,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
@@ -36,19 +38,23 @@ _SOL_PARAMS_CACHE: frozenset[str] | None = None
 _LOGGED_FALLBACKS: set[str] = set()
 
 
+def _default_dense_backend_name() -> str:
+    return "aiter" if current_platform.is_rocm() else "fa"
+
+
 class Magi2SolRuntimeStats(msgspec.Struct):
-    """Observable per-transformer counters for MAGI-2 CUDA Sol-Attn dispatch."""
+    """Observable per-transformer counters for MAGI-2 Sol-Attn dispatch."""
 
     sparse_calls: int = 0
     dense_calls: int = 0
     fallback_reasons: dict[str, int] = msgspec.field(default_factory=dict)
-    last_backend: str = "fa"
+    last_backend: str = msgspec.field(default_factory=_default_dense_backend_name)
 
     def reset(self) -> None:
         self.sparse_calls = 0
         self.dense_calls = 0
         self.fallback_reasons.clear()
-        self.last_backend = "fa"
+        self.last_backend = _default_dense_backend_name()
 
     def record_sparse(self, backend_name: str) -> None:
         self.sparse_calls += 1
@@ -57,7 +63,7 @@ class Magi2SolRuntimeStats(msgspec.Struct):
     def record_dense(self, reason: str) -> None:
         self.dense_calls += 1
         self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
-        self.last_backend = "fa"
+        self.last_backend = _default_dense_backend_name()
 
     def as_dict(self) -> dict:
         return {
@@ -68,10 +74,7 @@ class Magi2SolRuntimeStats(msgspec.Struct):
         }
 
 
-def is_magi2_cuda_sol_selected(server_args=None) -> bool:
-    """Return True iff ``sol_attn`` is explicitly selected for MAGI-2 on CUDA."""
-    if current_platform.is_rocm():
-        return False
+def _is_magi2_sol_backend_selected(server_args=None) -> bool:
     if server_args is None:
         try:
             server_args = get_global_server_args()
@@ -82,6 +85,20 @@ def is_magi2_cuda_sol_selected(server_args=None) -> bool:
         return str(comp["transformer"]).strip().lower() == "sol_attn"
     backend = server_args.attention_backend
     return backend is not None and str(backend).strip().lower() == "sol_attn"
+
+
+def is_magi2_cuda_sol_selected(server_args=None) -> bool:
+    """Return True iff ``sol_attn`` is explicitly selected for MAGI-2 on CUDA."""
+    if current_platform.is_rocm():
+        return False
+    return _is_magi2_sol_backend_selected(server_args)
+
+
+def is_magi2_rocm_sol_selected(server_args=None) -> bool:
+    """Return True iff ``sol_attn`` is explicitly selected for MAGI-2 on ROCm."""
+    if not current_platform.is_rocm():
+        return False
+    return _is_magi2_sol_backend_selected(server_args)
 
 
 def get_magi2_sol_config(server_args=None) -> dict:
@@ -100,6 +117,8 @@ def get_magi2_sol_config(server_args=None) -> dict:
     return {
         "version": version,
         "beta": float(cfg.get("beta", 1.35)),
+        "recipe": str(cfg.get("recipe", "auto")).strip().lower(),
+        "block_tile": parse_sol_block_tile(cfg.get("block_tile")),
         "tau": tau,
         "thresh_type": str(cfg.get("thresh_type", "diag")),
         "dense_steps": int(cfg.get("dense_steps", 2)),
@@ -112,6 +131,57 @@ def get_magi2_sol_config(server_args=None) -> dict:
         "min_seq_len": int(cfg.get("min_seq_len", 65536)),
         "gqa_head_chunk": cfg.get("gqa_head_chunk", "auto"),
     }
+
+
+def resolve_magi2_rocm_sol_plan(
+    *,
+    layer_idx: int,
+    valid: int,
+    has_video_ref: bool = False,
+    stats: Magi2SolRuntimeStats | None = None,
+    server_args=None,
+) -> tuple[str, float, tuple[int, int] | None, dict] | None:
+    """Resolve ROCm ``--attention-backend sol_attn`` execution parameters for MAGI-2.
+
+    Returns ``(recipe, beta, block_tile, cfg)`` when sparse attention should run
+    for this step/layer/sequence, or ``None`` to fall back to dense AITER MHA v4.
+    """
+    if not is_magi2_rocm_sol_selected(server_args):
+        return None
+
+    def _fallback(reason: str, detail: str | None = None) -> None:
+        if stats is not None:
+            stats.record_dense(reason)
+        if detail:
+            _log_fallback_once(reason, detail)
+        return None
+
+    if not request_allows("high"):
+        return _fallback("quality_not_high")
+
+    cfg = get_magi2_sol_config(server_args)
+    fc = get_forward_context_or_none()
+    step = int(fc.current_timestep or 0) if fc is not None else 0
+    fb = fc.forward_batch if fc is not None else None
+    fb_extra = fb.extra if fb is not None else None
+    if not has_video_ref and isinstance(fb_extra, dict):
+        has_video_ref = bool(fb_extra.get("_magi2_has_video_ref", False))
+
+    if step < cfg["dense_steps"]:
+        return _fallback("dense_step")
+    if layer_idx in cfg["dense_layers"]:
+        return _fallback("dense_layer")
+    if valid < cfg["min_seq_len"]:
+        return _fallback(
+            "short_seq", f"valid={valid} < min_seq_len={cfg['min_seq_len']}"
+        )
+    if has_video_ref and cfg["fallback_on_video_ref"]:
+        return _fallback(
+            "video_ref_fallback",
+            "video reference present; keeping dense attention",
+        )
+    recipe = resolve_rocm_sol_recipe(cfg["recipe"], cfg["version"])
+    return recipe, cfg["beta"], cfg["block_tile"], cfg
 
 
 def resolve_step_tau(tau: float | tuple[float, ...], step: int) -> float:
@@ -205,7 +275,7 @@ def build_magi2_sol_exact_block_mask(
 def _log_fallback_once(reason: str, detail: str) -> None:
     if reason not in _LOGGED_FALLBACKS:
         _LOGGED_FALLBACKS.add(reason)
-        logger.warning("MAGI-2 CUDA Sol-Attn fallback (%s): %s", reason, detail)
+        logger.warning("MAGI-2 Sol-Attn fallback (%s): %s", reason, detail)
 
 
 def _sol2_video(q, k, v, beta, chunk_spec="auto"):

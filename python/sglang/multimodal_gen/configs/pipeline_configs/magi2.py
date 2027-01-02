@@ -360,16 +360,30 @@ class Magi2BasePipelineConfig(PipelineConfig):
                     }
         else:
             Magi2PipelineConfig._stream_text_encoder_by_default(server_args)
+        from sglang.srt.utils import is_gfx95_supported
+
         allowed_backends = (
             (None, "fa", "ascend_sparse_attn")
             if current_platform.is_npu()
             else (None, "fa", "aiter", "sol_attn")
         )
-        if server_args.attention_backend not in allowed_backends or (
-            server_args.attention_backend == "sol_attn" and current_platform.is_rocm()
+        transformer_backend = (server_args.component_attention_backends or {}).get(
+            "transformer"
+        )
+        effective_backend = (
+            transformer_backend
+            if transformer_backend is not None
+            else server_args.attention_backend
+        )
+        if effective_backend not in allowed_backends or (
+            effective_backend == "sol_attn"
+            and current_platform.is_rocm()
+            and not is_gfx95_supported()
         ):
             raise ValueError(
-                "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
+                "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn "
+                "(CUDA or ROCm gfx950), AITer (ROCm) or ascend_sparse_attn "
+                "(Ascend) with sink support"
             )
         if server_args.enable_cfg_parallel or server_args.dp_size != 1:
             raise ValueError("MAGI-2 requires DP=1 and no CFG parallelism")

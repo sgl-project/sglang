@@ -27,6 +27,50 @@ logger = init_logger(__name__)
 
 _SOL_ATTN_HEAD_DIM = 128
 _DENSE_BACKENDS = {"fa", "sage_attn"}
+_ROCM_DENSE_BACKENDS = _DENSE_BACKENDS | {"aiter"}
+_ROCM_SOL_RECIPES = frozenset(
+    {"bf16", "bf16fp8", "i8fp8", "fp8", "mxfp8", "mxfp6", "mxfp6_all", "f6f4", "mxfp4"}
+)
+
+
+def parse_sol_block_tile(spec) -> tuple[int, int] | None:
+    """Parse an optional Sol-Attn ``(BLOCK_M, BLOCK_N)`` tile specification."""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        token = spec.strip().lower()
+        if not token or token == "auto":
+            return None
+        parts = token.replace(",", "x").split("x")
+        if len(parts) != 2:
+            raise ValueError(
+                f"Unsupported sol_attn block_tile={spec!r}; expected 'MxN' or [M, N]"
+            )
+        tile = (int(parts[0]), int(parts[1]))
+    elif isinstance(spec, (tuple, list)) and len(spec) == 2:
+        tile = (int(spec[0]), int(spec[1]))
+    else:
+        raise ValueError(
+            f"Unsupported sol_attn block_tile={spec!r}; expected 'MxN' or [M, N]"
+        )
+    if tile[0] <= 0 or tile[1] <= 0:
+        raise ValueError(f"sol_attn block_tile entries must be positive, got {tile}")
+    return tile
+
+
+def resolve_rocm_sol_recipe(recipe: str | None, version: int = 2) -> str:
+    """Resolve ROCm gfx950 AITER Sol-Attn recipe for ``sol_attn`` version 1 or 2."""
+    token = "auto" if recipe is None else str(recipe).strip().lower()
+    if token in ("", "auto"):
+        # CDNA4 gfx950 runs FP6xFP4 at the same MFMA rate as FP4xFP4 while
+        # preserving MXFP6 Q/K score fidelity for online-softmax merging.
+        return "f6f4" if version == 2 else "mxfp8"
+    if token not in _ROCM_SOL_RECIPES:
+        raise ValueError(
+            f"Unsupported ROCm sol_attn recipe={recipe!r}; expected 'auto' or one of "
+            f"{sorted(_ROCM_SOL_RECIPES)}"
+        )
+    return token
 
 
 def _parse_layer_ranges(spec: str | int | None) -> frozenset[int]:
@@ -70,13 +114,23 @@ def _get_sol_attn_runtime_config() -> dict:
     )
     if dense_backend in {"sage", "sageattention"}:
         dense_backend = "sage_attn"
-    if dense_backend not in _DENSE_BACKENDS:
+    allowed_dense = (
+        _ROCM_DENSE_BACKENDS if current_platform.is_rocm() else _DENSE_BACKENDS
+    )
+    if dense_backend not in allowed_dense:
         raise ValueError(
             f"Unsupported sol_attn dense_backend={dense_backend!r}; "
-            f"expected one of {sorted(_DENSE_BACKENDS)}"
+            f"expected one of {sorted(allowed_dense)}"
         )
     sink_start = cfg.get("sink_start", 0)
+    version = int(cfg.get("version", 1))
+    if version not in (1, 2):
+        raise ValueError(f"Unsupported sol_attn version={version!r}; expected 1 or 2")
     return {
+        "version": version,
+        "beta": float(cfg.get("beta", 1.35)),
+        "recipe": str(cfg.get("recipe", "auto")).strip().lower(),
+        "block_tile": parse_sol_block_tile(cfg.get("block_tile")),
         "tau": float(cfg.get("tau", 1.0)),
         "thresh_type": str(cfg.get("thresh_type", "diag")),
         "kv_splits": cfg.get("kv_splits", "auto"),
@@ -123,16 +177,256 @@ class SolAttnImpl(AttentionImpl):
         prefix: str = "",
         **extra_impl_args,
     ) -> None:
-        del num_heads, num_kv_heads, extra_impl_args
+        self.packed_trailing_padding = bool(
+            extra_impl_args.get("packed_trailing_padding", False)
+        )
         if head_size != _SOL_ATTN_HEAD_DIM:
             raise ValueError(
                 f"Sol-Attn requires head_size={_SOL_ATTN_HEAD_DIM}, got {head_size}"
             )
+        self.num_heads = num_heads
+        self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.prefix = prefix
         self.layer_idx = self._parse_layer_idx(prefix)
         self._sol_params: frozenset[str] | None = None
+        self._rocm_dense_impl = None
+
+    def _get_rocm_dense_impl(self):
+        if self._rocm_dense_impl is None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+                AITerImpl,
+            )
+
+            self._rocm_dense_impl = AITerImpl(
+                num_heads=self.num_heads,
+                head_size=_SOL_ATTN_HEAD_DIM,
+                causal=self.causal,
+                softmax_scale=self.softmax_scale,
+                num_kv_heads=self.num_kv_heads,
+                prefix=self.prefix,
+                packed_trailing_padding=self.packed_trailing_padding,
+            )
+        return self._rocm_dense_impl
+
+    def _dense_rocm_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+    ) -> torch.Tensor:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+            _MHA_V4_MAX_TENSOR_BYTES,
+            _mha_v4_tensor_byte_span,
+        )
+
+        # Compact packed/strided views whose span exceeds AITER's 32-bit byte
+        # offset range before dispatching into AITerImpl's batch MHA v4 path.
+        if _mha_v4_tensor_byte_span(query) > _MHA_V4_MAX_TENSOR_BYTES:
+            query = query.contiguous()
+        if _mha_v4_tensor_byte_span(key) > _MHA_V4_MAX_TENSOR_BYTES:
+            key = key.contiguous()
+        if _mha_v4_tensor_byte_span(value) > _MHA_V4_MAX_TENSOR_BYTES:
+            value = value.contiguous()
+        return self._get_rocm_dense_impl().forward_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
+
+    def _run_sol_attn_rocm_bshd(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.causal or query.dtype != torch.bfloat16:
+            return self._get_rocm_dense_impl().forward(query, key, value, None)
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+            mha_v4_sol_attend,
+        )
+
+        cfg = _get_sol_attn_runtime_config()
+        recipe = resolve_rocm_sol_recipe(cfg["recipe"], cfg["version"])
+        q = query if query.stride(-1) == 1 else query.contiguous()
+        k = key if key.stride(-1) == 1 else key.contiguous()
+        v = value if value.stride(-1) == 1 else value.contiguous()
+        res = mha_v4_sol_attend(
+            q,
+            k,
+            v,
+            self.softmax_scale,
+            fmt=recipe,
+            beta=cfg["beta"],
+            block_tile=cfg["block_tile"],
+        )
+        if res is None:
+            logger.warning_once(
+                "ROCm Sol-Attn fell back to dense AITER (recipe=%s, seqlen=%d, "
+                "block_tile=%s)",
+                recipe,
+                key.shape[1],
+                cfg["block_tile"] or "auto",
+            )
+            return self._get_rocm_dense_impl().forward(query, key, value, None)
+        logger.info_once(
+            "ROCm Sol-Attn (AITER MHA v4) active: recipe=%s, beta=%s, block_tile=%s",
+            recipe,
+            cfg["beta"],
+            cfg["block_tile"] or "auto",
+        )
+        return res[0]
+
+    def _run_sol_attn2_rocm(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        used: int,
+        metadata: SolAttn2Metadata,
+    ) -> torch.Tensor | None:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+            _MHA_V4_MAX_TENSOR_BYTES,
+            _mha_v4_tensor_byte_span,
+            mha_v4_forward_with_lse,
+            mha_v4_gqa_lse_supported,
+            mha_v4_sol_attend,
+        )
+
+        cfg = _get_sol_attn_runtime_config()
+        recipe = resolve_rocm_sol_recipe(cfg["recipe"], version=2)
+        block_tile = cfg["block_tile"]
+        prefix = metadata.prefix_tokens
+        total = query.size(0)
+        q_live = query[:used].unsqueeze(0)
+        k_live = key[:used].unsqueeze(0)
+        v_live = value[:used].unsqueeze(0)
+        # Compact packed/strided views only when last-dim stride != 1 or the
+        # strided byte span would exceed AITER's 32-bit byte offset range.
+        if (
+            q_live.stride(-1) != 1
+            or _mha_v4_tensor_byte_span(q_live) > _MHA_V4_MAX_TENSOR_BYTES
+        ):
+            q_live = q_live.contiguous()
+        if (
+            k_live.stride(-1) != 1
+            or _mha_v4_tensor_byte_span(k_live) > _MHA_V4_MAX_TENSOR_BYTES
+        ):
+            k_live = k_live.contiguous()
+        if (
+            v_live.stride(-1) != 1
+            or _mha_v4_tensor_byte_span(v_live) > _MHA_V4_MAX_TENSOR_BYTES
+        ):
+            v_live = v_live.contiguous()
+
+        if prefix == 0:
+            res = mha_v4_sol_attend(
+                q_live,
+                k_live,
+                v_live,
+                self.softmax_scale,
+                fmt=recipe,
+                beta=metadata.beta,
+                block_tile=block_tile,
+            )
+            if res is None:
+                logger.warning_once(
+                    "MiniMax-H3 ROCm Sol-Attn fell back to dense AITER "
+                    "(recipe=%s, used=%d, block_tile=%s)",
+                    recipe,
+                    used,
+                    block_tile or "auto",
+                )
+                return None
+            logger.info_once(
+                "MiniMax-H3 ROCm Sol-Attn (AITER MHA v4) active: "
+                "recipe=%s, beta=%s, block_tile=%s",
+                recipe,
+                metadata.beta,
+                block_tile or "auto",
+            )
+            out_2d = res[0].squeeze(0)
+            if used == total:
+                return out_2d
+            out = query.new_empty(query.shape)
+            out[:used].copy_(out_2d)
+            out[used:].zero_()
+            return out
+
+        qv = q_live[:, prefix:]
+        kv = k_live[:, prefix:]
+        vv = v_live[:, prefix:]
+        k_prefix = k_live[:, :prefix]
+        v_prefix = v_live[:, :prefix]
+        q_prefix = q_live[:, :prefix]
+        if (
+            not mha_v4_gqa_lse_supported(qv, k_prefix, v_prefix, fmt="bf16")
+            or not mha_v4_gqa_lse_supported(q_prefix, k_live, v_live, fmt="bf16")
+            or _mha_v4_tensor_byte_span(k_live) > _MHA_V4_MAX_TENSOR_BYTES
+            or _mha_v4_tensor_byte_span(v_live) > _MHA_V4_MAX_TENSOR_BYTES
+            or _mha_v4_tensor_byte_span(qv) > _MHA_V4_MAX_TENSOR_BYTES
+        ):
+            return None
+        res = mha_v4_sol_attend(
+            qv,
+            kv,
+            vv,
+            self.softmax_scale,
+            fmt=recipe,
+            beta=metadata.beta,
+            block_tile=block_tile,
+        )
+        if res is None:
+            logger.warning_once(
+                "MiniMax-H3 ROCm Sol-Attn fell back to dense AITER "
+                "(recipe=%s, video_tokens=%d, block_tile=%s)",
+                recipe,
+                used - prefix,
+                block_tile or "auto",
+            )
+            return None
+
+        o_vv, lse_vv = res
+        # Keep text, reference, and audio prefix interactions in exact BF16
+        # and merge with the sparse video leg in FP32 via online softmax LSE.
+        o_vp, lse_vp = mha_v4_forward_with_lse(
+            qv,
+            k_prefix,
+            v_prefix,
+            self.softmax_scale,
+            fmt="bf16",
+        )
+        weight = (lse_vp - lse_vv).sigmoid().transpose(1, 2).unsqueeze(-1)
+        merged_v = torch.lerp(o_vv.float(), o_vp.float(), weight).to(o_vv.dtype)
+        o_p, _ = mha_v4_forward_with_lse(
+            q_prefix,
+            k_live,
+            v_live,
+            self.softmax_scale,
+            fmt="bf16",
+        )
+        logger.info_once(
+            "MiniMax-H3 ROCm Sol-Attn (AITER MHA v4) active: "
+            "recipe=%s, beta=%s, block_tile=%s, bf16_prefix=%d",
+            recipe,
+            metadata.beta,
+            block_tile or "auto",
+            prefix,
+        )
+        out = query.new_empty(query.shape)
+        out[:prefix].copy_(o_p.squeeze(0))
+        out[prefix:used].copy_(merged_v.squeeze(0))
+        if used < total:
+            out[used:].zero_()
+        return out
 
     @staticmethod
     def _parse_layer_idx(prefix: str) -> int | None:
@@ -260,6 +554,10 @@ class SolAttnImpl(AttentionImpl):
     ) -> torch.Tensor:
         del attn_metadata
         # ``query`` is NHD: [B, T, H, D]
+        if current_platform.is_rocm():
+            if self._should_use_dense():
+                return self._get_rocm_dense_impl().forward(query, key, value, None)
+            return self._run_sol_attn_rocm_bshd(query, key, value)
         if self._should_use_dense():
             if _get_sol_attn_runtime_config()["dense_backend"] == "sage_attn":
                 return self._dense_sage(query, key, value)
@@ -338,6 +636,67 @@ class SolAttnImpl(AttentionImpl):
         context = get_forward_context_or_none()
         metadata = context.attn_metadata if context is not None else None
         dense = self._should_use_dense()
+        if current_platform.is_rocm():
+            if isinstance(metadata, SolAttn2Metadata):
+                from sglang.multimodal_gen.runtime.platforms.aiter import (
+                    USE_AITER_GFX95,
+                )
+
+                if (
+                    "token_refiner" in self.prefix
+                    or cu_seqlens_host != metadata.bounds
+                    or metadata.bounds != (0, max_seqlen, query.size(0))
+                    or not 0 <= metadata.prefix_tokens < max_seqlen
+                    or not USE_AITER_GFX95
+                    or self.causal
+                    or query.dtype != torch.bfloat16
+                ):
+                    return self._dense_rocm_varlen(
+                        query,
+                        key,
+                        value,
+                        cu_seqlens=cu_seqlens,
+                        max_seqlen=max_seqlen,
+                        cu_seqlens_host=cu_seqlens_host,
+                    )
+                if not dense:
+                    out = self._run_sol_attn2_rocm(
+                        query, key, value, max_seqlen, metadata
+                    )
+                    if out is not None:
+                        return out
+                    return self._dense_rocm_varlen(
+                        query,
+                        key,
+                        value,
+                        cu_seqlens=cu_seqlens,
+                        max_seqlen=max_seqlen,
+                        cu_seqlens_host=cu_seqlens_host,
+                    )
+            if dense:
+                return self._dense_rocm_varlen(
+                    query,
+                    key,
+                    value,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                    cu_seqlens_host=cu_seqlens_host,
+                )
+            if cu_seqlens_host is not None and tuple(cu_seqlens_host) == (
+                0,
+                query.size(0),
+            ):
+                return self._run_sol_attn_rocm_bshd(
+                    query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
+                ).squeeze(0)
+            return self._dense_rocm_varlen(
+                query,
+                key,
+                value,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
+            )
         if isinstance(metadata, SolAttn2Metadata):
             # Keep unrelated packed sequences and the text refiner isolated.
             if (

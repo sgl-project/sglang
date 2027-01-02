@@ -29,7 +29,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.magi2_sol_attn import (
     Magi2SolRuntimeStats,
+    get_magi2_sol_config,
     is_magi2_cuda_sol_selected,
+    is_magi2_rocm_sol_selected,
+    resolve_magi2_rocm_sol_plan,
     try_magi2_cuda_sol_attend,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
@@ -134,6 +137,7 @@ _MAGI2_ATTN_SUPPORTED_FORMATS = frozenset(
         "mxfp6",
         "mxfp6_all",
         "f6f4",
+        "mxfp4",
     }
 )
 _MAGI2_ATTN_FALSE_TOKENS = frozenset({"", "0", "false", "off", "no", "none"})
@@ -1476,7 +1480,7 @@ class _Attention(nn.Module):
         self.sinks = nn.Parameter(torch.empty(h, dtype=torch.float32))
         self.impl = None
         # Optional explicit MHA v4 format override ("bf16", "mxfp8", "fp8",
-        # "bf16fp8", "i8fp8", "mxfp6", "mxfp6_all", "f6f4"); None reads
+        # "bf16fp8", "i8fp8", "mxfp6", "mxfp6_all", "f6f4", "mxfp4"); None reads
         # SGLANG_MAGI2_FP8_ATTN.
         self.attn_quant_format: str | None = None
         # Optional number of early denoising steps (current_timestep < N) to
@@ -1717,6 +1721,10 @@ class _Attention(nn.Module):
         return "bf16_v3" if fmt == "bf16_v3" else "bf16"
 
     def _resolved_sol_attn_beta(self) -> float | None:
+        # Explicit --attention-backend sol_attn owns ROCm Sol-Attn selection;
+        # ignore legacy SGLANG_MAGI2_SOL_ATTN_BETA when it is active.
+        if is_magi2_rocm_sol_selected():
+            return None
         if self.sol_attn_beta is False:
             return None
         if self.sol_attn_beta is None:
@@ -1745,7 +1753,7 @@ class _Attention(nn.Module):
             return None
         return self._resolved_sol_attn_beta()
 
-    def _attend_modality_split_mxfp8(
+    def _attend_modality_split_mha_v4(
         self,
         q_valid: torch.Tensor,
         k_valid: torch.Tensor,
@@ -1757,14 +1765,17 @@ class _Attention(nn.Module):
         *,
         sol_beta: float | None,
         kv_cache: dict | None,
+        fmt: str = "mxfp8",
+        dense_fmt: str | None = None,
+        block_tile: tuple[int, int] | None = None,
+        rocm_sol_version: int | None = None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         sol_force_mask_cache: dict | None = None,
     ) -> torch.Tensor:
-        """Run MXFP8 on outlier-free video-to-video (excluding contiguous
-        non-video ``[nv_start:nv_end]``; Sol-Attn when ``sol_beta`` is set and
-        supported, else dense) with cached PreparedKV across Ulysses head
-        groups, keeping all audio/text queries and KV in exact BF16 and fusing
-        ``k_mean`` LSE restoration + sink + pad."""
+        """Run quantized MHA v4 (dense or Sol-Attn) on outlier-free video-to-video
+        (excluding contiguous non-video ``[nv_start:nv_end]``) with cached
+        PreparedKV across Ulysses head groups, keeping all audio/text queries and
+        KV in exact BF16 and fusing ``k_mean`` LSE restoration + sink + pad."""
         from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
             mha_v4_forward_with_lse,
             mha_v4_forward_with_prepared_kv,
@@ -1818,15 +1829,18 @@ class _Attention(nn.Module):
         k_mean: torch.Tensor | None = None
 
         if sol_beta is not None and mha_v4_sol_gqa_lse_supported(
-            qv_vid, kv_vid, vv_vid, fmt="mxfp8"
+            qv_vid, kv_vid, vv_vid, fmt=fmt, block_tile=block_tile
         ):
             sol_vid_prepared = _get_cached_kv(
                 kv_cache,
                 "sol_vid",
                 kv_vid,
                 vv_vid,
-                "mxfp8",
-                build=lambda: mha_v4_sol_prepare_kv(kv_vid, vv_vid, fmt="mxfp8"),
+                fmt,
+                block_tile,
+                build=lambda: mha_v4_sol_prepare_kv(
+                    kv_vid, vv_vid, fmt=fmt, block_tile=block_tile
+                ),
             )
             if sol_vid_prepared is not None:
                 vid_force_mask = _get_sol_force_mask(
@@ -1845,15 +1859,32 @@ class _Attention(nn.Module):
                     force_block_mask=vid_force_mask,
                     restore_k_mean=False,
                 )
+                if rocm_sol_version is not None and self._sol_stats is not None:
+                    tile_tag = f"{sol_vid_prepared.tile_m}x{sol_vid_prepared.tile_n}"
+                    if self._sol_stats.sparse_calls == 0:
+                        logger.info(
+                            "MAGI-2 ROCm Sol-Attn (v%d) active: recipe=%s, "
+                            "beta=%s, block_tile=%s (modality-split BF16 audio/text)",
+                            rocm_sol_version,
+                            fmt,
+                            sol_beta,
+                            tile_tag,
+                        )
+                    self._sol_stats.record_sparse(
+                        f"aiter_sol_v{rocm_sol_version}:{fmt}:{tile_tag}"
+                    )
 
         if o_vv is None:
+            if rocm_sol_version is not None and self._sol_stats is not None:
+                self._sol_stats.record_dense("unsupported_kernel")
+            fallback_fmt = dense_fmt or fmt
             vid_prepared = _get_cached_kv(
                 kv_cache,
                 "dense_vid",
                 kv_vid,
                 vv_vid,
-                "mxfp8",
-                build=lambda: mha_v4_prepare_kv(kv_vid, vv_vid, fmt="mxfp8"),
+                fallback_fmt,
+                build=lambda: mha_v4_prepare_kv(kv_vid, vv_vid, fmt=fallback_fmt),
             )
             if vid_prepared is not None:
                 o_vv, lse_vv, k_mean = mha_v4_forward_with_prepared_kv(
@@ -1861,7 +1892,7 @@ class _Attention(nn.Module):
                 )
             else:
                 o_vv, lse_vv = mha_v4_forward_with_lse(
-                    qv_vid, kv_vid, vv_vid, scale, fmt="mxfp8"
+                    qv_vid, kv_vid, vv_vid, scale, fmt=fallback_fmt
                 )
                 k_mean = None
 
@@ -1899,6 +1930,8 @@ class _Attention(nn.Module):
         out[:, nv_start:nv_end].copy_(merged[:, v_len:valid])
         out[:, nv_end:valid].copy_(merged[:, nv_start:v_len])
         return out
+
+    _attend_modality_split_mxfp8 = _attend_modality_split_mha_v4
 
     def _attend_group(
         self,
@@ -1958,51 +1991,121 @@ class _Attention(nn.Module):
                     mha_v4_sol_prepare_kv,
                 )
 
-                sol_beta = self._effective_sol_attn_beta(fmt)
+                sol_block_tile: tuple[int, int] | None = None
+                sol_fmt = fmt
+                rocm_sol_cfg: dict | None = None
+                if is_magi2_rocm_sol_selected():
+                    rocm_sol_plan = resolve_magi2_rocm_sol_plan(
+                        layer_idx=self.layer_idx,
+                        valid=valid,
+                        stats=self._sol_stats,
+                    )
+                    if rocm_sol_plan is not None:
+                        sol_fmt, sol_beta, sol_block_tile, rocm_sol_cfg = rocm_sol_plan
+                        sol_ranges = (
+                            force_dense_video_ranges
+                            if rocm_sol_cfg["protect_anchors"]
+                            else ()
+                        )
+                        sol_protect_nv = rocm_sol_cfg["protect_nonvideo"]
+                    else:
+                        sol_beta = None
+                        sol_ranges = ()
+                        sol_protect_nv = True
+                else:
+                    sol_beta = self._effective_sol_attn_beta(fmt)
+                    sol_ranges = force_dense_video_ranges
+                    sol_protect_nv = True
                 eff_nv_span = (
                     nonvideo_span
                     if nonvideo_span is not None
                     else ((video_prefix_len, valid) if video_prefix_len > 0 else None)
                 )
-                # Always isolate MXFP8 video-to-video from exact BF16 audio/text
-                # whenever non-video forms a contiguous span inside [:valid]
-                # (both 0-ref suffix [v_len, valid) and multi-ref interior
-                # [nv_start, nv_end)), preventing ~35x audio V outliers from
-                # crushing video V precision.
-                use_mxfp8_modality_split = (
-                    fmt == "mxfp8"
-                    and eff_nv_span is not None
+                has_splittable_nv = (
+                    eff_nv_span is not None
                     and 0 < eff_nv_span[0] < eff_nv_span[1] <= valid
                     and (valid - (eff_nv_span[1] - eff_nv_span[0])) >= 256
                     and q_valid.shape[0] == 1
                 )
-                if use_mxfp8_modality_split and sol_beta is not None:
-                    return self._attend_modality_split_mxfp8(
-                        q_valid,
-                        k_valid,
-                        v_valid,
-                        eff_nv_span[0],
-                        eff_nv_span[1],
-                        sink,
-                        q.size(1),
-                        sol_beta=sol_beta,
-                        kv_cache=kv_cache,
-                        force_dense_video_ranges=force_dense_video_ranges,
-                        sol_force_mask_cache=sol_force_mask_cache,
-                    )
-
-                if (
+                # Always isolate quantized video-to-video Sol-Attn (and MXFP8
+                # dense) from exact BF16 audio/text whenever non-video forms a
+                # contiguous span inside [:valid], preventing ~35x audio V
+                # outliers from crushing video V precision and protecting speech.
+                use_mxfp8_modality_split = fmt == "mxfp8" and has_splittable_nv
+                use_sol_modality_split = (
                     sol_beta is not None
-                    and not use_mxfp8_modality_split
-                    and mha_v4_sol_gqa_lse_supported(q_valid, k_valid, v_valid, fmt=fmt)
-                ):
-                    sol_prepared = _get_cached_kv(
-                        kv_cache,
-                        "sol",
-                        k_valid,
-                        v_valid,
-                        fmt,
-                        build=lambda: mha_v4_sol_prepare_kv(k_valid, v_valid, fmt=fmt),
+                    and sol_protect_nv
+                    and sol_fmt != "bf16"
+                    and has_splittable_nv
+                )
+                if use_sol_modality_split:
+                    vid_len = valid - (eff_nv_span[1] - eff_nv_span[0])
+                    if mha_v4_sol_gqa_lse_supported(
+                        q_valid[:, :vid_len],
+                        k_valid[:, :vid_len],
+                        v_valid[:, :vid_len],
+                        fmt=sol_fmt,
+                        block_tile=sol_block_tile,
+                    ):
+                        return self._attend_modality_split_mha_v4(
+                            q_valid,
+                            k_valid,
+                            v_valid,
+                            eff_nv_span[0],
+                            eff_nv_span[1],
+                            sink,
+                            q.size(1),
+                            sol_beta=sol_beta,
+                            kv_cache=kv_cache,
+                            fmt=sol_fmt,
+                            dense_fmt=fmt,
+                            block_tile=sol_block_tile,
+                            rocm_sol_version=(
+                                rocm_sol_cfg["version"]
+                                if rocm_sol_cfg is not None
+                                else None
+                            ),
+                            force_dense_video_ranges=sol_ranges,
+                            sol_force_mask_cache=sol_force_mask_cache,
+                        )
+                    if rocm_sol_cfg is not None and self._sol_stats is not None:
+                        self._sol_stats.record_dense("unsupported_kernel")
+                    sol_beta = None
+
+                if sol_beta is not None:
+                    # When non-video tokens exist but cannot be isolated via
+                    # modality split, downgrade quantized Sol recipes to exact
+                    # BF16 so force_block_mask protects non-video in true BF16.
+                    if (
+                        sol_protect_nv
+                        and has_nonvideo
+                        and not has_splittable_nv
+                        and sol_fmt != "bf16"
+                    ):
+                        sol_fmt = "bf16"
+                    sol_prepared = (
+                        _get_cached_kv(
+                            kv_cache,
+                            "sol",
+                            k_valid,
+                            v_valid,
+                            sol_fmt,
+                            sol_block_tile,
+                            build=lambda: mha_v4_sol_prepare_kv(
+                                k_valid,
+                                v_valid,
+                                fmt=sol_fmt,
+                                block_tile=sol_block_tile,
+                            ),
+                        )
+                        if mha_v4_sol_gqa_lse_supported(
+                            q_valid,
+                            k_valid,
+                            v_valid,
+                            fmt=sol_fmt,
+                            block_tile=sol_block_tile,
+                        )
+                        else None
                     )
                     if sol_prepared is not None:
                         force_mask = _get_sol_force_mask(
@@ -2010,8 +2113,10 @@ class _Attention(nn.Module):
                             valid,
                             sol_prepared,
                             device=q_valid.device,
-                            ranges=force_dense_video_ranges,
-                            modality_valid=sol_modality_valid,
+                            ranges=sol_ranges,
+                            modality_valid=(
+                                sol_modality_valid if sol_protect_nv else None
+                            ),
                         )
                         scale = self.dim**-0.5
                         out, lse, k_mean = mha_v4_sol_forward_with_prepared_kv(
@@ -2022,6 +2127,20 @@ class _Attention(nn.Module):
                             force_block_mask=force_mask,
                             restore_k_mean=False,
                         )
+                        if rocm_sol_cfg is not None and self._sol_stats is not None:
+                            tile_tag = f"{sol_prepared.tile_m}x{sol_prepared.tile_n}"
+                            if self._sol_stats.sparse_calls == 0:
+                                logger.info(
+                                    "MAGI-2 ROCm Sol-Attn (v%d) active: recipe=%s, "
+                                    "beta=%s, block_tile=%s",
+                                    rocm_sol_cfg["version"],
+                                    sol_fmt,
+                                    sol_beta,
+                                    tile_tag,
+                                )
+                            self._sol_stats.record_sparse(
+                                f"aiter_sol_v{rocm_sol_cfg['version']}:{sol_fmt}:{tile_tag}"
+                            )
                         return apply_attention_sink_and_pad(
                             out,
                             lse,
@@ -2031,6 +2150,8 @@ class _Attention(nn.Module):
                             k_mean=k_mean,
                             softmax_scale=scale,
                         )
+                    if rocm_sol_cfg is not None and self._sol_stats is not None:
+                        self._sol_stats.record_dense("unsupported_kernel")
 
                 if mha_v4_gqa_lse_supported(q_valid, k_valid, v_valid, fmt=fmt):
                     # Modality-Split MXFP8/BF16 Attention: AITER mha_v4 MXFP8 uses
@@ -2329,7 +2450,10 @@ class _Attention(nn.Module):
                 (not current_platform.is_rocm() and is_magi2_cuda_sol_selected())
                 or (
                     current_platform.is_rocm()
-                    and self._resolved_sol_attn_beta() is not None
+                    and (
+                        is_magi2_rocm_sol_selected()
+                        or self._resolved_sol_attn_beta() is not None
+                    )
                 )
             )
         ):
@@ -2617,22 +2741,25 @@ class _Attention(nn.Module):
             has_nonvideo=has_nonvideo,
             nonvideo_span=nonvideo_span,
         )
+        sol_active = self._effective_sol_attn_beta(eff_fmt) is not None
+        rocm_sol_active = is_magi2_rocm_sol_selected()
+        cuda_sol_active = is_magi2_cuda_sol_selected()
         if (
             has_nonvideo
             and request_allows("high")
-            and self._resolved_attn_format() == "mxfp8"
+            and (self._resolved_attn_format() == "mxfp8" or rocm_sol_active)
         ):
             kwargs["has_nonvideo"] = True
-        if eff_fmt == "mxfp8":
+        if eff_fmt == "mxfp8" or rocm_sol_active or sol_active:
             if nonvideo_span is not None:
                 kwargs["nonvideo_span"] = nonvideo_span
             elif video_prefix_len > 0:
                 kwargs["video_prefix_len"] = video_prefix_len
-        sol_active = self._effective_sol_attn_beta(eff_fmt) is not None
-        cuda_sol_active = is_magi2_cuda_sol_selected()
-        if kv_cache is not None and (sol_active or eff_fmt not in ("bf16", "bf16_v3")):
+        if kv_cache is not None and (
+            sol_active or rocm_sol_active or eff_fmt not in ("bf16", "bf16_v3")
+        ):
             kwargs["kv_cache"] = kv_cache
-        if sol_active or cuda_sol_active:
+        if sol_active or rocm_sol_active or cuda_sol_active:
             if sol_modality_valid is not None:
                 kwargs["sol_modality_valid"] = sol_modality_valid
             if sol_force_mask_cache is not None:
@@ -2640,6 +2767,8 @@ class _Attention(nn.Module):
             if force_dense_video_ranges:
                 kwargs["force_dense_video_ranges"] = force_dense_video_ranges
         if self.ring_size > 1:
+            if rocm_sol_active and self._sol_stats is not None:
+                self._sol_stats.record_dense("ring_unsupported")
             return self._attend_ring(
                 q,
                 k,
@@ -3156,14 +3285,20 @@ class _Attention(nn.Module):
             if request_allows("lossless")
             else "bf16_v3"
         )
-        sol_beta = self._effective_sol_attn_beta(attn_fmt)
+        if is_magi2_rocm_sol_selected() and self.ring_size == 1:
+            plan = resolve_magi2_rocm_sol_plan(
+                layer_idx=self.layer_idx, valid=valid, stats=None
+            )
+            sol_sig = (plan[0], plan[1], plan[2]) if plan is not None else None
+        else:
+            sol_sig = self._effective_sol_attn_beta(attn_fmt)
         nv_sig = (
             (nonvideo_span if nonvideo_span is not None else video_prefix_len)
-            if attn_fmt == "mxfp8"
+            if (attn_fmt == "mxfp8" or sol_sig is not None)
             else 0
         )
         skip_exact_check = attn_fmt == "mxfp8" and (self.num_kv_heads // self.size) > 1
-        return attn_fmt, sol_beta, nv_sig, skip_exact_check
+        return attn_fmt, sol_sig, nv_sig, skip_exact_check
 
     def _make_sdma_attend_group(self, valid, video_prefix_len, **attn_kwargs):
         # Each pipeline attempt, including retries with a different QKV layout,
@@ -4632,6 +4767,24 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         sp_group=None,
     ):
         super().__init__(config=config, hf_config=hf_config or {})
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            claim_deferred_component_attn_backend,
+        )
+
+        claimed = claim_deferred_component_attn_backend()
+        if (
+            claimed is not None
+            and claimed not in self._supported_attention_backends
+            and claimed is not AttentionBackendEnum.SOL_ATTN
+        ):
+            raise ValueError(
+                f"Attention backend '{claimed.name.lower()}' is not supported "
+                "for MAGI-2 transformer"
+            )
+        if claimed is AttentionBackendEnum.SOL_ATTN and current_platform.is_rocm():
+            current_platform.get_attn_backend_cls_str(
+                claimed, config.arch_config.head_dim, torch.bfloat16
+            )
         self._bcg_owned_tensors: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
         cfg: Magi2BaseArchConfig = self.config
         self.hidden_size = cfg.hidden_size
@@ -5086,6 +5239,10 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 or b.attention._resolved_sol_attn_beta() is not None
             ):
                 thresholds.add(n_bf16)
+        if is_magi2_rocm_sol_selected() or is_magi2_cuda_sol_selected():
+            sol_dense_steps = int(get_magi2_sol_config()["dense_steps"])
+            if sol_dense_steps > 0:
+                thresholds.add(sol_dense_steps)
         for thr in sorted(thresholds):
             flags.append(step_i < thr)
         return tuple(flags)

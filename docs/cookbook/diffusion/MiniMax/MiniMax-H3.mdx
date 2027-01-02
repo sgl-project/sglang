@@ -114,6 +114,17 @@ python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd
 --attention-backend-config '{"version":2,"dense_steps":3}'
 ```
 
+#### Experimental Sol-Attn (v2) on AMD MI350X / MI355X
+
+On AMD CDNA4 (`gfx950`) with `SGLANG_USE_AITER=1`, an AITER build with `fmha_v4` Sol-Attn kernels, and single-node topology (`ring_degree=1`), `--component-attention-backends transformer=sol_attn` with `"version": 2` dispatches to native `f6f4` Sol-Attn kernels with no extra package installation, keeping text, reference, and audio prefix tokens in exact BF16 while accelerating the video span:
+
+```bash Add to the MI350X / MI355X serve command
+--component-attention-backends text_encoder=torch_sdpa,transformer=sol_attn \
+--attention-backend-config '{"version":2,"dense_steps":3}'
+```
+
+Kernel-level dispatch, zero-sync execution, and exact BF16 prefix preservation have been verified on MI355X; full end-to-end MiniMax-H3 ROCm quality and performance remain **Unverified** on this page.
+
 ### Grace Blackwell
 
 Select **GB300** or **GB200** in the builder. The default is one Linux ARM64

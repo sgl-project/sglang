@@ -347,15 +347,29 @@ Check for `MAGI-2 Sol-Attn2 active` in the worker log. Short inputs and video re
 
 ### Try Sol on 8× MI355X
 
-This optional profile is faster than Balanced and uses the same memory. Start from the **8× MI355X Balanced** command below and set one more variable before launching. The picker does not include it.
+On AMD MI355X/MI350X (`gfx950`) with an AITER build that includes `fmha_v4` Sol-Attn kernels (`SGLANG_USE_AITER=1`, `SGLANG_ROCM_MHA_V4=1`), `--attention-backend sol_attn` dispatches to native CDNA4 Sol-Attn with no extra package installation. Version 2 defaults to the `f6f4` recipe (MXFP6 Q/K, MXFP4 V, FP6 probabilities, `256×128` tile) on video-to-video attention while keeping audio and text in exact BF16 via modality split.
 
-```bash Enable AITER sparse attention
+Start from the **8× MI355X Balanced** command below (`SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn`) and add `--attention-backend sol_attn`:
+
+```bash Add to the 8× MI355X Balanced command (v2 f6f4, default beta=1.35)
+--attention-backend sol_attn --attention-backend-config '{"version":2,"dense_steps":3}'
+```
+
+For higher visual and speech fidelity at nearly the same latency, lower `beta` to `0.8` (strictly faster and higher quality than MXFP8 Sol-Attn on our 10-second 720p speech sweep with Cache-DiT off):
+
+```bash Higher-fidelity 8× MI355X Sol-Attn v2 (beta=0.8)
+--attention-backend sol_attn --attention-backend-config '{"version":2,"beta":0.8,"dense_steps":3}'
+```
+
+Set `"quality": "high"` on the request (pass `"enable_cache_dit": false` to reproduce the uncached sweep below) and check for `MAGI-2 ROCm Sol-Attn (v2) active` in the worker log. Optional `"recipe"` overrides accept `"f6f4"` (v2 default), `"mxfp6_all"`, `"mxfp8"` (v1 default), `"mxfp4"`, `"fp8"`, and `"bf16"`, and `"block_tile": "64x64"` opts into finer routing tiles. Short inputs (under 65,536 valid tokens) and video references stay dense by default.
+
+The legacy environment variable path (`SGLANG_MAGI2_SOL_ATTN_BETA=0.5` with `magi2_s7` and `--attention-backend aiter`) also remains supported when `--attention-backend sol_attn` is not set:
+
+```bash Legacy AITER MXFP8 Sol-Attn + S7 profile
 export SGLANG_MAGI2_SOL_ATTN_BETA=0.5
 ```
 
-Keep the AITER backend and the `fp8_mxfp8attn` tier. Send these fields with a 16-step request.
-
-```json Request fields
+```json Request fields for the legacy S7 profile
 {
   "quality": "high",
   "enable_cache_dit": true,
@@ -363,13 +377,12 @@ Keep the AITER backend and the `fp8_mxfp8attn` tier. Send these fields with a 16
 }
 ```
 
-The first four steps keep dense BF16 attention. S7 skips video on seven steps instead of five and still computes audio on all 16. See the [measured results](#sol-mi355x-results).
+See the [measured results](#sol-mi355x-results).
 
-- **Speech:** S7 starts skipping at step 5 and S5 at step 8. Prefer Balanced for dialogue, or compare both clips first.
-- **Length:** Clips up to 15 seconds completed. A 20-second run failed during decoding with an out-of-resources error, so use Balanced for longer clips.
-- **Fallback:** An AITER build without Sol support can run dense attention without a warning. Compare the time with the results below.
-
-To return to Balanced, unset the variable, restart the server and use `magi2_s5`.
+- **Memory:** Peak allocated HBM on the 10-second 720p sweep below matched Dense BF16 (`207.48 GiB/GPU`); longer sequences still allocate transient routing masks, LUTs, and pooled KV scratch during attention.
+- **Speech:** Compare `beta=0.8` (Cache-DiT off) against `beta=1.35` or S7 on dialogue clips before deploying a more aggressive sparsity setting.
+- **Length:** Clips up to 15 seconds completed on a single node; use Balanced or [Multi-node scaling](#multi-node-ring-ulysses) for 20-second and longer clips.
+- **Fallback:** An AITER build without Sol-Attn (or without safe MHA v4) falls back cleanly to dense AITER attention (MHA v4 or fmha v3) and logs/records `unsupported_kernel` when Sol-Attn preparation is declined.
 
 ### Launch examples
 
@@ -1115,6 +1128,24 @@ These 720p runs compare Balanced with `beta=0.5` and S7. Speedup is relative to 
 </table>
 
 Each row is one offline run with seed 42, timed as in the table above. The speedup combines sparse attention and two more skipped video steps. On the 10-second text clip, S7 with dense attention took 59.23 s. Only the first-frame clip contains a short spoken line, so check dialogue on your own inputs.
+
+#### Sol-Attn v2 (`f6f4`) on 8× MI355X (Cache-DiT off)
+
+Offline 10-second 720p sweep (250 frames, 25 fps, 16 Euler steps, seed 42, `SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn`, `dense_steps=3`, Cache-DiT off, clockmaker speech prompt, `sand-ai/MAGI-2`) comparing AITER `fmha_v4` Sol-Attn recipes against dense BF16 attention and dense MXFP8 attention on the same 8× MI355X node (pre-mux RGB PSNR, AlexNet LPIPS, and aligned stereo PCM cosine vs BF16 attention):
+
+<table>
+  <thead><tr><th>Profile</th><th>Time</th><th>vs BF16 / vs MXFP8</th><th>Peak GiB/GPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>Dense BF16 attention</td><td>127.75 s</td><td>1.00× / —</td><td>207.48</td><td>Reference</td><td>0.0000</td><td>1.0000</td></tr>
+    <tr><td>Dense MXFP8 (Balanced)</td><td>86.51 s</td><td>1.48× / 1.00×</td><td>208.35</td><td>34.97 dB</td><td>0.0208</td><td>0.9999</td></tr>
+    <tr><td>Sol-Attn v1 <code>mxfp8</code> (<code>256×128</code>, <code>beta=1.0</code>)</td><td>50.92 s</td><td>2.51× / 1.70×</td><td>207.48</td><td>23.36 dB</td><td>0.2091</td><td>0.9186</td></tr>
+    <tr><td>Sol-Attn v2 <code>f6f4</code> (<code>256×128</code>, <code>beta=0.8</code>)</td><td>50.01 s</td><td>2.56× / 1.73×</td><td>207.48</td><td>23.94 dB</td><td>0.1902</td><td>0.9202</td></tr>
+    <tr><td>Sol-Attn v2 <code>f6f4</code> (<code>64×64</code>, <code>beta=1.35</code>)</td><td>50.67 s</td><td>2.52× / 1.71×</td><td>207.48</td><td>22.52 dB</td><td>0.2456</td><td>0.8293</td></tr>
+    <tr><td>Sol-Attn v2 <code>mxfp6_all</code> (<code>256×128</code>, <code>beta=1.35</code>)</td><td>47.46 s</td><td>2.69× / 1.82×</td><td>207.48</td><td>22.40 dB</td><td>0.2456</td><td>0.8313</td></tr>
+    <tr><td>Sol-Attn v2 <code>f6f4</code> (<code>256×128</code>, <code>beta=1.35</code>)</td><td>46.56 s</td><td>2.74× / 1.86×</td><td>207.48</td><td>22.37 dB</td><td>0.2483</td><td>0.8259</td></tr>
+    <tr><td>Sol-Attn v2 <code>mxfp4</code> (<code>256×128</code>, <code>beta=1.35</code>)</td><td>46.47 s</td><td>2.75× / 1.86×</td><td>207.48</td><td>22.24 dB</td><td>0.2499</td><td>0.8331</td></tr>
+  </tbody>
+</table>
 
 ### 540p at 12.5 fps
 

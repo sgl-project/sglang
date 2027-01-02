@@ -182,6 +182,25 @@ class RocmPlatform(Platform):
                 "h3.hybrid_window.HybridWindowAttentionH3Backend"
             )
 
+        elif selected_backend == AttentionBackendEnum.SOL_ATTN:
+            if not is_gfx95_supported():
+                raise ValueError(
+                    "sol_attn on ROCm requires a gfx950-class GPU (MI350X/MI355X), "
+                    f"got {cls.get_device_name()}."
+                )
+            if head_size != 128:
+                raise ValueError(
+                    f"sol_attn on ROCm supports head_size=128 only, got {head_size}."
+                )
+            if dtype not in (torch.float16, torch.bfloat16):
+                logger.warning(
+                    "sol_attn on ROCm expects torch.bfloat16 activations, got "
+                    "dtype=%s. Proceeding anyway; non-BF16 calls fall back to dense.",
+                    dtype,
+                )
+            logger.info("Using Sol-Attn backend (AITER MHA v4) on ROCm.")
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn.SolAttnBackend"
+
         elif selected_backend in (
             AttentionBackendEnum.SLIDING_TILE_ATTN,
             AttentionBackendEnum.SAGE_ATTN,
