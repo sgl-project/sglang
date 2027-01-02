@@ -160,13 +160,13 @@ class ShortestPrefillFirstRanker(BaseRanker):
     def _priority_tier(self, r: Req) -> int:
         return r.priority * self.priority_sign if self.priority_sign is not None else 0
 
-    def _leader_key(self, r: Req) -> tuple:
+    def _leader_key(self, r: Req) -> tuple[float, ...]:
         work = prefill_work(self.tree_cache, r)
         if self.tiers is not None:
-            return self.tiered_rank(r, work)
+            return (*self.tiered_rank(r, work), r.time_stats.wait_queue_entry_time)
         # The -aging_factor * processed_tokens term is common to all waiters.
         score = work + self.aging_factor * r.arrival_processed_tokens
-        return self._priority_tier(r), score
+        return self._priority_tier(r), score, r.time_stats.wait_queue_entry_time
 
     def prefill_rank(
         self, r: Req, work: int, processed_tokens: int

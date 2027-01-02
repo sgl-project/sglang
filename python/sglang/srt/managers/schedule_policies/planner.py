@@ -450,7 +450,7 @@ class SchedulePlanner:
     def _compute_prefix_matches(
         self,
         waiting_queue: List[Req],
-        leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
+        leader_key: Optional[Callable[[Req], float | tuple[float, ...]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
 
@@ -476,7 +476,7 @@ class SchedulePlanner:
             prefix_ids = r.origin_input_ids
             if r.output_ids:
                 prefix_ids = prefix_ids + r.output_ids
-            if cold or (not r.prefix_len and limit is not None):
+            if cold:
                 end = threshold
                 if is_mm_page_proof_namespace(r.cache_salt):
                     end = ceil_align(end, self.tree_cache.page_size)

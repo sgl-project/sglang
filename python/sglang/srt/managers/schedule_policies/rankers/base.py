@@ -23,7 +23,7 @@ class QueueMatch:
     of the requests sharing one, the first by ``leader_key`` (or by queue order)
     runs and the rest are temporarily deprioritized."""
 
-    leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None
+    leader_key: Optional[Callable[[Req], float | tuple[float, ...]]] = None
 
 
 @dataclass(frozen=True)

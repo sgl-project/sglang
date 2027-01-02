@@ -275,6 +275,14 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
             ],
         )
 
+        with self.subTest("equal ranks in the small class keep arrival order"):
+            old = self.make_req("old", 64, entered=now)
+            new = self.make_req("new", 64, entered=now)
+            old.time_stats.wait_queue_entry_time = now - 2
+            new.time_stats.wait_queue_entry_time = now - 1
+            order = self.planner.calc_priority([new, old], consensus_now=now)
+            self.assertEqual([r.rid for r in order], ["old", "new"])
+
     def test_aged_chunk_still_shares_the_pass_with_the_small_class(self):
         now = 1000.0
         chunk = self.make_req("chunk", 300000, entered=now - 300)
@@ -391,16 +399,17 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5
         )
-        for cached in (0, 64):
-            with self.subTest(cached=cached):
+        tie_at = 2 * (1000 - 33)
+        for cached, tokens in itertools.product((0, 64), (3000, tie_at)):
+            with self.subTest(cached=cached, tokens=tokens):
                 header = array("q", range(cached))
                 planner.tree_cache.insert(InsertParams(key=RadixKey(header)))
                 old = self.make_req("old", 1000, cached=cached)
-                fresh = self.make_req("fresh", 33, cached=cached)
-                other = _make_req("other", "", [9] * 10)
-                fresh.arrival_processed_tokens = other.arrival_processed_tokens = 3000
+                fresh = self.make_req("fresh", 33, cached=cached, arrived=1)
+                other = _make_req("other", "", [9] * 50)
+                fresh.arrival_processed_tokens = other.arrival_processed_tokens = tokens
                 order = planner.calc_priority(
-                    [fresh, other, old], processed_tokens=3000
+                    [fresh, other, old], processed_tokens=tokens
                 )
                 self.assertEqual([r.rid for r in order], ["old", "other", "fresh"])
 
@@ -816,6 +825,7 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
                 tree.insert(InsertParams(key=RadixKey(array("q", range(hit)))))
                 self.assertEqual(planner._compute_prefix_matches(pair), expected)
 
+    @patch.object(planner_mod, "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", None)
     def test_shared_extension_after_cached_prompt(self):
         """Only followers sharing new work wait, even with a long cached header."""
         planner = _make_planner("lpm")
@@ -873,7 +883,7 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
                     self.assertEqual(warm[-1].num_matched_prefix_tokens, 64)
 
     def test_host_hits_do_not_deprioritize_cold_requests(self):
-        """A short device hit must keep mixed host hits in the same cold group."""
+        """Only short device and host hits share the cold key, even with a higher cap."""
         planner = _make_planner("lpm")
         cache = planner.tree_cache
         match = cache.match_prefix
@@ -887,6 +897,10 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
 
         with patch.object(cache, "match_prefix", side_effect=host_match):
             self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
+            with patch.object(
+                planner_mod, "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", 64
+            ):
+                self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
             cache.insert(InsertParams(key=RadixKey(array("q", [0]))))
             hits["boundary"] = 31
             self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
