@@ -34,6 +34,7 @@ class TestQwen4QSAIdle(CustomTestCase):
             q_size=6,
             kv_fp4_quant=False,
             alt_stream=None,
+            _qsa_kv_fold_buffers=lambda positions, forward_batch: None,
             _prepare_qkv_gate=lambda **kw: (kw["hidden_states"], None, None, None),
             _compute_qsa_topk_indices=live_indices,
             attn=sparse_attention,

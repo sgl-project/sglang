@@ -1534,8 +1534,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         k = k_by_head.view(k.shape)
         return q, k
 
-    def forward_prepare_cuda_fused(self, positions, hidden_states):
-        """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
+    def forward_prepare_cuda_fused(self, positions, hidden_states, kv_cache=None):
+        """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave. With kv_cache =
+        (k_buffer, v_buffer, loc) the kernel also writes K/V there as FP8 (ROCm QSA)."""
         # The aiter fused AR+RMSNorm(+quant) path hands down a (bf16, fp8, scale)
         # tuple; unpack it to the side qkv_proj consumes, exactly as
         # forward_prepare_native / forward_prepare_fused_gate do. No-op on CUDA
@@ -1568,6 +1569,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
             # fused_sigmoid_mul reads the gate heads in place from q_gate.
             copy_gate=False,
+            v=v,
+            kv_cache=kv_cache,
         )
         # hidden_states may be an (fp8, scale) tuple on the fused AR quant path.
         seq_len = q_out.shape[0]
@@ -1678,10 +1681,18 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         prepared = getattr(forward_batch, "_qwen_mtp_qkv", None)
         if prepared is not None:
             return prepared
+        # kv_cache is set only by the ROCm Qwen4 QSA KV fold of a gated layer.
+        if kv_cache is not None:
+            return self.forward_prepare_cuda_fused(
+                positions=positions,
+                hidden_states=hidden_states,
+                kv_cache=kv_cache,
+            )
         if _is_cuda and self.attn_output_gate:
             return self.forward_prepare_cuda_fused(
                 positions=positions,

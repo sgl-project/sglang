@@ -136,6 +136,7 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5GatedDeltaNet,
     Qwen3_5LinearDecoderLayer,
     _qwen3_5_is_moe,
+    fused_qk_gemma_rmsnorm_rope_gate,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
@@ -300,6 +301,26 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         layer._qsa_prefill_topk_bridges.insert(0, output)
     output.fill_(0)
     output[: topk.shape[0]].copy_(topk)
+
+
+def _qsa_kv_fold_enabled(layer) -> bool:
+    """Whether the layer's prepare kernel also stores its FP8 K/V (the ROCm QSA KV
+    fold). Measured on gfx950 only; the q/k rounding argument of the fold is gfx95
+    codegen, checked for bf16 activations (the fp16 build of the kernel without the
+    fold rounds the RoPE products differently, so fp16 keeps the store)."""
+    return (
+        layer.is_qsa
+        and layer.attn_output_gate
+        # Main's gfx950 prepare route: aiter, and the kernel imported (None if not).
+        and _use_aiter
+        and fused_qk_gemma_rmsnorm_rope_gate is not None
+        and is_gfx95_supported()
+        and torch.get_default_dtype() == torch.bfloat16
+        # RL on-policy forces the native RoPE to match the trainer bitwise.
+        and not layer.rotary_emb._force_native
+        # The fold stores K/V before the FP4 round trip; keep the store then.
+        and not layer.kv_fp4_quant
+    )
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -2508,7 +2529,26 @@ class Qwen4ExpAttentionDecoderLayer(
                 prefix=f"{prefix}.indexer" if prefix else "indexer",
                 rotary_emb=self.rotary_emb,
             )
+        self.qsa_kv_fold = _qsa_kv_fold_enabled(self)
         self._init_qwen4_exp_layer_extensions(config, layer_id, quant_config, prefix)
+
+    def _qsa_kv_fold_buffers(
+        self, positions: torch.Tensor, forward_batch: ForwardBatch
+    ):
+        """The FP8 (k_buffer, v_buffer, loc) the prepare kernel writes this layer's
+        K/V into in place of the attention's store, or None to keep the store."""
+        if not self.qsa_kv_fold:
+            return None
+        buffers = (
+            get_attn_backend()
+            .resolve(forward_batch.forward_mode)
+            .get_fused_kv_write_buffers(self.attn, forward_batch)
+        )
+        # The kernel writes one slot per prepared row (positions[-1] rows); MLP-sync
+        # padded rows have no slot in loc, so such batches keep the store.
+        if buffers is None or buffers[2].shape[0] != positions.shape[-1]:
+            return None
+        return buffers
 
     def _compute_qsa_topk_indices(
         self,
@@ -2610,11 +2650,18 @@ class Qwen4ExpAttentionDecoderLayer(
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
 
+        # Idle (padded) ranks return before the attention's store; they never fold.
+        kv_cache = (
+            None if idle_qsa else self._qsa_kv_fold_buffers(positions, forward_batch)
+        )
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
+            kv_cache=kv_cache,
         )
+        if kv_cache is not None:
+            attention_kwargs["save_kv_cache"] = False
         if idle_qsa:
             # Padded draft ranks still participate in the projections, but have
             # no live sparse indices or output gate to apply.
