@@ -135,6 +135,20 @@ Operators are registered in the kernel registry under `diffusion.*`, and some ca
 | `wan_rmsnorm_silu` | Triton | close | Wan VAE `channels_last_3d` RMSNorm + SiLU |
 | `wan_norm_silu_post` | JIT CUDA | bit-exact, first-sight verified | Wan VAE divide, scale, affine, and SiLU after the unchanged native L2 reduction, over dense NCDHW and `channels_last_3d`. FP32 activations, and BF16 ones whose norm autocast promotes, run the chain in FP32. BF16 activations outside autocast round to BF16 after every op, as the eager chain does. Runs in the Wan VAE encoder, and in the Wan-family decoders, including the Qwen-Image VAE decoder, wherever the full fusion does not |
 
+#### Native BF16 RMSNorm range
+
+`rmsnorm_scale` and `rmsnorm_tanh_residual` round each squared activation
+to BF16 before reducing the row. A finite activation can overflow when squared.
+This becomes possible at magnitudes around `1.84e19`, the square root of the
+largest finite BF16 value. The sum of finite squares can also overflow before
+division when many large values occur in the same row.
+
+An infinite mean square makes the inverse RMS zero. For example, a row of
+finite BF16 activations near `1e20` can normalize to zero with unit weights and
+scale, even though a wider or range-scaled reduction gives finite nonzero
+results. Use a range-scaled reference when validating these operators on
+synthetic inputs with unusually large magnitudes.
+
 ### adaLN modulation and gating
 
 | Operator | Backend | Contract | Replaces |
