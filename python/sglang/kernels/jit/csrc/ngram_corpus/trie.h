@@ -51,6 +51,8 @@ struct NodeRef {
 // the full request length covered by those cached anchors.
 struct MatchState {
   uint64_t trie_epoch = 0;
+  // Reuse cached misses only while the trie has not grown.
+  uint64_t growth_epoch = 0;
   size_t processed_total_len = 0;
   std::vector<NodeRef> anchors;
 };
@@ -94,12 +96,12 @@ class Trie {
   // d in [1, min(len, max_trie_depth)], anchors[d - 1] represents the suffix of
   // length d ending at context[len - 1].
   void rebuildMatchState_(const int32_t* context, size_t len, MatchState& state, size_t total_len) const;
-  // Advance the cached anchors by consuming the newly appended suffix one
-  // token at a time, without re-walking all suffixes from root.
-  bool advanceMatchState_(MatchState& state, const int32_t* tokens, size_t len, size_t total_len) const;
-  // Check that every non-empty cached NodeRef in MatchState still resolves to
-  // the same logical trie node under the current trie_epoch_.
-  bool validateMatchState_(const MatchState& state) const;
+  // Advance the cached anchors by consuming the newly appended suffix, keeping
+  // live anchors and rechecking only contributing misses or evicted slots.
+  bool advanceMatchState_(
+      MatchState& state, const int32_t* context, size_t len, size_t appended_len, size_t total_len) const;
+  // Walk `tokens[0..len-1]` starting at `cursor`, returning nullptr on the first missing edge.
+  TrieNode* advanceFrom_(TrieNode* cursor, const int32_t* tokens, size_t len) const;
   // MatchState keeps all live suffix matches, including leaves. This helper
   // filters the cached anchors down to the suffixes that currently have children and
   // therefore can seed BFS / PROB draft construction.
@@ -136,6 +138,7 @@ class Trie {
   std::vector<TrieNode*> path_;
   Param param_;
   uint64_t trie_epoch_ = 1;
+  uint64_t growth_epoch_ = 1;
 };
 
 }  // namespace ngram
