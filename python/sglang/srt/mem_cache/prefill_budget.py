@@ -890,6 +890,30 @@ class SWAPrefillBudget(PrefillBudget):
         super().unreserve(cost)
         self.swa_offset -= _single_window_tokens(cost.committed.window_tokens)
 
+    def _adjust_running_swa(
+        self, reqs, max_new_tokens: Sequence[float], *, sign: int
+    ) -> None:
+        if self.req_ring:
+            return
+        window_size = self.tree_cache.sliding_window_size
+        if window_size is None or window_size <= 0:
+            return
+        for req, new_tokens in zip(reqs, max_new_tokens, strict=True):
+            if new_tokens <= 0:
+                continue
+            held = min(len(req.origin_input_ids) + len(req.output_ids), window_size)
+            grow = min(new_tokens, max(0, window_size - held))
+            if grow > 0:
+                self.swa_offset += sign * grow
+
+    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        super().reserve_running_requests(reqs, max_new_tokens)
+        self._adjust_running_swa(reqs, max_new_tokens, sign=1)
+
+    def release_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        super().release_running_requests(reqs, max_new_tokens)
+        self._adjust_running_swa(reqs, max_new_tokens, sign=-1)
+
 
 class ChainPrefillBudget(PrefillBudget):
     """The prefill budget of every unified chain: one admission rule.

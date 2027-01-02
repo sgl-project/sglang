@@ -26,6 +26,8 @@ _STEPS_PER_CANDIDATE = 120
 _DECODER_WARMUP_STEPS = 60
 _DRAIN_STEPS = 400
 
+_MIXED_DECODER_PROMPT = 128
+_MIXED_DECODER_WARMUP_RUNNING = 2
 _MIXED_DECODER_MAX_NEW = 256
 _MIXED_N_CANDIDATES = 4
 _MIXED_MAX_STEPS = 4000
@@ -134,7 +136,7 @@ class TestScriptedSwaMixedChunkDecodeFit(ScriptedTestCase):
 
         decoders = [
             t.start_req(
-                prompt_len=_DECODER_PROMPT,
+                prompt_len=_MIXED_DECODER_PROMPT,
                 max_new_tokens=_MIXED_DECODER_MAX_NEW,
                 ignore_eos=True,
                 prompt_token=10 + i,
@@ -142,7 +144,7 @@ class TestScriptedSwaMixedChunkDecodeFit(ScriptedTestCase):
             for i in range(_N_DECODERS)
         ]
         for _ in range(_DECODER_WARMUP_STEPS):
-            if len(s.running_batch.reqs) >= _DECODER_WARMUP_RUNNING:
+            if len(s.running_batch.reqs) >= _MIXED_DECODER_WARMUP_RUNNING:
                 break
             yield
 
