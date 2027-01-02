@@ -1,6 +1,8 @@
 import json
 import unittest
 
+from pydantic import BaseModel
+
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.minimax_m3 import MINIMAX_NS_TOKEN, MinimaxM3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -356,6 +358,36 @@ class TestMinimaxM3Streaming(CustomTestCase):
                 non_stream, _ = _parse_segments(segments, self.tools)
                 stream = _stream_segments(segments, self.tools)
                 self.assertEqual(non_stream, stream)
+
+    def test_referenced_array_item_types(self):
+        """Both modes must keep the field types of a Pydantic model inside a list."""
+
+        class Product(BaseModel):
+            code: str
+            quantity: int
+
+        class Order(BaseModel):
+            products: list[Product]
+
+        tools = [function_tool(name="order", parameters=Order.model_json_schema())]
+        segments = (
+            "<tool_call>",
+            '<invoke name="order">',
+            "<products>",
+            "<item>",
+            "<code>null",
+            "</code>",
+            "<quantity>2",
+            "</quantity>",
+            "</item>",
+            "</products>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        expected = {"products": [{"code": "null", "quantity": 2}]}
+        calls, _ = _parse_segments(segments, tools)
+        self.assertEqual(calls[0]["args"], expected)
+        self.assertEqual(_stream_segments(segments, tools), calls)
 
     def test_streaming_sequential_tool_index(self):
         segments = _MULTI_INVOKE_SEGMENTS

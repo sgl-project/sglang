@@ -10,7 +10,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import get_schema_properties, resolve_local_ref
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +275,9 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         tag = self._buffer[start + len(self.PARAM_START_PREFIX) : gt].strip()
         param_schema = self._get_child_schema(self._current_function_schema, tag)
+        param_schema = self._resolve_param_schema(
+            param_schema, self._current_function_schema
+        )
         rest = self._buffer[gt + 1 :]
         if self._is_untyped_schema(param_schema):
             # The value's first tag decides container vs scalar; if it has not
@@ -316,7 +319,9 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         self._current_param_buffer += self._buffer[:end]
         value = self._parse_parameter(
-            self._current_param_buffer, self._current_param_schema
+            self._current_param_buffer,
+            self._current_param_schema,
+            root_schema=self._current_function_schema,
         )
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
         self._buffer = self._buffer[end + len(end_token) :]
@@ -401,6 +406,23 @@ class MinimaxM3Detector(BaseFormatDetector):
                     return parameters
                 break
         return None
+
+    @staticmethod
+    def _resolve_param_schema(
+        schema: Optional[Dict], root: Optional[Dict]
+    ) -> Optional[Dict]:
+        """Follow local references only along the field being parsed."""
+        if not schema or "$ref" not in schema or not root:
+            return schema
+
+        seen = set()
+        while isinstance(ref := schema.get("$ref"), str) and ref not in seen:
+            seen.add(ref)
+            target = resolve_local_ref(ref, root)
+            if not isinstance(target, dict):
+                break
+            schema = target
+        return schema
 
     def _get_child_schema(
         self, parent_schema: Any, child_tag: str, parent_value: Any = None
@@ -529,7 +551,15 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         parent_value[child_tag] = child_value
 
-    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
+    def _parse_parameter(
+        self,
+        body: str,
+        parameters_schema: Optional[Dict],
+        *,
+        root_schema: Optional[Dict] = None,
+    ) -> dict:
+        if root_schema is None:
+            root_schema = parameters_schema
         if self._schema_has_type(
             parameters_schema, ("array",)
         ) and self._body_starts_with_item(body):
@@ -574,6 +604,7 @@ class MinimaxM3Detector(BaseFormatDetector):
                 child_schema = self._get_child_schema(
                     parent_frame["schema"], tag, parent_frame["value"]
                 )
+                child_schema = self._resolve_param_schema(child_schema, root_schema)
 
                 if text or self._is_scalar_schema(child_schema):
                     value = self._convert_leaf_value(text, child_schema)
