@@ -12,6 +12,7 @@ import pickle
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import weakref
@@ -625,6 +626,191 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
                 sc._remover.drain()
             st = sc.stats()
             assert (st["promotions"], st["skips_over_budget"]) == (12, 0)
+
+    def test_remover_survives_demotion_failure_and_evicts_leaked_mapping(self):
+        """Demotion failure still unlinks SHM, evicts undemotable cache entries, and keeps worker alive."""
+        t1, t2, t3 = _tensor(301), _tensor(302), _tensor(303)
+        nb = t1.nbytes
+        t_big1 = _tensor(304, (128, 64))  # 2 * nb
+        t_big2 = _tensor(305, (192, 64))  # 3 * nb
+
+        # 1. Async remover: clone() failure on job 1 while jobs 2 & 3 are queued behind it.
+        pc = MultimodalPreprocessCache(max_size_bytes=8 * nb, admission=ADMIT_ALL)
+        for k, t in (("k1", t1), ("k2", t2), ("k3", t3)):
+            pc.put(k, _DummyArtifact(k, t))
+        s = self._sender(
+            max_budget_bytes=3 * nb,
+            preprocess_cache=pc,
+            admission=ADMIT_ALL,
+            async_remove=True,
+        )
+        with self._statvfs():
+            l1, l2, l3 = [], [], []
+            r1 = self._wrap(s, 301, t1, ls=l1)
+            r2 = self._wrap(s, 302, t2, ls=l2)
+            r3 = self._wrap(s, 303, t3, ls=l3)
+            e1 = s._entries[self._key(301, t1)]
+            e2 = s._entries[self._key(302, t2)]
+            shm_t1_id = id(e1.tensor)
+            tw1, mw1 = weakref.ref(e1.tensor), weakref.ref(e1.mapping)
+            tw2, mw2 = weakref.ref(e2.tensor), weakref.ref(e2.mapping)
+            del e1, e2
+            self._rel(l1 + l2 + l3)
+
+            started, proceed = threading.Event(), threading.Event()
+            orig_clone = torch.Tensor.clone
+
+            def fail_t1_clone(tensor, *args, **kwargs):
+                if id(tensor) == shm_t1_id:
+                    started.set()
+                    assert proceed.wait(5.0)
+                    raise RuntimeError("simulated CPU clone OOM")
+                return orig_clone(tensor, *args, **kwargs)
+
+            with self.assertLogs(psc.logger, level="WARNING") as logs:
+                with patch.object(torch.Tensor, "clone", fail_t1_clone):
+                    # Evict t1 (2*nb needs 1*nb evicted from 3*nb budget); worker blocks inside clone().
+                    self._wrap(s, 304, t_big1)
+                    assert started.wait(5.0)
+                    # Queue t2 & t3 removals behind the blocked failing job.
+                    self._wrap(s, 305, t_big2)
+                    proceed.set()
+                    s._remover.drain(timeout_s=5.0)
+                assert any(r1.shm_name in m for m in logs.output)
+                gc.collect()
+                # LogRecord must not retain the exception traceback or SHM tensor/mapping.
+                assert tw1() is None and mw1() is None
+                assert tw2() is None and mw2() is None
+
+            for ref in (r1, r2, r3):
+                assert not os.path.exists(os.path.join(self.shm_dir, ref.shm_name))
+            assert s._remover._thread is not None and s._remover._thread.is_alive()
+            st = s.stats()
+            assert (st["pending_removal_bytes"], s._pending_removal_entries) == (0, 0)
+            assert not s._live_names
+            # Undemotable entry k1 was evicted; queued k2 and k3 demoted cleanly to heap.
+            assert pc.get("k1") is None and pc.current_size_bytes == 2 * nb
+            for k, orig in (("k2", t2), ("k3", t3)):
+                dm = pc.get(k).feature
+                assert torch.equal(dm, orig)
+                dm[0, 0] = -42.0
+                assert float(dm[0, 0]) == -42.0
+            # Cache remains usable after recovery.
+            la = []
+            ref_after = self._wrap(s, 306, _tensor(306), ls=la)
+            assert isinstance(ref_after, CachedShmFeatureRef)
+            self._rel(la)
+
+        # 2. Patched demote_feature_tensor raising directly still evicts leaked SHM entry.
+        pc_dir = MultimodalPreprocessCache(max_size_bytes=4 * nb, admission=ADMIT_ALL)
+        pc_dir.put("d1", _DummyArtifact("d1", t1))
+        sd = self._sender(
+            max_budget_bytes=nb,
+            preprocess_cache=pc_dir,
+            admission=ADMIT_ALL,
+            async_remove=True,
+        )
+        with self._statvfs():
+            ld = []
+            rd1 = self._wrap(sd, 311, t1, ls=ld)
+            ed1 = sd._entries[self._key(311, t1)]
+            twd, mwd = weakref.ref(ed1.tensor), weakref.ref(ed1.mapping)
+            del ed1
+            self._rel(ld)
+            with patch.object(
+                pc_dir, "demote_feature_tensor", side_effect=MemoryError("oom")
+            ):
+                self._wrap(sd, 312, t2)
+                sd._remover.drain(timeout_s=5.0)
+            gc.collect()
+            assert not os.path.exists(os.path.join(self.shm_dir, rd1.shm_name))
+            assert pc_dir.get("d1") is None and pc_dir.current_size_bytes == 0
+            assert twd() is None and mwd() is None
+            assert sd._remover._thread is not None and sd._remover._thread.is_alive()
+            assert sd.stats()["pending_removal_bytes"] == 0
+
+        # 3. Inline multi-eviction: failure on first evicted entry does not abandon second or leak reservation.
+        pc_in = MultimodalPreprocessCache(max_size_bytes=8 * nb, admission=ADMIT_ALL)
+        pc_in.put("i1", _DummyArtifact("i1", t1))
+        pc_in.put("i2", _DummyArtifact("i2", t2))
+        sin = self._sender(
+            max_budget_bytes=2 * nb,
+            preprocess_cache=pc_in,
+            admission=ADMIT_ALL,
+            async_remove=False,
+        )
+        with self._statvfs():
+            li1, li2, li3 = [], [], []
+            ri1 = self._wrap(sin, 321, t1, ls=li1)
+            ri2 = self._wrap(sin, 322, t2, ls=li2)
+            ei1 = sin._entries[self._key(321, t1)]
+            shm_i1_id = id(ei1.tensor)
+            twi, mwi = weakref.ref(ei1.tensor), weakref.ref(ei1.mapping)
+            del ei1
+            self._rel(li1 + li2)
+            orig_clone = torch.Tensor.clone
+
+            def fail_i1_clone(tensor, *args, **kwargs):
+                if id(tensor) == shm_i1_id:
+                    raise RuntimeError("inline clone failure")
+                return orig_clone(tensor, *args, **kwargs)
+
+            with patch.object(torch.Tensor, "clone", fail_i1_clone):
+                ri3 = self._wrap(sin, 323, t_big1, ls=li3)
+            gc.collect()
+            assert isinstance(ri3, CachedShmFeatureRef)
+            assert not os.path.exists(os.path.join(self.shm_dir, ri1.shm_name))
+            assert not os.path.exists(os.path.join(self.shm_dir, ri2.shm_name))
+            assert pc_in.get("i1") is None
+            assert torch.equal(pc_in.get("i2").feature, t2)
+            assert twi() is None and mwi() is None
+            st_in = sin.stats()
+            assert (st_in["reserved_bytes"], st_in["pending_removal_bytes"]) == (0, 0)
+            self._rel(li3)
+
+        # 4. Direct _ShmRemover guards: on_done failure and unexpected _run_job error keep worker alive.
+        rem = psc._ShmRemover(name="test-remover-faults")
+        f1 = os.path.join(self.shm_dir, "rem_fault_1")
+        f2 = os.path.join(self.shm_dir, "rem_fault_2")
+        f3 = os.path.join(self.shm_dir, "rem_fault_3")
+        for p in (f1, f2, f3):
+            with open(p, "wb") as fp:
+                fp.write(b"x")
+        done2, done3 = threading.Event(), threading.Event()
+        try:
+            rem.submit(
+                psc._RemovalJob(
+                    f1,
+                    None,
+                    None,
+                    None,
+                    on_done=lambda: (_ for _ in ()).throw(RuntimeError("done fail")),
+                )
+            )
+            rem.submit(psc._RemovalJob(f2, None, None, None, on_done=done2.set))
+            rem.drain(timeout_s=5.0)
+            assert done2.wait(1.0) and not os.path.exists(f1) and not os.path.exists(f2)
+            assert rem._thread is not None and rem._thread.is_alive()
+
+            orig_run = rem._run_job
+            boom_once = [True]
+
+            def flaky_run(job):
+                if boom_once[0]:
+                    boom_once[0] = False
+                    raise RuntimeError("unexpected worker error")
+                return orig_run(job)
+
+            with patch.object(rem, "_run_job", side_effect=flaky_run):
+                rem.submit(psc._RemovalJob(None, None, None, None))
+                rem.submit(psc._RemovalJob(f3, None, None, None, on_done=done3.set))
+                rem.drain(timeout_s=5.0)
+            assert done3.wait(1.0) and not os.path.exists(f3)
+            assert rem._thread is not None and rem._thread.is_alive()
+        finally:
+            if rem._queue is not None and rem._thread is not None:
+                rem._queue.put(None)
+                rem._thread.join(timeout=2.0)
 
     @unittest.skipUnless(
         sys.platform == "linux" and dist.is_available() and os.path.isdir("/dev/shm"),
