@@ -16,6 +16,7 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -46,7 +47,7 @@ from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     KVCacheAttentionAccessKind,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import (
     IdSpace,
     IdSpaceKind,
@@ -76,7 +77,6 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import is_flashinfer_available, next_power_of_2
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -355,6 +355,17 @@ def fast_prefill_plan(
     self._plan_info = self._cached_module.plan(*args)
 
 
+def _radix_attention_layers(model: torch.nn.Module) -> Iterator[RadixAttention]:
+    from sglang.srt.models.transformers import TransformersBase
+
+    for module in model.modules():
+        if isinstance(module, RadixAttention):
+            yield module
+        elif isinstance(module, TransformersBase):
+            # Transformers keeps its attention layers in an unregistered dict.
+            yield from module.attention_instances.values()
+
+
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
 
@@ -506,10 +517,22 @@ class FlashInferAttnBackend(AttentionBackend):
             self.num_wrappers = 1
             self.dispatch_reason = None
 
+        # A prefix-only KV plan misaligns windows hidden by the multimodal wrapper.
+        self._single_wrapper_swa = (
+            self.is_multimodal
+            and self.dispatch_reason is None
+            and any(
+                layer.sliding_window_size not in (None, -1)
+                for layer in _radix_attention_layers(model_runner.model)
+            )
+        )
         # Cross-attention plans the whole decoder sequence. Some multimodal
         # SWA models (Gemma3n) read shared K/V only through the page table.
         self._allow_ragged_text_prefill = not self.is_multimodal or (
             self.dispatch_reason is None
+            and not self._single_wrapper_swa
+            and not model_runner.model_config.has_custom_sliding_window
+            and model_runner.model_config.attention_chunk_size is None
             and model_runner.model_config.is_generation
             and not model_runner.model_config.has_noncausal_attention
             and self.flashinfer_kv_cache_dtype == model_runner.dtype
@@ -2731,6 +2754,16 @@ class FlashInferIndicesUpdaterPrefill:
             and window.window_left >= 0
         ):
             paged_plan_kwargs["window_left"] = window.window_left
+        elif (
+            self.attn_backend._single_wrapper_swa
+            and spec_info is None
+            and not multi_item_enabled
+        ):
+            # Compile the window mask for per-layer overrides. Full and local
+            # layers sharing this plan can require different KV split counts.
+            paged_plan_kwargs.update(
+                window_left=self.attn_backend.max_kv_len, disable_split_kv=True
+            )
 
         # A captured kernel keeps the tile size FlashInfer picked from this hint,
         # so every replay must pass the same hint, including fast_prefill_plan.

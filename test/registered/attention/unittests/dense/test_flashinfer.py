@@ -197,16 +197,18 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
 
     @torch.no_grad()
     def test_multimodal_prefill_dispatch(self):
+        """Text-only prefill must exclude cached keys outside each layer's window."""
         # The same image spans the first two chunks and is cached by the third.
         image = MultimodalInputs(
             mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 5)])]
         )
-        for prefix, window, cross, text_ragged in (
-            (0, None, False, True),
-            (4, None, False, True),
-            (8, None, False, True),
-            (4, 4, False, False),
-            (4, None, True, False),
+        for prefix, runner_window, layer_window, cross, text_ragged in (
+            (0, None, None, False, True),
+            (4, None, None, False, True),
+            (8, None, None, False, True),
+            (4, 4, 4, False, False),
+            (8, None, 4, False, False),
+            (4, None, None, True, False),
         ):
             case = DenseAttentionCase(
                 name="multimodal_prefill",
@@ -217,16 +219,21 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                 page_size=1,
                 prefix_lens=(0, prefix),
                 extend_lens=(4, 4),
-                sliding_window_size=window,
+                sliding_window_size=runner_window,
             )
             fixture = build_dense_attention_fixture(
                 self, case, head_dim=self.HEAD_DIM, hidden_size=self.HIDDEN_SIZE
             )
             self.addCleanup(fixture.runner._server_args_override.restore)
+            fixture.runner.model = fixture.actual_module
+            if layer_window != runner_window:
+                fixture.actual_module.attn.sliding_window_size = layer_window
+                fixture.case = replace(case, sliding_window_size=layer_window)
             config = fixture.runner.model_config
             config.is_multimodal = True
             config.is_encoder_decoder = cross
             config.has_noncausal_attention = False
+            config.has_custom_sliding_window = False
             with envs.SGLANG_FLASHINFER_USE_PAGED.override(False):
                 fixture.backend = FlashInferAttnBackend(fixture.runner)
             batch = fixture.forward_batch
@@ -239,7 +246,7 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                 batches += [("mixed", [None, image], False), ("text_again", None, True)]
             for name, mm_inputs, ragged in batches:
                 with self.subTest(
-                    prefix=prefix, window=window, cross=cross, batch=name
+                    prefix=prefix, window=layer_window, cross=cross, batch=name
                 ):
                     batch.mm_inputs = mm_inputs
                     actual = run_dense_fixture_eager(fixture)
