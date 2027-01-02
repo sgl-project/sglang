@@ -68,6 +68,59 @@ def test_qk_norm_matches_native(num_tokens, rope, cache_dtype):
                 _assert_close(out, ref)
 
 
+@pytest.mark.parametrize(
+    "num_q,num_kv,head_dim,num_tokens",
+    [
+        (32, 4, 64, 384),  # Multi-chunk Q (Q_CHUNK=16)
+        (12, 3, 80, 128),  # Non-power-of-2 heads and head_dim
+        (8, 1, 128, 128),  # MQA (KV_BLOCK=1) + head_dim=128
+    ],
+)
+def test_qk_norm_multi_chunk_and_non_pow2(num_q, num_kv, head_dim, num_tokens):
+    torch.manual_seed(num_tokens + head_dim)
+    op = FusedQKNorm(
+        head_dim=head_dim, num_q_heads=num_q, num_kv_heads=num_kv, eps=1e-6
+    )
+    width = (num_q + 2 * num_kv) * head_dim
+    qkv = torch.randn(num_tokens, width + 64, device="cuda", dtype=torch.bfloat16)[
+        :, :width
+    ]
+    inv_freq = 1.0 / (
+        10000.0 ** (torch.arange(0, head_dim, 2, device="cuda") / head_dim)
+    )
+    freqs = torch.outer(torch.arange(_MAX_POS, device="cuda").float(), inv_freq)
+    cos_sin = torch.cat([freqs.cos(), freqs.sin()], dim=-1)
+    positions = torch.randint(0, _MAX_POS, (num_tokens,), device="cuda")
+    page = 128
+    num_pages = (num_tokens // page) + 4
+
+    def kv_store():
+        torch.manual_seed(0)
+        shape = (num_pages, num_kv, page, head_dim)
+        k_cache = torch.randn(shape, device="cuda").to(torch.float8_e4m3fn)
+        v_cache = torch.randn(shape, device="cuda").to(torch.float8_e4m3fn)
+        cache_loc = torch.randperm(num_pages * page, device="cuda")[:num_tokens]
+        cache_loc[0] = 0
+        return k_cache, v_cache, cache_loc
+
+    ref_store = kv_store()
+    ref_q, ref_k = op.forward_native(qkv, positions, cos_sin, kv_store=ref_store)
+    store = kv_store()
+    q, k = op(
+        qkv,
+        positions,
+        cos_sin,
+        kv_store=store,
+        indices_ready=True,
+        backend=KernelBackend.TRITON,
+    )
+    assert q.dtype == ref_q.dtype and k.dtype == ref_k.dtype
+    _assert_close(q, ref_q)
+    _assert_close(k, ref_k)
+    for out, ref in zip(store[:2], ref_store[:2]):
+        _assert_close(out, ref)
+
+
 def test_qk_norm_non_contiguous_cache_loc_with_indices_ready(monkeypatch):
     import sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store as qk_mod
 

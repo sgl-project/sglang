@@ -11,6 +11,7 @@ from sglang.srt.layers.int4fp8_utils import (
     quantize_int4_scale_columnwise,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     QuantizationConfig,
@@ -19,12 +20,15 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BAR_FORMAT, is_hip
+from sglang.srt.utils import BAR_FORMAT, is_gfx1250_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import DispatchOutput
 
 _is_hip = is_hip()
+# aiter has no INT4 MoE kernel on gfx1250. The triton runner computes the same thing
+# from the INT4 values stored as FP8, at twice the memory.
+_use_triton = is_gfx1250_supported()
 
 
 if _is_hip:
@@ -184,8 +188,12 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
 
             int4_w, int4_scale = quantize_int4_scale_columnwise(loaded_weight)
 
-            int4_w = pack_int4_to_int32(int4_w)
-            int4_scale /= fp8_scale
+            if _use_triton:
+                # FP8 holds -7..7 exactly; the INT4 scale is the whole scale.
+                int4_w = int4_w.float().to(param.dtype)
+            else:
+                int4_w = pack_int4_to_int32(int4_w)
+                int4_scale /= fp8_scale
 
             if shard_id in ["w1", "w3"]:
                 if shard_id == "w1":
@@ -267,14 +275,16 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
         )
         extra_weight_attrs["weight_loader"] = online_int4fp8_weight_loader
 
-        params_dtype = torch.uint32
         # WEIGHTS
         # INT4 MoE weight - INT32 packed
+        params_dtype, values_per_elem = torch.uint32, 8
+        if _use_triton:
+            params_dtype, values_per_elem = torch.float8_e4m3fn, 1
         w13_weight = torch.nn.Parameter(
             torch.empty(
                 num_experts,
                 2 * intermediate_size_per_partition,
-                hidden_size // 8,
+                hidden_size // values_per_elem,
                 dtype=params_dtype,
             ),
             requires_grad=False,
@@ -283,7 +293,7 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
             torch.empty(
                 num_experts,
                 hidden_size,
-                intermediate_size_per_partition // 8,
+                intermediate_size_per_partition // values_per_elem,
                 dtype=params_dtype,
             ),
             requires_grad=False,
@@ -348,6 +358,9 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
         tqdm_reset_no_print(self.online_quant_progress_bar, total=total)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if _use_triton:
+            return
+
         if _is_hip and not ON_GFX950:
             # CDNA3 does not support OCP FP8E4M3FN, but uses FP8E4M3FNUZ.
             # CDNA4 supports OCP FP8E4M3FN.
@@ -409,6 +422,11 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
 
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
+        if _use_triton and (
+            moe_runner_backend.is_auto() or moe_runner_backend.is_triton()
+        ):
+            self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
+            return
         if moe_runner_backend.is_auto() and get_moe_a2a_backend().supports_aiter():
             moe_runner_backend = MoeRunnerBackend.AITER
 
@@ -437,6 +455,17 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
         assert not moe_runner_config.no_combine, (
             f"no_combine={moe_runner_config.no_combine} is not supported."
         )
+
+        if _use_triton:
+            quant_info = TritonMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                use_fp8_w8a8=True,
+                per_channel_quant=True,
+                w13_scale=layer.w13_int4_scale.unsqueeze(-1),
+                w2_scale=layer.w2_int4_scale.unsqueeze(-1),
+            )
+            return self.runner.run(dispatch_output, quant_info)
 
         quant_info = AiterMoeQuantInfo(
             w13_weight=layer.w13_weight,

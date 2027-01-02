@@ -460,6 +460,8 @@ class Ideogram4DenoisingStage(DenoisingStage):
         return current_model(llm_cond=llm_cond_cache[branch], **call_kwargs)
 
     def _preprocess_sp_latents(self, batch: Req, server_args: ServerArgs):
+        # Ideogram4Transformer2DModel shards and gathers the joint sequence
+        # internally so positive, reference, and negative branches stay aligned.
         batch.did_sp_shard_latents = False
 
     def _postprocess_sp_latents(

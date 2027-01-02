@@ -54,7 +54,7 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
 )
-from sglang.srt.distributed.parallel_state import inplace_all_reduce
+from sglang.srt.distributed.parallel_state import GroupCoordinator, inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
@@ -1067,6 +1067,26 @@ class _HostTable:
             logger.info(msg)
 
 
+def _resolve_peer_cols_per_rank(
+    column_bounds: Optional[tuple[int, ...]],
+    shards: list[tuple[int, int]],
+) -> tuple[int, int]:
+    """Return (cols_per_rank, expected_cols) when every shard owns whole
+    contiguous hash columns, or (0, 0) to fall back to row binary search."""
+    if column_bounds is None or len(column_bounds) <= 1:
+        return 0, 0
+    world = len(shards)
+    n_cols = len(column_bounds) - 1
+    k = cols_per_rank(n_cols, world)
+    if k is not None and all(
+        shards[r]
+        == (column_bounds[r * k], column_bounds[(r + 1) * k] - column_bounds[r * k])
+        for r in range(world)
+    ):
+        return k, n_cols
+    return 0, 0
+
+
 class _PeerShards:
     """One rank's engram row shard in exportable device memory (CUDA VMM), with
     every TP peer's shard mapped into this process after `connect`.
@@ -1078,7 +1098,16 @@ class _PeerShards:
     process.
     """
 
-    def __init__(self, rows: int, dim: int, group, *, mxfp4: bool = False, prop=None):
+    def __init__(
+        self,
+        rows: int,
+        dim: int,
+        group,
+        *,
+        mxfp4: bool = False,
+        prop=None,
+        column_bounds: Optional[tuple[int, ...]] = None,
+    ):
         from sglang.srt.utils.cuda_vmm_utils import (
             VmmReservation,
             align_up,
@@ -1103,6 +1132,9 @@ class _PeerShards:
         self.w_bias: Optional[torch.Tensor] = None
         self.s_bias: Optional[torch.Tensor] = None
         self.starts: Optional[torch.Tensor] = None
+        self._column_bounds = column_bounds
+        self._cols_per_rank: int = 0
+        self._expected_cols: int = 0
 
     def views(self) -> tuple[torch.Tensor, torch.Tensor]:
         from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
@@ -1191,6 +1223,10 @@ class _PeerShards:
         self.w_bias = torch.tensor(w_bias, dtype=torch.int64, device=device)
         self.s_bias = torch.tensor(s_bias, dtype=torch.int64, device=device)
         self.starts = torch.tensor(starts, dtype=torch.int64, device=device)
+        self._cols_per_rank, self._expected_cols = _resolve_peer_cols_per_rank(
+            self._column_bounds,
+            shards,
+        )
         torch.cuda.synchronize()
 
     def lookup(self, indices: torch.Tensor) -> torch.Tensor:
@@ -1200,6 +1236,7 @@ class _PeerShards:
         out = torch.empty(
             *flat.shape, self.dim, dtype=torch.bfloat16, device=indices.device
         )
+        cpr = self._cols_per_rank if flat.shape[1] == self._expected_cols else 0
         engram_gather_peer(
             flat,
             out,
@@ -1209,6 +1246,7 @@ class _PeerShards:
             self.dim,
             FP8_BLOCK_SIZE,
             mxfp4=self.mxfp4,
+            cols_per_rank=cpr,
         )
         return out.view(*indices.shape, self.dim)
 
@@ -1600,7 +1638,11 @@ class EngramEmbedding(nn.Module):
             self.scale = nn.Parameter(scale, requires_grad=False)
         elif config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
             self.peer = _PeerShards(
-                self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4
+                self.rows,
+                dim,
+                get_parallel().tp_group,
+                mxfp4=mxfp4,
+                column_bounds=column_bounds,
             )
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
@@ -1839,6 +1881,16 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
+            if self._cp_all_to_all_enabled(forward_batch):
+                out = self._all_to_all_lookup(
+                    all_indices,
+                    [local_rows] * parallel.attn_cp_size,
+                    parallel.attn_cp_group,
+                    parallel.attn_cp_rank,
+                )
+                # The old SUM adds +0 from unowned shards, normalizing -0.
+                out.add_(0)
+                return out.view(*indices.shape, self.dim)
             start = parallel.attn_cp_rank * local_rows
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
@@ -1850,6 +1902,45 @@ class EngramEmbedding(nn.Module):
         ):
             return self._all_gather_lookup(indices)
         return self._lookup(indices)
+
+    def _cp_all_to_all_enabled(self, batch: Optional[ForwardBatch]) -> bool:
+        """Uniform, unpadded eager CP whose rank order matches the table shards.
+
+        CP pads hash rows with zeros rather than valid per-column IDs. Keep those
+        batches on the original lookup, using metadata shared by every CP rank.
+        """
+        parallel = get_parallel()
+        if (
+            self.lookup != EngramLookup.ALL_TO_ALL
+            or _is_hip
+            or self.host_table is None
+            or self._shared
+            or self._cols_per_rank is None
+            or parallel.attn_cp_size != self.tp_size
+            or parallel.attn_cp_group.ranks != parallel.tp_group.ranks
+            or batch is None
+            or not batch.forward_mode.is_extend_without_speculative()
+            or batch.attn_cp_metadata is None
+            or batch.extend_seq_lens_cpu is None
+            or is_in_breakable_cuda_graph()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        metadata = batch.attn_cp_metadata
+        counts = metadata.per_rank_actual_token
+        padded = metadata.max_rank_len
+        return (
+            counts is not None
+            and padded is not None
+            and len(counts) == self.tp_size
+            and len(padded) == self.tp_size
+            # Small CP batches are launch-bound; retain the cheaper reduction.
+            and counts[0] >= 64
+            and all(n == counts[0] for n in counts)
+            and list(padded) == list(counts)
+            and sum(counts) == metadata.total_seq_lens
+            and sum(batch.extend_seq_lens_cpu) == metadata.total_seq_lens
+        )
 
     def dequant_staged(
         self,
@@ -2047,13 +2138,25 @@ class EngramEmbedding(nn.Module):
     def _dp_all_to_all_lookup(
         self, ids: torch.Tensor, sizes: list[int]
     ) -> torch.Tensor:
+        parallel = get_parallel()
+        return self._all_to_all_lookup(
+            ids, sizes, parallel.tp_group, parallel.attn_dp_rank
+        )
+
+    def _all_to_all_lookup(
+        self,
+        ids: torch.Tensor,
+        sizes: list[int],
+        group: GroupCoordinator,
+        rank: int,
+    ) -> torch.Tensor:
         """Look up this rank's own hash columns for every token, then send each rank
         its part, 1/tp of the bytes a reduce-scatter moves. Hash ids are [token,
-        n-gram size, head], so the columns are in that order."""
-        parallel = get_parallel()
-        group = parallel.tp_group
-        k, n = self._cols_per_rank, sizes[parallel.attn_dp_rank]
-        start = parallel.tp_rank * k
+        n-gram size, head], so the columns are in that order. ``sizes`` and
+        ``rank`` describe token ownership in group order; that order must also
+        match the TP column shards established by the checkpoint loader."""
+        k, n = self._cols_per_rank, sizes[rank]
+        start = group.rank_in_group * k
         own = ids.flatten(1)[:, start : start + k].contiguous()
         values = self._owned_rows(own).view(own.shape[0], -1)
         recv = values.new_empty((self.tp_size * n, values.shape[1]))

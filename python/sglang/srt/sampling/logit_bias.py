@@ -5,7 +5,7 @@ their token ids."""
 from __future__ import annotations
 
 from array import array
-from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence
 
 import numpy as np
 import torch
@@ -65,6 +65,9 @@ class LogitBiasRows(NamedTuple):
         logits[index] = (logits[index] + self.values[:, None]).to(logits.dtype)
 
 
+_EMPTY_MOVED = np.empty(0, dtype=np.int64)
+
+
 class LogitBiasStore:
     """Each request slot's logit_bias entries on the device: one contiguous run per
     slot in a flat buffer, located by the slot's offset and count in
@@ -82,21 +85,31 @@ class LogitBiasStore:
         self.end = 0
 
     def write(
-        self, slots: List[int], entries: List[Optional[LogitBiasEntries]]
+        self,
+        slots: Sequence[int] | np.ndarray,
+        entries: Sequence[Optional[LogitBiasEntries]],
     ) -> np.ndarray:
         """Store each slot's entries (None for none) and set its offset and count.
         Returns the other slots whose runs a compaction moved (empty without one)."""
-        self.counts_host[slots] = 0
-        self.has_logit_bias_host[slots] = [e is not None for e in entries]
+        slots_np = (
+            slots
+            if isinstance(slots, np.ndarray)
+            else np.asarray(slots, dtype=np.int64)
+        )
+        self.counts_host[slots_np] = 0
+        if not any(e is not None for e in entries):
+            self.has_logit_bias_host[slots_np] = False
+            return _EMPTY_MOVED
+        self.has_logit_bias_host[slots_np] = [e is not None for e in entries]
         counts = np.array(
             [0 if e is None else len(e.values) // 4 for e in entries], dtype=np.int64
         )
         num_new = int(counts.sum())
-        moved = np.empty(0, dtype=np.int64)
+        moved = _EMPTY_MOVED
         if self.end + num_new > self.buffer.shape[1]:
             moved = self._compact(num_new)
-        self.offsets_host[slots] = self.end + np.cumsum(counts) - counts
-        self.counts_host[slots] = counts
+        self.offsets_host[slots_np] = self.end + np.cumsum(counts) - counts
+        self.counts_host[slots_np] = counts
         if num_new:
             biased = [e for e in entries if e is not None]
             # One copy of 32-bit words: every token id, then every value.
