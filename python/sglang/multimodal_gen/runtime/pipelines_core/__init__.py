@@ -29,8 +29,8 @@ logger = init_logger(__name__)
 
 
 def __getattr__(name: str) -> Any:
-    # The pipeline classes and hub helpers import every loader, model layer and
-    # diffusers; light importers of this package (Req, schedule_batch) must not.
+    # The pipeline classes import every loader, model layer and diffusers. Light
+    # importers of this package (Req, schedule_batch) must not.
     if name == "ComposedPipelineBase":
         from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
             ComposedPipelineBase,
@@ -43,10 +43,6 @@ def __getattr__(name: str) -> Any:
         )
 
         return LoRAPipeline
-    if name in ("maybe_download_model", "verify_model_config_and_directory"):
-        from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
-
-        return getattr(hf_diffusers_utils, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
