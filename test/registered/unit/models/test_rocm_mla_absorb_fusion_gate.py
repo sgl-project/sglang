@@ -1,17 +1,17 @@
 """The gates that route ROCm MLA through fused RoPE + KV-write kernels.
 
-Two predicates: the gfx95 one that also folds in the q absorb, and the gfx1250
-decode one for fused_qk_rope_cat_and_cache_mla. Every term names a branch the
+Two predicates: the gfx942/gfx95 one that also folds in the q absorb, and the
+gfx1250 decode one for fused_qk_rope_cat_and_cache_mla. Every term names a branch the
 unfused path would otherwise have taken, so the fused path is only equivalent
 where all of them hold. A term quietly dropped would route a shape the kernel
 does not implement, and the wrong answer would look like a plausible one.
 
-The gfx95 caller carries one further term, ``not q_replicate_active``, which
-needs a ForwardBatch to evaluate and so is not part of that predicate.
+The gfx942/gfx95 caller carries one further term, ``not q_replicate_active``,
+which needs a ForwardBatch to evaluate and so is not part of that predicate.
 
-On gfx942 an FP8 ``w_vc`` reaches the V absorb's torch.bmm, which takes bf16.
+On gfx942 the V absorb's torch.bmm fallback takes bf16 even for an FP8 ``w_vc``.
 ``post_load_weights`` dequantizes it once (``w_vc_bf16``); a reload writes into the
-same tensor, which CUDA graphs captured before the reload still read. CP decode
+same tensor, which graphs captured on that fallback still read. CP decode
 attention TP cuts ``w_vc`` to a rank's heads for a decode step, and the kept
 tensor with it.
 """
@@ -56,13 +56,21 @@ def _attn(**overrides):
     return attn
 
 
+def _can_fuse(attn, is_capture_mode=True):
+    return _CAN_FUSE(attn, is_capture_mode=is_capture_mode)
+
+
 class TestFusedAbsorbGate(CustomTestCase):
     def setUp(self):
         # The first term is the platform, and it short-circuits everything else;
         # patch it so the remaining terms are reachable off gfx95.
-        self._saved = forward_mla_rocm._use_aiter_gfx95
-        forward_mla_rocm._use_aiter_gfx95 = True
-        self.addCleanup(setattr, forward_mla_rocm, "_use_aiter_gfx95", self._saved)
+        self.platform(aiter=True, gfx95=True)
+
+    def platform(self, *, aiter, gfx95):
+        for name, value in (("_use_aiter", aiter), ("_use_aiter_gfx95", gfx95)):
+            patcher = mock.patch.object(forward_mla_rocm, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_dcp_turns_it_off(self):
         """DCP decode all-gathers q_nope_out, which this path never produces.
@@ -70,7 +78,74 @@ class TestFusedAbsorbGate(CustomTestCase):
         Without this term the fused branch sets q_nope_out to None and
         all_gather_q_for_mla_decode dereferences it.
         """
-        self.assertFalse(_CAN_FUSE(_attn(dcp_size=2)))
+        self.assertFalse(_can_fuse(_attn(dcp_size=2)))
+
+    def test_gfx942_fuses_only_under_capture(self):
+        """gfx942 absorbs q with the fp8 kernel only under CUDA graph capture,
+        so the fused kernel, which folds in that absorb, is held to the same rule."""
+        self.platform(aiter=True, gfx95=False)
+        fnuz = _attn(w_kc=SimpleNamespace(dtype=torch.float8_e4m3fnuz))
+        self.assertTrue(_can_fuse(fnuz, is_capture_mode=True))
+        self.assertFalse(_can_fuse(fnuz, is_capture_mode=False))
+
+    def test_fused_bmm_writes_contiguous_device_slots(self):
+        from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+
+        cache = torch.empty(8, 1, 576)
+        resident = _pool(cache)
+        hisparse = HiSparseDSATokenToKVPool(
+            size=64,
+            page_size=64,
+            kv_lora_rank=512,
+            dtype=torch.bfloat16,
+            qk_rope_head_dim=64,
+            layer_num=1,
+            device="cpu",
+            index_head_dim=128,
+            enable_memory_saver=False,
+            kv_cache_dim=576,
+        )
+        mapping = torch.zeros(65, dtype=torch.int64)
+        mapping[17], mapping[18], mapping[-1] = 3, 5, -1
+        hisparse.register_mapping(mapping)
+        attn = _attn(
+            kv_cache_dtype="bfloat16",
+            attn_mqa=_Mqa(),
+            w_kc=torch.empty(0, 0, 0),
+            w_scale=None,
+            rotary_emb=SimpleNamespace(
+                cos_cache=None, sin_cache=None, is_neox_style=False
+            ),
+        )
+        for pool, locations, expected in (
+            (resident, torch.tensor([3, 21, 5, 22, -1, 23])[::2], [3, 5, -1]),
+            (hisparse, torch.tensor([17, 18, -1, 19, 0]), [3, 5, -1, 0, 0]),
+        ):
+            original = locations.clone()
+            with (
+                self.subTest(pool=type(pool).__name__),
+                mock.patch.object(
+                    forward_mla_rocm, "get_token_to_kv_pool", return_value=pool
+                ),
+                mock.patch.object(
+                    forward_mla_rocm,
+                    "get_kv_layers",
+                    return_value=resident.layer_router,
+                ),
+                mock.patch.object(
+                    forward_mla_rocm,
+                    "fused_fp8_bmm_rope_cat_and_cache_mla",
+                    lambda *args, **kwargs: args,
+                    create=True,
+                ),
+            ):
+                args = forward_mla_rocm._fused_bmm_rope_cat_and_cache(
+                    attn, torch.empty(0, 0, 0), None, None, None, None, locations
+                )
+                self.assertIs(args[6], cache)
+                self.assertTrue(args[7].is_contiguous())
+                torch.testing.assert_close(args[7], torch.tensor(expected))
+                torch.testing.assert_close(locations, original)
 
 
 _ROPE_HEAD_DIM = 64
@@ -256,6 +331,7 @@ class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):
             kv_a_layernorm=lambda x: x,
             q_b_proj=SimpleNamespace(weight=torch.empty(1)),
             q_b_proj_forward=lambda q: torch.zeros(self.T, self.H, 192),
+            w_kc=SimpleNamespace(dtype=torch.bfloat16),
             w_kc_qrep=None,
             q_b_proj_qrep_weight=None,
         )
@@ -394,6 +470,8 @@ class _Gfx1250Case(CustomTestCase):
         # The first term is the platform and short-circuits everything else;
         # patch it so the remaining terms are reachable off gfx1250.
         self.patch_attr(forward_mla_rocm, "_use_gfx1250_fused_mla_rope", True)
+        # Pin the gfx942/gfx95 fused path off too, or a ROCm host takes it.
+        self.patch_attr(forward_mla_rocm, "_use_aiter_fused_mla_rope", False)
         self.patch_attr(forward_mla_rocm, "_use_aiter_gfx95", False)
         self.patch_attr(forward_mla_rocm, "_is_gfx95_supported", False)
         self.use_pool(SimpleNamespace(dtype=torch.bfloat16))
@@ -570,7 +648,9 @@ def _v_absorb(attn, attn_output, *, piecewise):
         is_in_tc_piecewise_cuda_graph=lambda: piecewise,
         get_exec=lambda: SimpleNamespace(kernel=kernel),
     ):
-        return forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+        return forward_mla_rocm.rocm_absorb_v_bmm(
+            attn, attn_output, is_capture_mode=False
+        )
 
 
 @contextmanager
