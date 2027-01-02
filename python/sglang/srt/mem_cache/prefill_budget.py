@@ -109,8 +109,8 @@ class DecodingRequest(NamedTuple):
     # Tokens only it holds, freed when it finishes: its prompt past
     # ``prefix_path`` and its output so far.
     private_tokens: int
-    # The tree nodes its lock holds, (node, tokens), root first. A node several
-    # requests hold is counted once and freed when its last user finishes.
+    # The tree nodes its lock holds, (node, tokens), root first. The path is
+    # ancestor-closed, so a shared node also shares every ancestor before it.
     prefix_path: Tuple[Tuple[Hashable, int], ...] = ()
 
 
@@ -159,14 +159,14 @@ class DecodeProjection(NamedTuple):
             if r.tokens_left <= 0
             for node, _ in r.prefix_path
         }
-        last_user: Dict[Hashable, Tuple[int, int]] = {}
-        for i, r in enumerate(finishes):
-            for node, tokens in r.prefix_path:
-                if node not in held:
-                    last_user[node] = (i, tokens)
         released = [0] * len(finishes)
-        for i, tokens in last_user.values():
-            released[i] += tokens
+        # Walk latest finishers first. A claimed node's ancestors are already claimed.
+        for i in reversed(range(len(finishes))):
+            for node, tokens in reversed(finishes[i].prefix_path):
+                if node in held:
+                    break
+                held.add(node)
+                released[i] += tokens
         peak, freed = 0, 0
         for i, r in enumerate(finishes):
             # tokens_left is conservative: the last token is never stored.
