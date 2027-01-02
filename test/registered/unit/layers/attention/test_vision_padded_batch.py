@@ -34,6 +34,14 @@ BACKENDS = [
             torch.cuda.get_device_capability()[0] != 9, reason="FA3 requires sm_90"
         ),
     ),
+    pytest.param(
+        vision.VisionFlash4Attention,
+        id="fa4",
+        marks=pytest.mark.skipif(
+            torch.cuda.get_device_capability()[0] != 10,
+            reason="FA4 requires sm_100/sm_103",
+        ),
+    ),
 ]
 
 
@@ -204,6 +212,89 @@ def test_uniform_tiles_keep_packed_path(backend, use_metadata, monkeypatch):
             atol=2e-2,
             rtol=2e-2,
         )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_idefics2_uniform_crops_keep_packed_path(backend, monkeypatch):
+    """Phi-4's equal-size crops reach Idefics2 with no tgt_sizes: uniform offsets."""
+    from sglang.srt.models.idefics2 import Idefics2VisionTransformer
+
+    torch.manual_seed(0)
+    bsz, seq_len = 4, 1024
+    q, k, v = _qkv(bsz * seq_len)
+    cu_seqlens = Idefics2VisionTransformer.compute_cu_seqlens(
+        None, input_embeds=q.new_empty(bsz, seq_len)
+    )
+    assert cu_seqlens is vision._get_cu_seqlens_for_shape(bsz, seq_len, device=q.device)
+    metadata = vision.prepare_vision_attention_metadata(cu_seqlens, device=q.device)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("uniform crops must not allocate a zeroed output")
+
+    monkeypatch.setattr(vision.torch, "zeros_like", fail)
+    out = backend().forward(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        bsz=bsz,
+        seq_len=seq_len,
+        softmax_scale=HEAD_DIM**-0.5,
+        forward_metadata=metadata,
+    )
+    monkeypatch.undo()
+
+    for b in range(bsz):
+        rows = slice(b * seq_len, (b + 1) * seq_len)
+        torch.testing.assert_close(
+            out[rows].float(),
+            _reference(q[rows], k[rows], v[rows]),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 10,
+    reason="FA4 requires sm_100/sm_103",
+)
+@pytest.mark.parametrize("use_metadata", [True, False])
+def test_fa4_padded_batch_reuses_prepared_seq_lens(use_metadata, monkeypatch):
+    torch.manual_seed(0)
+    lens = [13, 20, 20]
+    bsz, seq_len = len(lens), max(lens)
+    q, k, v = _qkv(bsz * seq_len)
+    cu_seqlens = _cu_seqlens(lens)
+    metadata = (
+        vision.prepare_vision_attention_metadata(cu_seqlens, device=q.device)
+        if use_metadata
+        else None
+    )
+    flash_attn_func = vision.flash_attn_func
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return flash_attn_func(*args, **kwargs)
+
+    monkeypatch.setattr(vision, "flash_attn_func", record)
+    vision.VisionFlash4Attention().forward(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        bsz=bsz,
+        seq_len=seq_len,
+        softmax_scale=HEAD_DIM**-0.5,
+        forward_metadata=metadata,
+    )
+    assert len(calls) == 1
+    seqused_q = calls[0]["seqused_q"]
+    if use_metadata:
+        assert seqused_q is metadata.seq_lens
+        assert calls[0]["seqused_k"] is metadata.seq_lens
+    else:
+        assert seqused_q.tolist() == lens
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
