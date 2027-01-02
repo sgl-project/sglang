@@ -35,7 +35,7 @@ __global__ void __launch_bounds__(H* D / kVec) gate_sink_kernel(
     int64_t sl0,
     int64_t sl1,
     int64_t ss) {
-  int const row = blockIdx.x;
+  int64_t const row = blockIdx.x;
   int const col = threadIdx.x * kVec;
   int const head = col / D;
   int const source_head = head + (head / GROUP) * (PADDED_GROUP - GROUP);
