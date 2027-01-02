@@ -15,18 +15,16 @@ logger = logging.getLogger(__name__)
 
 _GCML_OPEN = "<｜GCML｜tool_calls>"
 _GCML_CLOSE = "</｜GCML｜tool_calls>"
-_GCML_INVOKE_RE = re.compile(
+_GCML_PARAM_CLOSE = "</｜GCML｜parameter>"
+_GCML_TOP_LEVEL_RE = re.compile(
     r"<｜GCML｜invoke\s+name=\"(?P<name>[^\"]*)\"\s*>"
-    r"(?P<body>.*?)"
-    r"</｜GCML｜invoke>",
-    re.DOTALL,
+    r"|(?P<block_close></｜GCML｜tool_calls>)"
 )
-_GCML_PARAM_RE = re.compile(
+_GCML_INVOKE_TOKEN_RE = re.compile(
     r"<｜GCML｜parameter\s+name=\"(?P<name>[^\"]*)\"\s+"
     r"string=\"(?P<is_string>true|false)\"\s*>"
-    r"(?P<value>.*?)"
-    r"</｜GCML｜parameter>",
-    re.DOTALL,
+    r"|(?P<invoke_close></｜GCML｜invoke>)"
+    r"|(?P<block_close></｜GCML｜tool_calls>)"
 )
 _TRAILING_MARKER_RE = re.compile(r"(?:<\|message_sep\|>|</s>)+\s*$")
 
@@ -35,19 +33,42 @@ def _strip_trailing_markers(text: str) -> str:
     return _TRAILING_MARKER_RE.sub("", text)
 
 
-def _parse_gcml_invoke_body(body: str) -> Dict[str, Any]:
-    """Parse the <｜GCML｜parameter ...> entries inside one invoke block."""
-    args: Dict[str, Any] = {}
-    for m in _GCML_PARAM_RE.finditer(body):
-        raw = m.group("value")
-        if m.group("is_string") == "true":
-            args[m.group("name")] = raw
-            continue
-        try:
-            args[m.group("name")] = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
-            args[m.group("name")] = raw
-    return args
+def _parse_gcml_param_value(raw: str, is_string: bool) -> Any:
+    if is_string:
+        return raw
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return raw
+
+
+def _parse_gcml_invokes(text: str) -> List[Dict[str, Any]]:
+    invokes: List[Dict[str, Any]] = []
+    pos = 0
+    while True:
+        top_match = _GCML_TOP_LEVEL_RE.search(text, pos)
+        if top_match is None or top_match.group("block_close") is not None:
+            break
+        invoke_name = top_match.group("name")
+        pos = top_match.end()
+        args: Dict[str, Any] = {}
+        while True:
+            token = _GCML_INVOKE_TOKEN_RE.search(text, pos)
+            if token is None or token.group("block_close") is not None:
+                return invokes
+            if token.group("invoke_close") is not None:
+                invokes.append({"name": invoke_name, "arguments": args})
+                pos = token.end()
+                break
+            val_start = token.end()
+            close_pos = text.find(_GCML_PARAM_CLOSE, val_start)
+            if close_pos == -1:
+                return invokes
+            args[token.group("name")] = _parse_gcml_param_value(
+                text[val_start:close_pos], token.group("is_string") == "true"
+            )
+            pos = close_pos + len(_GCML_PARAM_CLOSE)
+    return invokes
 
 
 class GigaChat35Detector(BaseFormatDetector):
@@ -70,15 +91,7 @@ class GigaChat35Detector(BaseFormatDetector):
             )
 
         leading, _, after_open = text.partition(self.bot_token)
-        invokes_body, _, _ = after_open.partition(self.eot_token)
-
-        actions = [
-            {
-                "name": m.group("name"),
-                "arguments": _parse_gcml_invoke_body(m.group("body")),
-            }
-            for m in _GCML_INVOKE_RE.finditer(invokes_body)
-        ]
+        actions = _parse_gcml_invokes(after_open)
         if not actions:
             return StreamingParseResult(
                 normal_text=_strip_trailing_markers(text), calls=[]
@@ -112,16 +125,15 @@ class GigaChat35Detector(BaseFormatDetector):
             self._tool_indices = self._get_tool_indices(tools)
 
         _, _, after_open = current_text.partition(self.bot_token)
-        invokes_body, _, _ = after_open.partition(self.eot_token)
-        matches = list(_GCML_INVOKE_RE.finditer(invokes_body))
+        invokes = _parse_gcml_invokes(after_open)
         calls: List[ToolCallItem] = []
-        for i in range(self._emitted_invokes, len(matches)):
-            m = matches[i]
-            name = m.group("name")
+        for i in range(self._emitted_invokes, len(invokes)):
+            invoke = invokes[i]
+            name = invoke["name"]
             if name not in self._tool_indices:
                 logger.warning(f"[GigaChat35] undefined function call: {name}")
                 continue
-            args = _parse_gcml_invoke_body(m.group("body"))
+            args = invoke["arguments"]
             args_json = json.dumps(args, ensure_ascii=False)
             calls.append(ToolCallItem(tool_index=i, name=name, parameters=args_json))
             while len(self.prev_tool_call_arr) <= i:
@@ -131,7 +143,7 @@ class GigaChat35Detector(BaseFormatDetector):
                 self.streamed_args_for_tool.append("")
             self.streamed_args_for_tool[i] = args_json
 
-        self._emitted_invokes = len(matches)
+        self._emitted_invokes = len(invokes)
         return StreamingParseResult(calls=calls)
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
