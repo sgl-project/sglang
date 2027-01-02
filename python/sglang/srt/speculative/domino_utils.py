@@ -170,6 +170,7 @@ def corrector_unary_scores(
     if shard is not None:
         weight = weight[: shard.num_org_elements_padded]
     batch_size, num_slots = hidden.shape[:2]
+    num_unary_slots = min(num_unary_slots, num_slots)
     # As rows: matmul runs a strided 3-D input one request at a time, 1.3 ms
     # against 0.07 ms at batch 32 on B300.
     local = F.linear(hidden.reshape(batch_size * num_slots, -1), weight)
