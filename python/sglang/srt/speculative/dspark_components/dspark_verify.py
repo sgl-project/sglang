@@ -114,6 +114,7 @@ class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
     expert_distribution_metrics: Optional[ExpertDistributionMetrics]
+    indexer_topk_output: object = None
 
 
 def candidate_request_length_bound(
@@ -600,6 +601,7 @@ class TargetVerifyExecutor:
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             expert_distribution_metrics=target_out.expert_distribution_metrics,
+            indexer_topk_output=target_out.indexer_topk_output,
         )
 
     def commit_hidden(

@@ -44,6 +44,7 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    draft_model_context,
     entry_leaf_values,
     model_execution_config,
 )
@@ -1660,7 +1661,12 @@ class ModelRunner:
             )
         )
 
+    @_in_model_scope
     def init_indexer_capturer(self):
+        if self.is_draft_worker:
+            # A colocated draft must never replace the target capture buffer.
+            return
+
         set_global_indexer_capturer(
             create_indexer_capturer(
                 model_config=self.model_config,
@@ -1669,6 +1675,7 @@ class ModelRunner:
                 ),
                 max_running_requests=self.max_running_requests,
                 device=self.device,
+                max_decode_tokens=self._max_decode_capture_tokens(),
             )
         )
 
@@ -2002,7 +2009,10 @@ class ModelRunner:
 
     def model_context(self):
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
-        return get_model().override(**entry_leaf_values(self.execution_config))
+        ctx = get_model().override(**entry_leaf_values(self.execution_config))
+        if self.is_draft_worker and get_global_indexer_capturer() is not None:
+            return draft_model_context(ctx)
+        return ctx
 
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
@@ -2359,7 +2369,10 @@ class ModelRunner:
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
             )
 
-        if (indexer_capturer := get_global_indexer_capturer()) is not None:
+        if (
+            not self.is_draft_worker
+            and (indexer_capturer := get_global_indexer_capturer()) is not None
+        ):
             output.indexer_topk_output = indexer_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,

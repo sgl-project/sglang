@@ -278,18 +278,28 @@ def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
     return values
 
 
-@contextlib.contextmanager
 def model_role_scope(role: ModelRole):
     """Select ``role``'s installed entry for work on that model outside its
     runner, restoring the previous values on exit (including on exceptions).
     Selects nothing when no entry was resolved."""
-    from sglang.srt.runtime_context import get_model
+    from sglang.srt.runtime_context import get_model, get_resources
 
     entry = model_execution_config(role)
-    if entry is None:
-        yield
-        return
-    with get_model().override(**entry_leaf_values(entry)):
+    ctx = (
+        get_model().override(**entry_leaf_values(entry))
+        if entry is not None
+        else contextlib.nullcontext()
+    )
+    if role is ModelRole.DRAFT and get_resources().indexer_capturer is not None:
+        return draft_model_context(ctx)
+    return ctx
+
+
+@contextlib.contextmanager
+def draft_model_context(model_ctx):
+    from sglang.srt.state_capturer.indexer_topk import disable_indexer_capture
+
+    with model_ctx, disable_indexer_capture():
         yield
 
 
