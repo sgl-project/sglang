@@ -1653,10 +1653,15 @@ class ZmqEventPublisher(EventPublisher):
         )
 
     def _start_replay(self, client_id: bytes, start_seq: int) -> None:
-        # Pin this request's retained payloads while live events rotate the buffer.
-        # Admission and idle limits bound the number and lifetime of snapshots.
+        # Pin only the requested suffix before live events rotate the buffer.
+        # Sequence numbers increase but a failed publish can leave a gap.
+        batches = deque()
+        for batch in reversed(self._buffer):
+            if batch[0] < start_seq:
+                break
+            batches.appendleft(batch)
         self._pending_replays[client_id] = _ReplayState(
-            batches=deque((seq, buf) for seq, buf in self._buffer if seq >= start_seq),
+            batches=batches,
             last_progress=time.monotonic(),
         )
 
