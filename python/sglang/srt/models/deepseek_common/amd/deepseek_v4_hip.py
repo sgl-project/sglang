@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.layernorm.mhc_boundary_hip import hc_boundary_supported
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -211,7 +212,8 @@ def init_decoder_layer(layer, quant_config) -> None:
     """The ROCm state of DeepseekV4DecoderLayerBase.__init__. input_layernorm also emits the
     pre-quantized operand of the dense projections (whether wqkv_a consumes native MXFP8
     resolves on first use), and on gfx950 one launch runs hc_post, the pre-collapse and
-    the mixing stats; the kernel only supports hc_mult 4."""
+    the mixing stats; the kernel only supports hc_mult 4 and a hidden size of whole
+    64-column tiles."""
     layer.fused_rmsnorm_fp8_quant = gfx95_dense.fused_rmsnorm_fp8_quant_eligible(
         quant_config
     )
@@ -225,7 +227,7 @@ def init_decoder_layer(layer, quant_config) -> None:
     layer.hc_boundary_fused = (
         (_is_gfx95_supported or GFX942_MHC_BOUNDARY)
         and layer.hc_pre_from_prev_sublayer
-        and layer.hc_mult == 4
+        and hc_boundary_supported(layer.hc_mult, layer.hidden_size)
     )
 
 

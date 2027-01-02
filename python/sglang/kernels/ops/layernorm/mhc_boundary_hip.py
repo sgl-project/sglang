@@ -711,6 +711,12 @@ def _hc_boundary_partials(
     return part_mix, part_sq
 
 
+def hc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
+    """Whether hc_boundary_fused_deferred takes [M, hc_mult, hidden_size] streams: four
+    copies, and whole BLOCK_K-column tiles, as its grid never covers a partial last tile."""
+    return hc_mult == 4 and hidden_size % _HC_BOUNDARY_BLOCK_K == 0
+
+
 def hc_boundary_fused_deferred(
     x: Optional[torch.Tensor],
     residual: torch.Tensor,

@@ -1,6 +1,8 @@
 """The ROCm mHC boundary, its gfx950 prefill regime and the norm hosting its sinkhorn match the unfused forms."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -166,6 +168,28 @@ class TestHcBoundaryFused(CustomTestCase):
             idx = torch.tensor(rows, device="cuda")
             sub = hc_mix_stats_sinkhorn(residual[idx].contiguous(), *args)
             self.assertTrue(_all_equal(sub, [t[idx] for t in full]), rows)
+
+
+@unittest.skipUnless(_IS_HIP, "hc_boundary_fused is the ROCm path")
+class TestHcBoundaryEligibility(CustomTestCase):
+    """init_decoder_layer offers the boundary only at the widths its kernel takes."""
+
+    def _offered(self, hidden_size):
+        from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip
+
+        layer = SimpleNamespace(
+            hidden_size=hidden_size, hc_mult=HC, hc_pre_from_prev_sublayer=True
+        )
+        # gfx950 always offers the boundary; gfx942 with SGLANG_HIP_GFX942_MHC_BOUNDARY
+        with patch.object(deepseek_v4_hip, "GFX942_MHC_BOUNDARY", True):
+            deepseek_v4_hip.init_decoder_layer(layer, None)
+        return layer.hc_boundary_fused
+
+    def test_partial_last_tile_stays_unfused(self):
+        """A hidden size with a partial last tile (5152 is 80 tiles and 32 columns) keeps
+        the unfused path; the boundary kernel asserts whole tiles."""
+        self.assertTrue(self._offered(H))
+        self.assertFalse(self._offered(H + 32))
 
 
 @unittest.skipUnless(_IS_HIP, "rmsnorm_with_sinkhorn is the ROCm path")
