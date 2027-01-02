@@ -94,6 +94,12 @@ def test_gather_dequant_fp4_block16_matches_reference(head_dim):
     torch.testing.assert_close(got_k, ref_k[active_slots], rtol=0, atol=0)
     torch.testing.assert_close(got_v, ref_v[active_slots], rtol=0, atol=0)
 
+    pool_k, pool_v = gather_dequant_fp4_block16_kv(
+        k_fp4, k_scale, v_fp4, v_scale, kv_indices=None
+    )
+    torch.testing.assert_close(pool_k, ref_k, rtol=0, atol=0)
+    torch.testing.assert_close(pool_v, ref_v, rtol=0, atol=0)
+
     empty_idx = torch.empty((0,), dtype=torch.int32, device="cuda")
     ek, ev = gather_dequant_fp4_block16_kv(
         k_fp4,
