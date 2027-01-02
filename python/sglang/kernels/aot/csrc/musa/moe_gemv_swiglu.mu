@@ -475,43 +475,53 @@ __global__ void musa_gemv_kernel(
     }
 
     if (threadIdx.x < BLOCK_N) {
-        int dst_n_idx = blockIdx.x * BLOCK_N + threadIdx.x;
-        if constexpr (is_swigelu) {
-            dst_n_idx = blockIdx.x * half_blockn + threadIdx.x;
-        }
-
         if constexpr (mul_routed_weight) {
             float score = (float)score_ptr[token_idx * topk + expert_idx];
             rst = rst * score;
         }
-
         if constexpr (is_swigelu) {
             shared_array[threadIdx.x] = rst;
-            if (threadIdx.x < half_blockn) {
-                float b = shared_array[threadIdx.x + half_blockn];
-                rst = rst * sigmoid(rst) * b;
-                c_ptr[token_idx * topk * n + expert_idx * n + dst_n_idx] = rst;
-            }
-        } else if constexpr (use_rms_norm) {
+        }
+    }
+
+    if constexpr (is_swigelu) {
+        __SYNCTHREADS_LM;
+        if (threadIdx.x < half_blockn) {
+            int dst_n_idx = blockIdx.x * half_blockn + threadIdx.x;
+            float b = shared_array[threadIdx.x + half_blockn];
+            rst = rst * sigmoid(rst) * b;
+            c_ptr[token_idx * topk * n + expert_idx * n + dst_n_idx] = rst;
+        }
+        return;
+    }
+
+    if (threadIdx.x < BLOCK_N) {
+        int dst_n_idx = blockIdx.x * BLOCK_N + threadIdx.x;
+
+        if constexpr (use_rms_norm) {
             float rms = rst * rst;
             int count_val = 0;
+            const int row_id = token_idx * topk + expert_idx;
+            constexpr unsigned int active_mask =
+                (BLOCK_N >= 32) ? 0xffffffffu : ((1u << BLOCK_N) - 1u);
 
             for (int offset = 1; offset < BLOCK_N; offset *= 2) {
-                float peer = __shfl_xor_sync(BLOCK_N, rms, offset);
+                float peer = __shfl_xor_sync(active_mask, rms, offset);
                 rms += peer;
             }
 
             if (threadIdx.x == 0) {
-                atomicAdd(sum_out, rms);
-                __threadfence_block();
-                atomicAdd((int*)(count), 1);
+                atomicAdd(sum_out + row_id, rms);
+                __threadfence();
+                atomicAdd((int*)(count + row_id), 1);
             }
 
             while (count_val < gridDim.x) {
-                count_val = count[0];
+                count_val = count[row_id];
             }
 
-            rms = sum_out[0];
+            const volatile float *volatile_sum_out = sum_out;
+            rms = volatile_sum_out[row_id];
             rst = rst * rsqrtf(rms / n + eps) * float(gamma[dst_n_idx]);
             c_ptr[token_idx * topk * n + expert_idx * n + dst_n_idx] = rst;
         } else {
@@ -579,10 +589,13 @@ void musa_fused_gemv(
     void *rms_gamma_ptr = nullptr;
     void *rms_sum_out_ptr = nullptr;
     void *rms_count_ptr = nullptr;
+    torch::Tensor sum_out;
+    torch::Tensor count;
 
-    if (use_rms_norm && gamma.has_value()) {
-        torch::Tensor sum_out = torch::zeros({1}, A.options().dtype(torch::kFloat));
-        torch::Tensor count = torch::zeros({1}, A.options().dtype(torch::kInt));
+    if (use_rms_norm) {
+        TORCH_CHECK(gamma.has_value(), "gamma must be provided when use_rms_norm is true.");
+        sum_out = torch::zeros({bseqlen * topk}, A.options().dtype(torch::kFloat));
+        count = torch::zeros({bseqlen * topk}, A.options().dtype(torch::kInt));
         rms_gamma_ptr = gamma.value().data_ptr();
         rms_sum_out_ptr = sum_out.data_ptr();
         rms_count_ptr = count.data_ptr();
