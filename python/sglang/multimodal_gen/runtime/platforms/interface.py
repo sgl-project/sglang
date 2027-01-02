@@ -275,12 +275,12 @@ class Platform:
         return self.is_rocm()
 
     @classmethod
-    @lru_cache(maxsize=1)
+    @torch.compiler.assume_constant_result
     def is_amp_supported(cls) -> bool:
         return True
 
     @classmethod
-    @lru_cache(maxsize=1)
+    @torch.compiler.assume_constant_result
     def is_float64_supported(cls) -> bool:
         return True
 

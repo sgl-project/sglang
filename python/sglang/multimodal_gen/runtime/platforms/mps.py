@@ -25,12 +25,12 @@ class MpsPlatform(Platform):
     dispatch_key: str = "MPS"
 
     @classmethod
-    @lru_cache(maxsize=1)
+    @torch.compiler.assume_constant_result
     def is_amp_supported(cls) -> bool:
         return False
 
     @classmethod
-    @lru_cache(maxsize=1)
+    @torch.compiler.assume_constant_result
     def is_float64_supported(cls) -> bool:
         return False
 

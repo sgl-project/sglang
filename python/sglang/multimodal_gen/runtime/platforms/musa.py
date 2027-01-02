@@ -71,7 +71,7 @@ class MusaPlatformBase(Platform):
     dispatch_key: str = "MUSA"
 
     @classmethod
-    @lru_cache(maxsize=1)
+    @torch.compiler.assume_constant_result
     def is_float64_supported(cls) -> bool:
         return False
 
