@@ -27,6 +27,7 @@ from sglang.kernels.ops.attention.fp4_block16_attention import (
     decode_attention_fp4_block16_fwd,
     gather_dequant_fp4_block16_kv,
 )
+from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
 from sglang.srt.layers.quantization.kvfp4_tensor import FP4MXBlock16KVQuantizeUtil
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -251,6 +252,49 @@ def test_decode_attention_fp4_block16_matches_full_dequant(q_heads, kv_heads, he
         sm_scale,
     )
     torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("q_heads,draft_len", [(32, 4), (12, 3), (20, 5)])
+def test_verify_fp4_block16_matches_full_dequant(q_heads, draft_len):
+    torch.manual_seed(42)
+    kv_heads, head_dim = 4, 128
+    slots = torch.randperm(1024, device="cuda")[:257]
+    pk, sk, pv, sv, ref_k, ref_v = _make_fp4_mx_pools(1024, kv_heads, head_dim, slots)
+    # Empty prefix, one partial tile and a longer prefix sharing the same slots.
+    kv_indices = torch.cat((slots[:29], slots))
+    kv_indptr = torch.tensor([0, 0, 29, 286], device="cuda", dtype=torch.int32)
+    qo_indptr = torch.arange(4, device="cuda", dtype=torch.int32) * draft_len
+    q = torch.randn(
+        3 * draft_len, q_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.randn(3 * draft_len, kv_heads, head_dim, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+
+    def verify(k_buf, v_buf, **kwargs):
+        out = torch.empty_like(q)
+        assert verify_splitkv_fwd(
+            q,
+            k,
+            v,
+            out,
+            k_buf,
+            v_buf,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            True,
+            None,
+            draft_len,
+            1.0,
+            1.0,
+            **kwargs,
+        )
+        return out
+
+    expected = verify(ref_k, ref_v)
+    actual = verify(pk, pv, fp4_scales=(sk, sv))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_page_size_16_decode_and_identity_extend_match_paged_reference():
