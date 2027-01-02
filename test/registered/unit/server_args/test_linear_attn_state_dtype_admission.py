@@ -34,6 +34,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         env_dtype=None,
         hf_config=None,
         kimi=False,
+        sm_major=10,
         **fields,
     ):
         server_args = ServerArgs(model_path="dummy", **fields)
@@ -41,9 +42,13 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         if checkpoint_dtype is not None:
             hf_config.mamba_ssm_dtype = checkpoint_dtype
         with ExitStack() as stack:
-            stack.enter_context(override_platform(is_cuda=True, is_sm100=True))
             stack.enter_context(
-                patch.object(torch.cuda, "get_device_capability", return_value=(10, 0))
+                override_platform(is_cuda=True, is_sm100=sm_major >= 10)
+            )
+            stack.enter_context(
+                patch.object(
+                    torch.cuda, "get_device_capability", return_value=(sm_major, 0)
+                )
             )
             stack.enter_context(patch.object(torch.version, "cuda", "13.0"))
             stack.enter_context(
@@ -91,6 +96,18 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                         self._handle(
                             **kwargs, **{f"linear_attn_{phase}_backend": "flashinfer"}
                         )
+
+    def test_flashinfer_rejected_for_a_float16_state_on_sm90(self):
+        """No FlashInfer state-pool kernel takes float16, so the launch must
+        fail instead of the first decode step."""
+        for phase in ("decode", "verify"):
+            with self.subTest(phase=phase):
+                with self.assertRaisesRegex(ValueError, "do not support"):
+                    self._handle(
+                        sm_major=9,
+                        mamba_ssm_dtype="float16",
+                        **{f"linear_attn_{phase}_backend": "flashinfer"},
+                    )
 
     def test_sm100_decode_default_follows_the_flag(self):
         """A bf16 state from the checkpoint or the variable alone keeps the
