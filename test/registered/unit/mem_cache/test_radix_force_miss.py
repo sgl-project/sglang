@@ -44,6 +44,37 @@ class _StubReq:
         return max(input_len - 1, 0)
 
 
+class TestMatchKvCacheSWARecomputeHit(unittest.TestCase):
+    def _match(self, max_prefix_len):
+        class _StubTreeCache:
+            def window_reprefill_tail_tokens(self, req=None):
+                return 0
+
+            def match_prefix(self, params):
+                return MatchResult(
+                    device_prefix_len=0,
+                    last_device_node=None,
+                    last_host_node=None,
+                    best_match_node=None,
+                    host_hit_length=0,
+                    swa_branching_seqlen=None,
+                    swa_recompute_hit_length=12288,
+                )
+
+        req = _StubReq(list(range(12289)))
+        req._compute_max_prefix_len = lambda input_len: max_prefix_len
+        match_kv_cache(req, _StubTreeCache())
+        return req
+
+    def test_a_recompute_hit_past_the_prefix_limit_is_dropped(self):
+        """Admission rematches under the request's prefix limit (prompt logprobs
+        from position 0 allow none), so a hit past it must not be planned for."""
+        self.assertEqual(self._match(12288).swa_recompute_hit_length, 12288)
+        req = self._match(0)
+        self.assertEqual(req.swa_recompute_hit_length, 0)
+        self.assertIsNone(req.swa_recompute_key)
+
+
 class TestMatchKvCacheForceMiss(unittest.TestCase):
     def test_swa_branching_seqlen_is_cleared_without_new_branch(self):
         class _StubTreeCache:

@@ -246,6 +246,7 @@ def _draft_worker(*, backend=None):
         attn_backend=AttentionBackend(),
         spec_aux_config=SpecAuxHiddenStateConfig(),
         spec_algorithm=SpeculativeAlgorithm.DSPARK,
+        sliding_window_size=None,
     )
     draft_config = Qwen3Config(
         hidden_size=8,
@@ -271,6 +272,7 @@ def _draft_worker(*, backend=None):
         model=draft,
         draft_attention_backend="triton",
         init_attention_backends=lambda: None,
+        sliding_window_size=None,
     )
     group = SimpleNamespace(world_size=1, rank_in_group=0, is_last_rank=True)
     with (
