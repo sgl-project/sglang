@@ -81,6 +81,7 @@ class MistralEagleModel(nn.Module):
                         layer_id=i,
                         prefix=add_prefix(f"layers.{i}", prefix),
                         quant_config=quant_config,
+                        is_draft=True,
                     )
                     for i in range(config.num_hidden_layers)
                 ]

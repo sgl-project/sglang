@@ -58,6 +58,7 @@ class LlamaDecoderLayer(LlamaDecoderLayer):
             quant_config=quant_config,
             prefix=prefix,
             stage_boundaries=False,
+            is_draft=True,
         )
 
         # Input layer concats embeds + target_hidden before qkv (input dim 2x).
