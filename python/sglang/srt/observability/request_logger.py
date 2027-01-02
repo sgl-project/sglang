@@ -188,6 +188,31 @@ class RequestLogger:
         headers = _extract_whitelisted_headers(request)
         multimodal = _summarize_multimodal(obj)
         obj_to_log = _redact_client_watermark(obj)
+        if (
+            self.log_requests_level >= 2
+            and obj.text is None
+            and obj.input_ids is not None
+            and tokenizer is not None
+        ):
+            # Decode onto the log copy only; writing the text back onto the
+            # live request would change how it is processed downstream.
+            try:
+                if obj.input_ids and isinstance(obj.input_ids[0], list):
+                    # Prefill node warmup while PD disaggregated.
+                    decoded = [
+                        tokenizer.decode(_input_ids, skip_special_tokens=False)
+                        for _input_ids in obj.input_ids
+                    ]
+                else:
+                    decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
+            except Exception:
+                # Undecodable ids (e.g. -1 or 2**32) must not fail the
+                # request in the logger or suppress the Receive line; the
+                # log copy already carries the raw input_ids, and request
+                # validation downstream reports the bad ids.
+                pass
+            else:
+                obj_to_log = dataclasses.replace(obj_to_log, text=decoded)
         if self.log_requests_format == "json":
             log_data = {
                 "rid": obj.rid,
@@ -204,24 +229,6 @@ class RequestLogger:
             self._log(
                 f"Receive: obj={_dataclass_to_string_truncated(obj_to_log, max_length, skip_names=skip_names)}{multimodal_str}{headers_str}"
             )
-
-        # FIXME: This is a temporary fix to get the text from the input ids.
-        # We should remove this once we have a proper way.
-        if (
-            self.log_requests_level >= 2
-            and obj.text is None
-            and obj.input_ids is not None
-            and tokenizer is not None
-        ):
-            if obj.input_ids and isinstance(obj.input_ids[0], list):
-                # Prefill node warmup while PD disaggregated.
-                decoded = [
-                    tokenizer.decode(_input_ids, skip_special_tokens=False)
-                    for _input_ids in obj.input_ids
-                ]
-            else:
-                decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
-            obj.text = decoded
 
     def log_openai_received_request(
         self,
