@@ -340,6 +340,116 @@ def test_sm120_verify_launch_is_bit_exact(
     )
 
 
+@_requires_sm120
+@pytest.mark.parametrize("T", [8, 10, 11, 16])
+def test_sm120_tree_stack_replay_and_commit(T: int):
+    """A captured verify must follow new parents and fold original node IDs."""
+    from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold import (
+        commit_gdn_replayssm_fold_all_layers,
+    )
+    from sglang.kernels.ops.attention.linear.gdn_tree_verify import (
+        _build_gdn_tree_order,
+        _gdn_tree_stack_verify,
+    )
+
+    H, HV, D = 2, 6, 128
+    inputs, state, slots, cu = _make_tensors(2, T, H, HV, D, D)
+    A_log, dt_bias, q, k, v, a, b = inputs
+    parents = slots.new_zeros((2, T))
+    rows = slots.new_tensor([2, 0])
+    rawk = k.new_zeros((3, H, T, D))
+    rawv = v.new_zeros((3, HV, T, D))
+    g = state.new_zeros((3, HV, T))
+    beta = torch.zeros_like(g)
+    snapshots = state.new_empty((2, T, HV, D, D))
+
+    def verify():
+        return _gdn_tree_stack_verify(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state_source=state,
+            initial_state_indices=slots,
+            ring_indices=rows,
+            retrieve_parent_token=parents,
+            tree_order=_build_gdn_tree_order(parents),
+            replayssm_rawk=rawk,
+            replayssm_rawv=rawv,
+            replayssm_g=g,
+            replayssm_beta=beta,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        verify()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = verify()
+
+    # At T=11 the two five-node subtrees force a third live state tile.
+    branch = [0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14]
+    for first in ([0] + list(range(T - 1)), branch[:T]):
+        parents[0].copy_(slots.new_tensor(first))
+        expected = run_fused_mtp(
+            *inputs,
+            state,
+            slots,
+            cu,
+            intermediate_states_buffer=snapshots,
+            intermediate_state_indices=slots,
+            cache_steps=T,
+            retrieve_parent_token=parents,
+        )
+        graph.replay()
+        assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+
+    # Request 0 follows 0 -> 1 -> 3 -> 7, tracking node 3 at depth 2.
+    checkpoint = torch.cat((state, torch.zeros_like(state)))
+
+    def commit(paths):
+        commit_gdn_replayssm_fold_all_layers(
+            checkpoint_state=checkpoint.unsqueeze(0),
+            rawv_cache=rawv.unsqueeze(0),
+            rawk_cache=rawk.unsqueeze(0),
+            g_cache=g.unsqueeze(0),
+            beta_cache=beta.unsqueeze(0),
+            ssm_state_indices=slots,
+            accept_lens=slots.new_tensor([4, 2]),
+            max_cache_len=T,
+            num_k_heads=H,
+            mamba_track_indices=slots.new_tensor([2, 3]),
+            mamba_steps_to_track=slots.new_tensor([3, -1]),
+            ring_indices=rows,
+            accept_index=slots.new_tensor(paths),
+            draft_token_num=T,
+        )
+
+    # A late index into another request must not even update the track slot.
+    original = checkpoint.clone()
+    commit([[0, 1, 3, T], [T, -1, -1, -1]])
+    assert torch.equal(checkpoint, original)
+
+    commit([[0, 1, 3, 7], [T, 2 * T - 1, -1, -1]])
+    assert torch.equal(checkpoint[0], snapshots[0, 7])
+    assert torch.equal(checkpoint[1], snapshots[1, -1])
+    assert torch.equal(checkpoint[2], snapshots[0, 3])
+    assert checkpoint[3].count_nonzero().item() == 0
+
+    # Either padding sentinel must suppress ring writes during graph replay.
+    slots[0], rows[1] = -1, -1
+    for ring in (rawk, rawv, g, beta):
+        ring.zero_()
+    graph.replay()
+    for tensor in (output, rawk, rawv, g, beta):
+        assert tensor.count_nonzero().item() == 0
+
+
 def _check_verify_launch(
     N, T, H, HV, *, dense_bv, tuple_bv, state_dtype=torch.float32, tree=False
 ):

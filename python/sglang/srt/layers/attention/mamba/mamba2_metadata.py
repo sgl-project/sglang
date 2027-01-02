@@ -119,6 +119,8 @@ class ForwardMetadata:
     # GDN FlashInfer verify on request-unit scratch: every layer's committed and
     # scratch slots in the arena view, built once per forward.
     arena_verify_indices: Optional["ArenaVerifyIndices"] = None
+    # Built from the first tree convolution's parent table, once per forward.
+    gdn_tree_order: Optional[torch.Tensor] = None
     # GDN prefill on packed copies of a strided state pool: built by the first
     # layer that stages and shared by the rest of the forward.
     prefill_state_staging: Optional["PoolStaging"] = None

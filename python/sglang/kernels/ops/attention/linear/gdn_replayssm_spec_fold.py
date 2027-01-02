@@ -3,9 +3,9 @@
 accepted draft prefix into the fp32 checkpoint on commit (replaces the
 per-draft ``intermediate_ssm`` snapshots).
 
-The fold is a BITWISE CLONE of ``fused_sigmoid_gating_delta_rule_update_kernel``'s
-GDN branch (same tile, division-form L2 norm, op order). Do NOT reorder into
-tl.dot / reciprocal-multiply; keep num_warps=1 so the reduction trees match.
+Replay raw keys with the same reciprocal-multiply normalization as
+``fused_sigmoid_gating_delta_rule_update_kernel``. Keep one warp so the
+FP32 reduction trees match during verify and commit.
 """
 
 from __future__ import annotations
@@ -17,11 +17,11 @@ import triton.language as tl
 
 @triton.jit
 def gdn_replayssm_exact_fold_kernel(
-    h0,  # [num_slots, HV, K, V] fp32 checkpoint (folded in place)
-    rawv_cache,  # [num_slots, HV, RL, V]  raw v
-    rawk_cache,  # [num_slots, H,  RL, K]  raw pre-norm k
-    g_cache,  # [num_slots, HV, RL]     fp32 scalar log-decay gate
-    beta_cache,  # [num_slots, HV, RL]     fp32 beta
+    h0,  # [layers, slots, HV, V, K] fp32 checkpoint (folded in place)
+    rawv_cache,  # [layers, rows, HV, RL, V] raw v
+    rawk_cache,  # [layers, rows, H, RL, K] raw pre-norm k
+    g_cache,  # [layers, rows, HV, RL] fp32 scalar log-decay gate
+    beta_cache,  # [layers, rows, HV, RL] fp32 beta
     ssm_state_indices,  # [B] int  physical slot per request
     accept_lens,  # [B] int  committed prefix length per request (incl. bonus)
     mamba_track_indices,  # [B] int  extra_buffer track slot (or NULL) per request
@@ -52,9 +52,19 @@ def gdn_replayssm_exact_fold_kernel(
     HAS_TRACK: tl.constexpr,
     decode_write_pos=None,
     stride_write_pos: tl.constexpr = 0,
+    ring_indices=None,
+    accept_index=None,
+    stride_ring: tl.constexpr = 0,
+    stride_path_row: tl.constexpr = 0,
+    stride_path_step: tl.constexpr = 0,
+    DRAFT_TOKEN_NUM: tl.constexpr = 0,
+    PATH_WIDTH: tl.constexpr = 0,
+    BLOCK_PATH: tl.constexpr = 1,
+    NUM_SLOTS: tl.constexpr = 0,
+    NUM_RING_ROWS: tl.constexpr = 0,
 ):
     i_v = tl.program_id(0)
-    i_n = tl.program_id(1)
+    i_n = tl.program_id(1).to(tl.int64)
     i_hvl = tl.program_id(2)
     # int64: layer stride * i_layer can overflow an int32 index product.
     i_layer = (i_hvl // HV).to(tl.int64)
@@ -68,11 +78,33 @@ def gdn_replayssm_exact_fold_kernel(
         beta_cache = beta_cache + i_layer * stride_beta_layer
 
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
-    if state_idx <= NULL_BLOCK_ID:
+    if (state_idx <= NULL_BLOCK_ID) | (state_idx >= NUM_SLOTS):
         return
     n_commit = tl.load(accept_lens + i_n * stride_accept).to(tl.int32)
-    if n_commit <= 0:
+    if (n_commit <= 0) | (n_commit > MAX_CACHE_LEN):
         return
+    ring_idx = state_idx
+    if ring_indices is not None:
+        ring_idx = tl.load(ring_indices + i_n * stride_ring).to(tl.int64)
+    if (ring_idx < 0) | (ring_idx >= NUM_RING_ROWS):
+        return
+
+    if accept_index is not None:
+        # Reject the entire row before writing even an intermediate track state.
+        if (n_commit > PATH_WIDTH) | (n_commit > DRAFT_TOKEN_NUM):
+            return
+        path = accept_index + i_n * stride_path_row
+        base = i_n * DRAFT_TOKEN_NUM
+        steps = tl.arange(0, BLOCK_PATH)
+        nodes = (
+            tl.load(path + steps * stride_path_step, mask=steps < n_commit, other=0).to(
+                tl.int64
+            )
+            - base
+        )
+        invalid = (steps < n_commit) & ((nodes < 0) | (nodes >= DRAFT_TOKEN_NUM))
+        if tl.sum(invalid.to(tl.int32), 0) != 0:
+            return
 
     if HAS_TRACK:
         track_idx = tl.load(mamba_track_indices + i_n * stride_track).to(tl.int64)
@@ -99,10 +131,13 @@ def gdn_replayssm_exact_fold_kernel(
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
     for t in range(0, n_commit):
-        phys = tl.cast(t, tl.int64)
+        if accept_index is not None:
+            phys = tl.load(path + t * stride_path_step).to(tl.int64) - base
+        else:
+            phys = tl.cast(t, tl.int64)
         b_k = tl.load(
             rawk_cache
-            + state_idx * stride_rawk_slot
+            + ring_idx * stride_rawk_slot
             + (i_h * MAX_CACHE_LEN + phys) * K
             + o_k,
             mask=mask_k,
@@ -110,30 +145,37 @@ def gdn_replayssm_exact_fold_kernel(
         ).to(tl.float32)
         b_v = tl.load(
             rawv_cache
-            + state_idx * stride_rawv_slot
+            + ring_idx * stride_rawv_slot
             + (i_hv * MAX_CACHE_LEN + phys) * V
             + o_v,
             mask=mask_v,
             other=0.0,
         ).to(tl.float32)
         b_g = tl.load(
-            g_cache + state_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys
+            g_cache + ring_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys
         ).to(tl.float32)
         # Decode already stored the normalized key and corrected delta.
         if beta_cache is not None:
             b_beta = tl.load(
-                beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys
+                beta_cache + ring_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys
             ).to(tl.float32)
             if USE_QK_L2NORM_IN_KERNEL:
-                b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
+                b_k *= 1.0 / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
         b_h *= tl.exp(b_g)
         if beta_cache is not None:
             b_v -= tl.sum(b_h * b_k[:, None], 0)
             b_v *= b_beta
-        b_h += b_k[:, None] * b_v[None, :]
+            # Match the recurrent update even when a BF16 store follows it.
+            b_h = tl.fma(b_k[:, None], b_v[None, :], b_h)
+        else:
+            b_h += b_k[:, None] * b_v[None, :]
 
         if HAS_TRACK:
-            if (t == track_step) and (track_idx > NULL_BLOCK_ID):
+            if (
+                (phys == track_step)
+                & (track_idx > NULL_BLOCK_ID)
+                & (track_idx < NUM_SLOTS)
+            ):
                 tl.store(
                     h0
                     + track_idx * stride_state_slot
@@ -152,10 +194,10 @@ def gdn_replayssm_exact_fold_kernel(
 
 
 def commit_gdn_replayssm_fold_all_layers(
-    checkpoint_state: torch.Tensor,  # [num_layers, num_slots, HV, K, V], in place
-    rawv_cache: torch.Tensor,  # [num_layers, num_slots, HV, RL, V]
-    rawk_cache: torch.Tensor,  # [num_layers, num_slots, H,  RL, K]
-    g_cache: torch.Tensor,  # [num_layers, num_slots, HV, RL] fp32
+    checkpoint_state: torch.Tensor,  # [num_layers, num_slots, HV, V, K], in place
+    rawv_cache: torch.Tensor,  # [num_layers, ring_rows, HV, RL, V]
+    rawk_cache: torch.Tensor,  # [num_layers, ring_rows, H,  RL, K]
+    g_cache: torch.Tensor,  # [num_layers, ring_rows, HV, RL] fp32
     beta_cache: torch.Tensor | None,  # None for precomputed decode deltas
     ssm_state_indices: torch.Tensor,  # [B] int   (shared across layers)
     accept_lens: torch.Tensor,  # [B] int, incl. the bonus token
@@ -166,14 +208,34 @@ def commit_gdn_replayssm_fold_all_layers(
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = -1,
     decode_write_pos: torch.Tensor | None = None,
+    *,
+    ring_indices: torch.Tensor | None = None,
+    accept_index: torch.Tensor | None = None,
+    draft_token_num: int = 0,
 ) -> None:
     """Fold every layer's accepted window in one launch (layer packed into
     grid axis 2); bit-identical to a per-layer loop. With no beta cache,
-    rawv_cache and rawk_cache hold decode deltas and normalized keys."""
+    rawv_cache and rawk_cache hold decode deltas and normalized keys.
+    Tree paths contain global verify indices, while track steps are local
+    node IDs. Request-scoped rings use ring_indices instead of state slots.
+    """
     num_layers, num_slots, HV = checkpoint_state.shape[:3]
     K = rawk_cache.shape[-1]
     V = rawv_cache.shape[-1]
     B = ssm_state_indices.shape[0]
+    if B == 0:
+        return
+    path_width = 0
+    if accept_index is not None:
+        if beta_cache is None or not 0 < draft_token_num <= max_cache_len:
+            raise ValueError("Tree replay requires a raw ring covering all draft nodes")
+        if accept_index.ndim != 2 or accept_index.shape[0] < B:
+            raise ValueError("accept_index must contain one path per request")
+        path_width = min(accept_index.shape[1], draft_token_num)
+    if ring_indices is not None and (
+        ring_indices.ndim != 1 or ring_indices.shape[0] < B
+    ):
+        raise ValueError("ring_indices must contain one ring row per request")
     BK = triton.next_power_of_2(K)
     BV = min(triton.next_power_of_2(V), 32)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
@@ -227,6 +289,16 @@ def commit_gdn_replayssm_fold_all_layers(
         stride_write_pos=decode_write_pos.stride(0)
         if decode_write_pos is not None
         else 0,
+        ring_indices=ring_indices,
+        accept_index=accept_index,
+        stride_ring=ring_indices.stride(0) if ring_indices is not None else 0,
+        stride_path_row=accept_index.stride(0) if accept_index is not None else 0,
+        stride_path_step=accept_index.stride(1) if accept_index is not None else 0,
+        DRAFT_TOKEN_NUM=draft_token_num,
+        PATH_WIDTH=path_width,
+        BLOCK_PATH=triton.next_power_of_2(max(path_width, 1)),
+        NUM_SLOTS=num_slots,
+        NUM_RING_ROWS=rawv_cache.shape[1],
         num_warps=1,
         num_stages=3,
     )
@@ -242,6 +314,9 @@ def commit_gdn_replayssm_fold_after_verify(
     mamba_steps_to_track: torch.Tensor | None = None,
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
+    ring_indices: torch.Tensor | None = None,
+    accept_index: torch.Tensor | None = None,
+    draft_token_num: int = 0,
 ) -> None:
     """Fold each layer's accepted window into ``temporal``, then do the usual
     conv accept-rollback (+ the track-slot conv scatter under extra_buffer)."""
@@ -264,6 +339,9 @@ def commit_gdn_replayssm_fold_after_verify(
         mamba_track_indices=mamba_track_indices,
         mamba_steps_to_track=mamba_steps_to_track,
         null_block_id=null_block_id,
+        ring_indices=ring_indices,
+        accept_index=accept_index,
+        draft_token_num=draft_token_num,
     )
     for conv_states, interm_conv in zip(
         spec_state.conv, spec_state.intermediate_conv_window
