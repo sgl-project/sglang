@@ -196,15 +196,23 @@ class RequestLogger:
         ):
             # Decode onto the log copy only; writing the text back onto the
             # live request would change how it is processed downstream.
-            if obj.input_ids and isinstance(obj.input_ids[0], list):
-                # Prefill node warmup while PD disaggregated.
-                decoded = [
-                    tokenizer.decode(_input_ids, skip_special_tokens=False)
-                    for _input_ids in obj.input_ids
-                ]
+            try:
+                if obj.input_ids and isinstance(obj.input_ids[0], list):
+                    # Prefill node warmup while PD disaggregated.
+                    decoded = [
+                        tokenizer.decode(_input_ids, skip_special_tokens=False)
+                        for _input_ids in obj.input_ids
+                    ]
+                else:
+                    decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
+            except Exception:
+                # Undecodable ids (e.g. -1 or 2**32) must not fail the
+                # request in the logger or suppress the Receive line; the
+                # log copy already carries the raw input_ids, and request
+                # validation downstream reports the bad ids.
+                pass
             else:
-                decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
-            obj_to_log = dataclasses.replace(obj_to_log, text=decoded)
+                obj_to_log = dataclasses.replace(obj_to_log, text=decoded)
         if self.log_requests_format == "json":
             log_data = {
                 "rid": obj.rid,
