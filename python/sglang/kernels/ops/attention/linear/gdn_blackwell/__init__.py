@@ -156,9 +156,11 @@ def chunk_gated_delta_rule_cutedsl(
     chunk_offsets: torch.Tensor,
     core_attn_out: torch.Tensor | None = None,
     initial_state_indices: torch.Tensor | None = None,
+    inplace_update: bool = True,
     return_intermediate_states: bool = False,
 ) -> (
-    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    tuple[torch.Tensor, torch.Tensor | None]
+    | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
 ):
     """Run the GDN chunk CuteDSL prefill kernels.
 
@@ -230,6 +232,7 @@ def chunk_gated_delta_rule_cutedsl(
         head_k_dim,
     )
     v_new = q_3d.new_empty(pad_t, num_v_heads, head_v_dim)
+    store_final_state = inplace_update or initial_state_indices is None
     if initial_state_indices is None:
         # Dense mode: preserve the return-fresh-final_state contract.
         final_state = torch.empty_like(initial_state)
@@ -237,7 +240,7 @@ def chunk_gated_delta_rule_cutedsl(
             cu_seqlens.numel() - 1, device=q_3d.device, dtype=torch.int32
         )
     else:
-        # Pool mode: read and write the pool rows in place.
+        # Pool mode: read the pool rows; write back only when inplace_update is True.
         final_state = initial_state
         state_indices = initial_state_indices
     h_cutedsl(
@@ -252,6 +255,7 @@ def chunk_gated_delta_rule_cutedsl(
         cu_seqlens,
         chunk_offsets,
         state_indices,
+        store_final_state=store_final_state,
     )
 
     output = core_attn_out if core_attn_out is not None else torch.empty_like(v_3d)
@@ -269,9 +273,10 @@ def chunk_gated_delta_rule_cutedsl(
         scale,
         num_sms=num_sms,
     )
+    final_state_out = final_state if store_final_state else None
     if return_intermediate_states:
-        return output.unsqueeze(0), final_state, h.unsqueeze(0)
-    return output.unsqueeze(0), final_state
+        return output.unsqueeze(0), final_state_out, h.unsqueeze(0)
+    return output.unsqueeze(0), final_state_out
 
 
 __all__ = [
