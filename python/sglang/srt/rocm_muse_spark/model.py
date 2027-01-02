@@ -1486,22 +1486,21 @@ class MuseSpark1xMoE(nn.Module):
         )
         return scores, ids
 
-    def route(
+    def _shares_front(
         self,
         hidden_states: torch.Tensor,
-        quantize_a4: bool = False,
-        x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
-        prefill_fp8: bool = False,
-        defer_norm: bool = False,
-    ):
-        """Keep the four routing outputs used by TLX decode MoE."""
-        return self._route_with_pack(
-            hidden_states,
-            quantize_a4=quantize_a4,
-            x_fp8=x_fp8,
-            prefill_fp8=prefill_fp8,
-            defer_norm=defer_norm,
-        )[:4]
+        x_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        defer_norm: bool,
+    ) -> bool:
+        """Whether routing runs on the shared router / pooler front (which can also pack the routed-MX rows)."""
+        return (
+            _IS_ROCM
+            and not defer_norm
+            and (
+                router_pooler.can_share_router_pooler(self, hidden_states)
+                or router_pooler.can_route_fp8_joint(self, hidden_states, x_fp8)
+            )
+        )
 
     def _route_with_pack(
         self,
@@ -1512,19 +1511,41 @@ class MuseSpark1xMoE(nn.Module):
         defer_norm: bool = False,
         pack: bool = False,
     ):
+        """``route`` plus the routed-MX rows (``sequence_parallel.pack_routed_mx``) when ``pack`` and the shared
+        front runs, else None in their place."""
+        pack_out = (
+            hidden_states.new_empty(
+                (hidden_states.shape[0], ROUTED_MX_WIDTH), dtype=torch.int32
+            )
+            if pack and self._shares_front(hidden_states, x_fp8, defer_norm)
+            else None
+        )
+        return (
+            *self.route(
+                hidden_states,
+                quantize_a4=quantize_a4,
+                x_fp8=x_fp8,
+                prefill_fp8=prefill_fp8,
+                defer_norm=defer_norm,
+                pack_out=pack_out,
+            ),
+            pack_out,
+        )
+
+    def route(
+        self,
+        hidden_states: torch.Tensor,
+        quantize_a4: bool = False,
+        x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prefill_fp8: bool = False,
+        defer_norm: bool = False,
+        pack_out: torch.Tensor | None = None,
+    ):
         """Router top-k, the expert input (pooler + pre-expert norm) of these rows and, when ``quantize_a4`` and
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
         ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it).
-        ``pack``: also the routed-MX rows (``sequence_parallel.pack_routed_mx``) when the shared front runs, else
-        None in their place."""
-        if (
-            _IS_ROCM
-            and not defer_norm
-            and (
-                router_pooler.can_share_router_pooler(self, hidden_states)
-                or router_pooler.can_route_fp8_joint(self, hidden_states, x_fp8)
-            )
-        ):
+        ``pack_out``: [rows, ROUTED_MX_WIDTH] int32 the shared front also writes the routed-MX rows into."""
+        if self._shares_front(hidden_states, x_fp8, defer_norm):
             m = hidden_states.shape[0]
             quant_out = (
                 (
@@ -1534,14 +1555,9 @@ class MuseSpark1xMoE(nn.Module):
                 if quantize_a4
                 else None
             )
-            pack_out = (
-                hidden_states.new_empty((m, ROUTED_MX_WIDTH), dtype=torch.int32)
-                if pack
-                else None
-            )
-            return *router_pooler.route_with_shared_pooler(
+            return router_pooler.route_with_shared_pooler(
                 self, hidden_states, quant_out=quant_out, x_fp8=x_fp8, pack_out=pack_out
-            ), pack_out
+            )
         tlx_routed = self._tlx_route(hidden_states) if _TLX_MOE_ROUTING else None
         if tlx_routed is not None:
             topk_scores, topk_ids = tlx_routed
@@ -1563,7 +1579,7 @@ class MuseSpark1xMoE(nn.Module):
         )
         if self.pre_expert_norm is not None and not defer_norm:
             expert_input = self.pre_expert_norm(expert_input)
-        return topk_scores, topk_ids, expert_input, None, None
+        return topk_scores, topk_ids, expert_input, None
 
     def uses_compact_a4(self, rows: int, target_verify: bool) -> bool:
         return (

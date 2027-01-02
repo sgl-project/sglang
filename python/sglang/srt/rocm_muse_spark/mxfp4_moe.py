@@ -343,7 +343,7 @@ def _install_gfx1250_gather_hook():
             else None
         )
 
-    # Private aiter hook names verified against aiter 58b43527.
+    # Private aiter hook names, arguments and return shapes follow aiter e279372e (sglang's gfx1250 pin).
     # A deferred dispatch (sequence_parallel.RoutedDispatch) launches nothing for aiter's EP route: the LUT, route
     # and psum calls hand back the buffers dispatch_routed_mx fills in the input scatter, which aiter runs after them
     # and before anything reads them.
@@ -371,14 +371,19 @@ def _install_gfx1250_gather_hook():
             return orig_psum(
                 masked_m, topids_to_rows, experts, route_max_m, tile_m, **kw
             )
-        if masked_m is not d.masked or kw.get("ep_scatter_params") is not None:
+        if (
+            masked_m is not d.masked
+            or kw.get("ep_scatter_params") is not None
+            or kw.get("expert_tile_m") is not None
+        ):
             raise RuntimeError(
                 "Deferred gfx1250 routed dispatch hit unexpected psum_remap fallback"
             )
         d.starts = torch.empty_like(d.masked)
         d.psum = torch.empty_like(d.masked)
         d.align_m = int(tile_m)
-        return d.starts, d.psum, d.starts[:1]
+        # (starts, psum, contiguous rows, expert tile map): no tile map without a direct expert map.
+        return d.starts, d.psum, d.starts[:1], None
 
     def gather_reduce(
         grouped_out, topids_to_rows, gather_w, out=None, num_valid_tokens=None, **kw
@@ -393,6 +398,8 @@ def _install_gfx1250_gather_hook():
                 num_valid_tokens=num_valid_tokens,
                 **kw,
             )
+        if kw.get("addend") is not None:
+            raise RuntimeError("Muse gfx1250 finalize does not take an epilogue addend")
         _finalize_rows(grouped_out, topids_to_rows, out, *ctx)
         _GFX1250_FINALIZE.pushed = ctx[-1] is not None
         return out
@@ -401,14 +408,17 @@ def _install_gfx1250_gather_hook():
         routed = getattr(_GFX1250_DISPATCH, "ctx", None)
         # Only aiter's input scatter of a routed-MX dispatch: contiguous grouped rows of a prequantized fp8 payload
         # read per route (every other caller, and every other form of this call, keeps aiter's kernel).
-        if (
-            routed is None
-            or E != 1
-            or kw.get("quant_mode") != "fp8"
-            or kw.get("prequantized_scale") is None
-            or kw.get("topids_to_rows") is None
-            or kw.get("source_topk", 0) <= 0
-            or any(
+        scatter = (
+            routed is not None
+            and E == 1
+            and kw.get("topids_to_rows") is not None
+            and kw.get("source_topk", 0) > 0
+        )
+        if not (
+            scatter
+            and kw.get("quant_mode") == "fp8"
+            and kw.get("prequantized_scale") is not None
+            and not any(
                 kw.get(key) is not None
                 for key in (
                     "masked_m",
@@ -417,11 +427,17 @@ def _install_gfx1250_gather_hook():
                     "out_scale",
                     "row_to_token",
                     "ep_psum_params",
+                    "clear_counter",
                 )
             )
-            or kw.get("row_major_scale")
-            or kw.get("payload_preshuffled")
+            and not kw.get("row_major_scale")
+            and not kw.get("payload_preshuffled")
         ):
+            if scatter and _deferred() is not None:
+                # aiter's kernel would read the route buffers only the deferred dispatch fills.
+                raise RuntimeError(
+                    "Deferred gfx1250 routed dispatch hit an unsupported input scatter"
+                )
             return orig_quant(grouped_in, E, max_m, **kw)
         from sglang.srt.rocm_muse_spark.sequence_parallel import (
             dispatch_routed_mx,

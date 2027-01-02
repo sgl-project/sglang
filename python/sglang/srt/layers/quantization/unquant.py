@@ -177,28 +177,55 @@ _GFX1250_TUNABLEOP_CSV = os.path.normpath(
         "gfx1250_gemm_tunableop.csv",
     )
 )
-_GFX1250_TUNABLEOP_LOADED = False
+_GFX1250_TUNABLEOP_ENV = (
+    "PYTORCH_TUNABLEOP_ENABLED",
+    "PYTORCH_TUNABLEOP_TUNING",
+    "PYTORCH_TUNABLEOP_FILENAME",
+)
+_TUNABLEOP_DEFAULT_FILENAME = "tunableop_results.csv"
+# Decided on first use: True = the bundled table is loaded and used, False = the caller manages TunableOp.
+_GFX1250_TUNABLEOP_OWNED = None
+
+
+def _gfx1250_tunableop_owned(tunable) -> bool:
+    """Load the bundled table once, unless the caller set TunableOp up itself (environment or Python API), whose
+    filename, enable and tuning settings then stay untouched."""
+    global _GFX1250_TUNABLEOP_OWNED
+    if _GFX1250_TUNABLEOP_OWNED is None:
+        # torch reports its default filename with or without the device ordinal inserted.
+        default_names = (
+            "",
+            _TUNABLEOP_DEFAULT_FILENAME,
+            f"tunableop_results{torch.cuda.current_device()}.csv",
+        )
+        caller_managed = (
+            any(key in os.environ for key in _GFX1250_TUNABLEOP_ENV)
+            or tunable.is_enabled()
+            or tunable.get_filename() not in default_names
+        )
+        if not caller_managed:
+            tunable.set_filename(_GFX1250_TUNABLEOP_CSV, insert_device_ordinal=False)
+            tunable.read_file(_GFX1250_TUNABLEOP_CSV)
+        _GFX1250_TUNABLEOP_OWNED = not caller_managed
+    return _GFX1250_TUNABLEOP_OWNED
 
 
 @contextlib.contextmanager
 def gfx1250_tuned_gemms():
-    """TunableOp lookups in _GFX1250_TUNABLEOP_CSV for the GEMMs launched inside; restores the enclosing state."""
-    if os.environ.get("PYTORCH_TUNABLEOP_FILENAME"):
+    """TunableOp lookups (no tuning) in _GFX1250_TUNABLEOP_CSV for the GEMMs launched inside; the enable and tuning
+    flags are restored on exit, exceptions included."""
+    tunable = torch.cuda.tunable
+    if not _gfx1250_tunableop_owned(tunable):
         yield
         return
-    global _GFX1250_TUNABLEOP_LOADED
-    tunable = torch.cuda.tunable
-    if not _GFX1250_TUNABLEOP_LOADED:
-        _GFX1250_TUNABLEOP_LOADED = True
-        tunable.tuning_enable(False)
-        tunable.set_filename(_GFX1250_TUNABLEOP_CSV, insert_device_ordinal=False)
-        tunable.read_file(_GFX1250_TUNABLEOP_CSV)
-    enabled = tunable.is_enabled()
+    enabled, tuning = tunable.is_enabled(), tunable.tuning_is_enabled()
+    tunable.tuning_enable(False)
     tunable.enable(True)
     try:
         yield
     finally:
         tunable.enable(enabled)
+        tunable.tuning_enable(tuning)
 
 
 # gfx1250 weights (N, K) -> ((rows, config), ...) served by aiter's Gluon a16w16 with an explicit config (BF16
