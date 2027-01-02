@@ -139,7 +139,7 @@ _BUILDS_NO_QWEN_MOE_BLOCK = {
     "GigaChat4ForCausalLM": "reuses Qwen3-Next's linear attention only",
     "GigaChat4ForCausalLMNextN": "reuses Qwen3-Next's linear attention only",
     "GigaChat4DFlash2DraftModel": "reuses Qwen3-Next's linear attention only",
-    "MiniCPMO": "builds a dense Qwen2 language model",
+    "MiniCPMO": "builds a dense Qwen2 or Qwen3 language model",
 }
 
 
