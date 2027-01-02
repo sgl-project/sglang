@@ -555,7 +555,8 @@ def fused_recurrent_kda_packed_decode(
         mixed_qkv: ``[B, 2*H*K + HV*V]`` packed projection output after conv1d.
             Requires ``num_q_heads == num_k_heads == H`` and ``head_q_dim == head_k_dim == K``.
         a: ``[B, HV*K]`` per-K gate input (typically reshaped from ``[B, HV, K]``).
-        b: ``[B, HV]`` beta input (post-sigmoid scalar per head).
+        b: ``[B, HV]`` raw beta logit per head (pre-sigmoid); the kernel applies
+            ``sigmoid`` internally, so callers must not pre-apply it.
         A_log: ``[HV]`` log-space decay parameter.
         dt_bias: ``[HV*K]`` per-K time-step bias.
         scale: attention scale factor (typically ``head_k_dim ** -0.5``).
