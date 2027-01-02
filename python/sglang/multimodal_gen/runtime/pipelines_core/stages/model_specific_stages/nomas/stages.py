@@ -22,8 +22,14 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_ctx,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    set_forward_context,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
 )
 from sglang.multimodal_gen.runtime.models.vaes.nomas import NomasStreamingDecoder
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
@@ -311,22 +317,27 @@ class NomasDenoisingStage(PipelineStage):
                 batch, server_args, model, session.cache
             )
             segments = []
-            for index, (condition, segment) in enumerate(
-                zip(conditions, plan, strict=True)
+            with set_forward_context(
+                current_timestep=0,
+                attn_metadata=None,
+                forward_batch=batch,
             ):
-                initial = latent[:, :, segment.start : segment.end]
-                condition = segment_camera_condition(
-                    condition, camera_embedding, segment.start, segment.end
-                )
-                segments.append(
-                    session.generate_segment(
-                        tuple(initial.shape[2:]),
-                        condition,
-                        initial_latents=initial,
-                        cache_segment=index < len(plan) - 1,
-                        graph_predict=graph_predict,
+                for index, (condition, segment) in enumerate(
+                    zip(conditions, plan, strict=True)
+                ):
+                    initial = latent[:, :, segment.start : segment.end]
+                    condition = segment_camera_condition(
+                        condition, camera_embedding, segment.start, segment.end
                     )
-                )
+                    segments.append(
+                        session.generate_segment(
+                            tuple(initial.shape[2:]),
+                            condition,
+                            initial_latents=initial,
+                            cache_segment=index < len(plan) - 1,
+                            graph_predict=graph_predict,
+                        )
+                    )
             batch.latents = torch.cat(segments, dim=2)
             logger.info(
                 "Nomas: %d segments, %d cached tokens, %d latent frames",
@@ -357,13 +368,18 @@ class NomasDenoisingStage(PipelineStage):
                 condition = segment_camera_condition(
                     condition, model.embed_camera(camera[None]), 0, frames
                 )
-            batch.latents = state.session.generate_segment(
-                tuple(latent.shape[2:]),
-                condition,
-                initial_latents=noise,
-                cache_segment=True,
-                evict=True,
-            )
+            with set_forward_context(
+                current_timestep=0,
+                attn_metadata=None,
+                forward_batch=batch,
+            ):
+                batch.latents = state.session.generate_segment(
+                    tuple(latent.shape[2:]),
+                    condition,
+                    initial_latents=noise,
+                    cache_segment=True,
+                    evict=True,
+                )
         state.generated_latents += frames
         logger.info(
             "Nomas session %s chunk %d: %d latent frames, %d cached segments, %d/%d tokens",
@@ -544,7 +560,10 @@ class NomasDecodingStage(DecodingStage):
             component_name=self.component_name, module=self.vae
         ) as vae:
             self.vae = vae
-            with vae.timeline_offset(frame_offset):
+            with (
+                vae.timeline_offset(frame_offset),
+                use_vae_decode_quality(vae, batch.sampling_params.quality),
+            ):
                 return self.decode_raw(latents, server_args, vae_dtype=vae_dtype)
 
     @torch.no_grad()
