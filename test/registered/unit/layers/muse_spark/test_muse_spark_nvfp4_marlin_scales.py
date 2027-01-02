@@ -41,9 +41,6 @@ class TestMuseNvFp4MarlinScales(CustomTestCase):
                 "get_moe_runner_backend",
                 return_value=MoeRunnerBackend.MARLIN,
             ),
-            mock.patch.object(
-                modelopt_quant, "is_moe_runner_backend_explicit", return_value=True
-            ),
             mock.patch.object(modelopt_quant, "get_moe_a2a_backend", return_value=a2a),
             mock.patch.object(
                 modelopt_quant, "_use_nvfp4_dispatch", return_value=False

@@ -95,10 +95,6 @@ def _nvfp4_method(cls=ModelOptNvFp4FusedMoEMethod, **config):
             "get_platform",
             return_value=SimpleNamespace(is_blackwell=True),
         ),
-        # The backends here are passed explicitly.
-        mock.patch.object(
-            modelopt_quant, "is_moe_runner_backend_explicit", return_value=True
-        ),
     ):
         return cls(
             SimpleNamespace(use_per_token_activation=False, is_w4a16=False, **config)
