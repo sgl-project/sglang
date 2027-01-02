@@ -134,6 +134,10 @@ class KVArgs:
     gpu_id: int
     kv_head_num: int
     total_kv_head_num: int
+    # Global SWA KV head count for SWA hybrids whose SWA layers have a different
+    # head count from full-attention layers (e.g. Gemma-4); 0 falls back to
+    # total_kv_head_num.
+    swa_total_kv_head_num: int = 0
     # Main KV is the MSA-v1 NVFP4 page-row layout: [K, K scale, V, V scale] per page,
     # each component head-major.
     main_kv_page_row: bool = False

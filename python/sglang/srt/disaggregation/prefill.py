@@ -841,6 +841,9 @@ class PrefillBootstrapQueue:
             kv_args.total_kv_head_num = (
                 self.scheduler.model_config.get_total_num_kv_heads()
             )
+            kv_args.swa_total_kv_head_num = (
+                self.scheduler.model_config.get_swa_num_kv_heads(1)
+            )
         draft_window_pages = 0
         if (
             draft_kv_pool is not None
