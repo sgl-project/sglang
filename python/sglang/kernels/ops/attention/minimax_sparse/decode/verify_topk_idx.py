@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 
 from ..common.nvfp4 import Nvfp4Cache, nvfp4_load_even_odd, nvfp4_slot_offsets
@@ -174,6 +175,7 @@ def _verify_score_nvfp4_kernel(
     NUM_KV_CHUNKS: tl.constexpr,
     SKIP_TRIVIAL_TOPK_SCORE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    SCALE_ONCE: tl.constexpr = False,
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
     pid_rc, pid_kh = tl.program_id(0), tl.program_id(1)
@@ -224,6 +226,7 @@ def _verify_score_nvfp4_kernel(
             nvfp4_slot_offsets(slots, sc_page, sc_head, sc_row, pid_kh, PAGE_SIZE),
             pos_mask,
             HEAD_DIM,
+            SCALE_ONCE,
         )
         s = tl.dot(k_even, qt_even) + tl.dot(k_odd, qt_odd)  # [block, M]
         s = s * sm_scale_log2e + tl.where(
@@ -240,44 +243,50 @@ def _verify_score_nvfp4_kernel(
         )
 
 
-def _verify_topk_idx_nvfp4(
+def _verify_score_nvfp4(
     *,
     q: torch.Tensor,
     k_cache: Nvfp4Cache,
     req_to_token: torch.Tensor,
+    score: torch.Tensor,  # [num_q_heads, rows, max_seqblock] fp32, written in place
     seq_lens: torch.Tensor,
-    max_seqlen: int,
     slot_ids: torch.Tensor,
     num_draft: int,
     block_size: int,
     topk: int,
     init_blocks: int,
     local_blocks: int,
-    sm_scale: Optional[float],
-    q_scale: Optional[float],
-    k_scale: Optional[float],
-    topk_idx_out: Optional[torch.Tensor] = None,
+    sm_scale: float,  # q and k scales folded in
+    skip_trivial_topk_score: bool,
+    use_gfx950: bool,
 ) -> torch.Tensor:
-    """``verify_topk_idx`` over an NVFP4 index-K cache."""
+    """Per-block max index scores of every draft row, as select_decode_topk reads them."""
+    if use_gfx950 and _can_score_nvfp4_gfx950(
+        q, k_cache, num_draft, local_blocks, block_size
+    ):
+        from .verify_topk_gfx950 import verify_score_nvfp4_gfx950
+
+        return verify_score_nvfp4_gfx950(
+            q,
+            k_cache,
+            req_to_token,
+            score,
+            seq_lens,
+            slot_ids,
+            num_draft,
+            block_size,
+            topk,
+            init_blocks,
+            local_blocks,
+            sm_scale,
+            skip_trivial_topk_score,
+        )
     rows, num_q_heads, head_dim = q.shape
     page_size = k_cache.page_size
-    assert head_dim == 128 and page_size % block_size == 0
     max_slots = k_cache.payload.shape[0] * page_size
     num_kv_heads = k_cache.num_heads
     num_reqs = rows // num_draft
-    assert num_reqs * num_draft == rows
     gqa_group_size = num_q_heads // num_kv_heads
-    if sm_scale is None:
-        sm_scale = head_dim**-0.5
-    sm_scale = sm_scale * unit_scale(q_scale) * unit_scale(k_scale)
-    score_kv_len = min(max_seqlen, req_to_token.shape[1])
-    # No -inf fill: columns past a row's ceil(seq_len/block) are never read.
-    score = torch.empty(
-        (num_q_heads, rows, triton.cdiv(score_kv_len, block_size)),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    use_jit_topk = decode_topk_uses_jit(score.shape[2], topk)
     # The fp8 kernel's split-K sizing, but one or two requests fill 1024 programs (MI350X).
     groups = max(1, num_reqs * num_kv_heads)
     target = max(1, min(256, 2048 // groups), 1024 // groups)
@@ -312,10 +321,73 @@ def _verify_topk_idx_nvfp4(
         BLOCK_SIZE_M=block_m,
         HEAD_DIM=head_dim,
         NUM_KV_CHUNKS=num_kv_chunks,
-        SKIP_TRIVIAL_TOPK_SCORE=use_jit_topk,
+        SKIP_TRIVIAL_TOPK_SCORE=skip_trivial_topk_score,
         PAGE_SIZE=page_size,
+        SCALE_ONCE=envs.SGLANG_VERIFY_SCORE_SCALE_ONCE.get() and is_gfx95_supported(),
         num_warps=4,
         num_stages=1,
+    )
+    return score
+
+
+def _can_score_nvfp4_gfx950(q, k_cache, num_draft, local_blocks, block_size) -> bool:
+    if not is_gfx95_supported():
+        return False
+    try:
+        from .verify_topk_gfx950 import can_score_nvfp4_gfx950
+    except ImportError:  # Gluon without the CDNA4 MFMA op
+        return False
+    return can_score_nvfp4_gfx950(q, k_cache, num_draft, local_blocks, block_size)
+
+
+def _verify_topk_idx_nvfp4(
+    *,
+    q: torch.Tensor,
+    k_cache: Nvfp4Cache,
+    req_to_token: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seqlen: int,
+    slot_ids: torch.Tensor,
+    num_draft: int,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    sm_scale: Optional[float],
+    q_scale: Optional[float],
+    k_scale: Optional[float],
+    topk_idx_out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``verify_topk_idx`` over an NVFP4 index-K cache."""
+    rows, num_q_heads, head_dim = q.shape
+    assert head_dim == 128 and k_cache.page_size % block_size == 0
+    assert rows % num_draft == 0
+    if sm_scale is None:
+        sm_scale = head_dim**-0.5
+    sm_scale = sm_scale * unit_scale(q_scale) * unit_scale(k_scale)
+    score_kv_len = min(max_seqlen, req_to_token.shape[1])
+    # No -inf fill: columns past a row's ceil(seq_len/block) are never read.
+    score = torch.empty(
+        (num_q_heads, rows, triton.cdiv(score_kv_len, block_size)),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    use_jit_topk = decode_topk_uses_jit(score.shape[2], topk)
+    _verify_score_nvfp4(
+        q=q,
+        k_cache=k_cache,
+        req_to_token=req_to_token,
+        score=score,
+        seq_lens=seq_lens,
+        slot_ids=slot_ids,
+        num_draft=num_draft,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        sm_scale=sm_scale,
+        skip_trivial_topk_score=use_jit_topk,
+        use_gfx950=envs.SGLANG_VERIFY_SCORE_GLUON.get(),
     )
     return select_decode_topk(
         score=score,
