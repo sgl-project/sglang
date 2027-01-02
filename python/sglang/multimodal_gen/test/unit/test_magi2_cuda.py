@@ -186,6 +186,23 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         # bf16 output spacing at these magnitudes is ~0.06.
         torch.testing.assert_close(got.float(), _reference(*args), rtol=0, atol=0.07)
 
+    def test_fake_output_strides_match_real_output(self):
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            mhc_mix_output,
+        )
+
+        streams, block_out, post, res = _inputs(torch.device("cuda"))
+        strided = streams.transpose(0, 1).contiguous().transpose(0, 1)
+        self.assertFalse(strided.is_contiguous())
+
+        for inp in (streams, strided):
+            with self.subTest(contiguous=inp.is_contiguous()):
+                torch.library.opcheck(
+                    mhc_mix_output.default,
+                    (inp, block_out, post, res),
+                    test_utils=("test_faketensor",),
+                )
+
     def test_hidden_size_wider_than_one_column_block(self):
         from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
             mhc_mix_output,
