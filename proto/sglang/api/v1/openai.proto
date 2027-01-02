@@ -1073,6 +1073,7 @@ message OpenAiResponsesRequest {
   optional Int64OrList bootstrap_room = 38;
   optional int64 routed_dp_rank = 39;
   optional int64 disagg_prefill_dp_rank = 40;
+  optional bool no_stop_trim = 41;
 }
 
 message OpenAiResponsesInputTokensDetails {

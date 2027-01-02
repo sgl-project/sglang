@@ -120,6 +120,8 @@ struct ChatRequest {
     skip_special_tokens: Option<bool>,
     /// Python's `ignore_stop_in_reasoning` request extension; default false.
     ignore_stop_in_reasoning: Option<bool>,
+    /// Python's `no_stop_trim` request extension; default false.
+    no_stop_trim: Option<bool>,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -481,6 +483,7 @@ async fn chat_completions(
                 request,
                 skip_special_tokens,
                 ignore_stop_in_reasoning,
+                no_stop_trim,
                 routing,
                 ..
             },
@@ -671,6 +674,9 @@ async fn chat_completions(
     }
     if let Some(ignore_stop_in_reasoning) = ignore_stop_in_reasoning {
         sampling.ignore_stop_in_reasoning = ignore_stop_in_reasoning;
+    }
+    if let Some(no_stop_trim) = no_stop_trim {
+        sampling.no_stop_trim = no_stop_trim;
     }
 
     // Only Qwen4's inline reasoning detector scans the combined final turn
