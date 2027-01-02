@@ -104,6 +104,14 @@ _STREAM_CASES = {
     "missing_parameter_end": _block(
         _invoke("f", _param("path", "x\n", close=False), close=False), after="tail"
     ),
+    "missing_parameter_end_before_next_call": _block(
+        _invoke("f", _param("path", "a\n", close=False)),
+        _invoke("f", _param("path", "b")),
+        after="tail",
+    ),
+    "missing_parameter_end_closed_invoke": _block(
+        _invoke("f", _param("path", "a\n", close=False)), after=" after"
+    ),
     "undefined_missing_end": _block(
         _invoke("g", _param("a", "1"), close=False), after="tail"
     ),
