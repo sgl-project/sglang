@@ -10,6 +10,9 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.configs.qwen4_exp import normalize_qwen4_config_dict
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.quark import quark as quark_config_mod
 from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _build_mixed_precision_layer_quant_config,
@@ -332,6 +335,135 @@ class TestSharedExpertFusionGateDenseLeadingLayers(CustomTestCase):
         ):
             with self.subTest(order=list(shared)):
                 self.assertFalse(self._config(shared).can_fuse_shared_expert())
+
+
+class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
+    """Load-time MXFP4 quantization of a BF16 shared expert into the fused slot.
+
+    Quark MXFP4 checkpoints (Qwen3.5, Qwen3.8) quantize the routed experts but
+    list the shared-expert body in `exclude`, so it ships in BF16. Fusion appends
+    the shared expert as one more routed expert, which only works when every
+    slot of the packed FP4 buffer holds the same format. The gate therefore has
+    to answer three questions without conflating them: is the target model's
+    shared-expert body really excluded, can this build quantize it while
+    loading, and does every MoE layer resolve to the one scheme that knows how.
+
+    Getting any of these wrong is silent: the BF16 body gets copied into packed
+    FP4 buffers unconverted and the model serves garbage rather than failing.
+    """
+
+    _NUM_HIDDEN_LAYERS = 4
+    _NUM_NEXTN = 1
+
+    def _config(
+        self,
+        exclude_layers=(),
+        global_spec=None,
+        layer_quant_config=None,
+        is_prequantized=True,
+        model_type="qwen3_5_moe_text",
+    ) -> QuarkConfig:
+        config = _bare_config()
+        config.quant_config = {
+            "global_quant_config": deepcopy(global_spec or _MXFP4_MOE_SPEC),
+            "layer_quant_config": deepcopy(layer_quant_config or {}),
+            "layer_type_quant_config": {},
+        }
+        config.exclude_layers = list(exclude_layers)
+        config.packed_modules_mapping = {}
+        config.is_prequantized = is_prequantized
+        config.dequantization_config = None
+        config.num_hidden_layers = self._NUM_HIDDEN_LAYERS
+        config.num_nextn_predict_layers = self._NUM_NEXTN
+        # What amd/Qwen3.8-2.4T-A95B-Quark-MXFP4 reports; the conversion is
+        # offered on the Qwen3.5 MoE architectures only.
+        config.model_type = model_type
+        # Normally built in __init__, which _bare_config skips; get_quant_method
+        # records every layer it quantizes in it.
+        config._online_quantized_layers = set()
+        return config
+
+    @staticmethod
+    def _moe_layer(has_fused_shared=True):
+        """A FusedMoE stand-in that answers the two things the gate reads.
+
+        `_has_fused_shared` is an instance attribute, so a class spec does not
+        carry it and it has to be set explicitly.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        layer = MagicMock(spec=FusedMoE)
+        layer._has_fused_shared = has_fused_shared
+        return layer
+
+    @staticmethod
+    @contextmanager
+    def _online_quant_available(use_aiter=True, gfx95=True, flag=True, rocm=True):
+        """Pretend this is an aiter + gfx95 build run with
+        --enforce-shared-experts-fusion.
+
+        get_exec() is stubbed rather than published: these tests are CPU-only
+        and never build a server config, and the gate reads exactly one leaf.
+        """
+        with (
+            envs.SGLANG_USE_AITER.override(use_aiter),
+            patch.object(quark_config_mod, "is_hip", return_value=rocm),
+            override_platform(is_hip=rocm),
+            patch.object(quark_config_mod, "is_gfx95_supported", return_value=gfx95),
+            patch.object(
+                quark_config_mod,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(enforce_shared_experts_fusion=flag)
+                ),
+            ),
+        ):
+            yield
+
+    # ---- which excludes mean "the shared expert body is BF16" -------------
+
+    def test_excluded_shared_expert_body_is_detected(self):
+        for exclude in (
+            "model.layers.0.mlp.shared_expert.gate_proj",
+            "re:.*shared_expert.*",
+            "model.language_model.layers.2.mlp.shared_expert.down_proj",
+        ):
+            with self.subTest(exclude=exclude):
+                config = self._config(exclude_layers=[exclude])
+                self.assertTrue(config.shared_expert_excluded_from_quant())
+
+    # ---- when the conversion is actually available -------------------------
+
+    def test_conversion_is_offered_on_the_listed_model_types_only(self):
+        # The gate sees the type a checkpoint loads as, not the one it declares.
+        qwen4 = normalize_qwen4_config_dict({"model_type": "qwen4_moe"})["model_type"]
+        for model_type, offered in (
+            ("qwen3_5_moe_text", True),
+            (qwen4, True),
+            ("deepseek_v3", False),
+        ):
+            with self.subTest(model_type=model_type):
+                config = self._config(
+                    exclude_layers=["model.layers.0.mlp.shared_expert.gate_proj"],
+                    model_type=model_type,
+                )
+                with self._online_quant_available():
+                    self.assertEqual(config.can_fuse_shared_expert(), offered)
+
+    # ---- how the two combine into the fusion decision ----------------------
+
+    # ---- the scheme must be told, and must refuse when it cannot -----------
+
+    def test_moe_scheme_is_told_to_quantize_the_shared_slot(self):
+        config = self._config(
+            exclude_layers=["model.layers.0.mlp.shared_expert.gate_proj"]
+        )
+        with self._online_quant_available():
+            scheme = config.get_moe_scheme(
+                self._moe_layer(), "model.layers.0.mlp.experts"
+            )
+        self.assertIsInstance(scheme, QuarkW4A4MXFp4MoE)
+        self.assertTrue(scheme.quantize_shared_expert_online)
 
 
 if __name__ == "__main__":
