@@ -125,6 +125,14 @@ class TestTboFilterBatchMarker(CustomTestCase):
         child = _filter(parent, lo=0, hi=4)
         self.assertIsNone(child.attention_kv_len_lower_bound)
 
+    def test_filter_batch_children_inherit_max_seq_len_host(self):
+        """Spec verify sets the bound on every batch, so an eager split would
+        trip the completeness guard unless children carry it."""
+        parent = _make_target_verify_batch(8)
+        parent.max_seq_len_host = 26
+        for child in (_filter(parent, lo=0, hi=4), _filter(parent, lo=4, hi=8)):
+            self.assertEqual(child.max_seq_len_host, 26)
+
     def test_filter_batch_drops_input_candidate_selectors(self):
         """The parent's logits processor reads the selectors, as it reads
         top_logprobs_nums; a batch with one must still split."""
