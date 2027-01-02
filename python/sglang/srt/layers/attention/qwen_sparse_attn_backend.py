@@ -68,7 +68,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -1901,6 +1901,48 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self._resolve_metadata(forward_batch)
         if metadata.sequence_lengths.numel() != rows:
             return None
+
+        # A four-row chain can publish the new KV before reading its causal slots.
+        # Keep the existing paged path for other layouts and verification trees.
+        if (
+            width == 4
+            and rows in (8, 32, 128)
+            and is_sm120()
+            and kc.dtype == torch.bfloat16
+            and self.compress_ratio == 4
+            and self._uses_block_indices(indices)
+            and self._kv_shard_pool is None
+            and not self.runner.is_draft_worker
+            and get_parallel().tp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and get_spec().speculative_algorithm in ("EAGLE", "NEXTN")
+            and get_spec().speculative_num_steps == 3
+            and get_spec().speculative_eagle_topk == 1
+            and get_spec().speculative_num_draft_tokens == 4
+            and forward_batch.spec_info.topk == 1
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and metadata.row_req_pool_indices is not None
+            and metadata.indexer_metadata.decode_logical_positions is not None
+        ):
+            from sglang.kernels.ops.attention.qsa_bf16_verify import qsa_bf16_verify
+
+            direct = qsa_bf16_verify(
+                q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
+                kc,
+                vc,
+                k,
+                v,
+                loc,
+                self.req_to_token_pool.req_to_token,
+                metadata.row_req_pool_indices,
+                indices,
+                metadata.sequence_lengths,
+                metadata.indexer_metadata.decode_logical_positions,
+                layer.scaling,
+            )
+            if direct is not None:
+                return direct.reshape(rows, -1)
         return self._forward_trtllm_sparse(
             q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
             kc,
