@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.moe.moe_runner.aiter_a16w4_gfx942 import run_a16w4_moe
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -74,6 +75,8 @@ class AiterMoeQuantInfo(MoeQuantInfo):
     # Quantize the activations of MXFP4 experts to MXFP8 at any token count
     fp8_activations: bool = False
     fused_moe_kwargs: Optional[dict[str, Any]] = None
+    # gfx942: MXFP4 experts in the A16W4 layout, run by aiter_a16w4_gfx942
+    use_a16w4_moe: bool = False
 
 
 @dataclass
@@ -332,6 +335,13 @@ class AiterRunnerCore(MoeRunnerCore):
                     )
                 )
             return AiterRunnerOutput(hidden_states=runner_input.hidden_states)
+
+        if quant_info.use_a16w4_moe:
+            return AiterRunnerOutput(
+                hidden_states=run_a16w4_moe(
+                    runner_input=runner_input, quant_info=quant_info
+                )
+            )
 
         from aiter.fused_moe import fused_moe
 
