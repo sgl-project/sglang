@@ -319,6 +319,17 @@ def fused_k_norm_rope_flashmla(
 ) -> None:
     """RMSNorm + RoPE ``kv`` and write it into the ``layout`` paged FlashMLA
     cache at ``out_loc``."""
+    # Reject before launch: out_loc selects the KV-cache row each token's
+    # state is written to. The kernel skips negative ids by design
+    # (uncommitted verify tokens) but indexes non-negative ids unchecked, so
+    # an out-of-range id writes past the pool (#64160).
+    num_slots = kvcache.shape[0] * page_size
+    if out_loc.numel() and (out_loc >= num_slots).any().item():
+        raise ValueError(
+            f"out_loc must be within [0, {num_slots}) for kvcache with "
+            f"{kvcache.shape[0]} pages of {page_size} slots, got "
+            f"max={out_loc.max().item()}"
+        )
     layout = KVLayout.parse(layout)
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
     head_dim = kv.shape[-1]
