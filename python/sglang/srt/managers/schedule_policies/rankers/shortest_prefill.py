@@ -164,7 +164,9 @@ class ShortestPrefillFirstRanker(BaseRanker):
         work = prefill_work(self.tree_cache, r)
         if self.tiers is not None:
             return self.tiered_rank(r, work)
-        return self._priority_tier(r), work
+        # The -aging_factor * processed_tokens term is common to all waiters.
+        score = work + self.aging_factor * r.arrival_processed_tokens
+        return self._priority_tier(r), score
 
     def prefill_rank(
         self, r: Req, work: int, processed_tokens: int

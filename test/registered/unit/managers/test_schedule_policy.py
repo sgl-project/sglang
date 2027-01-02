@@ -20,7 +20,11 @@ from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillTiers,
 )
-from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import (
+    BasePrefixCache,
+    InsertParams,
+    MatchPrefixParams,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.multimodal.modality import Modality
@@ -381,6 +385,24 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             req.time_stats.wait_queue_entry_time = arrived
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
+
+    def test_aged_request_leads_its_shared_prefix(self):
+        """A fresh sibling must not push an aged leader behind unrelated work."""
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        for cached in (0, 64):
+            with self.subTest(cached=cached):
+                header = array("q", range(cached))
+                planner.tree_cache.insert(InsertParams(key=RadixKey(header)))
+                old = self.make_req("old", 1000, cached=cached)
+                fresh = self.make_req("fresh", 33, cached=cached)
+                other = _make_req("other", "", [9] * 10)
+                fresh.arrival_processed_tokens = other.arrival_processed_tokens = 3000
+                order = planner.calc_priority(
+                    [fresh, other, old], processed_tokens=3000
+                )
+                self.assertEqual([r.rid for r in order], ["old", "other", "fresh"])
 
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
@@ -757,6 +779,43 @@ class TestLpmWithPriority(_ServerArgsTestCase):
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_rewritten_prompts_and_private_hits(self):
+        """Group by the updated prompt, never by a root-anchored private hit."""
+        planner = _make_planner("lpm")
+        cache = planner.tree_cache
+        match = cache.match_prefix
+
+        def rewrite(params):
+            if params.req.rid == "b":
+                params.req.origin_input_ids = array("q", [2] * 64 + [3] * 40)
+            return match(params)._replace(device_prefix_len=hit)
+
+        for hit in (0, 64):
+            pair = [_make_req(rid, "", [1] * 64 + [3] * 40) for rid in ("a", "b")]
+            with self.subTest(hit=hit), patch.object(cache, "match_prefix", rewrite):
+                self.assertEqual(planner._compute_prefix_matches(pair), set())
+
+    def test_custom_cache_requires_tree_path_opt_in(self):
+        """A cache can report hits without exposing shareable radix nodes."""
+        tree = RadixCache.create_simulated()
+
+        class CustomCache(BasePrefixCache):
+            disable = False
+            page_size = 1
+            match_prefix = tree.match_prefix
+            reset = tree.reset
+            checkpoint = tree.checkpoint
+            evict = tree.evict
+            inc_lock_ref = tree.inc_lock_ref
+            dec_lock_ref = tree.dec_lock_ref
+
+        planner = _make_planner("lpm", tree_cache=CustomCache())
+        pair = [_make_req(rid, "", range(100)) for rid in ("a", "b")]
+        for hit, expected in ((1, {"b"}), (64, set())):
+            with self.subTest(hit=hit):
+                tree.insert(InsertParams(key=RadixKey(array("q", range(hit)))))
+                self.assertEqual(planner._compute_prefix_matches(pair), expected)
+
     def test_shared_extension_after_cached_prompt(self):
         """Only followers sharing new work wait, even with a long cached header."""
         planner = _make_planner("lpm")
@@ -814,7 +873,7 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
                     self.assertEqual(warm[-1].num_matched_prefix_tokens, 64)
 
     def test_host_hits_do_not_deprioritize_cold_requests(self):
-        """A host-only hit must not take the cold group's first slot."""
+        """A short device hit must keep mixed host hits in the same cold group."""
         planner = _make_planner("lpm")
         cache = planner.tree_cache
         match = cache.match_prefix
@@ -827,6 +886,9 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
             return match(params)._replace(host_hit_length=hits[params.req.rid])
 
         with patch.object(cache, "match_prefix", side_effect=host_match):
+            self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
+            cache.insert(InsertParams(key=RadixKey(array("q", [0]))))
+            hits["boundary"] = 31
             self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
 
     def test_differential_equivalence_against_simulated_radix_cache(self):

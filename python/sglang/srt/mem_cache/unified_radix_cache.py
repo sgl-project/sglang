@@ -283,6 +283,8 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    device_prefix_is_tree_path = True
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
