@@ -357,6 +357,17 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
             "at https://github.com/sgl-project/sglang if you need this."
         )
 
+    if ctx.enable_hierarchical_cache and ctx.is_hybrid_ssm:
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.pool_host.rocm_budget import (
+            sync_mamba_slots_across_pp,
+        )
+
+        # Both conditions come from the config, so every PP stage gets here.
+        group = getattr(cache, "host_pool_group", None)
+        entry = None if group is None else group.entry_map.get(PoolName.MAMBA)
+        sync_mamba_slots_across_pp(None if entry is None else entry.host_pool)
+
     hicache_attached = cache.cache_controller is not None
     logger.info(
         "Tree cache initialized: source=%s impl=%s hybrid_swa=%s hybrid_ssm=%s "

@@ -1,4 +1,5 @@
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -6,6 +7,7 @@ import torch
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
+from sglang.srt.mem_cache import registry
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.device_pool_info import (
@@ -14,20 +16,25 @@ from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
     MambaStateBufferInfo,
 )
+from sglang.srt.mem_cache.hicache_draft_plan import (
+    HiCacheDraftMode,
+    HiCacheDraftPlan,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host import base, rocm_budget
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.network import get_free_port_below_ephemeral
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _leaf(pool):
@@ -47,6 +54,159 @@ def _windowed(pool, full_layers=None, swa_layers=None):
         ],
     )
     return pool
+
+
+class _FakeMambaPool:
+    """The fields clamp_mamba_pool reads: by default 10 bytes a slot in one mapping."""
+
+    page_size = 1
+    allocator = None
+    _buffer_device = "cpu"
+
+    def __init__(self, page_num=100, slot_bytes=(10,)):
+        self.page_num = page_num
+        self.size = page_num
+        self.slot_bytes = slot_bytes
+        self.size_per_token = sum(slot_bytes)
+
+    def get_mapping_lengths(self):
+        return [self.size * length for length in self.slot_bytes]
+
+
+@contextmanager
+def _hip_rank(*, gfx950=True):
+    """This process as a HIP rank on gfx950, or on another AMD GPU."""
+    with (
+        patch.object(rocm_budget, "is_hip", return_value=True),
+        patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
+    ):
+        yield
+
+
+def _clamp_then_book(pool, budget):
+    """mamba.py's order: clamp, then one booking preflight in the budget scope."""
+    with base.host_memory_budget_scope(budget):
+        rocm_budget.clamp_mamba_pool(pool, 0)
+        allocation_bytes, available_bytes = base.host_memory_preflight(
+            pool.get_mapping_lengths(), pool.allocator, pool._buffer_device
+        )
+        remaining = base._host_memory_budget.get()
+    return allocation_bytes, available_bytes, remaining
+
+
+def _group(world_size, cpu_group=None):
+    return SimpleNamespace(world_size=world_size, cpu_group=cpu_group)
+
+
+def _clamped_pages(budget, *, gfx950=True, **groups):
+    """This rank's page count after the clamp, or None when the clamp raises."""
+    pool = _FakeMambaPool()
+    parallel = SimpleNamespace(**groups)
+    with (
+        _hip_rank(gfx950=gfx950),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+    ):
+        try:
+            allocation_bytes, available_bytes, remaining = _clamp_then_book(
+                pool, budget
+            )
+        except ValueError:
+            return None
+    assert allocation_bytes <= available_bytes
+    assert remaining[0] == budget - pool.size * 10  # booked once
+    return pool.page_num
+
+
+def _build_mamba_host_pool(size):
+    """A Mamba host pool of ``size`` 40-byte slots, booked in the current scope."""
+    info = MambaStateBufferInfo(
+        conv=(torch.empty(1, size, 3, 2),),
+        temporal=torch.empty(1, size, 2, 2),
+    )
+    return MambaPoolHost(
+        info,
+        host_to_device_ratio=1,
+        host_size=0,
+        # The host pool adds one page to the ratio-sized capacity.
+        device_capacity=size - 1,
+        layout="page_first",
+        pin_memory=False,
+    )
+
+
+def _mamba_host_pool(size):
+    """The same without a clamp, whichever rank this process stands in for."""
+    with (
+        base.host_memory_budget_scope(1 << 20),
+        patch.object(rocm_budget, "is_hip", return_value=False),
+    ):
+        return _build_mamba_host_pool(size)
+
+
+def _capacity_worker(rank, port):
+    """All the collective cases in one group of 4 ranks; 100 slots requested."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", world_size=4, rank=rank
+    )
+    new_group = torch.distributed.new_group
+    rows = [new_group([0, 1]), new_group([2, 3])]
+    columns = [new_group([0, 2]), new_group([1, 3])]
+    row, column = _group(2, rows[rank // 2]), _group(2, columns[rank % 2])
+    one, world = _group(1), _group(4, torch.distributed.group.WORLD)
+
+    # Attention DP over {0, 1} and {2, 3}: each pair shares a cache.
+    pair = dict(attn_cp_group=None, attn_tp_group=row, tp_group=world)
+    pages = _clamped_pages(600 if rank == 1 else 2000, **pair)
+    assert pages == (60 if rank < 2 else 100), (rank, pages)
+
+    # Rank 1 has no room for one slot: its cache peer fails with it.
+    pages = _clamped_pages(9 if rank == 1 else 2000, **pair)
+    assert pages == (None if rank < 2 else 100), (rank, pages)
+
+    # Ranks 1 and 2 are not on gfx950 and do not shrink by themselves. They still
+    # join their peer's collective, whether or not its pool fits.
+    for budget, expected in ((600, 60), (2000, 100)):
+        gfx950 = rank in (0, 3)
+        pages = _clamped_pages(budget if gfx950 else 2000, gfx950=gfx950, **pair)
+        assert pages == expected, (rank, pages)
+
+    # 2x2 attention-CP by attention-TP: rank 3 reaches rank 0 through both groups.
+    grid = dict(attn_cp_group=column, attn_tp_group=row, tp_group=world)
+    pages = _clamped_pages(600 if rank == 3 else 2000, **grid)
+    assert pages == 60, (rank, pages)
+
+    # One-rank attention groups: full TP, or nothing under pure attention DP.
+    for attn_dp in (False, True):
+        pages = _clamped_pages(
+            450 if rank == 1 else 2000,
+            attn_dp_enabled=attn_dp,
+            attn_cp_group=one,
+            attn_tp_group=one,
+            tp_group=world,
+        )
+        assert pages == (45 if rank == 1 or not attn_dp else 100), (rank, pages)
+
+    # PP over the columns: the second stage first has no pool, then a smaller one.
+    first_stage = rank < 2
+    with (
+        patch.object(rocm_budget, "is_hip", return_value=True),
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_group=column),
+        ),
+    ):
+        pool = _mamba_host_pool(100 if first_stage else 60)
+        try:
+            rocm_budget.sync_mamba_slots_across_pp(pool if first_stage else None)
+            assert pool.available_size() == (100 if first_stage else 60), rank
+            rocm_budget.sync_mamba_slots_across_pp(pool)
+            assert pool.logical_size == pool.available_size() == 60, rank
+            assert pool.size == (100 if first_stage else 60), rank
+            pool.clear()  # a cache flush keeps the limit
+            assert pool.alloc(61) is None and len(pool.alloc(60)) == 60, rank
+        finally:
+            pool.destroy()
+    torch.distributed.destroy_process_group()
 
 
 class TestHiCacheAutoSize(CustomTestCase):
@@ -410,6 +570,225 @@ class TestHiCacheAutoSize(CustomTestCase):
             sizing._estimate_hicache_bytes(params, None, mamba_dtype="int8"),
             kv_bytes + mamba_bytes,
         )
+
+
+class TestRocmMambaClamp(CustomTestCase):
+    def test_clamp_without_torch_distributed_uses_the_local_budget(self):
+        pool = _FakeMambaPool()
+        with _hip_rank():
+            allocation_bytes, available_bytes, _ = _clamp_then_book(pool, 600)
+        self.assertEqual((pool.page_num, pool.size), (60, 60))
+        self.assertLessEqual(allocation_bytes, available_bytes)
+
+    def test_fixed_host_size_and_other_hardware_are_left_unchanged(self):
+        for host_size, gfx950 in ((5, True), (0, False)):
+            pool = _FakeMambaPool()
+            with (
+                _hip_rank(gfx950=gfx950),
+                patch.object(rocm_budget.base, "host_memory_preflight") as preflight,
+            ):
+                rocm_budget.clamp_mamba_pool(pool, host_size)
+            self.assertEqual(pool.page_num, 100)
+            preflight.assert_not_called()
+
+    def test_hugepage_rounding_finds_the_largest_fit(self):
+        """Each mapping rounds up to 64 bytes, so the fit is not linear in slots."""
+        for requested, available, expected in ((100, 600, 57), (7, 64, 6)):
+
+            def rounded_preflight(lengths, allocator, device, book=True):
+                return sum(-(-length // 64) * 64 for length in lengths), available
+
+            pool = _FakeMambaPool(requested)
+            with (
+                _hip_rank(),
+                patch.object(
+                    rocm_budget.base,
+                    "host_memory_preflight",
+                    side_effect=rounded_preflight,
+                ),
+            ):
+                rocm_budget.clamp_mamba_pool(pool, 0)
+            self.assertEqual(pool.page_num, expected, (requested, available))
+
+    def test_clamp_leaves_hugepages_for_the_draft(self):
+        """A draft too large for plain RAM needs hugepages: 40 slots alone fill them."""
+        mib = 1 << 20
+        budget = (252 * mib, 1006 * mib)
+        draft = [256 * mib + mib // 4]
+        # 24 BF16 layers of 32x128x128 temporal and 8192x3 conv state.
+        slot_bytes = (24 * 2 * 32 * 128 * 128, 24 * 2 * 8192 * 3)
+        for reserved, expected, draft_fits in (([], 40, False), (draft, 29, True)):
+            pool = _FakeMambaPool(100, slot_bytes)
+            with (
+                self.subTest(reserved=reserved),
+                _hip_rank(),
+                patch.object(
+                    base,
+                    "_hugetlb_page_size_and_mode",
+                    return_value=(2 * mib, base.HUGEPAGE_MODE_PREFER),
+                ),
+                base.host_memory_budget_scope(budget),
+                rocm_budget.reserve_draft_sidecars(reserved),
+            ):
+                rocm_budget.clamp_mamba_pool(pool, 0)
+                self.assertEqual(base._host_memory_budget.get(), budget)  # not booked
+                self.assertEqual(pool.page_num, expected)
+                for lengths, fits in (
+                    (pool.get_mapping_lengths(), True),
+                    (draft, draft_fits),
+                ):
+                    allocation, available = base.host_memory_preflight(lengths)
+                    self.assertEqual(allocation <= available, fits)
+
+    def test_target_mamba_and_draft_host_pools_fit_one_budget(self):
+        """The order of build_tree_cache: target KV, Mamba, then an EAGLE3 draft with
+        one slot per target host slot."""
+
+        def device_pool(size, layer_num):
+            return MHATokenToKVPool(
+                size=size,
+                page_size=2,
+                dtype=torch.float16,
+                head_num=2,
+                head_dim=4,
+                layer_num=layer_num,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+
+        def host_pool(pool, **kwargs):
+            host = MHATokenToKVPoolHost(
+                pool.get_device_pool_infos()[0].buffer_info,
+                2.0,
+                0,
+                2,
+                "layer_first",
+                pin_memory=False,
+                device="cpu",
+                device_capacity_tokens=pool.size,
+                start_layer=pool.start_layer,
+                end_layer=pool.end_layer,
+                write_back_staging=pool.hicache_write_back_staging,
+                **kwargs,
+            )
+            self.addCleanup(host.destroy)
+            return host
+
+        target, draft = device_pool(128, 2), device_pool(64, 1)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=Mock(get_kvcache=Mock(return_value=target)),
+            page_size=2,
+        )
+        # 258 host slots of 64 target and 32 draft bytes, then 30 Mamba slots of 40.
+        budget = 258 * (64 + 32) + 30 * 40
+        plan = HiCacheDraftPlan(HiCacheDraftMode.SIDECAR, (draft,))
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_ratio=2.0,
+                hicache_host_memory_fraction=None,
+            ),
+            patch.object(
+                sizing, "host_memory_budget_plain_hugetlb", return_value=(budget, 0)
+            ),
+            patch.object(sizing, "is_gfx95_supported", return_value=True),
+            _hip_rank(),
+            sizing.auto_size_hicache(params, plan, enabled=True),
+        ):
+            target_host = host_pool(target)
+            self.assertEqual(target_host.size, 258)
+            mamba_host = _build_mamba_host_pool(100)
+            self.addCleanup(mamba_host.destroy)
+            self.assertGreater(mamba_host.size, 15)
+            self.assertLessEqual(mamba_host.size, 30)
+            draft_host = host_pool(draft, host_token_capacity=target_host.logical_size)
+            self.assertEqual(draft_host.size, 258)
+
+    def test_only_a_sidecar_draft_of_a_stateful_target_is_reserved(self):
+        target = _leaf(Mock(size=128))
+        draft = _leaf(Mock(size=64, host_capacity_bytes=640))
+        for mode, holds_state_slots, expected in (
+            # 10 bytes a slot for 2 * 128 slots and two pages of 2; not plain MHA, so
+            # it may take three mappings.
+            (HiCacheDraftMode.SIDECAR, True, [2600, 1, 1]),
+            (HiCacheDraftMode.SIDECAR, False, []),
+            (HiCacheDraftMode.PACKED, True, []),
+        ):
+            params = SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(holds_state_slots=holds_state_slots),
+                token_to_kv_pool_allocator=Mock(get_kvcache=Mock(return_value=target)),
+                page_size=2,
+            )
+            with (
+                self.subTest(mode=mode, holds_state_slots=holds_state_slots),
+                patch.object(
+                    sizing, "get_memory", return_value=SimpleNamespace(hicache_ratio=2)
+                ),
+            ):
+                self.assertEqual(
+                    sizing._draft_sidecar_mapping_lengths(
+                        params, HiCacheDraftPlan(mode, (draft,))
+                    ),
+                    expected,
+                )
+
+    def test_ranks_agree_on_the_capacity(self):
+        fork_ranks(_capacity_worker, args=(get_free_port_below_ephemeral(),), nprocs=4)
+
+    def test_every_pp_stage_joins_the_slot_agreement(self):
+        """A stage without a Mamba host pool joins too, or the others would hang."""
+        host_pool = _mamba_host_pool(100)
+        self.addCleanup(host_pool.destroy)
+        memory = SimpleNamespace(
+            radix_cache_backend="fake",
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="cache",
+            enable_session_radix_cache=False,
+            radix_eviction_policy="lru",
+        )
+        serving = SimpleNamespace(enable_streaming_session=False)
+        context = SimpleNamespace(
+            enable_hierarchical_cache=True, is_hybrid_ssm=True, is_hybrid_swa=False
+        )
+
+        def reduce_with_peer(slots, *, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            slots.clamp_max_(60)
+
+        for entries, expected_slots in (
+            ({}, 100),
+            ({PoolName.MAMBA: SimpleNamespace(host_pool=host_pool)}, 60),
+        ):
+            cache = Mock(host_pool_group=SimpleNamespace(entry_map=entries))
+            with (
+                patch.object(registry, "get_memory", return_value=memory),
+                patch.object(registry, "get_serving", return_value=serving),
+                patch.object(registry, "is_cp_sharded_padded", return_value=False),
+                patch.object(
+                    registry, "get_radix_cache_factory", return_value=lambda ctx: cache
+                ),
+                patch.object(rocm_budget, "is_hip", return_value=True),
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(pp_group=_group(2)),
+                ),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(
+                    torch.distributed, "all_reduce", side_effect=reduce_with_peer
+                ) as reduce,
+            ):
+                registry.create_tree_cache(context)
+            reduce.assert_called_once()
+            self.assertEqual(host_pool.available_size(), expected_slots)
+
+    def test_pool_without_room_for_one_slot_fails(self):
+        with (
+            _hip_rank(),
+            self.assertRaisesRegex(ValueError, "one HiCache Mamba state slot"),
+        ):
+            _clamp_then_book(_FakeMambaPool(), 9)
 
 
 if __name__ == "__main__":
