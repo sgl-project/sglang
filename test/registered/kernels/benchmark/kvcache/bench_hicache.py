@@ -171,6 +171,7 @@ def sglang_jit_transfer_all(
         indices_src,
         stride_bytes,
         stride_bytes,
+        False,  # layer_major
     )
 
 
