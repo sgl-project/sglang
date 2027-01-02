@@ -51,6 +51,16 @@ class TestSamplingParamsInit(CustomTestCase):
         self.assertEqual((at_eps.temperature, at_eps.top_k), (1e-6, TOP_K_ALL))
         self.assertEqual(SamplingParams(temperature=-1.0).temperature, -1.0)
 
+    def test_non_integer_top_k_rejected(self):
+        for top_k in (1.5, 3.0, True, False, "3", float("nan"), float("inf")):
+            with self.subTest(top_k=top_k):
+                with self.assertRaisesRegex(ValueError, "top_k must be an integer"):
+                    SamplingParams(top_k=top_k)
+
+    def test_invalid_top_k_rejected_before_greedy_conversion(self):
+        with self.assertRaisesRegex(ValueError, "top_k must be an integer"):
+            SamplingParams(temperature=0.0, top_k=1.5)
+
     def test_top_k_normalization_and_int32_cap(self):
         self.assertEqual(SamplingParams(top_k=-1).top_k, TOP_K_ALL)
         self.assertEqual(SamplingParams(top_k=50).top_k, 50)
