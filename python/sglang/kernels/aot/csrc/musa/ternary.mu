@@ -44,14 +44,20 @@ __global__ void FusedMulAdd(scalar_t *out, scalar_t *self, scalar_t *bias,
   int64_t grid_stride_vec = grid_stride * vlen;
 
   for (int64_t offset = tid * vlen; offset < elem; offset += grid_stride_vec) {
-    Vec t = Vec::load(self, offset);
-    Vec b = Vec::load(bias, offset);
-    Vec o;
+    if (offset + vlen <= elem) {
+      Vec t = Vec::load(self, offset);
+      Vec b = Vec::load(bias, offset);
+      Vec o;
 #pragma unroll
-    for (int k = 0; k < vlen; ++k) {
-      o.val_.elem[k] = b.val_.elem[k] + t.val_.elem[k] * scale;
+      for (int k = 0; k < vlen; ++k) {
+        o.val_.elem[k] = b.val_.elem[k] + t.val_.elem[k] * scale;
+      }
+      Vec::store(out, offset, o);
+    } else {
+      for (int64_t k = 0; offset + k < elem; ++k) {
+        out[offset + k] = bias[offset + k] + self[offset + k] * scale;
+      }
     }
-    Vec::store(out, offset, o);
   }
 }
 
@@ -69,8 +75,15 @@ void fused_mul_add(torch::Tensor &output, torch::Tensor &self,
                   self.scalar_type() == at::ScalarType::Half,
               "self's dtype should be in float/half/bfloat16");
 
+  TORCH_CHECK(output.is_contiguous(), "output must be contiguous");
+
   // device guard
   const at::musa::OptionalMUSAGuard device_guard(device_of(self));
+
+  const int64_t numel = self.numel();
+  if (numel == 0) {
+    return;
+  }
 
   // Suppose the uncontiguous elementwise is much slower
   if C10_UNLIKELY (!self.is_contiguous()) {
@@ -83,7 +96,6 @@ void fused_mul_add(torch::Tensor &output, torch::Tensor &self,
   // follow mudnn config for arch==22
   const int64_t max_load_vec =
       self.scalar_type() == at::ScalarType::Float ? 4 : 8;
-  const int64_t numel = self.numel();
   size_t thread_per_block = 512;
   if (ceil_div(numel, max_load_vec) <= 128) {
     thread_per_block = 128;
