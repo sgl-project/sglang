@@ -152,20 +152,19 @@ def _sm120_sparse_decode_fwd(
     topk = indices.shape[-1]
 
     invalid_mask = indices < 0
-    safe_indices = indices.clamp(min=0)
 
     if topk_length is not None:
         topk_range = torch.arange(topk, device=topk_length.device).view(1, 1, topk)
         invalid_mask = invalid_mask | (topk_range >= topk_length.view(B, 1, 1))
 
-    # Gather and dequantize using page-aware addressing
+    # Padding past each row's length need not contain valid token indices.
+    safe_indices = indices.masked_fill(invalid_mask, 0)
     gathered_kv = _gather_and_dequant(k_cache, safe_indices, page_size)
 
     if extra_k_cache is not None and extra_indices is not None:
         extra_topk = extra_indices.shape[-1]
         extra_page_size = extra_k_cache.shape[1]
         extra_invalid = extra_indices < 0
-        extra_safe = extra_indices.clamp(min=0)
         if extra_topk_length is not None:
             extra_range = torch.arange(
                 extra_topk, device=extra_topk_length.device
@@ -173,6 +172,7 @@ def _sm120_sparse_decode_fwd(
             extra_invalid = extra_invalid | (
                 extra_range >= extra_topk_length.view(B, 1, 1)
             )
+        extra_safe = extra_indices.masked_fill(extra_invalid, 0)
         extra_kv = _gather_and_dequant(extra_k_cache, extra_safe, extra_page_size)
         gathered_kv = torch.cat([gathered_kv, extra_kv], dim=2)
         invalid_mask = torch.cat([invalid_mask, extra_invalid], dim=2)
