@@ -92,13 +92,30 @@ class TestPtrTableCallSites(CustomTestCase):
         meta, blocks = _conv_multi_build_meta(spoofed, block_size=64)
 
         self.assertEqual(meta.dtype, torch.int64)
+        self.assertEqual(blocks, 3)
         self.assertEqual(blocks, real_blocks)
-        # Columns 0/1 are the src/dst base addresses.
+        self.assertEqual(meta.shape[0], blocks)
+        # Columns 0/1 are the src/dst base addresses, expanded one row per block.
         addrs = meta.view(torch.uint64)[:, :2].tolist()
-        self.assertEqual(
-            addrs, [[src.data_ptr(), dst.data_ptr()] for dst, src in spoofed]
-        )
+        expected_addrs = [
+            [spoofed[0][1].data_ptr(), spoofed[0][0].data_ptr()],
+            [spoofed[0][1].data_ptr(), spoofed[0][0].data_ptr()],
+            [spoofed[1][1].data_ptr(), spoofed[1][0].data_ptr()],
+        ]
+        self.assertEqual(addrs, expected_addrs)
+        self.assertEqual(meta[:, 10].tolist(), [0, 64, 0])
         self.assertTrue(torch.equal(meta[:, 2:], real_meta[:, 2:]))
+
+        real_packed, real_packed_blocks = _conv_multi_build_meta(
+            real, block_size=64, pack=4
+        )
+        packed, packed_blocks = _conv_multi_build_meta(spoofed, block_size=64, pack=4)
+        self.assertEqual(packed_blocks, 3)
+        self.assertEqual(packed_blocks, real_packed_blocks)
+        self.assertEqual(packed.view(torch.uint64)[:, :2].tolist(), expected_addrs)
+        self.assertEqual(packed[:, 2].tolist(), [32, 32, 16])
+        self.assertEqual(packed[:, 10].tolist(), [0, 16, 0])
+        self.assertTrue(torch.equal(packed[:, 2:], real_packed[:, 2:]))
 
     def test_conv_slot_descriptor(self):
         feats = (128, 6144)
