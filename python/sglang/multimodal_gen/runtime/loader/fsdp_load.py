@@ -112,6 +112,8 @@ from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_po
 logger = init_logger(__name__)
 
 _DTYPE_MISMATCH_EXAMPLE_LIMIT = 3
+# A load returns unused GPU memory in steps of this size.
+_UNUSED_BYTES = 1 << 30
 
 
 def _is_bitsandbytes_quant_config(quant_config: Any | None) -> bool:
@@ -449,6 +451,26 @@ def _bytes_to_load(model: nn.Module) -> int:
     )
 
 
+def _returning_unused_memory(
+    weights: Iterable[tuple[str, torch.Tensor]], model_bytes: int, device: torch.device
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    # A merged weight does not fit into the memory of its parts, which the allocator
+    # keeps. The load returns it once it holds more than the model takes.
+    limit = torch.cuda.memory_reserved(device) + model_bytes
+    passed_bytes = 0
+    for name, tensor in weights:
+        passed_bytes += tensor.nbytes
+        yield name, tensor
+        del tensor
+        if passed_bytes < _UNUSED_BYTES:
+            continue
+        passed_bytes = 0
+        reserved = torch.cuda.memory_reserved(device)
+        unused = reserved - torch.cuda.memory_allocated(device)
+        if reserved > limit and unused > _UNUSED_BYTES:
+            torch.cuda.empty_cache()
+
+
 def _reason_for_default_reader(
     model: nn.Module,
     files: list[str],
@@ -526,22 +548,6 @@ def _host_copy_bytes(
         if merge_index is not None and target in targets:
             copies[target, merge_index] = size
     return sum(copies.values())
-
-
-def _reserve_device_memory(model: nn.Module, device: torch.device) -> None:
-    # Tensors with a segment each leave gaps that merged tensors do not fit into. The
-    # allocator carves the model out of the one block that is freed here.
-    if device.type != "cuda":
-        return
-    model_bytes = _bytes_to_load(model)
-    cached_bytes = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
-        device
-    )
-    # The load reports a lack of memory to the other ranks.
-    with contextlib.suppress(torch.OutOfMemoryError):
-        torch.empty(
-            max(model_bytes - cached_bytes, 0), dtype=torch.uint8, device=device
-        )
 
 
 def _read_tp_shards(
@@ -892,7 +898,6 @@ def maybe_load_fsdp_model(
             if reads_in_parallel:
                 if isinstance(model, BaseDiT) and not init_params.get("quant_config"):
                     model.pack_weights()
-                _reserve_device_memory(model, weight_load_plan.checkpoint_load_device)
             read = partial(
                 safetensors_weights_iterator,
                 weight_dir_list,
@@ -921,6 +926,12 @@ def maybe_load_fsdp_model(
             )
         if preprocess_loaded_state_dict is not None:
             weight_iterator = preprocess_loaded_state_dict(weight_iterator)
+        if reads_in_parallel and weight_load_plan.load_full_state_dict_on_device:
+            weight_iterator = _returning_unused_memory(
+                weight_iterator,
+                _bytes_to_load(model),
+                weight_load_plan.checkpoint_load_device,
+            )
         if is_bnb_quantized:
             normal_weights, raw_quant_state = split_bitsandbytes_4bit_state(
                 weight_iterator

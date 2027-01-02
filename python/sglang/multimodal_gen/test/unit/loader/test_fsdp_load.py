@@ -57,6 +57,13 @@ class _ReplicatedLinearModel(_UniformDtypeModel):
         self.proj = ReplicatedLinear(4, 4, bias=False)
 
 
+class _TwoLinearModel(_UniformDtypeModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = ReplicatedLinear(4096, 4096, bias=False)
+        self.second = ReplicatedLinear(4096, 4096, bias=False)
+
+
 class _PreprocessedModel(_ReplicatedLinearModel):
     def preprocess_loaded_state_dict(self, weights):
         return weights
@@ -266,7 +273,7 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
     def _direct_device_iterator_call(
         self,
         model_cls: type[nn.Module],
-        reserved: bool = True,
+        packed: bool = True,
         parallel_reader: bool = True,
         fsdp_inference: bool = False,
         **init_params,
@@ -289,7 +296,6 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             patch.object(
                 fsdp_load.envs, "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", parallel_reader
             ),
-            patch.object(fsdp_load, "_reserve_device_memory") as reserve,
             patch.object(fsdp_load, "BaseDiT", torch.nn.Module),
             patch.object(model_cls, "pack_weights", create=True) as pack_weights,
             patch.object(fsdp_load, "init_device_mesh"),
@@ -311,11 +317,10 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             )
 
         rank_local_load.assert_not_called()
-        self.assertEqual(reserve.called, reserved)
-        self.assertEqual(pack_weights.called, reserved)
+        self.assertEqual(pack_weights.called, packed)
         weight_iterator.assert_called_once_with(
             ["model.safetensors"],
-            key_filter=ANY if reserved else None,
+            key_filter=ANY if packed else None,
             weight_load_plan=load_plan,
             load_group=None,
             target_dtype=ANY,
@@ -330,15 +335,15 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
     def test_preprocessor_receives_the_checkpoint_dtype(self):
         self.assertIsNone(self._direct_device_iterator_call(_PreprocessedModel))
 
-    def test_memory_is_reserved_only_for_what_the_parallel_reader_keeps(self):
+    def test_weights_are_packed_only_when_the_parallel_reader_keeps_them(self):
         self._direct_device_iterator_call(
-            _ReplicatedLinearModel, reserved=False, parallel_reader=False
+            _ReplicatedLinearModel, packed=False, parallel_reader=False
         )
         self._direct_device_iterator_call(
-            _QuantizableModel, reserved=False, quant_config=Fp8Config()
+            _QuantizableModel, packed=False, quant_config=Fp8Config()
         )
         self._direct_device_iterator_call(
-            _ReplicatedLinearModel, reserved=False, fsdp_inference=True
+            _ReplicatedLinearModel, packed=False, fsdp_inference=True
         )
 
     def _pinned_pool(self, call) -> parallel_safetensors.PinnedPool:
@@ -403,7 +408,6 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                 patch.object(
                     fsdp_load, "safetensors_weights_iterator", side_effect=read
                 ) as weight_iterator,
-                patch.object(fsdp_load, "_reserve_device_memory") as reserve,
                 patch.object(
                     fsdp_load,
                     "load_model_from_full_model_state_dict",
@@ -422,7 +426,6 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                     reduce_dtype=torch.float32,
                     weight_load_plan=load_plan,
                 )
-            self.assertEqual(reserve.called, in_parallel)
             self.assertEqual(
                 load_model.call_args.kwargs["allow_device_tensor_assignment"],
                 in_parallel,
@@ -476,32 +479,76 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                 parallel_safetensors.plan_pinned_pool(room), (8, chunk_bytes)
             )
 
+    def _load_two_linears(self, device: torch.device) -> _TwoLinearModel:
+        weight = torch.ones(4096, 4096, dtype=torch.bfloat16)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        file = str(Path(folder.name) / "model.safetensors")
+        save_file({"first.weight": weight, "second.weight": weight + 1}, file)
+        with (
+            patch.object(fsdp_load.envs, "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", True),
+            patch.object(rank_local_checkpoint, "get_tp_world_size", return_value=1),
+        ):
+            return fsdp_load.maybe_load_fsdp_model(
+                model_cls=_TwoLinearModel,
+                init_params={},
+                weight_dir_list=[file],
+                device=device,
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=WeightLoadPlan(
+                    checkpoint_load_device=device,
+                    load_full_state_dict_on_device=device.type == "cuda",
+                ),
+            )
+
+    def test_an_offloaded_model_loads_while_the_parallel_reader_is_on(self):
+        with patch.object(torch.cuda.memory, "is_initialized", return_value=True):
+            model = self._load_two_linears(torch.device("cpu"))
+        self.assertEqual(model.second.weight[0, 0], 2)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
-    def test_reserved_memory_holds_every_tensor_of_the_model(self):
-        """On their own, these tensors would take 14 segments of 20 MiB."""
+    def test_a_weight_that_leaves_the_gpu_frees_its_memory(self):
+        """The other weight stays, like the first blocks of an offloaded model."""
         device = torch.device("cuda:0")
-        with torch.device("meta"):
-            model = nn.ModuleList(nn.Linear(1500, 1000, bias=False) for _ in range(40))
-            too_large = nn.Linear(1 << 22, 1 << 22, bias=False)
-        model_bytes = sum(p.nbytes for p in model.parameters())
         torch.cuda.empty_cache()
         before = torch.cuda.memory_reserved(device)
-        # Memory that an earlier component left in the cache is used first.
-        torch.empty(model_bytes // 2, dtype=torch.uint8, device=device)
-        fsdp_load._reserve_device_memory(model, device)
+        model = self._load_two_linears(device)
+        self.assertEqual(model.second.weight.device, device)
+        model.first.to("cpu")
+        torch.cuda.empty_cache()
         self.assertLess(
-            torch.cuda.memory_reserved(device) - before, model_bytes + (8 << 20)
+            torch.cuda.memory_reserved(device) - before,
+            model.second.weight.nbytes + (8 << 20),
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_merged_weights_do_not_pile_up_the_memory_of_their_parts(self):
+        device = torch.device("cuda:0")
+        part_bytes = 32 << 20
+
+        def merged(count):
+            parts = [
+                torch.zeros(part_bytes, dtype=torch.uint8, device=device)
+                for _ in range(2 * count)
+            ]
+            while parts:
+                yield str(len(parts)), torch.cat([parts.pop(), parts.pop()])
+
         torch.cuda.empty_cache()
-        fsdp_load._reserve_device_memory(model, device)
-        reserved = torch.cuda.memory_reserved(device)
-        loaded = [torch.empty_like(p, device=device) for p in model.parameters()]
-        # One more segment is allowed, for what other tests left in the cache.
+        before = torch.cuda.memory_reserved(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        with patch.object(fsdp_load, "_UNUSED_BYTES", 2 * part_bytes):
+            loaded = list(
+                fsdp_load._returning_unused_memory(merged(8), 16 * part_bytes, device)
+            )
         self.assertLessEqual(
-            torch.cuda.memory_reserved(device), reserved + (20 << 20), len(loaded)
+            torch.cuda.max_memory_reserved(device) - before,
+            20 * part_bytes,
+            len(loaded),
         )
-        fsdp_load._reserve_device_memory(too_large, device)
 
     def test_tp1_unquantized_linear_adopts_cpu_checkpoint_storage(self):
         model_weight, checkpoint_weight = self._load_replicated_weight(
