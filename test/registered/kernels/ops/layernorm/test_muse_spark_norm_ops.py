@@ -148,6 +148,22 @@ def test_norm_residual_matches_native(
             torch.testing.assert_close(out[2], ref[2], rtol=2e-2, atol=2e-2)
 
 
+def test_norm_residual_launch_config_sm90_prefetch_threshold(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.layernorm import muse_spark_norm_residual_jit as nr_jit
+
+    monkeypatch.setattr(
+        nr_jit,
+        "current_arch",
+        lambda: SimpleNamespace(is_sm_at_least=lambda major: major <= 9),
+    )
+    assert nr_jit.norm_residual_launch_config(8192, 16) == (1, 1024, True)
+    assert nr_jit.norm_residual_launch_config(8192, 128) == (1, 1024, True)
+    assert nr_jit.norm_residual_launch_config(8192, 192) == (1, 1024, False)
+    assert nr_jit.norm_residual_launch_config(8192, 512) == (1, 1024, False)
+
+
 if __name__ == "__main__":
     import sys
 
