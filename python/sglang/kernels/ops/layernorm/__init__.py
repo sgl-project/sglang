@@ -130,6 +130,12 @@ for _fn in (
 del _fn
 
 register_op(
+    "layernorm.inkling2_attn_res_norm_sm90",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    target="sglang.kernels.ops.layernorm.inkling2_attn_res_norm_sm90:attn_res_norm_sm90",
+)
+register_op(
     "layernorm.ergo_moe_out_norm_residual_norm",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
