@@ -10,11 +10,12 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
 from sglang.srt.mem_cache.static_kv_storage import (
     StaticKVStorage,
     has_per_token_kv_scales,
 )
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -185,6 +186,44 @@ class TestPDScaleChecks(CustomTestCase):
             setup_state_kv_args(
                 KVArgs(), _static_storage(_pool()), draft_token_to_kv_pool=_pool()
             )
+
+    def test_pd_rejects_mxfp8_draft_scales(self):
+        """PD must refuse an MXFP8 draft whether its scales are interleaved, as
+        at page size 128, or belong to the pools of a sliding window draft."""
+
+        def draft(pool_class, dtype, page_size, windowed):
+            kwargs = dict(
+                size=2 * page_size,
+                page_size=page_size,
+                dtype=dtype,
+                head_num=1,
+                head_dim=32,
+                device="cpu",
+                enable_memory_saver=False,
+                enable_alt_stream=False,
+            )
+            if not windowed:
+                return pool_class(layer_num=1, **kwargs)
+            return SWAKVPool(
+                size_swa=page_size,
+                swa_attention_layer_ids=[1],
+                full_attention_layer_ids=[0],
+                token_to_kv_pool_class=pool_class,
+                **kwargs,
+            )
+
+        target = _static_storage(_pool(scales=False))
+        for page_size, windowed in ((128, False), (64, True)):
+            with self.subTest(page_size=page_size, windowed=windowed):
+                bf16 = draft(MHATokenToKVPool, torch.bfloat16, page_size, windowed)
+                setup_state_kv_args(KVArgs(), target, draft_token_to_kv_pool=bf16)
+                mxfp8 = draft(
+                    MHATokenToKVPoolMXFP8, torch.float8_e4m3fn, page_size, windowed
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "speculative-draft-kv-cache-dtype"
+                ):
+                    setup_state_kv_args(KVArgs(), target, draft_token_to_kv_pool=mxfp8)
 
     def test_pd_rejects_fp4_scales_of_a_wrapped_view(self):
         """The registration checks the outer pool, so the FP4 scales of a wrapped
