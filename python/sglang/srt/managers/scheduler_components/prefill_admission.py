@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.window_retirement import retire_continuation_window
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
 
@@ -271,6 +272,8 @@ class PrefillAdder:
         # tracked, and others would take its room, so none is admitted. A
         # skipped one does not wait.
         self.chunked_req_waits = False
+        # It waits, and no holder can ever free room for its next chunk.
+        self.chunked_req_unschedulable = False
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -803,6 +806,17 @@ class PrefillAdder:
                 negotiate_delayer=not expanding,
             )
             if fit is None:
+                # A failed expansion keeps the floor that already fit.
+                if not expanding:
+                    rest = len(req.full_untruncated_fill_ids) - req.prefix_len
+                    self.chunked_req_unschedulable = (
+                        self.memory_budget.continuation_never_fits(
+                            req,
+                            min_chunk=min(
+                                rest, truncation_align_size or self.page_size
+                            ),
+                        )
+                    )
                 return None
             new_len, chunk_limit = fit
             if expanding and (
@@ -884,6 +898,9 @@ class PrefillAdder:
         """The next chunk's length and the limit admission chose for it; None
         when it finds no room this pass. Past the first memory check it
         negotiates the prefill delayer."""
+        # Its window rows behind the frontier are freed before its extend
+        # allocates; a chunk priced with them held may never fit the pool.
+        retire_continuation_window(req, self.tree_cache)
         _rem_tokens = self.memory_budget.available_chunk_tokens(self.chunk_budget(req))
         if _rem_tokens is None:
             return None
@@ -912,6 +929,9 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
+        if truncation_align_size is not None:
+            # The cut is floored onto the alignment below: ask for one unit.
+            chunk_tokens = max(chunk_tokens, truncation_align_size)
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         limit = self.cuts.continuation_limit(
             req,
@@ -931,6 +951,11 @@ class PrefillAdder:
         if _rem_tokens is None:
             return None
         new_len = self.cuts.continuation_length(_rem_tokens, cand_extend_input_len)
+        if truncation_align_size is not None and new_len < cand_extend_input_len:
+            # The next chunk's prefix starts at this cut, so it lands on the
+            # alignment, as a new request's cut does; free memory can stop it
+            # anywhere.
+            new_len = new_len // truncation_align_size * truncation_align_size
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
