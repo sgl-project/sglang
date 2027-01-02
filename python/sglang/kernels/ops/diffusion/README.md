@@ -168,6 +168,8 @@ Several norms look interchangeable and are not. Start here.
 | `try_fused_scale_residual_norm_scale_shift_nvfp4` | JIT CUDA | matches the selected NVFP4 producer contract | Qwen residual LayerNorm/modulation + FC1 NVFP4 quantization |
 | `fuse_layernorm_scale_shift_gate_select01_kernel` | Triton | close | per-token select between two modulation rows (Qwen-Image) |
 | `indexed_scale_shift_bf16_` / `indexed_scale_shift_fp32_` | Triton | bit-exact vs `x * (1 + scale[idx]) + shift[idx]`, in place | bf16 rows, per-row index into `[n, D]` shift/scale tables; fp32 tables are serialized INT8 MiniMax-H3 |
+| `fused_adarms_norm_modulate` | Triton | bit-exact vs Pi0.5 weightless FP32-statistics `PiGemmaRMSNorm` + scale/shift/gate modulation (`(normed, gate)`) | NVIDIA CUDA, BF16/FP32 inputs (`D in {1024, 2048}`, `>= 16` rows, `< 2^29` elements) with FP32/BF16 modulation; first-sight verified per signature |
+| `fused_gated_residual_adarms_norm` | Triton | bit-exact, also fusing the preceding `gated_residual` (`residual + update * prev_gate`) in one register-resident pass | as above, supporting broadcast `(B, 1, D)` (contiguous or strided) and per-token `(B, S, D)` gates; bridges intra-layer, cross-layer, and final norm sites in Pi0.5 |
 | `norm_infer` / `rms_norm_fn` | Triton (+torch/NPU/MPS fallbacks) | close | the generic entry point; use when nothing above fits |
 
 ### Norm variants
