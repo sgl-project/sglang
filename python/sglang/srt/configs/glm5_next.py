@@ -3,6 +3,7 @@ from typing import List, Optional, Union
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.glm_ocr.configuration_glm_ocr import GlmOcrVisionConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
 
 _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS = (
@@ -335,3 +336,17 @@ class Glm5NextConfig(PretrainedConfig):
         for key in _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS:
             if hasattr(self.text_config, key):
                 setattr(self, key, getattr(self.text_config, key))
+
+
+def _configure_glm5_next_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "Glm5NextForConditionalGenerationNextN"
+    model_config.hf_text_config.architectures = list(
+        model_config.hf_config.architectures
+    )
+    model_config.hf_text_config.num_nextn_predict_layers = 1
+    model_config.hf_text_config.linear_attn_config = None
+
+
+register_draft_model_config(
+    "Glm5NextForConditionalGeneration", _configure_glm5_next_draft
+)

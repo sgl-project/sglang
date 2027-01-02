@@ -23,6 +23,9 @@ CHUNK_SIZE = 64
 RCP_LN2 = 1.4426950216293335
 L2_NORM_EPS = 1e-6
 SOFTPLUS_THRESHOLD = 20.0
+# Strongest per-token decay kept, in log2. A diagonal block reaches 8 tokens from
+# its anchor, so this holds its factors inside the +/-126 clamp.
+MAX_LOG2_DECAY = 15.0
 
 # SGLang initializes torch.distributed, but these kernels have no collectives.
 _IGNORED_WARNINGS = [helion.exc.ProcessGroupNameNotFound]
@@ -232,6 +235,7 @@ def _gate_cumsum_operands(
                 use_lower_bound,
             )
         value = torch.where(valid[:, None], value, 0.0)
+        value = torch.clamp(value, min=-MAX_LOG2_DECAY / gate_scale)
         value = torch.cumsum(value, dim=0) * gate_scale
         q_value = hl.load(
             q_rows,

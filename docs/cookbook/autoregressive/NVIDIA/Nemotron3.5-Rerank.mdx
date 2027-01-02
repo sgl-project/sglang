@@ -6,6 +6,8 @@ modalities: [text]
 use_cases: [reranking]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=reranking">Reranking</a></div>
+
 ## Overview
 
 [Nemotron 3.5 Rerank](https://huggingface.co/nvidia/Nemotron-3.5-Rerank-8B-BF16) scores how relevant a document is to a text query. Documents can contain text, an image, or both. Use it to reorder candidate documents before passing them to a retrieval-augmented generation pipeline.

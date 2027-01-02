@@ -13,7 +13,7 @@ register_cpu_ci(est_time=10, suite="extra-test-cpu-arm64")
 
 torch.manual_seed(1234)
 
-M = [128, 129, 257]
+M = [1, 3, 128, 129, 257]
 N = [22016, 22018]
 DTYPES = [torch.float16, torch.bfloat16]
 
@@ -78,6 +78,31 @@ def test_fused_sigmoid_mul(m, num_heads, head_dim, dtype, gate_3d):
     out_inplace = fused_sigmoid_mul(x_wrapper_inplace, gate, inplace=True)
     assert out_inplace.data_ptr() == x_wrapper_inplace.data_ptr()
     _assert_close(ref, x_wrapper_inplace)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("n", [64, 70, 2048])
+@pytest.mark.parametrize("m", [1, 17])
+def test_silu_and_mul_clamp(m, n, dtype):
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
+
+    limit = 10.0
+    # Scale by 15 so gate > limit, gate < -limit, and |up| > limit are exercised.
+    x = torch.randn([m, n], dtype=dtype) * 15.0
+    d = n // 2
+    gate, up = x[..., :d].float(), x[..., d:].float()
+    ref = (
+        torch.nn.functional.silu(gate.clamp(max=limit))
+        * up.clamp(min=-limit, max=limit)
+    ).to(dtype)
+
+    out_op = torch.empty([m, d], dtype=dtype)
+    torch.ops.sgl_kernel.silu_and_mul_clamp_cpu(x, out_op, limit)
+    _assert_close(ref, out_op)
+
+    out_wrapper = torch.empty([m, d], dtype=dtype)
+    silu_and_mul_clamp(x, out_wrapper, limit)
+    _assert_close(ref, out_wrapper)
 
 
 if __name__ == "__main__":

@@ -299,6 +299,29 @@ def check_pkg_version_at_least(pkg: str, min_version: str) -> bool:
         return False
 
 
+# The CUDA build of torch that SGLang and its kernel packages are built and tested with.
+TESTED_TORCH_CUDA_VERSION = "13.4"
+
+
+def warn_if_torch_cuda_untested() -> None:
+    """Warn when torch is a CUDA build other than the one SGLang is tested with.
+
+    PyPI's default torch 2.15 Linux wheel is the CUDA 13.2 build, so a plain
+    `pip install sglang` gets it; the CUDA 13.4 build is only on the PyTorch index.
+    """
+    torch_cuda = torch.version.cuda
+    if torch_cuda is None or torch_cuda == TESTED_TORCH_CUDA_VERSION:
+        return
+    cu_tag = "cu" + TESTED_TORCH_CUDA_VERSION.replace(".", "")
+    logger.warning(
+        f"PyTorch {torch.__version__} is built for CUDA {torch_cuda}, but SGLang and "
+        f"its kernel packages are built and tested with CUDA {TESTED_TORCH_CUDA_VERSION}. "
+        f"This combination is untested. To install the tested build, add "
+        f"`--extra-index-url https://download.pytorch.org/whl/{cu_tag}` to the install "
+        f"command; see https://docs.sglang.io/docs/get-started/install#method-1-with-pip-or-uv."
+    )
+
+
 def human_readable_int(value: str) -> int:
     """Supports standard SI suffixes (k, M, G, T) and IEC suffixes
     (Ki, Mi, Gi, Ti). Suffixes are case-sensitive.

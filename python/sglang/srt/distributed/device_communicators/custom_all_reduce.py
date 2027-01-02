@@ -29,6 +29,7 @@ from sglang.srt.utils import (
     is_musa,
     log_info_on_rank0,
 )
+from sglang.srt.utils.cuda_vmm_utils import is_vmm_pointer
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -40,6 +41,13 @@ logger = logging.getLogger(__name__)
 def _allocate_uncached_ipc_buffer(size: int) -> torch.Tensor:
     # ROCr cannot IPC-export gfx12 uncached buffers under 1 MiB unless the size is page-aligned.
     return ops.allocate_meta_buffer((size + 4095) // 4096 * 4096)
+
+
+def _is_vmm_input(inp: torch.Tensor) -> bool:
+    # cudaIpcGetMemHandle only exports cudaMalloc memory, so a graph input from
+    # cuMemCreate (expandable_segments, the memory saver, symmetric-memory
+    # pools) cannot be registered for IPC and has to be staged instead.
+    return _is_cuda and is_vmm_pointer(inp.data_ptr())
 
 
 class CustomAllreduce:
@@ -139,7 +147,7 @@ class CustomAllreduce:
             self.meta = _allocate_uncached_ipc_buffer(ops.meta_size() + max_size)
             allocator_settings = _allocator_settings()
             expandable_segments = bool(allocator_settings.get("expandable_segments"))
-            if full_nvlink:
+            if self.full_nvlink:
                 # `self.buffer` is exported with hipIpcGetMemHandle, which rejects
                 # the VMM-backed memory of an expandable segment.
                 with _expandable_segments_disabled(allocator_settings):
@@ -376,9 +384,10 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self._all_reduce_impl(
-                    input, registered=self.enable_register_for_capturing
+                registered = self.enable_register_for_capturing and (
+                    not _is_vmm_input(input)
                 )
+                return self._all_reduce_impl(input, registered=registered)
             else:
                 # Could be warmup OR piecewise cuda graph split op execution.
                 # In piecewise cuda graph, split ops run eagerly outside the graph
@@ -413,11 +422,12 @@ def dispatch_custom_allreduce(
     """Return the custom all-reduce class to use.
 
     The JIT-compiled CustomAllReduceV2 is the default on CUDA and, on ROCm
-    gfx1250, for single-node all-SPX groups of 2 or 4 ranks (see
-    default_on_gfx1250), where deterministic inference and DP attention keep
-    the AITER / 1-stage path unless
-    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 is set. Other ROCm archs use v2 only
-    with SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
+    gfx1250, for single-node all-SPX groups of 2 or 4 ranks and groups of
+    partition pairs with 4, 6 or 8 ranks on one node or 12 or 16 across nodes
+    (see default_on_gfx1250), where deterministic inference and DP attention
+    keep the AITER / 1-stage path unless SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+    is set. Other ROCm archs use v2 only with
+    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
     for a single NVLink clique, or on ROCm a single gfx1250 fabric clique (see
     can_use_custom_all_reduce_v2); other cross-node groups fall back to NCCL.
 

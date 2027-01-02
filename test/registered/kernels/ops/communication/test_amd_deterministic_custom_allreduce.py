@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=120, stage="base-a-sgl-kernel-unit", runner_config="2-gpu-amd")
@@ -213,7 +214,8 @@ def worker(world_size, rank, port):
 
 # The staging buffer the deterministic kernel reduces through holds `max_size`
 # bytes, and a small one makes the behaviour of larger inputs cheap to check.
-OVERSIZED_MAX_SIZE = 256 * 1024
+# gfx1250 cannot export the uncached meta buffer sized from a 256 KB one.
+OVERSIZED_MAX_SIZE = (2048 if is_gfx1250_supported() else 256) * 1024
 
 
 def oversized_worker(world_size, rank, port):

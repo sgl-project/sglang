@@ -17,6 +17,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.upsampling import (
+    LTX2LoRASwitchStage,
+)
 
 
 @pytest.mark.parametrize("kind", ["linear", "replicated", "fp8"])
@@ -116,6 +119,51 @@ def test_lora_merge_unmerge_handles_inference_base_weight():
     assert not layer.merged
     assert not layer.base_layer.weight.is_inference()
     assert torch.allclose(layer.base_layer.weight, base_weight)
+
+
+def test_dynamic_lora_reuses_inference_weights_without_autograd_tracking():
+    """Adapters loaded under inference mode, e.g. during warmup, must be reusable
+    outside it as the same storage: a grad-requiring one cannot be re-wrapped there."""
+    layer = LinearWithLoRA(nn.Linear(4, 3, bias=False), lora_rank=2, lora_alpha=2)
+
+    with torch.inference_mode():
+        layer.set_lora_weights(
+            torch.ones(2, 4),
+            torch.ones(3, 2),
+            clear_existing=True,
+            merge_weights=False,
+        )
+
+    for param in (layer.lora_A, layer.lora_B):
+        assert param.is_inference()
+        rewrapped = nn.Parameter(param, requires_grad=param.requires_grad)
+        assert rewrapped.data_ptr() == param.data_ptr()
+
+
+def test_ltx2_lora_switch_creates_versioned_adapter_tensors():
+    """Switching LTX-2 LoRA phase inside inference mode must allocate normal
+    (versioned) tensors so later offload stages outside inference mode succeed."""
+
+    class _Pipeline:
+        adapter = None
+
+        @staticmethod
+        def should_skip_ltx2_lora_switch_stage():
+            return False
+
+        def switch_lora_phase(self, phase, *, batch):
+            self.adapter = torch.ones(1)
+
+    pipeline = _Pipeline()
+    stage = LTX2LoRASwitchStage(pipeline, "stage2")
+    batch = SimpleNamespace(extra={})
+
+    with torch.inference_mode():
+        stage.forward(batch, SimpleNamespace())
+
+    assert pipeline.adapter is not None
+    assert not pipeline.adapter.is_inference()
+    assert batch.extra["ltx2_phase"] == "stage2"
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
