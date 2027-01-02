@@ -5864,6 +5864,15 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 self._hip_dsa_args(), self._hip_dsa_view()
             )
 
+    def test_mori_aiter_prefill_rejects_pd_role_switch(self):
+        args = self._rounding_args(raw_mem_fraction=0.8, resolved_mem_fraction=0.8)
+        args.attention_backend = "aiter"
+        args.disaggregation_transfer_backend = "mori"
+        args.enable_pd_role_switch = True
+
+        with self.assertRaisesRegex(ValueError, "--enable-pd-role-switch"):
+            handle_kv_cache_sharding(args, 80 * 1024)
+
     def test_hisparse_allocator_is_rejected(self):
         args = self._args(enable_hisparse=True)
 

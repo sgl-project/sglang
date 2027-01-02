@@ -2894,6 +2894,9 @@ class AiterAttnBackend(AttentionBackend):
         return merge_state_triton(out_a, lse_a, out_b, lse_b.view(n_rows, num_heads))
 
     def _mla_prefix_fused_k_applies(self, qk_rope_head_dim: int) -> bool:
+        # A sharded extend's kv_indices are scratch rows; read_mla takes logical ids.
+        if self._kv_shard_pool is not None:
+            return False
         # NoPE MLA (BailingMoeV3 use_mla_nope) has no rope tail, which
         # concat_and_cast_mha_k_triton cannot take; the torch.cat path below can.
         return _use_mla_prefix_fused_k and qk_rope_head_dim > 0
