@@ -18,6 +18,7 @@ from sglang.srt.arg_groups.layernorm_sp_hook import (
     validate_layernorm_sp,
     validate_layernorm_sp_min_tokens,
 )
+from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
 from sglang.srt.layers import layer_boundary as comm
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.layer_boundary import (
@@ -33,6 +34,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
+    get_model,
     publish,
     reset_context,
 )
@@ -93,6 +95,14 @@ class TestLayerNormSPGating(CustomTestCase):
         # SP off answers before reading the count
         _initialize(enable=False)
         self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND))
+
+    def test_a_draft_keeps_every_row_while_its_target_runs_sp(self):
+        """One process flag serves both models, but a draft's attention takes the
+        whole sequence: a sharded draft prefill would cache 1/tp of its rows."""
+        _initialize()
+        with get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT)):
+            self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1))
+        self.assertTrue(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1))
 
     def test_runs_sp_ignores_the_active_flag(self):
         """Regression: the exit gather must not key off ``sp_active``.

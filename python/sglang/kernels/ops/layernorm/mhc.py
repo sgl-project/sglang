@@ -55,6 +55,11 @@ def _use_aiter_mhc() -> bool:
     )
 
 
+def hc_pre_calls_hipblaslt() -> bool:
+    """Whether hc_pre runs PyTorch's GEMM on ROCm: without AITER, or once AITER has failed."""
+    return _is_hip and not _use_aiter_mhc()
+
+
 def _try_aiter_mhc_pre(
     residual: torch.Tensor,
     fn: torch.Tensor,

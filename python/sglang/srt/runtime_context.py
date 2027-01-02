@@ -805,6 +805,9 @@ class ForwardFlags:
         "lora_batch_layout": LoRABatchLayout.DP_LOCAL,
         # LayerNorm sequence parallelism region; see layers/layernorm_sp.py.
         "sp_active": False,
+        # Overlapped LayerNorm SP: the event that ends the other token block's residual
+        # step; see layernorm_sp.wait_for_residual_step.
+        "sp_residual_step": None,
         # This forward's MoE runs on attention-TP-local token slices (the
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
@@ -840,6 +843,7 @@ class ForwardFlags:
             "defer_moe_finalize",
             "lora_batch_layout",
             "sp_active",
+            "sp_residual_step",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
             "npu_mega_moe_shared_args",

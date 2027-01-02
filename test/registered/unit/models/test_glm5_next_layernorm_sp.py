@@ -34,7 +34,9 @@ def _rank1_group():
 
 def _layer(self_attn, *, is_linear_attn):
     layer = SimpleNamespace(is_linear_attn=is_linear_attn, self_attn=self_attn)
-    layer._run_attn = partial(glm5_next.Glm5NextDecoderLayer._run_attn, layer)
+    for name in ("_run_attn", "run_attn_on_gathered_rows"):
+        method = getattr(glm5_next.Glm5NextDecoderLayer, name)
+        setattr(layer, name, partial(method, layer))
     return layer
 
 

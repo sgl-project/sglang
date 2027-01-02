@@ -34,7 +34,7 @@ from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import layernorm_sp, layernorm_sp_overlap
 from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_full_attention_kv,
@@ -123,6 +123,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -171,6 +172,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
+    max_prefill_buffer_tokens,
     should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -1254,8 +1256,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
+        self.mhc_state = None
         if self.config.mhc:
-            mhc = MHCState(
+            self.mhc_state = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -1266,7 +1269,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     else None
                 ),
                 is_last_layer=terminal,
-            ).residual_ops()
+            )
+            mhc = self.mhc_state.residual_ops()
         attn, ffn = self.stage_facts(
             config,
             layer_id,
@@ -1545,6 +1549,23 @@ class Glm5NextDecoderLayer(nn.Module):
             return output
         return output, None
 
+    def run_attn_on_gathered_rows(self, *, hidden_states, forward_batch, **kwargs):
+        """_run_attn on every token row of an SP pass; the output is a TP partial."""
+        if not self.is_linear_attn:
+            # MLA reads its QKV latent from the boundary's cached input, which
+            # holds this rank's rows; point it at the gathered rows instead.
+            get_attn_tp_context().set_attn_inputs(
+                AttentionInputs(
+                    hidden_states, forward_batch, self.self_attn.prepare_qkv_latent
+                )
+            )
+        return self._run_attn(
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            input_on_attn_tp_slices=False,
+            **kwargs,
+        )
+
     def _run_attn_sp(
         self,
         *,
@@ -1558,20 +1579,11 @@ class Glm5NextDecoderLayer(nn.Module):
 
         def attn_on_full_rows(full_rows):
             nonlocal topk_indices
-            if not self.is_linear_attn:
-                # MLA reads its QKV latent from the boundary's cached input, which
-                # holds this rank's rows; point it at the gathered rows instead.
-                get_attn_tp_context().set_attn_inputs(
-                    AttentionInputs(
-                        full_rows, forward_batch, self.self_attn.prepare_qkv_latent
-                    )
-                )
-            output, topk_indices = self._run_attn(
+            output, topk_indices = self.run_attn_on_gathered_rows(
                 positions=positions,
                 hidden_states=full_rows,
                 forward_batch=forward_batch,
                 zero_allocator=zero_allocator,
-                input_on_attn_tp_slices=False,
                 prev_topk_indices=prev_topk_indices,
             )
             return output
@@ -1741,8 +1753,12 @@ class Glm5NextModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
         device = hidden_states.device
+        overlapped = layernorm_sp.runs_overlapped(
+            forward_batch.forward_mode, hidden_states.shape[0]
+        )
+        runs_in_two = forward_batch.can_run_tbo or overlapped
         zero_allocator = BumpAllocator(
-            buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
+            buffer_size=total_num_layers * 2 * (2 if runs_in_two else 1),
             dtype=torch.float32,
             device=device,
         )
@@ -1761,6 +1777,11 @@ class Glm5NextModel(nn.Module):
             and self.gemm_output_zero_allocator_size > 0
             else None
         )
+
+        if overlapped:
+            return self._forward_overlapped(
+                hidden_states, positions, forward_batch, zero_allocator
+            )
 
         normal_start_layer = self.start_layer
         normal_end_layer = self.end_layer
@@ -1833,6 +1854,90 @@ class Glm5NextModel(nn.Module):
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states
+
+    def _forward_overlapped(
+        self, hidden_states, positions, forward_batch, zero_allocator
+    ):
+        """The layer stack of an overlapped SP pass (layernorm_sp_overlap): what lies
+        between a block's attention or FFN and its next one -- reduce-scatter, residual
+        step, all-gather -- runs under the other block's compute. Returns every row."""
+        collectives = self.overlap_collectives
+        attention_rows, ffn_rows = collectives.attention_rows, collectives.ffn_rows
+        overlap = layernorm_sp_overlap.OverlappedPass(collectives)
+        blocks = layernorm_sp_overlap.token_blocks(forward_batch, get_attn_backend())
+
+        def final_norm(rows, batch):
+            rows = residual_batch.complete_output(rows, batch)
+            return residual_batch.final_norm(rows, batch, self.norm)
+
+        # reads[i] reads the input of layer i, and the last one the output of the stack.
+        reads = [(layer, layer.attn_boundary.prepare) for layer in self.layers]
+        reads.append((self.layers[-1], final_norm))
+
+        for block in blocks:
+            with overlap.communicate(block, hidden_states):
+                rows = hidden_states[block.start : block.stop]
+                rows = self._residual_step(block, rows, reads[0])
+                overlap.gather(block, rows, attention_rows)
+
+        for i, layer in enumerate(self.layers):
+            with get_global_expert_distribution_recorder().with_current_layer(i):
+                for block in blocks:
+                    with overlap.compute(block):
+                        output, block.topk_indices = layer.run_attn_on_gathered_rows(
+                            positions=positions[..., block.start : block.stop],
+                            hidden_states=attention_rows[block.start : block.stop],
+                            forward_batch=block.batch,
+                            zero_allocator=zero_allocator,
+                            prev_topk_indices=block.topk_indices,
+                        )
+                    get_attn_tp_context().clear_attn_inputs()
+                    with overlap.communicate(block, output):
+                        rows = layernorm_sp.reduce_scatter_token_rows(
+                            output, group=collectives
+                        )
+                        rows = self._residual_step(
+                            block,
+                            rows,
+                            (layer, layer.attn_boundary.finish),
+                            (layer, layer.ffn_boundary.prepare),
+                        )
+                        overlap.gather(block, rows, ffn_rows)
+                for block in blocks:
+                    with overlap.compute(block):
+                        output = layer.mlp(
+                            ffn_rows[block.start : block.stop], block.batch
+                        )
+                    with overlap.communicate(block, output):
+                        if layer._sp_mlp_output_is_tp_partial():
+                            rows = layernorm_sp.reduce_scatter_token_rows(
+                                output, group=collectives
+                            )
+                        else:
+                            rows = layernorm_sp.shard_token_rows(output)
+                        rows = self._residual_step(
+                            block,
+                            rows,
+                            (layer, layer.ffn_boundary.finish),
+                            reads[i + 1],
+                        )
+                        overlap.gather(block, rows, attention_rows)
+
+        return overlap.finish(attention_rows[: hidden_states.shape[0]])
+
+    @staticmethod
+    def _residual_step(block, rows, *steps):
+        """Run ``steps``, pairs of a layer and a stage of it, on a token block. A layer
+        holds the mHC coefficients of one batch between its stages, so the block brings
+        its own to the first layer and takes the new ones from the last."""
+        first, last = steps[0][0].mhc_state, steps[-1][0].mhc_state
+        if first is not None:
+            first.h_res, first.h_post = block.mhc
+        for _, step in steps:
+            rows = step(rows, block.batch)
+        if last is not None:
+            block.mhc = last.h_res, last.h_post
+        return rows
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
@@ -2692,6 +2797,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
+
+    def precompile_kernels_after_loading(self) -> None:
+        if self.model is None:
+            return
+        # Not in the constructor, which some loaders also run on the meta device.
+        if (
+            layernorm_sp.layernorm_sp_enabled()
+            and get_parallel().layernorm_sp_overlap_min_tokens > 0
+        ):
+            self.model.overlap_collectives = layernorm_sp_overlap.CopyEngineCollectives(
+                get_parallel().tp_group,
+                max_rows=max_prefill_buffer_tokens(),
+                hidden_size=self.config.hidden_size,
+                dtype=self.model.embed_tokens.weight.dtype,
+            )
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +32,10 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             raise ValueError(
                 "--layernorm-sp-min-tokens requires --enable-layernorm-sp."
             )
+        if cfg.layernorm_sp_overlap_min_tokens > 0:
+            raise ValueError(
+                "--layernorm-sp-overlap-min-tokens requires --enable-layernorm-sp."
+            )
         return
     architectures = model_config_of(server_args).hf_config.architectures
     architecture = architectures[0] if architectures else None
@@ -46,9 +53,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         enable_megamoe_for_layernorm_sp=use_megamoe,
         enable_attn_tp_input_scattered=cfg.enable_attn_tp_input_scattered,
     )
+    _handle_layernorm_sp_overlap(server_args, architecture)
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
-        from sglang.srt.environ import envs
-
         if use_megamoe:
             if cfg.enable_mixed_chunk:
                 raise ValueError(
@@ -121,6 +127,138 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         prefill_backend=cfg.cuda_graph_config.prefill.backend,
         prefill_bs=cfg.cuda_graph_config.prefill.bs,
     )
+
+
+def _handle_layernorm_sp_overlap(
+    server_args: ServerArgs, architecture: Optional[str]
+) -> None:
+    """Validate --layernorm-sp-overlap-min-tokens (layers/layernorm_sp_overlap.py) and
+    set the NCCL and HIP variables that an overlapped pass needs."""
+    from sglang.srt.arg_groups.overrides import mamba_cache_chunk_size
+    from sglang.srt.layers.layernorm_sp import SP_OVERLAP_ARCHITECTURES
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    cfg = resolving_view(server_args)
+    min_tokens = cfg.layernorm_sp_overlap_min_tokens
+    if min_tokens <= 0:
+        return
+    if architecture not in SP_OVERLAP_ARCHITECTURES:
+        raise ValueError(
+            "--layernorm-sp-overlap-min-tokens is only supported for "
+            f"{sorted(SP_OVERLAP_ARCHITECTURES)}; got {architecture}."
+        )
+    is_hip = get_platform().is_hip
+    # Measured on gfx950 only. Without AITER's mHC kernels (gfx1250, SGLANG_USE_AITER=0) the
+    # side stream would run GEMMs beside the forward's, which can deadlock hipBLASLt
+    # (sgl-project/sglang#52479).
+    if is_hip and not (
+        current_arch().hip.gcn_arch == "gfx950" and envs.SGLANG_USE_AITER.get()
+    ):
+        raise ValueError(
+            "--layernorm-sp-overlap-min-tokens on ROCm requires gfx950 (MI350X / "
+            "MI355X) and SGLANG_USE_AITER=1."
+        )
+    unsupported = {
+        # The windows of the collectives hold one chunk.
+        "--chunked-prefill-size -1": cfg.chunked_prefill_size <= 0,
+        # RCCL uses the copy engines only within a node.
+        "--nnodes > 1": cfg.nnodes > 1,
+        # Workers of a running Ray cluster do not get the variables that are set below.
+        "--use-ray": cfg.use_ray,
+        # A decode server runs no prefill, unless it becomes a prefill server later.
+        "--disaggregation-mode decode": (
+            cfg.disaggregation_mode == "decode" and not cfg.enable_pd_role_switch
+        ),
+        # These are kept by row of the pass, and each block counts its rows from 0.
+        "LoRA": cfg.enable_lora or cfg.lora_paths,
+        "--enable-return-routed-experts": cfg.enable_return_routed_experts,
+        "--enable-return-indexer-topk": cfg.enable_return_indexer_topk,
+        "--expert-distribution-recorder-mode per_token": (
+            cfg.expert_distribution_recorder_mode == "per_token"
+        ),
+        # The pass runs the stages of a decoder layer without the layer's forward.
+        "--enable-return-aux-hidden-states": cfg.enable_return_aux_hidden_states,
+        "--cpu-offload-gb": cfg.cpu_offload_gb > 0,
+        "--offload-group-size": cfg.offload_group_size > 0,
+        "--forward-hooks": cfg.forward_hooks,
+        # A dump keeps one output per module: the second block's would replace the first's.
+        "--debug-tensor-dump-output-folder": (
+            cfg.debug_tensor_dump_output_folder is not None
+        ),
+        # The pass holds translated slot ids, which a block would translate again.
+        "--enable-unified-memory": cfg.enable_unified_memory,
+        # Where a request is cut depends on the other requests of the pass.
+        "--enable-deterministic-inference": cfg.enable_deterministic_inference,
+    }
+    used = [name for name, is_used in unsupported.items() if is_used]
+    if used:
+        raise ValueError(
+            f"--layernorm-sp-overlap-min-tokens does not support {', '.join(used)}."
+        )
+
+    prefill = cfg.cuda_graph_config.prefill
+    captured = 0
+    if prefill.backend != Backend.DISABLED:
+        captured = max(prefill.bs or (0,))
+    # The cut lies within a chunk of the middle.
+    least_block = cfg.layernorm_sp_min_tokens + mamba_cache_chunk_size(server_args)
+    least = max(captured + 1, 2 * least_block)
+    if min_tokens < least:
+        raise ValueError(
+            f"--layernorm-sp-overlap-min-tokens must be at least {least}, got "
+            f"{min_tokens}: a pass that replays a prefill CUDA graph (up to {captured} "
+            "tokens) is not cut, and each of the two token blocks must itself run SP "
+            "(--layernorm-sp-min-tokens)."
+        )
+    if min_tokens > cfg.chunked_prefill_size:
+        raise ValueError(
+            f"--layernorm-sp-overlap-min-tokens is {min_tokens}, but no prefill pass "
+            f"has more tokens than --chunked-prefill-size {cfg.chunked_prefill_size}."
+        )
+    if not os.environ.get("NCCL_CUMEM_ENABLE"):  # empty: RCCL's default, which is off
+        os.environ["NCCL_CUMEM_ENABLE"] = "1"
+    require_copy_engines()
+    if is_hip:
+        _keep_hip_hardware_queues(uses_hicache=cfg.enable_hierarchical_cache)
+
+
+def require_copy_engines() -> None:
+    """Raise if a variable of this process keeps NCCL from the copy engines. The workers
+    call it too: RCCL also returns windows that its copy engines do not serve."""
+    # NCCL uses the copy engines for symmetric windows (cuMem, NCCL_WIN_ENABLE) under the
+    # zero CTA policy. Otherwise its kernels run, on the one channel of CopyEngineCollectives:
+    # far slower, and the all-to-all of RCCL 2.30.4 can hang.
+    policy = os.environ.get("NCCL_CTA_POLICY") or "ZERO"
+    has_zero = policy == "2" or "ZERO" in policy.upper().split("|")
+    for name, needed, is_set in (
+        ("NCCL_CUMEM_ENABLE", "1", os.environ.get("NCCL_CUMEM_ENABLE") == "1"),
+        ("NCCL_WIN_ENABLE", "1", os.environ.get("NCCL_WIN_ENABLE") in (None, "", "1")),
+        ("NCCL_CTA_POLICY", "ZERO", has_zero),
+    ):
+        if not is_set:
+            raise ValueError(
+                f"--layernorm-sp-overlap-min-tokens needs {name}={needed}, got "
+                f"{os.environ.get(name)} (from the environment, or from an earlier server "
+                "in this process): NCCL would not use the copy engines."
+            )
+
+
+def _keep_hip_hardware_queues(*, uses_hicache: bool) -> None:
+    # By default an idle HIP stream gives its hardware queue back; with more streams than
+    # queues, as with HiCache, the side stream can then return on the forward's, and the two
+    # run in turn. The workers are spawned later and inherit the variable.
+    if "DEBUG_HIP_DYNAMIC_QUEUES" not in os.environ:
+        os.environ["DEBUG_HIP_DYNAMIC_QUEUES"] = "0"
+        logger.info(
+            "Set DEBUG_HIP_DYNAMIC_QUEUES=0 for --layernorm-sp-overlap-min-tokens."
+        )
+    elif os.environ["DEBUG_HIP_DYNAMIC_QUEUES"] != "0" and uses_hicache:
+        logger.warning(
+            "DEBUG_HIP_DYNAMIC_QUEUES=%s was set explicitly; with "
+            "--enable-hierarchical-cache, --layernorm-sp-overlap-min-tokens can then "
+            "lose its overlap for minutes at a time. Unset it or set it to 0.",
+            os.environ["DEBUG_HIP_DYNAMIC_QUEUES"],
+        )
 
 
 def validate_layernorm_sp_min_tokens(
@@ -249,10 +387,17 @@ def validate_layernorm_sp(
         architecture in KIMI_K3_SP_ARCHITECTURES
         and speculative_algorithm in ("DFLASH", "DSPARK")
     )
-    if speculative_algorithm is not None and not gathers_aux_hidden_states:
+    # MTP reads no auxiliary states, only the final ones the exit gather returns.
+    is_glm5_next_mtp = (
+        architecture == "Glm5NextForConditionalGeneration"
+        and speculative_algorithm == "EAGLE"
+    )
+    if speculative_algorithm is not None and not (
+        gathers_aux_hidden_states or is_glm5_next_mtp
+    ):
         raise ValueError(
             "--enable-layernorm-sp supports speculative decoding only with "
-            "Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
+            "GLM-5.3-Flash MTP, Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
             "models/algorithms do not gather the sequence-sharded auxiliary "
             "hidden states."
         )

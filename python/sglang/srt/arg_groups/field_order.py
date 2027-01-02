@@ -649,5 +649,6 @@ POSITIONAL_FIELD_ORDER = (
     "model_forward_backend",
     "hicache_mamba_size",
     "enable_bf16_indexer",
+    "layernorm_sp_overlap_min_tokens",
 )
 # fmt: on

@@ -419,6 +419,25 @@ class NCCLLibrary:
         Function("ncclMemFree", ncclResult_t, [buffer_type]),
     ]
 
+    exported_functions_all_to_all = [
+        # ncclResult_t ncclAlltoAll(
+        #   const void* sendbuff, void* recvbuff, size_t count,
+        #   ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream);
+        # count is per peer; the call exists since NCCL 2.28
+        Function(
+            "ncclAlltoAll",
+            ncclResult_t,
+            [
+                buffer_type,
+                buffer_type,
+                ctypes.c_size_t,
+                ncclDataType_t,
+                ncclComm_t,
+                cudaStream_t,
+            ],
+        ),
+    ]
+
     # class attribute to store the mapping from the path to the library
     # to avoid loading the same library multiple times
     path_to_library_cache: Dict[str, Any] = {}
@@ -457,6 +476,8 @@ class NCCLLibrary:
             exported_functions = list(NCCLLibrary.exported_functions)
             if hasattr(self.lib, "ncclCommWindowRegister"):
                 exported_functions.extend(NCCLLibrary.exported_functions_symm_mem)
+            if hasattr(self.lib, "ncclAlltoAll"):
+                exported_functions.extend(NCCLLibrary.exported_functions_all_to_all)
             for func in exported_functions:
                 f = getattr(self.lib, func.name)
                 f.restype = func.restype
@@ -600,6 +621,21 @@ class NCCLLibrary:
         # by ctypes automatically
         self.NCCL_CHECK(
             self._funcs["ncclAllGather"](
+                sendbuff, recvbuff, count, datatype, comm, stream
+            )
+        )
+
+    def ncclAlltoAll(
+        self,
+        sendbuff: buffer_type,
+        recvbuff: buffer_type,
+        count: int,
+        datatype: int,
+        comm: ncclComm_t,
+        stream: cudaStream_t,
+    ) -> None:
+        self.NCCL_CHECK(
+            self._funcs["ncclAlltoAll"](
                 sendbuff, recvbuff, count, datatype, comm, stream
             )
         )

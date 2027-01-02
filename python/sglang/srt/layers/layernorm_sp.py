@@ -66,6 +66,8 @@ SP_SUPPORTED_ARCHITECTURES = (
         }
     )
 )
+# Models whose long SP prefills can run overlapped (layernorm_sp_overlap).
+SP_OVERLAP_ARCHITECTURES = frozenset({"Glm5NextForConditionalGeneration"})
 
 
 def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
@@ -112,6 +114,7 @@ def layernorm_sp_enabled() -> bool:
 def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only, and more
     than --layernorm-sp-min-tokens tokens (0, the default, admits every pass).
+    A speculative draft never does: its layers need every row on every rank.
 
     ``num_tokens`` is the pass's token count, before the entry scatter. Every
     in-tree caller passes it, so the entry scatter, the layer-boundary entry and
@@ -126,9 +129,12 @@ def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
     """
+    from sglang.srt.layers.moe.utils import is_draft_moe_model
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if is_draft_moe_model():
         return False
     if num_tokens is None:
         raise ValueError(
@@ -137,6 +143,24 @@ def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
             "at or under the threshold, disagrees with the entry and exit gathers."
         )
     return num_tokens > get_parallel().layernorm_sp_min_tokens
+
+
+def runs_overlapped(forward_mode, num_tokens: int) -> bool:
+    """Whether this pass runs SP in two token blocks, the collectives of one under the
+    compute of the other (layernorm_sp_overlap). Such a stack returns every row."""
+    return (
+        runs_sp(forward_mode, num_tokens)
+        and 0 < get_parallel().layernorm_sp_overlap_min_tokens <= num_tokens
+    )
+
+
+def wait_for_residual_step() -> None:
+    """For an attention backend to call between two long kernels. In an overlapped pass
+    the other token block's residual step then has the compute units to itself, and its
+    collectives run under the kernels before and after. Otherwise a no-op."""
+    step = get_forward().sp_residual_step
+    if step is not None:
+        torch.cuda.current_stream().wait_event(step)
 
 
 def stack_rows(forward_mode, num_tokens: int) -> int:
@@ -292,12 +316,14 @@ def maybe_exit_gather(
     if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
+    get_forward().set("sp_active", False)
+    if runs_overlapped(forward_mode, num_tokens):
+        return hidden_states, hidden_states_before_norm
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
     if hidden_states_before_norm is not None:
         hidden_states_before_norm = sp_exit_gather(
             hidden_states_before_norm, num_tokens=num_tokens
         )
-    get_forward().set("sp_active", False)
     return hidden_states, hidden_states_before_norm
 
 
