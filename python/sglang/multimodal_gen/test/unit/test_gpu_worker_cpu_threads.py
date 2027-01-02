@@ -261,6 +261,7 @@ class TestWorkerStartup(CustomTestCase):
                     dp_size=1,
                     async_output_save=False,
                     action_session_gpu_budget_mib=None,
+                    action_session_idle_timeout_s=None,
                     pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2V),
                 ),
             )

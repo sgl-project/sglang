@@ -158,6 +158,7 @@ class Scheduler(
     _socket_lock = threading.Lock()
 
     metrics: DiffusionMetrics | None = None
+    _action_ttl_enabled = False
 
     def __init__(
         self,
@@ -172,6 +173,7 @@ class Scheduler(
 
         self._local_types = local_types_for_server(server_args)
         self.server_args = server_args
+        self._action_ttl_enabled = server_args.action_session_idle_timeout_s is not None
 
         # local_rank is the physical GPU index for torch.cuda.set_device.
         # In non-disagg mode, it equals gpu_id. In disagg mode, it may differ
@@ -1534,6 +1536,20 @@ class Scheduler(
             return [(identity, reqs)]
         return [(identity, req) for req in reqs]
 
+    def _expired_action_sessions(self) -> list[str]:
+        due = self.worker.next_action_expiry()
+        if due is None or (now := time.monotonic()) < due:
+            return []
+        # A continuation already admitted to the queue must not lose history
+        # while another request runs. Newly polled requests see expiry first.
+        queued = {
+            req.realtime_session_id
+            for _, item, _ in self.waiting_queue
+            for req in (item if isinstance(item, list) else [item])
+            if isinstance(req, Req) and req.realtime_session_id
+        }
+        return self.worker.expired_actions(now, queued)
+
     _local_types = local_types()
 
     def _local_generator_device(self) -> torch.device | None:
@@ -1555,7 +1571,7 @@ class Scheduler(
         """
         if self.receiver is not None:
             poll_cancellations()
-            recv_reqs: list[tuple[bytes, Any]] = []
+            recv_reqs: list[tuple[bytes | None, Any]] = []
             received: list[list[bytes]] = []
             with self._socket_lock:
                 while len(received) < _MAX_RECV_REQS_PER_POLL:
@@ -1595,6 +1611,15 @@ class Scheduler(
                         logger.warning("Could not reply to invalid scheduler request")
                     continue
                 recv_reqs.extend(items)
+            # Action finalization is synchronous. At this boundary the replica
+            # leader can piggyback eviction on the existing request broadcast,
+            # even on an empty poll. Peers never compare their local clocks.
+            if self._action_ttl_enabled:
+                expired = self._expired_action_sessions()
+                if expired:
+                    # A ROUTER identity is always bytes. Reserve None for
+                    # replica-only metadata in the rank codec.
+                    recv_reqs.append((None, expired))
         else:
             recv_reqs = None
 
@@ -1639,6 +1664,18 @@ class Scheduler(
                 )
 
         assert recv_reqs is not None
+        if recv_reqs and recv_reqs[-1][0] is None:
+            _, expired = recv_reqs.pop()
+            removed = self.worker.expire_action_sessions(expired)
+            if self.receiver is not None and removed:
+                # Each DP replica has its own leader, including nonzero global ranks.
+                logger.info(
+                    "Action session eviction: reason=idle_ttl dp_replica=%d count=%d",
+                    self.dp_replica,
+                    removed,
+                    main_process_only=False,
+                    local_main_process_only=False,
+                )
 
         return recv_reqs
 
@@ -1738,6 +1775,15 @@ class Scheduler(
                     # Wait instead of spinning a core. Multi rank replicas keep
                     # spinning because their other ranks time their idle cache
                     # release by this loop's iterations.
+                    if self._action_ttl_enabled:
+                        due = self.worker.next_action_expiry()
+                        if due is not None:
+                            wait = max(0.0, due - time.monotonic())
+                            release_wait_s = (
+                                wait
+                                if release_wait_s is None
+                                else min(wait, release_wait_s)
+                            )
                     with self._socket_lock:
                         self._poller.poll(
                             timeout=(
