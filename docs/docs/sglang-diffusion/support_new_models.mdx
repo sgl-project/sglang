@@ -101,6 +101,50 @@ Notes:
 - Set the environment variable before startup. Each process imports the package
   once. Use `overwrite=True` only to intentionally replace a built-in pipeline.
 
+### Experimental: edit latents between denoising steps
+
+An out-of-tree pipeline can install a trusted Python factory on its worker's
+denoising stage. For example, mirror the middle band of the generated video
+halfway through sampling and let the remaining steps refine it:
+
+```python
+from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import MiniMaxH3Pipeline
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import MiniMaxH3DenoisingStage
+
+
+def make_edits(batch, steps):
+    def mirror_band(x):
+        h = x.shape[-2]
+        band = x[..., h // 4 : 3 * h // 4, :]
+        band.copy_(band.flip(-1))
+        return x
+
+    return {steps // 2: mirror_band} if steps >= 2 else {}
+
+
+class EditedH3Pipeline(MiniMaxH3Pipeline):
+    pipeline_name = "EditedH3Pipeline"
+
+    def create_pipeline_stages(self, server_args):
+        super().create_pipeline_stages(server_args)
+        for stage in self.stages:
+            if isinstance(stage, MiniMaxH3DenoisingStage):
+                stage.latent_edit_factory = make_edits
+```
+
+Register the subclass as above. The factory runs once per non-warmup loop,
+not per sample. Keys count completed scheduler updates (1 through `steps`).
+An edit receives a copy of the current latent, not the clean prediction or a
+decoded frame. Return a dense tensor of the same shape, device and dtype.
+The next step consumes the result; a last-step edit goes to finalization.
+
+The shared loop exposes its model-native layout. H3 video exposes only the
+generated grid `[B, C, T, H, W]`, excluding reference and audio tokens.
+Later joint denoising can still change the audio. Use single-GPU inference
+without rollout, Cache-DiT, TeaCache or Spectrum. Use a first-order sampler:
+edits do not reset solver history. H3 image, DWD output and other custom
+loops are not supported. Never execute code supplied by a request.
+
 ## Start With the Smallest Change
 
 Before adding files, decide which path fits the model.

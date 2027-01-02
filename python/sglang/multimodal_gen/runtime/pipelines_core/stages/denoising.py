@@ -376,6 +376,24 @@ class DualTransformerExecutionMode(str, Enum):
     PAIRED_PER_STEP = "paired_per_step"
 
 
+LatentEdit = Callable[[torch.Tensor], torch.Tensor]
+
+
+def apply_latent_edit(latents: torch.Tensor, edit: LatentEdit) -> torch.Tensor:
+    """Isolate in-place edits from solver buffers and previously recorded steps."""
+    result = edit(latents.clone())
+    if not isinstance(result, torch.Tensor) or (
+        result.shape != latents.shape
+        or result.dtype != latents.dtype
+        or result.device != latents.device
+        or result.layout != torch.strided
+    ):
+        raise ValueError(
+            "Latent edits must return a dense tensor with the same shape, dtype and device"
+        )
+    return result.contiguous()
+
+
 class DenoisingStage(PipelineStage):
     """
     Stage for running the denoising loop in diffusion pipelines.
@@ -387,6 +405,8 @@ class DenoisingStage(PipelineStage):
     # (StepPrecision, {high/low: (backend, stage backend)}, layers) of the
     # running request, or None
     _step_precision: tuple | None = None
+    # Installed by trusted pipeline code in the worker, never sent over IPC.
+    latent_edit_factory: Callable[[Req, int], dict[int, LatentEdit]] | None = None
 
     @property
     def role_affinity(self):
@@ -2280,6 +2300,33 @@ class DenoisingStage(PipelineStage):
         self._finalize_denoising_loop(ctx, batch, server_args)
         return batch
 
+    def _prepare_latent_edits(
+        self, batch: Req, server_args: ServerArgs, num_steps: int
+    ) -> dict[int, LatentEdit] | None:
+        """Build a fresh schedule keyed by the number of completed updates."""
+        if self.latent_edit_factory is None or batch.is_warmup:
+            return None
+        edits = self.latent_edit_factory(batch, num_steps)
+        if not edits:
+            return None
+        if server_args.num_gpus != 1 or batch.rollout:
+            raise ValueError(
+                "Latent edits require single-GPU inference without rollout"
+            )
+        if self._cache_dit_enabled or batch.enable_teacache or batch.enable_spectrum:
+            raise ValueError("Latent edits require uncached denoising")
+        for step, edit in edits.items():
+            if (
+                type(step) is not int
+                or not 1 <= step <= num_steps
+                or not callable(edit)
+            ):
+                raise ValueError(
+                    f"Expected a callable at an integer step in [1, {num_steps}], "
+                    f"got step {step!r}"
+                )
+        return edits
+
     def _run_denoising_loop(
         self,
         ctx: DenoisingContext,
@@ -2297,6 +2344,7 @@ class DenoisingStage(PipelineStage):
         # to avoid device-sync caused by timestep comparison
         timesteps_cpu = ctx.timesteps.cpu()
         num_timesteps = timesteps_cpu.shape[0]
+        edits = self._prepare_latent_edits(batch, server_args, num_timesteps)
         progress_step_interval = ctx.extra.get(
             "progress_step_interval", ctx.scheduler.order
         )
@@ -2364,6 +2412,10 @@ class DenoisingStage(PipelineStage):
                         )
                         ctx.extra["preview_due"] = preview_due
                         self._run_denoising_step(ctx, step, batch, server_args)
+                        if edits and step_index + 1 in edits:
+                            ctx.latents = apply_latent_edit(
+                                ctx.latents, edits[step_index + 1]
+                            )
                         if collect_trajectory:
                             self._record_trajectory(ctx, step, batch, server_args)
                         if preview_due:
