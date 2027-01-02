@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -17,6 +18,10 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_module(head_dim: int) -> Module:
+    if not current_arch().is_sm_at_least(10, 0):
+        raise RuntimeError(
+            f"nvfp4_store_kv_index requires CUDA SM100+, got {current_arch()}"
+        )
     # Build marker is (head_dim, kUsePDL); the index dtype (int32/int64) is a
     # runtime dispatch inside the C++ launcher.
     args = make_cpp_args(head_dim, is_arch_support_pdl())

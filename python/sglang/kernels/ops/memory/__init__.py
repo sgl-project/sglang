@@ -58,6 +58,9 @@ register_op(
     target="sglang.kernels.ops.memory.small_field_copy:SmallFieldCopyPlan",
 )
 register_op(
-    "memory.row_compact_bf16", KernelBackend.JIT, spec.CUDA_ONLY, module="row_compact"
+    "memory.row_compact_bf16",
+    KernelBackend.JIT,
+    spec.CUDA_OR_HIP,
+    module="row_compact",
 )
 register_op("memory.interleave_rows", KernelBackend.TRITON)

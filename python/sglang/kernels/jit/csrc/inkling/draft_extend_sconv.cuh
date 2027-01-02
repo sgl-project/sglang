@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused draft-extend convolution-cache update.
 //
 // Speculative draft-extend: for each sequence b (slot ci = cache_indices[b]) the new
@@ -11,7 +13,7 @@
 // Pure copy/select (BIT-EXACT). Init state loaded to registers before writes (RAW-safe);
 // 2 channels/thread as bf16x2. Requires bf16 + even D + channel-contiguous.
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
 
@@ -40,7 +42,7 @@ struct DraftExtendParams {
 
 constexpr uint32_t kDEThreads = 256;
 
-template <int W1, bool DO_TRACK, typename DType>
+template <int W1, bool DO_TRACK>
 __global__ void draft_extend_kernel(const __grid_constant__ DraftExtendParams p) {
   const int b = blockIdx.y;
   const int c0 = (blockIdx.x * kDEThreads + threadIdx.x) * 2;
@@ -93,14 +95,14 @@ __global__ void draft_extend_kernel(const __grid_constant__ DraftExtendParams p)
   emit(n_acc, src_slot_base);
 }
 
-template <int W1, bool DO_TRACK, typename DType>
+template <int W1, bool DO_TRACK>
 struct DraftExtendSconvKernel {
   static void
   run(tvm::ffi::TensorView hidden,
       tvm::ffi::TensorView cache,
       tvm::ffi::TensorView cache_indices,
       tvm::ffi::TensorView num_accepted,
-      int64_t draft_token_num,
+      int32_t draft_token_num,
       tvm::ffi::TensorView crossed,
       tvm::ffi::TensorView track_step,
       tvm::ffi::TensorView track_indices) {
@@ -113,13 +115,47 @@ struct DraftExtendSconvKernel {
     dev.set_options<kDLGPU>();
     W1s.set_value(W1);
 
-    TensorMatcher({BT, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(hidden);
-    TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
-    TensorMatcher({B}).with_dtype<int32_t>().with_device(dev).verify(cache_indices);
-    TensorMatcher({B}).with_dtype<int32_t>().with_device(dev).verify(num_accepted);
-    RuntimeCheck(sizeof(DType) == 2, "draft_extend: bf16x2 kernel requires 16-bit dtype");
-    RuntimeCheck(D.unwrap() % 2 == 0, "draft_extend: D must be even for the bf16x2 kernel");
-    RuntimeCheck(cache.stride(2) == 1, "draft_extend: cache must be channel-contiguous");
+    TensorMatcher({BT, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(hidden);
+    TensorMatcher({-1, W1s, D})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(cache);
+    TensorMatcher({B})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(cache_indices);
+    TensorMatcher({B})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(num_accepted);
+    if constexpr (DO_TRACK) {
+      TensorMatcher({B})  //
+          .with_dtype(DLDataType{kDLBool, 8, 1})
+          .with_device(dev)
+          .verify(crossed);
+      TensorMatcher({B})  //
+          .with_dtype<int32_t>()
+          .with_device(dev)
+          .verify(track_step);
+      TensorMatcher({B})  //
+          .with_dtype<int64_t>()
+          .with_device(dev)
+          .verify(track_indices);
+    }
+
+    const auto bt_val = BT.unwrap();
+    const auto d_val = D.unwrap();
+    const auto b_val = B.unwrap();
+    CHECK_HOST(d_val % 2 == 0) << d_val;
+    CHECK_HOST(draft_token_num >= 0) << draft_token_num;
+    CHECK_HOST(bt_val >= b_val * draft_token_num) << bt_val << ' ' << b_val << ' ' << draft_token_num;
 
     const auto params = DraftExtendParams{
         .hidden = hidden.data_ptr(),
@@ -132,14 +168,14 @@ struct DraftExtendSconvKernel {
         .hs_stride_t = hidden.stride(0),
         .cache_stride_slot = cache.stride(0),
         .cache_stride_w = cache.stride(1),
-        .D = static_cast<uint32_t>(D.unwrap()),
+        .D = static_cast<uint32_t>(d_val),
         .T = static_cast<uint32_t>(draft_token_num),
     };
 
     const uint32_t d_pairs = params.D / 2;
-    const dim3 grid{div_ceil(d_pairs, kDEThreads), static_cast<uint32_t>(B.unwrap())};
+    const dim3 grid{div_ceil(d_pairs, kDEThreads), static_cast<uint32_t>(b_val)};
     const dim3 block{kDEThreads};
-    constexpr auto kernel = draft_extend_kernel<W1, DO_TRACK, DType>;
+    constexpr auto kernel = draft_extend_kernel<W1, DO_TRACK>;
     LaunchKernel(grid, block, dev.unwrap())(kernel, params);
   }
 };

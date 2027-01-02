@@ -41,10 +41,14 @@ anyway, because its routed_input is a strided slice a dense-input runner must co
 
 from __future__ import annotations
 
+import json
+import os
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -54,9 +58,6 @@ from sglang.kernels.jit.utils import (
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
-
-import json
-import os
 
 NUM_EXPERTS = 896
 TOPK = 16
@@ -74,11 +75,18 @@ _CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs", "moe_front")
 #   cast_vec    fp32 elements each thread converts per step in the latent cast.
 #   cast_first  issue the cast before the select (loads in flight during the
 #               radix rounds) or after it.
-# Fallbacks when no tuned table matches the device. Both were the sweep's most
-# common winners: cast_vec 8 is 32 B/thread, the Blackwell vector-load limit, and
-# it won at every one of the 28 token counts measured; issuing the cast after the
-# select beat issuing it before almost everywhere.
-DEFAULT_EPILOGUE_CONFIG = {"block_size": 224, "cast_vec": 8, "cast_first": False}
+# Fallbacks when no tuned table matches the device. On Blackwell (SM100+),
+# cast_vec=8 hits the 32B vector-load limit and won at every measured token
+# count; pre-Blackwell arches cap global vector loads at 16B (cast_vec=4).
+
+
+def default_epilogue_config() -> dict:
+    return {
+        "block_size": 224,
+        "cast_vec": 8 if current_arch().is_sm_at_least(10) else 4,
+        "cast_first": False,
+    }
+
 
 _tables = {}
 
@@ -97,15 +105,21 @@ def _table(kind: str, device_name: str):
     return _tables[path]
 
 
+@cache_once
 def _device_name(device) -> str:
     return torch.cuda.get_device_name(device).replace(" ", "_").replace("/", "_")
 
 
-def get_config(kind: str, num_tokens: int, device, default: dict) -> dict:
+def get_config(
+    kind: str,
+    num_tokens: int,
+    device,
+    default: dict | Callable[[], dict],
+) -> dict:
     """Tuned config for the nearest token bucket at or below `num_tokens`."""
     table = _table(kind, _device_name(device))
     if not table:
-        return dict(default)
+        return dict(default() if callable(default) else default)
     pick = min(table)
     for k in sorted(table):
         if k <= num_tokens:
@@ -128,8 +142,14 @@ def get_front_strategy(num_tokens: int, device) -> str:
     return "merged_fp32" if num_tokens <= MERGED_FRONT_MAX_TOKENS else "unfused"
 
 
+def is_supported() -> bool:
+    return current_arch().is_sm_at_least(8)
+
+
 @cache_once
 def _jit_module(block_size: int, cast_vec: int, cast_first: bool) -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("moe_front requires CUDA SM80+")
     args = make_cpp_args(is_arch_support_pdl(), block_size, cast_vec, cast_first)
     return load_jit(
         "moe_front",
@@ -142,49 +162,7 @@ def _jit_module(block_size: int, cast_vec: int, cast_first: bool) -> Module:
     )
 
 
-@cache_once
-def available() -> bool:
-    import logging
-
-    try:
-        cfg = DEFAULT_EPILOGUE_CONFIG
-        _jit_module(cfg["block_size"], cfg["cast_vec"], cfg["cast_first"])
-        return True
-    except Exception as e:  # pragma: no cover - toolchain dependent
-        logging.getLogger(__name__).warning(
-            f"Failed to load the JIT MoE front kernels: {e}"
-        )
-        return False
-
-
 # merged front: [gate | down] GEMM -> top-k + routed_input
-
-
-def fused_front_covered(
-    hidden_states: torch.Tensor,
-    merged_weight: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    topk: int,
-    latent: int,
-) -> bool:
-    """[T<=MERGED_FRONT_MAX_TOKENS, 7168] bf16 x [896 + latent, 7168] bf16, fp32
-    bias, top-16, latent a multiple of 4."""
-    return (
-        hidden_states.dim() == 2
-        and merged_weight.dim() == 2
-        and hidden_states.dtype == torch.bfloat16
-        and merged_weight.dtype == torch.bfloat16
-        and bias is not None
-        and bias.dtype == torch.float32
-        and bias.numel() == NUM_EXPERTS
-        and int(topk) == TOPK
-        and merged_weight.shape[0] == NUM_EXPERTS + latent
-        and merged_weight.shape[1] == hidden_states.shape[1]
-        and latent % 4 == 0
-        and 0 < hidden_states.shape[0] <= MERGED_FRONT_MAX_TOKENS
-        and hidden_states.stride(1) == 1
-        and merged_weight.stride(1) == 1
-    )
 
 
 def fused_front(
@@ -206,7 +184,7 @@ def fused_front(
     M = hidden_states.shape[0]
     device = hidden_states.device
     if config is None:
-        config = get_config("epilogue", M, device, DEFAULT_EPILOGUE_CONFIG)
+        config = get_config("epilogue", M, device, default_epilogue_config)
 
     # fp32 out keeps routing exact; the extra output traffic versus bf16 is
     # M x (896 + latent) x 2 bytes, negligible against the 64 MB weight read at
@@ -217,9 +195,7 @@ def fused_front(
     ids = torch.empty((M, topk), dtype=torch.int32, device=device)
     routed = torch.empty((M, latent), dtype=torch.bfloat16, device=device)
 
-    module = _jit_module(
-        int(config["block_size"]), int(config["cast_vec"]), bool(config["cast_first"])
-    )
+    module = _jit_module(config["block_size"], config["cast_vec"], config["cast_first"])
     module.front_epilogue(
         merged,
         correction_bias,
@@ -227,8 +203,8 @@ def fused_front(
         ids,
         routed,
         topk,
-        float(routed_scaling_factor if routed_scaling_factor is not None else 1.0),
-        bool(renormalize),
-        bool(apply_routed_scaling_factor_on_output),
+        routed_scaling_factor if routed_scaling_factor is not None else 1.0,
+        renormalize,
+        apply_routed_scaling_factor_on_output,
     )
     return weights, ids, routed

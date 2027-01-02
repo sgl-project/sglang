@@ -1,3 +1,5 @@
+#pragma once
+
 // Depthwise causal conv1d (extend/prefill) with the W-1 prefix taps gathered
 // directly from sconv_cache.
 //
@@ -15,7 +17,7 @@
 // Channel-independent control is shared by two channels packed as bf16x2.
 // Each thread keeps a token strip and its prefix window in registers across taps.
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/type.cuh>   // For fp32_t / bf16_t aliases
@@ -53,7 +55,7 @@ constexpr uint32_t kConvThreads = 256;  // threads per block (each owns 2 channe
 
 // blockIdx.x = token strip (BLOCK_T tokens); each thread owns channel pair (c0, c0+1).
 // Requires bf16, D even, and unit channel/row-inner stride (host-checked).
-template <int W, bool USE_SILU, bool USE_RESIDUAL, bool IS_DECODE, typename DType>
+template <int W, bool USE_SILU, bool USE_RESIDUAL, bool IS_DECODE>
 __global__ void causal_conv1d_kernel(const __grid_constant__ CausalConv1dParams p) {
   constexpr int BT = kConvBlockT;
   constexpr int WIN = BT + (W - 1);
@@ -151,7 +153,7 @@ __global__ void causal_conv1d_kernel(const __grid_constant__ CausalConv1dParams 
   }
 }
 
-template <int W, bool USE_SILU, bool USE_RESIDUAL, bool IS_DECODE, typename DType>
+template <int W, bool USE_SILU, bool USE_RESIDUAL, bool IS_DECODE>
 struct CausalConv1dKernel {
   static void
   run(tvm::ffi::TensorView x,
@@ -173,20 +175,51 @@ struct CausalConv1dKernel {
     Wd.set_value(W);
     Km1.set_value(W - 1);
 
-    // x may be a non-contiguous row view (stride_t arbitrary) but must be
-    // channel-contiguous. cache_mask is torch-bool (verify shape/device only).
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(x);
-    TensorMatcher({-1, Km1, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
-    TensorMatcher({NS}).with_dtype<int64_t>().with_device(dev).verify(safe_idx);
-    TensorMatcher({NS, 1, 1}).with_device(dev).verify(cache_mask);
-    TensorMatcher({D, Wd}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(weight);
-    TensorMatcher({-1}).with_dtype<int64_t>().with_device(dev).verify(cu);
-    TensorMatcher({T}).with_dtype<int32_t>().with_device(dev).verify(seq_idx);
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(y);
-    RuntimeCheck(cu.size(0) == NS.unwrap() + 1, "cu must have length nseq+1");
-    RuntimeCheck(sizeof(DType) == 2, "causal_conv1d: bf16x2 kernel requires a 16-bit dtype");
-    RuntimeCheck(D.unwrap() % 2 == 0, "causal_conv1d: D must be even for the bf16x2 kernel");
-    RuntimeCheck(cache.stride(2) == 1, "causal_conv1d: sconv_cache must be channel-contiguous");
+    // x, cache, and y are read/written as bf16x2 (4B-aligned, channel-contiguous).
+    TensorMatcher({T, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(x);
+    TensorMatcher({-1, Km1, D})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(cache);
+    TensorMatcher({NS})  //
+        .with_dtype<int64_t>()
+        .with_device(dev)
+        .verify(safe_idx);
+    TensorMatcher({NS, 1, 1})  //
+        .with_dtype(DLDataType{kDLBool, 8, 1})
+        .with_device(dev)
+        .verify(cache_mask);
+    TensorMatcher({D, Wd})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .verify(weight);
+    TensorMatcher({-1})  //
+        .with_dtype<int64_t>()
+        .with_device(dev)
+        .verify(cu);
+    TensorMatcher({T})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(seq_idx);
+    TensorMatcher({T, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(y);
+
+    const auto d_val = D.unwrap();
+    const auto nseq = NS.unwrap();
+    CHECK_HOST(cu.size(0) == nseq + 1) << cu.size(0) << ' ' << nseq;
+    CHECK_HOST(d_val % 2 == 0) << d_val;
 
     const auto params = CausalConv1dParams{
         .x = x.data_ptr(),
@@ -204,13 +237,13 @@ struct CausalConv1dKernel {
         .weight_stride_d = weight.stride(0),
         .y_stride_t = y.stride(0),
         .T = static_cast<uint32_t>(T.unwrap()),
-        .D = static_cast<uint32_t>(D.unwrap()),
+        .D = static_cast<uint32_t>(d_val),
     };
 
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(params.T, static_cast<uint32_t>(kConvBlockT)), div_ceil(d_pairs, kConvThreads)};
     const dim3 block{kConvThreads};
-    constexpr auto kernel = causal_conv1d_kernel<W, USE_SILU, USE_RESIDUAL, IS_DECODE, DType>;
+    constexpr auto kernel = causal_conv1d_kernel<W, USE_SILU, USE_RESIDUAL, IS_DECODE>;
     LaunchKernel(grid, block, dev.unwrap())(kernel, params);
   }
 };

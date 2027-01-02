@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused bf16 all-gather + post-norm + gated residual + pre-norm (MuseSpark v1.2 FFN boundary).
 #include <sgl_kernel/distributed/communicator.cuh>
 
@@ -540,6 +542,11 @@ template <
 struct MuseSparkAllGatherNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
   static constexpr int64_t kNLocal = kHidden / kWorld;
+  static_assert(kHidden % kWorld == 0);
+  static constexpr int64_t kLocalAlign = sizeof(uint4);
+  static constexpr int64_t kF32Align = device::norm_residual::kFVec * sizeof(fp32_t);
+  static constexpr int64_t kBF16Align =
+      (kClusterSize == 1 ? device::norm_residual::kFVec : device::norm_residual::kVec) * sizeof(bf16_t);
 
   static void
   run(CommunicatorRef ref,
@@ -551,8 +558,8 @@ struct MuseSparkAllGatherNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> pre_weight,
       const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
-      double post_eps,
-      double pre_eps) {
+      float post_eps,
+      float pre_eps) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -563,39 +570,62 @@ struct MuseSparkAllGatherNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
-    TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
-    TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
-    TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
+    TensorMatcher({M, kNLocal})  //
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kLocalAlign)
+        .verify(local);
+    TensorMatcher({M, H})  //
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kF32Align)
+        .verify(stream)
+        .verify(new_stream);
+    TensorMatcher({M, H})  //
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kBF16Align)
+        .verify(output);
     if (post_weight.has_value()) {
-      TensorMatcher({H}).with_dtype<bf16_t>().with_device(device_).verify(post_weight.value());
+      TensorMatcher({H})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(kBF16Align)
+          .verify(post_weight.value());
     }
     if (pre_weight.has_value()) {
-      TensorMatcher({H}).with_dtype<bf16_t>().with_device(device_).verify(pre_weight.value());
+      TensorMatcher({H})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(kBF16Align)
+          .verify(pre_weight.value());
     }
-    const bool gate = alpha.has_value();
-    RuntimeCheck(gate == beta.has_value(), "alpha and beta must both be present or both absent");
+    const auto gate = alpha.has_value();
+    CHECK_HOST(gate == beta.has_value());
     // One instantiation per module keeps JIT builds cheap; the caller picks it.
-    RuntimeCheck(post_weight.has_value() == kHasPostWeight, "post_weight presence must match kHasPostWeight");
-    RuntimeCheck(gate == kHasGate, "alpha/beta presence must match kHasGate");
+    CHECK_HOST(post_weight.has_value() == kHasPostWeight);
+    CHECK_HOST(gate == kHasGate);
     bool gate_channel_wise = false;
     if (gate) {
-      TensorMatcher({G}).with_dtype<fp32_t>().with_device(device_).verify(alpha.value());
-      TensorMatcher({G}).with_dtype<fp32_t>().with_device(device_).verify(beta.value());
-      const auto n = G.unwrap();
-      RuntimeCheck(n == 1 || n == kHidden, "alpha/beta must have 1 or hidden_size elements");
-      gate_channel_wise = (n == kHidden);
+      gate_channel_wise = alpha.value().dim() == 1 && alpha.value().size(0) == kHidden;
+      TensorMatcher({G})  //
+          .with_dtype<fp32_t>()
+          .with_device(device_)
+          .ensure_alignment(gate_channel_wise ? kF32Align : 1)
+          .verify(alpha.value())
+          .verify(beta.value());
+      const auto gate_dim = G.unwrap();
+      CHECK_HOST(gate_dim == 1 || gate_dim == kHidden) << gate_dim;
     }
 
-    const auto num_rows = static_cast<uint32_t>(M.unwrap());
-    RuntimeCheck(num_rows >= 1, "fused all-gather norm requires M >= 1");
-    RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
-    RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
-    RuntimeCheck(
-        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
-    uint32_t grid = num_rows * kClusterSize;
+    const auto num_rows = M.unwrap();
+    CHECK_HOST(num_rows >= 1) << num_rows;
+    CHECK_HOST(push.world_size == kWorld) << push.world_size << ' ' << kWorld;
+    CHECK_HOST(push.mc_workspace != nullptr);
+    CHECK_HOST(num_rows * kHidden * 2 <= push.slot_bytes) << num_rows << ' ' << push.slot_bytes;
+    uint32_t grid = static_cast<uint32_t>(num_rows) * kClusterSize;
     if constexpr (kClusterSize == 1) {
-      grid = std::min<uint32_t>(num_rows, push.default_blocks);
+      grid = std::min<uint32_t>(static_cast<uint32_t>(num_rows), push.default_blocks);
     }
 
     const auto params = muse_ag_norm::Params{
@@ -604,7 +634,7 @@ struct MuseSparkAllGatherNormResidual {
         .counter = push.counter,
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
         .rank = push.rank,
-        .num_rows = num_rows,
+        .num_rows = static_cast<uint32_t>(num_rows),
         .local = static_cast<const bf16_t*>(local.data_ptr()),
         .norm =
             NormResidualParams{
@@ -617,8 +647,8 @@ struct MuseSparkAllGatherNormResidual {
                 .pre_weight = pre_weight.has_value() ? pre_weight.value().data_ptr() : nullptr,
                 .alpha = gate ? alpha.value().data_ptr() : nullptr,
                 .beta = gate ? beta.value().data_ptr() : nullptr,
-                .post_eps = static_cast<float>(post_eps),
-                .pre_eps = static_cast<float>(pre_eps),
+                .post_eps = post_eps,
+                .pre_eps = pre_eps,
                 .num_rows = static_cast<int>(num_rows),
                 .gate_channel_wise = gate_channel_wise,
                 .has_pre_weight = pre_weight.has_value(),
@@ -649,23 +679,7 @@ struct MuseSparkAllGatherNormResidual {
           kPostNormIsInputScale,
           kHasPostWeight,
           kHasGate>;
-      [[maybe_unused]] static const bool cluster_configured = [kernel] {
-        if constexpr (kClusterSize > 8) {
-          RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        }
-        cudaLaunchConfig_t occupancy_config{};
-        occupancy_config.gridDim = dim3(kClusterSize);
-        occupancy_config.blockDim = dim3(kNumThreads);
-        int max_cluster_size = 0;
-        RuntimeDeviceCheck(cudaOccupancyMaxPotentialClusterSize(&max_cluster_size, kernel, &occupancy_config));
-        RuntimeCheck(
-            max_cluster_size >= kClusterSize,
-            "Requested cluster size ",
-            kClusterSize,
-            " exceeds this kernel/device limit ",
-            max_cluster_size);
-        return true;
-      }();
+      norm_residual_cluster::configure_per_device<kernel, kClusterSize, kNumThreads>(device);
       LaunchKernel(grid, kNumThreads, device)
           .config({
               .use_pdl = kUsePDL,

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import functools
 import logging
 
@@ -16,7 +14,6 @@ from sglang.kernels.ops.layernorm.hy4_ihc_cluster import (
     hy4_ihc_cluster_max_tokens,
 )
 from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import hy4_ihc_single_pass
-from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -43,14 +40,12 @@ def _hpc_ihc_op(op_name: str, hc_mult: int, hidden_size: int):
         )
         return None
 
-    from sglang.srt.utils import get_device_capability
-
-    cap = get_device_capability()
-    if cap not in _HPC_IHC_CAPABILITIES:
+    cuda = current_arch().cuda
+    if cuda is None or cuda.capability not in _HPC_IHC_CAPABILITIES:
         logger.warning(
-            "HY4 iHC: hpc.%s is unavailable on sm%s%s.",
+            "HY4 iHC: hpc.%s is unavailable on %s.",
             op_name,
-            *cap,
+            f"sm{cuda.major}{cuda.minor}" if cuda is not None else "non-CUDA device",
         )
         return None
     if hc_mult not in _HPC_IHC_HC_MULTS or hidden_size not in _HPC_IHC_HIDDEN_SIZES:
@@ -67,60 +62,6 @@ def _hpc_ihc_op(op_name: str, hc_mult: int, hidden_size: int):
 
     logger.info("HY4 iHC: using hpc.%s.", op_name)
     return op
-
-
-_IHC_POLICIES = ("hpc", "triton", "mode", "batch")
-# Set per model forward: op selection cannot see the ForwardBatch, and decode
-# CUDA graphs bake in whatever this holds during capture.
-_ihc_decode_forward = contextvars.ContextVar("hy4_ihc_decode_forward", default=False)
-_ihc_logged_choices: set = set()
-
-
-@contextlib.contextmanager
-def hy4_ihc_forward_mode(is_decode: bool):
-    token = _ihc_decode_forward.set(is_decode)
-    try:
-        yield
-    finally:
-        _ihc_decode_forward.reset(token)
-
-
-@functools.lru_cache(maxsize=None)
-def _ihc_policy() -> tuple[str, int]:
-    policy = envs.SGLANG_HY4_IHC_DECODE_POLICY.get()
-    if policy not in _IHC_POLICIES:
-        raise ValueError(
-            f"SGLANG_HY4_IHC_DECODE_POLICY={policy!r}; expected one of {_IHC_POLICIES}"
-        )
-    return policy, envs.SGLANG_HY4_IHC_PRE_T_THRESHOLD.get()
-
-
-def _selected_hpc_ihc_op(op_name: str, hc_mult: int, hidden_size: int, num_tokens: int):
-    policy, pre_threshold = _ihc_policy()
-    op = _hpc_ihc_op(op_name, hc_mult, hidden_size)
-    if op is None:
-        return None
-    is_decode = _ihc_decode_forward.get()
-    if policy == "triton":
-        use_hpc = False
-    elif policy == "mode":
-        use_hpc = not is_decode
-    elif policy == "batch":
-        use_hpc = op_name != "fuse_ihc_pre" or num_tokens >= pre_threshold
-    else:
-        use_hpc = True
-    choice = (op_name, use_hpc, is_decode)
-    if choice not in _ihc_logged_choices:
-        _ihc_logged_choices.add(choice)
-        logger.info(
-            "HY4 iHC policy=%s: %s -> %s (%s, first T=%d).",
-            policy,
-            op_name,
-            "hpc" if use_hpc else "triton/torch",
-            "decode" if is_decode else "extend",
-            num_tokens,
-        )
-    return op if use_hpc else None
 
 
 @functools.lru_cache(maxsize=None)
@@ -397,18 +338,22 @@ def fused_hy4_ihc_pre(
     hc_eps: float,
     rms_weight: torch.Tensor | None = None,
     rms_eps: float = 0.0,
+    use_hpc: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert x.dim() == 3, f"x must be 3D (T, hc_mult, hidden_size), got {x.shape}"
-    assert hc_fn.dtype == torch.float32
-    assert hc_scale.dtype == torch.float32 and hc_base.dtype == torch.float32
+    assert x.dim() == 3 and x.is_contiguous(), (
+        f"x must be contiguous 3D (T, hc_mult, hidden_size), got {x.shape}"
+    )
+    assert hc_fn.dtype == torch.float32 and hc_fn.is_contiguous()
+    assert hc_scale.dtype == torch.float32 and hc_scale.is_contiguous()
+    assert hc_base.dtype == torch.float32 and hc_base.is_contiguous()
 
-    x = x.contiguous()
-    hc_fn = hc_fn.contiguous()
     T, hc_mult, hidden_size = x.shape
     k_total = hc_mult * hidden_size
     assert hc_fn.shape == (2 * hc_mult, k_total)
     assert hc_base.shape == (2 * hc_mult,)
     assert hc_scale.shape == (2,)
+    if rms_weight is not None:
+        assert rms_weight.is_contiguous() and rms_weight.shape == (hidden_size,)
 
     if T == 0:
         return (
@@ -416,7 +361,7 @@ def fused_hy4_ihc_pre(
             torch.empty((0, hc_mult), dtype=torch.float32, device=x.device),
         )
 
-    hpc_op = _selected_hpc_ihc_op("fuse_ihc_pre", hc_mult, hidden_size, T)
+    hpc_op = _hpc_ihc_op("fuse_ihc_pre", hc_mult, hidden_size) if use_hpc else None
     if hpc_op is not None:
         return hpc_op(
             x,
@@ -505,15 +450,16 @@ def fused_hy4_ihc_post(
     output: torch.Tensor,
     residual: torch.Tensor,
     post: torch.Tensor,
+    use_hpc: bool = True,
 ) -> torch.Tensor:
-    assert output.dim() == 2, f"output must be 2D (T, hidden_size), got {output.shape}"
-    assert post.dtype == torch.float32
+    assert output.dim() == 2 and output.is_contiguous(), (
+        f"output must be contiguous 2D (T, hidden_size), got {output.shape}"
+    )
+    assert post.dtype == torch.float32 and post.is_contiguous()
 
-    output = output.contiguous()
-    residual = residual.contiguous()
     T, hidden_size = output.shape
     hc_mult = post.shape[-1]
-    assert residual.shape == (T, hc_mult, hidden_size)
+    assert residual.shape == (T, hc_mult, hidden_size) and residual.is_contiguous()
     assert post.shape == (T, hc_mult)
 
     if T == 0:
@@ -521,7 +467,7 @@ def fused_hy4_ihc_post(
             (0, hc_mult, hidden_size), dtype=output.dtype, device=output.device
         )
 
-    hpc_op = _selected_hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size, T)
+    hpc_op = _hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size) if use_hpc else None
     if hpc_op is not None:
         return hpc_op(output, residual, post)
 
@@ -531,7 +477,7 @@ def fused_hy4_ihc_post(
     _hy4_ihc_post_kernel[grid](
         output,
         residual,
-        post.contiguous(),
+        post,
         y,
         hidden_size=hidden_size,
         HC_MULT=hc_mult,
@@ -555,6 +501,7 @@ def fused_hy4_ihc_post_pre(
     hc_eps: float,
     rms_weight: torch.Tensor | None = None,
     rms_eps: float = 0.0,
+    use_hpc: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_tokens, hidden_size = output.shape
     hc_mult = residual.shape[1]
@@ -565,15 +512,23 @@ def fused_hy4_ihc_post_pre(
             torch.empty((0, hc_mult), dtype=torch.float32, device=output.device),
         )
 
-    hpc_op = _selected_hpc_ihc_op("fuse_ihc_post_pre", hc_mult, hidden_size, num_tokens)
+    hpc_op = _hpc_ihc_op("fuse_ihc_post_pre", hc_mult, hidden_size) if use_hpc else None
     if hpc_op is not None:
+        assert (
+            output.is_contiguous()
+            and residual.is_contiguous()
+            and post.is_contiguous()
+            and hc_fn.is_contiguous()
+            and hc_scale.is_contiguous()
+            and hc_base.is_contiguous()
+        )
         return hpc_op(
-            output.contiguous(),
-            residual.contiguous(),
-            post.contiguous(),
-            hc_fn.contiguous(),
-            hc_scale.contiguous(),
-            hc_base.contiguous(),
+            output,
+            residual,
+            post,
+            hc_fn,
+            hc_scale,
+            hc_base,
             norm_eps,
             hc_eps,
             magnitude,
@@ -582,7 +537,7 @@ def fused_hy4_ihc_post_pre(
             True,
         )
 
-    next_residual = fused_hy4_ihc_post(output, residual, post)
+    next_residual = fused_hy4_ihc_post(output, residual, post, use_hpc=False)
     reduced, next_post = fused_hy4_ihc_pre(
         next_residual,
         hc_fn,
@@ -593,6 +548,7 @@ def fused_hy4_ihc_post_pre(
         hc_eps,
         rms_weight,
         rms_eps,
+        use_hpc=False,
     )
     return next_residual, reduced, next_post
 
@@ -606,6 +562,7 @@ def fused_hy4_ihc_head(
     hc_eps: float,
     rms_weight: torch.Tensor | None = None,
     rms_eps: float = 0.0,
+    use_hpc: bool = True,
 ) -> torch.Tensor:
     num_tokens, hc_mult, hidden_size = hidden_states.shape
     if num_tokens == 0:
@@ -613,15 +570,18 @@ def fused_hy4_ihc_head(
             (0, hidden_size), dtype=hidden_states.dtype, device=hidden_states.device
         )
 
-    if (
-        _selected_hpc_ihc_op("fuse_ihc_head", hc_mult, hidden_size, num_tokens)
-        is not None
-    ):
+    if use_hpc and _hpc_ihc_op("fuse_ihc_head", hc_mult, hidden_size) is not None:
+        assert (
+            hidden_states.is_contiguous()
+            and hc_fn.is_contiguous()
+            and hc_scale.is_contiguous()
+            and hc_base.is_contiguous()
+        )
         args = (
-            hidden_states.contiguous(),
-            hc_fn.contiguous(),
-            hc_scale.contiguous(),
-            hc_base.contiguous(),
+            hidden_states,
+            hc_fn,
+            hc_scale,
+            hc_base,
             norm_eps,
             hc_eps,
         )
@@ -822,18 +782,22 @@ _exact_3072_compiled = False
 def hy4_ihc_exact_3072_supported(
     *, hc_mult: int, hidden_size: int, dtype: torch.dtype
 ) -> bool:
-    arch = current_arch()
+    cuda = current_arch().cuda
     return (
         hc_mult == 4
         and hidden_size == 3072
         and dtype == torch.bfloat16
-        and any(arch.is_sm(major, minor) for major, minor in _EXACT_3072_CAPABILITIES)
+        and cuda is not None
+        and cuda.capability in _EXACT_3072_CAPABILITIES
     )
 
 
 @cache_once
 def _hy4_ihc_exact_3072_module():
     global _exact_3072_compiled
+    cuda = current_arch().cuda
+    if cuda is None or cuda.capability not in _EXACT_3072_CAPABILITIES:
+        raise RuntimeError("hy4_ihc_exact_3072 requires CUDA SM90, SM100, or SM103")
     pdl = str(is_arch_support_pdl()).lower()
     cls = f"Hy4IhcExact3072<{pdl}>"
     mod = load_jit(
@@ -856,7 +820,7 @@ def _hy4_ihc_cluster6_max_tokens(device_index: int) -> int:
     mod = _hy4_ihc_exact_3072_module()
     with torch.cuda.device(device_index):
         # Cap at < _IHC_TOKEN_BLOCKED_MIN_T so only the NSPLIT=12 regime uses Cluster-6.
-        return min(int(mod.max_clusters_min()), _IHC_TOKEN_BLOCKED_MIN_T - 1)
+        return min(mod.max_clusters_min(), _IHC_TOKEN_BLOCKED_MIN_T - 1)
 
 
 def prepare_hy4_ihc_exact_3072(*, device: torch.device) -> None:
@@ -984,16 +948,10 @@ def _hy4_ihc_post_pre_norm_triton(
             out_norm_weight=out_norm_weight,
             out_norm_eps=out_norm_eps,
         )
-    residual = residual.contiguous()
-    hc_fn = hc_fn.contiguous()
     T, hc_mult, hidden_size = residual.shape
-    k_total = hc_mult * hidden_size
-    assert hc_fn.dtype == torch.float32 and hc_fn.shape == (2 * hc_mult, k_total)
-    if output is not None:
-        # Stage 1 indexes all three by the residual's rows.
-        assert output.shape == (T, hidden_size), (output.shape, residual.shape)
-        assert post.shape == (T, hc_mult), (post.shape, residual.shape)
-        assert post.dtype == torch.float32
+    token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
+    if out_norm_weight is not None and (output is None or token_blocked):
+        raise ValueError("the output RMSNorm is fused only into a small-batch post")
     y = torch.empty((T, hidden_size), dtype=residual.dtype, device=residual.device)
     next_post = torch.empty((T, hc_mult), dtype=torch.float32, device=residual.device)
     if T == 0:
@@ -1006,63 +964,77 @@ def _hy4_ihc_post_pre_norm_triton(
         )
         and (_exact_3072_compiled or not torch.cuda.is_current_stream_capturing())
     )
-    if exact_3072:
-        dev_idx = (
-            torch.cuda.current_device()
-            if residual.device.index is None
-            else residual.device.index
-        )
-        if T <= _hy4_ihc_cluster6_max_tokens(dev_idx) and (
-            output is None or out_norm_weight is not None
-        ):
-            mod = _hy4_ihc_exact_3072_module()
-            hc_scale_c = hc_scale.contiguous()
-            hc_base_c = hc_base.contiguous()
-            rms_w_c = rms_weight.contiguous()
-            if output is None:
-                mod.run_c6_ff(
-                    None,
-                    residual,
-                    None,
-                    None,
-                    hc_fn,
-                    hc_scale_c,
-                    hc_base_c,
-                    rms_w_c,
-                    None,
-                    y,
-                    next_post,
-                    0.0,
-                    float(norm_eps),
-                    float(hc_eps),
-                    float(rms_eps),
-                    float(magnitude),
-                )
-                return residual, y, next_post
-            new_residual = torch.empty_like(residual)
-            mod.run_c6_tt(
-                output.contiguous(),
+    if (
+        exact_3072
+        and T <= _hy4_ihc_cluster6_max_tokens(residual.device.index)
+        and (output is None or out_norm_weight is not None)
+    ):
+        mod = _hy4_ihc_exact_3072_module()
+        if output is None:
+            mod.run_c6_ff(
+                None,
                 residual,
-                post.contiguous(),
-                out_norm_weight.contiguous(),
+                None,
+                None,
                 hc_fn,
-                hc_scale_c,
-                hc_base_c,
-                rms_w_c,
-                new_residual,
+                hc_scale,
+                hc_base,
+                rms_weight,
+                None,
                 y,
                 next_post,
-                float(out_norm_eps),
-                float(norm_eps),
-                float(hc_eps),
-                float(rms_eps),
-                float(magnitude),
+                0.0,
+                norm_eps,
+                hc_eps,
+                rms_eps,
+                magnitude,
             )
-            return new_residual, y, next_post
+            return residual, y, next_post
+        new_residual = torch.empty_like(residual)
+        mod.run_c6_tt(
+            output,
+            residual,
+            post,
+            out_norm_weight,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            rms_weight,
+            new_residual,
+            y,
+            next_post,
+            out_norm_eps,
+            norm_eps,
+            hc_eps,
+            rms_eps,
+            magnitude,
+        )
+        return new_residual, y, next_post
 
-    token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
-    if out_norm_weight is not None and (output is None or token_blocked):
-        raise ValueError("the output RMSNorm is fused only into a small-batch post")
+    k_total = hc_mult * hidden_size
+    assert residual.is_contiguous()
+    assert (
+        hc_fn.is_contiguous()
+        and hc_fn.dtype == torch.float32
+        and hc_fn.shape == (2 * hc_mult, k_total)
+    )
+    if output is not None:
+        # Stage 1 indexes all three by the residual's rows.
+        assert output.is_contiguous() and output.shape == (T, hidden_size), (
+            output.shape,
+            residual.shape,
+        )
+        assert (
+            post is not None
+            and post.is_contiguous()
+            and post.shape == (T, hc_mult)
+            and post.dtype == torch.float32
+        )
+        if out_norm_weight is not None:
+            assert out_norm_weight.is_contiguous() and out_norm_weight.shape == (
+                hidden_size,
+            )
+
     use_dot = (
         T >= _IHC_DOT_MIN_T and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
     )
@@ -1093,9 +1065,9 @@ def _hy4_ihc_post_pre_norm_triton(
             block_t = _IHC_TOKEN_BLOCK_T if token_blocked else 1
             warps = _IHC_TOKEN_WARPS if token_blocked else 8
         _hy4_ihc_post_stage1[(triton.cdiv(T, block_t), nsplit)](
-            output.contiguous(),
+            output,
             residual,
-            post.contiguous(),
+            post,
             new_residual,
             hc_fn,
             part,
@@ -1132,17 +1104,20 @@ def _hy4_ihc_post_pre_norm_triton(
         _hy4_ihc_exact_3072_module().run_stage2(
             new_residual,
             part,
-            hc_scale.contiguous(),
-            hc_base.contiguous(),
-            rms_weight.contiguous(),
+            hc_scale,
+            hc_base,
+            rms_weight,
             y,
             next_post,
-            float(magnitude),
-            float(norm_eps),
-            float(hc_eps),
-            float(rms_eps),
+            magnitude,
+            norm_eps,
+            hc_eps,
+            rms_eps,
         )
         return new_residual, y, next_post
+    assert hc_scale.is_contiguous() and hc_scale.shape == (2,)
+    assert hc_base.is_contiguous() and hc_base.shape == (2 * hc_mult,)
+    assert rms_weight.is_contiguous() and rms_weight.shape == (hidden_size,)
     _hy4_ihc_pre_stage2_norm[(T,)](
         new_residual,
         part,

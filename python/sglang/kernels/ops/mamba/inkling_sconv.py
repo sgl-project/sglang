@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    empty_sentinel,
+    load_jit,
+    make_cpp_args,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -22,9 +27,8 @@ def _jit_causal_conv1d_module(
     use_silu: bool,
     use_residual: bool,
     is_decode: bool,
-    dtype: torch.dtype,
 ) -> Module:
-    args = make_cpp_args(w, use_silu, use_residual, is_decode, dtype)
+    args = make_cpp_args(w, use_silu, use_residual, is_decode)
     return load_jit(
         "inkling_causal_conv1d",
         *args,
@@ -52,9 +56,6 @@ def causal_conv1d(
     tensor). Metadata args (cache_mask, safe_idx, cu, si) are precomputed once
     per forward pass and reused across layers.
     """
-    if activation == "swish":
-        activation = "silu"
-
     T = x.shape[0]
     if T == 0:
         return torch.empty_like(x)
@@ -66,14 +67,14 @@ def causal_conv1d(
     # Contiguous [T, D] output (strides (D, 1)) regardless of x's layout.
     y = torch.empty(T, D, dtype=x.dtype, device=x.device)
 
-    module = _jit_causal_conv1d_module(W, use_silu, use_residual, is_decode, x.dtype)
+    module = _jit_causal_conv1d_module(W, use_silu, use_residual, is_decode)
     module.causal_conv1d(x, sconv_cache, safe_idx, cache_mask, weight, cu, si, y)
     return y
 
 
 @cache_once
-def _jit_update_sconv_cache_module(w1: int, dtype: torch.dtype) -> Module:
-    args = make_cpp_args(w1, dtype)
+def _jit_update_sconv_cache_module(w1: int) -> Module:
+    args = make_cpp_args(w1)
     return load_jit(
         "inkling_update_sconv_cache",
         *args,
@@ -96,15 +97,15 @@ def update_sconv_cache(
     bit-exact select/copy.
     """
     W1 = sconv_cache.shape[1]
-    module = _jit_update_sconv_cache_module(W1, x.dtype)
+    module = _jit_update_sconv_cache_module(W1)
     module.update_sconv_cache(
         x, sconv_cache, cache_indices, has_initial_state, query_start_loc
     )
 
 
 @cache_once
-def _jit_gather_scatter_sconv_module(w1: int, dtype: torch.dtype) -> Module:
-    args = make_cpp_args(w1, dtype)
+def _jit_gather_scatter_sconv_module(w1: int) -> Module:
+    args = make_cpp_args(w1)
     return load_jit(
         "inkling_gather_scatter_sconv",
         *args,
@@ -127,7 +128,7 @@ def fused_gather_scatter_to_sconv_cache(
     Bit-exact copy. (track int32, dst int64, per the model contract.)
     """
     W1 = sconv_cache.shape[1]
-    module = _jit_gather_scatter_sconv_module(W1, hidden_states.dtype)
+    module = _jit_gather_scatter_sconv_module(W1)
     module.gather_scatter(
         hidden_states, sconv_cache, track_conv_indices, mask, dst_indices
     )
@@ -135,9 +136,9 @@ def fused_gather_scatter_to_sconv_cache(
 
 @cache_once
 def _jit_fused_decode_update_module(
-    w: int, use_silu: bool, use_residual: bool, do_track: bool, dtype: torch.dtype
+    w: int, use_silu: bool, use_residual: bool, do_track: bool
 ) -> Module:
-    args = make_cpp_args(w, use_silu, use_residual, do_track, dtype)
+    args = make_cpp_args(w, use_silu, use_residual, do_track)
     return load_jit(
         "inkling_fused_decode_update",
         *args,
@@ -164,8 +165,6 @@ def fused_causal_conv1d_update_decode(
     Decode conv (W-1 cached taps + current token) fused with the cache shift-update
     (+ optional prefix-cache track-copy). Returns a contiguous ``[T, D]`` output.
     """
-    if activation == "swish":
-        activation = "silu"
     T, D = x.shape
     W = weight.shape[1]
     use_silu = activation in ("silu", "swish")
@@ -177,21 +176,17 @@ def fused_causal_conv1d_update_decode(
         tm = track_mask.reshape(-1)
         ti = track_indices
     else:  # dummy tensors satisfy the signature; DO_TRACK=false never reads them
-        tm = torch.empty(0, dtype=torch.bool, device=x.device)
-        ti = torch.empty(0, dtype=torch.int64, device=x.device)
+        tm = empty_sentinel(x.device, torch.bool)
+        ti = empty_sentinel(x.device, torch.int64)
 
-    module = _jit_fused_decode_update_module(
-        W, use_silu, use_residual, do_track, x.dtype
-    )
+    module = _jit_fused_decode_update_module(W, use_silu, use_residual, do_track)
     module.fused_decode_update(x, sconv_cache, cache_indices, cm, weight, y, tm, ti)
     return y
 
 
 @cache_once
-def _jit_draft_extend_sconv_module(
-    w1: int, do_track: bool, dtype: torch.dtype
-) -> Module:
-    args = make_cpp_args(w1, do_track, dtype)
+def _jit_draft_extend_sconv_module(w1: int, do_track: bool) -> Module:
+    args = make_cpp_args(w1, do_track)
     return load_jit(
         "inkling_draft_extend_sconv",
         *args,
@@ -219,20 +214,20 @@ def fused_draft_extend_sconv_cache(
     Bit-exact copy.
     """
     W1 = sconv_cache.shape[1]
-    module = _jit_draft_extend_sconv_module(W1, do_tracking, hidden_states.dtype)
+    module = _jit_draft_extend_sconv_module(W1, do_tracking)
     dev = hidden_states.device
     if do_tracking:
         cr, ts, mti = crossed, track_step, mamba_track_indices
     else:  # dummies; DO_TRACK=false never reads them
-        cr = torch.empty(0, dtype=torch.bool, device=dev)
-        ts = torch.empty(0, dtype=torch.int32, device=dev)
-        mti = torch.empty(0, dtype=torch.int64, device=dev)
+        cr = empty_sentinel(dev, torch.bool)
+        ts = empty_sentinel(dev, torch.int32)
+        mti = empty_sentinel(dev, torch.int64)
     module.draft_extend(
         hidden_states,
         sconv_cache,
         cache_indices,
         num_accepted_tokens,
-        int(draft_token_num),
+        draft_token_num,
         cr,
         ts,
         mti,

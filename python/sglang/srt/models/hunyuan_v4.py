@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import copy
 import functools
 import logging
@@ -14,6 +15,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_topk,
     is_deepseek_dsa,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.layer_boundary import (
     PLAIN_ADD,
@@ -71,30 +73,65 @@ from sglang.srt.utils import BumpAllocator, get_device_capability, is_cuda
 logger = logging.getLogger(__name__)
 
 
+_IHC_POLICIES = ("hpc", "triton", "mode", "batch")
+# Set per model forward: op selection cannot see the ForwardBatch, and decode
+# CUDA graphs bake in whatever this holds during capture.
+_ihc_decode_forward = contextvars.ContextVar("hy4_ihc_decode_forward", default=False)
+_ihc_logged_choices: set = set()
+
+
+@contextlib.contextmanager
+def _hy4_ihc_forward_mode(is_decode: bool):
+    token = _ihc_decode_forward.set(is_decode)
+    try:
+        yield
+    finally:
+        _ihc_decode_forward.reset(token)
+
+
+@functools.lru_cache(maxsize=None)
+def _ihc_policy() -> tuple[str, int]:
+    policy = envs.SGLANG_HY4_IHC_DECODE_POLICY.get()
+    if policy not in _IHC_POLICIES:
+        raise ValueError(
+            f"SGLANG_HY4_IHC_DECODE_POLICY={policy!r}; expected one of {_IHC_POLICIES}"
+        )
+    return policy, envs.SGLANG_HY4_IHC_PRE_T_THRESHOLD.get()
+
+
 def _hpc_ihc_available(
     op_name: str, hc_mult: int, hidden_size: int, num_tokens: int
 ) -> bool:
-    try:
-        from sglang.kernels.ops.layernorm.hy4_ihc import _selected_hpc_ihc_op
-    except ImportError:
+    policy, pre_threshold = _ihc_policy()
+    from sglang.kernels.ops.layernorm.hy4_ihc import _hpc_ihc_op
+
+    if _hpc_ihc_op(op_name, hc_mult, hidden_size) is None:
         return False
-    return _selected_hpc_ihc_op(op_name, hc_mult, hidden_size, num_tokens) is not None
-
-
-def _validate_ihc_policy():
-    try:
-        from sglang.kernels.ops.layernorm.hy4_ihc import _ihc_policy
-    except ImportError:
-        return
-    _ihc_policy()
+    is_decode = _ihc_decode_forward.get()
+    if policy == "triton":
+        use_hpc = False
+    elif policy == "mode":
+        use_hpc = not is_decode
+    elif policy == "batch":
+        use_hpc = op_name != "fuse_ihc_pre" or num_tokens >= pre_threshold
+    else:
+        use_hpc = True
+    choice = (op_name, use_hpc, is_decode)
+    if choice not in _ihc_logged_choices:
+        _ihc_logged_choices.add(choice)
+        logger.info(
+            "HY4 iHC policy=%s: %s -> %s (%s, first T=%d).",
+            policy,
+            op_name,
+            "hpc" if use_hpc else "triton/torch",
+            "decode" if is_decode else "extend",
+            num_tokens,
+        )
+    return use_hpc
 
 
 def _ihc_forward_mode(forward_batch):
-    try:
-        from sglang.kernels.ops.layernorm.hy4_ihc import hy4_ihc_forward_mode
-    except ImportError:
-        return contextlib.nullcontext()
-    return hy4_ihc_forward_mode(forward_batch.forward_mode.is_decode_or_idle())
+    return _hy4_ihc_forward_mode(forward_batch.forward_mode.is_decode_or_idle())
 
 
 def _reject_ffn_on_rank_rows():
@@ -266,38 +303,36 @@ class HYV4HCPreLayer(nn.Module):
         self.hc_base = nn.Parameter(
             torch.empty(2 * config.hc_mult, dtype=torch.float32)
         )
-        self._fused_ihc_pre_disabled = False
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         rms_weight: torch.Tensor | None = None,
         rms_eps: float = 0.0,
+        use_hpc: bool | None = None,
     ):
-        if hidden_states.is_cuda and not self._fused_ihc_pre_disabled:
-            try:
-                from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_pre
-            except ImportError:
-                pass
-            else:
-                try:
-                    return fused_hy4_ihc_pre(
-                        hidden_states,
-                        self.hc_fn.weight,
-                        self.hc_scale,
-                        self.hc_base,
-                        self.magnitude,
-                        self.rms_norm_eps,
-                        self.hc_eps,
-                        rms_weight,
-                        rms_eps,
-                    )
-                except Exception:
-                    self._fused_ihc_pre_disabled = True
-                    logger.warning(
-                        "fused_hy4_ihc_pre failed, disabling fused path",
-                        exc_info=True,
-                    )
+        if hidden_states.is_cuda:
+            from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_pre
+
+            if use_hpc is None:
+                use_hpc = _hpc_ihc_available(
+                    "fuse_ihc_pre",
+                    self.hc_mult,
+                    self.hidden_size,
+                    hidden_states.shape[0],
+                )
+            return fused_hy4_ihc_pre(
+                hidden_states,
+                self.hc_fn.weight,
+                self.hc_scale,
+                self.hc_base,
+                self.magnitude,
+                self.rms_norm_eps,
+                self.hc_eps,
+                rms_weight,
+                rms_eps,
+                use_hpc=use_hpc,
+            )
         shape = hidden_states.shape
         flat = hidden_states.flatten(1).float()
         scale = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.rms_norm_eps)
@@ -337,8 +372,6 @@ class HYV4HCLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
         self.hc_pre = HYV4HCPreLayer(config, f"{prefix}.hc_pre")
-        self._fused_ihc_post_disabled = False
-        self._fused_ihc_post_pre_disabled = False
 
     def prepare_input(self, hidden_states: torch.Tensor):
         if hidden_states.ndim == 3:
@@ -356,78 +389,60 @@ class HYV4HCLayer(nn.Module):
         )
 
     def pre(self, hidden_states: torch.Tensor, norm: RMSNorm | None = None):
-        fuse_norm = (
-            norm is not None
-            and hidden_states.is_cuda
-            and _hpc_ihc_available(
-                "fuse_ihc_pre", self.hc_mult, self.hidden_size, hidden_states.shape[0]
-            )
+        use_hpc = hidden_states.is_cuda and _hpc_ihc_available(
+            "fuse_ihc_pre", self.hc_mult, self.hidden_size, hidden_states.shape[0]
         )
+        fuse_norm = norm is not None and use_hpc
         reduced, post = self.hc_pre(
             hidden_states,
             norm.weight if fuse_norm else None,
             norm.variance_epsilon if fuse_norm else 0.0,
+            use_hpc=use_hpc,
         )
         if norm is not None and not fuse_norm:
             reduced = norm(reduced)
         return reduced, post, hidden_states
 
     def post(self, output, residual, post):
-        if output.is_cuda and not self._fused_ihc_post_disabled:
-            try:
-                from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_post
-            except ImportError:
-                pass
-            else:
-                try:
-                    return fused_hy4_ihc_post(output, residual, post)
-                except Exception:
-                    self._fused_ihc_post_disabled = True
-                    logger.warning(
-                        "fused_hy4_ihc_post failed, disabling fused path",
-                        exc_info=True,
-                    )
+        if output.is_cuda:
+            from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_post
+
+            return fused_hy4_ihc_post(
+                output,
+                residual,
+                post,
+                use_hpc=_hpc_ihc_available(
+                    "fuse_ihc_post", self.hc_mult, self.hidden_size, output.shape[0]
+                ),
+            )
         result = post.float().unsqueeze(-1) * output.float().unsqueeze(1)
         return (result + residual.float()).to(output.dtype)
 
     def post_pre(self, output, residual, post, next_layer, norm):
-        if output.is_cuda and not self._fused_ihc_post_pre_disabled:
-            try:
-                from sglang.kernels.ops.layernorm.hy4_ihc import (
-                    fused_hy4_ihc_post_pre,
-                    hy4_ihc_post_pre_norm,
-                )
-            except ImportError:
-                pass
-            else:
-                use_hpc = _hpc_ihc_available(
-                    "fuse_ihc_post_pre", self.hc_mult, self.hidden_size, output.shape[0]
-                )
-                fused = fused_hy4_ihc_post_pre if use_hpc else hy4_ihc_post_pre_norm
-                try:
-                    next_residual, reduced, next_post = fused(
-                        output,
-                        residual,
-                        post,
-                        next_layer.hc_pre.hc_fn.weight,
-                        next_layer.hc_pre.hc_scale,
-                        next_layer.hc_pre.hc_base,
-                        next_layer.hc_pre.magnitude,
-                        next_layer.hc_pre.rms_norm_eps,
-                        next_layer.hc_pre.hc_eps,
-                        norm.weight,
-                        norm.variance_epsilon,
-                    )
-                    return reduced, next_post, next_residual
-                except Exception:
-                    self._fused_ihc_post_pre_disabled = True
-                    logger.warning(
-                        "%s failed, disabling fused path",
-                        "fused_hy4_ihc_post_pre"
-                        if use_hpc
-                        else "hy4_ihc_post_pre_norm",
-                        exc_info=True,
-                    )
+        if output.is_cuda:
+            from sglang.kernels.ops.layernorm.hy4_ihc import (
+                fused_hy4_ihc_post_pre,
+                hy4_ihc_post_pre_norm,
+            )
+
+            use_hpc = _hpc_ihc_available(
+                "fuse_ihc_post_pre", self.hc_mult, self.hidden_size, output.shape[0]
+            )
+            fused = fused_hy4_ihc_post_pre if use_hpc else hy4_ihc_post_pre_norm
+            next_residual, reduced, next_post = fused(
+                output,
+                residual,
+                post,
+                next_layer.hc_pre.hc_fn.weight,
+                next_layer.hc_pre.hc_scale,
+                next_layer.hc_pre.hc_base,
+                next_layer.hc_pre.magnitude,
+                next_layer.hc_pre.rms_norm_eps,
+                next_layer.hc_pre.hc_eps,
+                norm.weight,
+                norm.variance_epsilon,
+            )
+            return reduced, next_post, next_residual
         next_residual = self.post(output, residual, post)
         next_residual = next_layer.prepare_input(next_residual)
         return next_layer.pre(next_residual, norm)
@@ -448,41 +463,26 @@ class HYV4HCHeadLayer(nn.Module):
         self.hc_head_base = nn.Parameter(
             torch.empty(config.hc_mult, dtype=torch.float32)
         )
-        self._fused_ihc_head_disabled = False
 
     def forward(self, hidden_states: torch.Tensor, norm: RMSNorm | None = None):
-        if (
-            hidden_states.is_cuda
-            and not self._fused_ihc_head_disabled
-            and _hpc_ihc_available(
-                "fuse_ihc_head",
-                self.config.hc_mult,
-                self.config.hidden_size,
-                hidden_states.shape[0],
-            )
+        if hidden_states.is_cuda and _hpc_ihc_available(
+            "fuse_ihc_head",
+            self.config.hc_mult,
+            self.config.hidden_size,
+            hidden_states.shape[0],
         ):
-            try:
-                from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_head
-            except ImportError:
-                pass
-            else:
-                try:
-                    return fused_hy4_ihc_head(
-                        hidden_states,
-                        self.hc_head_fn.weight,
-                        self.hc_head_scale,
-                        self.hc_head_base,
-                        self.config.rms_norm_eps,
-                        self.config.hc_eps,
-                        None if norm is None else norm.weight,
-                        0.0 if norm is None else norm.variance_epsilon,
-                    )
-                except Exception:
-                    self._fused_ihc_head_disabled = True
-                    logger.warning(
-                        "fused_hy4_ihc_head failed, disabling fused path",
-                        exc_info=True,
-                    )
+            from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_head
+
+            return fused_hy4_ihc_head(
+                hidden_states,
+                self.hc_head_fn.weight,
+                self.hc_head_scale,
+                self.hc_head_base,
+                self.config.rms_norm_eps,
+                self.config.hc_eps,
+                None if norm is None else norm.weight,
+                0.0 if norm is None else norm.variance_epsilon,
+            )
         shape = hidden_states.shape
         flat = hidden_states.flatten(1).float()
         scale = torch.rsqrt(
@@ -1015,7 +1015,7 @@ class HYV4Model(nn.Module):
     def __init__(self, config, quant_config=None, prefix="", *, use_mrope=False):
         super().__init__()
         # Fail at startup: no hpc, or an empty batch, would otherwise skip the check.
-        _validate_ihc_policy()
+        _ihc_policy()
         _reject_ffn_on_rank_rows()
         self.config = config
         self.pp_group = get_parallel().pp_group

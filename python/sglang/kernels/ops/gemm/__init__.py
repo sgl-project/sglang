@@ -605,7 +605,7 @@ register_op(
 register_op(
     "gemm.rel_proj_small_t",
     KernelBackend.JIT,
-    spec.CUDA_ONLY,
+    spec.CUDA_OR_HIP,
     module="inkling_rel_proj",
 )
 register_op("gemm.fused_hc_mix", KernelBackend.TRITON, spec.CUDA_ONLY, module="hc_mix")

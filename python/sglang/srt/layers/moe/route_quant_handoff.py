@@ -109,10 +109,8 @@ def try_route_quant_fused(
     from sglang.kernels.ops.moe import kimi_k3_fused_routing, moe_route_quant_fused
 
     layer = _handoff.request_layer
-    if (
-        layer is not None
-        and kimi_k3_fused_routing.covered(gating_output, correction_bias, topk, x)
-        and kimi_k3_fused_routing.available()
+    if layer is not None and kimi_k3_fused_routing.covered(
+        gating_output, correction_bias, topk, x
     ):
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             select_trtllm_routed_body,
@@ -143,10 +141,7 @@ def try_route_quant_fused(
                 x, routed.weights, routed.ids, routed.ids, routed.x_q, routed.x_s
             )
 
-    if (
-        not moe_route_quant_fused.covered(gating_output, correction_bias, topk, x)
-        or not moe_route_quant_fused.available()
-    ):
+    if not moe_route_quant_fused.covered(gating_output, correction_bias, topk, x):
         return None
 
     weights, ids, packed, x_q, x_s = moe_route_quant_fused.route_quant_fused(

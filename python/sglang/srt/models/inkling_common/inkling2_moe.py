@@ -909,6 +909,7 @@ class Inkling2Experts(nn.Module):
                 width,
                 torch.bfloat16 if bf16 else torch.float32,
                 tag="moe" if bf16 else "moe_f32",
+                max_inplace_tokens=cutedsl_moe_max_num_tokens,
             )
             sums = partial_fn(
                 out=(

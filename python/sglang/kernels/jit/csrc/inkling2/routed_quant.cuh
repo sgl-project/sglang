@@ -4,11 +4,16 @@
 // 16-value block over split() lanes, MXFP8 gives each lane 16 values. Other rows
 // are left unset.
 
+#pragma once
+
+#include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -428,6 +433,29 @@ inline int grid_size(int rows, int sm_count) {
   return std::max(1, std::min(rows, 4 * sm_count));
 }
 
+namespace detail {
+
+inline int32_t verify_offsets(tvm::ffi::TensorView offsets, host::SymbolicDevice& device, int64_t max_experts = 0) {
+  host::TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  const auto experts = offsets.size(0) - 1;
+  CHECK_HOST(experts > 0 && (max_experts == 0 || experts <= max_experts)) << experts << ' ' << max_experts;
+  return static_cast<int32_t>(experts);
+}
+
+inline void verify_nvfp4_scales(
+    tvm::ffi::TensorView x_scales, host::SymbolicDevice& device, int64_t num_rows, int32_t experts, int width) {
+  host::TensorMatcher({-1})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(4)
+      .verify(x_scales);
+  const auto min_scale_rows = ((num_rows + 127 * experts) / 128) * 128;
+  const auto min_scale_numel = min_scale_rows * (width / 16);
+  CHECK_HOST(x_scales.size(0) >= min_scale_numel) << x_scales.size(0) << ' ' << min_scale_numel;
+}
+
+}  // namespace detail
+
 template <int K>
 void quantize(
     tvm::ffi::TensorView x,
@@ -436,12 +464,39 @@ void quantize(
     tvm::ffi::TensorView x_scales,
     tvm::ffi::TensorView amax,
     tvm::ffi::TensorView offsets,
-    int64_t top_k,
-    int64_t sm_count) {
-  using host::RuntimeCheck;
-  int experts = offsets.size(0) - 1;
-  RuntimeCheck(x.size(1) == K && experts <= kMaxExperts, "Unsupported routed NVFP4 quantize shape");
-  host::LaunchKernel(grid_size(dst2src.size(0), sm_count), split_threads(K), x.device())
+    int32_t top_k,
+    int32_t sm_count) {
+  constexpr int64_t kPart = 16 / split(K);
+  auto rows = host::SymbolicSize{"rows"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  const auto experts = detail::verify_offsets(offsets, device, kMaxExperts);
+  host::TensorMatcher({-1, K})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(kPart * 2)
+      .verify(x);
+  host::TensorMatcher({rows})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(dst2src);
+  host::TensorMatcher({rows, K / 2})  //
+      .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(kPart / 2)
+      .verify(values);
+  host::TensorMatcher({rows})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(amax);
+  const auto num_rows = rows.unwrap();
+  CHECK_HOST(num_rows == 0 || x.size(0) > 0);
+  detail::verify_nvfp4_scales(x_scales, device, num_rows, experts, K);
+  CHECK_HOST(top_k > 0) << top_k;
+  CHECK_HOST(sm_count > 0) << sm_count;
+
+  host::LaunchKernel(grid_size(static_cast<int>(num_rows), sm_count), split_threads(K), device.unwrap())
       .enable_pdl(true)(
           quantize_routed<K>,
           static_cast<__nv_bfloat16 const*>(x.data_ptr()),
@@ -450,7 +505,7 @@ void quantize(
           static_cast<uint8_t*>(x_scales.data_ptr()),
           static_cast<float*>(amax.data_ptr()),
           static_cast<int const*>(offsets.data_ptr()),
-          int(top_k),
+          top_k,
           experts);
 }
 
@@ -465,13 +520,44 @@ void swiglu_quantize(
     tvm::ffi::TensorView x_scales,
     tvm::ffi::TensorView amax,
     tvm::ffi::TensorView offsets,
-    double gate_cap,
-    double up_cap,
-    int64_t sm_count) {
-  using host::RuntimeCheck;
-  int experts = offsets.size(0) - 1;
-  RuntimeCheck(acc.size(1) == 2 * N && experts <= kMaxExperts, "Unsupported routed NVFP4 swiglu quantize shape");
-  host::LaunchKernel(grid_size(acc.size(0), sm_count), split_threads(N), acc.device())
+    float gate_cap,
+    float up_cap,
+    int32_t sm_count) {
+  constexpr int64_t kPart = 16 / split(N);
+  auto rows = host::SymbolicSize{"rows"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  const auto experts = detail::verify_offsets(offsets, device, kMaxExperts);
+  host::TensorMatcher({rows, 2 * N})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(acc);
+  host::TensorMatcher({rows})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(acc_amax)
+      .verify(gammas)
+      .verify(amax);
+  host::TensorMatcher({experts})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(w_amax);
+  host::TensorMatcher({1})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(w_denominator);
+  host::TensorMatcher({rows, N / 2})  //
+      .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(kPart / 2)
+      .verify(values);
+  const auto num_rows = rows.unwrap();
+  detail::verify_nvfp4_scales(x_scales, device, num_rows, experts, N);
+  CHECK_HOST(sm_count > 0) << sm_count;
+
+  host::LaunchKernel(grid_size(static_cast<int>(num_rows), sm_count), split_threads(N), device.unwrap())
       .enable_pdl(true)(
           swiglu_quantize_routed<N>,
           static_cast<float const*>(acc.data_ptr()),
@@ -484,8 +570,8 @@ void swiglu_quantize(
           static_cast<float*>(amax.data_ptr()),
           static_cast<int const*>(offsets.data_ptr()),
           experts,
-          float(gate_cap),
-          float(up_cap));
+          gate_cap,
+          up_cap);
 }
 
 template <int N>
@@ -495,11 +581,36 @@ void mxfp8_swiglu_quantize(
     tvm::ffi::TensorView values,
     tvm::ffi::TensorView exponents,
     tvm::ffi::TensorView offsets,
-    double gate_cap,
-    double up_cap,
-    int64_t sm_count) {
-  host::RuntimeCheck(x.size(1) == 2 * N, "Unsupported MXFP8 swiglu shape");
-  host::LaunchKernel(grid_size(x.size(0), sm_count), threads(N), x.device())
+    float gate_cap,
+    float up_cap,
+    int32_t sm_count) {
+  auto rows = host::SymbolicSize{"rows"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  const auto experts = detail::verify_offsets(offsets, device);
+  host::TensorMatcher({rows, 2 * N})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(x);
+  host::TensorMatcher({rows})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(gammas);
+  host::TensorMatcher({rows, N})  //
+      .with_dtype<uint8_t, fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(values);
+  host::TensorMatcher({rows, N / 32})  //
+      .with_dtype<uint8_t>()
+      .with_device(device)
+      .verify(exponents);
+  const auto num_rows = rows.unwrap();
+  CHECK_HOST(sm_count > 0) << sm_count;
+
+  host::LaunchKernel(grid_size(static_cast<int>(num_rows), sm_count), threads(N), device.unwrap())
       .enable_pdl(true)(
           mxfp8_swiglu_quantize_routed<N>,
           static_cast<__nv_bfloat16 const*>(x.data_ptr()),
@@ -507,26 +618,67 @@ void mxfp8_swiglu_quantize(
           static_cast<uint8_t*>(values.data_ptr()),
           static_cast<uint8_t*>(exponents.data_ptr()),
           static_cast<int const*>(offsets.data_ptr()),
-          int(offsets.size(0) - 1),
-          float(gate_cap),
-          float(up_cap));
+          experts,
+          gate_cap,
+          up_cap);
 }
 
 template <int N>
 void mxfp8_quantize(
-    tvm::ffi::TensorView x, tvm::ffi::TensorView values, tvm::ffi::TensorView exponents, int64_t sm_count) {
-  if constexpr (N / 16 % (32 * kRowParts) == 0) {
-    int const rows = x.numel() / N;
-    host::RuntimeCheck(x.size(-1) == N, "Unsupported MXFP8 quantize shape");
-    host::LaunchKernel(grid_size(rows, sm_count) * kRowParts, N / 16 / kRowParts, x.device())
+    tvm::ffi::TensorView x, tvm::ffi::TensorView values, tvm::ffi::TensorView exponents, int32_t sm_count) {
+  if constexpr (N > 0 && N % (16 * 32 * kRowParts) == 0 && N / 16 / kRowParts <= 1024) {
+    auto device = host::SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    int64_t num_rows = 0;
+    if (x.dim() == 2) {
+      auto d0 = host::SymbolicSize{"rows"};
+      host::TensorMatcher({d0, N})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(x);
+      host::TensorMatcher({d0, N})  //
+          .with_dtype<uint8_t, fp8_e4m3_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(values);
+      host::TensorMatcher({d0, N / 32})  //
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .verify(exponents);
+      num_rows = d0.unwrap();
+    } else if (x.dim() == 3) {
+      auto d0 = host::SymbolicSize{"d0"};
+      auto d1 = host::SymbolicSize{"d1"};
+      host::TensorMatcher({d0, d1, N})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(x);
+      host::TensorMatcher({d0, d1, N})  //
+          .with_dtype<uint8_t, fp8_e4m3_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(values);
+      host::TensorMatcher({d0, d1, N / 32})  //
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .verify(exponents);
+      num_rows = d0.unwrap() * d1.unwrap();
+    } else {
+      CHECK_HOST(false) << x.dim();
+    }
+    CHECK_HOST(sm_count > 0) << sm_count;
+    const auto grid = static_cast<uint32_t>(grid_size(static_cast<int>(num_rows), sm_count)) * kRowParts;
+    host::LaunchKernel(grid, N / 16 / kRowParts, device.unwrap())
         .enable_pdl(true)(
             mxfp8_quantize_rows<N>,
             static_cast<__nv_bfloat16 const*>(x.data_ptr()),
             static_cast<uint8_t*>(values.data_ptr()),
             static_cast<uint8_t*>(exponents.data_ptr()),
-            rows);
+            static_cast<int>(num_rows));
   } else {
-    host::RuntimeCheck(false, "MXFP8 quantize rows must split into whole warps");
+    CHECK_HOST(false) << N;
   }
 }
 

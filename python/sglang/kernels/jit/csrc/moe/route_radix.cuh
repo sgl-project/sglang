@@ -658,8 +658,8 @@ struct RouteRadixKernel {
       const tvm::ffi::TensorView bias,
       const tvm::ffi::TensorView out_w,
       const tvm::ffi::TensorView out_i,
-      int64_t topk,
-      double routed_scaling_factor,
+      int32_t topk,
+      float routed_scaling_factor,
       bool renormalize,
       bool apply_scale,
       bool sorted) {
@@ -686,11 +686,17 @@ struct RouteRadixKernel {
         .with_device(device)
         .ensure_alignment(kVecSize * sizeof(fp32_t))
         .verify(bias);
-    TensorMatcher({M_, K_}).with_dtype<fp32_t>().with_device(device).verify(out_w);
-    TensorMatcher({M_, K_}).with_dtype<int32_t>().with_device(device).verify(out_i);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(out_w);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(out_i);
 
-    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == kTopK_)
-        << "route_radix is specialized for N=896, K=16";
+    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == static_cast<int32_t>(kTopK_))
+        << N_.unwrap() << ' ' << K_.unwrap() << ' ' << topk;
 
     const auto M = static_cast<uint32_t>(M_.unwrap());
     if (M == 0) return;
@@ -706,7 +712,7 @@ struct RouteRadixKernel {
         static_cast<long long>(out_w.stride(0)),
         static_cast<long long>(out_i.stride(0)),
         /*out_packed_stride=*/0,
-        static_cast<float>(routed_scaling_factor),
+        routed_scaling_factor,
         renormalize ? 1 : 0,
         apply_scale ? 1 : 0,
         sorted ? 1 : 0};
@@ -735,8 +741,8 @@ struct FusedFrontEpilogueKernel {
       const tvm::ffi::TensorView out_w,   // [M, topk] fp32
       const tvm::ffi::TensorView out_i,   // [M, topk] int32
       const tvm::ffi::TensorView routed,  // [M, latent] bf16
-      int64_t topk,
-      double routed_scaling_factor,
+      int32_t topk,
+      float routed_scaling_factor,
       bool renormalize,
       bool apply_scale) {
     using namespace host;
@@ -779,30 +785,31 @@ struct FusedFrontEpilogueKernel {
         .ensure_alignment(kCastVec * sizeof(bf16_t))
         .verify(routed);
 
-    const auto M = static_cast<int>(M_.unwrap());
-    const auto latent = static_cast<int>(L_.unwrap());
-    CHECK_HOST(E_.unwrap() == kFGTNumExperts && K_.unwrap() == kFGTTopK && topk == kFGTTopK);
-    CHECK_HOST(static_cast<int>(W_.unwrap()) == static_cast<int>(kFGTNumExperts) + latent);
+    const auto M = M_.unwrap();
+    const auto latent = L_.unwrap();
+    CHECK_HOST(E_.unwrap() == kFGTNumExperts && K_.unwrap() == kFGTTopK && topk == static_cast<int32_t>(kFGTTopK))
+        << E_.unwrap() << ' ' << K_.unwrap() << ' ' << topk;
+    CHECK_HOST(W_.unwrap() == kFGTNumExperts + latent) << W_.unwrap() << ' ' << latent;
     CHECK_HOST(latent % 4 == 0 && latent % kCastVec == 0) << latent;
     if (M == 0) return;
 
     auto params = MoEFrontParams{};
     params.bias = static_cast<const fp32_t*>(bias.data_ptr());
-    params.logits = static_cast<fp32_t*>(merged.data_ptr());
+    params.logits = static_cast<const fp32_t*>(merged.data_ptr());
     params.out_w = static_cast<fp32_t*>(out_w.data_ptr());
     params.out_i = static_cast<int32_t*>(out_i.data_ptr());
-    params.M = M;
+    params.M = static_cast<int>(M);
     params.out_w_stride = static_cast<long long>(out_w.stride(0));
     params.out_i_stride = static_cast<long long>(out_i.stride(0));
-    params.routed_scaling_factor = static_cast<float>(routed_scaling_factor);
+    params.routed_scaling_factor = routed_scaling_factor;
     params.renormalize = renormalize ? 1 : 0;
     params.apply_scale = apply_scale ? 1 : 0;
     params.logits_stride = static_cast<int>(merged.stride(0));
     params.routed_out = static_cast<bf16_t*>(routed.data_ptr());
-    params.latent = latent;
+    params.latent = static_cast<int>(latent);
     params.routed_stride = static_cast<long long>(routed.stride(0));
 
-    LaunchKernel(M, kBlockSize, device.unwrap())
+    LaunchKernel(static_cast<uint32_t>(M), kBlockSize, device.unwrap())
         .enable_pdl(kUsePDL)(fused_front_epilogue_kernel<kUsePDL, kBlockSize, kCastVec, kCastFirst>, params);
   }
 };

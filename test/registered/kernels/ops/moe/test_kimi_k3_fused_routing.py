@@ -2,6 +2,7 @@ import unittest
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.moe import kimi_k3_fused_routing
 from sglang.kernels.ops.moe.moe_route_radix import route_radix
 from sglang.kernels.ops.quantization.per_token_group_quant import (
@@ -74,8 +75,8 @@ def _check_metadata(test, ids, meta, first, num_local, tile):
 
 class TestKimiK3FusedRouting(CustomTestCase):
     def setUp(self):
-        if not kimi_k3_fused_routing.available():
-            self.skipTest("Kimi-K3 fused routing kernel unavailable")
+        if not current_arch().is_sm_at_least(8):
+            self.skipTest("Kimi-K3 fused routing kernel requires CUDA SM80+")
 
     def _run(self, scores, bias, x, *, num_valid, first, num_local, tile, wdtype):
         return kimi_k3_fused_routing.fused_routing(

@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
@@ -1336,44 +1337,58 @@ class KimiK3MoE(nn.Module):
             return False
         if get_exec().deterministic.enable_deterministic_inference:
             return False
-        try:
-            from sglang.kernels.ops.moe import moe_front
-        except Exception:
-            return False
-        return moe_front.available()
+        from sglang.kernels.ops.moe import moe_front
+
+        return moe_front.is_supported()
 
     @cached_property
     def _ep_front_eligible(self) -> bool:
         """Static eligibility for the merged EP front (gate + latent down-proj in
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
-        return (
+        if not (
             self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe
             and self.routed_expert_down_proj is not None
             and self._routing_contract_ok
+        ):
+            return False
+        from sglang.kernels.ops.moe import moe_front
+
+        bias = self.gate.e_score_correction_bias
+        cfg = self.topk.topk_config
+        cast_vec = moe_front.default_epilogue_config()["cast_vec"]
+        return (
+            self._front_w.dim() == 2
+            and self._front_w.dtype == torch.bfloat16
+            and self._front_w.stride(1) == 1
+            and bias is not None
+            and bias.dtype == torch.float32
+            and bias.numel() == moe_front.NUM_EXPERTS
+            and cfg.top_k == moe_front.TOPK
+            and self._front_w.shape[0] == moe_front.NUM_EXPERTS + self.moe_hidden_size
+            and self.moe_hidden_size % cast_vec == 0
         )
 
     def _ep_front(self, hidden_states: torch.Tensor):
         """Merged front: returns ``(topk_output, routed_input)``, or None when the
-        shape is not covered and the caller should run the unmerged path."""
+        batch size selects a different front strategy."""
         if not self._ep_front_eligible:
             return None
         from sglang.kernels.ops.moe import moe_front
 
-        cfg = self.topk.topk_config
-        bias = self.gate.e_score_correction_bias
+        num_tokens = hidden_states.shape[0]
         if (
-            moe_front.get_front_strategy(hidden_states.shape[0], hidden_states.device)
+            num_tokens == 0
+            or num_tokens > moe_front.MERGED_FRONT_MAX_TOKENS
+            or moe_front.get_front_strategy(num_tokens, hidden_states.device)
             != "merged_fp32"
         ):
             return None
-        if not moe_front.fused_front_covered(
-            hidden_states, self._front_w, bias, cfg.top_k, self.moe_hidden_size
-        ):
-            return None
 
+        cfg = self.topk.topk_config
+        bias = self.gate.e_score_correction_bias
         w, i, routed = moe_front.fused_front(
             hidden_states,
             self._front_w,
@@ -3188,18 +3203,28 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
             _orig_o_proj_forward = self.o_proj.forward
+            arch = current_arch()
+            _mla_output_gate = None
+            if (
+                (arch.is_sm_at_least(8) or arch.hip is not None)
+                and self.g_proj.params_dtype == torch.bfloat16
+                and self.g_proj.output_size_per_partition % 4 == 0
+            ):
+                from sglang.kernels.ops.elementwise.mla_output_gate import (
+                    kimi_k3_mla_output_gate,
+                )
+
+                _mla_output_gate = kimi_k3_mla_output_gate
 
             def _gated_o_proj_forward(x, *args, **kwargs):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
                 if gate_input is not None and not isinstance(x, tuple):
                     gate = self._compute_output_gate(gate_input)
-                    from sglang.kernels.ops.elementwise import mla_output_gate
-
-                    if mla_output_gate.covered(x, gate):
+                    if _mla_output_gate is not None and x.is_cuda:
                         # One kernel for x * sigmoid(gate); double rounding
                         # matches the unfused pair bit-for-bit.
-                        x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
+                        x = _mla_output_gate(x, gate)
                     else:
                         x = x * torch.sigmoid(gate)
                 elif self._gate_pending_stream is not None:

@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused gather and scatter into sconv_cache.
 //
 // For each batch element b where mask[b] is true, copy the W1 = W-1 token rows
@@ -5,7 +7,7 @@
 // Masked-out lanes are left untouched. Pure copy (no arithmetic) => BIT-EXACT.
 // 2 channels/thread packed as bf16x2. Requires bf16 + even D + channel-contiguous.
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
 
@@ -34,7 +36,7 @@ struct GatherScatterParams {
 
 constexpr uint32_t kGSThreads = 256;
 
-template <int W1, typename DType>
+template <int W1>
 __global__ void gather_scatter_kernel(const __grid_constant__ GatherScatterParams p) {
   const int b = blockIdx.y;
   if (!static_cast<const bool*>(p.mask)[b]) return;  // masked-out lane: untouched
@@ -57,7 +59,7 @@ __global__ void gather_scatter_kernel(const __grid_constant__ GatherScatterParam
   }
 }
 
-template <int W1, typename DType>
+template <int W1>
 struct GatherScatterSconvKernel {
   static void
   run(tvm::ffi::TensorView hidden,
@@ -74,14 +76,33 @@ struct GatherScatterSconvKernel {
     dev.set_options<kDLGPU>();
     W1s.set_value(W1);
 
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(hidden);
-    TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
-    TensorMatcher({B, W1s}).with_dtype<int32_t>().with_device(dev).verify(track_idx);
-    TensorMatcher({B}).with_device(dev).verify(mask);
-    TensorMatcher({B}).with_dtype<int64_t>().with_device(dev).verify(dst);
-    RuntimeCheck(sizeof(DType) == 2, "gather_scatter: bf16x2 kernel requires 16-bit dtype");
-    RuntimeCheck(D.unwrap() % 2 == 0, "gather_scatter: D must be even for the bf16x2 kernel");
-    RuntimeCheck(cache.stride(2) == 1, "gather_scatter: cache must be channel-contiguous");
+    TensorMatcher({T, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(hidden);
+    TensorMatcher({-1, W1s, D})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(cache);
+    TensorMatcher({B, W1s})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(track_idx);
+    TensorMatcher({B})  //
+        .with_dtype(DLDataType{kDLBool, 8, 1})
+        .with_device(dev)
+        .verify(mask);
+    TensorMatcher({B})  //
+        .with_dtype<int64_t>()
+        .with_device(dev)
+        .verify(dst);
+
+    const auto d_val = D.unwrap();
+    CHECK_HOST(d_val % 2 == 0) << d_val;
 
     const auto params = GatherScatterParams{
         .hidden = hidden.data_ptr(),
@@ -95,13 +116,13 @@ struct GatherScatterSconvKernel {
         .track_stride_b = track_idx.stride(0),
         .track_stride_w = track_idx.stride(1),
         .dst_stride_b = dst.stride(0),
-        .D = static_cast<uint32_t>(D.unwrap()),
+        .D = static_cast<uint32_t>(d_val),
     };
 
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(d_pairs, kGSThreads), static_cast<uint32_t>(B.unwrap())};
     const dim3 block{kGSThreads};
-    constexpr auto kernel = gather_scatter_kernel<W1, DType>;
+    constexpr auto kernel = gather_scatter_kernel<W1>;
     LaunchKernel(grid, block, dev.unwrap())(kernel, params);
   }
 };

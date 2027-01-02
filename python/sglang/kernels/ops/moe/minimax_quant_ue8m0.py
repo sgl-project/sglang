@@ -54,18 +54,6 @@ def per_token_quant_fp8_ue8m0_scatter(
     two-kernel path on every written row. ``topk_ids`` remains in the ABI for
     compatibility with already-compiled JIT modules.
     """
-    assert x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2
-    assert x.is_contiguous()
-    assert gateup_input.dtype == torch.float8_e4m3fn and gateup_input.dim() == 3
-    assert gateup_input_scale.dtype == torch.int32 and gateup_input_scale.dim() == 3
-    num_tokens, hidden = x.shape
-    assert hidden % group_size == 0
-    num_groups = hidden // group_size
-    expected_scale_g4 = (num_groups + 3) // 4
-    assert gateup_input_scale.shape[1] == expected_scale_g4, (
-        f"gateup_input_scale dim 1 must be ceil(num_groups / 4)={expected_scale_g4}, "
-        f"got {gateup_input_scale.shape[1]}"
-    )
-    _jit_scatter_module(group_size, int(topk)).per_token_quant_ue8m0_scatter(
-        x, gateup_input, gateup_input_scale, src2dst, topk_ids, int(topk), int(m_max)
+    _jit_scatter_module(group_size, topk).per_token_quant_ue8m0_scatter(
+        x, gateup_input, gateup_input_scale, src2dst, topk_ids, topk, m_max
     )

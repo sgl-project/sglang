@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -7,7 +9,7 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
+#include <sgl_kernel/quantization/fp8.cuh>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -16,8 +18,8 @@
 
 namespace sglang {
 
-using deepseek_v4::fp8::cast_to_ue8m0;
-using deepseek_v4::fp8::pack_fp8;
+using device::fp8::cast_to_ue8m0;
+using device::fp8::pack_fp8;
 
 // Fused per-token group quant to FP8-e4m3 with a UE8M0 scale + scatter: each
 // group of kGroupSize columns gets one UE8M0 exponent (ceil(log2(absmax /
@@ -226,9 +228,13 @@ void per_token_quant_ue8m0_scatter(
     tvm::ffi::TensorView gateup_input_scale,
     tvm::ffi::TensorView src2dst,
     tvm::ffi::TensorView topk_ids,
-    int64_t topk,
-    int64_t m_max) {
+    int32_t topk,
+    int32_t m_max) {
   using namespace host;
+  constexpr int64_t kVecElems = 8;
+  using InputVec = device::AlignedVector<bf16x2_t, kVecElems / 2>;
+  using OutputVec = device::AlignedVector<fp8x2_e4m3_t, kVecElems / 2>;
+
   auto device = SymbolicDevice{};
   auto M = SymbolicSize{"num_tokens"};
   auto H = SymbolicSize{"hidden"};
@@ -239,16 +245,19 @@ void per_token_quant_ue8m0_scatter(
   TensorMatcher({M, H})  // x
       .with_dtype<bf16_t>()
       .with_device(device)
+      .ensure_alignment(alignof(InputVec))
       .verify(x);
+  const auto num_tokens = M.unwrap();
   TensorMatcher({E, MM, H})  // gateup_input
       .with_dtype<fp8_e4m3_t>()
       .with_device(device)
+      .ensure_alignment(alignof(OutputVec))
       .verify(gateup_input);
   TensorMatcher({E, G4, MM})  // gateup_input_scale
       .with_dtype<int32_t>()
       .with_device(device)
       .verify(gateup_input_scale);
-  TensorMatcher({M.unwrap() * kTopK})  // src2dst, flat [num_tokens, topk]
+  TensorMatcher({num_tokens * kTopK})  // src2dst, flat [num_tokens, topk]
       .with_dtype<int32_t>()
       .with_device(device)
       .verify(src2dst);
@@ -257,17 +266,19 @@ void per_token_quant_ue8m0_scatter(
       .with_device(device)
       .verify(topk_ids);
 
-  const uint32_t num_tokens = static_cast<uint32_t>(M.unwrap());
-  const uint32_t hidden = static_cast<uint32_t>(H.unwrap());
-  CHECK_HOST(hidden % kGroupSize == 0) << "hidden " << hidden << " not divisible by group_size " << kGroupSize;
-  const uint32_t num_groups = hidden / static_cast<uint32_t>(kGroupSize);
-  const uint32_t scale_g4 = (num_groups + 3u) / 4u;
-  CHECK_HOST(static_cast<uint32_t>(G4.unwrap()) == scale_g4)
-      << "scale ceil(G/4) mismatch: got " << G4.unwrap() << ", expected " << scale_g4;
-  CHECK_HOST(MM.unwrap() == m_max) << "m_max mismatch";
-  const uint32_t threads = hidden / 8;  // kVecElems
-  CHECK_HOST(threads <= 1024) << "hidden/8 must be <= 1024, got " << threads;
-  CHECK_HOST(topk == kTopK) << "topk does not match compiled template";
+  const auto hidden = H.unwrap();
+  CHECK_HOST(hidden > 0 && hidden % kGroupSize == 0) << hidden;
+  const auto threads = hidden / kVecElems;
+  CHECK_HOST(threads <= 1024) << threads;
+  const auto num_groups = hidden / kGroupSize;
+  const auto scale_g4 = (num_groups + 3) / 4;
+  CHECK_HOST(G4.unwrap() == scale_g4) << G4.unwrap() << ' ' << scale_g4;
+  CHECK_HOST(topk == kTopK) << topk;
+  CHECK_HOST(m_max > 0) << m_max;
+  CHECK_HOST(MM.unwrap() == m_max) << MM.unwrap() << ' ' << m_max;
+
+  if (num_tokens == 0) return;
+  CHECK_HOST(E.unwrap() > 0);
 
   const auto params = PerTokenQuantUe8m0ScatterParams{
       .x = static_cast<const bf16_t*>(x.data_ptr()),
@@ -275,29 +286,28 @@ void per_token_quant_ue8m0_scatter(
       .gateup_input_scale = static_cast<int32_t*>(gateup_input_scale.data_ptr()),
       .src2dst = static_cast<const int32_t*>(src2dst.data_ptr()),
       .topk_ids = static_cast<const int32_t*>(topk_ids.data_ptr()),
-      .num_tokens = num_tokens,
-      .hidden = hidden,
-      .num_groups = num_groups,
+      .num_tokens = static_cast<uint32_t>(num_tokens),
+      .hidden = static_cast<uint32_t>(hidden),
+      .num_groups = static_cast<uint32_t>(num_groups),
       .topk = static_cast<uint32_t>(kTopK),
       .m_max = static_cast<uint32_t>(m_max),
       .m_max_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(m_max)),
   };
-  if (num_tokens == 0) return;
 #if SGL_ARCH_BLACKWELL_OR_GREATER
   if constexpr (kGroupSize % 16 == 0 && kGroupSize <= 128) {
-    const uint32_t threads_v16 = hidden >> 4;
-    const bool aligned_v16 = ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 31u) == 0u) &&
+    const auto threads_v16 = static_cast<uint32_t>(hidden >> 4);
+    const auto aligned_v16 = ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 31u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(gateup_input.data_ptr()) & 15u) == 0u);
-    if (m_max > 0 && (hidden & 15u) == 0u && (threads_v16 & 31u) == 0u && threads_v16 <= 1024u &&
-        (num_groups & 3u) == 0u && aligned_v16) {
+    if ((hidden & 15) == 0 && (threads_v16 & 31u) == 0u && threads_v16 <= 1024u && (num_groups & 3) == 0 &&
+        aligned_v16) {
       constexpr auto kernel_v16 = per_token_quant_ue8m0_scatter_v16_kernel<kGroupSize, kTopK, kUsePDL>;
-      LaunchKernel(num_tokens, threads_v16, device.unwrap()).enable_pdl(kUsePDL)(kernel_v16, params);
+      LaunchKernel(params.num_tokens, threads_v16, device.unwrap()).enable_pdl(kUsePDL)(kernel_v16, params);
       return;
     }
   }
 #endif
   constexpr auto kernel = per_token_quant_ue8m0_scatter_kernel<kGroupSize, kTopK, kUsePDL>;
-  LaunchKernel(num_tokens, threads, device.unwrap())  //
+  LaunchKernel(params.num_tokens, static_cast<uint32_t>(threads), device.unwrap())  //
       .enable_pdl(kUsePDL)(kernel, params);
 }
 

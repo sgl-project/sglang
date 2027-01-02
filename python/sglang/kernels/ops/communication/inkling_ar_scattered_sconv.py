@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
@@ -24,6 +25,8 @@ def _jit_ar_scattered_sconv_module(
     use_silu: bool,
     use_residual: bool,
 ) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling_ar_scattered_sconv requires CUDA SM90+")
     args = make_cpp_args(dtype, world_size, w, use_silu, use_residual)
     return load_jit(
         "inkling_ar_scattered_sconv",
@@ -100,14 +103,6 @@ def inkling_ar_scattered_sconv(
     module = _jit_ar_scattered_sconv_module(
         in_buffer.dtype, world_size, w, use_silu, use_residual
     )
-    do_norm = norm_gamma is not None
-    if do_norm:
-        assert (
-            out_local is not None and norm_residual is not None and norm_out is not None
-        )
-    else:
-        empty = in_buffer.new_empty((0,))
-        out_local = norm_gamma = norm_residual = norm_out = empty
     module.ar_scattered_sconv(
         in_buffer,
         x_scratch,

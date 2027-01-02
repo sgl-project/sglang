@@ -30,9 +30,8 @@ constexpr int32_t kRowsPerWarp = 4;
 constexpr int32_t kRowsPerBlock = kWarpsPerBlock * kRowsPerWarp;
 constexpr int64_t kMaxFullPageBatch = 4096;
 
-// ptxas rejects the QMUL4 PTX (mul.e4m3x4.e2m1x4.e4m3x4) for sm_107a; msa_v1_compact_dequant.py defines
-// SGLANG_MSA_V1_FORCE_FP16_DEQUANT on SM107 so the FP16 fallback below is compiled instead.
-#if !defined(SGLANG_MSA_V1_FORCE_FP16_DEQUANT) && \
+// ptxas rejects the QMUL4 PTX (mul.e4m3x4.e2m1x4.e4m3x4) for sm_107a; compile the FP16 fallback on SM107.
+#if !defined(SGLANG_MSA_V1_FORCE_FP16_DEQUANT) && SGL_CUDA_ARCH != 1070 && \
     ((__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
 #define SGLANG_MSA_V1_HAS_QMUL4 1
 #else
@@ -303,8 +302,10 @@ inline void gather_dequant_pair(
     const tvm::ffi::TensorView query_seq_lens,
     const tvm::ffi::TensorView output_k,
     const tvm::ffi::TensorView output_v,
-    const int64_t q_len_per_req_arg) {
+    const int32_t q_len_per_req) {
   using namespace host;
+  CHECK_HOST(q_len_per_req > 0) << q_len_per_req;
+
   auto P = SymbolicSize{"pages"};
   auto B = SymbolicSize{"batch"};
   auto M = SymbolicSize{"max_pages"};
@@ -315,33 +316,50 @@ inline void gather_dequant_pair(
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
 
-  TensorMatcher({P, H, kPageSize, kPackedHeadDim})
+  TensorMatcher({P, H, kPageSize, kPackedHeadDim})  //
       .with_strides({PS, kPageSize * kPackedHeadDim, kPackedHeadDim, 1})
       .with_dtype<uint8_t>()
-      .with_device<kDLCUDA>(device)
+      .with_device(device)
+      .ensure_alignment(8)
       .verify(packed_k)
       .verify(packed_v);
-  TensorMatcher({P, H, kPageSize, kScaleGroups})
+  TensorMatcher({P, H, kPageSize, kScaleGroups})  //
       .with_strides({SS, kPageSize * kScaleGroups, kScaleGroups, 1})
-      .with_dtype<uint8_t>()
-      .with_device<kDLCUDA>(device)
+      .with_dtype<fp8_e4m3_t>()
+      .with_device(device)
       .verify(scale_k)
       .verify(scale_v);
-  TensorMatcher({1}).with_dtype<float>().with_device<kDLCUDA>(device).verify(global_scale);
-  TensorMatcher({B, M}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(page_table);
-  TensorMatcher({Q, H, kTopK}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(topk);
-  TensorMatcher({Q}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(query_seq_lens);
-  TensorMatcher({Q, H, kTopK, kPageSize, kHeadDim}).with_dtype<uint8_t>().with_device<kDLCUDA>(device).verify(output_k);
-  TensorMatcher({Q, H, kTopK, kPageSize, kHeadDim}).with_dtype<uint8_t>().with_device<kDLCUDA>(device).verify(output_v);
+  TensorMatcher({1})  //
+      .with_dtype<float>()
+      .with_device(device)
+      .verify(global_scale);
+  TensorMatcher({B, M})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(page_table);
+  TensorMatcher({Q, H, kTopK})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(topk);
+  TensorMatcher({Q})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(query_seq_lens);
+  TensorMatcher({Q, H, kTopK, kPageSize, kHeadDim})  //
+      .with_dtype<fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(output_k)
+      .verify(output_v);
 
-  const int32_t q_len_per_req = static_cast<int32_t>(q_len_per_req_arg);
-  CHECK_HOST(q_len_per_req > 0);
-  CHECK_HOST(B.unwrap() * q_len_per_req == Q.unwrap()) << "batch * q_len_per_req must equal query_rows";
-  const int64_t rows = Q.unwrap() * H.unwrap() * kTopK * kPageSize;
-  const int64_t required_blocks = host::div_ceil(rows, int64_t{kRowsPerBlock});
-  int32_t sm_count = 0;
-  CHECK_CUDA(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device.unwrap().device_id));
-  const int32_t grid = static_cast<int32_t>(std::min(required_blocks, static_cast<int64_t>(sm_count) * 8));
+  CHECK_HOST(B.unwrap() * q_len_per_req == Q.unwrap()) << B.unwrap() << ' ' << q_len_per_req << ' ' << Q.unwrap();
+  const auto rows = Q.unwrap() * H.unwrap() * kTopK * kPageSize;
+  CHECK_HOST(rows > 0) << Q.unwrap() << ' ' << H.unwrap();
+  CHECK_HOST(P.unwrap() > 0 || M.unwrap() == 0);
+
+  const auto required_blocks = host::div_ceil(rows, kRowsPerBlock);
+  const int64_t sm_count = host::runtime::get_sm_count(device.unwrap().device_id);
+  const auto grid = static_cast<int32_t>(std::min(required_blocks, sm_count * 8));
   LaunchKernel(grid, kThreads, device.unwrap())(  //
       gather_dequant_pair_kernel,
       static_cast<const uint8_t*>(packed_k.data_ptr()),
@@ -379,36 +397,48 @@ inline void full_page_dequant(
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
 
-  TensorMatcher({P, kPageSize, kPackedHeadDim})
+  TensorMatcher({P, kPageSize, kPackedHeadDim})  //
       .with_strides({PS, kPackedHeadDim, 1})
       .with_dtype<uint8_t>()
-      .with_device<kDLCUDA>(device)
+      .with_device(device)
+      .ensure_alignment(8)
       .verify(packed);
-  TensorMatcher({P, kPageSize, kScaleGroups})
+  TensorMatcher({P, kPageSize, kScaleGroups})  //
       .with_strides({SS, kScaleGroups, 1})
-      .with_dtype<uint8_t>()
-      .with_device<kDLCUDA>(device)
+      .with_dtype<fp8_e4m3_t>()
+      .with_device(device)
       .verify(scale);
-  TensorMatcher({1}).with_dtype<float>().with_device<kDLCUDA>(device).verify(global_scale);
-  TensorMatcher({B, M}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(page_table);
-  TensorMatcher({B}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(seq_lens);
-  TensorMatcher({P, kPageSize, kHeadDim}).with_dtype<uint8_t>().with_device<kDLCUDA>(device).verify(output);
+  TensorMatcher({1})  //
+      .with_dtype<float>()
+      .with_device(device)
+      .verify(global_scale);
+  TensorMatcher({B, M})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(page_table);
+  TensorMatcher({B})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(seq_lens);
+  TensorMatcher({P, kPageSize, kHeadDim})  //
+      .with_dtype<fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(output);
 
-  const int64_t batch = B.unwrap();
-  CHECK_HOST(batch > 0 && batch <= kMaxFullPageBatch)
-      << "full_page_dequant supports 1 to " << kMaxFullPageBatch << " requests, got " << batch;
-  const int64_t rows = batch * M.unwrap() * kPageSize;
-  CHECK_HOST(rows > 0);
-  const int64_t required_blocks = host::div_ceil(rows, int64_t{kRowsPerBlock});
-  int32_t sm_count = 0;
-  CHECK_CUDA(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device.unwrap().device_id));
-  const std::size_t row_offset_bytes = static_cast<std::size_t>(batch + 1) * sizeof(int64_t);
+  const auto batch = B.unwrap();
+  CHECK_HOST(batch > 0 && batch <= kMaxFullPageBatch) << batch;
+  const auto rows = batch * M.unwrap() * kPageSize;
+  CHECK_HOST(rows > 0) << batch << ' ' << M.unwrap();
+  CHECK_HOST(P.unwrap() > 0);
+
+  const auto required_blocks = host::div_ceil(rows, kRowsPerBlock);
+  const int64_t sm_count = host::runtime::get_sm_count(device.unwrap().device_id);
+  const auto row_offset_bytes = static_cast<std::size_t>(batch + 1) * sizeof(int64_t);
   // One wave: the row offsets take shared memory, which can cut the blocks that fit on an SM.
-  int32_t blocks_per_sm = 0;
-  CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &blocks_per_sm, full_page_dequant_kernel, kThreads, row_offset_bytes));
-  const int32_t grid =
-      static_cast<int32_t>(std::min(required_blocks, static_cast<int64_t>(sm_count) * std::max(blocks_per_sm, 1)));
+  const auto blocks_per_sm = host::runtime::get_blocks_per_sm(full_page_dequant_kernel, kThreads, row_offset_bytes);
+  CHECK_HOST(blocks_per_sm > 0) << row_offset_bytes;
+  const auto grid = static_cast<int32_t>(std::min(required_blocks, sm_count * blocks_per_sm));
   LaunchKernel(grid, kThreads, device.unwrap(), row_offset_bytes)(  //
       full_page_dequant_kernel,
       static_cast<const uint8_t*>(packed.data_ptr()),

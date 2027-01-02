@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels import spec
+from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import (
     cache_once,
@@ -17,7 +19,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.kernels.spec import KernelBackend
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -27,21 +29,23 @@ _MAX_THREADS = 1024
 
 
 def _num_threads(hidden_size: int) -> int:
-    blocks = hidden_size // _BLOCK
-    if hidden_size % _BLOCK or blocks % 32:
-        raise RuntimeError(
-            f"muse_spark norm_fp4_quant: hidden_size={hidden_size} must be a multiple of 512"
+    if hidden_size <= 0 or hidden_size % (_BLOCK * 32) != 0:
+        raise ValueError(
+            f"muse_spark norm_fp4_quant: hidden_size={hidden_size} must be a positive multiple of 512"
         )
+    blocks = hidden_size // _BLOCK
     for threads in (256, 512, _MAX_THREADS, 128, 64, 32):
         if blocks % threads == 0:
             return threads
-    raise RuntimeError(
+    raise ValueError(
         f"muse_spark norm_fp4_quant: unsupported hidden_size={hidden_size}"
     )
 
 
 @cache_once
 def _jit_module(hidden_size: int, num_threads: int) -> Module:
+    if not current_arch().is_sm_at_least(10):
+        raise RuntimeError("muse_spark_rmsnorm_nvfp4_quant requires CUDA SM100+")
     args = make_cpp_args(hidden_size, num_threads, is_arch_support_pdl())
     return load_jit(
         "muse_spark_norm_fp4_quant",
@@ -82,12 +86,10 @@ def _fused_norm_fp4_quant_jit(
     row-major), ``per_token_scale`` is ``[M]`` fp32. Entries not requested are
     ``None``. ``weight`` is the already-resolved effective norm weight.
     """
-    assert x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()
-    assert quantize or want_normed
+    if not (quantize or want_normed):
+        raise ValueError("at least one of quantize or want_normed must be True")
     m, hidden_size = x.shape
-    if weight is not None:
-        assert weight.dtype == torch.bfloat16 and weight.shape == (hidden_size,)
-        weight = weight.contiguous()
+    module = _jit_module(hidden_size, _num_threads(hidden_size))
 
     fp4 = sf = pts = normed = None
     if quantize:
@@ -96,17 +98,14 @@ def _fused_norm_fp4_quant_jit(
         pts = torch.empty(m, dtype=torch.float32, device=x.device)
     if want_normed:
         normed = torch.empty_like(x)
-    if m == 0:
-        return fp4, sf, pts, normed
 
-    module = _jit_module(hidden_size, _num_threads(hidden_size))
     if quantize and want_normed:
         fn = module.run_quant_normed
     elif quantize:
         fn = module.run_quant
     else:
         fn = module.run_normed
-    fn(x, weight, normed, fp4, sf, pts, None, float(eps), float(global_scale_inv))
+    fn(x, weight, normed, fp4, sf, pts, None, eps, global_scale_inv)
     return fp4, sf, pts, normed
 
 
@@ -158,7 +157,7 @@ class _FusedNormFP4Quant(BaseFusedOp):
     op = "layernorm.muse_spark_rmsnorm_nvfp4_quant"
     priority = (KernelBackend.JIT,)
     capabilities = {
-        KernelBackend.JIT: {CapabilityRequirement.CUDA},
+        KernelBackend.JIT: spec.CUDA_SM100_PLUS,
     }
 
     def backend_eligible(
@@ -200,7 +199,8 @@ class _FusedNormFP4Quant(BaseFusedOp):
         where it uses ``rcp.approx``, so a value on a rounding boundary can land
         one fp8/fp4 code apart.
         """
-        assert quantize or want_normed
+        if not (quantize or want_normed):
+            raise ValueError("at least one of quantize or want_normed must be True")
         xf = x.float()
         normed = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
         if weight is not None:
@@ -272,18 +272,11 @@ def fused_norm_fp4_quant_static(
     ``fp4`` is ``[M, K/2]`` uint8 and ``sf`` is ``[M, K/16]`` uint8 (e4m3 bits,
     row-major).
     """
-    assert x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()
-    assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
     m, hidden_size = x.shape
-    if weight is not None:
-        assert weight.dtype == torch.bfloat16 and weight.shape == (hidden_size,)
-        weight = weight.contiguous()
+    module = _jit_module(hidden_size, _num_threads(hidden_size))
     fp4 = torch.empty(m, hidden_size // 2, dtype=torch.uint8, device=x.device)
     sf = torch.empty(m, hidden_size // _BLOCK, dtype=torch.uint8, device=x.device)
-    if m == 0:
-        return fp4, sf
-    module = _jit_module(hidden_size, _num_threads(hidden_size))
     module.run_quant_static(
-        x, weight, None, fp4, sf, None, global_scale.reshape(1), float(eps), 0.0
+        x, weight, None, fp4, sf, None, global_scale.view(1), eps, 0.0
     )
     return fp4, sf

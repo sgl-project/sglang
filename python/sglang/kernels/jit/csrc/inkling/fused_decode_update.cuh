@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused decode causal_conv1d, cache shift-update, and optional track copy.
 //
 // Decode: each token t is its own sequence (bos=t). Per token:
@@ -13,7 +15,7 @@
 // as bf16x2; conv accumulates in fp32 (matches the fp32 reference), update is a
 // bit-exact bf16 move. Requires bf16 + even D + channel-contiguous cache/x/y.
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
@@ -47,7 +49,7 @@ struct DecodeUpdateParams {
 constexpr uint32_t kDecThreads = 256;
 constexpr int kPadSlot = -1;
 
-template <int W, bool USE_SILU, bool USE_RESIDUAL, bool DO_TRACK, typename DType>
+template <int W, bool USE_SILU, bool USE_RESIDUAL, bool DO_TRACK>
 __global__ void fused_decode_update_kernel(const __grid_constant__ DecodeUpdateParams p) {
   constexpr int W1 = W - 1;  // number of cached history taps / conv-state rows
   const int t = blockIdx.y;
@@ -128,7 +130,7 @@ __global__ void fused_decode_update_kernel(const __grid_constant__ DecodeUpdateP
   }
 }
 
-template <int W, bool USE_SILU, bool USE_RESIDUAL, bool DO_TRACK, typename DType>
+template <int W, bool USE_SILU, bool USE_RESIDUAL, bool DO_TRACK>
 struct FusedDecodeUpdateKernel {
   static void
   run(tvm::ffi::TensorView x,
@@ -149,15 +151,51 @@ struct FusedDecodeUpdateKernel {
     Wd.set_value(W);
     W1s.set_value(W - 1);
 
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(x);
-    TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
-    TensorMatcher({T}).with_dtype<int32_t>().with_device(dev).verify(cache_indices);
-    TensorMatcher({T}).with_device(dev).verify(cache_mask);
-    TensorMatcher({D, Wd}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(weight);
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(y);
-    RuntimeCheck(sizeof(DType) == 2, "fused_decode: bf16x2 kernel requires 16-bit dtype");
-    RuntimeCheck(D.unwrap() % 2 == 0, "fused_decode: D must be even for the bf16x2 kernel");
-    RuntimeCheck(cache.stride(2) == 1, "fused_decode: cache must be channel-contiguous");
+    TensorMatcher({T, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(x);
+    TensorMatcher({-1, W1s, D})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(cache);
+    TensorMatcher({T})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(cache_indices);
+    TensorMatcher({T})  //
+        .with_dtype(DLDataType{kDLBool, 8, 1})
+        .with_device(dev)
+        .verify(cache_mask);
+    TensorMatcher({D, Wd})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .verify(weight);
+    TensorMatcher({T, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(y);
+    if constexpr (DO_TRACK) {
+      TensorMatcher({T})  //
+          .with_dtype(DLDataType{kDLBool, 8, 1})
+          .with_device(dev)
+          .verify(track_mask);
+      TensorMatcher({T})  //
+          .with_strides({-1})
+          .with_dtype<int64_t>()
+          .with_device(dev)
+          .verify(track_indices);
+    }
+
+    const auto d_val = D.unwrap();
+    CHECK_HOST(d_val % 2 == 0) << d_val;
 
     const auto params = DecodeUpdateParams{
         .x = x.data_ptr(),
@@ -174,13 +212,13 @@ struct FusedDecodeUpdateKernel {
         .weight_stride_d = weight.stride(0),
         .y_stride_t = y.stride(0),
         .track_idx_stride = DO_TRACK ? track_indices.stride(0) : 0,
-        .D = static_cast<uint32_t>(D.unwrap()),
+        .D = static_cast<uint32_t>(d_val),
     };
 
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(d_pairs, kDecThreads), static_cast<uint32_t>(T.unwrap())};
     const dim3 block{kDecThreads};
-    constexpr auto kernel = fused_decode_update_kernel<W, USE_SILU, USE_RESIDUAL, DO_TRACK, DType>;
+    constexpr auto kernel = fused_decode_update_kernel<W, USE_SILU, USE_RESIDUAL, DO_TRACK>;
     LaunchKernel(grid, block, dev.unwrap())(kernel, params);
   }
 };

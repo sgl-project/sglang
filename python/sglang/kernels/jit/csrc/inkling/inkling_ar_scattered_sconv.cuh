@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused {all-reduce + scattered short-conv} for Inkling (--enable-scattered-sconv
 // with SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV): the v3/v3b two-shot multimem
 // all-reduce (inkling_all_reduce.cuh) with its slice partition changed from the
@@ -38,6 +40,7 @@
 // those bf16 values and rounds once at the broadcast store, matching the
 // unfused {RS -> causal_conv1d -> AG} chain bit-for-bit. bf16-only.
 
+#include <sgl_kernel/once.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -47,14 +50,12 @@
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include "inkling_ar_barrier.cuh"
-#include <bit>
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <mutex>
+#include <tuple>
 #include <type_traits>
-#include <unordered_map>
 
 namespace sglang {
 
@@ -476,27 +477,16 @@ __launch_bounds__(1024, 1) void inkling_ar_scattered_sconv_kernel(const __grid_c
 }
 
 // Occupancy cap (same rationale as inkling_all_reduce.cuh: the grid barrier
-// requires all blocks co-resident).
+// requires all blocks co-resident). Cached per (kernel, block_size, device).
 template <typename Kernel>
 uint32_t ss_max_resident_blocks(Kernel kernel, uint32_t block_size, DLDevice device) {
-  using namespace host;
-  static std::mutex mu;
-  static std::unordered_map<uint64_t, uint32_t> cache;
-  const uint64_t key = (std::bit_cast<uint64_t>(reinterpret_cast<void*>(kernel)) << 12) ^
-                       (static_cast<uint64_t>(block_size) << 8) ^ static_cast<uint64_t>(device.device_id);
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    if (auto it = cache.find(key); it != cache.end()) return it->second;
-  }
-  int sm_count = 0;
-  cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device.device_id);
-  RuntimeCheck(sm_count > 0, "failed to query multiProcessorCount");
-  const uint32_t bps = runtime::get_blocks_per_sm(kernel, block_size);
-  RuntimeCheck(bps > 0, "kernel has zero occupancy at block_size ", block_size);
-  const uint32_t result = static_cast<uint32_t>(sm_count) * bps;
-  std::lock_guard<std::mutex> lk(mu);
-  cache.emplace(key, result);
-  return result;
+  const auto key = std::tuple{reinterpret_cast<const void*>(kernel), block_size, device.device_id};
+  return host::init_once(key, [&] {
+    const auto sm_count = host::runtime::get_sm_count(device.device_id);
+    const auto bps = host::runtime::get_blocks_per_sm(kernel, block_size);
+    CHECK_HOST(bps > 0) << block_size;
+    return sm_count * bps;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -736,83 +726,176 @@ __launch_bounds__(1024, 1) void inkling_ar_stream_sconv_kernel(const __grid_cons
 
 template <typename DType, uint32_t kNumGPU, int W, bool USE_SILU, bool USE_RESIDUAL>
 struct ArScatteredSconvKernel {
+  static_assert(kNumGPU >= 1 && kNumGPU <= 32, "kNumGPU must be in [1, 32]");
+  static_assert(W >= 2, "conv kernel width W must be >= 2");
+
   static void
-  run(tvm::ffi::TensorView in_buffer,      // this rank's [T, H] view of the input symm region
-      tvm::ffi::TensorView x_scratch,      // LOCAL [T, Hc] bf16
-      tvm::ffi::TensorView cache,          // [slots, W-1, Hc] bf16
-      tvm::ffi::TensorView safe_idx,       // int64 [B]
-      tvm::ffi::TensorView cache_mask,     // bool [B]
-      tvm::ffi::TensorView ci,             // int32 [B] raw slots (PAD == -1)
-      tvm::ffi::TensorView has_init,       // bool [B]
-      tvm::ffi::TensorView cu,             // int64 [B+1]
-      tvm::ffi::TensorView si,             // int32 [T]
-      tvm::ffi::TensorView weight,         // bf16 [Hc, W]
-      tvm::ffi::TensorView track_rows,     // int64 [B, W-1] (numel 0 -> no track-by-rows)
-      tvm::ffi::TensorView track_mask,     // bool [B] (numel 0 -> no tracking at all)
-      tvm::ffi::TensorView track_dst,      // int64 [B] (possibly strided)
-      tvm::ffi::TensorView out_local,      // this rank's [T, H] view of OUT (norm reads)
-      tvm::ffi::TensorView norm_gamma,     // bf16 [H] (numel 0 -> no fused norm)
-      tvm::ffi::TensorView norm_residual,  // bf16 [T, H] in/out
-      tvm::ffi::TensorView norm_out,       // bf16 [T, H]
-      int64_t mc_in,
-      int64_t mc_out,
-      int64_t flag_ptrs_dev,
-      int64_t state_ptr,
-      int64_t rank,
-      int64_t nb_override,
-      int64_t bs_override,
+  run(tvm::ffi::TensorView in_buffer,   // this rank's [T, H] view of the input symm region
+      tvm::ffi::TensorView x_scratch,   // LOCAL [T, Hc] bf16
+      tvm::ffi::TensorView cache,       // [slots, W-1, Hc] (or [slots, W-1, H] when full_update) bf16
+      tvm::ffi::TensorView safe_idx,    // int64 [B]
+      tvm::ffi::TensorView cache_mask,  // bool [B]
+      tvm::ffi::TensorView ci,          // int32 [B] raw slots (PAD == -1)
+      tvm::ffi::TensorView has_init,    // bool [B]
+      tvm::ffi::TensorView cu,          // int64 [B+1]
+      tvm::ffi::TensorView si,          // int32 [>= T]
+      tvm::ffi::TensorView weight,      // bf16 [Hc, W]
+      tvm::ffi::TensorView track_rows,  // int64 [B, W-1] (numel 0 -> no track-by-rows)
+      tvm::ffi::TensorView track_mask,  // bool [B] (numel 0 -> no tracking at all)
+      tvm::ffi::TensorView track_dst,   // int64 [B] (possibly strided)
+      tvm::ffi::Optional<tvm::ffi::TensorView> out_local,      // this rank's [T, H] view of OUT (norm reads)
+      tvm::ffi::Optional<tvm::ffi::TensorView> norm_gamma,     // bf16 [H] (nullopt -> no fused norm)
+      tvm::ffi::Optional<tvm::ffi::TensorView> norm_residual,  // bf16 [T, H] in/out
+      tvm::ffi::Optional<tvm::ffi::TensorView> norm_out,       // bf16 [T, H]
+      uintptr_t mc_in,
+      uintptr_t mc_out,
+      uintptr_t flag_ptrs_dev,
+      uintptr_t state_ptr,
+      int32_t rank,
+      int32_t nb_override,
+      int32_t bs_override,
       bool per_block_barrier,
       bool track_from_cache,
-      double norm_eps,
+      float norm_eps,
       bool need_scratch,
       bool use_stream,
-      int64_t stream_walk,
+      int32_t stream_walk,
       bool full_update,
-      int64_t cache_col0) {
+      int32_t cache_col0) {
     using namespace host;
-    RuntimeCheck(in_buffer.ndim() == 2, "in must be [T, H]");
-    const uint32_t T = static_cast<uint32_t>(in_buffer.size(0));
-    const uint32_t H = static_cast<uint32_t>(in_buffer.size(1));
-    const uint32_t Hc = static_cast<uint32_t>(x_scratch.size(1));
-    RuntimeCheck(Hc * kNumGPU == H, "Hc * world must equal H");
-    RuntimeCheck(Hc % kSsVecElems == 0, "Hc must be a multiple of 8");
-    RuntimeCheck(x_scratch.size(0) == T, "x_scratch rows must equal T");
-    RuntimeCheck(weight.size(0) == Hc && weight.size(1) == W, "weight must be [Hc, W]");
-    RuntimeCheck(weight.stride(1) == 1 && weight.stride(0) == W, "weight must be contiguous [Hc, W] (smem stage)");
-    RuntimeCheck(Hc * W <= kSsMaxHcW, "Hc * W exceeds the smem weight stage");
+    auto T_sym = SymbolicSize{"T"};
+    auto H_sym = SymbolicSize{"H"};
+    auto Hc_sym = SymbolicSize{"Hc"};
+    auto B_sym = SymbolicSize{"B"};
+    auto dev = SymbolicDevice{};
+    dev.set_options<kDLGPU>();
+
+    TensorMatcher({T_sym, H_sym})  //
+        .with_dtype<DType>()
+        .with_device(dev)
+        .verify(in_buffer);
+    TensorMatcher({T_sym, Hc_sym})  //
+        .with_dtype<DType>()
+        .with_device(dev)
+        .ensure_alignment(16)
+        .verify(x_scratch);
+
+    const auto t_val = T_sym.unwrap();
+    const auto h_val = H_sym.unwrap();
+    const auto hc_val = Hc_sym.unwrap();
+    CHECK_HOST(hc_val > 0 && hc_val % kSsVecElems == 0) << hc_val;
+    CHECK_HOST(hc_val * kNumGPU == h_val) << hc_val << ' ' << h_val;
+    CHECK_HOST(hc_val * W <= kSsMaxHcW) << hc_val * W;
+
     if (full_update) {
       // Non-scattered mode: the replicated [slots, W-1, H] cache. Conv taps
       // read this rank's columns at cache_col0; phase 3 updates all H.
-      RuntimeCheck(cache.size(1) == W - 1 && cache.size(2) == H, "full-width cache must be [slots, W-1, H]");
-      RuntimeCheck(
-          cache_col0 % kSsVecElems == 0 && cache_col0 + Hc <= H,
-          "cache_col0 must be an aligned in-range column offset");
-      RuntimeCheck(!need_scratch, "verify (need_scratch) unsupported full-width");
+      TensorMatcher({-1, W - 1, H_sym})  //
+          .with_strides({-1, -1, 1})
+          .with_dtype<DType>()
+          .with_device(dev)
+          .ensure_alignment(16)
+          .verify(cache);
+      CHECK_HOST(cache_col0 >= 0 && cache_col0 % kSsVecElems == 0 && cache_col0 + hc_val <= h_val)
+          << cache_col0 << ' ' << hc_val << ' ' << h_val;
+      CHECK_HOST(!need_scratch);
     } else {
-      RuntimeCheck(cache.size(1) == W - 1 && cache.size(2) == Hc, "cache must be [slots, W-1, Hc]");
-      RuntimeCheck(cache_col0 == 0, "cache_col0 is full-width-mode only");
+      TensorMatcher({-1, W - 1, Hc_sym})  //
+          .with_strides({-1, -1, 1})
+          .with_dtype<DType>()
+          .with_device(dev)
+          .ensure_alignment(16)
+          .verify(cache);
+      CHECK_HOST(cache_col0 == 0) << cache_col0;
     }
-    RuntimeCheck(cache.stride(2) == 1, "cache must be channel-contiguous");
-    RuntimeCheck(si.size(0) >= T, "si must cover T tokens");
-    RuntimeCheck(mc_in % 16 == 0 && mc_out % 16 == 0, "multicast ptrs must be 16B aligned");
-    RuntimeCheck(flag_ptrs_dev != 0 && state_ptr != 0, "barrier resources are null");
-    RuntimeCheck(rank >= 0 && rank < kNumGPU, "rank out of range");
-    if (T == 0) return;
+
+    TensorMatcher({B_sym})  //
+        .with_dtype<int64_t>()
+        .with_device(dev)
+        .verify(safe_idx);
+    TensorMatcher({B_sym})  //
+        .with_dtype(DLDataType{kDLBool, 8, 1})
+        .with_device(dev)
+        .verify(cache_mask)
+        .verify(has_init);
+    TensorMatcher({B_sym})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(ci);
+    const auto b_val = B_sym.unwrap();
+    TensorMatcher({b_val + 1})  //
+        .with_dtype<int64_t>()
+        .with_device(dev)
+        .verify(cu);
+    TensorMatcher({-1})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(si);
+    CHECK_HOST(si.size(0) >= t_val) << si.size(0) << ' ' << t_val;
+    if constexpr (W == 4) {
+      TensorMatcher({Hc_sym, W})  //
+          .with_dtype<DType>()
+          .with_device(dev)
+          .ensure_alignment(8)
+          .verify(weight);
+    } else {
+      TensorMatcher({Hc_sym, W})  //
+          .with_dtype<DType>()
+          .with_device(dev)
+          .verify(weight);
+    }
 
     // Track: mask numel > 0 turns tracking on; rows are required only for the
     // extend (gather) mode. Decode passes empty rows + track_from_cache.
-    const bool do_track = track_mask.numel() > 0;
-    if (do_track && !track_from_cache) {
-      RuntimeCheck(track_rows.numel() > 0, "extend track needs gather rows");
+    const auto do_track = track_mask.numel() > 0;
+    if (do_track) {
+      TensorMatcher({B_sym})  //
+          .with_dtype(DLDataType{kDLBool, 8, 1})
+          .with_device(dev)
+          .verify(track_mask);
+      TensorMatcher({B_sym})  //
+          .with_strides({-1})
+          .with_dtype<int64_t>()
+          .with_device(dev)
+          .verify(track_dst);
+      if (!track_from_cache) {
+        TensorMatcher({B_sym, W - 1})  //
+            .with_dtype<int64_t>()
+            .with_device(dev)
+            .verify(track_rows);
+      }
     }
-    const bool do_norm = norm_gamma.numel() > 0;
+
+    const auto do_norm = norm_gamma.has_value();
     if (do_norm) {
-      RuntimeCheck(norm_gamma.numel() == H, "norm_gamma must be [H]");
-      RuntimeCheck(
-          norm_residual.numel() == static_cast<int64_t>(T) * H && norm_out.numel() == static_cast<int64_t>(T) * H,
-          "norm residual/out must be [T, H]");
-      RuntimeCheck(out_local.numel() == static_cast<int64_t>(T) * H, "out_local must be [T, H]");
+      CHECK_HOST(out_local.has_value() && norm_residual.has_value() && norm_out.has_value());
+      TensorMatcher({H_sym})  //
+          .with_dtype<DType>()
+          .with_device(dev)
+          .ensure_alignment(16)
+          .verify(norm_gamma.value());
+      TensorMatcher({T_sym, H_sym})  //
+          .with_dtype<DType>()
+          .with_device(dev)
+          .ensure_alignment(16)
+          .verify(out_local.value())
+          .verify(norm_residual.value())
+          .verify(norm_out.value());
     }
+
+    CHECK_HOST(mc_in != 0 && mc_in % 16 == 0) << mc_in;
+    CHECK_HOST(mc_out != 0 && mc_out % 16 == 0) << mc_out;
+    CHECK_HOST(flag_ptrs_dev != 0 && flag_ptrs_dev % alignof(void*) == 0) << flag_ptrs_dev;
+    CHECK_HOST(state_ptr != 0 && state_ptr % alignof(uint32_t) == 0) << state_ptr;
+    CHECK_HOST(rank >= 0 && rank < static_cast<int32_t>(kNumGPU)) << rank;
+    CHECK_HOST(nb_override >= 0) << nb_override;
+    CHECK_HOST(bs_override == 0 || (bs_override >= 32 && bs_override <= 1024 && bs_override % 32 == 0)) << bs_override;
+    CHECK_HOST(stream_walk >= 0) << stream_walk;
+
+    if (t_val == 0) return;
+    CHECK_HOST(b_val > 0);
+    CHECK_HOST(cache.size(0) >= 1);
+
     const auto params = ArScatteredSconvParams{
         .mc_in = reinterpret_cast<const void*>(mc_in),
         .mc_out = reinterpret_cast<void*>(mc_out),
@@ -828,21 +911,21 @@ struct ArScatteredSconvKernel {
         .track_rows = do_track && !track_from_cache ? track_rows.data_ptr() : nullptr,
         .track_mask = do_track ? track_mask.data_ptr() : nullptr,
         .track_dst = do_track ? track_dst.data_ptr() : nullptr,
-        .out_local = do_norm ? out_local.data_ptr() : nullptr,
-        .norm_gamma = do_norm ? norm_gamma.data_ptr() : nullptr,
-        .norm_residual = do_norm ? norm_residual.data_ptr() : nullptr,
-        .norm_out = do_norm ? norm_out.data_ptr() : nullptr,
+        .out_local = do_norm ? out_local.value().data_ptr() : nullptr,
+        .norm_gamma = do_norm ? norm_gamma.value().data_ptr() : nullptr,
+        .norm_residual = do_norm ? norm_residual.value().data_ptr() : nullptr,
+        .norm_out = do_norm ? norm_out.value().data_ptr() : nullptr,
         .flag_ptrs = reinterpret_cast<void* const*>(flag_ptrs_dev),
         .state = reinterpret_cast<uint32_t*>(state_ptr),
         .cache_stride_slot = cache.stride(0),
         .cache_stride_w = cache.stride(1),
         .track_dst_stride = do_track ? track_dst.stride(0) : 0,
-        .norm_eps = static_cast<float>(norm_eps),
+        .norm_eps = norm_eps,
         .rank = static_cast<uint32_t>(rank),
-        .T = T,
-        .H = H,
-        .Hc = Hc,
-        .B = static_cast<uint32_t>(safe_idx.size(0)),
+        .T = static_cast<uint32_t>(t_val),
+        .H = static_cast<uint32_t>(h_val),
+        .Hc = static_cast<uint32_t>(hc_val),
+        .B = static_cast<uint32_t>(b_val),
         .chunk_rows = 1,
         .cvec_chunks = 1,
         .track_from_cache = track_from_cache ? 1u : 0u,
@@ -852,9 +935,9 @@ struct ArScatteredSconvKernel {
         .full_update = full_update ? 1u : 0u,
     };
 
-    const auto device = in_buffer.device();
-    const uint32_t block_size = bs_override > 0 ? static_cast<uint32_t>(bs_override) : 256u;
-    const uint32_t cvecs = Hc / kSsVecElems;
+    const auto device = dev.unwrap();
+    const auto block_size = bs_override > 0 ? static_cast<uint32_t>(bs_override) : 256u;
+    const auto cvecs = params.Hc / kSsVecElems;
     const auto launch = [&](auto kernel) {
       uint32_t cap = ss_max_resident_blocks(kernel, block_size, device);
       if (per_block_barrier) cap = min(cap, inkling_ar::kMaxBarrierBlocks);
@@ -867,24 +950,24 @@ struct ArScatteredSconvKernel {
       // reduce/broadcast phases globally aligned).
       const uint32_t min_rows = 16u * (W - 1);  // halo overhead <= ~6%
       uint32_t chunk_rows;
-      if (T <= 2u * min_rows * max(1u, cap / cvecs)) {
-        chunk_rows = T;  // zero-halo mode: parallelism from cvec splits
+      if (params.T <= 2u * min_rows * max(1u, cap / cvecs)) {
+        chunk_rows = params.T;  // zero-halo mode: parallelism from cvec splits
       } else {
-        chunk_rows = max(min_rows, host::div_ceil(T, 3u * cap));
+        chunk_rows = max(min_rows, host::div_ceil(params.T, 3u * cap));
       }
-      const uint32_t token_chunks = host::div_ceil(T, chunk_rows);
+      const uint32_t token_chunks = host::div_ceil(params.T, chunk_rows);
       const uint32_t cvec_chunks =
           max(1u,
               min(cvecs,
                   max(cap / max(1u, token_chunks),
-                      host::div_ceil(cvecs * min(chunk_rows, T) * 2u, block_size * max(1u, token_chunks)))));
+                      host::div_ceil(cvecs * min(chunk_rows, params.T) * 2u, block_size * max(1u, token_chunks)))));
       // Smem-tile mode for the chunked path: cap the per-chunk cvec range so
       // (chunk_rows + W-1) rows fit the 48 KB tile; zero-halo (small T) keeps
       // the global-scratch path (its traffic is negligible there).
       uint32_t cvec_chunks2 = cvec_chunks;
       // Tile mode only where the scratch traffic dominates (the forced
       // finer cvec split makes waves ragged at mid T; see T=4096 spot).
-      bool use_tile = chunk_rows < T && T >= 8192;
+      bool use_tile = chunk_rows < params.T && params.T >= 8192;
       if (use_tile) {
         const uint32_t max_cvec8 = kSsTileElems / (chunk_rows + W - 1);
         const uint32_t max_cv = max_cvec8 / kSsVecElems;
@@ -900,8 +983,7 @@ struct ArScatteredSconvKernel {
       pp.use_tile = use_tile ? 1u : 0u;
       pp.need_scratch = need_scratch ? 1u : 0u;
       const uint32_t num_blocks = min(cap, token_chunks * cvec_chunks2);
-      const auto stream = LaunchKernel::resolve_device(device);
-      LaunchKernel(num_blocks, block_size, stream)(kernel, pp);
+      LaunchKernel(num_blocks, block_size, device)(kernel, pp);
     };
     if (use_stream) {
       // Streaming rolling-window path: one walk of L tokens per thread down a
@@ -911,16 +993,15 @@ struct ArScatteredSconvKernel {
         if (per_block_barrier) cap = min(cap, inkling_ar::kMaxBarrierBlocks);
         if (nb_override > 0) cap = min(static_cast<uint32_t>(nb_override), cap);
         const uint32_t threads = cap * block_size;
-        uint32_t L =
-            stream_walk > 0 ? static_cast<uint32_t>(stream_walk) : max(48u, host::div_ceil(T * cvecs, threads));
-        const uint32_t walks = host::div_ceil(T, L) * cvecs;
+        const uint32_t L =
+            stream_walk > 0 ? static_cast<uint32_t>(stream_walk) : max(48u, host::div_ceil(params.T * cvecs, threads));
+        const uint32_t walks = host::div_ceil(params.T, L) * cvecs;
         const uint32_t nblk = min(cap, host::div_ceil(walks, block_size));
         auto pp = params;
         pp.chunk_rows = L;
         pp.use_tile = 0;
         pp.need_scratch = need_scratch ? 1u : 0u;
-        const auto stream = LaunchKernel::resolve_device(device);
-        LaunchKernel(nblk, block_size, stream)(kernel, pp);
+        LaunchKernel(nblk, block_size, device)(kernel, pp);
       };
       if (per_block_barrier) {
         launch_stream(inkling_ar_stream_sconv_kernel<DType, kNumGPU, W, USE_SILU, USE_RESIDUAL, true>);
@@ -1161,12 +1242,10 @@ __global__ __launch_bounds__(1024, 1) void inkling_ar_col_decode_kernel(const __
 template <typename DType, uint32_t kNumGPU, int W, bool USE_SILU, bool USE_RESIDUAL>
 struct ColDecodeKernel {
   template <int VPT>
-  static void launch(const ColDecodeParams& params, uint32_t t_num, uint32_t vecs, DLDevice dev) {
+  static void launch(const ColDecodeParams& params, uint32_t t_num, uint32_t block, DLDevice dev) {
     using namespace host;
-    const uint32_t block = min(1024u, host::div_ceil(host::div_ceil(vecs, VPT), 32u) * 32u);
     constexpr auto kernel = inkling_ar_col_decode_kernel<DType, kNumGPU, W, USE_SILU, USE_RESIDUAL, VPT>;
-    const auto stream = LaunchKernel::resolve_device(dev);
-    LaunchKernel(dim3{t_num}, dim3{block}, stream)(kernel, params);
+    LaunchKernel(dim3{t_num}, dim3{block}, dev)(kernel, params);
   }
 
   static void
@@ -1176,34 +1255,106 @@ struct ColDecodeKernel {
       tvm::ffi::TensorView residual_out,
       tvm::ffi::TensorView hs_out,
       tvm::ffi::TensorView norm_weight,
-      double eps,
+      float eps,
       tvm::ffi::TensorView cache,          // [pool, W-1, Hc] shard
       tvm::ffi::TensorView cache_indices,  // int32 [T]
       tvm::ffi::TensorView cache_mask,     // bool [T]
       tvm::ffi::TensorView weight,         // bf16 [Hc, W] shard
       tvm::ffi::TensorView track_mask,     // bool [T] (numel 0 -> off)
-      tvm::ffi::TensorView track_dst,      // int64 [T]
-      int64_t mc_in,
-      int64_t mc_out,
-      int64_t flag_ptrs_dev,
-      int64_t state_ptr,
-      int64_t rank,
-      int64_t vecs_per_thread) {
+      tvm::ffi::TensorView track_dst,      // int64 [T] (possibly strided)
+      uintptr_t mc_in,
+      uintptr_t mc_out,
+      uintptr_t flag_ptrs_dev,
+      uintptr_t state_ptr,
+      int32_t rank,
+      int32_t vecs_per_thread) {
     using namespace host;
-    const uint32_t T = static_cast<uint32_t>(in_buffer.size(0));
-    const uint32_t H = static_cast<uint32_t>(in_buffer.size(1));
-    const uint32_t Hc = static_cast<uint32_t>(cache.size(2));
-    const uint32_t vecs = H / kSsVecElems;
-    RuntimeCheck(Hc * kNumGPU == H, "Hc * world must equal H");
-    RuntimeCheck(T >= 1 && T <= inkling_ar::kMaxBarrierBlocks, "T must fit one barrier slot per token");
-    RuntimeCheck(
-        weight.size(0) == Hc && weight.size(1) == W && weight.stride(1) == 1 && weight.stride(0) == W,
-        "weight must be contiguous [Hc, W]");
-    RuntimeCheck(cache.stride(2) == 1, "cache must be channel-contiguous");
-    RuntimeCheck(norm_weight.numel() == H, "norm_weight must be [H]");
-    RuntimeCheck(mc_in % 16 == 0 && mc_out % 16 == 0, "mc ptrs must be 16B aligned");
-    RuntimeCheck(flag_ptrs_dev != 0 && state_ptr != 0, "null barrier resources");
-    const bool do_track = track_mask.numel() > 0;
+    auto T_sym = SymbolicSize{"T"};
+    auto H_sym = SymbolicSize{"H"};
+    auto Hc_sym = SymbolicSize{"Hc"};
+    auto dev = SymbolicDevice{};
+    dev.set_options<kDLGPU>();
+
+    TensorMatcher({T_sym, H_sym})  //
+        .with_dtype<DType>()
+        .with_device(dev)
+        .verify(in_buffer);
+    TensorMatcher({T_sym, H_sym})  //
+        .with_dtype<DType>()
+        .with_device(dev)
+        .ensure_alignment(16)
+        .verify(out_local)
+        .verify(residual_in)
+        .verify(residual_out)
+        .verify(hs_out);
+    TensorMatcher({H_sym})  //
+        .with_dtype<DType>()
+        .with_device(dev)
+        .verify(norm_weight);
+    TensorMatcher({-1, W - 1, Hc_sym})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<DType>()
+        .with_device(dev)
+        .ensure_alignment(16)
+        .verify(cache);
+    TensorMatcher({T_sym})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(cache_indices);
+    TensorMatcher({T_sym})  //
+        .with_dtype(DLDataType{kDLBool, 8, 1})
+        .with_device(dev)
+        .verify(cache_mask);
+    if constexpr (W == 4) {
+      TensorMatcher({Hc_sym, W})  //
+          .with_dtype<DType>()
+          .with_device(dev)
+          .ensure_alignment(8)
+          .verify(weight);
+    } else {
+      TensorMatcher({Hc_sym, W})  //
+          .with_dtype<DType>()
+          .with_device(dev)
+          .verify(weight);
+    }
+
+    const auto do_track = track_mask.numel() > 0;
+    if (do_track) {
+      TensorMatcher({T_sym})  //
+          .with_dtype(DLDataType{kDLBool, 8, 1})
+          .with_device(dev)
+          .verify(track_mask);
+      TensorMatcher({T_sym})  //
+          .with_strides({-1})
+          .with_dtype<int64_t>()
+          .with_device(dev)
+          .verify(track_dst);
+    }
+
+    const auto t_val = T_sym.unwrap();
+    const auto h_val = H_sym.unwrap();
+    const auto hc_val = Hc_sym.unwrap();
+    CHECK_HOST(hc_val > 0 && hc_val % kSsVecElems == 0) << hc_val;
+    CHECK_HOST(hc_val * kNumGPU == h_val) << hc_val << ' ' << h_val;
+    CHECK_HOST(t_val >= 1 && t_val <= inkling_ar::kMaxBarrierBlocks) << t_val;
+    CHECK_HOST(cache.size(0) >= 1);
+    CHECK_HOST(mc_in != 0 && mc_in % 16 == 0) << mc_in;
+    CHECK_HOST(mc_out != 0 && mc_out % 16 == 0) << mc_out;
+    CHECK_HOST(flag_ptrs_dev != 0 && flag_ptrs_dev % alignof(void*) == 0) << flag_ptrs_dev;
+    CHECK_HOST(state_ptr != 0 && state_ptr % alignof(uint32_t) == 0) << state_ptr;
+    CHECK_HOST(rank >= 0 && rank < static_cast<int32_t>(kNumGPU)) << rank;
+    CHECK_HOST(vecs_per_thread >= 0) << vecs_per_thread;
+    const auto vpt = vecs_per_thread > 0 ? vecs_per_thread : 1;
+    CHECK_HOST(vpt == 1 || vpt == 2 || vpt == 3 || vpt == 4) << vpt;
+
+    const auto vecs = h_val / kSsVecElems;
+    const auto ovecs = hc_val / kSsVecElems;
+    const auto req_threads = host::div_ceil(vecs, vpt);
+    CHECK_HOST(req_threads <= 1024) << vecs << ' ' << vpt;
+    const auto block = static_cast<uint32_t>(host::div_ceil(req_threads, 32) * 32);
+    // Own-shard lanes use one vec per thread: block must cover Hc/8.
+    CHECK_HOST(block >= ovecs) << block << ' ' << ovecs;
+
     const auto params = ColDecodeParams{
         .mc_in = reinterpret_cast<const void*>(mc_in),
         .mc_out = reinterpret_cast<void*>(mc_out),
@@ -1220,36 +1371,31 @@ struct ColDecodeKernel {
         .residual_out = residual_out.data_ptr(),
         .hs_out = hs_out.data_ptr(),
         .norm_weight = norm_weight.data_ptr(),
-        .eps = static_cast<float>(eps),
+        .eps = eps,
         .cache_stride_slot = cache.stride(0),
         .cache_stride_w = cache.stride(1),
         .track_dst_stride = do_track ? track_dst.stride(0) : 0,
         .rank = static_cast<uint32_t>(rank),
-        .T = T,
-        .H = H,
-        .Hc = Hc,
+        .T = static_cast<uint32_t>(t_val),
+        .H = static_cast<uint32_t>(h_val),
+        .Hc = static_cast<uint32_t>(hc_val),
     };
-    const int vpt = vecs_per_thread > 0 ? static_cast<int>(vecs_per_thread) : 1;
-    const auto dev = in_buffer.device();
-    // Own-shard lanes use one vec per thread: block must cover Hc/8.
-    RuntimeCheck(
-        host::div_ceil(vecs, static_cast<uint32_t>(vpt)) >= Hc / kSsVecElems,
-        "block too small for the own-shard lanes");
+    const auto device = dev.unwrap();
     switch (vpt) {
       case 1:
-        launch<1>(params, T, vecs, dev);
+        launch<1>(params, params.T, block, device);
         break;
       case 2:
-        launch<2>(params, T, vecs, dev);
+        launch<2>(params, params.T, block, device);
         break;
       case 3:
-        launch<3>(params, T, vecs, dev);
+        launch<3>(params, params.T, block, device);
         break;
       case 4:
-        launch<4>(params, T, vecs, dev);
+        launch<4>(params, params.T, block, device);
         break;
       default:
-        RuntimeCheck(false, "unsupported vecs_per_thread (1/2/3/4)");
+        SGL_PANIC << vpt;
     }
   }
 };

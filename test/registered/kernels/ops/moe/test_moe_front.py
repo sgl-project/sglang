@@ -3,9 +3,9 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.moe.moe_front import NUM_EXPERTS, TOPK, fused_front
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
-from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -17,10 +17,8 @@ _HIDDEN_SIZE = 7168
 class TestMoeFront(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA is not available")
-        if get_device_sm() < 100:
-            raise unittest.SkipTest("Kimi K3 compute kernels require SM100a+")
+        if not current_arch().is_sm_at_least(8):
+            raise unittest.SkipTest("Kimi K3 MoE front kernel requires CUDA SM80+")
 
     def test_moe_front(self):
         torch.manual_seed(4)

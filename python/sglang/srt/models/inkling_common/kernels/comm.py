@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -138,6 +139,8 @@ def _get_inkling_ar_resources(comm) -> _InklingArResources | None:
         return None
     dev = comm.buffer.device
     hdl = torch_symm_mem.rendezvous(comm.buffer, key)  # idempotent (done at init)
+    if hdl.multicast_ptr == 0:
+        return None
     flags = torch_symm_mem.empty(jit.flags_numel(world), device=dev, dtype=torch.uint32)
     flags.zero_()
     hflags = torch_symm_mem.rendezvous(flags, key)
@@ -251,7 +254,7 @@ def ar_sconv_norm_fusable(
     (kernels/ops/communication/inkling_ar_fused.py). Must be
     evaluated identically by the producing layer (MoE ``reduce=False``) and the
     consuming layer/tail -- it is a pure function of per-forward state."""
-    if not is_cuda():
+    if not current_arch().is_sm_at_least(9):
         return False
     if not envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
         return False
@@ -693,7 +696,7 @@ def scattered_ar_sconv_fusable(
     per-forward
     state -- the producing layer (reduce=False) and the consuming site must
     evaluate it identically."""
-    if not is_cuda():
+    if not current_arch().is_sm_at_least(9):
         return False
     if not (
         get_exec().comm.enable_scattered_sconv
@@ -818,7 +821,7 @@ def ar_scattered_sconv_fused(
     if is_verify:
         # Verify must NOT update the working cache: PAD every row so the
         # in-kernel phase-3 update skips (windows are saved separately below).
-        kernel_ci = torch.full_like(cache_indices, -1)
+        kernel_ci = torch.full_like(kernel_ci, -1)
 
     # Decode prefix-cache track: snapshot the post-update window in-kernel
     # (the unfused fused_causal_conv1d_update_decode semantics). The capture
@@ -1027,7 +1030,7 @@ def fullwidth_ar_sconv_fusable(
     it identically. Mutually exclusive with ``ar_sconv_norm_fusable`` by mode
     (extend vs decode/verify) and with ``scattered_ar_sconv_fusable`` by the
     scattered flag."""
-    if not is_cuda():
+    if not current_arch().is_sm_at_least(9):
         return False
     if not (
         not get_exec().comm.enable_scattered_sconv

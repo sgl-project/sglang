@@ -3,12 +3,9 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.ops.moe.gate_topk import fpval_to_key, key_to_indx
-from sglang.srt.utils import is_hip
-
-PDL = is_arch_support_pdl()
-_is_hip = is_hip()
 
 ROUTE_MAX_ROWS = 512
 ROUTE_MAX_IDS = 4096
@@ -151,7 +148,7 @@ def route_topk(partials, bias, topk, route_scale=None, global_scale=None):
             triton.next_power_of_2(n),
             fuse_renorm,
             enable_fp_fusion=False,
-            **({"USE_PDL": True, "launch_pdl": True} if PDL else {}),
+            **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     if fuse_renorm:
         return logits, ids, weights
@@ -264,6 +261,8 @@ def _metadata(
 
 @cache_once
 def _route_module():
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling2_route requires CUDA SM90+")
     return load_jit(
         "inkling2_route",
         cuda_files=["inkling2/route.cuh"],
@@ -277,11 +276,22 @@ def route_metadata(ids, weights, start, num_local, num_experts, block_size_m=128
     (counts, offsets, block_offsets, schedule) for experts [start, start + num_local),
     plus dst2src, the inverse of src2dst, and the globally sorted expert ids."""
     n = ids.numel()
-    if n > ROUTE_MAX_IDS or start + num_local > num_experts:
+    if (
+        n > ROUTE_MAX_IDS
+        or weights.numel() != n
+        or start < 0
+        or num_local <= 0
+        or start + num_local > num_experts
+        or block_size_m <= 0
+    ):
         raise ValueError(
             f"route_metadata sorts at most {ROUTE_MAX_IDS} ids of local experts"
         )
     ids, weights = ids.to(torch.int32), weights.to(torch.float32)
+    if ids.ndim != 1:
+        ids = ids.view(-1)
+    if weights.ndim != 1:
+        weights = weights.view(-1)
     device = ids.device
     max_blocks = triton.cdiv(n, block_size_m) + num_local - 1
     sorted_ids = torch.empty(n, device=device, dtype=torch.int32)
@@ -292,7 +302,12 @@ def route_metadata(ids, weights, start, num_local, num_experts, block_size_m=128
     offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
     block_offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
     schedule = torch.empty(max_blocks, device=device, dtype=torch.int32)
-    if n > ROUTE_CUDA_MIN_IDS and not _is_hip:
+    if (
+        n > ROUTE_CUDA_MIN_IDS
+        and num_local < 1024
+        and num_experts < 1023
+        and current_arch().is_sm_at_least(9)
+    ):
         _route_module().route_metadata(
             ids,
             weights,
@@ -309,8 +324,11 @@ def route_metadata(ids, weights, start, num_local, num_experts, block_size_m=128
             block_size_m,
         )
     else:
+        if not ids.is_contiguous() or not weights.is_contiguous():
+            raise ValueError("route_metadata requires contiguous ids and weights")
         block_n = max(triton.next_power_of_2(n), 16)
         block_e = triton.next_power_of_2(num_local + 1)
+        is_hip = current_arch().hip is not None
         _route_metadata[(1,)](
             ids,
             weights,
@@ -333,8 +351,8 @@ def route_metadata(ids, weights, start, num_local, num_experts, block_size_m=128
             block_n.bit_length(),
             block_e.bit_length(),
             # ROCm workgroups hold at most 16 wavefronts.
-            num_warps=min(16 if _is_hip else 32, max(4, block_n // 128)),
-            **({"USE_PDL": True, "launch_pdl": True} if PDL else {}),
+            num_warps=min(16 if is_hip else 32, max(4, block_n // 128)),
+            **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     return (
         src2dst,

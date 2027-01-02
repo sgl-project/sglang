@@ -9,17 +9,16 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
-#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/barrier.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -476,6 +475,10 @@ __global__ __cluster_dims__(6, 1, 1) __launch_bounds__(512) void hy4_ihc_cluster
 
 template <bool kUsePDL>
 struct Hy4IhcExact3072 {
+  static constexpr int64_t kHC = 4;
+  static constexpr int64_t kHidden = 3072;
+  static constexpr int64_t kPartStride = 16;
+
   template <bool kHasOut, bool kOutNorm>
   static int64_t max_active_clusters() {
     cudaLaunchConfig_t cfg = {};
@@ -516,10 +519,76 @@ struct Hy4IhcExact3072 {
       float hc_eps,
       float rms_eps,
       float mag) {
+    static_assert(kHasOut || !kOutNorm, "kOutNorm requires kHasOut");
     using namespace host;
-    const uint32_t T = static_cast<uint32_t>(res.size(0));
-    if (T == 0) return;
-    LaunchKernel(dim3(6, T), 512, res.device())
+    auto T = SymbolicSize{"num_tokens"};
+    auto dev = SymbolicDevice{};
+    dev.set_options<kDLGPU>();
+
+    TensorMatcher({T, kHC, kHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(8)
+        .verify(res);
+    TensorMatcher({2 * kHC, kHC * kHidden})  //
+        .with_dtype<fp32_t>()
+        .with_device(dev)
+        .ensure_alignment(16)
+        .verify(fn);
+    TensorMatcher({2})  //
+        .with_dtype<fp32_t>()
+        .with_device(dev)
+        .verify(sc);
+    TensorMatcher({2 * kHC})  //
+        .with_dtype<fp32_t>()
+        .with_device(dev)
+        .verify(bs);
+    TensorMatcher({kHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(16)
+        .verify(rms_w);
+    TensorMatcher({T, kHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(16)
+        .verify(y);
+    TensorMatcher({T, kHC})  //
+        .with_dtype<fp32_t>()
+        .with_device(dev)
+        .verify(next_post);
+
+    CHECK_HOST(out.has_value() == kHasOut && post.has_value() == kHasOut && new_res.has_value() == kHasOut);
+    CHECK_HOST(out_w.has_value() == kOutNorm);
+
+    if constexpr (kHasOut) {
+      TensorMatcher({T, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(dev)
+          .ensure_alignment(kOutNorm ? 16 : 8)
+          .verify(out.value());
+      TensorMatcher({T, kHC})  //
+          .with_dtype<fp32_t>()
+          .with_device(dev)
+          .verify(post.value());
+      TensorMatcher({T, kHC, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(dev)
+          .ensure_alignment(8)
+          .verify(new_res.value());
+    }
+    if constexpr (kOutNorm) {
+      TensorMatcher({kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(dev)
+          .ensure_alignment(8)
+          .verify(out_w.value());
+    }
+
+    const auto num_tokens = T.unwrap();
+    if (num_tokens == 0) return;
+
+    LaunchKernel(dim3(6, static_cast<uint32_t>(num_tokens)), 512, dev.unwrap())
         .config({.use_pdl = kUsePDL, .cluster_dim = dim3(6, 1, 1)})(
             hy4_ihc_cluster6_3072_kernel<kHasOut, kOutNorm, kUsePDL>,
             kHasOut ? static_cast<const bf16_t*>(out.value().data_ptr()) : nullptr,
@@ -553,12 +622,27 @@ struct Hy4IhcExact3072 {
       float hc_eps,
       float reps) {
     using namespace host;
-    const uint32_t N = static_cast<uint32_t>(x.size(0));
-    if (N == 0) return;
-    const int64_t nsplit = part.size(1);
-    CHECK_HOST(part.size(2) == 16) << "expected part_stride == 16, got " << part.size(2);
+    auto N = SymbolicSize{"num_tokens"};
+    auto NSplit = SymbolicSize{"nsplit"};
+    auto dev = SymbolicDevice{};
+    dev.set_options<kDLGPU>();
+
+    TensorMatcher({N, kHC, kHidden}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(x);
+    TensorMatcher({N, NSplit, kPartStride}).with_dtype<fp32_t>().with_device(dev).verify(part);
+    TensorMatcher({2}).with_dtype<fp32_t>().with_device(dev).verify(sc);
+    TensorMatcher({2 * kHC}).with_dtype<fp32_t>().with_device(dev).verify(bs);
+    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(w);
+    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(y);
+    TensorMatcher({N, kHC}).with_dtype<fp32_t>().with_device(dev).verify(post);
+
+    const auto nsplit = NSplit.unwrap();
+    CHECK_HOST(nsplit == 12 || nsplit == 48 || nsplit == 96) << nsplit;
+
+    const auto num_tokens = N.unwrap();
+    if (num_tokens == 0) return;
+
     auto launch = [&](auto kernel) {
-      LaunchKernel(N, 256, x.device())
+      LaunchKernel(static_cast<uint32_t>(num_tokens), 256, dev.unwrap())
           .enable_pdl(kUsePDL)(
               kernel,
               static_cast<const bf16_t*>(x.data_ptr()),
@@ -574,13 +658,11 @@ struct Hy4IhcExact3072 {
               reps);
     };
     if (nsplit == 12) {
-      launch(hy4_ihc_stage2_3072_kernel<12, 16, kUsePDL>);
+      launch(hy4_ihc_stage2_3072_kernel<12, kPartStride, kUsePDL>);
     } else if (nsplit == 48) {
-      launch(hy4_ihc_stage2_3072_kernel<48, 16, kUsePDL>);
-    } else if (nsplit == 96) {
-      launch(hy4_ihc_stage2_3072_kernel<96, 16, kUsePDL>);
+      launch(hy4_ihc_stage2_3072_kernel<48, kPartStride, kUsePDL>);
     } else {
-      Panic("Unsupported hy4_ihc_stage2_3072 nsplit=", nsplit);
+      launch(hy4_ihc_stage2_3072_kernel<96, kPartStride, kUsePDL>);
     }
   }
 };

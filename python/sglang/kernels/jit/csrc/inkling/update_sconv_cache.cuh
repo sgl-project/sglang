@@ -1,3 +1,5 @@
+#pragma once
+
 // Update the convolution cache from an extend/prefill token stream.
 //
 // For each sequence b with slot ci = cache_indices[b] and query range
@@ -13,7 +15,7 @@
 // so the in-place writes never clobber a not-yet-read shift source. 2 channels/thread
 // are packed as bf16x2 (32-bit) to halve the moves. Requires bf16 + even D.
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
 
@@ -40,7 +42,7 @@ struct UpdateSconvParams {
 constexpr uint32_t kUpdThreads = 256;  // threads/block, each owns a channel pair
 constexpr int kPadSlot = -1;
 
-template <int W1, typename DType>
+template <int W1>
 __global__ void update_sconv_cache_kernel(const __grid_constant__ UpdateSconvParams p) {
   const int b = blockIdx.y;
   const int ci = static_cast<const int32_t*>(p.cache_indices)[b];
@@ -86,7 +88,7 @@ __global__ void update_sconv_cache_kernel(const __grid_constant__ UpdateSconvPar
   }
 }
 
-template <int W1, typename DType>
+template <int W1>
 struct UpdateSconvCacheKernel {
   static void
   run(tvm::ffi::TensorView x,
@@ -103,17 +105,36 @@ struct UpdateSconvCacheKernel {
     dev.set_options<kDLGPU>();
     W1s.set_value(W1);
 
-    // x channel-contiguous (may be a non-contiguous row view); cache contiguous
-    // [slots, W1, D]. cache_indices/qsl int32, has_state torch-bool (shape/device only).
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(x);
-    TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
-    TensorMatcher({B}).with_dtype<int32_t>().with_device(dev).verify(cache_indices);
-    TensorMatcher({B}).with_device(dev).verify(has_state);
-    TensorMatcher({-1}).with_dtype<int32_t>().with_device(dev).verify(qsl);
-    RuntimeCheck(qsl.size(0) == B.unwrap() + 1, "qsl must have length B+1");
-    RuntimeCheck(sizeof(DType) == 2, "update_sconv_cache: bf16x2 kernel requires 16-bit dtype");
-    RuntimeCheck(D.unwrap() % 2 == 0, "update_sconv_cache: D must be even for the bf16x2 kernel");
-    RuntimeCheck(cache.stride(2) == 1, "update_sconv_cache: cache must be channel-contiguous");
+    // x and cache are read/written as bf16x2 (4B-aligned, channel-contiguous).
+    TensorMatcher({T, D})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(x);
+    TensorMatcher({-1, W1s, D})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(dev)
+        .ensure_alignment(4)
+        .verify(cache);
+    TensorMatcher({B})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(cache_indices);
+    TensorMatcher({B})  //
+        .with_dtype(DLDataType{kDLBool, 8, 1})
+        .with_device(dev)
+        .verify(has_state);
+    TensorMatcher({-1})  //
+        .with_dtype<int32_t>()
+        .with_device(dev)
+        .verify(qsl);
+
+    const auto d_val = D.unwrap();
+    const auto b_val = B.unwrap();
+    CHECK_HOST(qsl.size(0) == b_val + 1) << qsl.size(0) << ' ' << b_val;
+    CHECK_HOST(d_val % 2 == 0) << d_val;
 
     const auto params = UpdateSconvParams{
         .x = x.data_ptr(),
@@ -124,13 +145,13 @@ struct UpdateSconvCacheKernel {
         .x_stride_t = x.stride(0),
         .cache_stride_slot = cache.stride(0),
         .cache_stride_w = cache.stride(1),
-        .D = static_cast<uint32_t>(D.unwrap()),
+        .D = static_cast<uint32_t>(d_val),
     };
 
     const uint32_t d_pairs = params.D / 2;
-    const dim3 grid{div_ceil(d_pairs, kUpdThreads), static_cast<uint32_t>(B.unwrap())};
+    const dim3 grid{div_ceil(d_pairs, kUpdThreads), static_cast<uint32_t>(b_val)};
     const dim3 block{kUpdThreads};
-    constexpr auto kernel = update_sconv_cache_kernel<W1, DType>;
+    constexpr auto kernel = update_sconv_cache_kernel<W1>;
     LaunchKernel(grid, block, dev.unwrap())(kernel, params);
   }
 };

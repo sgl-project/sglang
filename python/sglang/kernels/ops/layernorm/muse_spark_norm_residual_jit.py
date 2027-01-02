@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 # num_threads * 8 (static_assert in the .cuh).
 _VEC = 8
 _THREAD_CHOICES = (1024, 512, 256, 128)
+_MIN_HIDDEN_MULTIPLE = _THREAD_CHOICES[-1] * _VEC
 _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # Measured on B300 / hidden_size 8192: below this the launch is latency bound and
 # up-front weight loads win; above it they cost occupancy. 256 threads beat 1024
@@ -39,14 +40,20 @@ _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
 
 
+def is_hidden_size_supported(hidden_size: int) -> bool:
+    """Whether ``hidden_size`` has a valid single-CTA launch config."""
+    return hidden_size > 0 and hidden_size % _MIN_HIDDEN_MULTIPLE == 0
+
+
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     small = num_tokens < _SMALL_M
-    for threads in _SMALL_M_THREAD_CHOICES if small else _THREAD_CHOICES[1:]:
-        if hidden_size % (threads * _VEC) == 0:
-            return threads, small
+    if hidden_size > 0:
+        for threads in _SMALL_M_THREAD_CHOICES if small else _THREAD_CHOICES[1:]:
+            if hidden_size % (threads * _VEC) == 0:
+                return threads, small
     raise RuntimeError(
-        f"muse_spark norm_residual: hidden_size={hidden_size} must be a multiple of "
-        f"{_THREAD_CHOICES[-1] * _VEC}"
+        f"muse_spark norm_residual: hidden_size={hidden_size} must be a positive "
+        f"multiple of {_MIN_HIDDEN_MULTIPLE}"
     )
 
 
@@ -116,18 +123,6 @@ def _cluster_launch_config(
     return num_threads, num_tokens < _SMALL_M
 
 
-def _hopper_tuned(device: torch.device) -> bool:
-    """Muse Spark Hopper launch tuning (same condition as glue.hopper_kernels_enabled);
-    SGLANG_MUSE_SPARK_HOPPER_KERNELS=0 keeps the stock configs."""
-    from sglang.srt.environ import envs
-
-    return (
-        torch.version.hip is None
-        and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
-        and torch.cuda.get_device_capability(device) == (9, 0)
-    )
-
-
 @cache_once
 def _jit_module(
     hidden_size: int,
@@ -175,6 +170,7 @@ def fused_norm_residual(
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
     stream_ready: bool = False,
+    hopper_tuned: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -187,11 +183,8 @@ def fused_norm_residual(
     ``stream_ready``: when True under PDL, ``stream`` is loaded before
     ``PDLWaitPrimary``; valid only when ``stream``'s producer is >=2 kernels back
     (past a wait-then-trigger kernel writing only ``branch``).
+    ``hopper_tuned``: enables the SM90 launch schedule when running on Hopper.
     """
-    assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
-    assert branch.dim() == 2 and stream.shape == branch.shape
-    assert branch.is_contiguous() and stream.is_contiguous()
-
     m, hidden_size = branch.shape
 
     if output is None:
@@ -206,8 +199,7 @@ def fused_norm_residual(
     if m == 0:
         return output, new_stream_out, router_out
 
-    auto_cluster = cluster_size is None
-    if auto_cluster:
+    if cluster_size is None:
         supports_clusters = current_arch().is_sm_at_least(10)
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
@@ -215,15 +207,10 @@ def fused_norm_residual(
             else 1
         )
 
-    assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
-    hopper = _hopper_tuned(branch.device)
+    hopper = hopper_tuned and current_arch().is_sm(9, 0)
     # SM90: the prefetching kernel fits one CTA per SM, past the SM count it takes two waves.
-    if (
-        prefetch_weights
-        and hopper
-        and m > torch.cuda.get_device_properties(branch.device).multi_processor_count
-    ):
+    if prefetch_weights and hopper and m > current_arch().num_sms:
         num_threads, prefetch_weights = _launch_config(hidden_size, _SMALL_M)
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
@@ -253,9 +240,9 @@ def fused_norm_residual(
         pre_weight,
         alpha,
         beta,
-        float(post_eps),
-        float(pre_eps),
-        bool(pre_norm_bf16),
-        bool(stream_ready),
+        post_eps,
+        pre_eps,
+        pre_norm_bf16,
+        stream_ready,
     )
     return output, new_stream_out, router_out

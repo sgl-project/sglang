@@ -6,12 +6,14 @@
 // the pack is a 16-store epilogue.
 //
 // Both halves are the existing kernels verbatim: route_radix_block is the
-// standalone route_radix body (same TU, same flags — no fast-math, which the
+// standalone route_radix body (same TU, same flags -- no fast-math, which the
 // routing bit-exactness contract requires and the quant math tolerates: its
 // only transcendentals are explicit intrinsics and exact bit manipulation),
 // and QuantTrait::run is the per_token_group_quant math. Specialized like
 // route_radix itself: 896 experts, top-16, and a 3584-wide bf16 activation row
 // (112 ue8m0 groups of 32 = 224 lanes, exactly the routing block width).
+
+#pragma once
 
 #include "../gemm/per_token_group_quant.cuh"
 #include "route_radix.cuh"
@@ -24,7 +26,7 @@ struct RouteQuantFusedParams {
 };
 
 // One quant CTA covers one token row: thread pairs (2g, 2g+1) hold group g
-// with lanes (0, 1) — the same subwarp layout the flat quant kernel derives
+// with lanes (0, 1) -- the same subwarp layout the flat quant kernel derives
 // from global_tid, so the group reduction and stores are bit-identical.
 template <typename TX>
 using RouteQuantTraitT = QuantTrait<
@@ -72,12 +74,11 @@ struct RouteQuantFusedKernel {
       const tvm::ffi::TensorView x,
       const tvm::ffi::TensorView out_q,
       const tvm::ffi::TensorView out_s,
-      int64_t topk,
-      double routed_scaling_factor,
+      int32_t topk,
+      float routed_scaling_factor,
       bool renormalize,
       bool apply_scale) {
     using namespace host;
-    using Trait = RouteQuantTrait;
 
     auto M_ = SymbolicSize{"num_tokens"};
     auto N_ = SymbolicSize{"num_experts"};
@@ -114,17 +115,23 @@ struct RouteQuantFusedKernel {
         .with_device(device)
         .verify(out_packed);
 
-    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == kTopK_)
-        << "route_quant_fused is specialized for N=896, K=16";
+    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == static_cast<int32_t>(kTopK_))
+        << N_.unwrap() << ' ' << K_.unwrap() << ' ' << topk;
 
     // Quant half: shape/stride/alignment checks + byte-stride munging shared
-    // with the standalone flat kernel.
+    // with the standalone flat kernel. QuantTrait writes out_q via 16B stores.
     auto x_dtype = SymbolicDType{};
     TensorMatcher({M_, kQuantHidden_})  //
         .with_strides({-1, 1})
         .with_dtype<bf16_t, fp32_t>(x_dtype)
         .with_device(device)
         .verify(x);
+    TensorMatcher({M_, kQuantHidden_})  //
+        .with_strides({-1, 1})
+        .with_dtype<fp8_e4m3_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out_q);
     const auto quant_params =
         x_dtype.is_type<fp32_t>()
             ? build_quant_context<RouteQuantTraitT<fp32_t>, /*kMasked=*/false>(x, out_q, out_s).params
@@ -145,7 +152,7 @@ struct RouteQuantFusedKernel {
              static_cast<long long>(out_w.stride(0)),
              static_cast<long long>(out_i.stride(0)),
              static_cast<long long>(out_packed.stride(0)),
-             static_cast<float>(routed_scaling_factor),
+             routed_scaling_factor,
              renormalize ? 1 : 0,
              apply_scale ? 1 : 0,
              /*sorted=*/0},

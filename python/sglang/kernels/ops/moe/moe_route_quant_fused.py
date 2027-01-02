@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -43,6 +44,8 @@ _MAX_TOKENS = 64
 
 @cache_once
 def _jit_module() -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("moe_route_quant_fused requires CUDA SM80+")
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         "moe_route_quant_fused",
@@ -56,33 +59,20 @@ def _jit_module() -> Module:
     )
 
 
-@cache_once
-def available() -> bool:
-    import logging
-
-    try:
-        _jit_module()
-        return True
-    except Exception as e:  # pragma: no cover - toolchain dependent
-        logging.getLogger(__name__).warning(
-            f"Failed to load the JIT fused route+quant kernel: {e}"
-        )
-        return False
-
-
 def covered(
     scores: torch.Tensor, bias: torch.Tensor, topk: int, x: torch.Tensor
 ) -> bool:
-    """route_radix coverage plus the quant half: [M<=64, 3584] bf16 rows with
-    32B-aligned starts (base and stride).
+    """route_radix coverage plus the quant half: [M<=64, 3584] bf16/fp32 rows
+    with 32B-aligned starts (base and stride).
 
     Activations disagreeing with the scores on token count is a caller bug, not
     an unsupported layout (the only staging site splits both from one GEMM
-    output), so it is left to the launcher, which reports it as "scores and
-    activations must have the same token count".
+    output), so it is left to the launcher, which reports it as a shape
+    mismatch.
     """
     return (
         moe_route_radix.covered(scores, bias, topk)
+        and x.device == scores.device
         and x.dim() == 2
         and 0 < x.shape[0] <= _MAX_TOKENS
         and x.shape[1] == _HIDDEN
@@ -123,8 +113,8 @@ def route_quant_fused(
         out_q,
         out_s,
         topk,
-        float(routed_scaling_factor),
-        bool(renormalize),
-        bool(apply_scale),
+        routed_scaling_factor,
+        renormalize,
+        apply_scale,
     )
     return out_w, out_i, out_packed, out_q, out_s

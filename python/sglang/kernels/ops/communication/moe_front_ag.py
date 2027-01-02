@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -35,13 +36,14 @@ _NARROW_BLOCK, _WIDE_BLOCK = 128, 512
 
 @cache_once
 def _jit_module(n_local: int, world_size: int, block: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("moe_front_all_gather requires CUDA SM90+")
     args = make_cpp_args(n_local, world_size, block, is_arch_support_pdl())
     return load_jit(
         "kimi_k3_moe_front_ag",
         *args,
         cuda_files=["kimi_k3/comm/moe_front_ag.cuh"],
         cuda_wrappers=[("run", f"K3FrontAllGather<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 

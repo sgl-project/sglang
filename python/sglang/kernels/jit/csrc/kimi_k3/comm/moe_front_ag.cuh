@@ -1,3 +1,5 @@
+#pragma once
+
 // fp32 all-gather of a [M, N / world] column block into [M, N] for the K3
 // TP-sharded MoE front, on all_reduce_1shot_push's push-workspace phase / Lamport
 // protocol.
@@ -98,19 +100,22 @@ struct K3FrontAllGather {
     auto S = SymbolicSize{"local_stride"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({M, kNLocal})
+    TensorMatcher({M, kNLocal})  //
         .with_strides({S, 1})
         .with_dtype<float>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(local);
-    TensorMatcher({M, N}).with_dtype<float>().with_device(device).verify(out);
+    TensorMatcher({M, N})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
-    CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * kNLocal * 4 <= push.slot_bytes)
-        << "this rank's block exceeds the push slot size " << push.slot_bytes;
-    CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
+    CHECK_HOST(push.world_size == kWorld) << push.world_size << ' ' << kWorld;
+    CHECK_HOST(int64_t(num_tokens) * kNLocal * 4 <= push.slot_bytes) << num_tokens << ' ' << push.slot_bytes;
+    CHECK_HOST(push.mc_workspace != nullptr);
 
     const auto params = k3_front_ag::Params{
         .ws_local = push.workspaces[push.rank],

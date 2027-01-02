@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -39,6 +40,8 @@ def max_num_ctas(num_tokens: int, tile_tokens: int) -> int:
 
 @cache_once
 def _jit_module() -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("kimi_k3_fused_routing requires CUDA SM80+")
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         "kimi_k3_fused_routing",
@@ -49,25 +52,12 @@ def _jit_module() -> Module:
     )
 
 
-@cache_once
-def available() -> bool:
-    import logging
-
-    try:
-        _jit_module()
-        return True
-    except Exception as e:  # pragma: no cover - toolchain dependent
-        logging.getLogger(__name__).warning(
-            f"Failed to load the JIT Kimi-K3 fused routing kernel: {e}"
-        )
-        return False
-
-
 def covered(
     scores: torch.Tensor, bias: torch.Tensor, topk: int, x: torch.Tensor
 ) -> bool:
     return (
         moe_route_radix.covered(scores, bias, topk)
+        and x.device == scores.device
         and x.dim() == 2
         and 0 < x.shape[0] <= _MAX_TOKENS
         and x.shape[1] == _KIMI_K3_HIDDEN_SIZE
@@ -138,12 +128,12 @@ def fused_routing(
         metadata.num_tokens_per_expert,
         num_token_non_padded,
         topk,
-        float(routed_scaling_factor),
-        bool(renormalize),
-        bool(apply_scale),
-        int(local_expert_offset),
-        int(num_local_experts),
-        int(tile_tokens),
+        routed_scaling_factor,
+        renormalize,
+        apply_scale,
+        local_expert_offset,
+        num_local_experts,
+        tile_tokens,
     )
     return FusedRouting(weights, ids, x_q, x_s, metadata)
 

@@ -57,14 +57,16 @@ def store_kv_index(
     head (the layer is a pure block selector).
     """
     has_v = idx_v is not None
+    if (idx_v_cache is not None) != has_v:
+        raise ValueError("idx_v and idx_v_cache must both be set or both be None")
     if not has_v:
-        # Pass idx_k as a dummy for the unused index-V slot; heads_per_token is
-        # set so the kernel never reaches the index-V branch.
+        # Pass idx_k as a dummy for the unused index-V slot; has_index_v=False
+        # keeps the kernel from reaching the index-V branch.
         idx_v = idx_k
         idx_v_cache = idx_k_cache
-    heads_per_token = 2 * num_kv_heads + 1 + (1 if has_v else 0)
 
-    module = _jit_module(head_bytes, k.dtype != k_cache.dtype)
+    cast_fp8 = k.dtype == torch.bfloat16 and k_cache.dtype == torch.float8_e4m3fn
+    module = _jit_module(head_bytes, cast_fp8)
     module.store_kv_index(
         k,
         v,
@@ -76,5 +78,5 @@ def store_kv_index(
         idx_v_cache,
         indices,
         num_kv_heads,
-        heads_per_token,
+        has_v,
     )

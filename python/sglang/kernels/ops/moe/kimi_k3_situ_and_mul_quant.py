@@ -56,6 +56,6 @@ def situ_and_mul_masked_post_quant(
         masked_m,
         topk,
         transposed,
-        float(beta),
-        float(linear_beta),
+        beta,
+        linear_beta,
     )

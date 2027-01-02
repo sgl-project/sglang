@@ -2,7 +2,10 @@
 // contract (RoutingKernel.cuh): local experts in id order, each padded to whole
 // tiles, padding rows of the token map set to -1.
 
+#pragma once
+
 #include "route_quant_fused.cuh"
+#include <algorithm>
 
 namespace sglang {
 
@@ -203,13 +206,13 @@ struct KimiK3FusedRoutingKernel {
       const tvm::ffi::TensorView total_num_padded_tokens,
       const tvm::ffi::TensorView num_tokens_per_expert,
       const tvm::ffi::Optional<tvm::ffi::TensorView> num_valid,
-      int64_t topk,
-      double routed_scaling_factor,
+      int32_t topk,
+      float routed_scaling_factor,
       bool renormalize,
       bool apply_scale,
-      int64_t local_expert_offset,
-      int64_t num_local_experts,
-      int64_t tile_tokens) {
+      int32_t local_expert_offset,
+      int32_t num_local_experts,
+      int32_t tile_tokens) {
     using namespace host;
 
     auto M_ = SymbolicSize{"num_tokens"};
@@ -235,37 +238,67 @@ struct KimiK3FusedRoutingKernel {
         .with_device(device)
         .ensure_alignment(kVecSize * sizeof(fp32_t))
         .verify(bias);
-    TensorMatcher({M_, K_}).with_dtype<fp32_t>().with_device(device).verify(out_w);
-    TensorMatcher({M_, K_}).with_dtype<int32_t>().with_device(device).verify(out_i);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(out_w);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(out_i);
     auto w_dtype = SymbolicDType{};
-    TensorMatcher({M_, K_}).with_dtype<bf16_t, fp32_t>(w_dtype).with_strides({K_, 1}).with_device(device).verify(
-        expert_weights);
-    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(expanded_idx_to_permuted_idx);
-    TensorMatcher({P_}).with_dtype<int32_t>().with_device(device).verify(permuted_idx_to_token_idx);
-    TensorMatcher({C_}).with_dtype<int32_t>().with_device(device).verify(cta_idx_xy_to_batch_idx);
-    TensorMatcher({C_}).with_dtype<int32_t>().with_device(device).verify(cta_idx_xy_to_mn_limit);
-    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_non_exiting_ctas);
-    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(total_num_padded_tokens);
-    TensorMatcher({N_}).with_dtype<int32_t>().with_device(device).verify(num_tokens_per_expert);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<bf16_t, fp32_t>(w_dtype)
+        .with_strides({K_, 1})
+        .with_device(device)
+        .verify(expert_weights);
+    TensorMatcher({-1})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(expanded_idx_to_permuted_idx);
+    TensorMatcher({P_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(permuted_idx_to_token_idx);
+    TensorMatcher({C_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(cta_idx_xy_to_batch_idx)
+        .verify(cta_idx_xy_to_mn_limit);
+    TensorMatcher({1})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(num_non_exiting_ctas)
+        .verify(total_num_padded_tokens);
+    TensorMatcher({N_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(num_tokens_per_expert);
 
-    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == kTopK_)
-        << "kimi_k3_fused_routing is specialized for N=896, K=16";
-    const auto M = static_cast<uint32_t>(M_.unwrap());
-    CHECK_HOST(M <= kKimiK3RoutingMaxTokens) << "kimi_k3_fused_routing: at most 256 rows, got " << M;
-    CHECK_HOST(expanded_idx_to_permuted_idx.size(0) == static_cast<int64_t>(M) * kTopK_)
-        << "kimi_k3_fused_routing: expanded_idx_to_permuted_idx must hold M * 16 entries";
+    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == static_cast<int32_t>(kTopK_))
+        << N_.unwrap() << ' ' << K_.unwrap() << ' ' << topk;
+    const auto M = M_.unwrap();
+    CHECK_HOST(M <= kKimiK3RoutingMaxTokens) << M;
+    const auto num_expanded = M * kTopK_;
+    CHECK_HOST(expanded_idx_to_permuted_idx.size(0) == num_expanded)
+        << expanded_idx_to_permuted_idx.size(0) << ' ' << num_expanded;
     CHECK_HOST(
         0 <= local_expert_offset && 0 < num_local_experts &&
-        local_expert_offset + num_local_experts <= static_cast<int64_t>(kNumExperts_))
-        << "kimi_k3_fused_routing: the local expert range must lie within the 896 experts";
-    CHECK_HOST(0 < tile_tokens && tile_tokens <= 256) << "kimi_k3_fused_routing: tile_tokens must be in [1, 256]";
+        int64_t{local_expert_offset} + num_local_experts <= kNumExperts_)
+        << local_expert_offset << ' ' << num_local_experts;
+    CHECK_HOST(0 < tile_tokens && tile_tokens <= 256) << tile_tokens;
+    const auto max_non_empty = std::min<int64_t>(num_local_experts, num_expanded);
+    const auto max_ctas = max_non_empty + (num_expanded - max_non_empty) / tile_tokens;
+    const auto max_padded_rows = max_ctas * tile_tokens;
+    CHECK_HOST(C_.unwrap() >= max_ctas) << C_.unwrap() << ' ' << max_ctas;
+    CHECK_HOST(P_.unwrap() >= max_padded_rows) << P_.unwrap() << ' ' << max_padded_rows;
 
     const int32_t* num_valid_ptr = nullptr;
     if (num_valid.has_value()) {
       // A 0-dim or [1] int32 tensor: callers pass either, so check numel rather than a shape.
       const auto& nv = num_valid.value();
-      CHECK_HOST(nv.numel() == 1 && nv.device().device_type == kDLCUDA && is_type<int32_t>(nv.dtype()))
-          << "kimi_k3_fused_routing: num_valid must be a CUDA int32 scalar";
+      CHECK_HOST(nv.numel() == 1 && is_type<int32_t>(nv.dtype()));
+      device.verify(nv.device());
       num_valid_ptr = static_cast<const int32_t*>(nv.data_ptr());
     }
 
@@ -275,6 +308,12 @@ struct KimiK3FusedRoutingKernel {
         .with_dtype<bf16_t, fp32_t>(x_dtype)
         .with_device(device)
         .verify(x);
+    TensorMatcher({M_, kQuantHidden_})  //
+        .with_strides({-1, 1})
+        .with_dtype<fp8_e4m3_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out_q);
     const auto quant_params =
         x_dtype.is_type<fp32_t>()
             ? build_quant_context<RouteQuantTraitT<fp32_t>, /*kMasked=*/false>(x, out_q, out_s).params
@@ -293,7 +332,7 @@ struct KimiK3FusedRoutingKernel {
              static_cast<long long>(out_w.stride(0)),
              static_cast<long long>(out_i.stride(0)),
              /*out_packed_stride=*/0,
-             static_cast<float>(routed_scaling_factor),
+             routed_scaling_factor,
              renormalize ? 1 : 0,
              apply_scale ? 1 : 0,
              /*sorted=*/0},
@@ -309,14 +348,14 @@ struct KimiK3FusedRoutingKernel {
              static_cast<int32_t*>(num_tokens_per_expert.data_ptr()),
              num_valid_ptr,
              static_cast<int32_t>(M),
-             static_cast<int32_t>(local_expert_offset),
-             static_cast<int32_t>(num_local_experts),
-             static_cast<int32_t>(tile_tokens),
+             local_expert_offset,
+             num_local_experts,
+             tile_tokens,
              w_dtype.is_type<fp32_t>() ? 1 : 0},
     };
 
-#define SGL_KIMI_K3_ROUTING_LAUNCH(TS, TX)                                \
-  LaunchKernel(2 * M, LargeRouterRadixTrait::kBlockSize, device.unwrap()) \
+#define SGL_KIMI_K3_ROUTING_LAUNCH(TS, TX)                                                       \
+  LaunchKernel(static_cast<uint32_t>(2 * M), LargeRouterRadixTrait::kBlockSize, device.unwrap()) \
       .enable_pdl(kUsePDL)(kimi_k3_fused_routing_kernel<kUsePDL, TS, TX>, params)
 
     if (score_dtype.is_type<fp32_t>()) {

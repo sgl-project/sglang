@@ -298,7 +298,13 @@ def _gathers_expert_projection(
     return (
         not sp_active
         and _gathers_projection(tp_size, hidden_states.device)
-        and gemm_ag_supported(comm, hidden_states, weight, pooler=True)
+        and gemm_ag_supported(
+            comm,
+            hidden_states,
+            weight,
+            pooler=True,
+            hopper_kernels=_hopper_kernels_enabled(),
+        )
     )
 
 
@@ -452,6 +458,7 @@ def _fused_norm_boundary(
         use_residual_gate=isinstance(
             residual_add, MuseSpark1xNormPreservingResidualConnection
         ),
+        hopper_tuned=_hopper_kernels_enabled(),
     )
 
 
@@ -1098,7 +1105,10 @@ class MuseSpark1xMoE(nn.Module):
                 return output
             comm = muse_workspace()
             if not getattr(get_forward(), "sp_active", False) and gemm_ag_supported(
-                comm, output, self.post_expert_proj.weight
+                comm,
+                output,
+                self.post_expert_proj.weight,
+                hopper_kernels=_hopper_kernels_enabled(),
             ):
                 # Returns this rank's [M, H / world] slice; the FFN boundary gathers it.
                 if self._defers_unpool_gather(comm, output.shape[0]):
@@ -1611,6 +1621,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     **self._fused_ffn_boundary.jit_kernel_kwargs(),
                     output=staged,
                     stream_ready=True,
+                    hopper_tuned=_hopper_kernels_enabled(),
                 )
                 return stream, next_attn_input
         next_attn_input, stream, _ = self._fused_ffn_boundary(
