@@ -136,6 +136,13 @@ class Memory(msgspec.Struct):
             help="The size of the host Mamba-state pool in gigabytes, on top of --hicache-size. By default the pool follows --hicache-ratio or takes a share of --hicache-size. Not supported with --enable-unified-memory.",
         ),
     ] = None
+    hicache_mamba_full_memory_ratio: A[
+        Optional[float],
+        "The ratio of host Mamba/linear-attention state memory to host full KV cache memory "
+        "(same mamba / full_kv convention as --mamba-full-memory-ratio). "
+        "Defaults to None (proportional to device pool sizes, or --mamba-full-memory-ratio under "
+        "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1). An explicit --hicache-mamba-size takes precedence.",
+    ] = None
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",

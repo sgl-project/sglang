@@ -13,7 +13,7 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_preflight,
-    sync_fixed_hicache_size,
+    sync_fixed_hicache_capacity,
     synchronized,
 )
 from sglang.srt.mem_cache.pool_host.common import (
@@ -255,13 +255,7 @@ class MambaPoolHost(HostKVCache):
         self.size_per_token = self.get_size_per_token()
 
         if host_size > 0:
-            # A PP stage that stores no state must not limit the others.
-            size = (
-                int(host_size * 1e9 // self.size_per_token)
-                if self.size_per_token > 0
-                else torch.iinfo(torch.int64).max
-            )
-            self.size = sync_fixed_hicache_size(size, host_size)
+            self.size = sync_fixed_hicache_capacity(host_size, self.size_per_token)
         else:
             self.size = int(device_capacity * host_to_device_ratio)
 

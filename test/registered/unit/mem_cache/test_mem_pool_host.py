@@ -564,7 +564,7 @@ class TestLazyHostPoolRelease(CustomTestCase):
 
         # With a fixed size, the stage takes the slot count of the other stages.
         with unittest.mock.patch(
-            "sglang.srt.mem_cache.pool_host.mamba.sync_fixed_hicache_size",
+            "sglang.srt.mem_cache.pool_host.base.sync_fixed_hicache_size",
             side_effect=lambda size, _: min(size, 100),
         ):
             host = MambaPoolHost(
