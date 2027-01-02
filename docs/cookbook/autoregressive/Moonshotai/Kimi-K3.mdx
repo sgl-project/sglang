@@ -202,7 +202,7 @@ Capacity levers, all in the Playground. Each trades precision or cache behavior 
   </tbody>
 </table>
 
-Speculation: DSPARK holds block size + 1 (= 8) intermediate states per request — the calculator folds this in — and an unset `--max-running-requests` resets to 48 under spec (the command panel reminds you; set it explicitly to raise).
+Speculation: DSPARK holds block size + 1 (= 8) intermediate states per request — the calculator folds this in — and an unset `--max-running-requests` defaults to between 48 and 128 under spec, depending on GPU memory and draft length (the command panel reminds you; set it explicitly to raise).
 
 **MoE runner.** Leave `--moe-runner-backend` unset on Blackwell: FlashInfer MXFP4 (W4A8, official trtllm-gen SiTU kernels) is selected; H100/H200 pin Marlin. The B200 Balanced and High-Throughput cells pin `flashinfer_mxfp4` explicitly because that is the shape they were brought up on.
 

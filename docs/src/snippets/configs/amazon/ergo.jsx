@@ -382,7 +382,7 @@ sgl-eval run gsm8k \\
         showWhen: (base) => base.hw !== "dgx-station",
         stripPrefixes: ["--max-running-requests"],
         options: [
-          { id: "auto", label: "Inherited (auto / 48 with DSpark)" },
+          { id: "auto", label: "Inherited (auto / 48–128 with DSpark)" },
           { id: "1", label: "1", flags: ["--max-running-requests 1"] },
           { id: "12", label: "12", flags: ["--max-running-requests 12"] },
           { id: "16", label: "16", flags: ["--max-running-requests 16"] },

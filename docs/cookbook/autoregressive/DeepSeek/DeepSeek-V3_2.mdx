@@ -458,7 +458,7 @@ sglang serve --model deepseek-ai/DeepSeek-V3.2-Exp --tp 8 \
 Find optimal values for your workload with [bench_speculative.py](https://github.com/sgl-project/sglang/blob/main/scripts/playground/bench_speculative.py). The minimum viable config is `--speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2`.
 
 <Note>
-`--max-running-requests` defaults to 48 for MTP. Increase it for larger batch sizes.
+`--max-running-requests` defaults to between 48 and 128 for MTP, depending on GPU memory and draft length. Increase it for larger batch sizes.
 </Note>
 
 <Tip>
