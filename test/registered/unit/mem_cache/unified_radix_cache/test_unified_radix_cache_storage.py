@@ -223,6 +223,42 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertTrue(torch.equal(loaded_v, expected_v))
         cons.sanity_check()
 
+    @requires_swa_only
+    @requires(lambda cfg: cfg.page_size == 16, "pin to one FULL + SWA configuration")
+    def test_storage_hit_reuses_only_agreed_releases(self):
+        """A hybrid hit must fit after one agreed release, leaving a local surplus queued."""
+        storage_dir = self._make_storage_dir()
+        seq = self._make_seq(1, 2)
+        self._l3_produce(storage_dir, seq)
+        cache, _, _ = self._l3_consumer(storage_dir)
+        cc = cache.cache_controller
+        pool = cc.mem_pool_host
+        page = self.cfg.page_size
+        held = pool.alloc(pool.available_size() - 3 * page)
+        cc.append_host_mem_release(pool.alloc(2 * page))
+
+        request = CacheRequestHandle("release-before-hit", 0)
+        cache.prefetch_from_storage(request, cache.root_node_handle(), array("q", seq))
+        deadline = time.monotonic() + 10
+        while cc.prefetch_hit_queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(cc.prefetch_hit_queue.empty())
+
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=1,
+            extra_release_counts=None,
+            log_metrics=True,
+        )
+        self.assertEqual(cc.host_mem_release_queue.qsize(), 1)
+        self.assertEqual(pool.available_size(), 0)
+        self._run_prefetch_to_completion(cache, request)
+        self.assertEqual(match_prefix(cache, seq).host_hit_length, len(seq))
+        pool.free(held)
+        cache.sanity_check()
+
     @requires_hicache
     @requires(
         lambda cfg: not cfg.has_mamba,
