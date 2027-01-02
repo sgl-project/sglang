@@ -69,11 +69,15 @@ from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
     SanaWMPipelineConfig,
     SanaWMRealtimeConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    ViduS3PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     FastWan2_2_TI2V_5B_Config,
     TurboWanT2V480PConfig,
     Wan2_2_I2V_A14B_Config,
     Wan2_2_T2V_A14B_Config,
+    Wan2_2_TI2V_5B_Config,
     WanI2V480PConfig,
     WanI2V720PConfig,
     WanT2V480PConfig,
@@ -2072,6 +2076,26 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["dit"])
         self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
+    def test_server_no_warmup_and_realtime_keep_high_memory_residency_fallback(self):
+        """Auto calibration refines the model's threshold placement without
+        lowering startup defaults for server warmup, no-warmup, or realtime."""
+        for warmup_mode in ("server", "off"):
+            with self.subTest(model="cosmos3", warmup_mode=warmup_mode):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(),
+                    memory_gb=140,
+                    kwargs={"performance_mode": "auto", "warmup_mode": warmup_mode},
+                )
+                self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
+        realtime_args = self._from_dict_with_pipeline_config(
+            SanaWMRealtimeConfig(),
+            memory_gb=140,
+            kwargs={"performance_mode": "auto", "warmup_mode": "server"},
+        )
+        self.assertEqual(realtime_args.residency_mode("transformer"), RESIDENT)
+
     def test_cosmos3_resident_threshold_follows_checkpoint_size(self):
         def threshold(**kwargs):
             deployment = Cosmos3Config(**kwargs).get_model_deployment_config()
@@ -2171,6 +2195,77 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         self.assertFalse(args.use_fsdp_inference)
         self.assertTrue(args.enable_cfg_parallel)
+
+    def test_orthogonal_fsdp_domain_defaults_and_validation(self):
+        # TP=2 x SP=2 and DP=2 x SP=2 each leave a 2-rank intra-replica non-TP domain.
+        for kwargs in (
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "dp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(valid=kwargs):
+                args = self._from_dict_with_pipeline_config(
+                    WanT2V480PConfig(), kwargs={"model_path": "/fake", **kwargs}
+                )
+                self.assertEqual(args.hsdp_shard_dim, 2)
+                self.assertFalse(args.dit_cpu_offload)
+
+        # HSDP split inside a 4-rank non-TP domain (TP=2 x SP=2 x CFG=2 on 8 GPUs).
+        hsdp = self._from_dict_with_pipeline_config(
+            WanT2V480PConfig(),
+            kwargs={
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "cfg_parallel_degree": 2,
+                "hsdp_replicate_dim": 2,
+                "use_fsdp_inference": True,
+            },
+        )
+        self.assertEqual(hsdp.hsdp_shard_dim, 2)
+
+        # Pure TP leaves no redundant same-(dp, pp, tp) ranks to FSDP-shard, and
+        # hsdp_shard_dim must never exceed sp_degree * cfg_parallel_degree.
+        for invalid in (
+            {
+                "num_gpus": 2,
+                "tp_size": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 2,
+                "dp_size": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 2,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 4,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self._from_dict_with_pipeline_config(
+                        WanT2V480PConfig(), kwargs={"model_path": "/fake", **invalid}
+                    )
 
     def test_cache_dit_allows_explicit_dit_layerwise_offload(self):
         with patch.dict(os.environ, {"SGLANG_CACHE_DIT_ENABLED": "true"}):
@@ -2472,21 +2567,142 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 unsized = self._zimage_turbo(
                     memory_gb=memory_gb, available_memory_gb=available_gb
                 )
-                self.assertEqual(self._residency(sized), self._residency(unsized))
+                # Sized tiny VAEs (<=15% of free VRAM) stay resident on consumer
+                # GPUs while DiT and encoder placement keeps the per-model policy.
+                self.assertEqual(sized.residency_mode("vae"), RESIDENT)
+                for name in ("transformer", "text_encoder", "image_encoder"):
+                    self.assertEqual(
+                        sized.residency_mode(name), unsized.residency_mode(name)
+                    )
                 self.assertNotEqual(sized.residency_mode("text_encoder"), RESIDENT)
 
-    def test_auto_tier_skips_batching_shared_memory_and_unsized_checkpoints(self):
+    def test_auto_tier_skips_batching_and_unsized_and_sizes_shared_memory(self):
         unsized = self._zimage_turbo()
         self.assertEqual(unsized.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
         batching = self._zimage_turbo(
             checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, batching_max_size=2
         )
         self.assertEqual(batching.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
-        with patch.object(
-            current_platform, "device_shares_host_memory", return_value=True
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
         ):
-            shared = self._zimage_turbo(checkpoint_sizes=self.ZIMAGE_TURBO_SIZES)
-        self.assertEqual(shared.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+            # 19.3 GiB Z-Image-Turbo needs 31.3 GiB on a shared pool (12 GiB floor).
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=64 * 1024**3,
+            ):
+                shared_fits = self._zimage_turbo(
+                    memory_gb=128,
+                    available_memory_gb=64,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=28 * 1024**3,
+            ):
+                shared_tight = self._zimage_turbo(
+                    memory_gb=32,
+                    available_memory_gb=28,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+        self.assertEqual(shared_fits.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+    _P2P_TOPOLOGY_TARGET = (
+        "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"
+    )
+
+    @staticmethod
+    def _gib_sizes(specs: dict[str, tuple[float, int]]) -> dict[str, tuple[int, int]]:
+        gib = 1024**3
+        return {
+            name: (int(gb * gib) // elem_bytes, int(gb * gib))
+            for name, (gb, elem_bytes) in specs.items()
+        }
+
+    def test_auto_encoder_folding_uses_per_encoder_eligibility(self):
+        """2560-wide Qwen3 stays replicated in auto on 2 P2P GPUs, while a cached
+        4096-wide UMT5 folds and a 1280-wide CLIP vision encoder stays replicated."""
+        with patch(self._P2P_TOPOLOGY_TARGET, return_value=True):
+            # 11.5 GiB DiT + 7.5 GiB Qwen3 + 0.3 GiB VAE = ~19.3 GiB -> 2x is ~38.6 GiB.
+            # Without folding, 35 GiB free must keep text_encoder offloaded.
+            auto_args = self._zimage_turbo(
+                memory_gb=40,
+                available_memory_gb=35,
+                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                num_gpus=2,
+            )
+            self.assertEqual(
+                auto_args.residency_mode("text_encoder"), LAYERWISE_OFFLOAD
+            )
+
+            # Explicit --encoder-parallel fold divides 32-head/9728-ffn Qwen3 by 2
+            # (~15.5 GiB per rank -> 2x ~31.0 GiB <= 35 GiB).
+            fold_args = self._zimage_turbo(
+                memory_gb=40,
+                available_memory_gb=35,
+                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                num_gpus=2,
+                encoder_parallel="fold",
+            )
+            self.assertEqual(fold_args.residency_mode("text_encoder"), RESIDENT)
+
+            # Mixed-width Wan2.1-I2V checkpoint: 4096-wide UMT5 folds, 1280-wide
+            # CLIP stays replicated (~38.6 GiB total -> fits 2x at 78 GiB, not 76 GiB).
+            with tempfile.TemporaryDirectory() as ckpt_dir:
+                for comp, cfg in (
+                    ("text_encoder", {"d_model": 4096, "num_heads": 64, "d_ff": 10240}),
+                    (
+                        "image_encoder",
+                        {
+                            "hidden_size": 1280,
+                            "num_attention_heads": 16,
+                            "intermediate_size": 5120,
+                        },
+                    ),
+                ):
+                    comp_dir = os.path.join(ckpt_dir, comp)
+                    os.makedirs(comp_dir)
+                    with open(os.path.join(comp_dir, "config.json"), "w") as f:
+                        json.dump(cfg, f)
+                wan_i2v_sizes = {
+                    "transformer": (16_396_000_000, 32_792_000_000),
+                    "text_encoder": (5_680_910_336, 11_361_820_672),
+                    "image_encoder": (632_000_000, 2_528_000_000),
+                    "vae": (126_892_531, 507_591_612),
+                }
+                tight = self._from_dict_with_pipeline_config(
+                    WanI2V720PConfig(),
+                    memory_gb=80,
+                    available_memory_gb=76.0,
+                    checkpoint_sizes=wan_i2v_sizes,
+                    kwargs={
+                        "model_path": ckpt_dir,
+                        "performance_mode": "auto",
+                        "num_gpus": 2,
+                        "ulysses_degree": 2,
+                    },
+                )
+                self.assertEqual(
+                    tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD
+                )
+                fits = self._from_dict_with_pipeline_config(
+                    WanI2V720PConfig(),
+                    memory_gb=80,
+                    available_memory_gb=78.5,
+                    checkpoint_sizes=wan_i2v_sizes,
+                    kwargs={
+                        "model_path": ckpt_dir,
+                        "performance_mode": "auto",
+                        "num_gpus": 2,
+                        "ulysses_degree": 2,
+                    },
+                )
+                self.assertEqual(fits.residency_mode("text_encoder"), RESIDENT)
+                self.assertEqual(fits.residency_mode("image_encoder"), RESIDENT)
 
     def test_auto_tier_replaces_whole_component_offload_off_cuda(self):
         # off CUDA auto has no layerwise defaults and offloads the encoder whole
@@ -2966,6 +3182,395 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertFalse(args.dit_layerwise_offload)
                 self.assertFalse(args.text_encoder_cpu_offload)
                 self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_admin_api_key_env_matches_cli_at_adaln_admission_boundary(self):
+        """SGLANG_ADMIN_API_KEY must be resolved before speed sizing so it disables
+        the online AdaLN discount identically to --admin-api-key."""
+        large_vae_sizes = self._gib_sizes(
+            {
+                "transformer": (61.73, 2),
+                "text_encoder": (48.0, 2),
+                "video_vae": (9.8, 4),
+            }
+        )
+        base_kwargs = {
+            "model_path": "MiniMaxAI/MiniMax-H3",
+            "model_variant": "fl2va",
+            "performance_mode": "speed",
+            "num_gpus": 4,
+            "ulysses_degree": 4,
+        }
+
+        def make(extra_kwargs=None, env_key=None):
+            env_patch = {"SGLANG_ADMIN_API_KEY": env_key} if env_key is not None else {}
+            with (
+                patch(self._P2P_TOPOLOGY_TARGET, return_value=True),
+                patch.dict(os.environ, env_patch, clear=False),
+            ):
+                if env_key is None:
+                    os.environ.pop("SGLANG_ADMIN_API_KEY", None)
+                return self._from_dict_with_pipeline_config(
+                    MiniMaxH3PipelineConfig(),
+                    memory_gb=80.0,
+                    available_memory_gb=78.5,
+                    checkpoint_sizes=large_vae_sizes,
+                    kwargs={**base_kwargs, **(extra_kwargs or {})},
+                )
+
+        no_key = make()
+        self.assertTrue(no_key.minimax_h3_adaln_online)
+        self.assertEqual(no_key.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(no_key.residency_mode("text_encoder"), RESIDENT)
+
+        cli_key = make(extra_kwargs={"admin_api_key": "sk-test"})
+        env_key = make(env_key="sk-test")
+        for key_args in (cli_key, env_key):
+            self.assertFalse(key_args.minimax_h3_adaln_online)
+            self.assertEqual(key_args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+        self.assertEqual(self._placement(env_key), self._placement(cli_key))
+
+    def test_online_adaln_savings_scales_with_gpu_plans_width_and_tp_deficit(self):
+        """Online AdaLN sizing follows SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
+        and plan width, including negative savings when the slab exceeds the TP shard."""
+        # At 64 plans (width 4), net savings is ~22.0 GiB (61.73 - 22.0 + 12 + 9.8 = 61.5 GiB
+        # + 7.5 GiB headroom = 69.0 GiB <= 75 GiB -> speed keeps resident).
+        # At 256 plans (width 4), the slab grows to ~9.25 GiB (+6.94 GiB), pushing
+        # required VRAM to ~76.0 GiB > 75 GiB -> speed falls back to auto.
+        sizes = self._gib_sizes(
+            {
+                "transformer": (61.73, 2),
+                "text_encoder": (48.0, 2),
+                "video_vae": (9.8, 4),
+            }
+        )
+
+        def make(plans: str, extra_kwargs=None):
+            with (
+                patch(self._P2P_TOPOLOGY_TARGET, return_value=True),
+                patch.dict(
+                    os.environ,
+                    {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": plans},
+                    clear=False,
+                ),
+            ):
+                return self._from_dict_with_pipeline_config(
+                    MiniMaxH3PipelineConfig(),
+                    memory_gb=75.0,
+                    available_memory_gb=73.5,
+                    checkpoint_sizes=sizes,
+                    kwargs={
+                        "model_path": "MiniMaxAI/MiniMax-H3",
+                        "model_variant": "fl2va",
+                        "performance_mode": "speed",
+                        "num_gpus": 4,
+                        "ulysses_degree": 4,
+                        **(extra_kwargs or {}),
+                    },
+                )
+
+        default_plans = make("64")
+        self.assertEqual(default_plans.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(default_plans.residency_mode("text_encoder"), RESIDENT)
+
+        large_plans = make("256")
+        self.assertEqual(large_plans.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+        # TP=4 shard (~6.07 GiB) < 256-plan width-4 slab (~9.25 GiB) -> negative savings
+        # (~-3.18 GiB) adds the slab's extra VRAM cost instead of clamping to 0.
+        with patch.dict(
+            os.environ,
+            {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "256"},
+            clear=False,
+        ):
+            tp4 = self._h3_args(
+                num_gpus=4,
+                available_memory_gb=78.5,
+                memory_gb=80.0,
+                tp_size=4,
+                performance_mode="speed",
+                minimax_h3_adaln_online=True,
+            )
+            savings_gb = tp4.pipeline_config.auto_resident_weight_savings_gb(tp4)
+        self.assertLess(savings_gb, -3.0)
+
+    def test_diffusers_backend_counts_full_unsharded_weights_with_tp(self):
+        """Diffusers moves the whole pipeline onto each GPU without TP sharding,
+        so --backend diffusers --num-gpus 4 --tp-size 4 keeps offload on 40 GiB."""
+        wan_a14b_sizes = self._gib_sizes(
+            {
+                "transformer": (28.0, 2),
+                "transformer_2": (28.0, 2),
+                "text_encoder": (11.4, 2),
+                "vae": (0.5, 4),
+            }
+        )
+        for mode in ("auto", "speed"):
+            with self.subTest(mode=mode):
+                args = self._from_dict_with_pipeline_config(
+                    DiffusersGenericPipelineConfig(),
+                    memory_gb=40.0,
+                    available_memory_gb=39.2,
+                    checkpoint_sizes=wan_a14b_sizes,
+                    kwargs={
+                        "model_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                        "backend": "diffusers",
+                        "performance_mode": mode,
+                        "num_gpus": 4,
+                        "tp_size": 4,
+                    },
+                )
+                self.assertTrue(args.dit_cpu_offload)
+                self.assertNotEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertNotEqual(args.residency_mode("text_encoder"), RESIDENT)
+
+    def test_speed_dual_expert_resolves_implicit_sp_and_cfg_identically(self):
+        """Equivalent explicit and inferred 8xH100 CFG2+SP4 launches must choose
+        the same all-resident Wan2.2 placement (9 GiB headroom, not 24 GiB)."""
+        variants = (
+            {"num_gpus": 8, "cfg_parallel_degree": 2, "ulysses_degree": 4},
+            {"num_gpus": 8, "cfg_parallel_degree": 2},
+            {"num_gpus": 8},
+            {"num_gpus": 8, "cfg_parallel_degree": 2, "kv_gather_degree": 4},
+        )
+        placements = []
+        for kwargs in variants:
+            with self.subTest(**kwargs):
+                args = self._wan_args(
+                    mode="speed",
+                    available_memory_gb=78.5,
+                    memory_gb=79.1,
+                    **kwargs,
+                )
+                self.assertEqual(args.cfg_parallel_degree, 2)
+                self.assertEqual(args.sp_degree, 4)
+                for comp in ("transformer", "transformer_2", "text_encoder", "vae"):
+                    self.assertEqual(args.residency_mode(comp), RESIDENT)
+                placements.append(self._placement(args))
+        for placement in placements[1:]:
+            self.assertEqual(placement, placements[0])
+
+    def test_speed_activation_headroom_and_sharded_dual_expert_joint_snapshot(self):
+        """Speed mode enforces activation headroom before admitting all-resident
+        and snapshot-offloads experts + text_encoder jointly on 8x24 GiB TP4 CFG2."""
+        # Z-Image-Turbo (~19.3 GiB) on 24 GiB leaves < 6 GiB image headroom -> falls back.
+        zimage_24 = self._zimage_turbo(
+            memory_gb=24.0,
+            available_memory_gb=23.2,
+            checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+            performance_mode="speed",
+        )
+        self.assertEqual(zimage_24.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+        # Wan2.2-5B (~21.9 GiB) on 32 GiB leaves < 11.5 GiB video headroom -> falls back.
+        wan5b_sizes = self._gib_sizes(
+            {"transformer": (10.0, 2), "text_encoder": (11.4, 2), "vae": (0.5, 4)}
+        )
+        wan5b_32 = self._from_dict_with_pipeline_config(
+            Wan2_2_TI2V_5B_Config(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            checkpoint_sizes=wan5b_sizes,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                "performance_mode": "speed",
+            },
+        )
+        self.assertEqual(wan5b_32.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+        # Speed fallback with --direct-gpu-weight-loading keeps the direct-loaded
+        # DiT resident while still offloading the encoder on 32 GiB.
+        wan5b_32_direct = self._from_dict_with_pipeline_config(
+            Wan2_2_TI2V_5B_Config(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            checkpoint_sizes=wan5b_sizes,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                "performance_mode": "speed",
+                "direct_gpu_weight_loading": True,
+            },
+        )
+        self.assertFalse(wan5b_32_direct.dit_cpu_offload)
+        self.assertEqual(wan5b_32_direct.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(
+            wan5b_32_direct.residency_mode("text_encoder"), LAYERWISE_OFFLOAD
+        )
+        with self.assertRaisesRegex(ValueError, "GPU-resident DiT"):
+            self._from_dict_with_pipeline_config(
+                Wan2_2_TI2V_5B_Config(),
+                memory_gb=32.0,
+                available_memory_gb=31.2,
+                checkpoint_sizes=wan5b_sizes,
+                kwargs={
+                    "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                    "performance_mode": "speed",
+                    "direct_gpu_weight_loading": True,
+                    "dit_cpu_offload": True,
+                },
+            )
+
+        # Wan2.2-A14B on 8x24 GiB: TP8 keeps everything resident, while TP4+CFG2
+        # snapshot-offloads both experts and idle text_encoder to fit 14 GiB headroom.
+        wan_a14b_28g_sizes = self._gib_sizes(
+            {
+                "transformer": (28.0, 2),
+                "transformer_2": (28.0, 2),
+                "text_encoder": (11.4, 2),
+                "vae": (0.5, 4),
+            }
+        )
+        tp8 = self._wan_args(
+            mode="speed",
+            available_memory_gb=23.2,
+            memory_gb=24.0,
+            sizes=wan_a14b_28g_sizes,
+            num_gpus=8,
+            tp_size=8,
+        )
+        for comp in ("transformer", "transformer_2", "text_encoder", "vae"):
+            self.assertEqual(tp8.residency_mode(comp), RESIDENT)
+
+        tp4_cfg2 = self._wan_args(
+            mode="speed",
+            available_memory_gb=23.2,
+            memory_gb=24.0,
+            sizes=wan_a14b_28g_sizes,
+            num_gpus=8,
+            tp_size=4,
+            cfg_parallel_degree=2,
+        )
+        self.assertEqual(tp4_cfg2.residency_mode("transformer"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(tp4_cfg2.residency_mode("transformer_2"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(tp4_cfg2.residency_mode("text_encoder"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(tp4_cfg2.residency_mode("vae"), RESIDENT)
+
+    def test_auto_sharded_multi_gpu_keeps_fitting_dit_out_of_layerwise(self):
+        """TP>1 auto launches keep a fitting DiT out of layerwise offload while
+        still streaming when unsized."""
+        with patch(self._P2P_TOPOLOGY_TARGET, return_value=True):
+            for num_gpus, tp, ulysses, avail, cap in (
+                (8, 8, 1, 23.2, 24.0),
+                (4, 2, 2, 78.5, 80.0),
+            ):
+                with self.subTest(model="h3", num_gpus=num_gpus, tp=tp):
+                    args = self._from_dict_with_pipeline_config(
+                        MiniMaxH3PipelineConfig(),
+                        memory_gb=cap,
+                        available_memory_gb=avail,
+                        dit_parameter_count=self.H3_FL2VA_SIZES["transformer"][0],
+                        checkpoint_sizes=self.H3_FL2VA_SIZES,
+                        kwargs={
+                            "model_path": "MiniMaxAI/MiniMax-H3",
+                            "model_variant": "fl2va",
+                            "performance_mode": "auto",
+                            "num_gpus": num_gpus,
+                            "tp_size": tp,
+                            **({"ulysses_degree": ulysses} if ulysses > 1 else {}),
+                        },
+                    )
+                    self.assertNotEqual(
+                        args.residency_mode("transformer"), LAYERWISE_OFFLOAD
+                    )
+                    self.assertTrue(args.minimax_h3_adaln_online)
+
+        wan_tp4 = self._from_dict_with_pipeline_config(
+            Wan2_2_T2V_A14B_Config(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            dit_parameter_count=self.WAN22_T2V_A14B_SIZES["transformer"][0],
+            checkpoint_sizes=self.WAN22_T2V_A14B_SIZES,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                "performance_mode": "auto",
+                "num_gpus": 8,
+                "tp_size": 4,
+                "cfg_parallel_degree": 2,
+            },
+        )
+        self.assertNotEqual(wan_tp4.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+        wan_unsized = self._wan_args(
+            mode="auto",
+            available_memory_gb=31.2,
+            memory_gb=32.0,
+            sizes=None,
+            num_gpus=8,
+            tp_size=4,
+            cfg_parallel_degree=2,
+        )
+        self.assertEqual(wan_unsized.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+    def test_auto_vae_residency_follows_sized_vram_share(self):
+        """Sized VAEs <=15% of free VRAM stay resident in auto; large fp32 VAEs
+        still stream layerwise on tight cards."""
+        for vae_gib, avail_gib, expected in (
+            (1.5, 23.2, RESIDENT),
+            (9.8, 23.2, LAYERWISE_OFFLOAD),
+            (9.8, 31.2, LAYERWISE_OFFLOAD),
+            (9.8, 78.5, RESIDENT),
+        ):
+            with self.subTest(vae_gib=vae_gib, avail_gib=avail_gib):
+                sizes = {
+                    **self.H3_FL2VA_SIZES,
+                    **self._gib_sizes({"video_vae": (vae_gib, 4)}),
+                }
+                args = self._from_dict_with_pipeline_config(
+                    MiniMaxH3PipelineConfig(),
+                    memory_gb=avail_gib + 1.0,
+                    available_memory_gb=avail_gib,
+                    checkpoint_sizes=sizes,
+                    kwargs={
+                        "model_path": "MiniMaxAI/MiniMax-H3",
+                        "model_variant": "fl2va",
+                        "performance_mode": "auto",
+                    },
+                )
+                self.assertEqual(args.residency_mode("video_vae"), expected)
+
+    def test_vidu_s3_24g_overflow_layerwise_and_variant_realtime_scope(self):
+        """Vidu-S3 editing-mini falls back to DiT layerwise below 28 GiB and is
+        not classified as realtime, while avatar-mini remains realtime."""
+        from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+            has_realtime_model_adapter,
+        )
+
+        vidu_sizes = self._gib_sizes(
+            {
+                "transformer": (15.6, 1),
+                "transformer_2": (15.6, 1),
+                "text_encoder": (17.2, 2),
+                "vae": (0.5, 2),
+            }
+        )
+        editing = self._from_dict_with_pipeline_config(
+            ViduS3PipelineConfig(),
+            memory_gb=24.0,
+            available_memory_gb=23.2,
+            dit_parameter_count=vidu_sizes["transformer"][0],
+            checkpoint_sizes=vidu_sizes,
+            kwargs={
+                "model_path": "GensPI/Vidu-S3",
+                "model_variant": "editing-mini",
+                "performance_mode": "auto",
+            },
+        )
+        self.assertEqual(editing.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+        self.assertEqual(editing.residency_mode("transformer_2"), LAYERWISE_OFFLOAD)
+        self.assertEqual(editing.residency_mode("vae"), RESIDENT)
+        self.assertFalse(has_realtime_model_adapter(editing))
+
+        avatar = self._from_dict_with_pipeline_config(
+            ViduS3PipelineConfig(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            checkpoint_sizes=vidu_sizes,
+            kwargs={
+                "model_path": "GensPI/Vidu-S3",
+                "model_variant": "avatar-mini",
+                "performance_mode": "auto",
+            },
+        )
+        self.assertTrue(has_realtime_model_adapter(avatar))
 
     def test_auto_wan2_2_a14b_keeps_both_experts_resident_above_120gb(self):
         for pipeline_config, model_path in (
@@ -4245,21 +4850,42 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertFalse(args.sp_split_auto)
         self.assertEqual(args.ulysses_degree, 4)
 
-    def test_higher_sp_keeps_heads_whole_when_ulysses_cannot_split_them(self):
-        # Z-Image's 30 heads do not split over 4 or 8 Ulysses ranks
-        for num_gpus in (4, 8):
-            with self.subTest(num_gpus=num_gpus):
+    def test_higher_sp_auto_factors_non_divisible_heads_via_gcd(self):
+        # Non-divisible TP-local query heads auto-factor via u = gcd(local_q, sp):
+        # 2D U x K when u > 1, 1D K=sp when u == 1.
+        tp4_56h_cfg = PipelineConfig()
+        tp4_56h_cfg.dit_config.arch_config.num_attention_heads = 56
+        odd_cfg = PipelineConfig()
+        odd_cfg.dit_config.arch_config.num_attention_heads = 15
+        cases = (
+            # Z-Image 30H on 4 GPUs -> gcd(30, 4) = 2 -> U=2 x K=2
+            (ZImagePipelineConfig(), 4, 1, 4, 2, 2),
+            # Z-Image 30H on 8 GPUs -> gcd(30, 8) = 2 -> U=2 x K=4
+            (ZImagePipelineConfig(), 8, 1, 8, 2, 4),
+            # SANA-WM 20H on 8 GPUs -> gcd(20, 8) = 4 -> U=4 x K=2
+            (SanaWMPipelineConfig(), 8, 1, 8, 4, 2),
+            # 56H with tp=4 -> local_q=14, sp=4 -> gcd(14, 4)=2 -> U=2 x K=2
+            (tp4_56h_cfg, 16, 4, 4, 2, 2),
+            # Odd 15H on 4 GPUs -> gcd(15, 4) = 1 -> 1D U=1 x K=4
+            (odd_cfg, 4, 1, 4, 1, 4),
+        )
+        for cfg, num_gpus, tp_size, exp_sp, exp_u, exp_k in cases:
+            with self.subTest(
+                cfg=type(cfg).__name__, num_gpus=num_gpus, tp_size=tp_size
+            ):
                 args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
                         "num_gpus": num_gpus,
+                        "tp_size": tp_size,
                         "performance_mode": "manual",
                     },
-                    ZImagePipelineConfig(),
+                    cfg,
                 )
 
-                self.assertEqual(args.sp_degree, num_gpus)
-                self.assertEqual(args.kv_gather_degree, num_gpus)
+                self.assertEqual(args.sp_degree, exp_sp)
+                self.assertEqual(args.ulysses_degree, exp_u)
+                self.assertEqual(args.kv_gather_degree, exp_k)
                 self.assertTrue(args.sp_split_auto)
                 self.assertEqual(args.ring_degree, 1)
 
@@ -4329,49 +4955,163 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertTrue(args.use_fsdp_inference)
         self.assertEqual(args.kv_gather_degree, 2)
 
-    def test_kv_gather_does_not_compose_yet(self):
-        for extra in ({"ulysses_degree": 2}, {"ring_degree": 2}):
-            with self.assertRaisesRegex(ValueError, "does not compose"):
-                _from_dict_without_model_resolution(
+    def test_kv_gather_composes_with_ulysses_and_rejects_ring(self):
+        for num_gpus, ulysses, kv_gather in ((4, 2, 2), (8, 4, 2)):
+            with self.subTest(num_gpus=num_gpus, ulysses=ulysses, kv_gather=kv_gather):
+                args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
-                        "num_gpus": 4,
-                        "sp_degree": 4,
-                        "kv_gather_degree": 2,
+                        "num_gpus": num_gpus,
+                        "ulysses_degree": ulysses,
+                        "kv_gather_degree": kv_gather,
                         "performance_mode": "manual",
-                        **extra,
                     }
                 )
+                self.assertEqual(args.sp_degree, num_gpus)
+                self.assertEqual(args.ulysses_degree, ulysses)
+                self.assertEqual(args.kv_gather_degree, kv_gather)
+                self.assertEqual(args.ring_degree, 1)
+                self.assertFalse(args.sp_split_auto)
 
-    def test_tp_local_query_heads_non_divisible_selects_kv_gather(self):
-        """Auto-SP must check TP-local query heads rather than global heads."""
-        # MiniMax-H3 has 56 query heads: 56 % 4 == 0, but (56 // 4) = 14 % 4 != 0.
-        args = _from_dict_without_model_resolution(
-            {
-                "model_path": "/fake",
-                "num_gpus": 16,
-                "tp_size": 4,
-                "performance_mode": "manual",
-            },
-            MiniMaxH3PipelineConfig(),
+        with self.assertRaisesRegex(ValueError, "must equal"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 2,
+                    "ulysses_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "does not compose with ring_degree"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "sp_degree": 4,
+                    "ring_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+    def test_custom_sp_pipelines_reject_partial_ulysses_and_explicit_kv_gather(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+            Magi2PipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
+            NomasPipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            Wan_Animate_2_14B_Config,
         )
 
-        self.assertEqual(args.sp_degree, 4)
-        self.assertEqual(args.kv_gather_degree, 4)
-        self.assertTrue(args.sp_split_auto)
+        # MiniMax-H3 video DiT rejects both auto-2D (TP=4, SP=4 -> U=2, K=2)
+        # and explicit K/V-gather.
+        h3_cfg = MiniMaxH3PipelineConfig()
+        for overrides in (
+            {"num_gpus": 16, "tp_size": 4},
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="MiniMaxH3PipelineConfig", overrides=overrides):
+                with self.assertRaisesRegex(ValueError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        h3_cfg,
+                    )
 
-    def test_gqa_kv_heads_divisibility_controls_auto_sp(self):
-        """Auto-SP must check TP-local KV heads (including TP KV replication)."""
+        # Wan-Animate-2 rejects explicit K/V-gather and 2D U x K, while allowing
+        # the sp=2 auto-alias (where ulysses_degree == sp_degree == 2).
+        wan_anim_cfg = Wan_Animate_2_14B_Config()
+        for overrides in (
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="Wan_Animate_2_14B_Config", overrides=overrides):
+                with self.assertRaisesRegex(NotImplementedError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        wan_anim_cfg,
+                    )
+        wan_anim_sp2 = _from_dict_without_model_resolution(
+            {"model_path": "/fake", "num_gpus": 2, "performance_mode": "manual"},
+            wan_anim_cfg,
+        )
+        self.assertEqual(wan_anim_sp2.ulysses_degree, 2)
+        self.assertEqual(wan_anim_sp2.kv_gather_degree, 2)
+
+        # MAGI-2 preview and Nomas require full-SP Ulysses (ulysses == sp);
+        # MAGI-2 base supports Ulysses x Ring (tp * ulysses * ring == num_gpus)
+        # and rejects K/V-gather compositions via that invariant.
+        for cfg, overrides, pattern in (
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+        ):
+            with self.subTest(cfg=type(cfg).__name__, overrides=overrides):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        cfg,
+                    )
+
+    def test_gqa_kv_heads_keep_ulysses_and_reject_bad_tp_kv_divisibility(self):
+        """With Ulysses GQA KV-head replication, valid TP-local GQA keeps Ulysses;
+        only TP-incompatible KV head counts fall back to K/V gather."""
         # Cosmos3: 32Q / 8KV (num_key_value_heads); Krea2: 48Q / 12KV (kvheads).
-        non_divisible_cases = [
-            # local_q = 8 (divides 4), local_kv = 2 (does not divide 4)
+        gqa_ulysses_cases = [
+            # local_q = 16, local_kv = 4 (divides 4) -> Case A zero-copy Ulysses
+            (Cosmos3Config(), 8, 2, 4),
+            # local_q = 8 (divides 4), local_kv = 2 -> Case B replicated Ulysses
             (Cosmos3Config(), 16, 4, 4),
-            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 (does not divide 4)
+            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 -> Case B Ulysses
             (Cosmos3Config(), 32, 8, 4),
-            # local_q = 48 (divides 8), local_kv = 12 (does not divide 8)
+            # local_q = 48 (divides 8), local_kv = 12 -> Case C LCM-replicated Ulysses
             (Krea2PipelineConfig(), 8, 1, 8),
         ]
-        for cfg, num_gpus, tp_size, expected_sp in non_divisible_cases:
+        for cfg, num_gpus, tp_size, expected_sp in gqa_ulysses_cases:
             with self.subTest(cfg=type(cfg).__name__, num_gpus=num_gpus, tp=tp_size):
                 args = _from_dict_without_model_resolution(
                     {
@@ -4383,28 +5123,32 @@ class TestKVGatherDegree(unittest.TestCase):
                     cfg,
                 )
                 self.assertEqual(args.sp_degree, expected_sp)
-                self.assertEqual(args.kv_gather_degree, expected_sp)
-                self.assertTrue(args.sp_split_auto)
+                self.assertEqual(args.ulysses_degree, expected_sp)
+                self.assertEqual(args.kv_gather_degree, 1)
+                self.assertFalse(args.sp_split_auto)
 
-        # Positive control: local_q = 16 and local_kv = 4 both divide sp = 4.
+        # TP-incompatible KV heads (6 KV heads do not divide tp_size=4) fall back to K/V gather.
+        bad_tp_kv_cfg = PipelineConfig()
+        bad_tp_kv_cfg.dit_config.arch_config.num_attention_heads = 12
+        bad_tp_kv_cfg.dit_config.arch_config.num_kv_heads = 6
         args = _from_dict_without_model_resolution(
             {
                 "model_path": "/fake",
-                "num_gpus": 8,
-                "tp_size": 2,
+                "num_gpus": 16,
+                "tp_size": 4,
                 "performance_mode": "manual",
             },
-            Cosmos3Config(),
+            bad_tp_kv_cfg,
         )
         self.assertEqual(args.sp_degree, 4)
-        self.assertEqual(args.kv_gather_degree, 1)
-        self.assertEqual(args.ulysses_degree, 4)
-        self.assertFalse(args.sp_split_auto)
+        self.assertEqual(args.ulysses_degree, 1)
+        self.assertEqual(args.kv_gather_degree, 4)
+        self.assertTrue(args.sp_split_auto)
 
 
 class TestFSDPMeshSafety(unittest.TestCase):
     def test_dp_defaults_hsdp_within_replicas(self):
-        """DP > 1 without explicit HSDP dims must keep FSDP inside each DP replica."""
+        """DP > 1 scopes orthogonal HSDP dims to each DP replica's non-TP domain."""
         args = _from_dict_without_model_resolution(
             {
                 "model_path": "/fake",
@@ -4414,11 +5158,70 @@ class TestFSDPMeshSafety(unittest.TestCase):
             }
         )
 
+        self.assertEqual(args.hsdp_replicate_dim, 1)
+        self.assertEqual(args.hsdp_shard_dim, 2)
+
+    def test_dp_with_explicit_hsdp_replicate_dim_requires_explicit_shard_dim(self):
+        """DP > 1 + explicit --hsdp-replicate-dim > 1 without --hsdp-shard-dim fails fast only when FSDP is enabled."""
+        with self.assertRaisesRegex(ValueError, "hsdp-shard-dim"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "dp_size": 2,
+                    "hsdp_replicate_dim": 2,
+                    "use_fsdp_inference": True,
+                    "performance_mode": "manual",
+                }
+            )
+
+        # Disabled FSDP on the serve CLI must not reject legacy --hsdp-replicate-dim.
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+        )
+
+        disabled_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--num-gpus",
+                "4",
+                "--dp-size",
+                "2",
+                "--sp-degree",
+                "2",
+                "--hsdp-replicate-dim",
+                "2",
+                "--performance-mode",
+                "manual",
+                "--use-fsdp-inference",
+                "false",
+            ],
+            add_args=add_multimodal_gen_serve_args,
+            prog=("sglang", "serve"),
+        )
+        self.assertFalse(disabled_args.use_fsdp_inference)
+        self.assertEqual(disabled_args.dp_size, 2)
+        self.assertEqual(disabled_args.sp_degree, 2)
+        self.assertEqual(disabled_args.hsdp_replicate_dim, 2)
+
+        # Passing both flags explicitly confirms intra-replica HSDP (2 x 2 inside each 4-GPU DP replica).
+        args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "dp_size": 2,
+                "hsdp_replicate_dim": 2,
+                "hsdp_shard_dim": 2,
+                "use_fsdp_inference": True,
+                "performance_mode": "manual",
+            }
+        )
         self.assertEqual(args.hsdp_replicate_dim, 2)
         self.assertEqual(args.hsdp_shard_dim, 2)
 
     def test_fsdp_rejects_cross_dp_or_mismatched_hsdp_mesh(self):
-        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch num_gpus."""
+        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch domain size."""
         for overrides in (
             {"dp_size": 2, "hsdp_replicate_dim": 1, "hsdp_shard_dim": 4},
             {"dp_size": 1, "hsdp_replicate_dim": 2, "hsdp_shard_dim": 4},
@@ -4436,17 +5239,31 @@ class TestFSDPMeshSafety(unittest.TestCase):
                     )
 
     def test_fsdp_with_tp_raises_when_explicit_and_disables_when_auto(self):
-        """FSDP cannot combine with TP > 1; explicit fails, implicit auto-FSDP disables."""
+        """Pure TP (sp * cfg == 1) rejects explicit FSDP and disables auto-FSDP; TP x SP composes orthogonally."""
         with self.assertRaisesRegex(ValueError, "tp-size"):
             _from_dict_without_model_resolution(
                 {
                     "model_path": "/fake",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 2,
                     "use_fsdp_inference": True,
                     "performance_mode": "manual",
                 }
             )
+
+        # Orthogonal TP=2 x SP=2 has a 2-rank non-TP FSDP domain and succeeds.
+        tp_sp_args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 4,
+                "tp_size": 2,
+                "use_fsdp_inference": True,
+                "performance_mode": "manual",
+            }
+        )
+        self.assertTrue(tp_sp_args.use_fsdp_inference)
+        self.assertEqual(tp_sp_args.hsdp_replicate_dim, 1)
+        self.assertEqual(tp_sp_args.hsdp_shard_dim, 2)
 
         with (
             patch.object(
@@ -4460,21 +5277,21 @@ class TestFSDPMeshSafety(unittest.TestCase):
             tp1_args = ServerArgs.from_dict(
                 {
                     "model_path": "Tongyi-MAI/Z-Image",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 1,
                     "performance_mode": "speed",
                 }
             )
-            tp2_args = ServerArgs.from_dict(
+            pure_tp2_args = ServerArgs.from_dict(
                 {
                     "model_path": "Tongyi-MAI/Z-Image",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 2,
                     "performance_mode": "speed",
                 }
             )
         self.assertTrue(tp1_args.use_fsdp_inference)
-        self.assertFalse(tp2_args.use_fsdp_inference)
+        self.assertFalse(pure_tp2_args.use_fsdp_inference)
 
 
 class TestFSDPShardConditions(unittest.TestCase):
@@ -4941,10 +5758,14 @@ class TestAutoResidencyOverlay(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("vae"), RESIDENT)
         self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
 
+        args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("vae"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
         args.clear_auto_residency_mode("vae")
         self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
         with self.assertRaises(ValueError):
-            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+            args.set_auto_residency_mode("vae", "invalid-mode")
 
     def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
         args = self._args()

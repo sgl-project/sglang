@@ -19,18 +19,24 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+    deepseek_v4_attention_is_tensor_parallel,
+)
 from sglang.srt.arg_groups.overrides import (
     _deepseek_v4_kv_cache_dtype,
     declare_resolution,
     run_post_process_pass,
 )
+from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
+from sglang.srt.configs.model_config import serves_dsv4_bf16_cache
+from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
-    derive_attn_tp_size,
     get_platform,
 )
+from sglang.srt.utils.common import parse_connector_type
 from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
 
 if TYPE_CHECKING:
@@ -47,18 +53,6 @@ def _is_npu_arch35() -> bool:
     return is_npu_arch35()
 
 
-def _attention_is_tensor_parallel(cfg) -> bool:
-    # validate_deepseek_v4_cp sets attn_cp_size to the whole TP group after this runs.
-    if cfg.enable_prefill_cp:
-        return False
-    attn_tp_size = derive_attn_tp_size(
-        tp_size=cfg.tp_size,
-        attn_cp_size=cfg.attn_cp_size,
-        attn_dp_size=cfg.attn_dp_size,
-    )
-    return attn_tp_size > 1
-
-
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -70,7 +64,10 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
         or not is_sm100_supported()
         or cfg.kv_cache_dtype != "fp8_e4m3"
         # MegaAttention pads each rank to a 64-head tile under attention TP.
-        or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
+        or (
+            cfg.disaggregation_mode == "null"
+            and deepseek_v4_attention_is_tensor_parallel(cfg)
+        )
         or (layout.is_set() and layout.get().lower() not in ("auto", "v41", "v41_new"))
     ):
         return "flashmla"
@@ -255,15 +252,18 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         )
 
     if cfg.speculative_algorithm is not None:
-        assert cfg.speculative_algorithm in (
-            "EAGLE",
-            "DSPARK",
-        ), (
-            f"Only EAGLE and DSPARK speculative algorithms are supported for {model_arch}"
+        # handle_speculative_decoding runs later: it upper-cases the name, aliases
+        # NEXTN to EAGLE, and resolves an omitted top-k to 1 only if the step count
+        # is omitted too or adaptive.
+        algorithm = cfg.speculative_algorithm.upper()
+        assert algorithm in ("EAGLE", "NEXTN", "DSPARK"), (
+            f"Only EAGLE, NEXTN and DSPARK speculative algorithms are supported for {model_arch}"
         )
-        if cfg.speculative_algorithm == "EAGLE":
-            assert cfg.speculative_eagle_topk == 1, (
-                f"Only EAGLE speculative algorithm with topk == 1 is supported for {model_arch}"
+        if algorithm != "DSPARK":
+            topk = cfg.speculative_eagle_topk
+            auto_topk = cfg.speculative_num_steps is None or cfg.speculative_adaptive
+            assert topk == 1 or (topk is None and auto_topk), (
+                f"{algorithm} on {model_arch} requires --speculative-eagle-topk 1, got {topk}"
             )
 
 
@@ -337,6 +337,109 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
         f"attn_dp_size={cfg.attn_dp_size}, moe_dense_tp_size={cfg.moe_dense_tp_size}, "
         f"attn_cp_size={cfg.attn_cp_size}, ep_size={cfg.ep_size}, tp_size={cfg.tp_size}"
     )
+
+
+def validate_deepseek_v4_bf16_cache(server_args: ServerArgs) -> None:
+    """Reject what the CUDA BF16 main-KV rows (--kv-cache-dtype bfloat16) and the
+    BF16 C4 index-K rows (--enable-bf16-indexer) do not serve."""
+    cfg = resolving_view(server_args)
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        # An instance connector has no hf_config to key the checks on.
+        return
+    if cfg.kv_cache_dtype == "bfloat16" and get_platform().is_cuda:
+        hf_config = model_config_of(server_args).hf_config
+        # Other architectures, NPU and HIP unified_kv keep their own BF16 pools.
+        if hf_config.architectures[0] in DSV4_TARGET_ARCHS:
+            _validate_bf16_main_kv(cfg, hf_config)
+    if cfg.enable_bf16_indexer:
+        _validate_bf16_indexer(cfg, model_config_of(server_args).hf_config)
+
+
+def _validate_bf16_main_kv(cfg, hf_config) -> None:
+    # The Q8KV8 prefill backend is rejected where it is resolved, in the backend.
+    unsupported = []
+    if not serves_dsv4_bf16_cache(hf_config):
+        unsupported.append(f"model architecture {hf_config.architectures[0]}")
+    if get_platform().is_sm120:
+        unsupported.append("SM120")
+    if cfg.dsv4_attn_backend in ("trtllm", "flashmla_mega"):
+        unsupported.append(f"--dsv4-attn-backend {cfg.dsv4_attn_backend}")
+    if cfg.dsv4_prefill_backend == "cutedsl_h16":
+        # The BF16 extend path always attends with flash_mla_sparse_fwd.
+        unsupported.append("--dsv4-prefill-backend cutedsl_h16")
+    unsupported += _features_on_fp8_cache_rows(cfg)
+    if cfg.enable_encoder_swa_bounded_replay or cfg.enable_decoder_swa_bounded_replay:
+        unsupported.append("SWA bounded replay")
+    if cfg.enable_two_batch_overlap:
+        # Each TBO child backend pins its own decode gather workspace;
+        # DSV4PoolConfigurator sets aside one.
+        unsupported.append("two-batch overlap")
+    kv_layout = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+    if kv_layout != "v4":
+        # The BF16 rows are written under the V4 layout alone, and "auto" picks a
+        # V4.1 layout on SM100 / SM103.
+        unsupported.append(f"{envs.SGLANG_DSV4_KV_LAYOUT.name}={kv_layout}")
+    if envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
+        unsupported.append(envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.name)
+    _raise_if_unsupported(
+        option="--kv-cache-dtype bfloat16 (BF16 main KV)",
+        unsupported=unsupported,
+        fallback="Use --kv-cache-dtype fp8_e4m3 for these configurations.",
+    )
+
+
+def _validate_bf16_indexer(cfg, hf_config) -> None:
+    unsupported = []
+    if not serves_dsv4_bf16_cache(hf_config):
+        unsupported.append(f"model architecture {hf_config.architectures[0]}")
+    if not get_platform().is_cuda:
+        unsupported.append("non-CUDA platforms")
+    elif get_platform().is_sm120:
+        unsupported.append("SM120")
+    if cfg.enable_deepseek_v4_fp4_indexer:
+        unsupported.append("--enable-deepseek-v4-fp4-indexer")
+    unsupported += _features_on_fp8_cache_rows(cfg)
+    # Each has its own FP8 logits kernel.
+    for env in (
+        envs.SGLANG_OPT_USE_TILELANG_INDEXER,
+        envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH,
+    ):
+        if env.get():
+            unsupported.append(env.name)
+    _raise_if_unsupported(
+        option="--enable-bf16-indexer",
+        unsupported=unsupported,
+        fallback="Drop the flag to keep the FP8 indexer for these configurations.",
+    )
+
+
+def _features_on_fp8_cache_rows(cfg) -> list[str]:
+    # Each reads, writes or ships the FP8 main-KV (584 B) and index-K (132 B) rows.
+    features = []
+    if cfg.speculative_algorithm is not None:
+        features.append("speculative decoding (MTP / DSpark / NextN draft)")
+    if cfg.disaggregation_mode != "null":
+        features.append("PD disaggregation")
+    if cfg.enable_hierarchical_cache:
+        features.append("HiCache / host offload")
+    if cfg.enable_lmcache:
+        features.append("LMCache")
+    if cfg.enable_hisparse:
+        features.append("HiSparse")
+    if cfg.enable_prefill_cp or cfg.attn_cp_size > 1 or cfg.dcp_size > 1:
+        features.append("context parallel")
+    return features
+
+
+def _raise_if_unsupported(
+    *, option: str, unsupported: list[str], fallback: str
+) -> None:
+    if unsupported:
+        raise ValueError(
+            f"The DeepSeek-V4 runtime does not support {option} with: "
+            + ", ".join(unsupported)
+            + f". {fallback}"
+        )
 
 
 def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None:
