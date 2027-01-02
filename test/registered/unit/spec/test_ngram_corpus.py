@@ -9,7 +9,10 @@ import numpy as np
 from sglang.srt.speculative.cpp_ngram.external_corpus import (
     iter_external_corpus_chunks,
 )
-from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
+from sglang.srt.speculative.cpp_ngram.ngram_corpus import (
+    NgramCorpus,
+    ngram_namespace_mask,
+)
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -744,6 +747,225 @@ class TestNgramCorpusMultiSam(CustomTestCase):
             any(4 in path or 5 in path for path in leaf_paths),
             f"Expected tokens from corpus 'a' in {leaf_paths}",
         )
+
+
+class TestNgramCorpusNamespaceIsolation(CustomTestCase):
+    def test_unnamespaced_mask_is_zero_and_salts_differ(self):
+        self.assertEqual(ngram_namespace_mask(None, None), 0)
+        mask_a = ngram_namespace_mask(None, "tenant-A")
+        mask_b = ngram_namespace_mask(None, "tenant-B")
+        self.assertNotEqual(mask_a, 0)
+        self.assertNotEqual(mask_b, 0)
+        self.assertNotEqual(mask_a, mask_b)
+        self.assertNotEqual(
+            ngram_namespace_mask("lora-1", None),
+            ngram_namespace_mask("lora-2", None),
+        )
+
+    def _accepted(self, drafts, target):
+        n = 0
+        for d, t in zip(drafts[1:], target):
+            if d != t:
+                break
+            n += 1
+        return n
+
+    def test_cross_salt_does_not_draft_foreign_tokens(self):
+        # Reproduces sgl-project/sglang#49626: a second tenant that shares a
+        # known prefix must not draft another tenant's secret tokens, and the
+        # greedy accept length must not reveal that secret.
+        depth, k = 18, 8
+        known = [5001, 5002, 5003, 5004]
+        secret = [7101, 7102, 7103, 7104, 7105, 7106]
+        corpus = NgramCorpus(
+            min_bfs_breadth=1,
+            max_bfs_breadth=10,
+            match_type="BFS",
+            capacity=10_000,
+            max_trie_depth=depth,
+            draft_token_num=k,
+        )
+        mask_a = ngram_namespace_mask(None, "tenant-A")
+        mask_b = ngram_namespace_mask(None, "tenant-B")
+
+        a_prompt, a_output = list(range(100, 140)), []
+        for tok in known + secret + [9000, 9001]:
+            a_output.append(tok)
+            window = a_output[-depth:]
+            if len(window) < depth:
+                window = a_prompt[-(depth - len(window)) :] + window
+            corpus.batch_put([window], namespace_masks=[mask_a])
+        corpus.synchronize()
+
+        b_prompt, b_output = list(range(300, 340)), list(known)
+        b_window = b_output[-depth:]
+        if len(b_window) < depth:
+            b_window = b_prompt[-(depth - len(b_window)) :] + b_window
+        drafts, _ = corpus.batch_get(
+            ["req-B"],
+            [b_window],
+            [len(b_prompt) + len(b_output)],
+            namespace_masks=[mask_b],
+        )
+        drafts = drafts.tolist()
+        self.assertFalse(any(tok in secret for tok in drafts))
+        self.assertEqual(self._accepted(drafts, secret), 0)
+
+        # The same prefix under tenant A's salt still drafts the secret.
+        drafts_a, _ = corpus.batch_get(
+            ["req-A"],
+            [b_window],
+            [len(b_prompt) + len(b_output)],
+            namespace_masks=[mask_a],
+        )
+        drafts_a = drafts_a.tolist()
+        self.assertTrue(any(tok in secret for tok in drafts_a))
+        self.assertEqual(self._accepted(drafts_a, secret), len(secret))
+
+    def test_same_namespace_still_matches(self):
+        corpus = _make_corpus()
+        mask = ngram_namespace_mask(None, "tenant-A")
+        corpus.batch_put([[1, 2, 3, 10, 11, 12]], namespace_masks=[mask])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["req-same"],
+            [[1, 2, 3]],
+            [3],
+            namespace_masks=[mask],
+        )
+        self.assertIn(10, drafts.tolist())
+
+    def test_extra_key_isolates_lora_identities(self):
+        corpus = _make_corpus()
+        mask_a = ngram_namespace_mask("lora-a", None)
+        mask_b = ngram_namespace_mask("lora-b", None)
+        corpus.batch_put([[1, 2, 3, 40, 41]], namespace_masks=[mask_a])
+        corpus.synchronize()
+        drafts_b, _ = corpus.batch_get(
+            ["req-b"],
+            [[1, 2, 3]],
+            [3],
+            namespace_masks=[mask_b],
+        )
+        self.assertNotIn(40, drafts_b.tolist())
+        drafts_a, _ = corpus.batch_get(
+            ["req-a"],
+            [[1, 2, 3]],
+            [3],
+            namespace_masks=[mask_a],
+        )
+        self.assertIn(40, drafts_a.tolist())
+
+    def test_mixed_batch_does_not_cross_namespaces(self):
+        corpus = _make_corpus()
+        mask_a = ngram_namespace_mask(None, "tenant-A")
+        mask_b = ngram_namespace_mask(None, "tenant-B")
+        corpus.batch_put(
+            [[1, 2, 3, 10, 11], [1, 2, 3, 20, 21]],
+            namespace_masks=[mask_a, mask_b],
+        )
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["ra", "rb"],
+            [[1, 2, 3], [1, 2, 3]],
+            [3, 3],
+            namespace_masks=[mask_a, mask_b],
+        )
+        drafts = drafts.reshape(2, corpus.draft_token_num)
+        self.assertIn(10, drafts[0].tolist())
+        self.assertNotIn(20, drafts[0].tolist())
+        self.assertIn(20, drafts[1].tolist())
+        self.assertNotIn(10, drafts[1].tolist())
+
+
+    def test_partial_match_keeps_padding_with_vocabulary(self):
+        corpus = _make_corpus(vocab_size=151936)
+        mask = ngram_namespace_mask(None, "tenant-a")
+        corpus.batch_put([[100, 0]], namespace_masks=[mask])
+        corpus.batch_put([[200, 300]], namespace_masks=[mask])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["partial", "partial-zero", "unmatched"],
+            [[200], [100], [999]],
+            [1, 1, 1],
+            namespace_masks=[mask, mask, mask],
+        )
+        self.assertEqual(
+            drafts.reshape(3, 8).tolist(),
+            [
+                [200, 300, 0, 0, 0, 0, 0, 0],
+                [100, 0, 0, 0, 0, 0, 0, 0],
+                [999, 0, 0, 0, 0, 0, 0, 0],
+            ],
+        )
+
+    def test_partial_match_keeps_padding_with_xor(self):
+        corpus = _make_corpus()
+        mask = ngram_namespace_mask(None, "tenant-a")
+        corpus.batch_put([[100, 200]], namespace_masks=[mask])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["partial"], [[100]], [1], namespace_masks=[mask]
+        )
+        self.assertEqual(drafts.tolist(), [100, 200, 0, 0, 0, 0, 0, 0])
+
+    def test_vocab_ranges_keep_namespaces_disjoint(self):
+        corpus = _make_corpus(vocab_size=151936)
+        mask_a = 0x10
+        mask_b = 0x20
+        mask_small = 0x08
+        corpus.batch_put(
+            [
+                [131071, 7101, 7102],
+                [42, 7200],
+            ],
+            namespace_masks=[mask_a, 0],
+        )
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["a", "b", "plain", "small"],
+            [
+                [131071],
+                [131071 ^ mask_a ^ mask_b],
+                [131071 ^ mask_a ^ mask_small],
+                [42 ^ mask_small],
+            ],
+            [1, 1, 1, 1],
+            namespace_masks=[mask_a, mask_b, 0, mask_small],
+        )
+        drafts = drafts.reshape(4, corpus.draft_token_num)
+        self.assertEqual(drafts[0].tolist()[:3], [131071, 7101, 7102])
+        for i, query in enumerate(
+            [131071 ^ mask_a ^ mask_b, 131071 ^ mask_a ^ mask_small, 42 ^ mask_small],
+            start=1,
+        ):
+            self.assertEqual(drafts[i].tolist(), [query] + [0] * 7)
+        self.assertTrue(np.all((drafts >= 0) & (drafts < 151936)))
+
+    def test_namespace_ranges_exhaustion_disables_drafting(self):
+        # A large vocabulary leaves room for one positive and one negative range.
+        corpus = _make_corpus(vocab_size=2**30 - 1)
+        masks = [ngram_namespace_mask(None, f"tenant-{i}") for i in range(3)]
+        corpus.batch_put([[1, 2], [1, 3], [1, 4]], namespace_masks=masks)
+        corpus.synchronize()
+        drafts, tree = corpus.batch_get(
+            ["a", "b", "c"],
+            [[1], [1], [1]],
+            [1, 1, 1],
+            namespace_masks=masks,
+        )
+        drafts = drafts.reshape(3, corpus.draft_token_num)
+        self.assertEqual(drafts[0].tolist()[:2], [1, 2])
+        self.assertEqual(drafts[1].tolist()[:2], [1, 3])
+        self.assertEqual(drafts[2].tolist(), [1] + [0] * 7)
+        self.assertEqual(tree.reshape(3, -1)[2].sum(), 1)
+        corpus.reset()
+        corpus.batch_put([[1, 5]], namespace_masks=[masks[2]])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["after-reset"], [[1]], [1], namespace_masks=[masks[2]]
+        )
+        self.assertEqual(drafts.tolist()[:2], [1, 5])
 
 
 if __name__ == "__main__":

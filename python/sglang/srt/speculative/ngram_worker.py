@@ -25,7 +25,10 @@ from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
-from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
+from sglang.srt.speculative.cpp_ngram.ngram_corpus import (
+    NgramCorpus,
+    ngram_namespace_mask_from_req,
+)
 from sglang.srt.speculative.eagle_worker_common import (
     accept_draft_tree,
     bind_eagle_runtime_hooks,
@@ -124,6 +127,7 @@ class NGRAMWorker(BaseSpecWorker):
             draft_token_num=get_spec().speculative_num_draft_tokens,
             external_sam_budget=get_spec().speculative_ngram_external_sam_budget,
             external_corpus_max_tokens=get_spec().speculative_ngram_external_corpus_max_tokens,
+            vocab_size=target_worker.model_config.vocab_size,
         )
         if get_spec().speculative_ngram_external_corpus_path is not None:
             from sglang.srt.speculative.cpp_ngram.external_corpus import (
@@ -177,6 +181,9 @@ class NGRAMWorker(BaseSpecWorker):
 
         need_from_seq1 = n - seq2_len
         return seq1[-need_from_seq1:] + seq2
+
+    def _req_namespace_masks(self, batch: ScheduleBatch) -> list[int]:
+        return [ngram_namespace_mask_from_req(req) for req in batch.reqs]
 
     def _init_preallocated_tensors(self):
         max_total_drafts = self.max_batch_size * self.draft_token_num
@@ -290,7 +297,10 @@ class NGRAMWorker(BaseSpecWorker):
             batch_tokens.append(check_token)
             total_lens.append(base_lens[i] + len(prev_tokens))
         req_drafts, mask = self.ngram_corpus.batch_get(
-            req_ids, batch_tokens, total_lens
+            req_ids,
+            batch_tokens,
+            total_lens,
+            namespace_masks=self._req_namespace_masks(batch),
         )
         total_draft_token_num = len(req_drafts)
 
@@ -396,6 +406,7 @@ class NGRAMWorker(BaseSpecWorker):
         Also called by PD decode on a prebuilt batch, which never runs an extend.
         """
         batch_tokens = []
+        namespace_masks = []
         for req in batch.reqs:
             # A middle chunk would re-insert the same tail on every chunk.
             if req is batch.chunked_req:
@@ -407,8 +418,9 @@ class NGRAMWorker(BaseSpecWorker):
                 tail = list(req.origin_input_ids_unpadded[-need:]) + tail
             if tail:
                 batch_tokens.append(tail)
+                namespace_masks.append(ngram_namespace_mask_from_req(req))
         if batch_tokens:
-            self.ngram_corpus.batch_put(batch_tokens)
+            self.ngram_corpus.batch_put(batch_tokens, namespace_masks=namespace_masks)
 
     def _update_ngram_corpus(self, batch: ScheduleBatch):
         # Prompt context is inserted by insert_prompt_tails.
@@ -425,7 +437,9 @@ class NGRAMWorker(BaseSpecWorker):
             )
             batch_tokens.append(put_ids)
             i += 1
-        self.ngram_corpus.batch_put(batch_tokens)
+        self.ngram_corpus.batch_put(
+            batch_tokens, namespace_masks=self._req_namespace_masks(batch)
+        )
 
     def forward_batch_generation(
         self, batch: ScheduleBatch, on_publish=None, pp_proxy_tensors=None
