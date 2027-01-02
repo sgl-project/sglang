@@ -44,13 +44,14 @@ from sglang.srt.runtime_context import (
     get_device,
     get_parallel,
 )
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import BumpAllocator, empty_context, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
     from sglang.srt.layers.moe.token_dispatcher import DispatchOutput
-    from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
 _is_hip = is_hip()
 
@@ -212,15 +213,58 @@ def _compute_mask_offset(seq_index: int, spec_info: Optional[EagleVerifyInput]) 
     return offset
 
 
+def _split_dflash_verify_input(
+    spec_info: DFlashVerifyInput, *, seqs: slice, tokens: slice
+) -> DFlashVerifyInput:
+    """One child's view of a uniform-width block verify, which has no tree fields."""
+    if spec_info.ragged_verify_layout is not None:
+        raise NotImplementedError(
+            "Two-batch overlap splits a verify at one width per request; set "
+            "SGLANG_RAGGED_VERIFY_MODE=static."
+        )
+    # Capture and idle replay carry no live tokens: their mask is the whole static
+    # buffer. A live mask is packed by request length and would need its own split.
+    is_live = spec_info.draft_token is not None and spec_info.draft_token.numel() > 0
+    if spec_info.custom_mask is not None and is_live:
+        raise NotImplementedError(
+            "Two-batch overlap does not split the custom mask of a "
+            f"{type(spec_info).__name__}."
+        )
+
+    def take(value: Optional[torch.Tensor], index: slice) -> Optional[torch.Tensor]:
+        return None if value is None else value[index]
+
+    iteration_cols = spec_info.iteration_cols
+    if spec_info.iteration_ids is not None:
+        iteration_cols = spec_info.iteration_ids.cols_slice(iteration_cols, tokens)
+    return replace(
+        spec_info,
+        draft_token=take(spec_info.draft_token, tokens),
+        positions=take(spec_info.positions, tokens),
+        live_seq_lens_cpu=take(spec_info.live_seq_lens_cpu, seqs),
+        iteration_cols=iteration_cols,
+    )
+
+
 def split_spec_info(
-    spec_info: Optional[EagleVerifyInput],
+    spec_info: Optional[SpecInput],
     start_seq_index: int,
     end_seq_index: int,
     start_token_index: int,
     end_token_index: int,
-):
+) -> Optional[SpecInput]:
     if spec_info is None:
         return None
+    if isinstance(spec_info, DFlashVerifyInput):
+        return _split_dflash_verify_input(
+            spec_info,
+            seqs=slice(start_seq_index, end_seq_index),
+            tokens=slice(start_token_index, end_token_index),
+        )
+    if not isinstance(spec_info, EagleVerifyInput):
+        raise NotImplementedError(
+            f"Two-batch overlap cannot split a {type(spec_info).__name__}."
+        )
     if spec_info.draft_token is not None:
         draft_token = spec_info.draft_token[start_token_index:end_token_index]
     else:
@@ -337,13 +381,14 @@ def compute_split_indices_for_cuda_graph_replay(
 
 
 class TboCudaGraphRunnerPlugin:
-    def __init__(self):
+    def __init__(self, *, is_draft_worker: bool = False):
+        self._is_draft_worker = is_draft_worker
         self._tbo_children_num_token_non_padded = torch.zeros(
             (2,), dtype=torch.int32, device=get_device().device
         )
 
     def capture_one_batch_size(self, batch: ForwardBatch, num_tokens: int):
-        if not is_tbo_enabled():
+        if self._is_draft_worker or not is_tbo_enabled():
             return
         token_num_per_seq = get_token_num_per_seq(
             forward_mode=batch.forward_mode, spec_info=batch.spec_info
