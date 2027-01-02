@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.fp8_bytes import e4m3_store_view
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
@@ -207,7 +208,10 @@ def _set_k_and_s_triton(
     if _is_fp8_fnuz:
         buf_fp8 = buf.view(torch.float8_e4m3fnuz)
     else:
-        buf_fp8 = buf.view(torch.float8_e4m3fn)
+        # The kernel copies K bytewise, so where Triton has no FP8 types both
+        # sides go in as uint8.
+        buf_fp8 = e4m3_store_view(buf)
+        index_k = e4m3_store_view(index_k)
     buf_fp32 = buf.view(torch.float32)
 
     _set_k_and_s_triton_kernel[(num_tokens_to_write,)](
