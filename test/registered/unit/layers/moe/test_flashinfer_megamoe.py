@@ -56,6 +56,9 @@ def _load_megamoe_module(monkeypatch):
         SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE=types.SimpleNamespace(
             get=lambda: False
         ),
+        SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE=types.SimpleNamespace(
+            get=lambda: "lsa_where_reachable"
+        ),
     )
     runtime_context = fake_modules["sglang.srt.runtime_context"]
     runtime_context.cutedsl_moe_max_num_tokens = lambda: 2048
@@ -741,6 +744,337 @@ def test_megamoe_binding_preserves_kernel_stride_for_square_weights(monkeypatch)
     bind(reloaded)
     assert weight.data_ptr() == prepared.data_ptr()
     assert torch.equal(weight.float(), reloaded.float())
+
+
+@pytest.mark.parametrize("ep_size,expected_low_cap", [(4, 512), (8, 64)])
+def test_sm120_hybrid_shares_fp4_weights_and_routes_low_vs_cake_buckets(
+    monkeypatch, ep_size, expected_low_cap
+):
+    from dataclasses import dataclass
+
+    module = _load_megamoe_module(monkeypatch)
+    _load_weight_binding(monkeypatch, module)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    runtime_ctx = sys.modules["sglang.srt.runtime_context"]
+    runtime_ctx.get_platform = lambda: types.SimpleNamespace(is_sm120=True)
+    runtime_ctx.get_parallel = lambda: types.SimpleNamespace(
+        moe_ep_group=types.SimpleNamespace(device_group="ep_pg")
+    )
+    dp_state = {"counts": [1] * ep_size}
+    dp_mod = types.ModuleType("sglang.srt.layers.dp_attention")
+    dp_mod.get_dp_global_num_tokens = lambda: dp_state["counts"]
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp_mod)
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: (
+            object()
+            if name in ("nvshmem", "nvshmem.core")
+            else real_find_spec(name, *a, **kw)
+        ),
+    )
+
+    @dataclass
+    class FakeCakeWeights:
+        w1_fp4: torch.Tensor
+        w1_sfb: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_sfb: torch.Tensor
+
+    built_layers = []
+
+    class FakeMegaLayer:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            self.calls = []
+            built_layers.append(self)
+
+        def stage_inputs(self, tensors, *, compile_tokens_per_rank=None):
+            self.calls.append(
+                (
+                    compile_tokens_per_rank,
+                    tensors.topk_ids.dtype,
+                    tensors.topk_ids.data_ptr(),
+                )
+            )
+            self._last_hidden = tensors.hidden_states
+
+        def compute_staged(self, *, output=None):
+            return self._last_hidden + (
+                1.0
+                if self.fleet_params.max_tokens_per_rank == expected_low_cap
+                else 10.0
+            )
+
+    def cake_preprocess(pack, *, hidden_size, intermediate_size):
+        perm = pack.w13.flip(1).contiguous()
+        return FakeCakeWeights(
+            w1_fp4=perm,
+            w1_sfb=pack.w13_scale.flatten(1).contiguous(),
+            w2_fp4=pack.w2,
+            w2_sfb=pack.w2_scale.flatten(1).contiguous(),
+        )
+
+    def cutedsl_preprocess(pack, *, hidden_size, intermediate_size):
+        perm = pack.w13.flip(1).contiguous().view(torch.float4_e2m1fn_x2)
+        fc2 = pack.w2.clone().view(torch.float4_e2m1fn_x2)
+        s1 = pack.w13_sf.flatten(1).contiguous()
+        s2 = pack.w2_sf.flatten(1).contiguous()
+        return (perm, s1), (fc2, s2)
+
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+    fake_moe_ep.MoEWeightPack = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.PrequantizedMoEWeights = lambda w13, w2, w13_sf, w2_sf: (
+        types.SimpleNamespace(w13=w13, w2=w2, w13_sf=w13_sf, w2_sf=w2_sf)
+    )
+    fake_moe_ep.preprocess_sm120_mxfp4_mxfp8_cake_mega_weights = cake_preprocess
+    fake_moe_ep.preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights = cutedsl_preprocess
+    fake_moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig = lambda **kw: (
+        types.SimpleNamespace(kind="cake", **kw)
+    )
+    fake_moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig = lambda **kw: (
+        types.SimpleNamespace(kind="cutedsl", **kw)
+    )
+    fake_moe_ep.BootstrapConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.FleetParams = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.MegaConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.MoEEpMegaLayer = FakeMegaLayer
+    fake_moe_ep.MoEEpTensors = lambda **kw: types.SimpleNamespace(**kw)
+    fake_flashinfer = types.ModuleType("flashinfer")
+    fake_flashinfer.moe_ep = fake_moe_ep
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+
+    layer = torch.nn.Module()
+    layer.layer_id = 3
+    layer.hidden_size = 256
+    layer.num_experts = 2 * ep_size
+    layer.moe_ep_size = ep_size
+    layer.moe_ep_rank = 0
+    layer.moe_tp_size = 1
+    layer.intermediate_size_per_partition = 128
+    layer.top_k = 2
+    layer._mega_moe_w4a4 = False
+    layer.moe_runner_config = types.SimpleNamespace(
+        is_gated=True, activation="silu", swiglu_limit=7.0
+    )
+    w13_init = torch.arange(2 * 256 * 128, dtype=torch.uint8).reshape(2, 256, 128)
+    w2_init = torch.arange(2 * 256 * 64, dtype=torch.uint8).reshape(2, 256, 64)
+    layer.register_parameter("w13_weight", torch.nn.Parameter(w13_init, False))
+    layer.register_parameter("w2_weight", torch.nn.Parameter(w2_init, False))
+    layer.register_parameter(
+        "w13_weight_scale_inv",
+        torch.nn.Parameter(torch.full((2, 256, 8), 0.5), False),
+    )
+    layer.register_parameter(
+        "w2_weight_scale_inv",
+        torch.nn.Parameter(torch.full((2, 256, 4), 2.0), False),
+    )
+
+    module.prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
+    (low_fc1, low_sf1), (low_fc2, low_sf2) = layer._flashinfer_megamoe_low_weights
+    # Zero FP4 weight duplication: Cake and Split-CuTeDSL share w13/w2 in place.
+    assert layer._flashinfer_megamoe_cake_weights.w1_fp4.data_ptr() == (
+        layer.w13_weight.data_ptr()
+    )
+    assert low_fc1.data_ptr() == layer.w13_weight.data_ptr()
+    assert low_fc2.data_ptr() == layer.w2_weight.data_ptr()
+    assert (
+        low_sf1.data_ptr() == layer._flashinfer_megamoe_cake_weights.w1_sfb.data_ptr()
+    )
+    assert (
+        low_sf2.data_ptr() == layer._flashinfer_megamoe_cake_weights.w2_sfb.data_ptr()
+    )
+
+    cake_mega = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
+    low_mega = layer._flashinfer_megamoe_low_layer
+    assert low_mega is not None
+    assert low_mega.fleet_params.max_tokens_per_rank == expected_low_cap
+    assert cake_mega.fleet_params.max_tokens_per_rank == 2048
+    assert low_mega.backend.megakernel.data_parallel_size == ep_size
+
+    quant_info = module.FlashInferMegaMoeQuantInfo(
+        mega=cake_mega, mega_forward=layer._flashinfer_megamoe_forward
+    )
+    runner_cfg = types.SimpleNamespace(routed_scaling_factor=1.0)
+
+    # Uneven DP step with max <= expected_low_cap routes to Split-CuTeDSL with int32 ids preserved.
+    x = torch.zeros((3, 256), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, -1], [-1, -1]], dtype=torch.int32)
+    ids_ptr = ids.data_ptr()
+    wts = torch.ones((3, 2), dtype=torch.float32)
+    dp_state["counts"] = [0, 3, expected_low_cap] + [1] * (ep_size - 3)
+    out_low = module.run_flashinfer_megamoe(
+        types.SimpleNamespace(
+            hidden_states=x,
+            topk_output=types.SimpleNamespace(topk_ids=ids, topk_weights=wts),
+        ),
+        quant_info,
+        runner_cfg,
+    )
+    assert torch.equal(out_low.hidden_states, torch.ones_like(x))
+    assert low_mega.calls == [(expected_low_cap, torch.int32, ids_ptr)]
+    assert cake_mega.calls == []
+
+    # Step above crossover routes to Cake and widens topk_ids to int64.
+    dp_state["counts"] = [expected_low_cap + 1] + [2] * (ep_size - 1)
+    out_high = module.run_flashinfer_megamoe(
+        types.SimpleNamespace(
+            hidden_states=x,
+            topk_output=types.SimpleNamespace(topk_ids=ids, topk_weights=wts),
+        ),
+        quant_info,
+        runner_cfg,
+    )
+    assert torch.equal(out_high.hidden_states, torch.full_like(x, 10.0))
+    assert len(cake_mega.calls) == 1
+    assert cake_mega.calls[0][:2] == (expected_low_cap + 1, torch.int64)
+
+
+def test_sm120_hybrid_falls_back_to_cake_on_single_ep_or_missing_nvshmem(monkeypatch):
+    from dataclasses import dataclass
+
+    module = _load_megamoe_module(monkeypatch)
+    _load_weight_binding(monkeypatch, module)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    runtime_ctx = sys.modules["sglang.srt.runtime_context"]
+    runtime_ctx.get_platform = lambda: types.SimpleNamespace(is_sm120=True)
+    runtime_ctx.get_parallel = lambda: types.SimpleNamespace(
+        moe_ep_group=types.SimpleNamespace(device_group="ep_pg")
+    )
+    real_find_spec = importlib.util.find_spec
+
+    def fake_missing_nvshmem(name, *a, **kw):
+        if name == "nvshmem":
+            return None
+        if name == "nvshmem.core":
+            raise ModuleNotFoundError("No module named 'nvshmem'")
+        return real_find_spec(name, *a, **kw)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_missing_nvshmem)
+
+    @dataclass
+    class FakeCakeWeights:
+        w1_fp4: torch.Tensor
+        w1_sfb: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_sfb: torch.Tensor
+
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+    fake_moe_ep.MoEWeightPack = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.PrequantizedMoEWeights = lambda *a: a
+    fake_moe_ep.preprocess_sm120_mxfp4_mxfp8_cake_mega_weights = lambda pack, **_: (
+        FakeCakeWeights(pack.w13.clone(), pack.w13_scale, pack.w2, pack.w2_scale)
+    )
+    fake_moe_ep.preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights = lambda *a, **kw: (
+        pytest.fail("should not run cutedsl preprocess without nvshmem.core")
+    )
+    fake_moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig = lambda **kw: (
+        types.SimpleNamespace(**kw)
+    )
+    fake_moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig = lambda **kw: (
+        types.SimpleNamespace(**kw)
+    )
+    fake_moe_ep.BootstrapConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.FleetParams = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.MegaConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.MoEEpMegaLayer = lambda **kw: types.SimpleNamespace(**kw)
+    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+
+    layer = _fp4_expert_layer(w4a4=False)
+    layer.moe_ep_size = 8
+    layer.num_experts = 16
+    module.prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
+    assert layer._flashinfer_megamoe_low_weights is None
+    _ = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
+    assert layer._flashinfer_megamoe_low_layer is None
+    assert layer._flashinfer_megamoe_forward is module._forward_megamoe_bucketed
+
+
+def test_sm120_hybrid_ep_group_consensus_falls_back_when_peer_fails(monkeypatch):
+    from dataclasses import dataclass
+
+    module = _load_megamoe_module(monkeypatch)
+    _load_weight_binding(monkeypatch, module)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    runtime_ctx = sys.modules["sglang.srt.runtime_context"]
+    runtime_ctx.get_platform = lambda: types.SimpleNamespace(is_sm120=True)
+    runtime_ctx.get_parallel = lambda: types.SimpleNamespace(
+        moe_ep_group=types.SimpleNamespace(device_group="ep_pg", cpu_group="ep_cpu_pg")
+    )
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: (
+            object()
+            if name in ("nvshmem", "nvshmem.core")
+            else real_find_spec(name, *a, **kw)
+        ),
+    )
+    destroyed = []
+
+    @dataclass
+    class FakeCakeWeights:
+        w1_fp4: torch.Tensor
+        w1_sfb: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_sfb: torch.Tensor
+
+    class FakeLayer:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+        def destroy(self):
+            destroyed.append(self.fleet_params.max_tokens_per_rank)
+
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+    fake_moe_ep.MoEWeightPack = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.PrequantizedMoEWeights = lambda *a: a
+    fake_moe_ep.preprocess_sm120_mxfp4_mxfp8_cake_mega_weights = lambda pack, **_: (
+        FakeCakeWeights(pack.w13.clone(), pack.w13_scale, pack.w2, pack.w2_scale)
+    )
+    fake_moe_ep.preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights = lambda pack, **_: (
+        (pack[0], pack[2]),
+        (pack[1], pack[3]),
+    )
+    fake_moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig = lambda **kw: (
+        types.SimpleNamespace(kind="cake", **kw)
+    )
+    fake_moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig = lambda **kw: (
+        types.SimpleNamespace(kind="cutedsl", **kw)
+    )
+    fake_moe_ep.BootstrapConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.FleetParams = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.MegaConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_moe_ep.MoEEpMegaLayer = FakeLayer
+    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def peer_failed_all_reduce(tensor, op=None, group=None):
+        assert group == "ep_cpu_pg"
+        tensor.zero_()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", peer_failed_all_reduce)
+
+    layer = _fp4_expert_layer(w4a4=False)
+    layer.moe_ep_size = 8
+    layer.moe_ep_rank = 0
+    layer.moe_tp_size = 1
+    layer.num_experts = 16
+    module.prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
+    assert layer._flashinfer_megamoe_low_weights is not None
+
+    _ = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
+    assert destroyed == [64]
+    assert getattr(layer, "_flashinfer_megamoe_low_layer", None) is None
+    assert layer._flashinfer_megamoe_forward is module._forward_megamoe_bucketed
 
 
 if __name__ == "__main__":
