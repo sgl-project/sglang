@@ -3,6 +3,8 @@ from typing import Optional
 import triton
 import triton.language as tl
 
+KV_INDICES_BLOCK_SIZE = 512
+_KV_INDICES_BLOCK_SIZE_TRITON = tl.constexpr(KV_INDICES_BLOCK_SIZE)
 _FLASHMLA_CREATE_KV_BLOCK_SIZE = 4096
 FLASHMLA_CREATE_KV_BLOCK_SIZE_TRITON = tl.constexpr(_FLASHMLA_CREATE_KV_BLOCK_SIZE)
 
@@ -69,6 +71,7 @@ def create_flashinfer_kv_indices_triton(
     ENTRY_PAGE_SIZE: tl.constexpr = 1,
     TOKEN_BLOCK_PARALLEL: tl.constexpr = False,
     token_mapping=None,
+    INDPTR_BLOCK_SIZE: tl.constexpr = 0,
 ):
     """Gather per-request token ids into a flat CSR kv_indices stream.
 
@@ -85,36 +88,49 @@ def create_flashinfer_kv_indices_triton(
     iteration). With the default, the kernel is the historical
     one-program-per-request loop and 1D launch sites are unaffected.
     ``token_mapping`` remaps gathered token ids in the same pass, preserving -1.
+    A power-of-two ``INDPTR_BLOCK_SIZE`` covering the batch enables the 2D
+    grid and builds ``kv_indptr`` from the lengths. The total must fit its dtype.
     """
-    BLOCK_SIZE: tl.constexpr = 512
+    BLOCK_SIZE: tl.constexpr = _KV_INDICES_BLOCK_SIZE_TRITON
     pid = tl.program_id(axis=0)
-    if TOKEN_BLOCK_PARALLEL:
+    if TOKEN_BLOCK_PARALLEL or INDPTR_BLOCK_SIZE > 0:
         blk = tl.program_id(axis=1)
         num_blk = tl.num_programs(axis=1)
     else:
         blk = 0
         num_blk = 1
 
-    # find the req pool idx, this is for batch to token
+    kv_len = tl.load(page_kernel_lens_ptr + pid).to(tl.int32)
+    num_loop = tl.cdiv(kv_len, BLOCK_SIZE)
+    if INDPTR_BLOCK_SIZE > 0:
+        if (blk != 0) & (blk >= num_loop):
+            return
+        # No inter-program synchronization. Each block derives its own start.
+        rows = tl.arange(0, INDPTR_BLOCK_SIZE)
+        prev = tl.load(page_kernel_lens_ptr + rows, mask=rows < pid, other=0)
+        kv_indices_offset = tl.sum(prev.to(tl.int64), axis=0)
+        if blk == 0:
+            tl.store(kv_indptr + pid + 1, kv_indices_offset + kv_len)
+            if pid == 0:
+                tl.store(kv_indptr, 0)
+            if kv_len == 0:
+                return
+    else:
+        if TOKEN_BLOCK_PARALLEL:
+            if blk >= num_loop:
+                return
+        kv_indices_offset = tl.load(kv_indptr + pid)
+
     req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
-    kv_indices_offset = tl.load(kv_indptr + pid)
 
     kv_start = 0
-    kv_end = 0
     if kv_start_idx:
         kv_start = tl.load(kv_start_idx + pid).to(tl.int32)
-        kv_end = kv_start
-    kv_end += tl.load(page_kernel_lens_ptr + pid).to(tl.int32)
 
-    num_loop = tl.cdiv(kv_end - kv_start, BLOCK_SIZE)
-    if TOKEN_BLOCK_PARALLEL:
-        # Blocks with no copy work exit early.
-        if blk >= num_loop:
-            return
     for i in range(blk, num_loop, num_blk):
         # index into req_to_token_ptr needs to be int64
         offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
-        mask = offset < kv_end - kv_start
+        mask = offset < kv_len
         if ENTRY_PAGE_SIZE == 1:
             data = tl.load(
                 req_to_token_ptr

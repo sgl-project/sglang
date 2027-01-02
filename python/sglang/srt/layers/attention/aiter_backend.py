@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.aiter_unified_page_table import (
     scatter_req_to_token_to_page_table_kernel,
 )
 from sglang.kernels.ops.attention.kv_indices import (
+    KV_INDICES_BLOCK_SIZE,
     create_flashinfer_kv_indices_triton,
     create_flashmla_kv_indices_triton,
     get_num_kv_index_blocks_flashmla,
@@ -3054,6 +3055,44 @@ class AiterAttnBackend(AttentionBackend):
                 final_lse = final_lse[:, : layer.tp_q_head_num].contiguous()
         return output, final_lse
 
+    def _build_decode_kv_indices(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        kv_indices: torch.Tensor,
+        batch_max_kv_len: Optional[int],
+    ) -> torch.Tensor:
+        bs = seq_lens.numel()
+        kv_indptr = self.kv_indptr[: bs + 1]
+        if bs == 0:
+            return kv_indptr.zero_()
+
+        # Each copy block repeats the prefix scan, so limit it to one tile.
+        if bs > KV_INDICES_BLOCK_SIZE:
+            torch.cumsum(seq_lens, dim=0, out=kv_indptr[1:])
+            indptr_block_size = 0
+            num_blocks = 1
+        else:
+            indptr_block_size = triton.next_power_of_2(bs)
+            width = self.max_kv_len if batch_max_kv_len is None else batch_max_kv_len
+            # 1024 is a heuristic for a few programs per CU on MI300.
+            # The strided loop covers longer rows on a fixed replay grid.
+            num_blocks = max(
+                1, min(triton.cdiv(width, KV_INDICES_BLOCK_SIZE), 1024 // bs)
+            )
+
+        create_flashinfer_kv_indices_triton[(bs, num_blocks)](
+            self.req_to_token,
+            req_pool_indices,
+            seq_lens,
+            kv_indptr,
+            None,
+            kv_indices,
+            self.req_to_token.stride(0),
+            INDPTR_BLOCK_SIZE=indptr_block_size,
+        )
+        return kv_indptr
+
     def _kv_index_blocks(self, bs: int) -> int:
         return spec_kv_index_token_blocks(
             self.max_kv_len,
@@ -3197,7 +3236,7 @@ class AiterAttnBackend(AttentionBackend):
         # Absent under the sync-free path (needs_cpu_seq_lens=False); unified
         # verify sizes from its page table instead.
         if forward_batch.seq_lens_cpu is not None:
-            batch_max_kv_len = forward_batch.seq_lens_cpu.max().item()
+            batch_max_kv_len = forward_batch.seq_lens_cpu.max().item() if bs else 0
 
         # dcp metadata
         local_kv_lens = None
@@ -3208,21 +3247,15 @@ class AiterAttnBackend(AttentionBackend):
         triton_mla_tables = triton_mla_seqused_k = None
         if forward_batch.forward_mode.is_decode_or_idle():
             if spec_info is None or forward_batch.forward_mode.is_idle():
-                kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
-                kv_indptr = kv_indptr[: bs + 1]
-
                 if not self.decode_uses_page_table:
                     kv_indices = self._get_kv_indices_scratch(
                         forward_batch.seq_lens_sum, forward_batch.seq_lens.device
                     )
-                    create_flashinfer_kv_indices_triton[(bs,)](
-                        self.req_to_token,
+                    kv_indptr = self._build_decode_kv_indices(
                         forward_batch.req_pool_indices,
                         forward_batch.seq_lens,
-                        kv_indptr,
-                        None,
                         kv_indices,
-                        self.req_to_token.stride(0),
+                        batch_max_kv_len,
                     )
 
                     if (
@@ -3239,6 +3272,8 @@ class AiterAttnBackend(AttentionBackend):
                             bs,
                         )
                 else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
                     max_q_len = 1
                     kv_indices = torch.zeros(
                         bs, batch_max_kv_len, dtype=torch.int32, device=self.device
@@ -4184,13 +4219,14 @@ class AiterAttnBackend(AttentionBackend):
         triton_mla_tables = triton_mla_seqused_k = None
         # Unified verify never reads this host max (replay sizes from
         # self.max_kv_len); torch.max(seq_lens).item() would sync every replay.
-        batch_max_kv_len = (
-            seq_lens_cpu.max().item()
-            if seq_lens_cpu is not None
-            else None
-            if forward_mode.is_target_verify() and self._use_unified_verify
-            else torch.max(seq_lens).item()
-        )
+        if bs == 0:
+            batch_max_kv_len = 0
+        elif seq_lens_cpu is not None:
+            batch_max_kv_len = seq_lens_cpu.max().item()
+        elif forward_mode.is_target_verify() and self._use_unified_verify:
+            batch_max_kv_len = None
+        else:
+            batch_max_kv_len = torch.max(seq_lens).item()
 
         if forward_mode.is_decode_or_idle():
             qo_indptr = None
@@ -4199,18 +4235,9 @@ class AiterAttnBackend(AttentionBackend):
 
             if spec_info is None or (self.decode_uses_page_table and not self.use_mla):
                 if not self.decode_uses_page_table:
-                    kv_indptr = self.kv_indptr
-                    kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
-                    kv_indptr = kv_indptr[: bs + 1]
                     kv_indices = self.cuda_graph_kv_indices
-                    create_flashinfer_kv_indices_triton[(bs,)](
-                        self.req_to_token,
-                        req_pool_indices,
-                        seq_lens,
-                        kv_indptr,
-                        None,
-                        kv_indices,
-                        self.req_to_token.stride(0),
+                    kv_indptr = self._build_decode_kv_indices(
+                        req_pool_indices, seq_lens, kv_indices, batch_max_kv_len
                     )
 
                     if (

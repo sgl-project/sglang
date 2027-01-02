@@ -75,6 +75,44 @@ class TestCreateKvIndices(CustomTestCase):
         for batch in BATCH:
             self._run_test(batch, MAX_BATCH, MAX_CONTEXT_LEN)
 
+    def test_fused_indptr_graph_replay(self):
+        """A fixed grid must copy longer replay rows and publish empty row ends."""
+        lengths = [0, 513, 131072, 511, 0]
+        rows = [0, 3, 1, 2, 0]
+        bs = len(rows)
+        table = torch.arange(4 * max(lengths), dtype=torch.int32).view(4, -1)
+        pool = torch.tensor(rows)
+        expected = torch.cat([table[r, :n] for r, n in zip(rows, lengths)])
+        for blocks, dtype in [(1, torch.int32), (7, torch.int64)]:
+            lens = torch.ones(bs, dtype=torch.int64)
+            indptr = torch.full((bs + 1,), -1, dtype=dtype)
+            indices = torch.full((expected.numel() + 1,), -1, dtype=table.dtype)
+
+            def build():
+                create_flashinfer_kv_indices_triton[(bs, blocks)](
+                    table,
+                    pool,
+                    lens,
+                    indptr,
+                    None,
+                    indices,
+                    table.stride(0),
+                    INDPTR_BLOCK_SIZE=1 << (bs - 1).bit_length(),
+                )
+
+            build()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                build()
+            lens.copy_(torch.tensor(lengths))
+            indptr.fill_(-1)
+            indices.fill_(-1)
+            graph.replay()
+            expected_indptr = torch.tensor([0, *lengths]).cumsum(0, dtype=dtype)
+            self.assertTrue(torch.equal(indptr, expected_indptr))
+            self.assertTrue(torch.equal(indices[:-1], expected))
+            self.assertEqual(indices[-1].item(), -1)
+
     def _run_page_table_test(self, batch, ps, with_window_start):
         """ENTRY_PAGE_SIZE > 1: the source is a PAGE-granular table (the unified
         pool's read table); the kernel must reconstruct token ids by the affine
