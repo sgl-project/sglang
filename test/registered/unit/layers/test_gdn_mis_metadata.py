@@ -39,18 +39,24 @@ class TestGDNMISMetadata(CustomTestCase):
                 second = build_gdn_mis_metadata(
                     self._batch(), cache_indices=slots
                 ).batch_tensors
-                for tensors, query, items in (
-                    (first, [1], [1, 1, 3, 3]),
-                    (second, [3], [3, 3, 1, 1]),
+                for tensors, query, items, empty_reset in (
+                    (first, [1], [1, 1, 3, 3], [3]),
+                    (second, [3], [3, 3, 1, 1], [1]),
                 ):
                     self.assertEqual(tensors.query_cache_indices.tolist(), query)
                     self.assertEqual(tensors.item_ssm_indices.tolist(), items)
-                    self.assertEqual(tensors.item_conv_indices.tolist(), list(range(4)))
                     self.assertEqual(tensors.query_has_initial_states.tolist(), [False])
                     self.assertEqual(
                         tensors.item_has_initial_states.tolist(), [True] * 4
                     )
                     self.assertEqual(tensors.item_ssm_indices.dtype, dtype)
+                    self.assertIsNotNone(tensors.empty_query_reset_indices)
+                    self.assertEqual(
+                        tensors.empty_query_reset_indices.tolist(), empty_reset
+                    )
+                    self.assertEqual(
+                        tensors.empty_query_reset_indices.dtype, torch.int64
+                    )
                 self.assertNotEqual(
                     first.item_ssm_indices.data_ptr(),
                     second.item_ssm_indices.data_ptr(),
@@ -134,6 +140,10 @@ class TestGDNMISMetadata(CustomTestCase):
             torch.tensor([0, 4], dtype=torch.int32),
         )
         torch.testing.assert_close(
+            metadata.query_src_start_loc,
+            torch.tensor([9], dtype=torch.int32),
+        )
+        torch.testing.assert_close(
             metadata.query_request_indices,
             torch.tensor([1], dtype=torch.int64),
         )
@@ -144,6 +154,10 @@ class TestGDNMISMetadata(CustomTestCase):
         torch.testing.assert_close(
             metadata.item_cu_seqlens,
             torch.tensor([0, 2, 6, 7], dtype=torch.int32),
+        )
+        torch.testing.assert_close(
+            metadata.item_src_start_loc,
+            torch.tensor([1, 4, 14], dtype=torch.int32),
         )
         torch.testing.assert_close(
             metadata.item_request_indices,
