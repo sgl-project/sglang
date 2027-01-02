@@ -5123,7 +5123,17 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
-                move([req], self.waiting_queue)
+                insert_at = None
+                # FCFS keeps list order, so a retracted request must return to
+                # its original arrival slot instead of the tail.
+                if is_retracted and self.schedule_policy == "fcfs":
+                    recv_time = req.time_stats.scheduler_recv_time
+                    insert_at = len(self.waiting_queue)
+                    for idx, waiting_req in enumerate(self.waiting_queue):
+                        if waiting_req.time_stats.scheduler_recv_time > recv_time:
+                            insert_at = idx
+                            break
+                move([req], self.waiting_queue, at=insert_at)
             elif not self.uocr_runtime.enqueue(
                 self.waiting_queue, req, is_retracted=is_retracted
             ):
@@ -5241,12 +5251,20 @@ class Scheduler(
         if self.enable_priority_scheduling:
             # With priority scheduling, consider aboritng an existing request based on the priority.
             # direction = 1  => smaller number = higher priority; -1 => larger number = higher priority.
-            # max(...) + (direction * priority, queue_time_start) picks the least-preferred request.
-            # Tie: later queue_time_start (newer) is evicted first. Preempt only if strictly better.
+            # max(...) + (direction * priority, tie_time) picks the least-preferred request.
+            # Tie: later tie_time is evicted first. Preempt only if strictly better.
+            # FCFS fairness is original arrival, so the tie uses scheduler_recv_time;
+            # other policies keep the current wait stamp, which a retraction refreshes.
             direction = 1 if self.schedule_low_priority_values_first else -1
+
+            def tie_time(req: Req) -> float:
+                if self.schedule_policy == "fcfs":
+                    return req.time_stats.scheduler_recv_time
+                return req.time_stats.wait_queue_entry_time
+
             key_fn = lambda req: (
                 direction * req.priority,
-                req.time_stats.wait_queue_entry_time,
+                tie_time(req),
             )
             candidate_req = max(self.waiting_queue, key=key_fn)
             abort_existing_req = (
@@ -8407,7 +8425,9 @@ class Scheduler(
                 req.time_stats.set_retract_time()
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
-                self._add_request_to_queue(req)
+                # Pause retract is a retraction: keep FCFS arrival order and
+                # restart storage-prefetch accounting for the re-prefill.
+                self._add_request_to_queue(req, is_retracted=True)
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler
