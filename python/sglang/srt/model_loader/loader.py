@@ -636,6 +636,12 @@ def _load_validated_weights(
         model.validate_loaded_weights()
 
 
+def _mark_full_weight_load_complete(model: nn.Module) -> None:
+    hook = getattr(model, "mark_full_weight_load_complete", None)
+    if callable(hook):
+        hook()
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -2141,6 +2147,7 @@ class ShardedStateLoader(BaseModelLoader):
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
         post_load_weights(model)
+        _mark_full_weight_load_complete(model)
 
     def reload_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Reload pre-sharded safetensors weights into an existing model in place."""
@@ -3077,6 +3084,7 @@ class PreshardedModelLoader(DefaultModelLoader):
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
 
+        _mark_full_weight_load_complete(model)
         return model.eval()
 
 
@@ -3845,6 +3853,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         else:
             raise ValueError("Invalid remote instance weight loader backend.")
 
+        _mark_full_weight_load_complete(model)
         return model.eval()
 
     def _verify_nccl_param_names_digest(self, model: nn.Module) -> None:
@@ -4085,6 +4094,7 @@ class RemoteModelLoader(BaseModelLoader):
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
         post_load_weights(model)
+        _mark_full_weight_load_complete(model)
 
     def _load_model_from_remote_fs(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig

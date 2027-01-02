@@ -13,8 +13,87 @@
 # ==============================================================================
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
+
+from torch import nn
+
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import is_npu
+
+_SHARED_MTP_PREFIXES = ("model.embed_tokens.", "lm_head.")
+
+_PRIMARY_MTP_WEIGHT_NAMES = frozenset(
+    {
+        "weight",
+        "qweight",
+        "weight_packed",
+        "w13_weight",
+        "w2_weight",
+        "w13_qweight",
+        "w2_qweight",
+        "w13_weight_packed",
+        "w2_weight_packed",
+    }
+)
+
+
+def begin_mtp_full_weight_load(model: nn.Module) -> None:
+    model._last_loaded_params = set()
+    model._last_incomplete_params = set()
+
+
+def record_mtp_loaded_weights(
+    model: nn.Module,
+    loaded_params: AbstractSet[str],
+    incomplete_params: AbstractSet[str] = frozenset(),
+) -> None:
+    loaded = model.__dict__.setdefault("_last_loaded_params", set())
+    incomplete = model.__dict__.setdefault("_last_incomplete_params", set())
+    loaded.update(loaded_params)
+    incomplete.update(incomplete_params)
+    incomplete -= loaded
+
+
+def validate_mtp_loaded_weights(
+    model: nn.Module,
+    loaded_params: AbstractSet[str] | None = None,
+    *,
+    incomplete_params: AbstractSet[str] | None = None,
+    shared_prefixes: tuple[str, ...] = _SHARED_MTP_PREFIXES,
+) -> None:
+    if loaded_params is None:
+        loaded_params = getattr(model, "_last_loaded_params", frozenset())
+    if incomplete_params is None:
+        incomplete_params = getattr(model, "_last_incomplete_params", frozenset())
+    touched_mtp = {
+        name
+        for name in (loaded_params | incomplete_params)
+        if not name.startswith(shared_prefixes)
+    }
+    # Online reloads from target-only fine-tuned checkpoints touch no MTP params
+    # (at most shared embed_tokens/lm_head); preserve existing valid MTP weights.
+    if getattr(model, "_has_loaded_mtp_weights", False) and not touched_mtp:
+        return
+
+    # Shared target weights and optional/online quantization scales are excluded.
+    required = {
+        name
+        for name, _ in model.named_parameters()
+        if not name.startswith(shared_prefixes)
+        and name.rsplit(".", 1)[-1] in _PRIMARY_MTP_WEIGHT_NAMES
+    }
+    missing = sorted(required - loaded_params)
+    if missing:
+        model._has_loaded_mtp_weights = False
+        preview = ", ".join(missing[:10])
+        if len(missing) > 10:
+            preview += f" (+{len(missing) - 10} more)"
+        raise ValueError(
+            f"{type(model).__name__} is missing {len(missing)}/{len(required)} "
+            f"required MTP weights, including {preview}. "
+            "Ensure the checkpoint includes mtp.* weights or disable MTP speculative decoding."
+        )
+    model._has_loaded_mtp_weights = True
 
 
 def keeps_no_quant_config(hf_config, quant_config) -> None:
