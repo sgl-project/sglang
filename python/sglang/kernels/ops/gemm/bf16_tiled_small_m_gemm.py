@@ -16,9 +16,14 @@ the MoE unpooler [8192, 4096] (16.6 vs 19.7 at 64, 20.7 vs 26.3 at 96), the TP4 
 (23.4 us with the sum; one GEMM in place of the pooler and the FP32 router GEMV).
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.inkling2_linear import fit_num_stages
 
 MIN_M = 17
 MAX_M = 64
@@ -438,13 +443,24 @@ def rowmajor_gemm_partials_split(m: int, n: int, k: int) -> int:
     return cfg[2] if cfg else 1
 
 
+@functools.cache
+def _rowmajor_stages(n: int, k: int, bm: int, device: torch.device) -> int:
+    """Pipeline stages of the tuned launch. Three stages of the larger tiles need up to 96 KB of LDS on gfx942,
+    which has 64 KB; the stage count does not change the result."""
+    bn, bk, _, _, stages = ROW_MAJOR[(n, k, bm)]
+    hip = current_arch().hip
+    if hip is None or hip.gcn_arch != "gfx942":
+        return stages
+    return fit_num_stages(stages, (bm + bn) * bk * 2, device)
+
+
 def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """FP32 split-K partials ``[SK, m, n]`` of ``x @ W.T`` for a consumer that sums them itself, or the BF16
     product ``[m, n]`` when the tuned launch does not split K."""
     m, k = x.shape
     n = weight.shape[0]
     bm = _bm(m)
-    bn, bk, sk, warps, stages = ROW_MAJOR[(n, k, bm)]
+    bn, bk, sk, warps, _ = ROW_MAJOR[(n, k, bm)]
     p = (
         torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
         if sk == 1
@@ -463,7 +479,7 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         sk,
         ROW_MAJOR_ROT.get((n, k, bm), 0),
         num_warps=warps,
-        num_stages=stages,
+        num_stages=_rowmajor_stages(n, k, bm, x.device),
         matrix_instr_nonkdim=16,
     )
     return p
