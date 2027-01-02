@@ -40,19 +40,28 @@ from torch import nn
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_defer_moss_gated_residual,
+    can_defer_moss_gated_residual_npu,
     can_use_fused_situ_softcap_mul,
     can_use_moss_gated_resnorm,
+    can_use_moss_gated_resnorm_npu,
     can_use_moss_norm_modulate,
+    can_use_moss_norm_modulate_npu,
     can_use_moss_qk_rmsnorm_rope,
+    can_use_moss_qk_rmsnorm_rope_npu,
+    can_use_moss_situ_npu,
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_modulate,
     can_use_rmsnorm_cast_before_weight_rope,
     fused_rope_rotate_half_bitexact,
     fused_situ_softcap_mul_bitexact,
     modulate_scale_shift,
+    moss_gated_resnorm_modulate_npu,
     moss_gated_resnorm_modulate_raw,
+    moss_norm_modulate_npu,
     moss_norm_modulate_raw,
+    moss_qk_rmsnorm_rope_npu,
     moss_qk_rmsnorm_rope_raw,
+    moss_situ_softcap_mul_npu,
     residual_gate_add,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_modulate_bitexact,
@@ -73,11 +82,15 @@ from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -162,6 +175,19 @@ class _RMSNorm(nn.Module):
         return y.to(x.dtype) * self.weight
 
 
+def _npu_lossless_fusions_enabled() -> bool:
+    return request_allows_lossless() and not get_bool_env_var(
+        "SGLANG_ENABLE_DETERMINISTIC_INFERENCE"
+    )
+
+
+def _has_global_forward_hooks() -> bool:
+    return bool(
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+    )
+
+
 def _situ_native(hidden, gate):
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (
         25.0 * torch.tanh(hidden / 25.0)
@@ -169,6 +195,12 @@ def _situ_native(hidden, gate):
 
 
 def _situ(hidden, gate):
+    if (
+        hidden.device.type == "npu"
+        and _npu_lossless_fusions_enabled()
+        and can_use_moss_situ_npu(hidden, gate)
+    ):
+        return moss_situ_softcap_mul_npu(hidden, gate)
     if not can_use_fused_situ_softcap_mul(device=hidden.device, dtype=hidden.dtype):
         return _situ_native(hidden, gate)
     return _SITU_FUSION.run(
@@ -216,6 +248,16 @@ def _attention(q, k, v, rope, heads, attention, attn_mask_meta=None):
 
 def _norm_modulate(norm, x, scale, shift):
     if (
+        x.device.type == "npu"
+        and _npu_lossless_fusions_enabled()
+        and not _has_global_forward_hooks()
+        and type(norm) is _RMSNorm
+        and not norm._forward_pre_hooks
+        and not norm._forward_hooks
+        and can_use_moss_norm_modulate_npu(x, norm.weight, scale, shift)
+    ):
+        return moss_norm_modulate_npu(x, norm.weight, scale, shift)
+    if (
         type(norm) is _RMSNorm
         and not norm._forward_pre_hooks
         and not norm._forward_hooks
@@ -245,6 +287,20 @@ def _norm_modulate(norm, x, scale, shift):
 
 
 def _gated_resnorm_modulate(residual, update, gate, norm, scale, shift):
+    if (
+        residual.device.type == "npu"
+        and _npu_lossless_fusions_enabled()
+        and not _has_global_forward_hooks()
+        and type(norm) is _RMSNorm
+        and not norm._forward_pre_hooks
+        and not norm._forward_hooks
+        and can_use_moss_gated_resnorm_npu(
+            residual, update, gate, norm.weight, scale, shift
+        )
+    ):
+        return moss_gated_resnorm_modulate_npu(
+            residual, update, gate, norm.weight, scale, shift
+        )
     if (
         type(norm) is _RMSNorm
         and not norm._forward_pre_hooks
@@ -293,6 +349,21 @@ def _qk_norm_rope(q_norm, k_norm, q, k, rope, heads):
     q4 = q.unflatten(-1, (heads, -1))
     k4 = k.unflatten(-1, (heads, -1))
     sin, cos = (part.flatten(0, 1) for part in rope)
+    if (
+        q4.device.type == "npu"
+        and _npu_lossless_fusions_enabled()
+        and not _has_global_forward_hooks()
+        and type(q_norm) is _RMSNorm
+        and type(k_norm) is _RMSNorm
+        and not q_norm._forward_pre_hooks
+        and not q_norm._forward_hooks
+        and not k_norm._forward_pre_hooks
+        and not k_norm._forward_hooks
+        and can_use_moss_qk_rmsnorm_rope_npu(
+            q4, k4, q_norm.weight, k_norm.weight, cos, sin
+        )
+    ):
+        return moss_qk_rmsnorm_rope_npu(q4, k4, q_norm.weight, k_norm.weight, cos, sin)
     if (
         type(q_norm) is _RMSNorm
         and type(k_norm) is _RMSNorm
@@ -462,10 +533,16 @@ class _Block(nn.Module):
         )
         dtype = self.proj["qkv"].weight.dtype
         ffn_out = self._ffn(y2_pair.to(dtype))
-        if (
-            defer_output_residual
-            and can_defer_moss_gated_residual(x_pair, ffn_out, gate_f)
-            and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+        if defer_output_residual and (
+            (
+                can_defer_moss_gated_residual(x_pair, ffn_out, gate_f)
+                and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+            )
+            or (
+                x_pair.device.type == "npu"
+                and _npu_lossless_fusions_enabled()
+                and can_defer_moss_gated_residual_npu(x_pair, ffn_out, gate_f)
+            )
         ):
             return (x_pair, ffn_out, gate_f)
         return residual_gate_add(x_pair, ffn_out, gate_f[:, None])
@@ -510,10 +587,16 @@ class _Block(nn.Module):
             x, attn_out, gate_a, self.norm2, scale_f, shift_f
         )
         ffn_out = self._ffn(y.to(dtype))
-        if (
-            defer_output_residual
-            and can_defer_moss_gated_residual(x, ffn_out, gate_f)
-            and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+        if defer_output_residual and (
+            (
+                can_defer_moss_gated_residual(x, ffn_out, gate_f)
+                and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+            )
+            or (
+                x.device.type == "npu"
+                and _npu_lossless_fusions_enabled()
+                and can_defer_moss_gated_residual_npu(x, ffn_out, gate_f)
+            )
         ):
             return (x, ffn_out, gate_f)
         return residual_gate_add(x, ffn_out, gate_f[:, None])
