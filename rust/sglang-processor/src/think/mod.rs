@@ -46,7 +46,7 @@ impl Default for ReasoningOptions {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ThinkConfig {
     /// `BaseReasoningFormatDetector` / `_ThinkToolCallDetector` over these tokens.
-    Tags(TagConfig),
+    Tags(&'static TagConfig),
     /// `KimiK3Detector`, which overrides the base splitting.
     KimiK3,
     Beam,
@@ -67,6 +67,17 @@ impl ThinkConfig {
                 ReasoningDefault::always()
             }
             ThinkConfig::Qwen4 => ReasoningDefault::on_unless("enable_thinking"),
+        }
+    }
+
+    /// Whether `ChatModel::thinking` resolves this parser's initial reasoning
+    /// state directly without prompt-suffix or custom request inspection.
+    #[cfg(feature = "openai")]
+    pub(crate) fn supports_request_thinking(&self) -> bool {
+        match self {
+            ThinkConfig::Beam | ThinkConfig::KimiK3 | ThinkConfig::Step5 => true,
+            ThinkConfig::MiniMaxM3 | ThinkConfig::Muse | ThinkConfig::Qwen4 => false,
+            ThinkConfig::Tags(tags) => tags.request_thinking,
         }
     }
 
@@ -240,6 +251,23 @@ pub(crate) struct TagConfig {
     // Read only by the OpenAI layer.
     #[cfg_attr(not(feature = "openai"), allow(dead_code))]
     pub reasoning_default: ReasoningDefault,
+    #[cfg_attr(not(feature = "openai"), allow(dead_code))]
+    pub request_thinking: bool,
+}
+
+impl TagConfig {
+    const fn max_tag_len(&self) -> usize {
+        let mut max = self.start_text.len();
+        if self.end.len() > max {
+            max = self.end.len();
+        }
+        if let Some(tool) = self.tool_start
+            && tool.len() > max
+        {
+            max = tool.len();
+        }
+        max
+    }
 }
 
 /// A detector's `reasoning_default`: default `on`, toggled by `kwarg` when set,
@@ -294,52 +322,40 @@ impl ReasoningDefault {
 /// Streaming and one-shot `<think>` splitting, as SGLang's base detector does it.
 #[derive(Debug, Clone)]
 pub(crate) struct TagDetector {
-    start: &'static str,
-    start_text: &'static str,
-    end: &'static str,
-    tool_start: Option<&'static str>,
-    tool_start_at_line_start: bool,
-    tool_call_ends_thinking: bool,
+    config: &'static TagConfig,
     in_reasoning: bool,
     stream_reasoning: bool,
     force_nonempty_content: bool,
-    previous_content: String,
+    previous_had_end: bool,
     buffer: String,
-    streamed_reasoning_tail: String,
+    scanned_upto: usize,
+    last_streamed_char: Option<char>,
     tool_start_tail: String,
     stripped_think_start: bool,
     accumulated_reasoning: String,
 }
 
 impl TagDetector {
-    pub(crate) fn new(config: TagConfig, options: &ReasoningOptions) -> Self {
+    pub(crate) fn new(config: &'static TagConfig, options: &ReasoningOptions) -> Self {
         let initial_force = match config.force {
             ForceMode::Optional => options.force_reasoning.unwrap_or(false),
             ForceMode::DefaultTrue => options.force_reasoning.unwrap_or(true),
             ForceMode::AlwaysTrue => true,
             ForceMode::AlwaysFalse => false,
         };
-        let previous_content = options.previous_content.clone().unwrap_or_default();
-        let in_reasoning = markers_leave_reasoning_open(
-            config.start,
-            config.end,
-            &previous_content,
-            initial_force,
-        );
+        let previous_content = options.previous_content.as_deref().unwrap_or_default();
+        let in_reasoning =
+            markers_leave_reasoning_open(config.start, config.end, previous_content, initial_force);
         Self {
-            start: config.start,
-            start_text: config.start_text,
-            end: config.end,
-            tool_start: config.tool_start,
-            tool_start_at_line_start: config.tool_start_at_line_start,
-            tool_call_ends_thinking: config.tool_call_ends_thinking,
+            config,
             in_reasoning,
             stream_reasoning: options.stream_reasoning,
             force_nonempty_content: config.default_force_nonempty_content
                 || options.force_nonempty_content,
-            previous_content,
+            previous_had_end: previous_content.contains(config.end),
             buffer: String::new(),
-            streamed_reasoning_tail: String::new(),
+            scanned_upto: 0,
+            last_streamed_char: None,
             tool_start_tail: String::new(),
             stripped_think_start: false,
             accumulated_reasoning: String::new(),
@@ -352,10 +368,15 @@ impl TagDetector {
 
     fn set_in_reasoning(&mut self, in_reasoning: bool) {
         self.in_reasoning = in_reasoning;
+        self.scanned_upto = 0;
     }
 
     fn buffer(&self) -> &str {
         &self.buffer
+    }
+
+    fn stripped_think_start(&self) -> bool {
+        self.stripped_think_start
     }
 
     fn mark_stripped_think_start(&mut self) {
@@ -369,33 +390,33 @@ impl TagDetector {
     }
 
     fn parse_impl(&mut self, text: &str) -> (String, String) {
-        if self.tool_call_ends_thinking
+        if self.config.tool_call_ends_thinking
             && !self.in_reasoning
-            && let Some(opener) = text.find(self.start)
+            && let Some(opener) = text.find(self.config.start)
             && opener > 0
-            && self.find_tool_start(text, "").is_some_and(|t| t < opener)
+            && self.find_tool_start(text, None).is_some_and(|t| t < opener)
         {
             return (String::new(), text.to_owned());
         }
-        let in_reasoning = self.in_reasoning || text.contains(self.start);
+        let in_reasoning = self.in_reasoning || text.contains(self.config.start);
         if !in_reasoning {
             return (String::new(), text.to_owned());
         }
         let mut processed = text;
-        while let Some(rest) = processed.strip_prefix(self.start_text) {
+        while let Some(rest) = processed.strip_prefix(self.config.start_text) {
             processed = rest;
         }
-        let end = processed.split_once(self.end);
+        let end = processed.split_once(self.config.end);
         // BaseReasoningFormatDetector.detect_and_parse stops at the first marker.
-        if self.in_reasoning || !self.previous_content.contains(self.end) {
-            if let Some(idx) = self.find_tool_start(processed, "")
+        if self.in_reasoning || !self.previous_had_end {
+            if let Some(idx) = self.find_tool_start(processed, None)
                 && end.is_none_or(|(reasoning, _)| idx < reasoning.len())
             {
                 return (processed[..idx].to_owned(), processed[idx..].to_owned());
             }
             if end.is_none() {
                 return (
-                    self.strip_partial_tool_start(processed, "").to_owned(),
+                    self.strip_partial_tool_start(processed, None).to_owned(),
                     String::new(),
                 );
             }
@@ -412,26 +433,45 @@ impl TagDetector {
         if self.force_nonempty_content {
             if self.in_reasoning {
                 self.accumulated_reasoning.push_str(&split.0);
-            } else {
-                self.accumulated_reasoning.clear();
+            } else if !self.accumulated_reasoning.is_empty() {
+                self.accumulated_reasoning = String::new();
             }
         }
         split
     }
 
+    fn is_partial_tag(&self, text: &str) -> bool {
+        text.len() < self.config.max_tag_len()
+            && [
+                Some(self.config.start_text),
+                Some(self.config.end),
+                self.config.tool_start,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|token| token.starts_with(text) && token.len() > text.len())
+    }
+
     fn push_impl(&mut self, text: &str) -> (String, String) {
+        if !self.in_reasoning
+            && self.stripped_think_start
+            && self.buffer.is_empty()
+            && !self.is_partial_tag(text)
+        {
+            return (String::new(), text.to_owned());
+        }
         // The template may open reasoning without a generated <think>. Once
         // a tool starts, a later <think> is part of its arguments.
-        if self.tool_call_ends_thinking
+        if self.config.tool_call_ends_thinking
             && !self.stripped_think_start
-            && let Some(token) = self.tool_start
+            && let Some(token) = self.config.tool_start
         {
             // A reasoning end can flush part of the marker before it is complete.
             let mut pending = std::mem::take(&mut self.tool_start_tail);
             pending.push_str(text);
-            let tool = self.find_tool_start(&pending, "");
+            let tool = self.find_tool_start(&pending, None);
             if let Some(tool) = tool
-                && !pending[..tool].contains(self.start)
+                && !pending[..tool].contains(self.config.start)
             {
                 self.stripped_think_start = true;
             } else {
@@ -446,75 +486,101 @@ impl TagDetector {
             }
         }
         self.buffer.push_str(text);
-        let mut current = self.buffer.clone();
-        let partial = [Some(self.start_text), Some(self.end), self.tool_start]
-            .into_iter()
-            .flatten()
-            .any(|token| token.starts_with(current.as_str()) && token != current);
-        if partial {
+        if self.is_partial_tag(&self.buffer) {
             return Default::default();
         }
-        if !self.stripped_think_start && current.contains(self.start_text) {
-            current = current.replacen(self.start_text, "", 1);
-            self.buffer = current.clone();
+        debug_assert!(self.scanned_upto <= self.buffer.len());
+        let max_tag_len = self.config.max_tag_len();
+        let mut scan_from = self.buffer.floor_char_boundary(
+            self.scanned_upto
+                .saturating_sub(max_tag_len.saturating_sub(1)),
+        );
+        if !self.stripped_think_start
+            && let Some(rel) = self.buffer[scan_from..].find(self.config.start_text)
+        {
+            let idx = scan_from + rel;
+            self.buffer.drain(idx..idx + self.config.start_text.len());
             self.stripped_think_start = true;
             self.in_reasoning = true;
+            self.tool_start_tail = String::new();
+            self.scanned_upto = 0;
+            scan_from = 0;
         }
         if self.in_reasoning {
-            let end = current.find(self.end);
-            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail)
+            let end = self.buffer[scan_from..]
+                .find(self.config.end)
+                .map(|rel| scan_from + rel);
+            let preceded_by = self.buffer[..scan_from]
+                .chars()
+                .next_back()
+                .or(self.last_streamed_char);
+            let tool = self
+                .find_tool_start(&self.buffer[scan_from..], preceded_by)
+                .map(|rel| scan_from + rel);
+            if let Some(idx) = tool
                 && end.is_none_or(|end| idx < end)
             {
-                self.buffer.clear();
                 self.in_reasoning = false;
-                return (current[..idx].to_owned(), current[idx..].to_owned());
+                self.scanned_upto = 0;
+                return split_buffer(std::mem::take(&mut self.buffer), idx, 0);
             }
             if let Some(idx) = end {
-                self.buffer.clear();
                 self.in_reasoning = false;
-                return (
-                    current[..idx].to_owned(),
-                    current[idx + self.end.len()..].to_owned(),
-                );
+                self.scanned_upto = 0;
+                return split_buffer(std::mem::take(&mut self.buffer), idx, self.config.end.len());
             }
             if !self.stream_reasoning {
+                self.scanned_upto = self.buffer.len();
                 return Default::default();
             }
-            let mut holdback_tokens = vec![self.end];
-            holdback_tokens.extend(self.tool_start);
-            if !self.stripped_think_start {
-                holdback_tokens.push(self.start_text);
+            let holdback = beam_format::longest_literal_prefix_hold(
+                &self.buffer,
+                &[
+                    self.config.end,
+                    self.config.tool_start.unwrap_or(""),
+                    if self.stripped_think_start {
+                        ""
+                    } else {
+                        self.config.start_text
+                    },
+                ],
+            );
+            self.scanned_upto = 0;
+            if holdback == self.buffer.len() {
+                return Default::default();
             }
-            let holdback = holdback_tokens
-                .into_iter()
-                .map(|token| ends_with_partial_token(&current, token))
-                .max()
-                .unwrap_or(0);
-            let (reasoning, held) = current.split_at(current.len() - holdback);
-            self.buffer = held.to_owned();
-            if let Some(last) = reasoning.chars().last() {
-                self.streamed_reasoning_tail = last.to_string();
+            let mut current = std::mem::take(&mut self.buffer);
+            if holdback > 0 {
+                let split = current.len() - holdback;
+                self.buffer.push_str(&current[split..]);
+                current.truncate(split);
             }
-            return (reasoning.to_owned(), String::new());
+            if let Some(last) = current.chars().next_back() {
+                self.last_streamed_char = Some(last);
+            }
+            return (current, String::new());
         }
-        self.buffer.clear();
-        (String::new(), current)
+        self.scanned_upto = 0;
+        (String::new(), std::mem::take(&mut self.buffer))
     }
 
     /// `finish`: flush what the stream still holds when it ends.
     pub(crate) fn finish(&mut self) -> (String, String) {
+        self.scanned_upto = 0;
+        let mut buffer = std::mem::take(&mut self.buffer);
         if !self.in_reasoning {
-            return (String::new(), std::mem::take(&mut self.buffer));
+            return (String::new(), buffer);
         }
-        let buffer = std::mem::take(&mut self.buffer);
-        let buffer = buffer
-            .strip_prefix(self.start_text)
-            .unwrap_or(&buffer)
-            .to_owned();
-        let tail = self.streamed_reasoning_tail.clone();
-        let buffer = self.strip_partial_tool_start(&buffer, &tail).to_owned();
+        if buffer.starts_with(self.config.start_text) {
+            buffer.drain(..self.config.start_text.len());
+        }
+        let keep = self
+            .strip_partial_tool_start(&buffer, self.last_streamed_char)
+            .len();
+        buffer.truncate(keep);
         if self.force_nonempty_content {
-            let normal = std::mem::take(&mut self.accumulated_reasoning) + &buffer;
+            let mut normal = std::mem::take(&mut self.accumulated_reasoning);
+            normal.push_str(&buffer);
             return (String::new(), normal);
         }
         (buffer, String::new())
@@ -528,15 +594,14 @@ impl TagDetector {
     }
 
     /// The first tool-start token that interrupts reasoning; `preceded_by` is
-    /// the character before `text`.
-    fn find_tool_start(&self, text: &str, preceded_by: &str) -> Option<usize> {
-        let token = self.tool_start?;
+    /// the character immediately before `text`.
+    fn find_tool_start(&self, text: &str, preceded_by: Option<char>) -> Option<usize> {
+        let token = self.config.tool_start?;
         let mut from = 0;
         while let Some(found) = text[from..].find(token) {
             let idx = from + found;
-            let prev = text[..idx].chars().last().map(String::from);
-            let prev = prev.as_deref().unwrap_or(preceded_by);
-            if !self.tool_start_at_line_start || prev.is_empty() || prev == "\n" {
+            let prev = text[..idx].chars().next_back().or(preceded_by);
+            if !self.config.tool_start_at_line_start || prev.is_none() || prev == Some('\n') {
                 return Some(idx);
             }
             from = idx + token.chars().next().map_or(1, char::len_utf8);
@@ -545,35 +610,37 @@ impl TagDetector {
     }
 
     /// Drop a trailing partial tool-start token that begins a line.
-    fn strip_partial_tool_start<'a>(&self, text: &'a str, preceded_by: &str) -> &'a str {
-        let Some(token) = self.tool_start.filter(|_| self.tool_start_at_line_start) else {
+    fn strip_partial_tool_start<'a>(&self, text: &'a str, preceded_by: Option<char>) -> &'a str {
+        let Some(token) = self
+            .config
+            .tool_start
+            .filter(|_| self.config.tool_start_at_line_start)
+        else {
             return text;
         };
-        let n = ends_with_partial_token(text, token);
+        let n = beam_format::longest_literal_prefix_hold(text, &[token]);
         if n == 0 {
             return text;
         }
         let start = text.len() - n;
-        let prev = text[..start].chars().last().map(String::from);
-        match prev.as_deref().unwrap_or(preceded_by) {
-            "" | "\n" => &text[..start],
+        let prev = text[..start].chars().next_back().or(preceded_by);
+        match prev {
+            None | Some('\n') => &text[..start],
             _ => text,
         }
     }
 }
 
-/// Byte length of the longest suffix of `buffer` that is a strict prefix of `token`.
-fn ends_with_partial_token(buffer: &str, token: &str) -> usize {
-    let max = buffer
-        .chars()
-        .count()
-        .min(token.chars().count().saturating_sub(1));
-    let starts: Vec<usize> = buffer.char_indices().map(|(i, _)| i).collect();
-    (1..=max)
-        .rev()
-        .map(|n| starts[starts.len() - n])
-        .find(|&start| token.starts_with(&buffer[start..]))
-        .map_or(0, |start| buffer.len() - start)
+fn split_buffer(mut buf: String, idx: usize, skip: usize) -> (String, String) {
+    if idx == 0 {
+        if skip > 0 {
+            buf.drain(..skip);
+        }
+        return (String::new(), buf);
+    }
+    let normal = buf[idx + skip..].to_owned();
+    buf.truncate(idx);
+    (buf, normal)
 }
 
 #[cfg(test)]
@@ -747,6 +814,86 @@ mod tests {
                 String::new(),
                 "ans<|open|>tools<|sep|>raw<|close|>think".to_owned()
             )
+        );
+    }
+
+    /// Incremental rescanning under `stream_reasoning = false` preserves exact
+    /// splitting across multi-byte UTF-8 boundaries, split tags, and spliced `<think>`.
+    #[test]
+    fn unstreamed_rescan_preserves_multibyte_and_split_tag_boundaries() {
+        let unstreamed = ReasoningOptions {
+            force_reasoning: Some(true),
+            stream_reasoning: false,
+            ..Default::default()
+        };
+        let cases: &[(&str, &[&str], (&str, &str))] = &[
+            (
+                "kimi",
+                &["◁think▷0123456789αβγ◁/th", "ink▷done"],
+                ("0123456789αβγ", "done"),
+            ),
+            (
+                "glm45",
+                &["0123456789αβγ</thi<think", ">nk>after"],
+                ("0123456789αβγ", "after"),
+            ),
+            (
+                "glm45",
+                &["0123456789αβγ<tool_", "call>fn()</tool_call>"],
+                ("0123456789αβγ", "<tool_call>fn()</tool_call>"),
+            ),
+            (
+                "qwen4",
+                &["0123456789αβγ</th", "ink>ans"],
+                ("0123456789αβγ", "ans"),
+            ),
+        ];
+        for &(parser, chunks, (want_r, want_n)) in cases {
+            let config = think_config(parser).unwrap();
+            let expected = (want_r.to_owned(), want_n.to_owned());
+            let joined = chunks.concat();
+            assert_eq!(
+                stream_detector(config, &unstreamed, chunks.iter().copied()),
+                expected,
+                "{parser}: {chunks:?}"
+            );
+            assert_eq!(
+                stream_detector(config, &unstreamed, one_char_chunks(&joined)),
+                expected,
+                "{parser} one-char: {joined:?}"
+            );
+        }
+        // Verify line-start `tool_start` checks the char immediately before `scan_from`.
+        const LINE_TOOL: TagConfig = TagConfig {
+            start: "<think>",
+            start_text: "<think>",
+            end: "</think>",
+            tool_start: Some("<tool_call>"),
+            tool_start_at_line_start: true,
+            tool_call_ends_thinking: false,
+            force: ForceMode::AlwaysTrue,
+            default_force_nonempty_content: false,
+            reasoning_default: ReasoningDefault::always(),
+            request_thinking: false,
+        };
+        let mut detector = TagDetector::new(&LINE_TOOL, &unstreamed);
+        assert_eq!(
+            detector.push("0123456789\n<tool_call"),
+            ("".into(), "".into())
+        );
+        assert_eq!(
+            detector.push(">fn()"),
+            ("0123456789\n".into(), "<tool_call>fn()".into())
+        );
+        let mut mid_line = TagDetector::new(&LINE_TOOL, &unstreamed);
+        assert_eq!(
+            mid_line.push("0123456789x<tool_call"),
+            ("".into(), "".into())
+        );
+        assert_eq!(mid_line.push(">fn()"), ("".into(), "".into()));
+        assert_eq!(
+            mid_line.finish(),
+            ("0123456789x<tool_call>fn()".into(), "".into())
         );
     }
 }

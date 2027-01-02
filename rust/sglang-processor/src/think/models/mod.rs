@@ -38,6 +38,7 @@ const fn tag(
         force: ForceMode::Optional,
         default_force_nonempty_content: false,
         reasoning_default,
+        request_thinking: false,
     }
 }
 
@@ -45,12 +46,14 @@ const fn think_tool_call(reasoning_default: ReasoningDefault) -> TagConfig {
     TagConfig {
         tool_start: Some("<tool_call>"),
         tool_call_ends_thinking: true,
+        request_thinking: true,
         ..tag("<think>", "</think>", reasoning_default)
     }
 }
 
 const DEEPSEEK_R1: TagConfig = TagConfig {
     force: ForceMode::AlwaysTrue,
+    request_thinking: true,
     ..tag("<think>", "</think>", ReasoningDefault::always())
 };
 
@@ -79,11 +82,13 @@ const DEEPSEEK_V4: TagConfig = tag(
 
 const KIMI: TagConfig = TagConfig {
     force: ForceMode::AlwaysFalse,
+    request_thinking: true,
     ..tag("◁think▷", "◁/think▷", ReasoningDefault::always())
 };
 
 const KIMI_K2: TagConfig = TagConfig {
     tool_start: Some("<|tool_calls_section_begin|>"),
+    request_thinking: true,
     ..tag(
         "<think>",
         "</think>",
@@ -124,10 +129,22 @@ const IQUEST_Q1: TagConfig = TagConfig {
     )
 };
 
+fn lowercase_ascii<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 /// The native detector a canonical Python `DetectorMap` `--reasoning-parser`
 /// name selects (32/43 entries).
 pub(crate) fn think_config(reasoning_parser: &str) -> Option<ThinkConfig> {
-    match reasoning_parser.to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; 32];
+    match lowercase_ascii(reasoning_parser, &mut buf)? {
         // Custom subclass state machines.
         "beam" => Some(ThinkConfig::Beam),
         "kimi_k3" => Some(ThinkConfig::KimiK3),
@@ -136,22 +153,22 @@ pub(crate) fn think_config(reasoning_parser: &str) -> Option<ThinkConfig> {
         "qwen4" => Some(ThinkConfig::Qwen4),
         "step5" => Some(ThinkConfig::Step5),
         // Declarative `BaseReasoningFormatDetector` / `_ThinkToolCallDetector` subclasses.
-        "deepseek-r1" | "step3" | "step3p5" | "gigachat35" => Some(ThinkConfig::Tags(DEEPSEEK_R1)),
+        "deepseek-r1" | "step3" | "step3p5" | "gigachat35" => Some(ThinkConfig::Tags(&DEEPSEEK_R1)),
         "qwen3" | "glm45" | "dots" | "nanbeige" | "interns1" | "nemotron_3" => {
-            Some(ThinkConfig::Tags(QWEN3))
+            Some(ThinkConfig::Tags(&QWEN3))
         }
-        "qwen3-thinking" | "minimax" => Some(ThinkConfig::Tags(QWEN3_FORCED)),
-        "ling3" | "xing4_0" => Some(ThinkConfig::Tags(QWEN3_NONEMPTY)),
-        "deepseek-v3" => Some(ThinkConfig::Tags(DEEPSEEK_V3)),
-        "mimo" | "poolside_v1" => Some(ThinkConfig::Tags(EXPLICIT_ENABLE_THINKING_TOOL)),
-        "flint" => Some(ThinkConfig::Tags(FLINT)),
-        "deepseek-v4" | "deepseek-v41" => Some(ThinkConfig::Tags(DEEPSEEK_V4)),
-        "kimi" => Some(ThinkConfig::Tags(KIMI)),
-        "kimi_k2" => Some(ThinkConfig::Tags(KIMI_K2)),
-        "gemma4" => Some(ThinkConfig::Tags(GEMMA4)),
-        "ernie55" => Some(ThinkConfig::Tags(ERNIE55)),
-        "ergo" => Some(ThinkConfig::Tags(ERGO)),
-        "iquest_q1" => Some(ThinkConfig::Tags(IQUEST_Q1)),
+        "qwen3-thinking" | "minimax" => Some(ThinkConfig::Tags(&QWEN3_FORCED)),
+        "ling3" | "xing4_0" => Some(ThinkConfig::Tags(&QWEN3_NONEMPTY)),
+        "deepseek-v3" => Some(ThinkConfig::Tags(&DEEPSEEK_V3)),
+        "mimo" | "poolside_v1" => Some(ThinkConfig::Tags(&EXPLICIT_ENABLE_THINKING_TOOL)),
+        "flint" => Some(ThinkConfig::Tags(&FLINT)),
+        "deepseek-v4" | "deepseek-v41" => Some(ThinkConfig::Tags(&DEEPSEEK_V4)),
+        "kimi" => Some(ThinkConfig::Tags(&KIMI)),
+        "kimi_k2" => Some(ThinkConfig::Tags(&KIMI_K2)),
+        "gemma4" => Some(ThinkConfig::Tags(&GEMMA4)),
+        "ernie55" => Some(ThinkConfig::Tags(&ERNIE55)),
+        "ergo" => Some(ThinkConfig::Tags(&ERGO)),
+        "iquest_q1" => Some(ThinkConfig::Tags(&IQUEST_Q1)),
         _ => None,
     }
 }
@@ -161,8 +178,11 @@ pub(crate) fn think_config(reasoning_parser: &str) -> Option<ThinkConfig> {
 /// until their request-side serving semantics are verified.
 #[cfg(feature = "openai")]
 pub(crate) fn openai_think_config(reasoning_parser: &str) -> Option<ThinkConfig> {
-    match reasoning_parser.to_ascii_lowercase().as_str() {
-        "beam" | "glm45" | "kimi_k3" | "qwen3" => think_config(reasoning_parser),
+    let mut buf = [0u8; 32];
+    match lowercase_ascii(reasoning_parser, &mut buf)? {
+        "beam" => Some(ThinkConfig::Beam),
+        "kimi_k3" => Some(ThinkConfig::KimiK3),
+        "glm45" | "qwen3" => Some(ThinkConfig::Tags(&QWEN3)),
         _ => None,
     }
 }
@@ -178,13 +198,7 @@ pub(crate) fn openai_think_config(reasoning_parser: &str) -> Option<ThinkConfig>
 /// to `prompt_starts_in_reasoning` or custom handling.
 #[cfg(feature = "openai")]
 pub(crate) fn request_thinking_config(reasoning_parser: &str) -> Option<ThinkConfig> {
-    match reasoning_parser.to_ascii_lowercase().as_str() {
-        "beam" | "glm45" | "kimi_k3" | "qwen3" | "kimi_k2" | "nemotron_3" | "dots" | "nanbeige"
-        | "interns1" | "qwen3-thinking" | "minimax" | "ling3" | "xing4_0" | "deepseek-v3"
-        | "mimo" | "poolside_v1" | "flint" | "deepseek-r1" | "step3" | "step3p5" | "gigachat35"
-        | "step5" | "kimi" => think_config(reasoning_parser),
-        _ => None,
-    }
+    think_config(reasoning_parser).filter(ThinkConfig::supports_request_thinking)
 }
 
 /// Mirrors `serving_chat.py::_text_opens_inline_reasoning`: whether the final
@@ -210,7 +224,11 @@ pub fn prompt_starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) 
     let Some(parser) = reasoning_parser else {
         return false;
     };
-    match parser.to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; 32];
+    let Some(lower) = lowercase_ascii(parser, &mut buf) else {
+        return false;
+    };
+    match lower {
         "qwen4" => text_opens_inline_reasoning(prompt, "<think>", "</think>"),
         "deepseek-v4" | "deepseek-v41" => prompt.trim_end().ends_with("<think>"),
         "minimax-m3" => prompt.trim_end().ends_with("<mm:think>"),

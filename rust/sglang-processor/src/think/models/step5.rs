@@ -18,6 +18,7 @@ const TAG_CONFIG: TagConfig = TagConfig {
     force: ForceMode::AlwaysTrue,
     default_force_nonempty_content: false,
     reasoning_default: ReasoningDefault::always(),
+    request_thinking: true,
 };
 
 #[derive(Debug, Clone)]
@@ -27,7 +28,7 @@ pub(crate) struct Step5Detector {
 
 impl Step5Detector {
     pub(crate) fn new(options: &ReasoningOptions) -> Self {
-        let mut base = TagDetector::new(TAG_CONFIG, options);
+        let mut base = TagDetector::new(&TAG_CONFIG, options);
         if options
             .previous_content
             .as_deref()
@@ -46,10 +47,15 @@ impl Step5Detector {
         if !self.base.in_reasoning() {
             return (String::new(), text.to_owned());
         }
-        let mut pending = self.base.buffer().to_owned();
-        pending.push_str(text);
-        if !(pending.starts_with(THINK_OPEN) || THINK_OPEN.starts_with(pending.as_str())) {
-            self.base.mark_stripped_think_start();
+        if !self.base.stripped_think_start() {
+            let buf = self.base.buffer();
+            let matches_open = match THINK_OPEN.strip_prefix(buf) {
+                Some(rest) => text.starts_with(rest) || rest.starts_with(text),
+                None => buf.starts_with(THINK_OPEN),
+            };
+            if !matches_open {
+                self.base.mark_stripped_think_start();
+            }
         }
         self.base.push(text)
     }

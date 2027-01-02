@@ -2,7 +2,8 @@
 //! controls whether output starts in reasoning; only `</think>` ends it, and
 //! only an echoed leading `<think>` at the very start of output is stripped.
 
-use crate::think::{ReasoningOptions, ends_with_partial_token};
+use crate::beam_format::longest_literal_prefix_hold;
+use crate::think::{ReasoningOptions, split_buffer};
 
 pub(super) const THINK_OPEN: &str = "<think>";
 pub(super) const THINK_END: &str = "</think>";
@@ -14,6 +15,7 @@ pub(crate) struct Qwen4Detector {
     stream_reasoning: bool,
     force_nonempty_content: bool,
     buffer: String,
+    scanned_upto: usize,
     accumulated_reasoning: String,
 }
 
@@ -27,6 +29,7 @@ impl Qwen4Detector {
             stream_reasoning: options.stream_reasoning,
             force_nonempty_content: options.force_nonempty_content,
             buffer: String::new(),
+            scanned_upto: 0,
             accumulated_reasoning: String::new(),
         }
     }
@@ -57,8 +60,8 @@ impl Qwen4Detector {
         if self.force_nonempty_content {
             if self.in_reasoning {
                 self.accumulated_reasoning.push_str(&split.0);
-            } else {
-                self.accumulated_reasoning.clear();
+            } else if !self.accumulated_reasoning.is_empty() {
+                self.accumulated_reasoning = String::new();
             }
         }
         split
@@ -68,40 +71,55 @@ impl Qwen4Detector {
         if !self.in_reasoning {
             return (String::new(), text.to_owned());
         }
-        let mut current = std::mem::take(&mut self.buffer);
-        current.push_str(text);
+        self.buffer.push_str(text);
         if self.at_output_start {
-            if THINK_OPEN.starts_with(current.as_str()) && current != THINK_OPEN {
-                self.buffer = current;
+            if THINK_OPEN.starts_with(self.buffer.as_str()) && self.buffer != THINK_OPEN {
                 return Default::default();
             }
-            if let Some(rest) = current.strip_prefix(THINK_OPEN) {
-                current = rest.to_owned();
+            if self.buffer.starts_with(THINK_OPEN) {
+                self.buffer.drain(..THINK_OPEN.len());
+                self.scanned_upto = 0;
             }
             self.at_output_start = false;
         }
-        if let Some((reasoning, normal)) = current.split_once(THINK_END) {
+        debug_assert!(self.scanned_upto <= self.buffer.len());
+        let scan_from = self
+            .buffer
+            .floor_char_boundary(self.scanned_upto.saturating_sub(THINK_END.len() - 1));
+        if let Some(rel) = self.buffer[scan_from..].find(THINK_END) {
+            let idx = scan_from + rel;
             self.in_reasoning = false;
-            return (reasoning.to_owned(), normal.to_owned());
+            self.scanned_upto = 0;
+            return split_buffer(std::mem::take(&mut self.buffer), idx, THINK_END.len());
         }
         if !self.stream_reasoning {
-            self.buffer = current;
+            self.scanned_upto = self.buffer.len();
             return Default::default();
         }
-        let holdback = ends_with_partial_token(&current, THINK_END);
-        let split = current.len() - holdback;
-        self.buffer = current[split..].to_owned();
-        (current[..split].to_owned(), String::new())
+        let holdback = longest_literal_prefix_hold(&self.buffer, &[THINK_END]);
+        self.scanned_upto = 0;
+        if holdback == self.buffer.len() {
+            return Default::default();
+        }
+        let mut current = std::mem::take(&mut self.buffer);
+        if holdback > 0 {
+            let split = current.len() - holdback;
+            self.buffer.push_str(&current[split..]);
+            current.truncate(split);
+        }
+        (current, String::new())
     }
 
     pub(crate) fn finish(&mut self) -> (String, String) {
+        self.scanned_upto = 0;
         let buffer = std::mem::take(&mut self.buffer);
         if !self.in_reasoning {
             return (String::new(), buffer);
         }
         // `Qwen4ReasoningDetector._strip_leading_think_start` is a no-op.
         if self.force_nonempty_content {
-            let normal = std::mem::take(&mut self.accumulated_reasoning) + &buffer;
+            let mut normal = std::mem::take(&mut self.accumulated_reasoning);
+            normal.push_str(&buffer);
             return (String::new(), normal);
         }
         (buffer, String::new())

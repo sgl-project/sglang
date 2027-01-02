@@ -18,6 +18,7 @@ const TAG_CONFIG: TagConfig = TagConfig {
     force: ForceMode::Optional,
     default_force_nonempty_content: false,
     reasoning_default: ReasoningDefault::always(),
+    request_thinking: false,
 };
 
 #[derive(Debug, Clone)]
@@ -30,7 +31,7 @@ pub(crate) struct MiniMaxM3Detector {
 impl MiniMaxM3Detector {
     pub(crate) fn new(options: &ReasoningOptions) -> Self {
         Self {
-            base: TagDetector::new(TAG_CONFIG, options),
+            base: TagDetector::new(&TAG_CONFIG, options),
             lead_buffer: String::new(),
             checked_leading_close: false,
         }
@@ -51,22 +52,24 @@ impl MiniMaxM3Detector {
     pub(crate) fn push(&mut self, text: &str) -> (String, String) {
         let owned;
         let chunk = if !self.checked_leading_close && !self.base.in_reasoning() {
-            self.lead_buffer.push_str(text);
-            let stripped = py_lstrip(&self.lead_buffer);
+            let stripped = py_lstrip(text);
             if stripped.is_empty() {
+                self.lead_buffer.push_str(text);
                 return Default::default();
             }
             self.checked_leading_close = true;
-            owned = if let Some(rest) = stripped.strip_prefix(THINK_END) {
-                rest.to_owned()
+            if let Some(rest) = stripped.strip_prefix(THINK_END) {
+                self.lead_buffer = String::new();
+                if rest.is_empty() {
+                    return Default::default();
+                }
+                rest
+            } else if self.lead_buffer.is_empty() {
+                text
             } else {
-                std::mem::take(&mut self.lead_buffer)
-            };
-            self.lead_buffer.clear();
-            if owned.is_empty() {
-                return Default::default();
+                owned = std::mem::take(&mut self.lead_buffer) + text;
+                owned.as_str()
             }
-            owned.as_str()
         } else {
             text
         };
