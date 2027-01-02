@@ -130,6 +130,8 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config):
         from sglang.srt.layers.moe.utils import (
             MoeRunnerBackend,
+            get_moe_a2a_backend,
+            get_moe_ascend_ops_config,
             get_moe_runner_backend,
         )
 
@@ -141,6 +143,18 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 f"NPU W4A8 MXFP4 requires the Ascend MoE runner, got {backend.value}"
             )
 
+        if (
+            get_moe_a2a_backend().is_ascend_ops()
+            and get_moe_ascend_ops_config().uses_deepgemm
+        ):
+            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
+                should_scale_in_topk,
+            )
+
+            self.fuse_routed_scaling_factor_in_topk = should_scale_in_topk(
+                moe_runner_config.top_k
+            )
+
         self.runner = create_ascend_moe_runner(
             layer,
             moe_runner_config,
@@ -150,6 +164,9 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+            AscendOpsDispatcher,
+        )
 
         if layer.w13_weight_scale_inv.data.max() == 0:
             raise RuntimeError(
@@ -164,6 +181,15 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 "not match w2_weight_scale_inv."
             )
 
+        dispatcher = getattr(layer, "dispatcher", None)
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.moe_ascend_ops_config.uses_deepgemm
+        ):
+            # DeepGEMM needs checkpoint order and performs its own NZ conversion.
+            dispatcher.fused_experts.pack_routed_weights(layer)
+            return
+
         nz_format = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
         process_npu_fp4_expert_weights(layer, npu_format=nz_format)
         layer.w13_weight_scale_inv = torch.nn.Parameter(
@@ -173,10 +199,8 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale_inv.data, requires_grad=False
         )
 
-        if hasattr(layer, "dispatcher"):
-            layer.dispatcher.set_quant_config(
-                dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
-            )
+        if dispatcher is not None:
+            dispatcher.set_quant_config(dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG))
 
     def apply(self, layer: torch.nn.Module, dispatch_output: "DispatchOutput"):
         if self.runner is None:
