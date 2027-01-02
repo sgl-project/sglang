@@ -472,6 +472,72 @@ class TestIntegrationScenarios(CustomTestCase):
         self.assertEqual(events[0].event_type, "tool_call")
         self.assertEqual(events[0].content, '{"query": "SGLang"}')
 
+    def test_built_in_tool_call_streaming(self):
+        """Streamed analysis-channel tool calls must hold arguments until <|call|>
+        instead of emitting them as reasoning, while plain analysis streams."""
+        tool_cases = (
+            (
+                "recipient_after_channel",
+                [
+                    "<|channel|>analysis to=browser.search",
+                    "<|message|>",
+                    '{"query":',
+                    ' "SGLang"}',
+                    "<|call|>",
+                ],
+                '{"query": "SGLang"}',
+            ),
+            (
+                "recipient_before_channel",
+                [
+                    "<|start|>assistant to=browser.search",
+                    "<|channel|>analysis",
+                    "<|message|>",
+                    '{"query": "SGLang"}',
+                    "<|call|>",
+                ],
+                '{"query": "SGLang"}',
+            ),
+            (
+                "recipient_with_constrain",
+                [
+                    "<|start|>assistant<|channel|>analysis to=python<|constrain|>code<|message|>",
+                    "print(1)",
+                    "<|call|>",
+                ],
+                "print(1)",
+            ),
+        )
+        for name, chunks, expected_content in tool_cases:
+            with self.subTest(case=name):
+                parser = HarmonyParser()
+                for chunk in chunks[:-1]:
+                    self.assertEqual(parser.parse(chunk), [])
+                events = parser.parse(chunks[-1])
+                self.assertEqual([e.event_type for e in events], ["tool_call"])
+                self.assertEqual(events[0].content, expected_content)
+                self.assertEqual(events[0].raw_text, "".join(chunks))
+
+        for name, header in (
+            ("plain_analysis", "<|channel|>analysis<|message|>"),
+            (
+                "constrain_without_recipient",
+                "<|channel|>analysis<|constrain|>json to=text<|message|>",
+            ),
+        ):
+            with self.subTest(control=name):
+                parser = HarmonyParser()
+                first = parser.parse(header + "step 1")
+                self.assertEqual(
+                    [(e.event_type, e.content) for e in first],
+                    [("reasoning", "step 1")],
+                )
+                rest = parser.parse(" step 2<|end|>")
+                self.assertEqual(
+                    [(e.event_type, e.content) for e in rest],
+                    [("reasoning", " step 2")],
+                )
+
     def test_streaming_property_canonical(self):
         """Test streaming property: chunked parsing produces same semantic content as one-shot parsing."""
         full_text = (
