@@ -107,6 +107,7 @@ _UNSUPPORTED_OPTIONS = {
     "apply_chat_template": False,
     "plot_throughput": False,
     "steady_state_concurrency_ratio": None,
+    "goodput_profiles": None,
     "pd_separated": False,
     "return_routed_experts": False,
     "token_ids_logprob": None,

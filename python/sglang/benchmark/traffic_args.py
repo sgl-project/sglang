@@ -23,6 +23,7 @@ from sglang.benchmark.options import (
 from sglang.benchmark.traffic_requests import (
     ASYNC_REQUEST_FUNCS,
     DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
+    EMBEDDING_BACKENDS,
 )
 
 
@@ -75,6 +76,25 @@ def _goodput_slo(pair: str) -> Tuple[str, float]:
             f"got {pair!r}"
         )
     return name, _finite_positive_float(value)
+
+
+class _GoodputProfile(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        name, *pairs = values
+        profiles = namespace.goodput_profiles or {}
+        if not name or ":" in name or not pairs:
+            raise argparse.ArgumentError(
+                self, "expected NAME KEY:VALUE [KEY:VALUE ...]"
+            )
+        if name in profiles:
+            raise argparse.ArgumentError(self, f"duplicate profile {name!r}")
+        try:
+            slos = dict(map(_goodput_slo, pairs))
+        except argparse.ArgumentTypeError as exc:
+            raise argparse.ArgumentError(self, str(exc)) from exc
+        if len(slos) != len(pairs):
+            raise argparse.ArgumentError(self, f"duplicate SLO in profile {name!r}")
+        namespace.goodput_profiles = {**profiles, name: slos}
 
 
 def validate_parsed_gsp_args(
@@ -204,6 +224,29 @@ class TrafficArgs(
     header: Optional[List[str]] = None
     rust_client: bool = False
     rust_worker_threads: Optional[int] = None
+    goodput_profiles: Optional[Dict[str, Dict[str, float]]] = None
+
+    def validate_goodput_profiles(self) -> None:
+        e2el_only = self.disable_stream or self.backend in EMBEDDING_BACKENDS
+        for name, slos in (self.goodput_profiles or {}).items():
+            if not name or not slos:
+                raise ValueError(
+                    "Each goodput profile needs a name and at least one SLO"
+                )
+            for metric, target in slos.items():
+                if (
+                    metric not in GOODPUT_SLO_METRICS
+                    or not math.isfinite(target)
+                    or target <= 0
+                ):
+                    raise ValueError(
+                        f"Invalid SLO for profile {name!r}: {metric}:{target}"
+                    )
+                if e2el_only and metric != "e2el":
+                    raise ValueError(
+                        f"--goodput-profile {name}: TTFT and TPOT require streaming "
+                        "generation. Use e2el for non-streaming or embedding requests."
+                    )
 
     @classmethod
     def from_namespace(cls, namespace: Any) -> "TrafficArgs":
@@ -430,6 +473,16 @@ class TrafficArgs(
             help="SLOs for goodput as KEY:VALUE pairs in milliseconds, with KEY in "
             f"{', '.join(GOODPUT_SLO_METRICS)}, e.g. --goodput ttft:500 tpot:50. A request "
             "counts toward goodput only if it succeeds and meets every given SLO.",
+        )
+        parser.add_argument(
+            "--goodput-profile",
+            dest="goodput_profiles",
+            action=_GoodputProfile,
+            nargs="+",
+            metavar=("NAME", "KEY:VALUE"),
+            help="Score a named set of latency SLOs in milliseconds, e.g. "
+            "--goodput-profile interactive ttft:500 tpot:50. Repeat to compare "
+            "profiles on the same requests.",
         )
         parser.add_argument(
             "--print-requests",

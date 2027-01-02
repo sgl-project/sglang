@@ -266,6 +266,28 @@ Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2
 
 Sweeping `--request-rate` and reading goodput gives the highest rate the deployment sustains within its SLOs: throughput keeps rising or flattens under overload, goodput peaks and then falls.
 
+#### Compare latency targets in one run
+
+Repeat `--goodput-profile NAME KEY:VALUE ...` to score the same requests against
+several sets of targets. For example, measure how many more requests per second
+would qualify if the TTFT budget doubled while the TPOT budget stayed fixed.
+
+```bash Command
+python3 -m sglang.benchmark.server_traffic \
+  --backend sglang --host 127.0.0.1 --port 30000 \
+  --num-prompts 1000 --request-rate 16 \
+  --goodput-profile interactive ttft:250 tpot:50 \
+  --goodput-profile relaxed ttft:500 tpot:50
+```
+
+Each profile uses the full run duration and includes failed requests in its
+attainment denominator. A request can qualify for both profiles. The profiles
+do not change scheduling or send extra requests. For embeddings or
+`--disable-stream`, use only `e2el`. Profiles require the Python client.
+
+You can also pass `--goodput` alongside profiles to keep reporting a baseline
+in the usual top-level fields. Each profile specifies all of its own targets.
+
 ### Steady state
 
 Full-run throughput includes ramp-up and drain, which dominate short runs and long outputs (notably on PD-disaggregated deployments). `--steady-state-concurrency-ratio R` also reports throughput over the longest interval with at least `R` times the peak concurrency in flight:
@@ -288,6 +310,7 @@ When `--output-file` is set, one JSON object is appended per run. Base fields:
 - Throughputs and latency statistics as printed in the console
 - `accept_length` when available (sglang)
 - `goodput_slos_ms`, `request_goodput`, `slo_attainment`, `slo_attainment_by_metric` when `--goodput` is given
+- `goodput_profiles` maps each `--goodput-profile` name to those same four fields, e.g. `goodput_profiles.interactive.request_goodput`
 - `steady_state` when `--steady-state-concurrency-ratio` is given
 
 With `--output-details`, an extended object also includes arrays:

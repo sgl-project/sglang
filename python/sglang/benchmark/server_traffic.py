@@ -484,6 +484,12 @@ async def benchmark(
         goodput = calculate_goodput(
             outputs=outputs, goodput_slos=dict(args.goodput), dur_s=benchmark_duration
         )
+    goodput_profiles = {
+        name: calculate_goodput(
+            outputs=outputs, goodput_slos=slos, dur_s=benchmark_duration
+        )
+        for name, slos in (args.goodput_profiles or {}).items()
+    }
     steady_state = None
     steady_state_ratio = args.steady_state_concurrency_ratio
     if steady_state_ratio is not None:
@@ -505,6 +511,7 @@ async def benchmark(
         benchmark_duration=benchmark_duration,
         accept_length=accept_length,
         goodput=goodput,
+        goodput_profiles=goodput_profiles,
         cache_report=cache_report,
     )
     if steady_state is not None:
@@ -564,6 +571,11 @@ async def benchmark(
 
     if goodput:
         result.update(msgspec.structs.asdict(goodput))
+    if goodput_profiles:
+        result["goodput_profiles"] = {
+            name: msgspec.structs.asdict(profile)
+            for name, profile in goodput_profiles.items()
+        }
 
     if steady_state is not None:
         result["steady_state"] = asdict(steady_state)
@@ -637,6 +649,7 @@ def print_traffic_result(
     accept_length: Optional[float],
     goodput: Optional[GoodputMetrics],
     cache_report: Optional[Dict[str, Any]],
+    goodput_profiles: Optional[Dict[str, GoodputMetrics]] = None,
 ) -> None:
     generates = args.backend not in EMBEDDING_BACKENDS
     rows = [
@@ -693,6 +706,8 @@ def print_traffic_result(
     print_rows(rows)
     if goodput:
         print_goodput(goodput)
+    for name, profile in (goodput_profiles or {}).items():
+        print_goodput(profile, name=name)
     percentiles = ("mean", "median", "p90", "p95", "p99")
     print_section("End-to-End Latency")
     print_rows(_latency_rows(metrics, "e2e_latency", "E2E Latency", percentiles))
@@ -742,6 +757,7 @@ def run_benchmark(
 
         return run_rust_benchmark(args_)
 
+    args.validate_goodput_profiles()
     if args.print_requests:
         assert args.backend == "sglang-oai-chat"  # only support this now
 
@@ -915,6 +931,10 @@ def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> Traff
         except UnsupportedByRustClient as error:
             parser.error(str(error))
     validate_parsed_gsp_args(parser, args)
+    try:
+        args.validate_goodput_profiles()
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 
