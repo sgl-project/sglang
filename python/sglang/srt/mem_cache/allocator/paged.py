@@ -235,10 +235,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # Strict upper bound on num_new_pages: one request's page count grows
         # by less than extend_len / page_size + 1, so the sum is below this.
         max_new_pages = extend_num_tokens // self.page_size + bs + 1
-        if max_new_pages > len(self.free_pages):
+        min_free_needed = max_new_pages if num_new_pages is None else num_new_pages
+        if min_free_needed > len(self.free_pages):
             self.merge_and_sort_free()
 
-        if max_new_pages > len(self.free_pages):
+        if min_free_needed > len(self.free_pages):
             # The bound cannot prove the pool is deep enough, and both kernels
             # read past free_pages when it is not: the Triton one out of
             # bounds, the native one clamping to duplicate rows. Pay for the
@@ -297,6 +298,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: Optional[torch.Tensor],
         req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         swa: Optional[Tuple[PagedTokenToKVPoolAllocator, torch.Tensor]] = None,
+        num_new_pages: Optional[int] = None,
     ):
         """req_to_token_write=(req_to_token, req_pool_indices): read last_loc from
         and write the new slot to req_to_token in the same launch (last_loc unused).
@@ -308,15 +310,17 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         bs = len(seq_lens)
         allocators = [self] if swa is None else [self, swa[0]]
+        min_free_needed = bs if num_new_pages is None else num_new_pages
         for a in allocators:
-            if bs > len(a.free_pages):
+            if min_free_needed > len(a.free_pages):
                 a.merge_and_sort_free()
 
-        num_new_pages = get_num_new_pages(
-            seq_lens=seq_lens_cpu,
-            page_size=self.page_size,
-            decode=True,
-        )
+        if num_new_pages is None:
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                decode=True,
+            )
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
 

@@ -120,23 +120,25 @@ def _alloc_decode_cpu(
     seq_lens: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
     last_loc: torch.Tensor,
+    num_new_pages: int = None,
 ):
     """CPU decode allocation through the allocator's public method contract."""
     from sglang.srt.mem_cache.utils import get_num_new_pages
 
-    num_new_pages = get_num_new_pages(
-        seq_lens=seq_lens_cpu,
-        page_size=self.page_size,
-        decode=True,
-    )
+    if num_new_pages is None:
+        num_new_pages = get_num_new_pages(
+            seq_lens=seq_lens_cpu,
+            page_size=self.page_size,
+            decode=True,
+        )
     if self.need_sort and num_new_pages > len(self.free_pages):
         self.merge_and_sort_free()
     if num_new_pages > len(self.free_pages):
         return None
 
     out_indices = (last_loc + 1).to(dtype=self.free_pages.dtype)
-    need_new_page = seq_lens % self.page_size == 1
     if num_new_pages:
+        need_new_page = seq_lens % self.page_size == 1
         out_indices = out_indices.clone()
         out_indices[need_new_page] = self.free_pages[:num_new_pages] * self.page_size
 

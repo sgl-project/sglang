@@ -679,20 +679,26 @@ class BufferStreamRestore:
         chunk_end = pending.matched_len + pending.num_tokens
         trim_tokens = matched_full - pending.matched_len
         load_tokens = pending.num_tokens - trim_tokens
-        if not cache.has_free_load_back_slot() or not pipeline._ensure_full_capacity(
-            load_tokens
-        ):
-            return False
+        prev_active = pipeline._active_load_back_request
+        pipeline._active_load_back_request = request
+        try:
+            if (
+                not cache.has_free_load_back_slot()
+                or not pipeline._ensure_full_capacity(load_tokens)
+            ):
+                return False
 
-        load_back_id = -(pending.operation_id) - 1
-        load_xfers = list(pending.aux_xfers)
-        device_indices = cc.load(
-            host_indices=pending.host_indices[trim_tokens:],
-            node_id=load_back_id,
-            extra_pools=load_xfers or None,
-        )
-        if device_indices is None:
-            return False
+            load_back_id = -(pending.operation_id) - 1
+            load_xfers = list(pending.aux_xfers)
+            device_indices = cc.load(
+                host_indices=pending.host_indices[trim_tokens:],
+                node_id=load_back_id,
+                extra_pools=load_xfers or None,
+            )
+            if device_indices is None:
+                return False
+        finally:
+            pipeline._active_load_back_request = prev_active
 
         if trim_tokens > 0:
             cache._resolve_storage_prefetch_tokens(
