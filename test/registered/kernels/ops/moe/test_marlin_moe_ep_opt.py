@@ -236,6 +236,37 @@ class TestMarlinMoeEpOpt(unittest.TestCase):
                 ref_sum = c3_zeroed.float().sum(dim=1).to(torch.bfloat16)
                 torch.testing.assert_close(out_masked, ref_sum, atol=0, rtol=0)
 
+    def test_situ_and_mul_rows_past_int32(self):
+        """(M - 1) * 2N = 131087 * 16384 passes INT32_MAX: the last rows of x
+        are read at int64 offsets."""
+        if not torch.cuda.is_available():
+            self.skipTest("requires CUDA")
+        free, _ = torch.cuda.mem_get_info()
+        if free < 10e9:
+            self.skipTest(f"needs 10 GB of free GPU memory, {free / 1e9:.1f} GB free")
+        from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+            situ_and_mul,
+        )
+
+        m, n = 131088, 8192
+        torch.manual_seed(0)
+        x = torch.randn(m, 2 * n, device="cuda", dtype=torch.bfloat16)
+        out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+        situ_and_mul(out, x, situ_beta=4.0, linear_beta=25.0)
+        gate, up = x[-4:, :n].float(), x[-4:, n:].float()
+        expected = (
+            4.0
+            * torch.tanh(gate / 4.0)
+            * torch.sigmoid(gate)
+            * (25.0 * torch.tanh(up / 25.0))
+        )
+        torch.testing.assert_close(
+            out[-4:].float(),
+            expected.to(torch.bfloat16).float(),
+            rtol=1.6e-2,
+            atol=1e-4,
+        )
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
         "Hopper SM90 CUDA required",
