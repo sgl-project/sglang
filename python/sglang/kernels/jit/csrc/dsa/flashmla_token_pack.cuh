@@ -5,6 +5,11 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+#include <sgl_kernel/math.cuh>
+#include <sgl_kernel/vec.cuh>
+#include <sgl_kernel/warp.cuh>
+#endif
 
 #include <cub/block/block_scan.cuh>
 #include <dlpack/dlpack.h>
@@ -115,6 +120,176 @@ __global__ void __launch_bounds__(kThreads) prepare_kernel(const Params params) 
   if (threadIdx.x == 0) params.lengths[blockIdx.x] = total;
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+
+inline constexpr int32_t kBlackwellThreads = 1024;
+inline constexpr int32_t kBlackwellWarps = kBlackwellThreads / 32;
+inline constexpr int32_t kVecsPerRow32 = 36;  // 576 bf16 = 1152B = 36 * 32B
+inline constexpr int32_t kNopeVecs32 = 32;    // 512 bf16 = 1024B = 32 * 32B
+
+struct BlackwellParams {
+  const void* __restrict__ q;
+  const void* __restrict__ q_rope;
+  int64_t q_row_stride;  // in 32B (when kUseVec32) or 16B vectors
+  int64_t q_head_stride;
+  int64_t rope_row_stride;
+  int64_t rope_head_stride;
+  void* __restrict__ packed_q;
+  const int32_t* __restrict__ rows;
+  int64_t row_stride;
+  int32_t tokens;
+  int32_t heads;
+  int32_t topk;
+  int32_t group;
+  device::math::fast_mod_div_u32_t heads_div;
+  device::math::fast_mod_div_u32_t vecs_div;
+  int32_t out_stride;
+  int32_t* __restrict__ out;
+  int32_t* __restrict__ lengths;
+};
+
+template <bool kUseVec32>
+__global__ void __launch_bounds__(kBlackwellThreads)
+    prepare_blackwell_kernel(const __grid_constant__ BlackwellParams params) {
+  extern __shared__ int32_t table[];
+  __shared__ int32_t s_warp_sums[kBlackwellWarps];
+
+  const uint32_t tx = threadIdx.x;
+  const uint32_t wid = tx >> 5;
+  const uint32_t lane = tx & 31;
+  const int32_t first_token = static_cast<int32_t>(blockIdx.x) * params.group;
+  int32_t* dst = params.out + static_cast<int64_t>(blockIdx.x) * params.out_stride;
+
+  // 1. Vectorized 16B init of shared hash table (16384 int32 = 4096 int4 -> 4 stores/thread).
+  int4* table4 = reinterpret_cast<int4*>(table);
+  const int4 neg1_4 = make_int4(-1, -1, -1, -1);
+#pragma unroll
+  for (uint32_t i = tx; i < static_cast<uint32_t>(kTable / 4); i += kBlackwellThreads) {
+    table4[i] = neg1_4;
+  }
+
+  // 2. Overlap Q packing with table init before the first __syncthreads().
+  if (params.packed_q != nullptr) {
+    constexpr uint32_t kVPR = kUseVec32 ? kVecsPerRow32 : kVecsPerRow;
+    constexpr uint32_t kNV = kUseVec32 ? kNopeVecs32 : kNopeVecs;
+    const uint32_t row_vecs = static_cast<uint32_t>(params.heads) * kVPR;
+    const uint32_t total_vecs = static_cast<uint32_t>(params.group) * row_vecs;
+    const uint64_t dst_base = static_cast<uint64_t>(blockIdx.x) * total_vecs;
+
+    for (uint32_t i = tx; i < total_vecs; i += kBlackwellThreads) {
+      const uint32_t vh = i / params.vecs_div;
+      const uint32_t vec = i - vh * kVPR;
+      const uint32_t tok_in_grp = vh / params.heads_div;
+      const uint32_t head = vh - tok_in_grp * static_cast<uint32_t>(params.heads);
+      const int32_t token = first_token + static_cast<int32_t>(tok_in_grp);
+      if constexpr (kUseVec32) {
+        using Vec32 = device::AlignedVector<uint64_t, 4>;
+        Vec32 val;
+        if (token < params.tokens) {
+          if (params.q_rope != nullptr && vec >= kNV) {
+            val.load(
+                params.q_rope,
+                static_cast<int64_t>(token) * params.rope_row_stride + head * params.rope_head_stride + (vec - kNV));
+          } else {
+            val.load(params.q, static_cast<int64_t>(token) * params.q_row_stride + head * params.q_head_stride + vec);
+          }
+        } else {
+          val[0] = 0;
+          val[1] = 0;
+          val[2] = 0;
+          val[3] = 0;
+        }
+        val.store(params.packed_q, dst_base + i);
+      } else {
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (token < params.tokens) {
+          const auto* q16 = static_cast<const uint4*>(params.q);
+          const auto* r16 = static_cast<const uint4*>(params.q_rope);
+          if (r16 != nullptr && vec >= kNV) {
+            val =
+                r16[static_cast<int64_t>(token) * params.rope_row_stride + head * params.rope_head_stride +
+                    (vec - kNV)];
+          } else {
+            val = q16[static_cast<int64_t>(token) * params.q_row_stride + head * params.q_head_stride + vec];
+          }
+        }
+        static_cast<uint4*>(params.packed_q)[dst_base + i] = val;
+      }
+    }
+  }
+  __syncthreads();
+
+  // 3. Insert active tokens' top-k slots into the shared hash table (zero integer division).
+  const int32_t active_group = min(params.group, params.tokens - first_token);
+  for (int32_t t = 0; t < active_group; ++t) {
+    const int32_t* row_ptr = params.rows + static_cast<int64_t>(first_token + t) * params.row_stride;
+    const int32_t bit = 1 << (kShift + t);
+    for (int32_t col = static_cast<int32_t>(tx); col < params.topk; col += kBlackwellThreads) {
+      const int32_t slot = __ldg(row_ptr + col);
+      if (slot == -1) continue;
+      if (slot < 0 || slot > kSlotMask) __trap();
+      uint32_t h = (static_cast<uint32_t>(slot) * 2654435761u) & (kTable - 1);
+      while (true) {
+        const int32_t prev = atomicCAS(&table[h], -1, slot | bit);
+        if (prev == -1) break;
+        if ((prev & kSlotMask) == slot) {
+          atomicOr(&table[h], bit);
+          break;
+        }
+        h = (h + 1) & (kTable - 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  // 4. Vectorized 16B SMEM compaction + 2-barrier warp-level block exclusive scan.
+  constexpr int32_t kVec4PerThread = (kTable / 4) / kBlackwellThreads;
+  static_assert(kVec4PerThread * 4 <= 32);
+  int32_t vals[kVec4PerThread * 4];
+  uint32_t valid_mask = 0;
+#pragma unroll
+  for (int32_t j = 0; j < kVec4PerThread; ++j) {
+    const int4 v4 = table4[j * kBlackwellThreads + tx];
+    vals[4 * j + 0] = v4.x;
+    vals[4 * j + 1] = v4.y;
+    vals[4 * j + 2] = v4.z;
+    vals[4 * j + 3] = v4.w;
+    if (v4.x != -1) valid_mask |= (1u << (4 * j + 0));
+    if (v4.y != -1) valid_mask |= (1u << (4 * j + 1));
+    if (v4.z != -1) valid_mask |= (1u << (4 * j + 2));
+    if (v4.w != -1) valid_mask |= (1u << (4 * j + 3));
+  }
+
+  const int32_t count = __popc(valid_mask);
+  const int32_t warp_incl = device::warp::inclusive_sum(count, lane);
+  if (lane == 31) s_warp_sums[wid] = warp_incl;
+  __syncthreads();
+
+  if (wid == 0) {
+    static_assert(kBlackwellWarps == 32);
+    int32_t wv = s_warp_sums[lane];
+    wv = device::warp::inclusive_sum(wv, lane);
+    s_warp_sums[lane] = wv;
+  }
+  __syncthreads();
+
+  const int32_t warp_base = (wid > 0) ? s_warp_sums[wid - 1] : 0;
+  int32_t offset = warp_base + warp_incl - count;
+  const int32_t total = s_warp_sums[kBlackwellWarps - 1];
+
+  while (valid_mask != 0u) {
+    const int bit = __ffs(valid_mask) - 1;
+    valid_mask &= valid_mask - 1u;
+    dst[offset++] = vals[bit];
+  }
+  for (int32_t i = total + static_cast<int32_t>(tx); i < params.out_stride; i += kBlackwellThreads) {
+    dst[i] = -1;
+  }
+  if (tx == 0) params.lengths[blockIdx.x] = total;
+}
+
+#endif  // SGL_ARCH_BLACKWELL_OR_GREATER
+
 /// Switches to `device_id` for its lifetime: the smem attribute and the launch apply to the current device.
 class DeviceGuard {
  public:
@@ -218,6 +393,45 @@ inline void flashmla_token_pack_prepare(
   }
   if (tokens == 0) return;
 
+  constexpr uint32_t kSmemBytes = kTable * sizeof(int32_t);
+  const DLDevice dl_device = device.unwrap();
+  const DeviceGuard device_guard{dl_device.device_id};
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  const bool use_vec32 = (packed_q_ptr == nullptr) ||
+                         ((reinterpret_cast<uintptr_t>(q.data_ptr()) % 32 == 0) && (SQ0.unwrap() % 16 == 0) &&
+                          (SQ1.unwrap() % 16 == 0) && (reinterpret_cast<uintptr_t>(packed_q_ptr) % 32 == 0) &&
+                          (!q_rope.has_value() || ((reinterpret_cast<uintptr_t>(rope_ptr) % 32 == 0) &&
+                                                   (rope_row_stride % 2 == 0) && (rope_head_stride % 2 == 0))));
+  const auto bw_params = BlackwellParams{
+      .q = q.data_ptr(),
+      .q_rope = rope_ptr,
+      .q_row_stride = use_vec32 ? (SQ0.unwrap() / 16) : (SQ0.unwrap() / 8),
+      .q_head_stride = use_vec32 ? (SQ1.unwrap() / 16) : (SQ1.unwrap() / 8),
+      .rope_row_stride = use_vec32 ? (rope_row_stride / 2) : rope_row_stride,
+      .rope_head_stride = use_vec32 ? (rope_head_stride / 2) : rope_head_stride,
+      .packed_q = packed_q_ptr,
+      .rows = static_cast<const int32_t*>(indices.data_ptr()),
+      .row_stride = SI.unwrap(),
+      .tokens = static_cast<int32_t>(tokens),
+      .heads = static_cast<int32_t>(heads),
+      .topk = static_cast<int32_t>(topk),
+      .group = static_cast<int32_t>(group),
+      .heads_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(heads)),
+      .vecs_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(use_vec32 ? kVecsPerRow32 : kVecsPerRow)),
+      .out_stride = static_cast<int32_t>(width),
+      .out = static_cast<int32_t*>(packed_indices.data_ptr()),
+      .lengths = static_cast<int32_t*>(lengths.data_ptr()),
+  };
+  if (use_vec32) {
+    runtime::set_max_dynamic_smem_per_device<prepare_blackwell_kernel<true>>(dl_device, kSmemBytes);
+    LaunchKernel(static_cast<uint32_t>(groups), kBlackwellThreads, dl_device, kSmemBytes)(
+        prepare_blackwell_kernel<true>, bw_params);
+  } else {
+    runtime::set_max_dynamic_smem_per_device<prepare_blackwell_kernel<false>>(dl_device, kSmemBytes);
+    LaunchKernel(static_cast<uint32_t>(groups), kBlackwellThreads, dl_device, kSmemBytes)(
+        prepare_blackwell_kernel<false>, bw_params);
+  }
+#else
   const auto params = Params{
       .q = static_cast<const uint4*>(q.data_ptr()),
       .q_rope = static_cast<const uint4*>(rope_ptr),
@@ -236,11 +450,9 @@ inline void flashmla_token_pack_prepare(
       .out = static_cast<int32_t*>(packed_indices.data_ptr()),
       .lengths = static_cast<int32_t*>(lengths.data_ptr()),
   };
-  constexpr uint32_t kSmemBytes = kTable * sizeof(int32_t);
-  const DLDevice dl_device = device.unwrap();
-  const DeviceGuard device_guard{dl_device.device_id};
   runtime::set_max_dynamic_smem_per_device<prepare_kernel>(dl_device, kSmemBytes);
   LaunchKernel(static_cast<uint32_t>(groups), kThreads, dl_device, kSmemBytes)(prepare_kernel, params);
+#endif
 }
 
 }  // namespace sglang
