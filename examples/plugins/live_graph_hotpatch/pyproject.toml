@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-live-graph-hotpatch"
+version = "0.1.0"
+description = "Opt-in zero-recapture live CUDA graph Triton kernel hotpatching plugin for SGLang"
+requires-python = ">=3.10"
+
+[project.entry-points."sglang.srt.plugins"]
+live_graph_hotpatch = "sglang_live_graph_hotpatch:register"
+
+[tool.setuptools]
+packages = ["sglang_live_graph_hotpatch"]
