@@ -130,6 +130,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils.device import is_gfx942_supported
 
 logger = logging.getLogger(__name__)
 
@@ -400,8 +401,9 @@ def _compute_sliding_window(config, layer_idx: int) -> int | None:
 
 
 # Unquantized linear layers on the row-major small-M GEMM: the TP4 attention O projection. (The QKV projection
-# shares the joint router-pooler shape [4608, 8192] and stays on hipBLASLt.)
+# shares the joint router-pooler shape [4608, 8192] and stays on hipBLASLt, except on gfx942 up to 32 rows.)
 _ROWMAJOR_LINEAR_SHAPES = ((8192, 2048), (8192, 1024))  # O-proj at TP4 / TP8
+_GFX942_ROWMAJOR_LINEAR_SHAPES = ((4608, 8192), (8192, 2048))  # QKV, O-proj at TP4
 # Unquantized linear layers with an FP8 weight copy: the TP4 QKV (+ gate) projection, fed the per-row FP8 copy of
 # the attention input that the previous FFN boundary kernel writes (decode / verify up to 128 rows).
 _FP8W_LINEAR_SHAPES = ((4608, 8192), (2304, 8192))  # QKV at TP4 / TP8
@@ -2261,7 +2263,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         )
         register_gfx950_unquantized_gemm_shapes(
             tiled_weights=tuple(TILED_GEMM_LAYOUT),
-            rowmajor_weights=_ROWMAJOR_LINEAR_SHAPES,
+            rowmajor_weights=(
+                _GFX942_ROWMAJOR_LINEAR_SHAPES
+                if is_gfx942_supported()
+                else _ROWMAJOR_LINEAR_SHAPES
+            ),
             fp8_weights=fp8_shapes if _DENSE_FP8 else (),
             triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
         )
