@@ -77,27 +77,22 @@ class NomicBertAttention(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        groups: list[tuple[slice, int]],
     ) -> torch.Tensor:
-        # hidden_states: (seq, hidden) for a single sequence (bidirectional, no mask).
-        seq_len = hidden_states.shape[0]
-        qkv = self.Wqkv(hidden_states)
-        q, k, v = qkv.chunk(3, dim=-1)  # each (seq, heads * head_dim)
-
-        # get_rope applies RoPE in-place on the (seq, heads*head_dim) layout.
+        q, k, v = self.Wqkv(hidden_states).chunk(3, dim=-1)
         q, k = rotary_emb(positions, q, k)
 
-        q = q.view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
-        k = k.view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
-        v = v.view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
-
-        out = F.scaled_dot_product_attention(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
-            scale=self.head_dim**-0.5,
-        )
-        out = out.squeeze(0).transpose(0, 1).reshape(seq_len, -1)
-        return self.out_proj(out)
+        outputs = []
+        for tokens, seq_len in groups:
+            shape = (-1, seq_len, self.num_heads, self.head_dim)
+            out = F.scaled_dot_product_attention(
+                q[tokens].view(shape).transpose(1, 2),
+                k[tokens].view(shape).transpose(1, 2),
+                v[tokens].view(shape).transpose(1, 2),
+                scale=self.head_dim**-0.5,
+            )
+            outputs.append(out.transpose(1, 2).reshape(-1, hidden_states.shape[-1]))
+        return self.out_proj(outputs[0] if len(outputs) == 1 else torch.cat(outputs))
 
 
 class NomicBertLayer(nn.Module):
@@ -115,12 +110,37 @@ class NomicBertLayer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        groups: list[tuple[slice, int]],
     ) -> torch.Tensor:
         hidden_states = self.norm1(
-            self.attn(hidden_states, positions, rotary_emb) + hidden_states
+            self.attn(hidden_states, positions, rotary_emb, groups) + hidden_states
         )
         hidden_states = self.norm2(self.mlp(hidden_states) + hidden_states)
         return hidden_states
+
+
+def _encoder_batches(seq_lens: list[int]):
+    # Bound MLP intermediates to 512 tokens (4 MiB per FP32 projection at
+    # width 2048) or one longer request. Bidirectional attention cannot split it.
+    offset = size = 0
+    groups = []
+    for length in seq_lens:
+        if length == 0:
+            continue
+        if size and size + length > 512:
+            yield slice(offset, offset + size), groups
+            offset += size
+            size = 0
+            groups = []
+
+        # Equal-length neighbors share one SDPA call without padding or a mask.
+        start = size
+        if groups and groups[-1][1] == length:
+            start = groups.pop()[0].start
+        size += length
+        groups.append((slice(start, size), length))
+    if groups:
+        yield slice(offset, offset + size), groups
 
 
 class NomicBertModel(nn.Module):
@@ -148,13 +168,6 @@ class NomicBertModel(nn.Module):
         )
         self.pooler = Pooler(pooling_type=PoolingType.MEAN, normalize=True)
 
-    def _encode_one(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor
-    ) -> torch.Tensor:
-        for layer in self.layers:
-            hidden_states = layer(hidden_states, positions, self.rotary_emb)
-        return hidden_states
-
     @torch.no_grad()
     def forward(
         self,
@@ -166,21 +179,16 @@ class NomicBertModel(nn.Module):
     ) -> EmbeddingPoolerOutput:
         assert get_embedding, "NomicBertModel only supports embedding"
 
-        hidden_states = self.embeddings(input_ids)
-
-        # Tokens for all requests are flattened into one stream; encode each
-        # request independently (bidirectional, per-request positions).
-        seq_lens = forward_batch.extend_seq_lens_cpu
         outputs = []
-        start = 0
-        for seq_len in seq_lens:
-            end = start + seq_len
-            outputs.append(
-                self._encode_one(hidden_states[start:end], positions[start:end])
-            )
-            start = end
-        hidden_states = torch.cat(outputs, dim=0)
-
+        for tokens, groups in _encoder_batches(forward_batch.extend_seq_lens_cpu):
+            hidden_states = self.embeddings(input_ids[tokens])
+            batch_positions = positions[tokens]
+            for layer in self.layers:
+                hidden_states = layer(
+                    hidden_states, batch_positions, self.rotary_emb, groups
+                )
+            outputs.append(hidden_states)
+        hidden_states = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         return self.pooler(hidden_states, forward_batch)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
