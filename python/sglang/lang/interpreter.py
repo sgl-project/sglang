@@ -763,33 +763,37 @@ class StreamExecutor:
 
         from sglang.srt.parser.reasoning_parser import ReasoningParser
 
-        reasoning_parser = ReasoningParser(expr.model_type)
-        other = expr.expr
-        if not other:
-            return
-        elif isinstance(other, SglGen) or isinstance(other, SglSelect):
-            cur_text = self.get_var(other.name)
-            reasoning, normal_text = reasoning_parser.parse_non_stream(cur_text)
-            reasoning_name = expr.process_name_for_reasoning(other.name)
-            self.set_var(other.name, normal_text)
+        # expr.expr has just run, so its generations are the last ones in the
+        # text: rewrite each in place, from the end.
+        end = len(self.text_)
+        for gen in reversed(expr.gens):
+            cur_text = self.get_var(gen.name)
+            reasoning, normal_text = ReasoningParser(expr.model_type).parse_non_stream(
+                cur_text
+            )
+            reasoning_name = expr.process_name_for_reasoning(gen.name)
+            self.set_var(gen.name, normal_text)
             self.set_var(reasoning_name, reasoning)
             # the variable is ready to be used
             self.variable_event[reasoning_name].set()
-            self.text_ = self.text_[: self.cur_role_begin_pos] + normal_text
-        elif isinstance(other, SglExprList):
-            for x in other.expr_list:
-                self._execute_separate_reasoning(
-                    SglSeparateReasoning(expr.model_type, x)
-                )
+            start = self.text_.rfind(cur_text, 0, end)
+            self.text_ = (
+                self.text_[:start] + normal_text + self.text_[start + len(cur_text) :]
+            )
+            end = start
 
     def _init_var_event(self, expr):
-        if isinstance(
-            expr, (SglGen, SglSelect, SglVarScopeBegin, SglSeparateReasoning)
-        ):
-            self.variable_event[expr.name] = threading.Event()
+        if isinstance(expr, SglSeparateReasoning):
+            names = [expr.process_name_for_reasoning(gen.name) for gen in expr.gens]
+        elif isinstance(expr, (SglGen, SglSelect, SglVarScopeBegin)):
+            names = [expr.name]
+        else:
+            names = []
+        for name in names:
+            self.variable_event[name] = threading.Event()
             if self.stream:
-                self.stream_var_event[expr.name] = threading.Event()
-        elif isinstance(expr, SglExprList):
+                self.stream_var_event[name] = threading.Event()
+        if isinstance(expr, SglExprList):
             for e in expr.expr_list:
                 self._init_var_event(e)
 

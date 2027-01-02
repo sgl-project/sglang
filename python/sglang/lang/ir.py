@@ -626,6 +626,7 @@ class SglSeparateReasoning(SglExpr):
 
         self.expr = expr
         self.name = None
+        self.gens = []  # the generations inside expr, in text order
         self._process_expr(expr)
 
     def process_name_for_reasoning(self, name):
@@ -634,10 +635,9 @@ class SglSeparateReasoning(SglExpr):
         return f"{name}_reasoning_content"
 
     def _process_expr(self, expr):
-        if isinstance(expr, SglGen):
+        if isinstance(expr, (SglGen, SglSelect)):
             self.name = self.process_name_for_reasoning(expr.name)
-        elif isinstance(expr, SglSelect):
-            self.name = self.process_name_for_reasoning(expr.name)
+            self.gens.append(expr)
         elif isinstance(expr, SglExprList):
             for x in expr.expr_list:
                 self._process_expr(x)
