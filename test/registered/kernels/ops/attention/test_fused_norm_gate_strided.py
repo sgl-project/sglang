@@ -4,7 +4,12 @@ KDA) must give the same gated RMSNorm as a contiguous one, without a copy."""
 import pytest
 import torch
 
-from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+from sglang.kernels.ops.attention.fla.fused_norm_gate import (
+    FusedRMSNormGated,
+    LayerNormGatedFunction,
+    layer_norm_gated_fwd,
+)
+from sglang.kernels.ops.attention.fla.kda import rms_norm_gated as kda_rms_norm_gated
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -132,6 +137,143 @@ def test_strided_gate_launches_no_copy():
         e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
     ]
     assert kernels and not any("copy" in k for k in kernels), kernels
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "strided_gate"),
+    [(128, False), (128, True), (1024, False)],
+)
+@pytest.mark.parametrize("is_rms_norm", [True, False])
+@pytest.mark.parametrize("activation", ["sigmoid", "swish"])
+@torch.inference_mode()
+def test_skipping_stats_keeps_output_and_requested_stats(
+    head_dim, strided_gate, is_rms_norm, activation
+):
+    """return_stats=False must stay bit-exact while return_stats=True keeps mean/rstd."""
+    torch.manual_seed(0)
+    eps = 1e-6
+    if strided_gate:
+        tokens, heads = 16, 8
+        rows = tokens * heads
+        proj = torch.randn(
+            tokens, 2 * heads * head_dim, device="cuda", dtype=torch.bfloat16
+        )
+        g = proj[:, heads * head_dim :].unflatten(-1, (heads, head_dim))
+        g_strided = (g.shape[-2], g.stride(-3), g.stride(-2))
+    else:
+        rows = 128
+        g = torch.randn(rows, head_dim, device="cuda", dtype=torch.bfloat16)
+        g_strided = None
+    x = torch.randn(rows, head_dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    bias = (
+        None
+        if is_rms_norm
+        else torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    )
+
+    out, mean, rstd, _ = layer_norm_gated_fwd(
+        x.clone(),
+        g,
+        weight,
+        bias,
+        activation=activation,
+        eps=eps,
+        is_rms_norm=is_rms_norm,
+        g_strided=g_strided,
+    )
+    lean_out, lean_mean, lean_rstd, _ = layer_norm_gated_fwd(
+        x.clone(),
+        g,
+        weight,
+        bias,
+        activation=activation,
+        eps=eps,
+        is_rms_norm=is_rms_norm,
+        g_strided=g_strided,
+        return_stats=False,
+    )
+
+    torch.testing.assert_close(lean_out, out, rtol=0, atol=0)
+    assert lean_mean is None
+    assert lean_rstd is None
+
+    xf = x.float()
+    if is_rms_norm:
+        assert mean is None
+        ref_rstd = torch.rsqrt(xf.square().mean(dim=-1) + eps)
+    else:
+        ref_mean = xf.mean(dim=-1)
+        torch.testing.assert_close(mean, ref_mean, rtol=1e-4, atol=1e-4)
+        ref_rstd = torch.rsqrt((xf - ref_mean[:, None]).square().mean(dim=-1) + eps)
+    torch.testing.assert_close(rstd, ref_rstd, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("caller", ["module_contiguous", "module_strided", "kda"])
+@torch.inference_mode()
+def test_fused_rmsnorm_gated_skips_stats_allocation(caller):
+    """FusedRMSNormGated (contiguous/strided) and kda.rms_norm_gated allocate 0 extra bytes."""
+    norm = FusedRMSNormGated(
+        _HEAD_DIM, eps=1e-6, activation="sigmoid", device="cuda", dtype=torch.bfloat16
+    )
+    torch.nn.init.ones_(norm.weight)
+    if caller == "module_strided":
+        x = torch.randn(1, 1024, _HEADS, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        g = _strided_gate(1024)
+    else:
+        x = torch.randn(1024, 64, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        g = torch.randn(1024, 64, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+
+    def run(inp):
+        if caller == "kda":
+            return kda_rms_norm_gated(
+                inp, g, norm.weight, None, activation="sigmoid", eps=1e-6
+            )
+        return norm(inp, g)
+
+    run(x.clone())
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    run(x)
+    torch.cuda.synchronize()
+    peak_extra = torch.cuda.max_memory_allocated() - before
+    assert peak_extra == 0, f"expected 0 extra bytes, allocated {peak_extra}"
+
+
+def test_fused_rmsnorm_gated_bypasses_autograd_and_matches_legacy():
+    """FusedRMSNormGated skips the inference-only autograd wrapper while keeping legacy compat."""
+    torch.manual_seed(0)
+    norm = FusedRMSNormGated(
+        _HEAD_DIM, eps=1e-6, activation="sigmoid", device="cuda", dtype=torch.bfloat16
+    )
+    torch.nn.init.ones_(norm.weight)
+    x = torch.randn(
+        1,
+        16,
+        _HEADS,
+        _HEAD_DIM,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    g = _strided_gate(16)
+    out = norm(x.detach().clone().requires_grad_(True), g)
+    assert type(out.grad_fn).__name__ != "LayerNormGatedFunctionBackward"
+    with torch.inference_mode():
+        ref = LayerNormGatedFunction.apply(
+            x.detach().clone(),
+            g,
+            norm.weight,
+            None,
+            "sigmoid",
+            None,
+            1e-6,
+            False,
+            False,
+            True,
+        )
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

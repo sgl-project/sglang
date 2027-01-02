@@ -63,6 +63,7 @@ def layer_norm_gated_fwd_kernel(
     G_HEADS: tl.constexpr = 1,
     stride_g_tok=0,
     stride_g_head=0,
+    STORE_STATS: tl.constexpr = True,
 ):
     # PDL: x is the producer's output (e.g. the fused KDA verify kernel, which
     # triggers its dependents right after the o store), so every load sits
@@ -88,8 +89,9 @@ def layer_norm_gated_fwd_kernel(
         tl.store(p_res_out, b_x.to(p_res_out.dtype.element_ty), mask=m_x)
     if not IS_RMS_NORM:
         b_mean = tl.sum(b_x, axis=1) / D
-        p_mean = mean + o_t
-        tl.store(p_mean, b_mean.to(p_mean.dtype.element_ty), mask=m_t)
+        if STORE_STATS:
+            p_mean = mean + o_t
+            tl.store(p_mean, b_mean.to(p_mean.dtype.element_ty), mask=m_t)
         b_xbar = tl.where(m_d[None, :], b_x - b_mean[:, None], 0.0)
         b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
     else:
@@ -97,8 +99,9 @@ def layer_norm_gated_fwd_kernel(
         b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
     b_rstd = 1 / tl.sqrt(b_var + eps)
 
-    p_rstd = rstd + o_t
-    tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
+    if STORE_STATS:
+        p_rstd = rstd + o_t
+        tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
 
     if HAS_WEIGHT:
         b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
@@ -161,6 +164,7 @@ def layer_norm_gated_fwd_kernel1(
     HAS_RESIDUAL: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    STORE_STATS: tl.constexpr = True,
 ):
     i_t = tl.program_id(0)
     x += i_t * D
@@ -180,14 +184,16 @@ def layer_norm_gated_fwd_kernel1(
         tl.store(residual_out + o_d, b_x, mask=m_d)
     if not IS_RMS_NORM:
         b_mean = tl.sum(b_x, axis=0) / D
-        tl.store(mean + i_t, b_mean)
+        if STORE_STATS:
+            tl.store(mean + i_t, b_mean)
         b_xbar = tl.where(m_d, b_x - b_mean, 0.0)
         b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
     else:
         b_xbar = tl.where(m_d, b_x, 0.0)
         b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
     b_rstd = 1 / tl.sqrt(b_var + eps)
-    tl.store(rstd + i_t, b_rstd)
+    if STORE_STATS:
+        tl.store(rstd + i_t, b_rstd)
 
     if HAS_WEIGHT:
         b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
@@ -221,6 +227,7 @@ def layer_norm_gated_fwd(
     residual_dtype: torch.dtype = None,
     is_rms_norm: bool = False,
     g_strided: tuple[int, int, int] | None = None,  # (heads, token stride, head stride)
+    return_stats: bool = True,
 ):
     if residual is not None:
         residual_dtype = residual.dtype
@@ -239,12 +246,16 @@ def layer_norm_gated_fwd(
         residual_out = torch.empty(T, D, device=x.device, dtype=residual_dtype)
     else:
         residual_out = None
+    # return_stats=False returns (y, None, None, residual_out): no per-row
+    # statistics are allocated or written.
     mean = (
         torch.empty((T,), dtype=torch.float, device=x.device)
-        if not is_rms_norm
+        if return_stats and not is_rms_norm
         else None
     )
-    rstd = torch.empty((T,), dtype=torch.float, device=x.device)
+    rstd = (
+        torch.empty((T,), dtype=torch.float, device=x.device) if return_stats else None
+    )
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BD = min(MAX_FUSED_SIZE, next_power_of_2(D))
@@ -286,6 +297,7 @@ def layer_norm_gated_fwd(
             HAS_RESIDUAL=residual is not None,
             HAS_WEIGHT=weight is not None,
             HAS_BIAS=bias is not None,
+            STORE_STATS=return_stats,
             num_warps=4,
             **pdl_kwargs,
             **(
@@ -321,10 +333,66 @@ def layer_norm_gated_fwd(
             HAS_RESIDUAL=residual is not None,
             HAS_WEIGHT=weight is not None,
             HAS_BIAS=bias is not None,
+            STORE_STATS=return_stats,
             num_warps=4,
         )
     # residual_out is None if residual is None and residual_dtype == input_dtype
     return y, mean, rstd, residual_out if residual_out is not None else x
+
+
+def _rms_norm_gated_fwd(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    activation: str,
+    residual: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    prenorm: bool = False,
+    residual_in_fp32: bool = False,
+    is_rms_norm: bool = False,
+):
+    x_shape_og = x.shape
+    # reshape input data into 2D tensor
+    x = x.reshape(-1, x.shape[-1])
+    # A column slice of a fused projection can't be viewed as [rows, D];
+    # pass its strides instead of copying.
+    g_strided = None
+    if (
+        _is_statically_noncontiguous(g)
+        and g.dim() >= 3
+        and g.shape[-1] == x.shape[-1]
+        and g.shape[-1] <= 512
+        and g.stride(-1) == 1
+        and g.stride(-2) == g.shape[-1]
+        and all(n == 1 for n in g.shape[:-3])
+    ):
+        g_strided = (g.shape[-2], g.stride(-3), g.stride(-2))
+    else:
+        g = g.reshape(-1, g.shape[-1]).contiguous()
+    if residual is not None:
+        assert residual.shape == x_shape_og
+        residual = residual.reshape(-1, residual.shape[-1])
+    residual_dtype = (
+        residual.dtype
+        if residual is not None
+        else (torch.float if residual_in_fp32 else None)
+    )
+    y, _, _, residual_out = layer_norm_gated_fwd(
+        x=x,
+        g=g,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+        eps=eps,
+        residual=residual,
+        residual_dtype=residual_dtype,
+        is_rms_norm=is_rms_norm,
+        g_strided=g_strided,
+        return_stats=False,
+    )
+    y = y.reshape(x_shape_og)
+    return y if not prenorm else (y, residual_out.reshape(x_shape_og))
 
 
 class LayerNormGatedFunction(torch.autograd.Function):
@@ -342,56 +410,18 @@ class LayerNormGatedFunction(torch.autograd.Function):
         residual_in_fp32: bool = False,
         is_rms_norm: bool = False,
     ):
-        x_shape_og = x.shape
-        g_shape_og = g.shape
-        # reshape input data into 2D tensor
-        x = x.reshape(-1, x.shape[-1])
-        # A column slice of a fused projection can't be viewed as [rows, D];
-        # pass its strides instead of copying.
-        g_strided = None
-        if (
-            _is_statically_noncontiguous(g)
-            and g.dim() >= 3
-            and g.shape[-1] == x.shape[-1]
-            and g.shape[-1] <= 512
-            and g.stride(-1) == 1
-            and g.stride(-2) == g.shape[-1]
-            and all(n == 1 for n in g.shape[:-3])
-        ):
-            g_strided = (g.shape[-2], g.stride(-3), g.stride(-2))
-        else:
-            g = g.reshape(-1, g.shape[-1]).contiguous()
-        if residual is not None:
-            assert residual.shape == x_shape_og
-            residual = residual.reshape(-1, residual.shape[-1])
-        residual_dtype = (
-            residual.dtype
-            if residual is not None
-            else (torch.float if residual_in_fp32 else None)
-        )
-        y, mean, rstd, residual_out = layer_norm_gated_fwd(
+        return _rms_norm_gated_fwd(
             x=x,
             g=g,
             weight=weight,
             bias=bias,
             activation=activation,
-            eps=eps,
             residual=residual,
-            residual_dtype=residual_dtype,
+            eps=eps,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
             is_rms_norm=is_rms_norm,
-            g_strided=g_strided,
         )
-        ctx.save_for_backward(residual_out, g, weight, bias, mean, rstd)
-        ctx.x_shape_og = x_shape_og
-        ctx.g_shape_og = g_shape_og
-        ctx.activation = activation
-        ctx.eps = eps
-        ctx.is_rms_norm = is_rms_norm
-        ctx.has_residual = residual is not None
-        ctx.prenorm = prenorm
-        ctx.x_dtype = x.dtype
-        y = y.reshape(x_shape_og)
-        return y if not prenorm else (y, residual_out.reshape(x_shape_og))
 
 
 def rms_norm_gated(
@@ -405,17 +435,17 @@ def rms_norm_gated(
     residual_in_fp32: bool = False,
     eps: float = 1e-6,
 ):
-    return LayerNormGatedFunction.apply(
-        x,
-        g,
-        weight,
-        bias,
-        activation,
-        residual,
-        eps,
-        prenorm,
-        residual_in_fp32,
-        True,
+    return _rms_norm_gated_fwd(
+        x=x,
+        g=g,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+        residual=residual,
+        eps=eps,
+        prenorm=prenorm,
+        residual_in_fp32=residual_in_fp32,
+        is_rms_norm=True,
     )
 
 
