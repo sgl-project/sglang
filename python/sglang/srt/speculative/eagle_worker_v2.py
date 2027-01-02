@@ -187,6 +187,7 @@ def _select_draft_decode_graph_runner_cls(
 class EAGLEWorkerV2(BaseSpecWorker):
     # Class defaults keep __new__-based unit-test harnesses and subclasses on stock values.
     draft_lm_head_nvfp4: bool = False
+    draft_lm_head_fp8: bool = False
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
     cuda_graph_runner: Optional[BaseRunner] = None
@@ -361,7 +362,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
         return (self.draft_runner,)
 
     def refresh_weight_copies(self) -> None:
-        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+        if self.draft_lm_head_fp8:
+            from sglang.srt.speculative.draft_lm_head_fp8 import (
+                refresh_fp8_draft_lm_head_from_target,
+            )
+
+            refresh_fp8_draft_lm_head_from_target(
+                head=self.draft_runner.model.lm_head,
+                target_model=self.target_worker.model_runner.model,
+                hot_token_id=self.hot_token_id,
+            )
+            return
         refresh_nvfp4_draft_lm_head_copy(
             draft_lm_head_nvfp4=self.draft_lm_head_nvfp4,
             draft_runner=self.draft_runner,
@@ -541,8 +552,22 @@ class EAGLEWorkerV2(BaseSpecWorker):
             speculative_algorithm=self.speculative_algorithm,
             hot_token_id=self.hot_token_id,
         )
-        if nvfp4:
-            self.draft_lm_head_nvfp4 = True
+        self.draft_lm_head_nvfp4 = nvfp4
+        if nvfp4 or self.speculative_algorithm.is_eagle3():
+            return
+
+        from sglang.srt.speculative.draft_lm_head_fp8 import (
+            fp8_draft_lm_head_applies,
+            make_fp8_draft_lm_head,
+        )
+
+        model = self.draft_runner.model
+        if fp8_draft_lm_head_applies(model.lm_head):
+            model.lm_head = make_fp8_draft_lm_head(
+                model.lm_head,
+                memory_saver_adapter=self.draft_runner.memory_saver_adapter,
+            )
+            self.draft_lm_head_fp8 = True
 
     def _enable_vocab_shard_draft(self) -> bool:
         """Keep a greedy draft's captured logits on vocab shards under pure DP attention.
