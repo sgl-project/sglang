@@ -29,7 +29,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
 )
 from sglang.srt.layers.dp_attention import require_mlp_tp_gather
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, batch_is_chunked_req
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -1346,7 +1346,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         ):
             self.draft_attn_backend.save_dsa_prefill_slots(batch)
         if self._async_copy_disagg_draft_to_cpu and any(
-            req is not batch.chunked_req for req in batch.reqs
+            not batch_is_chunked_req(batch, req) for req in batch.reqs
         ):
             batch_output.prefill_draft_host = PrefillDraftHostRows.from_draft_input(
                 batch_output.next_draft_input
