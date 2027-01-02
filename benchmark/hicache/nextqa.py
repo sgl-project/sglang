@@ -80,6 +80,8 @@ class VideoFileLoader(VideoLoader):
                 if len(batch) == self.batch_size:
                     yield batch
                     batch = []
+            if batch:
+                yield batch
 
 
 class NExTQALoader(VideoLoader):
@@ -135,6 +137,8 @@ class NExTQALoader(VideoLoader):
                 if len(batch) == self.batch_size:
                     yield batch
                     batch = []
+            if batch:
+                yield batch
 
 
 # main
