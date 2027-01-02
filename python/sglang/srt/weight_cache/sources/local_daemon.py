@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local snapshot discovery and publication, with protocol v2 compatibility."""
+"""Local snapshot discovery and publication over the weight cache protocol."""
 
 from __future__ import annotations
 

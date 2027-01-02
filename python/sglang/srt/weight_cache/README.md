@@ -304,8 +304,12 @@ ranks to the group leader.
 In IPC client mode, every rank must find the same daemon publication or every
 rank must miss. Only a unanimous miss permits a disk load. Daemon mode requires
 a hit. Multi-rank clients require daemons that advertise a publication ID and
-check that ID again on the fetch connection. Restart older daemons before
-attaching a multi-rank client.
+check that ID again on the fetch connection.
+
+Protocol v3 uses length-prefixed MessagePack for daemon socket messages.
+It cannot communicate with pickle-based daemons or clients. Stop attached
+engines before restarting the daemon, then start the engines with the same
+SGLang version as the daemon.
 
 The load spec also pins the worker's multimodal layout (`skip_vision_tower`):
 a pure PD decode server (`--disaggregation-mode decode` without
@@ -430,7 +434,7 @@ would rewrite shared expert weights.
 
 The daemon default (`auto`) still selects `torch_ipc`.
 Torch IPC, HIP VMM and other supported layouts retain named-tensor IPC.
-Protocol v2 distinguishes the two formats independently of the transport.
+The protocol distinguishes the two formats independently of the transport.
 An older client cannot consume a snapshot publication. Use a matching
 client and daemon to exercise the snapshot path.
 
