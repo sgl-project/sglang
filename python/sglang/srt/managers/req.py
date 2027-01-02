@@ -1346,6 +1346,10 @@ class Req(ReqDllmMixin):
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
         if self.is_dllm():
+            if self.dllm_config.inherits_next_token:
+                # Re-run the last committed block so its forward predicts the
+                # first token of the next block.
+                max_prefix_len = min(max_prefix_len, self.seqlen - 1)
             max_prefix_len = self.dllm_match_limit(max_prefix_len)
         return max(max_prefix_len, 0)
 
