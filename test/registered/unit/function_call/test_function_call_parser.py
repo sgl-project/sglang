@@ -701,6 +701,44 @@ class TestPythonicDetector(unittest.TestCase):
             ["cat\tdog", "red\nblue"],
         )
 
+    def test_triple_quoted_strings_survive_recovery(self):
+        """Triple-quoted strings keep delimiters, raw flags, and controls."""
+        cases = [
+            (
+                '[search(query="""say "red" a\x00b""")]',
+                ['say "red" a\x00b'],
+            ),
+            (
+                '[search(query=r"""cat\ndog"""), search(query="red\nblue")]',
+                ["cat\ndog", "red\nblue"],
+            ),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                content, calls = FunctionCallParser(
+                    self.tools, "pythonic"
+                ).parse_non_stream(text)
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    [json.loads(call.parameters)["query"] for call in calls],
+                    expected,
+                )
+
+                parser = FunctionCallParser(self.tools, "pythonic")
+                content, calls = "", []
+                for char in text:
+                    delta, items = parser.parse_stream_chunk(char)
+                    content += delta
+                    calls.extend(items)
+                delta, items = parser.parse_stream_end()
+                content += delta
+                calls.extend(items)
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    [json.loads(call.parameters)["query"] for call in calls],
+                    expected,
+                )
+
     def test_invalid_call_is_returned_as_content(self):
         """An invalid call block must remain visible as normal text."""
         texts = [
