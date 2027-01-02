@@ -2622,6 +2622,17 @@ null
             "<parameter=other>\nworld\n</parameter>\n</parameter>\n"
             "</function>\n</tool_call>"
         )
+        nested = (
+            '<functions>\n  <function name="add">\n'
+            '    <parameter name="x">1</parameter>\n  </function>\n</functions>'
+        )
+        nested_close_text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=text>\n"
+            f"{nested}\n"
+            "</parameter>\n"
+            "</function>\n</tool_call>"
+        )
         cases = [
             ("nested_tags", nested_text, {"path": "functions.xml", "text": file_text}),
             ("missing_close", missing_close_text, {"path": "a.txt", "text": "hi"}),
@@ -2653,7 +2664,15 @@ null
                     ),
                 },
             ),
+            ("nested_parameter_function_close", nested_close_text, {"text": nested}),
         ]
+        cases.append(
+            (
+                "without_tool_call_close",
+                nested_close_text.removesuffix("\n</tool_call>"),
+                {"text": nested},
+            )
+        )
 
         for case_name, text, expected in cases:
             for chunk_size in (0, 1, 5):

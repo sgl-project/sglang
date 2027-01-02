@@ -70,6 +70,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
         self._active_func: Optional[str] = None
         self._active_param_schemas: dict = {}
         self._active_root_schema: dict = {}
+        self._finishing = False
 
     def has_tool_call(self, text: str) -> bool:
         return self.call_open in text
@@ -326,6 +327,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                     parameter_prefix=self.param_open,
                     parameter_end=self.param_close,
                     function_end=self.func_close,
+                    allow_end=self._finishing,
                     expected_parameters=self._active_param_schemas,
                 )
                 if boundary is None:
@@ -403,6 +405,13 @@ class GraniteToolCallDetector(BaseFormatDetector):
             self._cursor = 0
 
         return StreamingParseResult(calls=calls, normal_text="".join(content))
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        self._finishing = True
+        try:
+            return self.parse_streaming_increment("", tools)
+        finally:
+            self._finishing = False
 
     # ------------------------------------------------------------------
     # Structural tag (xgrammar ships the same XML format under this name)

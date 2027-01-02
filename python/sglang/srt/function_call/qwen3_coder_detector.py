@@ -58,6 +58,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
         self._string_open = False
         self._properties: dict = {}
         self._parameters: dict = {}
+        self._finishing = False
 
     @property
     def incomplete_tool_call_indices(self) -> set[int]:
@@ -90,6 +91,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             parameter_prefix=self.parameter_prefix,
             parameter_end=self.parameter_end_token,
             function_end=self.function_end_token,
+            allow_end=self._finishing,
             expected_parameters=self._properties,
         )
         if boundary is not None:
@@ -118,7 +120,6 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 self.parameter_end_token,
                 (
                     self.parameter_prefix,
-                    self.function_end_token,
                     self.tool_call_end_token,
                     self.tool_call_start_token,
                 ),
@@ -143,9 +144,24 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 while after < len(value) and value[after].isspace():
                     after += 1
                 remainder = value[after:]
-                if not remainder or any(
-                    follower.startswith(remainder) or remainder.startswith(follower)
-                    for follower in followers
+                if remainder.startswith(self.function_end_token):
+                    fn_after = after + len(self.function_end_token)
+                    while fn_after < len(value) and value[fn_after].isspace():
+                        fn_after += 1
+                    fn_remainder = value[fn_after:]
+                    if not fn_remainder or any(
+                        follower.startswith(fn_remainder)
+                        for follower in (
+                            self.tool_call_end_token,
+                            self.tool_call_start_token,
+                            "<function=",
+                        )
+                    ):
+                        if pending is None or pos < pending:
+                            pending = pos
+                        break
+                elif not remainder or any(
+                    follower.startswith(remainder) for follower in followers
                 ):
                     if pending is None or pos < pending:
                         pending = pos
@@ -154,6 +170,13 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if pending is None:
             return None
         return pending - int(pending > start and value[pending - 1] == "\n")
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        self._finishing = True
+        try:
+            return self.parse_streaming_increment("", tools)
+        finally:
+            self._finishing = False
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text

@@ -81,14 +81,19 @@ _PREFIX_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
 _XML_TAG_WHITESPACE = " \t\r\n"
 
 
+def _skip_xml_tag_whitespace(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in _XML_TAG_WHITESPACE:
+        pos += 1
+    return pos
+
+
 def _xml_tag_followed_by(
     text: str,
     pos: int,
     followers: Iterable[str],
     allow_end: bool,
 ) -> bool:
-    while pos < len(text) and text[pos] in _XML_TAG_WHITESPACE:
-        pos += 1
+    pos = _skip_xml_tag_whitespace(text, pos)
     return (allow_end and pos == len(text)) or any(
         text.startswith(follower, pos) for follower in followers
     )
@@ -173,11 +178,20 @@ def find_xml_parameter_end(
         if pos == -1:
             break
         after = pos + len(parameter_end)
+        follower_pos = _skip_xml_tag_whitespace(value, after)
         if _xml_tag_followed_by(
             value,
-            after,
-            (parameter_prefix, function_end, "</tool_call>", "<tool_call>"),
+            follower_pos,
+            (parameter_prefix, "</tool_call>", "<tool_call>"),
             allow_end,
+        ) or (
+            value.startswith(function_end, follower_pos)
+            and _xml_tag_followed_by(
+                value,
+                follower_pos + len(function_end),
+                ("</tool_call>", "<tool_call>", "<function="),
+                allow_end,
+            )
         ):
             if (
                 next_param_is_inside_function
