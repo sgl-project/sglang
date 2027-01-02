@@ -21,6 +21,9 @@ QWEN3_VL = SimpleNamespace(
 QWEN2_5_VL = SimpleNamespace(
     patch_size=14, temporal_patch_size=2, spatial_merge_size=2, in_channels=3
 )
+GLM5_NEXT = SimpleNamespace(
+    patch_size=14, temporal_patch_size=2, spatial_merge_size=2, in_channels=3
+)
 # Bounds from Qwen3-VL's preprocessor_config.json.
 QWEN3_VL_SIZE = {"shortest_edge": 65536, "longest_edge": 16777216}
 
@@ -47,6 +50,23 @@ class TestQwenVLWarmupItems(CustomTestCase):
         self.assertEqual(len(items), 2)
         for item in items:
             self.assertEqual(item.feature.shape, (256, 1536))
+            self.assertEqual(item.image_grid_thw.tolist(), [[1, 16, 16]])
+
+    def test_glm5_next_warmup_reads_the_multimodal_vision_config(self):
+        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+
+        model = SimpleNamespace(
+            config=SimpleNamespace(),
+            mm_config=SimpleNamespace(vision_config=GLM5_NEXT),
+            visual=SimpleNamespace(device=torch.device("cpu")),
+            pp_group=SimpleNamespace(is_first_rank=True),
+        )
+        items = Glm5NextForConditionalGeneration.vision_warmup_items(
+            model, num_images=2
+        )
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertEqual(item.feature.shape, (256, 1176))
             self.assertEqual(item.image_grid_thw.tolist(), [[1, 16, 16]])
 
     def test_items_match_the_processor_output(self):
