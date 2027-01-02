@@ -22,6 +22,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
+)
 from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import build_layout
 from sglang.multimodal_gen.runtime.models.encoders.text_encoder_graphs import (
     TextEncoderGraphs,
@@ -213,7 +216,7 @@ class QwenImage21EncodingStage(PipelineStage):
         return collapse_image_slots(hidden, ids, self.image_token_id)
 
     @staticmethod
-    def _reference_mode(vae, image, device, gpu_hash):
+    def _reference_mode(vae, image, device, gpu_hash, quality="lossless"):
         def encode():
             pixels = torch.frombuffer(
                 bytearray(image.tobytes()), dtype=torch.uint8
@@ -221,13 +224,16 @@ class QwenImage21EncodingStage(PipelineStage):
             # Preserve the batch stride used by the reference cuDNN convolution.
             pixels = pixels[None].permute(0, 3, 1, 2).unsqueeze(2).float() / 255.0
             pixels = (2 * pixels - 1).to(device=device, dtype=torch.bfloat16)
-            with use_gpu_conditioning_hash(enabled=gpu_hash):
+            with (
+                use_gpu_conditioning_hash(enabled=gpu_hash),
+                use_vae_decode_quality(vae, quality),
+            ):
                 return vae.encode(pixels).mode()
 
         # A rank-local eviction must make every participant run the same VAE encode.
         group = get_replica_group() if model_parallel_is_initialized() else None
         return cached_vae_call(
-            vae, "qwen21_reference_mode", (image, device), encode, group=group
+            vae, "qwen21_reference_mode", (image, device, quality), encode, group=group
         )
 
     def forward(self, batch, server_args):
@@ -258,8 +264,17 @@ class QwenImage21EncodingStage(PipelineStage):
                 component_name="vae", module=self.vae
             ) as vae:
                 vae.use_tiling = config.vae_tiling
+                quality = getattr(
+                    getattr(batch, "sampling_params", None), "quality", "lossless"
+                )
                 for image in resized:
-                    latent = self._reference_mode(vae, image, device, len(resized) > 1)
+                    latent = self._reference_mode(
+                        vae,
+                        image,
+                        device,
+                        len(resized) > 1,
+                        quality=quality,
+                    )
                     stats_key = (latent.dtype, latent.device)
                     if stats_key not in self.latent_stats:
                         self.latent_stats[stats_key] = tuple(
