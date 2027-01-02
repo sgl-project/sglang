@@ -171,14 +171,20 @@ class DecodePreallocator:
         )
         return {name: tails.get(name, max(seq_len, 0)) for name in names}
 
-    def _effective_reserve(self, req: Req) -> int:
-        """Cap per-request decode reserve to the tokens ``req`` can still write."""
+    def _remaining_new_tokens(self, req: Req) -> Optional[int]:
+        """Return remaining output tokens ``req`` can still generate, if bounded."""
         max_new_tokens = getattr(
             getattr(req, "sampling_params", None), "max_new_tokens", None
         )
         if max_new_tokens is None:
+            return None
+        return max(max_new_tokens - len(req.output_ids), 0)
+
+    def _effective_reserve(self, req: Req) -> int:
+        """Cap per-request decode reserve to the tokens ``req`` can still write."""
+        remaining = self._remaining_new_tokens(req)
+        if remaining is None:
             return self.reserve
-        remaining = max(max_new_tokens - len(req.output_ids), 0)
         return min(self.reserve, remaining)
 
     def demand(
@@ -491,12 +497,11 @@ class DecodePreallocator:
         retractable_tokens: int,
         clip: int,
     ) -> int:
+        remaining = self._remaining_new_tokens(req)
+        growth = clip if remaining is None else min(remaining, clip)
         return max(
             allocated_tokens + self._effective_reserve(req),
-            pre_alloc_fill_len(req)
-            - prefix_len
-            + min(req.sampling_params.max_new_tokens, clip)
-            - retractable_tokens,
+            pre_alloc_fill_len(req) - prefix_len + growth - retractable_tokens,
         )
 
     def reclaim(self, demand: KVDemand, req_id: str) -> Optional[str]:
@@ -545,7 +550,8 @@ class DecodePreallocator:
         if self.bind_window_tails:
             _, required = self.required(req)
             tails = self.window_tails(pre_alloc_fill_len(req))
-            growth = min(req.sampling_params.max_new_tokens, clip)
+            remaining = self._remaining_new_tokens(req)
+            growth = clip if remaining is None else min(remaining, clip)
             windows = {
                 name: max(
                     tokens, tails[name] + growth - (credit.windows or {}).get(name, 0)
