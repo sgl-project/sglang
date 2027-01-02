@@ -93,6 +93,9 @@ void concat_mla_k(at::Tensor k, at::Tensor k_nope, at::Tensor k_rope) {
   TORCH_CHECK_EQ(k.stride(2), 1);
   TORCH_CHECK_EQ(k_nope.stride(2), 1);
   TORCH_CHECK_EQ(k_rope.stride(2), 1);
+  if (num_tokens == 0) {
+    return;
+  }
 
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
 
@@ -194,6 +197,9 @@ void concat_mla_absorb_q(at::Tensor a, at::Tensor b, at::Tensor out) {
 
   TORCH_CHECK_EQ(a.size(0) * a.size(1), b.size(0) * b.size(1));
   TORCH_CHECK_EQ(a.size(1), b.size(1));
+  if (a.numel() == 0) {
+    return;
+  }
   const int num_items = a.size(0) * a.size(1);
 
   constexpr int num_warps_per_block = 32;
