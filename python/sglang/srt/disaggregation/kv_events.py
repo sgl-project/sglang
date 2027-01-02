@@ -1680,18 +1680,18 @@ class ZmqEventPublisher(EventPublisher):
         if not endpoint or data_parallel_rank == 0:
             return endpoint
 
-        if "inproc" in endpoint or endpoint.startswith("ipc://"):
+        if endpoint.startswith(("inproc://", "ipc://")):
             return f"{endpoint}_dp{data_parallel_rank}"
-        if "tcp" in endpoint:
-            if endpoint and ":" in endpoint:
-                # Get everything after the last colon (the port)
-                last_colon_idx = endpoint.rfind(":")
-                base_addr = endpoint[:last_colon_idx]
-                base_port = int(endpoint[last_colon_idx + 1 :])
-                new_port = base_port + data_parallel_rank
-                return f"{base_addr}:{new_port}"
-            return endpoint
-        raise ValueError("Invalid endpoint: must contain 'inproc', 'ipc' or 'tcp'")
+        if endpoint.startswith("tcp://"):
+            base_addr, _, port = endpoint.rpartition(":")
+            base_port = int(port)
+            # Port 0 lets the OS pick a distinct ephemeral port for each rank.
+            if base_port == 0:
+                return endpoint
+            return f"{base_addr}:{base_port + data_parallel_rank}"
+        raise ValueError(
+            "Invalid endpoint: must start with 'inproc://', 'ipc://' or 'tcp://'"
+        )
 
 
 class KVEventsConfig(BaseModel):

@@ -155,6 +155,27 @@ class TestShutdown(CustomTestCase):
         self.assertFalse(os.path.exists(publisher._relay_endpoint[len("ipc://") :]))
 
 
+class TestOffsetEndpointPort(CustomTestCase):
+    """Each DP rank > 0 gets a distinct, valid endpoint of the same transport."""
+
+    def test_rank_endpoints(self):
+        offset = ZmqEventPublisher.offset_endpoint_port
+        self.assertEqual(offset("tcp://*:5557", 2), "tcp://*:5559")
+        self.assertEqual(offset("ipc:///tmp/kv", 1), "ipc:///tmp/kv_dp1")
+        self.assertEqual(offset("inproc://kv", 1), "inproc://kv_dp1")
+        # Port 0 asks the OS for an ephemeral port on every rank.
+        self.assertEqual(offset("tcp://localhost:0", 1), "tcp://localhost:0")
+        # The scheme, not a substring of the host, picks the transport.
+        self.assertEqual(offset("tcp://inproc-host:5557", 1), "tcp://inproc-host:5558")
+
+    def test_invalid_endpoints_are_rejected(self):
+        offset = ZmqEventPublisher.offset_endpoint_port
+        for endpoint in ("notinproc", "xtcp://h:1"):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaises(ValueError):
+                    offset(endpoint, 1)
+
+
 class TestBlockStoredWireFormat(CustomTestCase):
     def test_request_cache_salt_distinguishes_omitted_from_unsalted(self):
         for salt in (msgspec.UNSET, None, "tenant-a"):
