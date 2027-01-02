@@ -45,7 +45,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from itertools import chain
+from itertools import chain, groupby
 
 from sglang.srt.environ import envs
 
@@ -322,12 +322,32 @@ def _cuts_at(token, added_tokens):
     )
 
 
+def _copy_backend(backend):
+    from tokenizers import Tokenizer
+
+    if type(backend) is not Tokenizer:
+        return type(backend).from_str(backend.to_str())
+    # Share the model: a round trip through JSON takes seconds for a large vocab,
+    # and padding, truncation and encode_special_tokens are not part of the model.
+    copy = Tokenizer(backend.model)
+    for part in ("normalizer", "pre_tokenizer", "post_processor", "decoder"):
+        value = getattr(backend, part)
+        if value is not None:
+            setattr(copy, part, value)
+    # In id order: a token that the model does not know gets the next free id.
+    added = sorted(backend.get_added_tokens_decoder().items())
+    for special, group in groupby(added, key=lambda item: item[1].special):
+        tokens = [token for _, token in group]
+        (copy.add_special_tokens if special else copy.add_tokens)(tokens)
+    return copy
+
+
 class _SegmentEncoder:
     def __init__(self, plan):
         backend, self.specials_added, self.pattern, self.npattern, self.intra = plan
         # A copy of its own: other threads configure the tokenizer's backend (a media
         # processor turns padding on), also between a check of it and the encode.
-        self.backend = type(backend).from_str(backend.to_str())
+        self.backend = _copy_backend(backend)
         self.backend.no_padding()
         self.backend.no_truncation()
         self.backend.encode_special_tokens = False
