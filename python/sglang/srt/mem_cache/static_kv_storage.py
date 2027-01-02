@@ -1118,6 +1118,12 @@ def _static_state_entries(
     types: List[Any] = []
     owner_view = token_to_kv_pool
 
+    def with_draft_index_ids(ids, draft, ptrs):
+        if total_kv_layers is None:
+            return []
+        draft_ids = range(total_kv_layers, total_kv_layers + draft.layer_num)
+        return ids + _dsa_index_layer_ids(draft, draft_ids, ptrs)
+
     def add(
         state_type,
         data_ptrs,
@@ -1334,14 +1340,7 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                        if total_kv_layers is None:
-                            ids = []
-                        else:
-                            end = total_kv_layers + draft_dsa.layer_num
-                            draft_ids = range(total_kv_layers, end)
-                            ids += _dsa_index_layer_ids(
-                                draft_dsa, draft_ids, draft_ptrs
-                            )
+                        ids = with_draft_index_ids(ids, draft_dsa, draft_ptrs)
                     add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens, layer_ids=ids)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
@@ -1409,6 +1408,9 @@ def _static_state_entries(
                 add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
             )
         elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            ids = _dsa_index_layer_ids(
+                token_to_kv_pool, token_to_kv_pool.model_layer_ids, data_ptrs
+            )
             tail_ptrs, tail_lens, tail_item_lens = (
                 token_to_kv_pool.get_compress_tail_buf_infos()
             )
@@ -1429,7 +1431,8 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            add(StateType.DSA, data_ptrs, data_lens, item_lens)
+                ids = with_draft_index_ids(ids, draft_token_to_kv_pool, draft_data_ptrs)
+            add(StateType.DSA, data_ptrs, data_lens, item_lens, layer_ids=ids)
             if tail_ptrs:
                 add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             req_row_ptrs, req_row_lens, req_row_item_lens = (

@@ -83,6 +83,27 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         return kv_args
 
+    def test_plain_dsa_index_ids_with_draft(self):
+        self.enterContext(published_topology(device="cpu"))
+        params = dict(
+            size=128,
+            page_size=64,
+            kv_lora_rank=16,
+            qk_rope_head_dim=16,
+            kv_cache_dim=32,
+            index_head_dim=128,
+            dtype=torch.bfloat16,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        self.target = DSATokenToKVPool(
+            **params, layer_num=2, start_layer=12, end_layer=14
+        )
+        draft = DSATokenToKVPool(**params, layer_num=1)
+        args = self._run(draft)
+        i = args.state_types.index(StateType.DSA)
+        self.assertEqual(args.state_layer_ids[i], [12, 13, NUM_LAYERS])
+
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
 
