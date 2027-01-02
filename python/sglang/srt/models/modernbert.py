@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Tuple
+import itertools
+from typing import Iterable, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
@@ -38,6 +39,31 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
+
+try:
+    from torch.nn.attention.varlen import varlen_attn
+except ImportError:
+    varlen_attn = None
+
+
+def _flash_varlen_serves(q: torch.Tensor, seq_lens: Sequence[int]) -> bool:
+    """Whether varlen_attn's flash kernel can attend over the packed ``q`` in one call."""
+    # A sliding window rules out cuDNN, so flash is the only varlen backend.
+    head_dim = q.shape[-1]
+    return (
+        varlen_attn is not None
+        and q.is_cuda
+        and torch.version.hip is None
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.shape[0] > 0
+        and min(seq_lens, default=-1) >= 0
+        and sum(seq_lens) == q.shape[0]
+        and head_dim <= 256
+        and head_dim % 8 == 0
+        and torch.backends.cuda.is_flash_attention_available()
+        and torch.backends.cuda.flash_sdp_enabled()
+        and torch.cuda.get_device_capability(q.device) >= (8, 0)
+    )
 
 
 class ModernBertEmbeddings(nn.Module):
@@ -175,6 +201,32 @@ class ModernBertSelfAttention(nn.Module):
         )
         self.dropout = nn.Dropout(config.attention_dropout)
 
+    def _forward_local_attention_varlen(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        seq_lens: Sequence[int],
+    ) -> torch.Tensor:
+        """Attend within every packed sequence in one kernel call."""
+        # A blocking copy would wait for the stream in every local layer.
+        offsets = torch.tensor(
+            list(itertools.accumulate(seq_lens, initial=0)), dtype=torch.int32
+        ).to(q.device, non_blocking=True)
+        max_len = max(seq_lens)
+        output = varlen_attn(
+            q,
+            k,
+            v,
+            offsets,
+            offsets,
+            max_len,
+            max_len,
+            scale=self.scaling,
+            window_size=(self.local_attention_window, self.local_attention_window),
+        )
+        return output.reshape(-1, self.num_heads * self.head_dim)
+
     def _forward_local_attention(
         self,
         q: torch.Tensor,
@@ -185,7 +237,6 @@ class ModernBertSelfAttention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        output = torch.empty_like(q)
 
         if forward_batch.extend_seq_lens_cpu is not None:
             seq_lens = forward_batch.extend_seq_lens_cpu
@@ -196,6 +247,10 @@ class ModernBertSelfAttention(nn.Module):
         else:
             seq_lens = forward_batch.seq_lens.tolist()
 
+        if _flash_varlen_serves(q, seq_lens):
+            return self._forward_local_attention_varlen(q, k, v, seq_lens)
+
+        output = torch.empty_like(q)
         start = 0
         for seq_len in seq_lens:
             seq_len = int(seq_len)
