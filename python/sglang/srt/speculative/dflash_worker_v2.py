@@ -190,6 +190,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import (
     async_h2d,
+    async_h2d_tensor,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -2884,9 +2885,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise ValueError(
                 f"DFLASH cache_loc must be 1D, got shape={tuple(cache_loc.shape)}."
             )
-        if positions.ndim != 1:
+        if positions.ndim == 1:
+            pos_tokens = int(positions.numel())
+        elif positions.ndim == 2 and int(positions.shape[0]) == 3:
+            pos_tokens = int(positions.shape[1])
+        else:
             raise ValueError(
-                f"DFLASH positions must be 1D, got shape={tuple(positions.shape)}."
+                "DFLASH positions must be 1D or [3, N] MRoPE, "
+                f"got shape={tuple(positions.shape)}."
             )
         num_tokens = int(target_hidden.shape[0])
         # Drop trailing alignment-padding rows (from TP/EP-size rounding)
@@ -2910,10 +2916,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH cache_loc length mismatch: "
                 f"cache_loc={int(cache_loc.numel())}, target_hidden={num_tokens}."
             )
-        if int(positions.numel()) != num_tokens:
+        if pos_tokens != num_tokens:
             raise ValueError(
                 "DFLASH positions length mismatch: "
-                f"positions={int(positions.numel())}, target_hidden={num_tokens}."
+                f"positions={pos_tokens}, target_hidden={num_tokens}."
             )
         if cache_loc_2d is not None:
             if cache_loc_2d.ndim != 2:
@@ -2996,7 +3002,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                 if bs == 0:
                     return
-                if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
+                if (
+                    positions.ndim == 1
+                    and self._use_fused_kv_materialize
+                    and self._fused_kv_helper is not None
+                ):
                     try:
                         self._append_target_hidden_fused(
                             ctx_hidden=ctx_hidden,
@@ -3066,7 +3076,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                 return
 
-            if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
+            if (
+                positions.ndim == 1
+                and self._use_fused_kv_materialize
+                and self._fused_kv_helper is not None
+            ):
                 try:
                     self._append_target_hidden_fused(
                         ctx_hidden=ctx_hidden,
@@ -3157,6 +3171,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 with_corrector=self.corrector is not None,
                 device=self.device,
                 batched_small_copy=self._batched_small_copy,
+                is_mrope=bool(getattr(self.draft_model, "is_mrope_enabled", False)),
             )
             runner.capture()
         runner.capture_usage = capture.usage
@@ -3203,7 +3218,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)
         bs = int(cache_loc_2d.shape[0])
-        if not runner.can_run_graph(bs, target_hidden):
+        if not runner.can_run_graph(bs, target_hidden, positions=positions):
             # Past the largest bucket the target decode is eager too.
             if bs <= runner.max_bs and not self._logged_aux_graph_mismatch:
                 logger.warning(
@@ -3948,6 +3963,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_hidden, extra_hidden = self._split_target_hidden(
                 logits_output.hidden_states
             )
+            kv_positions = positions
+            if getattr(self.draft_model, "is_mrope_enabled", False):
+                has_mm = any(batch.multimodal_inputs or ())
+                has_eviction = any(
+                    req.eviction_request is not None for req in batch.reqs
+                )
+                if has_mm or has_eviction:
+                    kv_positions = async_h2d_tensor(
+                        ForwardBatch.extend_mrope_positions_cpu(
+                            batch, batch.seq_lens_cpu
+                        ).to(torch.int64),
+                        device,
+                    )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
@@ -3958,7 +3986,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         iteration_ids, IdSpaceKind.SLIDING_WINDOW
                     )
                 ),
-                positions=positions,
+                positions=kv_positions,
                 extend_lens=ctx_lens,
                 corrector_locs=(
                     self.corrector_context.extend_locs(
@@ -4254,6 +4282,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     seq_lens_cpu[i] = req.kv.kv_allocated_len
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
 
+        draft_positions_1d = positions_2d[:, :draft_block_size].reshape(-1)
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
@@ -4263,7 +4292,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             out_cache_loc=verify_out_cache_loc,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
-            positions=positions_2d[:, :draft_block_size].reshape(-1),
+            positions=draft_positions_1d,
             input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
@@ -4276,6 +4305,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             global_num_token_non_padded_cpu=bs * draft_block_size,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
+        draft_mrope_positions = None
+        if getattr(self.draft_model, "is_mrope_enabled", False):
+            forward_batch.compute_spec_mrope_positions(
+                self.model_runner, batch, seq_positions=draft_positions_1d
+            )
+            draft_mrope_positions = forward_batch.mrope_positions
         # The draft block writes the whole window. A compact draft reads its
         # own `req_to_token` rows over its own lengths.
         draft_translator = self.draft_model_runner.runner_ids
@@ -4547,6 +4582,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
+            prepared_mrope_positions=draft_mrope_positions,
             iteration_ids=iteration_ids,
         )
 
@@ -4749,11 +4785,28 @@ class DFlashWorkerV2(BaseSpecWorker):
             if ring_block_locs is not None
             else self._draft_write_ids(iteration_ids)
         )
+        kv_positions = positions
+        if draft_mrope_positions is not None:
+            kv_positions = draft_mrope_positions
+            if (
+                self._use_fused_kv_materialize
+                and self._fused_kv_helper is not None
+                and getattr(
+                    self.draft_model.draft_config, "attention_value_scale", None
+                )
+                is None
+                and not any(batch.multimodal_inputs or ())
+                and not any(
+                    getattr(req, "eviction_request", None) is not None
+                    for req in batch.reqs
+                )
+            ):
+                kv_positions = positions
         self._append_target_hidden_decode(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
-            positions=positions,
+            positions=kv_positions,
             commit_lens=accept.accept_lens,
             corrector_locs=(
                 self.corrector_context.verify_locs(
