@@ -1,4 +1,91 @@
-# Live Update development interfaces
+# Live Update for Model Forward trials
+
+Use a private, single-rank `sglang.Engine` with a trusted writer. Applying an
+edit executes Python on the scheduler. Never enable this on a public service.
+Use Python 3.12+, the decorator registry in #63452 and a matching checkout
+of SGLang. Install the tool and opt in **before** starting the engine.
+
+```bash
+python -m pip install -e tools/sglang-live-update
+SGLANG_REQUIRED_PLUGINS=live_update SGLANG_PLUGINS=live_update \
+    python -m pytest -q tools/sglang-live-update/tests/test_model_forward_e2e.py
+```
+
+The GPU test uses Qwen3-0.6B, eager prefill and captured decode batches of
+one and two. A capture-only token proves that decode replays the updated
+graph. The test also checks stale undo IDs, repeated updates, rollback after
+a capture exception and restoration of the original greedy output.
+
+## Run a source edit
+
+Warm up the original model with a representative workload before checking the
+first candidate. Each trial uses the rank's startup source snapshot. Supply
+full replacement text for loaded files under `srt/models/`, `srt/layers/`
+or `kernels/ops/`. The engine does not write the checkout.
+
+```python
+from sglang_live_update.client import ForwardSession
+
+session = ForwardSession(engine)
+# After representative warmup requests, stop monitoring before timing the baseline.
+ready = session.finish_warmup()
+if not ready.success:
+    raise RuntimeError(ready.message)
+preview = session.check(files)
+if not preview.success:
+    raise RuntimeError(preview.message)
+update = session.apply(files, capability_epoch=preview.capabilities["capability_epoch"])
+if not update.success:
+    raise RuntimeError(update.message)
+try:
+    evaluate(engine)
+finally:
+    session.undo(update.tx_id)
+```
+
+Use one writer. Only existing, observed bodies are eligible. A failed
+recapture restores the original code and recaptures its graphs. Failed
+restoration stops the worker. Layout checks detect parameter replacement,
+but cannot undo in-place tensor writes, arbitrary cache mutations or other
+side effects. Avoid those edits. Distributed serving, draft workers, captured
+prefill and persistent graph archives are outside this initial scope.
+The existing `forward_hot_reload` plugin runs independently in a separate
+engine. This tool never invokes a candidate factory.
+
+## Migrate a Kernel Agent trial
+
+Replace a candidate factory with the complete revised source of each file.
+Keep your baseline engine and your evaluation function. Warm up with the
+same requests, batch sizes and prefix reuse as the candidate workload.
+[run_trial](src/trial.py) checks the edit, runs one workload, reports measured
+coverage against the candidate digest and restores the engine even if the
+workload or reporter raises.
+
+```python
+from sglang_live_update.trial import run_trial
+
+result = run_trial(
+    session,
+    files,
+    lambda: evaluate(engine),
+    target="kernels/ops/attention/decode_attention.py::_fwd_kernel_stage2",
+    reporter=reporter,
+    observed=probe_saw_candidate,
+)
+```
+
+The optional probe receives the workload result. Omit it if you cannot
+establish a hit. Validate numerical correctness separately against a cold
+baseline. The [GPU test](tests/test_model_forward_e2e.py) uses a deliberately
+incorrect attention output to prove the changed kernel ran. It verifies
+that the prefill token stays the same, the decode suffix changes, and undo
+recovers the baseline. This is a reachability test, not an accuracy benchmark.
+
+Compare the independent plugin with the same model and engine settings
+in a separate process. Keep using it for unsupported workflows such as TP
+groups, captured prefill or candidate-specific teardown.
+
+## Preview and coverage
 
 A trial answers two questions. What would the engine have to rebuild for an edit?
 Which ranks actually ran the edited code? A plan answers the first question.
@@ -7,6 +94,8 @@ The second needs a probe during a workload.
 ## Layout
 
 - [src/](src/) contains the Python package.
+- [tests/](tests/) covers recording, planning, swaps, message serialization and
+  opt-in GPU trials.
 - [rules/](rules/) is reserved for future agent guidance.
 
 ## Preview an edit
@@ -69,18 +158,36 @@ the graph. Check output correctness and restoration separately.
    for unobserved symbols. The [reply](src/transactions.py) carries
    the required action, independent resource flags and diagnostics.
 
+## Model Forward eligibility
+
+The initial [planner](src/plan.py) admits an edit only with a complete rank-zero
+record, a certified graph rebuild and direct `FWD` or `GRAPHS` evidence for
+every changed definition. A stage default can explain an unobserved symbol
+but cannot authorize a swap. Inspect `plan.live_eligible` before applying.
+Reject the entire batch on stale evidence, startup dependencies, changed
+imports or signatures, or a kernel without a matching owner.
+
+## Reversible edits
+
+[swap.py](src/swap.py) checks the loaded bytecode and validates all bindings
+before changing any of them. Keep the returned undo entries until restoration.
+For a directly launched `@triton.jit` function, [kernels.py](src/kernels.py)
+keeps the original device caches for undo. This initial adapter rejects known
+inlined helpers and unsupported Triton layouts. It does not rebuild native
+extensions or replace autotuners.
+
 ## Scope and checks
 
-Source parsing and record loading are available here. The definitions of
-`diff_source`, `default_stage`, `unobserved_stage` and `plan` specify the API
-for follow-up implementations. The checker, reporter and workload are supplied
-by the host and trial driver.
+Use `diff_source(old, new)` to classify changes without executing a candidate.
+Before constructing the scheduler, call
+`monitor.arm(out_dir, base_digest=digest, capability_epoch=epoch)` with the
+active revision. Without both values, coverage checks reject the record.
+Bind the process role, then finish warmup and read a snapshot. A missing
+stage or monitoring gap makes that snapshot incomplete. Recording requires
+Python 3.12+ and the decorator registry from [#63452](https://github.com/sgl-project/sglang/pull/63452).
 
-The `checker`, `reporter`, `monitor` and `scheduler` modules use only the
-standard library.
-The typed records use `msgspec` and the [engine contracts](../../python/sglang/srt/live_update/)
-from [#63419](https://github.com/sgl-project/sglang/pull/63419) or its
-[decorator alternative](https://github.com/sgl-project/sglang/pull/63452).
+Importing `checker`, `reporter`, `monitor` and `scheduler` needs only the standard library.
+The typed records use `msgspec` and the [engine contracts](../../python/sglang/srt/live_update/).
 The engine owns lifecycle markers, resource definitions, HTTP types and the
 scheduling loop. The tool defines [RankScheduler](src/scheduler.py) for
 coordinating updates across ranks. A preview never calls the rank adapter.
@@ -90,4 +197,5 @@ mode from the repository root (mapping `src/` to `sglang_live_update`):
 
 ```bash
 python -m pip install -e tools/sglang-live-update
+python -m pytest -q tools/sglang-live-update/tests
 ```
