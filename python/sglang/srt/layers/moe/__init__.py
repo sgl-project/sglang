@@ -1,4 +1,5 @@
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
+from sglang.srt.layers.moe.router_gate import RouterGate
 from sglang.srt.layers.moe.utils import (
     AscendOpsConfig,
     DeepEPMode,
@@ -40,6 +41,7 @@ __all__ = [
     "MoeRunnerBackend",
     "MSCCLPPEPLayout",
     "MSCCLPPMode",
+    "RouterGate",
     "initialize_moe_config",
     "get_moe_a2a_backend",
     "get_moe_runner_backend",

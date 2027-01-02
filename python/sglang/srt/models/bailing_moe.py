@@ -52,6 +52,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
+    RouterGate,
     get_moe_a2a_backend,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
@@ -138,32 +139,16 @@ class BailingMoEMLP(nn.Module):
         return hidden_states
 
 
-class BailingMoEGate(nn.Module):
-    def __init__(
-        self,
-        config,
-        params_dtype: Optional[torch.dtype] = None,
-        prefix: str = "",
-    ):
-        super().__init__()
-        if params_dtype is None:
-            params_dtype = torch.get_default_dtype()
-        self.params_dtype = params_dtype
-        self.weight = nn.Parameter(
-            torch.empty(
-                (config.num_experts, config.hidden_size),
-                dtype=self.params_dtype,
-            ),
+class BailingMoEGate(RouterGate):
+    def __init__(self, config, params_dtype=None, prefix: str = ""):
+        super().__init__(
+            config.hidden_size, config.num_experts, params_dtype=params_dtype
         )
-        if getattr(config, "moe_router_enable_expert_bias", False):
-            self.expert_bias = nn.Parameter(
-                torch.empty((config.num_experts,), dtype=torch.float32),
-            )
-        else:
-            self.expert_bias = None
-
-    def forward(self, hidden_states):
-        return F.linear(hidden_states.to(self.weight.dtype), self.weight, None)
+        self.expert_bias = (
+            nn.Parameter(torch.empty(config.num_experts, dtype=torch.float32))
+            if getattr(config, "moe_router_enable_expert_bias", False)
+            else None
+        )
 
 
 class BailingMoESparseMoeBlock(nn.Module):

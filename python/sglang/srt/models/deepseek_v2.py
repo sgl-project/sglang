@@ -36,7 +36,6 @@ from typing import (
 )
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -45,7 +44,10 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_contig_post_quant,
 )
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
+from sglang.kernels.ops.gemm.fused_a_gemm import (
+    fused_a_gemm_weight_eligible,
+    linear_with_fused_a_gemm,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
@@ -73,7 +75,6 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.attention.dsa.dsa_token_shard import dsa_token_shard_enabled
@@ -116,6 +117,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
+    RouterGate,
     get_moe_a2a_backend,
     get_moe_runner_backend,
     post_experts_all_reduce,
@@ -254,8 +256,6 @@ _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
 _use_aiter_gfx942 = use_aiter_gfx942()
-if _use_aiter:
-    from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
@@ -263,7 +263,7 @@ if _use_aiter_gfx95:
     )
 
 if _use_aiter:
-    pass
+    from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
 if _is_hip:
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_act as _hip_act
@@ -272,9 +272,7 @@ else:
     _hip_act = None
     _hip_moe = None
 
-if _is_cuda:
-    from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
-elif _is_npu:
+if _is_npu:
     from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
         forward_dsa_core_npu,
         forward_dsa_prepare_npu,
@@ -285,13 +283,6 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
-else:
-    pass
-
-from sglang.kernels.ops.gemm.fused_a_gemm import (
-    fused_a_gemm_weight_eligible,
-    linear_with_fused_a_gemm,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -620,7 +611,7 @@ def routes_with_fp32_correction_bias(config) -> bool:
     return config.model_type == "glm5_next_text"
 
 
-class MoEGate(nn.Module):
+class MoEGate(RouterGate):
     def __init__(
         self,
         config,
@@ -630,18 +621,14 @@ class MoEGate(nn.Module):
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
     ):
-        super().__init__()
-        self.is_deepseek_v4 = is_deepseek_v4
-        self.weight = nn.Parameter(
-            torch.empty(
-                (config.n_routed_experts, config.hidden_size),
-                dtype=(
-                    torch.float32
-                    if getattr(config, "router_fp32", False)
-                    else torch.get_default_dtype()
-                ),
-            )
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            params_dtype=torch.float32
+            if getattr(config, "router_fp32", False)
+            else None,
         )
+        self.is_deepseek_v4 = is_deepseek_v4
         if config.topk_method == "noaux_tc" and not is_hash_moe:
             correction_bias_dtype = torch.float32
             # GLM-5.2's bias sits at an offset where its spread is only a few bf16 ULPs
@@ -663,21 +650,12 @@ class MoEGate(nn.Module):
             if quant_config is not None and quant_config.get_name() == "expert_pack":
                 correction_bias.zero_()
             self.e_score_correction_bias = nn.Parameter(correction_bias)
-        else:
-            self.e_score_correction_bias = None
         self.e_score_correction_bias_vl = None
         if vl_correction_bias:
             self.e_score_correction_bias_vl = nn.Parameter(
                 torch.empty(config.n_routed_experts, dtype=torch.float32),
                 requires_grad=False,
             )
-        if _is_cpu and _is_cpu_amx_available and self.weight.dtype != torch.float32:
-            self.quant_method = PackWeightMethod(weight_names=["weight"])
-        self.tiny_router_gemm_max_tokens = tiny_router_gemm_max_tokens(
-            num_experts=config.n_routed_experts,
-            hidden_size=config.hidden_size,
-            weight_dtype=self.weight.dtype,
-        )
         # Rows up to which the ROCm split-K router serves the gate (-1: never)
         self.rocm_router_max_tokens = (
             _hip_moe.router_max_tokens(self, config, is_hash_moe) if _is_hip else -1
@@ -689,40 +667,16 @@ class MoEGate(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
     ):
-        if _is_cpu and _is_cpu_amx_available:
-            if self.weight.dtype == torch.float32:
-                return linear_bf16_fp32(hidden_states, self.weight)
-            if use_intel_amx_backend(self):
-                return torch.ops.sgl_kernel.weight_packed_linear(
-                    hidden_states,
-                    self.weight,
-                    None,  # bias
-                    True,  # is_vnni
-                    torch.float32,
-                )
-
-        if self.weight.dtype == torch.float32:
-            return F.linear(hidden_states.float(), self.weight)
-
-        if get_exec().deterministic.enable_deterministic_inference:
-            if _is_cuda or _is_hip:
-                return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
-            return F.linear(hidden_states.float(), self.weight.float(), None)
-
-        if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
-            logits = tiny_gemm_bf16(
-                hidden_states,
-                self.weight,
-                out_dtype=torch.float32,
-            )
-        elif _use_aiter:
-            logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
-        elif not _is_cuda:
-            logits = F.linear(hidden_states, self.weight, None)
-        else:
-            logits = linear_bf16_fp32(hidden_states, self.weight)
-
-        return logits
+        if _is_cpu and _is_cpu_amx_available and self.weight.dtype == torch.float32:
+            return linear_bf16_fp32(hidden_states, self.weight)
+        # DeepSeek's fused AITER route consumes BF16 logits directly.
+        if (
+            _use_aiter
+            and self.weight.dtype == torch.bfloat16
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            return aiter_dsv3_router_gemm(hidden_states, self.weight)
+        return super().forward(hidden_states)
 
 
 class MoEOutput(NamedTuple):

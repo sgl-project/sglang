@@ -125,6 +125,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
+from sglang.srt.models.bailing_moe import BailingMoEGate as BaseBailingMoEGate
 from sglang.srt.models.bailing_moe_common import (
     init_bailing_attention,
     init_bailing_gate,
@@ -925,45 +926,15 @@ class BailingMLP(nn.Module):
         return x
 
 
-class BailingMoEGate(nn.Module):
-    def __init__(
-        self,
-        config,
-        params_dtype: Optional[torch.dtype] = None,
-        prefix: str = "",
-    ):
-        super().__init__()
-
-        if params_dtype is None:
-            params_dtype = torch.get_default_dtype()
-        self.params_dtype = params_dtype
-        self.weight = nn.Parameter(
-            torch.empty(
-                (config.num_experts, config.hidden_size),
-                dtype=self.params_dtype,
-            ),
-        )
-
-        if getattr(config, "moe_router_enable_expert_bias", False):
-            self.expert_bias = nn.Parameter(
-                torch.empty((config.num_experts,), dtype=torch.float32),
-            )
-        else:
-            self.expert_bias = None
-
-    def forward(self, hidden_states):
+class BailingMoEGate(BaseBailingMoEGate):
+    def _forward_2d(self, hidden_states):
         if (
             hidden_states.is_cuda
             and 0 < hidden_states.shape[0] <= ROUTER_GATE_MATVEC_MAX_M
             and self.weight.dtype in (torch.float32, torch.bfloat16)
         ):
-            # Decode-sized M: one fp32-accumulating triton matvec for either
-            # gate dtype. Cold-cache (rotating weights) it beats the library
-            # path up to M=8 — by ~2.6-3x at the bs=1 verify shape (M=4) —
-            # and ties it at M=1; see router_gate_matvec for the numbers.
             return router_gate_matvec(hidden_states, self.weight)
-        logits = F.linear(hidden_states.to(self.weight.dtype), self.weight, None)
-        return logits
+        return super()._forward_2d(hidden_states)
 
 
 def _get_bailing_num_shared_experts(config: PretrainedConfig) -> int:

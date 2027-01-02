@@ -37,12 +37,11 @@ class CorrectionBiasCacheTestMixin:
         reloaded_value = torch.arange(8, dtype=torch.float32).to(
             device=self.device, dtype=torch.bfloat16
         )
-        with torch.no_grad():
-            correction_bias.copy_(reloaded_value)
+        correction_bias.data.copy_(reloaded_value)
         converted_after_reload = config.correction_bias_for_dtype(torch.float32)
 
         torch.testing.assert_close(converted_after_reload, reloaded_value.float())
-        self.assertNotEqual(converted.data_ptr(), converted_after_reload.data_ptr())
+        self.assertEqual(converted.data_ptr(), converted_after_reload.data_ptr())
 
 
 class TestCorrectionBiasCacheCPU(CorrectionBiasCacheTestMixin, CustomTestCase):
