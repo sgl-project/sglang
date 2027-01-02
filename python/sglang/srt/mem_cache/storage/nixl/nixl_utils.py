@@ -148,14 +148,21 @@ class NixlBackendConfig:
                 return name
         return None
 
+    @staticmethod
+    def _matching_plugin_section(plugins: dict, backend_name: str) -> Optional[str]:
+        canonical = backend_name.lower()
+        if canonical in plugins:
+            return canonical
+        return next((name for name in plugins if name.lower() == canonical), None)
+
     @classmethod
     def _selected_plugin_section(cls, plugins: dict) -> Optional[str]:
         active = cls._active_plugin_section(plugins)
         if active is not None:
             return active
         # "auto" resolves only at create_backend, so no section is known to be selected.
-        env_plugin = envs.SGLANG_HICACHE_NIXL_BACKEND_PLUGIN.get().lower()
-        return env_plugin if env_plugin in plugins else None
+        env_plugin = envs.SGLANG_HICACHE_NIXL_BACKEND_PLUGIN.get()
+        return cls._matching_plugin_section(plugins, env_plugin)
 
     def get_use_direct_io(self) -> bool:
         """Return True if O_DIRECT should be requested when opening files.
@@ -250,7 +257,10 @@ class NixlBackendConfig:
             # fully qualified form: {'plugin': { 'posix': {...}, 'gds': {...}, ...}}
             config_data = {}
             if isinstance(plugins, dict):
-                section = plugins.get(backend_name.lower())
+                selected = self._selected_plugin_section(plugins)
+                if selected is None or selected.upper() != backend_name.upper():
+                    selected = self._matching_plugin_section(plugins, backend_name)
+                section = plugins.get(selected)
                 config_data = section if isinstance(section, dict) else {}
             if not config_data:
                 logger.debug(
