@@ -27,7 +27,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.calibratio
     validate_probe_a,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
-    current_placement_allocation_limit_shortfall_bytes,
     current_placement_reserve_deficit_bytes,
     plan_auto_residency,
 )
@@ -65,6 +64,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     residency_device_growth_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    prefer_covering_records,
     resolve_default_workload,
     resolve_measured_default_workload,
 )
@@ -109,17 +109,14 @@ def probe_total_duration_ns(
     primary (larger) step count and the fastest repeat at that point so a
     warm repeat replaces a cold first forward.
     """
-    successful = [
-        record
-        for record in records
-        if record.succeeded and record.total_duration_ms > 0
-    ]
-    if target_units is not None:
-        at_target = [
-            record for record in successful if record.workload_units() >= target_units
-        ]
-        if at_target:
-            successful = at_target
+    successful = prefer_covering_records(
+        [
+            record
+            for record in records
+            if record.succeeded and record.total_duration_ms > 0
+        ],
+        target_units,
+    )
     if not successful:
         return 0
     max_units = max(record.workload_units() for record in successful)
@@ -153,15 +150,11 @@ def format_calibration_timing(records: Sequence[WarmupMemoryRecord]) -> str:
         if ms >= 100
     )
     steps = ", ".join(f"{ms / 1000:.2f}" for ms in record.step_duration_ms)
-    iterations = ", ".join(
-        f"{name}={measured}->{target}"
-        for name, (measured, target) in record.stage_iterations.items()
-    )
     return (
         f"calibration timing ({record.width}x{record.height}x{record.num_frames}f, "
         f"{record.num_inference_steps} steps): "
         f"total={record.total_duration_ms / 1000:.1f}s; "
-        f"stages: {stages}; steps: [{steps}]; iterations: {iterations}"
+        f"stages: {stages}; steps: [{steps}]"
     )
 
 
@@ -623,24 +616,43 @@ class AutoResidencyController:
             )
 
     @staticmethod
+    def _validation_duration_pair(
+        report: RankResidencyReport,
+    ) -> tuple[int, int, bool] | None:
+        if report.reference_probe_duration_ns > 0 and report.probe_duration_ns > 0:
+            return (
+                report.reference_probe_duration_ns,
+                report.probe_duration_ns,
+                True,
+            )
+        if (
+            report.estimated_request_duration_ns > 0
+            and report.measured_request_duration_ns > 0
+        ):
+            return (
+                report.estimated_request_duration_ns,
+                report.measured_request_duration_ns,
+                False,
+            )
+        return None
+
+    @classmethod
     def _find_duration_regression(
+        cls,
         reports: Sequence[RankResidencyReport],
     ) -> tuple[int, int, str] | None:
         regressions: list[tuple[int, int, int, str]] = []
         for report in reports:
-            if report.reference_probe_duration_ns > 0 and report.probe_duration_ns > 0:
-                reference_ns = report.reference_probe_duration_ns
-                measured_ns = report.probe_duration_ns
-                subject = "the probe's duration"
-            else:
-                reference_ns = report.estimated_request_duration_ns
-                measured_ns = report.measured_request_duration_ns
-                subject = "request duration"
+            pair = cls._validation_duration_pair(report)
+            if pair is None:
+                continue
+            reference_ns, measured_ns, is_probe = pair
+            subject = "the probe's duration" if is_probe else "request duration"
             tolerance_ns = max(
                 MIN_POST_ADJUSTMENT_REGRESSION_NS,
                 int(reference_ns * POST_ADJUSTMENT_REGRESSION_FRACTION),
             )
-            if reference_ns > 0 and measured_ns > reference_ns + tolerance_ns:
+            if measured_ns > reference_ns + tolerance_ns:
                 regressions.append(
                     (measured_ns - reference_ns, reference_ns, measured_ns, subject)
                 )
@@ -705,14 +717,10 @@ class AutoResidencyController:
             )
 
         reserve_deficit_bytes = current_placement_reserve_deficit_bytes(reports)
-        allocation_shortfall_bytes = current_placement_allocation_limit_shortfall_bytes(
-            reports
-        )
         # Non-OOM zero-device-growth transitions (e.g. component-offload ->
         # snapshot-offload or HostPin repinning) may run on tight cards where
         # the baseline already dipped into the explicit reserve; tolerate that
-        # existing reserve deficit without ever relaxing frozen peak/phase
-        # allocation limits.
+        # existing reserve deficit.
         allowed_shortfall_bytes = (
             plan.current_placement_reserve_shortfall_bytes
             if not (recovering_from_oom or plan.recovering_from_oom)
@@ -721,10 +729,7 @@ class AutoResidencyController:
             )
             else 0
         )
-        excess_bytes = max(
-            allocation_shortfall_bytes,
-            max(0, reserve_deficit_bytes - allowed_shortfall_bytes),
-        )
+        excess_bytes = max(0, reserve_deficit_bytes - allowed_shortfall_bytes)
         if excess_bytes > 0:
             shortfall_gib = excess_bytes / GIB_BYTES
             if self.is_output_rank:
@@ -766,27 +771,12 @@ class AutoResidencyController:
     ) -> None:
         if short_validation:
             result = "full-shape minimum-step memory check passed"
-        elif (
-            local_report.reference_probe_duration_ns > 0
-            and local_report.probe_duration_ns > 0
-        ):
-            reference_ns = local_report.reference_probe_duration_ns
-            measured_ns = local_report.probe_duration_ns
+        elif (pair := self._validation_duration_pair(local_report)) is not None:
+            reference_ns, measured_ns, is_probe = pair
+            label = "probe wall time" if is_probe else "calibrated request estimate"
             change = (measured_ns - reference_ns) / reference_ns
             result = (
-                "probe wall time "
-                f"{reference_ns / 1e9:.2f}s -> {measured_ns / 1e9:.2f}s "
-                f"({change:+.1%})"
-            )
-        elif (
-            local_report.estimated_request_duration_ns > 0
-            and local_report.measured_request_duration_ns > 0
-        ):
-            reference_ns = local_report.estimated_request_duration_ns
-            measured_ns = local_report.measured_request_duration_ns
-            change = (measured_ns - reference_ns) / reference_ns
-            result = (
-                "calibrated request estimate "
+                f"{label} "
                 f"{reference_ns / 1e9:.2f}s -> {measured_ns / 1e9:.2f}s "
                 f"({change:+.1%})"
             )

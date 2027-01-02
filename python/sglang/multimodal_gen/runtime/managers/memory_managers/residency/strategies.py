@@ -692,9 +692,7 @@ class LayerwiseOffloadStrategy(ComponentResidencyStrategy):
             # The stage's streamed layer windows are freed but still reserved
             # by the caching allocator. On a shared pool that reserve is host
             # memory the next stage's mapping needs as page cache; hand it back.
-            empty_cache = getattr(torch.get_device_module(), "empty_cache", None)
-            if empty_cache is not None:
-                empty_cache()
+            _empty_device_cache()
             # And this component's own pages are now the least valuable in the
             # cache until its next stage; say so before the next phase evicts.
             # The room the cache will have for this component's next stream is

@@ -75,14 +75,25 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.warmup import request_builder
 from sglang.multimodal_gen.runtime.warmup import server as server_warmup
-from sglang.multimodal_gen.test.unit.memory._helpers import _FakeDeviceModule
-from sglang.multimodal_gen.test.unit.memory.test_auto_residency_warmup import (
-    _make_controller,
-    _vae_promotion_report,
-    _warmup_args,
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    _FakeDeviceModule,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_residency_controller as _make_controller,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_vae_promotion_report as _vae_promotion_report,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_record,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_server_args as _warmup_args,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    patch_cuda_auto_residency_gate as _enable_cuda_startup_gate,
 )
 
 _TEST_HW = RuntimeHardwareInfo(
@@ -151,14 +162,22 @@ def _record(
     total_duration_ms: float = 3200.0,
     stage_duration_ms: dict[str, float] | None = None,
 ) -> WarmupMemoryRecord:
-    return WarmupMemoryRecord(
+    return make_warmup_record(
         width=width,
         height=height,
         num_frames=num_frames,
-        baseline_allocated_bytes=1 * GIB_BYTES,
-        peak_allocated_bytes=peak_bytes,
-        succeeded=succeeded,
+        baseline_bytes=1 * GIB_BYTES,
+        peak_bytes=peak_bytes,
         peak_reserved_bytes=peak_bytes + 512 * 1024**2,
+        succeeded=succeeded,
+        num_inference_steps=num_inference_steps,
+        total_duration_ms=total_duration_ms,
+        stage_duration_ms=(
+            stage_duration_ms
+            if stage_duration_ms is not None
+            else {"DenoisingStage": 2500.0}
+        ),
+        step_duration_ms=(700.0, 600.0, 600.0, 600.0),
         phase_peak_allocated_bytes=(
             phase_peaks
             if phase_peaks is not None
@@ -176,14 +195,6 @@ def _record(
             if layerwise_by_stage is not None
             else {"DenoisingStage": {"dit": {"blocks": (4, 4, 4)}}}
         ),
-        num_inference_steps=num_inference_steps,
-        total_duration_ms=total_duration_ms,
-        stage_duration_ms=(
-            stage_duration_ms
-            if stage_duration_ms is not None
-            else {"DenoisingStage": 2500.0}
-        ),
-        step_duration_ms=(700.0, 600.0, 600.0, 600.0),
     )
 
 
@@ -254,15 +265,6 @@ def _resident_report(
         current_active_weight_bytes_by_component=weights,
         target_workload_measured=True,
         candidates=candidates,
-    )
-
-
-def _enable_cuda_startup_gate(monkeypatch) -> None:
-    """Exercise the real default-on auto_residency_args_skip_reason on CPU CI."""
-    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
-    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
-    monkeypatch.setattr(
-        auto_tune_module, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
 
 
@@ -368,11 +370,9 @@ def test_atomic_json_roundtrip_permissions_corrupt_fail_closed_and_invalidation(
     records = [
         msgspec.structs.replace(
             _record(num_inference_steps=4),
-            baseline_reserved_bytes=2 * GIB_BYTES,
             phase_prefetched_components={"0:encode": ("dit",)},
             phase_full_weight_transition_components={"1:denoise": ("dit",)},
             step_duration_ms_by_stage={"DenoisingStage": (700.0, 600.0, 600.0, 600.0)},
-            stage_iterations={"DenoisingStage": (4, 20)},
         ),
         _record(width=1280, height=720, num_frames=81, num_inference_steps=4),
         _record(num_inference_steps=2),
@@ -393,6 +393,19 @@ def test_atomic_json_roundtrip_permissions_corrupt_fail_closed_and_invalidation(
         key, rank=0, expected_world_size=2, cache_root=tmp_path
     )
     assert loaded == original
+
+    # Legacy v1 cache entries containing retired WarmupMemoryRecord fields
+    # still decode cleanly because msgspec ignores unknown fields by default.
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    legacy["records"][0]["baseline_reserved_bytes"] = 2 * GIB_BYTES
+    legacy["records"][0]["stage_iterations"] = {"DenoisingStage": [4, 20]}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert (
+        load_calibration_cache_entry(
+            key, rank=0, expected_world_size=2, cache_root=tmp_path
+        )
+        == original
+    )
 
     # Failed records are rejected on save; path traversal is rejected.
     with pytest.raises(ValueError, match="succeeded"):

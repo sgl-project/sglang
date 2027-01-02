@@ -161,6 +161,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     describe_error,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    component_latency_upper_bound_ns,
     estimate_allocator_headroom_bytes,
     estimate_candidate_latency_savings_ns,
     estimate_default_workload_peak_bytes,
@@ -169,9 +170,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload i
     estimate_workload_phase_peaks,
     measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
+    prefer_covering_records,
+    repeated_residency_components,
     resolve_default_workload,
     resolve_measured_default_workload,
-    two_point_growing_components,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
@@ -1135,7 +1137,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             else None
         )
         warmup_baseline_allocated_bytes = 0
-        warmup_baseline_reserved_bytes = 0
         warmup_budget_bytes = 0
         layerwise_usage_tracker: LayerwiseUsageTracker | None = None
         try:
@@ -1150,9 +1151,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if measure_server_warmup:
                 warmup_baseline_allocated_bytes = (
                     torch.get_device_module().memory_allocated()
-                )
-                warmup_baseline_reserved_bytes = (
-                    torch.get_device_module().memory_reserved()
                 )
                 warmup_budget_bytes = self._auto_residency_budget_bytes()
                 layerwise_usage_tracker = self._layerwise_usage_tracker(req)
@@ -1362,7 +1360,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     req=req,
                     workload=warmup_workload,
                     baseline_allocated_bytes=warmup_baseline_allocated_bytes,
-                    baseline_reserved_bytes=warmup_baseline_reserved_bytes,
                     succeeded=output_batch is not None and output_batch.error is None,
                     layerwise_layer_uses=layerwise_layer_uses,
                     layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
@@ -1534,7 +1531,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         req: Req,
         workload: tuple[int, int, int, int],
         baseline_allocated_bytes: int,
-        baseline_reserved_bytes: int,
         succeeded: bool,
         layerwise_layer_uses: dict[str, dict[str, tuple[int, ...]]] | None = None,
         layerwise_layer_uses_by_stage: (
@@ -1595,7 +1591,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 baseline_allocated_bytes=int(baseline_allocated_bytes),
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
-                baseline_reserved_bytes=int(baseline_reserved_bytes),
                 peak_reserved_bytes=request_reserved_peak,
                 phase_peak_allocated_bytes={
                     phase: peak.allocated_bytes for phase, peak in phase_peaks.items()
@@ -1831,16 +1826,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             server_args=self.server_args,
             constant_weight_bytes=weight_floor_bytes,
         )
-        requested_units = (
-            max(1, int(req.width or 1))
-            * max(1, int(req.height or 1))
-            * max(1, int(req.num_frames or 1))
-        )
-        estimate = estimate_default_workload_peak_bytes(
-            records=probe_records,
-            target_units=requested_units,
-            constant_weight_bytes=weight_floor_bytes,
-        )
         # Ranks see different free memory and hold different records; the
         # forward must run one shape everywhere, so the most cautious rank wins.
         agreed = torch.tensor([steps], dtype=torch.int64, device=device)
@@ -1857,6 +1842,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 break
             fitted = lighter
         if self.is_output_rank:
+            estimate = estimate_default_workload_peak_bytes(
+                records=probe_records,
+                target_units=_probe_workload_units(req),
+                constant_weight_bytes=weight_floor_bytes,
+            )
             logger.warning(
                 "Auto residency probe %s would not fit: extrapolated peak %.1f GiB "
                 "against %.1f GiB budget; probing at %s instead",
@@ -2573,13 +2563,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 if not record.succeeded and record.workload_units() <= target_units
             ]
         else:
-            successful = [record for record in records if record.succeeded]
-            covering = [
-                record
-                for record in successful
-                if record.workload_units() >= target_units
-            ]
-            consumed = covering or successful
+            consumed = prefer_covering_records(
+                [record for record in records if record.succeeded], target_units
+            )
         incomplete = [
             (
                 record.peak_allocated_bytes,
@@ -2649,39 +2635,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             full_weight_transition_components_by_phase,
         )
 
-    @staticmethod
-    def _repeated_residency_components(
-        *,
-        records: List[WarmupMemoryRecord],
-        layerwise_layer_uses: Mapping[str, Mapping[str, tuple[int, ...]]],
-        measured_component_stages: Mapping[str, tuple[str, ...]],
-    ) -> set[str]:
-        successful = [record for record in records if record.succeeded]
-        explicitly_repeated_stages = {
-            stage_name
-            for record in successful
-            for stage_name in record.stage_iterations
-        }
-        repeated_components = {
-            component_name
-            for component_name in layerwise_layer_uses
-            if is_dit_component_name(component_name)
-        }
-        repeated_components.update(
-            component_name
-            for component_name, stage_names in measured_component_stages.items()
-            if any(
-                stage_name in explicitly_repeated_stages
-                or (
-                    stage_name.endswith("DenoisingStage")
-                    and not stage_name.endswith("BeforeDenoisingStage")
-                )
-                for stage_name in stage_names
-            )
-        )
-        repeated_components.update(two_point_growing_components(successful))
-        return repeated_components
-
     def _estimate_residency_timing(
         self,
         *,
@@ -2709,7 +2662,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             target_units=target_units,
             target_num_inference_steps=workload.num_inference_steps,
         )
-        repeated_components = self._repeated_residency_components(
+        repeated_components = repeated_residency_components(
             records=records,
             layerwise_layer_uses=layerwise_layer_uses,
             measured_component_stages=measured_component_stages,
@@ -2742,18 +2695,16 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         reference_component_stages = (
             self._auto_residency_reference_component_stages or measured_component_stages
         )
-        latency_upper_bound_ns_by_component = {}
-        for component_name in modules:
-            component_stage_duration_ns = sum(
-                reference_stage_duration_ns.get(stage_name, 0)
-                for stage_name in reference_component_stages.get(component_name, ())
+        latency_upper_bound_ns_by_component = {
+            component_name: component_latency_upper_bound_ns(
+                component_name,
+                request_duration_ns=estimated_request_duration_ns,
+                stage_duration_ns=reference_stage_duration_ns,
+                component_stages=reference_component_stages,
+                repeated_components=repeated_components,
             )
-            latency_upper_bound_ns_by_component[component_name] = (
-                estimated_request_duration_ns
-                if is_dit_component_name(component_name)
-                or component_name in repeated_components
-                else component_stage_duration_ns or estimated_request_duration_ns
-            )
+            for component_name in modules
+        }
         return (
             estimated_request_duration_ns,
             measured_request_duration_ns,

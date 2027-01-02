@@ -6,7 +6,15 @@ from __future__ import annotations
 import math
 import statistics
 import time
-from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+    TypeVar,
+)
 
 import torch
 
@@ -34,6 +42,86 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 logger = init_logger(__name__)
+
+_PhaseLayoutKey = tuple[
+    str,
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+]
+_T = TypeVar("_T")
+
+
+def prefer_covering_records(
+    records: Sequence[WarmupMemoryRecord],
+    target_units: int | None,
+) -> list[WarmupMemoryRecord]:
+    """Return records at or above ``target_units``, falling back to all ``records``."""
+    items = list(records)
+    if target_units is None:
+        return items
+    covering = [record for record in items if record.workload_units() >= target_units]
+    return covering or items
+
+
+def _ceil_scale(count: int, target: int, measured: int) -> int:
+    return (count * target + measured - 1) // measured
+
+
+def _is_denoising_stage_name(stage_name: str) -> bool:
+    return stage_name.endswith("DenoisingStage") and not stage_name.endswith(
+        "BeforeDenoisingStage"
+    )
+
+
+def _is_repeated_component(
+    component_name: str, repeated_components: Collection[str]
+) -> bool:
+    return (
+        is_dit_component_name(component_name) or component_name in repeated_components
+    )
+
+
+def repeated_residency_components(
+    *,
+    records: Sequence[WarmupMemoryRecord],
+    layerwise_layer_uses: Mapping[str, Mapping[str, tuple[int, ...]]],
+    measured_component_stages: Mapping[str, tuple[str, ...]],
+) -> set[str]:
+    """Components executed repeatedly across denoising iterations."""
+    successful = [record for record in records if record.succeeded]
+    repeated = {
+        component_name
+        for component_name in layerwise_layer_uses
+        if is_dit_component_name(component_name)
+    }
+    repeated.update(
+        component_name
+        for component_name, stage_names in measured_component_stages.items()
+        if any(_is_denoising_stage_name(stage_name) for stage_name in stage_names)
+    )
+    repeated.update(two_point_growing_components(successful))
+    return repeated
+
+
+def component_latency_upper_bound_ns(
+    component_name: str,
+    *,
+    request_duration_ns: int,
+    stage_duration_ns: Mapping[str, int],
+    component_stages: Mapping[str, tuple[str, ...]],
+    repeated_components: Collection[str],
+) -> int:
+    """Cap removable latency by request wall time for repeated components,
+    or by the component's measured stage(s) for one-shot components."""
+    if _is_repeated_component(component_name, repeated_components):
+        return request_duration_ns
+    component_stage_duration_ns = sum(
+        stage_duration_ns.get(stage_name, 0)
+        for stage_name in component_stages.get(component_name, ())
+    )
+    return component_stage_duration_ns or request_duration_ns
 
 
 def measure_h2d_bandwidth(
@@ -132,15 +220,7 @@ def estimate_layerwise_layer_uses(
     repeated DiT-layer heuristic for records without stage counts.
     """
     all_successful = [record for record in records if record.succeeded]
-    successful = all_successful
-    if target_units is not None:
-        covering = [
-            record
-            for record in all_successful
-            if record.workload_units() >= target_units
-        ]
-        if covering:
-            successful = covering
+    successful = prefer_covering_records(all_successful, target_units)
     target_steps = max(1, target_num_inference_steps)
     largest_series = _same_shape_as_largest(successful)
     fitted = _fit_layerwise_layer_uses(largest_series, target_steps)
@@ -201,11 +281,9 @@ def estimate_layerwise_layer_uses(
                             if not per_iteration:
                                 scaled += stage_count
                             else:
-                                scaled += (
-                                    stage_count * target_iterations
-                                    + measured_iterations
-                                    - 1
-                                ) // measured_iterations
+                                scaled += _ceil_scale(
+                                    stage_count, target_iterations, measured_iterations
+                                )
                     else:
                         scaled = count
                         component_is_repeated = (
@@ -222,27 +300,14 @@ def estimate_layerwise_layer_uses(
                             source_steps,
                             target_num_inference_steps,
                         )
-                        for stage_name in component_stages.get(component_name, ()):
-                            if stage_name in record.stage_iterations:
-                                measured_iterations, target_iterations = (
-                                    _stage_iterations(
-                                        record,
-                                        stage_name,
-                                        repeated_stages=repeated_stages,
-                                        target_num_inference_steps=(
-                                            target_num_inference_steps
-                                        ),
-                                    )
-                                )
-                                break
                         if (
                             component_is_repeated
                             and (count > 1 or (count == 1 and measured_iterations <= 1))
                             and target_iterations > measured_iterations
                         ):
-                            scaled = (
-                                count * target_iterations + measured_iterations - 1
-                            ) // measured_iterations
+                            scaled = _ceil_scale(
+                                count, target_iterations, measured_iterations
+                            )
                     target[layer_index] = max(target[layer_index], scaled)
     scaled_layers = sorted(
         f"{component_name}.{layer_name}"
@@ -489,10 +554,7 @@ def _two_point_stage_step_behavior(
             lo, hi = min(calls_by_steps), max(calls_by_steps)
             if calls_by_steps[hi] > calls_by_steps[lo]:
                 growing_stages.add(stage_name)
-            elif (
-                calls_by_steps[hi] == calls_by_steps[lo] > 0
-                and stage_name not in representative.stage_iterations
-            ):
+            elif calls_by_steps[hi] == calls_by_steps[lo] > 0:
                 rep_calls = _stage_total_calls(
                     representative, stage_name, stage_components
                 )
@@ -535,14 +597,12 @@ def _repeated_stages(
         if is_dit_component_name(component_name)
         for stage_name in stage_names
     }
-    stages.update(record.stage_iterations)
     stages.update(
         stage_name
         for stage_name in set(record.stage_duration_ms).union(
             *(stage_names for stage_names in component_stages.values())
         )
-        if stage_name.endswith("DenoisingStage")
-        and not stage_name.endswith("BeforeDenoisingStage")
+        if _is_denoising_stage_name(stage_name)
     )
     return stages
 
@@ -554,9 +614,6 @@ def _stage_iterations(
     repeated_stages: set[str],
     target_num_inference_steps: int,
 ) -> tuple[int, int]:
-    explicit = record.stage_iterations.get(stage_name)
-    if explicit is not None:
-        return max(1, explicit[0]), max(1, explicit[1])
     measured = max(1, record.num_inference_steps)
     target = (
         max(1, target_num_inference_steps)
@@ -582,17 +639,9 @@ def estimate_default_workload_timing(
     measured/default iteration counts.
     """
     all_successful = [record for record in records if record.succeeded]
-    successful = all_successful
-    if not successful:
+    if not all_successful:
         return 0, {}, {}
-    if target_units is not None:
-        at_target = [
-            record
-            for record in all_successful
-            if record.workload_units() >= target_units
-        ]
-        if at_target:
-            successful = at_target
+    successful = prefer_covering_records(all_successful, target_units)
     series = [
         record
         for record in _same_shape_as_largest(successful)
@@ -918,18 +967,12 @@ def estimate_candidate_latency_savings_ns(
         if current is None:
             continue
 
-        component_stage_duration_ns = sum(
-            stage_duration_ns.get(stage_name, 0)
-            for stage_name in component_stages.get(component_name, ())
-        )
-        repeatedly_streamed = (
-            is_dit_component_name(component_name)
-            or component_name in repeated_component_names
-        )
-        latency_upper_bound_ns = (
-            request_duration_ns
-            if repeatedly_streamed
-            else component_stage_duration_ns or request_duration_ns
+        latency_upper_bound_ns = component_latency_upper_bound_ns(
+            component_name,
+            request_duration_ns=request_duration_ns,
+            stage_duration_ns=stage_duration_ns,
+            component_stages=component_stages,
+            repeated_components=repeated_component_names,
         )
         component_maximum_bytes = maximum_h2d_bytes[component_name]
         current_h2d = effective_h2d_by_key[current.option_key()]
@@ -972,24 +1015,21 @@ def estimate_candidate_latency_savings_ns(
             continue
 
         transfer_upper_bound_ns = h2d_bandwidth.transfer_ns(component_maximum_bytes)
-        component_stage_duration_ns = sum(
-            stage_duration_ns.get(stage_name, 0)
-            for stage_name in component_stages.get(candidate.component_name, ())
-        )
         # Stage profiling is intentionally asynchronous by default. That is a
         # useful low-overhead measurement for one-shot encoder/decoder work,
         # but it records mostly CPU launch time for a repeatedly streamed
         # component and can understate layerwise H2D stalls by orders of
         # magnitude. The transfer model is already an upper bound, so constrain
         # repeated-component savings by the synchronized request wall time.
-        repeatedly_streamed = (
-            is_dit_component_name(candidate.component_name)
-            or candidate.component_name in repeated_component_names
+        repeatedly_streamed = _is_repeated_component(
+            candidate.component_name, repeated_component_names
         )
-        latency_upper_bound_ns = (
-            request_duration_ns
-            if repeatedly_streamed
-            else component_stage_duration_ns or request_duration_ns
+        latency_upper_bound_ns = component_latency_upper_bound_ns(
+            candidate.component_name,
+            request_duration_ns=request_duration_ns,
+            stage_duration_ns=stage_duration_ns,
+            component_stages=component_stages,
+            repeated_components=repeated_component_names,
         )
         if latency_upper_bound_ns > 0:
             transfer_upper_bound_ns = min(
@@ -1013,6 +1053,21 @@ def estimate_candidate_latency_savings_ns(
                 transfer_upper_bound_ns * candidate_h2d / component_maximum_bytes
             )
     return estimates
+
+
+def _extrapolate_linear_peak(
+    *,
+    anchor_peak: int,
+    anchor_units: int,
+    slope: float,
+    target_units: int,
+    constant_weight_bytes: int,
+) -> int:
+    constant = max(
+        anchor_peak - slope * anchor_units,
+        min(constant_weight_bytes, anchor_peak),
+    )
+    return int(constant + slope * target_units * ACTIVATION_EXTRAPOLATION_MARGIN)
 
 
 def estimate_default_workload_peak_bytes(
@@ -1086,12 +1141,12 @@ def estimate_default_workload_peak_bytes(
         ) = sorted(peak_by_units.items(), reverse=True)[:2]
         slope = (large_peak - small_peak) / (large_units - small_units)
         if slope >= 0:
-            constant = max(
-                large_peak - slope * large_units,
-                min(constant_weight_bytes, large_peak),
-            )
-            return int(
-                constant + slope * target_units * ACTIVATION_EXTRAPOLATION_MARGIN
+            return _extrapolate_linear_peak(
+                anchor_peak=large_peak,
+                anchor_units=large_units,
+                slope=slope,
+                target_units=target_units,
+                constant_weight_bytes=constant_weight_bytes,
             )
         # Conditioning-cache growth on a trailing smaller repeat probe can lift
         # the smaller size's baseline slightly above the larger probe's peak on
@@ -1102,13 +1157,12 @@ def estimate_default_workload_peak_bytes(
         adjusted_small = small_peak - baseline_drift
         if baseline_drift > 0 and large_peak >= adjusted_small:
             adj_slope = (large_peak - adjusted_small) / (large_units - small_units)
-            shifted_large = large_peak + baseline_drift
-            constant = max(
-                shifted_large - adj_slope * large_units,
-                min(constant_weight_bytes, shifted_large),
-            )
-            return int(
-                constant + adj_slope * target_units * ACTIVATION_EXTRAPOLATION_MARGIN
+            return _extrapolate_linear_peak(
+                anchor_peak=large_peak + baseline_drift,
+                anchor_units=large_units,
+                slope=adj_slope,
+                target_units=target_units,
+                constant_weight_bytes=constant_weight_bytes,
             )
         # negative slope is measurement noise; fall through to the
         # conservative single-point estimate
@@ -1137,13 +1191,7 @@ def estimate_allocator_headroom_bytes(
     target-shape records; otherwise retain the largest observed gap without
     pretending it scales linearly with pixels or frames.
     """
-    records = list(records)
-    if target_units is not None:
-        covering = [
-            record for record in records if record.workload_units() >= target_units
-        ]
-        if covering:
-            records = covering
+    records = prefer_covering_records(list(records), target_units)
     return max(
         (
             max(record.peak_reserved_bytes, record.peak_allocated_bytes)
@@ -1151,6 +1199,79 @@ def estimate_allocator_headroom_bytes(
             for record in records
         ),
         default=0,
+    )
+
+
+def _group_phase_layouts(
+    records: Sequence[WarmupMemoryRecord],
+    *,
+    fallback_phase_name: str | None = None,
+) -> dict[_PhaseLayoutKey, list[tuple[WarmupMemoryRecord, int]]]:
+    grouped: dict[_PhaseLayoutKey, list[tuple[WarmupMemoryRecord, int]]] = {}
+    for record in records:
+        used_by_phase = record.phase_used_components or record.phase_active_components
+        phases = record.phase_peak_allocated_bytes
+        if not phases and fallback_phase_name is not None:
+            phases = {fallback_phase_name: record.peak_allocated_bytes}
+        for phase_name, phase_peak in phases.items():
+            key: _PhaseLayoutKey = (
+                phase_name,
+                tuple(sorted(record.phase_active_components.get(phase_name, ()))),
+                tuple(sorted(used_by_phase.get(phase_name, ()))),
+                tuple(sorted(record.phase_prefetched_components.get(phase_name, ()))),
+                tuple(
+                    sorted(
+                        record.phase_full_weight_transition_components.get(
+                            phase_name, ()
+                        )
+                    )
+                ),
+            )
+            grouped.setdefault(key, []).append((record, phase_peak))
+    return grouped
+
+
+def _emit_phase_layout_dicts(
+    grouped: Mapping[_PhaseLayoutKey, _T],
+    resolve_peak: Callable[[_PhaseLayoutKey, _T], int | None],
+) -> tuple[
+    dict[str, int],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+]:
+    layouts_per_phase: dict[str, int] = {}
+    for phase_name, _, _, _, _ in grouped:
+        layouts_per_phase[phase_name] = layouts_per_phase.get(phase_name, 0) + 1
+
+    peaks: dict[str, int] = {}
+    active_components: dict[str, tuple[str, ...]] = {}
+    used_components: dict[str, tuple[str, ...]] = {}
+    prefetched_components: dict[str, tuple[str, ...]] = {}
+    transition_components: dict[str, tuple[str, ...]] = {}
+    layout_indices: dict[str, int] = {}
+    for key, value in sorted(grouped.items()):
+        phase_name, active, used, prefetched, transitions = key
+        output_name = phase_name
+        if layouts_per_phase[phase_name] > 1:
+            index = layout_indices.get(phase_name, 0)
+            layout_indices[phase_name] = index + 1
+            output_name = f"{phase_name}:layout:{index}"
+        peak = resolve_peak(key, value)
+        if peak is None:
+            continue
+        peaks[output_name] = peak
+        active_components[output_name] = active
+        used_components[output_name] = used
+        prefetched_components[output_name] = prefetched
+        transition_components[output_name] = transitions
+    return (
+        peaks,
+        active_components,
+        used_components,
+        prefetched_components,
+        transition_components,
     )
 
 
@@ -1175,63 +1296,16 @@ def estimate_workload_phase_peaks(
     remain separate constraints; combining one layout's peak with another
     layout's component set would describe a state that never occurred.
     """
-    successful = [record for record in records if record.succeeded]
-    if target_units is not None:
-        covering = [
-            record for record in successful if record.workload_units() >= target_units
-        ]
-        if covering:
-            successful = covering
+    successful = prefer_covering_records(
+        [record for record in records if record.succeeded], target_units
+    )
+    grouped = _group_phase_layouts(successful)
 
-    grouped: dict[
-        tuple[
-            str,
-            tuple[str, ...],
-            tuple[str, ...],
-            tuple[str, ...],
-            tuple[str, ...],
-        ],
-        list[WarmupMemoryRecord],
-    ] = {}
-    for record in successful:
-        used_by_phase = record.phase_used_components or record.phase_active_components
-        for phase_name in record.phase_peak_allocated_bytes:
-            active = tuple(sorted(record.phase_active_components.get(phase_name, ())))
-            used = tuple(sorted(used_by_phase.get(phase_name, ())))
-            prefetched = tuple(
-                sorted(record.phase_prefetched_components.get(phase_name, ()))
-            )
-            full_weight_transitions = tuple(
-                sorted(
-                    record.phase_full_weight_transition_components.get(phase_name, ())
-                )
-            )
-            grouped.setdefault(
-                (phase_name, active, used, prefetched, full_weight_transitions), []
-            ).append(record)
-
-    layouts_per_phase: dict[str, int] = {}
-    for phase_name, _, _, _, _ in grouped:
-        layouts_per_phase[phase_name] = layouts_per_phase.get(phase_name, 0) + 1
-
-    estimated_peaks: dict[str, int] = {}
-    active_components: dict[str, tuple[str, ...]] = {}
-    used_components: dict[str, tuple[str, ...]] = {}
-    prefetched_components: dict[str, tuple[str, ...]] = {}
-    full_weight_transition_components: dict[str, tuple[str, ...]] = {}
-    layout_indices: dict[str, int] = {}
-    for (
-        phase_name,
-        active,
-        used,
-        prefetched,
-        full_weight_transitions,
-    ), phase_records in sorted(grouped.items()):
-        output_name = phase_name
-        if layouts_per_phase[phase_name] > 1:
-            index = layout_indices.get(phase_name, 0)
-            layout_indices[phase_name] = index + 1
-            output_name = f"{phase_name}:layout:{index}"
+    def _estimate_phase(
+        key: _PhaseLayoutKey,
+        phase_entries: list[tuple[WarmupMemoryRecord, int]],
+    ) -> int | None:
+        _, active, _, _, _ = key
         weight_floor = sum(component_weight_bytes.get(name, 0) for name in active)
         phase_measurements = [
             WarmupMemoryRecord(
@@ -1239,33 +1313,20 @@ def estimate_workload_phase_peaks(
                 height=record.height,
                 num_frames=record.num_frames,
                 baseline_allocated_bytes=min(
-                    record.baseline_allocated_bytes,
-                    record.phase_peak_allocated_bytes[phase_name],
+                    record.baseline_allocated_bytes, phase_peak
                 ),
-                peak_allocated_bytes=record.phase_peak_allocated_bytes[phase_name],
+                peak_allocated_bytes=phase_peak,
                 succeeded=True,
             )
-            for record in phase_records
+            for record, phase_peak in phase_entries
         ]
-        estimate = estimate_default_workload_peak_bytes(
+        return estimate_default_workload_peak_bytes(
             records=phase_measurements,
             target_units=target_units,
             constant_weight_bytes=weight_floor,
         )
-        if estimate is None:
-            continue
-        estimated_peaks[output_name] = estimate
-        active_components[output_name] = active
-        used_components[output_name] = used
-        prefetched_components[output_name] = prefetched
-        full_weight_transition_components[output_name] = full_weight_transitions
-    return (
-        estimated_peaks,
-        active_components,
-        used_components,
-        prefetched_components,
-        full_weight_transition_components,
-    )
+
+    return _emit_phase_layout_dicts(grouped, _estimate_phase)
 
 
 def measured_failed_workload_phase_peaks(
@@ -1295,63 +1356,17 @@ def measured_failed_workload_phase_peaks(
     if not failed:
         return None, {}, {}, {}, {}, {}
 
-    grouped: dict[
-        tuple[
-            str,
-            tuple[str, ...],
-            tuple[str, ...],
-            tuple[str, ...],
-            tuple[str, ...],
-        ],
-        int,
-    ] = {}
-    for record in failed:
-        used_by_phase = record.phase_used_components or record.phase_active_components
-        phases = record.phase_peak_allocated_bytes or {
-            "request:failed": record.peak_allocated_bytes
-        }
-        for phase_name, phase_peak in phases.items():
-            active = tuple(sorted(record.phase_active_components.get(phase_name, ())))
-            used = tuple(sorted(used_by_phase.get(phase_name, ())))
-            prefetched = tuple(
-                sorted(record.phase_prefetched_components.get(phase_name, ()))
-            )
-            transitions = tuple(
-                sorted(
-                    record.phase_full_weight_transition_components.get(phase_name, ())
-                )
-            )
-            key = (phase_name, active, used, prefetched, transitions)
-            grouped[key] = max(grouped.get(key, 0), phase_peak)
-
-    layout_counts: dict[str, int] = {}
-    for phase_name, _, _, _, _ in grouped:
-        layout_counts[phase_name] = layout_counts.get(phase_name, 0) + 1
-
-    peaks: dict[str, int] = {}
-    active_components: dict[str, tuple[str, ...]] = {}
-    used_components: dict[str, tuple[str, ...]] = {}
-    prefetched_components: dict[str, tuple[str, ...]] = {}
-    transition_components: dict[str, tuple[str, ...]] = {}
-    layout_indices: dict[str, int] = {}
-    for (
-        phase_name,
-        active,
-        used,
-        prefetched,
-        transitions,
-    ), phase_peak in sorted(grouped.items()):
-        output_name = phase_name
-        if layout_counts[phase_name] > 1:
-            index = layout_indices.get(phase_name, 0)
-            layout_indices[phase_name] = index + 1
-            output_name = f"{phase_name}:layout:{index}"
-        peaks[output_name] = phase_peak
-        active_components[output_name] = active
-        used_components[output_name] = used
-        prefetched_components[output_name] = prefetched
-        transition_components[output_name] = transitions
-
+    grouped = _group_phase_layouts(failed, fallback_phase_name="request:failed")
+    (
+        peaks,
+        active_components,
+        used_components,
+        prefetched_components,
+        transition_components,
+    ) = _emit_phase_layout_dicts(
+        grouped,
+        lambda _key, entries: max(phase_peak for _, phase_peak in entries),
+    )
     return (
         max(record.peak_allocated_bytes for record in failed),
         peaks,

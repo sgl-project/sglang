@@ -25,7 +25,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
-    current_placement_reserve_shortfall_bytes,
+    current_placement_reserve_deficit_bytes,
     plan_auto_residency,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
@@ -77,6 +77,9 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     ToleranceConfig,
 )
 from sglang.multimodal_gen.test.test_utils import read_perf_logs
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_fake_device_module,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -385,7 +388,6 @@ def test_server_warmup_preserves_peak_after_managed_stage_timeline():
             req=SimpleNamespace(metrics=None),
             workload=(128, 96, 9, 4),
             baseline_allocated_bytes=3,
-            baseline_reserved_bytes=3,
             succeeded=True,
         )
 
@@ -424,7 +426,6 @@ def test_server_warmup_does_not_treat_allocator_cache_as_untracked_live_memory()
             req=SimpleNamespace(metrics=None),
             workload=(64, 64, 1, 1),
             baseline_allocated_bytes=3,
-            baseline_reserved_bytes=12,
             succeeded=True,
         )
 
@@ -467,7 +468,6 @@ def test_server_warmup_preserves_earlier_phase_reserved_peak():
             req=SimpleNamespace(metrics=None),
             workload=(128, 128, 1, 4),
             baseline_allocated_bytes=3,
-            baseline_reserved_bytes=4,
             succeeded=True,
         )
 
@@ -980,7 +980,6 @@ def test_server_warmup_record_keys_stage_metrics_by_registered_name():
             req=SimpleNamespace(metrics=metrics),
             workload=(64, 64, 1, 2),
             baseline_allocated_bytes=3,
-            baseline_reserved_bytes=3,
             succeeded=True,
             layerwise_layer_uses={"transformer_2": {"blocks": (2,)}},
             layerwise_layer_uses_by_stage=uses_by_stage,
@@ -1063,7 +1062,6 @@ def test_calibration_warmup_measurements_reach_the_record(calibration, monkeypat
             req=req,
             workload=(64, 64, 1, req.num_inference_steps),
             baseline_allocated_bytes=3,
-            baseline_reserved_bytes=3,
             succeeded=True,
             layerwise_layer_uses=uses,
             layerwise_layer_uses_by_stage=uses_by_stage,
@@ -1164,11 +1162,12 @@ def _residency_report_worker(
 def _mock_device_module(
     *, free_bytes: int, total_bytes: int, reserved: int, alloc: int
 ):
-    device_module = Mock()
-    device_module.mem_get_info.return_value = (free_bytes, total_bytes)
-    device_module.memory_reserved.return_value = reserved
-    device_module.memory_allocated.return_value = alloc
-    return device_module
+    return make_fake_device_module(
+        free_bytes=free_bytes,
+        total_bytes=total_bytes,
+        reserved_bytes=reserved,
+        allocated_bytes=alloc,
+    )
 
 
 def test_loaded_prequantized_checkpoint_can_use_auto_residency():
@@ -1241,8 +1240,6 @@ def test_auto_residency_budget_respects_test_device_memory_cap(monkeypatch):
     assert report.budget_bytes == 80 * GIB_BYTES
     assert report.planning_headroom_correction_bytes == 2 * GIB_BYTES
     assert report.device_transition_allocated_bytes == 60 * GIB_BYTES
-    assert report.peak_allocation_limit_bytes is None
-    assert report.phase_allocation_limit_bytes == {}
 
     # Validation enforces the capped 80 GiB card budget and its 5% (4 GiB)
     # target-measured reserve rather than freezing the initial 60 GiB peak.
@@ -1270,10 +1267,8 @@ def test_auto_residency_budget_respects_test_device_memory_cap(monkeypatch):
 
         assert validation.candidates == []
         assert validation.estimated_peak_bytes == peak * GIB_BYTES
-        assert validation.peak_allocation_limit_bytes is None
-        assert validation.phase_allocation_limit_bytes == {}
         assert (
-            current_placement_reserve_shortfall_bytes([validation])
+            current_placement_reserve_deficit_bytes([validation])
             == shortfall * GIB_BYTES
         )
 
@@ -1511,8 +1506,6 @@ def test_worker_report_oom_keeps_failed_peaks_without_freezing_reference():
 
     assert report.warmup_oom is True
     assert report.estimated_peak_bytes == 9 * GIB_BYTES
-    assert report.peak_allocation_limit_bytes is None
-    assert report.phase_allocation_limit_bytes == {}
     assert worker._auto_residency_reference_request_duration_ns is None
 
 

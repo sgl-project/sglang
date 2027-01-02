@@ -1770,7 +1770,7 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     assert [m.resident_layers for m in module.layerwise_offload_managers] == [1, 2]
     with pytest.raises(ValueError, match="group count"):
         module.set_layerwise_residency_layout((0,), (RESIDENCY_POLICY_LEADING,))
-    module.restore_layerwise_residency_layout(*previous)
+    module.set_layerwise_residency_layout(*previous)
     assert [m.resident_layers for m in module.layerwise_offload_managers] == [0, 0]
 
     assert module.set_layerwise_pinned_layers(((), (0, 1))) == ((), ())
@@ -1799,7 +1799,7 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
 
     module.release_layerwise_pins_outside(((), (1, 2)))
     assert module.layerwise_pinned_layers() == ((), (1,))
-    module.restore_layerwise_pinned_layers(((), ()))
+    module.set_layerwise_pinned_layers(((), ()))
     gc.collect()
     assert budget.committed_bytes == 0
 

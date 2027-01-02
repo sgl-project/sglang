@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import os
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import msgspec
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs import minimax_h3 as video_config
@@ -22,7 +21,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
     MiniMaxH3ImagePipelineConfig,
 )
-from sglang.multimodal_gen.runtime import platforms as platforms_mod
 from sglang.multimodal_gen.runtime.loader import utils as loader_utils_mod
 from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
@@ -86,7 +84,13 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     SHARED_POOL_CPU_ALLOCATOR_DEFAULTS,
     apply_shared_pool_cpu_allocator_defaults,
 )
-from sglang.multimodal_gen.test.unit.memory._helpers import _patch_fake_device
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    _patch_fake_device,
+    make_fake_device_module,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    patch_shared_memory_pool_platform as _shared_memory_pool_platform,
+)
 
 
 class _PoolManager:
@@ -260,8 +264,6 @@ def _shared_pool_worker(
     worker.is_output_rank = True
     worker._auto_residency_reference_request_duration_ns = None
     worker._auto_residency_reference_probe_duration_ns = None
-    worker._auto_residency_reference_peak_bytes = None
-    worker._auto_residency_reference_phase_peaks = {}
     worker._auto_residency_reference_stage_duration_ns = {}
     worker._auto_residency_reference_component_stages = {}
     worker._auto_residency_repeated_components = set()
@@ -307,35 +309,6 @@ def _shared_pool_worker(
 
 
 @contextmanager
-def _shared_memory_pool_platform(shared: bool):
-    """Override device_shares_host_memory on every bound current_platform instance.
-
-    Using patch.object on each unique instance overrides any shadowed instance
-    attribute left by earlier tests on pytest <9.2, covers modules whose
-    current_platform binding diverged, and leaves instance __dict__ clean on exit.
-    """
-    seen: set[int] = set()
-    with ExitStack() as stack:
-        for module in (
-            platforms_mod,
-            gpu_worker_mod,
-            targets_mod,
-            host_memory_budget,
-            layerwise_manager_mod,
-            args_module,
-            auto_tune_module,
-        ):
-            plat = module.current_platform
-            if id(plat) in seen:
-                continue
-            seen.add(id(plat))
-            stack.enter_context(
-                patch.object(plat, "device_shares_host_memory", return_value=shared)
-            )
-        yield
-
-
-@contextmanager
 def _patch_shared_pool_worker_env(
     monkeypatch,
     *,
@@ -343,10 +316,11 @@ def _patch_shared_pool_worker_env(
     reserved_device_bytes: int = 0,
     allocated_device_bytes: int = 2 * GIB_BYTES,
 ):
-    device_module = SimpleNamespace(
-        memory_reserved=lambda: reserved_device_bytes,
-        memory_allocated=lambda: allocated_device_bytes,
-        mem_get_info=lambda: (available_host_bytes, 128 * GIB_BYTES),
+    device_module = make_fake_device_module(
+        free_bytes=available_host_bytes,
+        total_bytes=128 * GIB_BYTES,
+        reserved_bytes=reserved_device_bytes,
+        allocated_bytes=allocated_device_bytes,
     )
     monkeypatch.setattr(
         gpu_worker_mod.torch, "get_device_module", lambda: device_module
@@ -581,22 +555,13 @@ def test_worker_report_reconciles_cache_reservation_credit_and_gb10_promotion(
         assert permanent_by_name["video_vae"].released_cache_bytes == 4 * GIB_BYTES
         assert permanent_by_name["text_encoder"].released_cache_bytes == 0
 
-        plan = plan_auto_residency(
-            reports=[
-                msgspec.structs.replace(
-                    report,
-                    peak_allocation_limit_bytes=None,
-                    phase_allocation_limit_bytes={},
-                )
-            ]
-        )
+        plan = plan_auto_residency(reports=[report])
         chosen = {c.component_name: c.target_residency_mode for c in plan.changes}
         assert chosen.get("transformer") == RESIDENT
         assert "text_encoder" not in chosen
 
-        # Even with the worker's frozen initial allocation limit intact, a fully
-        # mapped component whose released cache covers its weight promotes with zero
-        # net allocation growth directly from the unmodified worker report.
+        # A fully mapped component whose released cache covers its weight promotes
+        # with zero net allocation growth directly from the worker report.
         zero_growth_modules = dict(modules)
         zero_growth_modules["transformer"] = _PoolModule(
             {i: 50 * GIB_BYTES // 50 for i in range(50)}, 50 * GIB_BYTES
@@ -760,15 +725,7 @@ def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
             direct_dit.h2d_bytes_per_request
             == 50 * DISK_MISS_COST_MULTIPLIER * 50 * GIB_BYTES
         )
-        direct_plan = plan_auto_residency(
-            reports=[
-                msgspec.structs.replace(
-                    direct_report,
-                    peak_allocation_limit_bytes=None,
-                    phase_allocation_limit_bytes={},
-                )
-            ]
-        )
+        direct_plan = plan_auto_residency(reports=[direct_report])
         assert any(
             c.component_name == "transformer" and c.target_mode() == RESIDENT
             for c in direct_plan.changes
