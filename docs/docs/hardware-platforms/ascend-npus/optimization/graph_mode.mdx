@@ -1,0 +1,211 @@
+---
+title: "Graph Mode on Ascend NPU"
+mode: wide
+metatags:
+    description: "SGLang Ascend NPU graph mode guide: how decode and prefill graphs are captured and replayed with torch.npu.NPUGraph, how to enable, tune, profile and troubleshoot them."
+---
+
+Graph mode replaces per-step kernel launches with a recorded and replayed device graph.
+On Ascend NPU, SGLang records these graphs through `torch.npu.NPUGraph` and replays them
+once per decode step. This page explains how the NPU graph path is structured, how to turn
+it on and size it, how to profile a capture, and what each capture-time failure means.
+
+The page complements [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning),
+which lists every graph-related flag in its parameter tables. This page is the task-oriented
+counterpart: what the backend does, and how to drive it.
+
+## How NPU graph mode differs from CUDA graph mode
+
+The public flags keep the `cuda-graph-*` names for portability, but the NPU path is not a
+copy of the CUDA one. Three differences matter in practice:
+
+1. **A different graph object.** The NPU backend records into `torch.npu.NPUGraph` inside a
+   `torch.npu.graph(...)` context, not `torch.cuda.CUDAGraph`.
+2. **Host lengths are rebound at replay time.** Variable sequence lengths cannot be part of a
+   recorded graph. The NPU backend keeps a static input buffer and calls `NPUGraph.update(...)`
+   with fresh `seq_lens` before each replay.
+3. **Dedicated backends per phase.** Decode always uses the full-graph backend
+   (`NPUCudaGraphBackend`). Prefill only supports the breakable backend
+   (`BreakableNPUGraphBackend`), which splits the forward at eager break points. Asking for
+   any other prefill backend fails at startup.
+
+<Note>
+On NPU, `--cuda-graph-backend-decode` accepts `full`, `breakable` and `disabled`, but the
+decode backend resolves to `NPUCudaGraphBackend` regardless of mode — only the full-style
+backend is wired for NPU today. Use `--disable-decode-cuda-graph` when you want the eager
+decode path.
+</Note>
+
+## Decode graph capture and replay
+
+Decode is where graph mode pays off: the shape is nearly static (one token per request), and
+kernel-launch overhead is a large fraction of step time.
+
+### Capture
+
+For each captured batch size, `NPUCudaGraphBackend` does the following:
+
+1. **Two warmup forwards.** Kernels are loaded and one-time setup is paid before recording.
+   A `post_warmup_hook` lets the attention backend reset state the warmups mutated. Each
+   warmup is preceded by a device synchronize and a TP-group barrier, so all ranks stay
+   aligned.
+2. **Record into a shared pool.** The forward runs under
+   `torch.npu.graph(graph, pool=..., stream=..., auto_dispatch_capture=True)`. All captured
+   graphs share one graph pool handle, so later graphs reuse the memory reserved by earlier
+   ones — the driver that makes capturing many batch sizes affordable.
+3. **Store the graph and its output.** Graphs are keyed by an internal shape key, and the
+   captured output tree is kept with the graph so replay can return it without a fresh
+   allocation.
+
+The runner captures **large shapes first**. Smaller buckets then reuse the pool allocated for
+the largest one; reversing the order would leave the pool sized for a small shape.
+
+### Replay
+
+Replay has two paths:
+
+- **Static path** — the graph is replayed as recorded (`graph.replay()`), for runtimes that
+  need no fresh host input.
+- **Input-update path** — `replay_with_input_update()` rebinds `seq_lens` into the recorded
+  graph, then replays. This is the common decode path, because KV lengths change every step
+  while the graph does not.
+
+The input-update path runs the rebind on a dedicated single-worker thread bound to the device:
+
+```text
+graph.update(cpu_update_input=[{attr_name: seq_lens}])   # submitted to the update thread
+graph.replay()
+update_future.result()                                   # wait for the rebind to land
+```
+
+Two details are worth knowing when you profile or debug this path:
+
+- **The rebind is fenced against the previous replay.** The next update waits on an event
+  recorded after the previous replay, so the device is done reading the host-side `seq_lens`
+  array before the array is rewritten.
+- **The attribute name is model-dependent.** Attention reads either `actual_seq_lengths_kv`
+  or `actual_seq_kvlen`, and the backend picks the right one per runner and model
+  architecture. This is internal, but it explains why a model with a specialized attention
+  backend can behave differently from a plain decoder.
+
+<Warning>
+`MultiLayerEagleDraftExtendCudaGraphRunner` requires the current CPU sequence lengths at
+replay. A replay that carries no live CPU mirror raises
+`Multi-layer draft-extend NPU graph replay requires current CPU sequence lengths.` rather
+than replaying stale lengths silently.
+</Warning>
+
+## Prefill graph capture
+
+Prefill graphs are **off by default** on NPU, and the only supported prefill backend is
+`breakable`. Breakable capture splits the forward into segments at "eager on graph" break
+points: everything that consumes a host-side value runs eagerly between captured segments,
+and the segments themselves are recorded with bare `capture_begin` / `capture_end`. Because
+no host-dependent op is inside a segment, the prefill path never uses the graph-update
+channel.
+
+Four startup constraints follow from that design:
+
+| Constraint | Why | Fix |
+| --- | --- | --- |
+| `--enable-torch-compile` cannot be combined with a prefill graph | `torch.compile` cannot contain the eager break points the backend depends on | Disable `--enable-torch-compile` or the prefill graph |
+| `ascend_ops` MoE backend must use `prefill=allgather` | AllToAllV sizes buffers from live per-expert counts read on the host, which a captured segment cannot do | Set the ascend_ops prefill mode to `allgather` |
+| Prefill backend must be `breakable` | The full / tc_piecewise backends are not wired for NPU prefill | Leave `--cuda-graph-backend-prefill` unset or set it to `breakable` |
+| TASK_QUEUE_ENABLE must not be `2` | The level-2 task queue is incompatible with graph capture | Set `TASK_QUEUE_ENABLE=0` (or `1`) on roles that capture graphs |
+
+## Enabling graph mode
+
+Decode graphs are the default and need no flags. The most common adjustments are the batch
+cap and, on mixed nodes, disabling one phase:
+
+```bash
+# Decode graphs at the default capture set, with an explicit max batch size.
+python3 -m sglang.launch_server --model-path <model> \
+    --cuda-graph-max-bs-decode 32
+
+# Explicit decode buckets (still filtered by the batch-size alignment).
+python3 -m sglang.launch_server --model-path <model> \
+    --cuda-graph-bs-decode 1 2 4 8 16 32
+
+# Disable decode graphs only (e.g. on a dedicated prefill role).
+python3 -m sglang.launch_server --model-path <model> \
+    --disable-decode-cuda-graph
+
+# Per-phase JSON form: decode full, prefill breakable.
+python3 -m sglang.launch_server --model-path <model> \
+    --cuda-graph-config '{"decode":{"backend":"full","max_bs":32},"prefill":{"backend":"breakable"}}'
+
+# Enable a prefill graph as well.
+python3 -m sglang.launch_server --model-path <model> \
+    --cuda-graph-backend-prefill breakable
+```
+
+The JSON form wins over the convenience flags. Allowed backends per phase are `full`,
+`breakable` and `disabled`.
+
+### Batch-size alignment
+
+Captured buckets pass through an alignment filter before capture. The alignment is the
+attention TP size whenever a gathered buffer is in use — attention DP, any MoE all-to-all
+backend, or an explicit `--moe-dense-tp-size` — and `1` otherwise. Two-batch overlap doubles
+it, and context parallelism can raise it further. A bucket survives when
+`batch size × per-request decode tokens` is a multiple of the alignment.
+
+If every bucket is filtered out, startup aborts with an `AssertionError` whose message is
+`capture_bs=[]`. Raise `--cuda-graph-max-bs-decode` to at least the alignment and to a multiple
+of it, or narrow the alignment.
+
+## Profiling graph capture
+
+Capture runs real forwards, so it is worth measuring on its own — a slow startup is usually
+a capture problem, not a warmup problem.
+
+Set `SGLANG_TORCH_PROFILER_DIR` and pass `--enable-profile-cuda-graph`. The NPU backend then
+records the capture with the Ascend profiler:
+
+- activities: CPU and NPU
+- `record_shapes=True`, `profile_memory=True`
+- level `Level1`; export type `Text`
+- traces written under `$SGLANG_TORCH_PROFILER_DIR/graph_capture_profile` through
+  `torch_npu.profiler.tensorboard_trace_handler(..., async_mode=True)`
+
+```bash
+export SGLANG_TORCH_PROFILER_DIR=./sglang_profile
+python3 -m sglang.launch_server --model-path <model> --enable-profile-cuda-graph
+```
+
+Open the resulting trace in `torch_npu`'s TensorBoard plugin or parse it with the same tools
+you use for serving traces. The capture trace answers the questions that matter at startup:
+
+- How long does each batch-size capture take, and is one bucket dominating?
+- Is capture spending its time in kernel launch and graph bookkeeping (expected) or in
+  recomputation (a sign the model forward does more work than it should at that shape)?
+- Do the memory peaks line up with the pool reuse you expect from capturing large shapes first?
+
+<Note>
+`finish_capture_profile` is a no-op on NPU: traces are exported by the profiler handler
+itself, so there is no separate post-processing step. With `async_mode=True`, the trace files
+may still be flushing when capture returns.
+</Note>
+
+For serving-time profiling (as opposed to capture), see
+[Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling).
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Startup aborts with `AssertionError: capture_bs=[]` | Every decode bucket missed the batch-size alignment | Raise `--cuda-graph-max-bs-decode` to at least the alignment and to a multiple of it |
+| Startup aborts with `Do not support TASK_QUEUE_ENABLE = 2 during NPU graph capture` | Level-2 task queue cannot be captured | Set `TASK_QUEUE_ENABLE=0` (or `1`) on the capturing role |
+| `breakable NPU prefill graph does not support torch.compile` | Prefill graph combined with `--enable-torch-compile` | Disable one of the two |
+| `breakable NPU prefill graph requires ascend_ops prefill=allgather; ...` | AllToAllV reads live expert counts on the host | Set the ascend_ops prefill mode to `allgather` |
+| `Unsupported NPU graph update runner: ...` | A decode runner without a registered update-attribute mapping | Report it to the SGLang issue tracker with the runner class name |
+| Out of memory during capture | `--mem-fraction-static` leaves no headroom for graph buffers | Lower `--mem-fraction-static`, or load a quantized checkpoint |
+| Multi-layer draft-extend replay raises about missing CPU sequence lengths | Replay carried no live CPU mirror | Keep the live `seq_lens_cpu` mirror populated for that runner |
+
+## See Also
+
+- [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning) — every graph flag, with trade-offs
+- [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling) — serving-time traces
+- [Environment Variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables) — `SGLANG_TORCH_PROFILER_DIR`, `TASK_QUEUE_ENABLE`, and others
+- [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features) — availability on your build
