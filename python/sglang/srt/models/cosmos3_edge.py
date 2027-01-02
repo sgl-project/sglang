@@ -331,11 +331,14 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
             device=self.visual.device,
             dtype=self.visual.dtype,
         )
+        # Ascend FIA consumes cumulative ends on the host in every SigLIP2 block.
+        # Keep the offsets on CPU until SigLIP2 prepares the device metadata.
+        device = pixel_values_packed.device
         lengths = (spatial_shapes_cpu[:, 0] * spatial_shapes_cpu[:, 1]).to(
-            dtype=torch.int32, device=pixel_values_packed.device
+            dtype=torch.int32, device="cpu" if device.type == "npu" else device
         )
         cu_seqlens = torch.zeros(
-            lengths.numel() + 1, dtype=torch.int32, device=pixel_values_packed.device
+            lengths.numel() + 1, dtype=torch.int32, device=lengths.device
         )
         cu_seqlens[1:] = torch.cumsum(lengths, dim=0)
         max_seqlen = lengths.max()
