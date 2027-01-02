@@ -464,10 +464,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self.cfg_cpu_group = self.cfg_group.cpu_group
         self.pp_group = get_pp_group()
         self.pp_cpu_group = self.pp_group.cpu_group
-        # keep video streams single-session; action policies share the Praxis LRU limit
+        # Video streams remain single-session.
         budget = server_args.action_session_gpu_budget_mib
         self._realtime_sessions = RealtimeSessionCache(
-            max_sessions=32
+            max_sessions=server_args.pipeline_config.action_session_limit()
             if server_args.pipeline_config.task_type.is_action_gen()
             else 1,
             max_bytes=budget * 1024**2 if budget is not None else None,

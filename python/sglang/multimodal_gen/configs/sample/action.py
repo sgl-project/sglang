@@ -80,13 +80,18 @@ class ActionSamplingParams:
     build_request_extra = SamplingParams.build_request_extra
     request_task = SamplingParams.request_task
 
+    def _action_session_id(self, extra: dict[str, Any]) -> str | None:
+        """Return the worker-owned episode key for a policy that opted in."""
+        return extra["vla"]["observation"].get("session_id")
+
     def apply_request_extra(self, req: Any) -> None:
         req.extra.update(self.build_request_extra())
-        if self.supports_action_sessions:
-            session_id = req.extra["vla"]["observation"].get("session_id")
-            if session_id is not None:
-                req.realtime_session_id = f"action/{session_id}"
-                req.extra["action_session"] = True
+        if not self.supports_action_sessions:
+            return
+        session_id = self._action_session_id(req.extra)
+        if session_id is not None:
+            req.realtime_session_id = f"action/{session_id}"
+            req.extra["action_session"] = True
 
     def _validate(self):
         if self.allow_dynamic_batching is not None and not isinstance(

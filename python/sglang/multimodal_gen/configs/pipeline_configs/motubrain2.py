@@ -730,6 +730,9 @@ class Motubrain2PipelineConfig(PipelineConfig):
         }
 
     # ------------------------------------------------- SGLang server contract
+    def action_session_limit(self) -> int:
+        return self.max_sessions
+
     def supports_openpi_endpoint(self) -> bool:
         return True
 

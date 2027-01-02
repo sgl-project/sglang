@@ -560,10 +560,19 @@ For Praxis-1, set `input.observation.session_id` to a unique string per episode.
 Use the same ID for successive observations. Omitting it keeps requests stateless.
 Call `DELETE /v1/actions/sessions/{session_id}` when the episode ends.
 
-Each worker retains up to 32 sessions, evicting the least recently used first.
+Each Praxis-1 worker retains up to 32 sessions and evicts the least recently used first.
 `--action-session-gpu-budget-mib` optionally limits retained session tensors,
 not transient inference allocations. A failed worker forward does not advance
 the episode. Start a new episode after eviction or a worker restart.
+
+Motubrain 2.0 HTTP requests can use the same session ID and DELETE endpoint.
+Each worker retains up to `max_sessions` named episodes (default 64). Server-side
+real-time chunking requires an ID. With that option off, omitting the ID
+keeps HTTP requests stateless.
+The worker publishes the action prefix and random generator state after output
+finalization. A lost response can therefore leave the session advanced.
+Both Motubrain WebSocket endpoints keep their own connection state. Deleting
+an HTTP session does not reset a socket, and reconnecting starts a fresh episode.
 
 ### LoRA Management
 

@@ -393,6 +393,9 @@ class PipelineConfig:
 
         del server_args
 
+    def action_session_limit(self) -> int:
+        return 32
+
     def supports_action_endpoint(self) -> bool:
         """Whether this pipeline exposes the generic action generation API."""
 

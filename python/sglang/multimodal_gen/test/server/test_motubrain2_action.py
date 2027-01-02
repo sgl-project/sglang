@@ -73,6 +73,7 @@ class TinyServingTest(unittest.TestCase):
                 "rtc_enabled": True,
                 "rtc_execute_prefix": 1,
                 "rtc_delay": 2,
+                "max_sessions": 2,
             }
             config_path = root / "serve.json"
             config_path.write_text(json.dumps(config))
@@ -271,6 +272,39 @@ class TinyServingTest(unittest.TestCase):
                         self.assertEqual(error.exception.code, 400)
                         error.exception.close()
 
+                # The cache holds implicit (oldest) and right. A malformed new
+                # episode must not evict implicit or advance its RNG.
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    _json(
+                        base + "/generations",
+                        {
+                            "input": {
+                                "observation": dict(
+                                    observation,
+                                    session_id="invalid",
+                                    camera_extrinsic=[1.0],
+                                )
+                            }
+                        },
+                    )
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+                np.testing.assert_array_equal(generate("implicit"), implicit_second)
+
+                def release(session):
+                    request = urllib.request.Request(
+                        base + "/sessions/" + session, method="DELETE"
+                    )
+                    with urllib.request.urlopen(request, timeout=15) as response:
+                        self.assertEqual(response.status, 204)
+
+                # Releasing a named session must clear both its RNG and RTC prefix.
+                release("implicit")
+                release("implicit")
+                np.testing.assert_array_equal(generate("implicit"), implicit_first)
+
+                generate("left", 13)
+
                 async def check_connections():
                     from websockets import connect
 
@@ -296,6 +330,7 @@ class TinyServingTest(unittest.TestCase):
                             pack_msgpack(dict(observation, seed=29, session_id="left"))
                         )
                         r1 = (await receive(right))["data"][0]["action"]["values"]
+                        await asyncio.to_thread(release, "left")
                         await left.send(
                             pack_msgpack(dict(observation, seed=29, session_id="left"))
                         )
