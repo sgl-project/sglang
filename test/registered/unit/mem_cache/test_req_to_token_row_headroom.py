@@ -4,7 +4,10 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
+from sglang.srt.mem_cache.allocation import (
+    alloc_for_spec_decode,
+    alloc_for_spec_decode_from_lengths,
+)
 from sglang.srt.mem_cache.allocation_sizing import (
     decode_alloc_targets,
     get_req_to_token_row_width,
@@ -82,6 +85,13 @@ class TestSpecDecodeAllocationRowGuard(CustomTestCase):
             nxt_kv_lens_cpu=torch.tensor([nxt_kv_len]),
             num_needed_tokens=num_needed,
         )
+
+    def test_existing_reservations_still_obey_the_row_width(self):
+        """Even when no row grows, every retained allocation must fit."""
+        batch = SimpleNamespace(req_to_token_pool=SimpleNamespace(row_width=8))
+        alloc_for_spec_decode_from_lengths(batch, [4, 8], [4, 8], 0)
+        with self.assertRaisesRegex(RuntimeError, "row width"):
+            alloc_for_spec_decode_from_lengths(batch, [4, 9], [4, 9], 0)
 
     def test_allocation_past_the_row_raises_before_allocating(self):
         tree_cache = MagicMock()
