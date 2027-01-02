@@ -1107,6 +1107,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 kv_args.total_kv_head_num = (
                     self.scheduler.model_config.get_total_num_kv_heads()
                 )
+                kv_args.swa_total_kv_head_num = (
+                    self.scheduler.model_config.get_swa_num_kv_heads(1)
+                )
             if hasattr(kv_manager, "set_kv_buffer_tensors"):
                 kv_pool = kv_pool_for_heads
                 staging_slots = build_staging_slot_metadata(
