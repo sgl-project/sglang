@@ -6081,6 +6081,22 @@ class DeepseekV4ForCausalLM(
             time.perf_counter() - tic - compile_secs,
         )
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if "rotary_emb.inv_freq" in name or name.startswith("mtp."):
+            return True
+        num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", 0) or 0
+        if num_nextn_layers > 0:
+            layer_name = name.removeprefix("model.")
+            if layer_name.startswith("layers."):
+                parts = layer_name.split(".")
+                if (
+                    len(parts) >= 2
+                    and parts[1].isdigit()
+                    and int(parts[1]) >= self.config.num_hidden_layers
+                ):
+                    return True
+        return False
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
@@ -6096,6 +6112,15 @@ class DeepseekV4ForCausalLM(
                 )
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")
+
+        # Drop unused weights before _prepare_deepseek_v4_weights so shard
+        # selection cannot leave half of an unused wo_a pair in a mixed shard
+        # for _dequant_fp8_wo_a_streaming.
+        weights = (
+            (name, tensor)
+            for name, tensor in weights
+            if not self.is_unused_checkpoint_weight(name)
+        )
 
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the

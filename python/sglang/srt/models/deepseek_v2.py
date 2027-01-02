@@ -4149,6 +4149,20 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
         )
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if "rotary_emb.inv_freq" in name:
+            return True
+        num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", 0) or 0
+        if num_nextn_layers > 0 and name.startswith("model.layers."):
+            parts = name.split(".")
+            if (
+                len(parts) >= 3
+                and parts[2].isdigit()
+                and int(parts[2]) >= self.config.num_hidden_layers
+            ):
+                return True
+        return False
+
 
 class DeepseekV3ForCausalLM(DeepseekV2ForCausalLM):
     pass

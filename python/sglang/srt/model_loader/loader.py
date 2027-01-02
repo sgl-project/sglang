@@ -140,6 +140,7 @@ from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _drop_file_cache_after_load,
     _prefetch_all_checkpoints,
+    _resolve_runai_is_distributed,
     buffered_multi_thread_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -4713,6 +4714,49 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files
 
+    def _select_safetensors_files(
+        self,
+        source: Source,
+        files: List[str],
+        hf_folder: str,
+    ) -> List[str]:
+        # Prefixing and draft layer remapping happen after file iteration.
+        if (
+            source.is_unused_weight is None
+            or source.prefix
+            or self.load_config.draft_model_idx is not None
+        ):
+            return files
+        index_path = None
+        if source.safetensors_index_file is not None:
+            from sglang.srt.utils.runai_utils import (
+                ObjectStorageModel,
+                is_runai_obj_uri,
+            )
+
+            index_dir = (
+                ObjectStorageModel.get_path(hf_folder)
+                if is_runai_obj_uri(hf_folder)
+                else hf_folder
+            )
+            index_path = os.path.abspath(
+                os.path.join(index_dir, source.safetensors_index_file)
+            )
+        sync_group = (
+            self.load_config.load_group
+            if _resolve_runai_is_distributed(
+                bool(self._is_distributed), self.load_config.load_group
+            )
+            else None
+        )
+        return filter_safetensors_files_by_weight_name(
+            hf_weights_files=files,
+            is_unused_weight=source.is_unused_weight,
+            hf_folder=hf_folder,
+            index_path=index_path,
+            sync_load_group=sync_group,
+        )
+
     def _get_weights_iterator(
         self, source: Source
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
@@ -4735,6 +4779,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 "model.safetensors.index.json",
                 source.model_config.hf_config,
             )
+
+        hf_weights_files = self._select_safetensors_files(
+            source=source,
+            files=hf_weights_files,
+            hf_folder=hf_folder,
+        )
 
         weights_iterator = runai_safetensors_weights_iterator(
             hf_weights_files,

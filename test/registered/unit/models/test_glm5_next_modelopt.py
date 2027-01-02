@@ -1,5 +1,5 @@
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import torch
@@ -50,6 +50,9 @@ class TestGlm5NextNextNScaleLoading(CustomTestCase):
             quant_config=None,
             named_parameters=lambda: params.items(),
             model=SimpleNamespace(decoder=SimpleNamespace(self_attn=None)),
+        )
+        model._nextn_checkpoint_prefixes = MethodType(
+            Glm5NextForConditionalGenerationNextN._nextn_checkpoint_prefixes, model
         )
         weights = [(f"model.language_model.layers.45.{k}", v) for k, v in weights]
         Glm5NextForConditionalGenerationNextN.load_weights(model, weights)
