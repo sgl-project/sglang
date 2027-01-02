@@ -296,7 +296,8 @@ class GlmOcrForConditionalGeneration(Glm4vForConditionalGeneration):
         self.pp_group = get_parallel().pp_group
         self.config = config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        if should_skip_vision_tower(config):
+        self.skip_vision_tower = should_skip_vision_tower(config, first_pp_only=True)
+        if self.skip_vision_tower:
             self.visual = None
         else:
             vision_quant_config = resolve_vision_quant_config(

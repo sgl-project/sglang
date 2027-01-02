@@ -44,6 +44,39 @@ def _make_tower_config(*, num_layers: int = 0) -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize("rank, encoder_only", [(0, False), (1, False), (1, True)])
+def test_pipeline_stage_vision_weights(monkeypatch, rank, encoder_only):
+    """Only the input stage and standalone encoders own the tower and projector."""
+    from sglang.srt.model_loader.loader import _skipped_vision_weight_prefixes
+    from sglang.srt.models import kimi_k3
+    from sglang.srt.runtime_context import get_context, get_parallel
+
+    vision = _make_tower_config()
+    vision.text_hidden_size = 8
+    vision.projector_ln_eps = 1e-5
+    config = SimpleNamespace(
+        language_only=False,
+        encoder_only=encoder_only,
+        text_config=SimpleNamespace(),
+        vision_config=vision,
+    )
+    monkeypatch.setattr(kimi_k3, "KimiK3LinearForCausalLM", torch.nn.Identity)
+    pp = SimpleNamespace(world_size=2, is_first_rank=rank == 0)
+    with (
+        get_context().override_server_args(pp_size=2),
+        get_parallel().override(pp_size=2, pp_group=pp, pp_rank=rank),
+    ):
+        model = kimi_k3.KimiK3ForConditionalGeneration(config)
+        state = model.state_dict()
+        skipped = _skipped_vision_weight_prefixes(
+            model, SimpleNamespace(is_lm_only=False), state
+        )
+    owns_vision = rank == 0 or encoder_only
+    for prefix in ("vision_tower.", "mm_projector."):
+        assert any(key.startswith(prefix) for key in state) == owns_vision
+    assert skipped == (() if owns_vision else model.vision_weight_prefixes)
+
+
 def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
     class SeqlensThatMustNotSync:
         def tolist(self):

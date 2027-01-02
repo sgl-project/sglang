@@ -1966,7 +1966,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only and not should_skip_vision_tower(config):
+        self.skip_vision_tower = self.language_only or should_skip_vision_tower(
+            config, first_pp_only=True
+        )
+        if not self.skip_vision_tower:
             vision_quant_config = resolve_vision_quant_config(
                 quant_config,
                 allow_serialized_fp8=True,

@@ -712,7 +712,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
             # encoder_only mode: no language model, so no lm_head needed
             self.lm_head = None
 
-        if should_skip_vision_tower(config):
+        self.skip_vision_tower = should_skip_vision_tower(config, first_pp_only=True)
+        if self.skip_vision_tower:
             self.visual = None
         else:
             vision_quant_config = resolve_vision_quant_config(

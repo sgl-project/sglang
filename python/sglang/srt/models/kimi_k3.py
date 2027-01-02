@@ -4792,12 +4792,14 @@ class KimiK3ForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
 
-        # The dedicated K3 tower runs replicated (per-rank full weights);
-        # shard work across ranks image-wise via the DP runner.
+        # The K3 tower is replicated within the first pipeline stage.
+        # The DP runner shards images across those ranks.
         self.use_data_parallel = True
 
-        self._skip_vision = config.language_only or should_skip_vision_tower(config)
-        if not self._skip_vision:
+        self.skip_vision_tower = config.language_only or should_skip_vision_tower(
+            config, first_pp_only=True
+        )
+        if not self.skip_vision_tower:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
         else:
@@ -4838,7 +4840,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
-        if self._skip_vision:
+        if self.skip_vision_tower:
             return
         if self.vision_tower.precompile_fused_rope():
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
@@ -5248,7 +5250,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self._skip_vision
+            if self.skip_vision_tower
             else dict(self.named_parameters(remove_duplicate=False))
         )
 

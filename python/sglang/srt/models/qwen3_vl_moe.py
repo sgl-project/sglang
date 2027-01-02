@@ -267,6 +267,8 @@ class Qwen3MoeWeightLoader:
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    vision_tower_first_pp_only = True
+
     def __init__(
         self,
         config: Qwen3VLMoeConfig,

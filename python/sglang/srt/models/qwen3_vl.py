@@ -1504,6 +1504,7 @@ def check_not_image_generation_head(name: str) -> None:
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
     vision_weight_prefixes = ("visual.",)
+    vision_tower_first_pp_only = True
     # Vision attention, position embedding and rotary are per temporal patch, so
     # a long video is encoded one temporal patch per frame group. Read from this
     # class only: a subclass declares it once validated.
@@ -1543,7 +1544,12 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
 
         self.language_model_only = getattr(config, "language_model_only", False)
-        if should_skip_vision_tower(config):
+        # Subclasses may build additional towers or use a different DeepStack layout.
+        self.skip_vision_tower = should_skip_vision_tower(
+            config,
+            first_pp_only=type(self).__dict__.get("vision_tower_first_pp_only", False),
+        )
+        if self.skip_vision_tower:
             self.visual = None
         else:
             vision_quant_config = resolve_vision_quant_config(

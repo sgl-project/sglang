@@ -58,6 +58,7 @@ from sglang.srt.runtime_context import (
     reserve_side_stream_sms,
     reset_context,
     restore_context,
+    should_skip_vision_tower,
     side_stream_reserved_sms,
     snapshot_context,
 )
@@ -458,6 +459,16 @@ class TestReadsWithoutAPublishedConfig(_IsolatedOverrides):
     def setUp(self):
         super().setUp()
         self._isolate_runtime_context()
+
+    def test_vision_placement_uses_the_active_pipeline_group(self):
+        """Config alone cannot identify a stage, but a scoped group can."""
+        with get_context().override_server_args(pp_size=2):
+            self.assertFalse(should_skip_vision_tower(first_pp_only=True))
+
+        pp = SimpleNamespace(world_size=2, is_first_rank=False)
+        with get_parallel().override(pp_size=2, pp_rank=1, pp_group=pp):
+            self.assertTrue(should_skip_vision_tower(first_pp_only=True))
+            self.assertFalse(should_skip_vision_tower())
 
     def test_a_stamped_width_reads_with_nothing_published(self):
         parallel = get_parallel()
