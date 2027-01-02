@@ -957,6 +957,9 @@ class VerifyBudgetDecision(msgspec.Struct):
     budget: int
     predicted_step_seconds: Optional[float] = None
     predicted_theta: Optional[float] = None
+    # Set when the winning candidate reads the table outside its probed domain
+    # (the prediction is a clamped read, not a measured one).
+    table_clamp_mode: Optional[str] = None
 
 
 def compute_verify_token_budget(
@@ -985,6 +988,7 @@ def compute_verify_token_budget(
         theta = tau_star / step_time
         idx = int(torch.argmax(theta))
         predicted_step_seconds = float(step_time[idx])
+        clamp_mode = sps_table.clamp_mode(num_reqs=int(num_requests), budget=idx)
     else:
         batch_tokens = num_requests + torch.arange(tau_star.numel(), dtype=torch.int64)
         sps = _lookup_sps_tensor(sps_table=sps_table, batch_tokens=batch_tokens)
@@ -992,10 +996,12 @@ def compute_verify_token_budget(
         idx = int(torch.argmax(theta))
         sps_at_idx = float(sps[idx])
         predicted_step_seconds = 1.0 / sps_at_idx if sps_at_idx > 0 else None
+        clamp_mode = sps_table.clamp_mode(int(batch_tokens[idx]))
     return VerifyBudgetDecision(
         budget=idx,
         predicted_step_seconds=predicted_step_seconds,
         predicted_theta=float(theta[idx]),
+        table_clamp_mode=clamp_mode,
     )
 
 
