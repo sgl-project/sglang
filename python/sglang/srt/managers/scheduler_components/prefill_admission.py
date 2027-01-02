@@ -227,6 +227,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        project_all_decodes: bool = False,
     ):
         self.page_size = page_size
         self.cuts = PrefillCuts.for_cache(
@@ -265,6 +266,7 @@ class PrefillAdder:
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
+        self.project_all_decodes = project_all_decodes
         self.new_chunked_req = None
         self._chunked_hold: Optional[_ChunkedHold] = None
         # The unfinished chunked request could not run this pass; only one is
@@ -424,7 +426,7 @@ class PrefillAdder:
                 ),
             )
 
-        if not (self._exact_length(req) and self.memory_budget.projects_decodes):
+        if not self._uses_decode_projection(req):
             return check(None)
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
@@ -445,7 +447,10 @@ class PrefillAdder:
 
     @capacity_decision
     def budget_state(self):
-        no_token = self.chunked_req_waits or not self.memory_budget.admits_more()
+        projected = self.project_all_decodes and self.memory_budget.projects_decodes
+        no_token = self.chunked_req_waits or not self.memory_budget.admits_more(
+            projected=projected
+        )
         if no_token:
             return AddReqResult.NO_TOKEN
 
@@ -1033,13 +1038,31 @@ class PrefillAdder:
             and req.beam_group is None
         )
 
+    def _uses_decode_projection(self, req: Req) -> bool:
+        if not self.memory_budget.projects_decodes:
+            return False
+        return self._exact_length(req) or (
+            self.project_all_decodes and self.rem_block_tokens is None
+        )
+
+    def _projected_length(self, req: Req) -> bool:
+        if self._exact_length(req):
+            return True
+        return (
+            self.project_all_decodes
+            and self.rem_block_tokens is None
+            and req.beam_group is None
+            and self._tokens_left(req)
+            <= envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+        )
+
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
 
     def _exact_tokens(self, reqs: List[Req]) -> float:
-        """What the exact-length ``reqs`` decode to their ends, with the
+        """What the projected ``reqs`` decode to their ends, with the
         reserve of each."""
-        tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
+        tokens_left = (self._tokens_left(r) for r in reqs if self._projected_length(r))
         return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
@@ -1048,11 +1071,11 @@ class PrefillAdder:
         return sum(
             (
                 self.estimator.running_decode(r)
-                if running
+                if running and not self.project_all_decodes
                 else self.estimator.admitted_decode(r)
             )
             for r in reqs
-            if not self._exact_length(r)
+            if not self._projected_length(r)
         )
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
@@ -1075,7 +1098,9 @@ class PrefillAdder:
             )
             requests.append(
                 DecodingRequest(
-                    tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
+                    tokens_left=(
+                        self._tokens_left(r) if self._projected_length(r) else 0
+                    ),
                     private_tokens=len(r.origin_input_ids)
                     + len(r.output_ids)
                     - tree_tokens,
@@ -1416,6 +1441,14 @@ class PrefillAdder:
                 # continuation cut short by memory or a branch cut, or
                 # skipped, leaves chunk budget to spare.
                 return AddReqResult.OTHER
+            if self.project_all_decodes and not self.memory_budget.has_capacity():
+                # Continuations price against remaining_total, so a chunk started
+                # under projected reopen would park immediately on the next pass.
+                # If earlier siblings spent part of this pass's chunk budget,
+                # defer via OTHER so the next pass retries with a full chunk.
+                return (
+                    AddReqResult.OTHER if self.can_run_list else AddReqResult.NO_TOKEN
+                )
             extend_len = self.cuts.first_length(
                 req,
                 prefix_len=prefix_len,

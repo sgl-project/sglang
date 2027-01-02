@@ -645,6 +645,7 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    _last_prefill_publish_version: int = 0
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
@@ -1666,6 +1667,7 @@ class Scheduler(
         # The last prefill admission pass refused a request with NO_TOKEN; the
         # PD prefill parked-yield rule reads and clears it.
         self.prefill_admission_no_token = False
+        self._last_prefill_publish_version = 0
         # Launched steps whose results are not processed yet (overlap loops).
         self.inflight_steps = InflightSteps()
         self.enable_continuous_input_polling = False
@@ -5637,6 +5639,7 @@ class Scheduler(
                     self.running_reqs,
                 )
                 if running_batch.is_empty():
+                    last_batch.batch_is_full = running_batch.batch_is_full
                     running_batch = last_batch
                 else:
                     # Merge running_batch with prefill batch
@@ -5921,9 +5924,10 @@ class Scheduler(
                 self._add_request_to_queue(req)
 
         waiting_held_rows = self._count_waiting_held_rows()
-        if not self._prepare_prefill_admission(
+        can_admit, prefix_reopen = self._prepare_prefill_admission(
             running_batch=running_batch, waiting_held_rows=waiting_held_rows
-        ):
+        )
+        if not can_admit:
             return None, running_batch
 
         # After the early returns, so a full-batch pass does not scan the queue.
@@ -5970,6 +5974,7 @@ class Scheduler(
         adder = self._create_prefill_adder(
             running_batch=running_batch,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
+            prefix_reopen=prefix_reopen,
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -6015,6 +6020,7 @@ class Scheduler(
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
                 chunk_share_allows=share_allows,
+                prefix_reopen=prefix_reopen,
             )
 
         if share_allows is not None and adder.expand_chunked_req(
@@ -6030,7 +6036,7 @@ class Scheduler(
 
     def _prepare_prefill_admission(
         self, *, running_batch: ScheduleBatch, waiting_held_rows: int
-    ) -> bool:
+    ) -> Tuple[bool, bool]:
         """Reopen admission or reclaim a request row before ranking the queue."""
         if self.enable_priority_preemption or self.is_hybrid_swa or waiting_held_rows:
             # Reset batch_is_full to try preemption or admit session-owned rows.
@@ -6040,10 +6046,20 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
-        if (
-            running_batch.batch_is_full or len(self.waiting_queue) == 0
-        ) and self.chunked_req is None:
-            return False
+        publish_version = self.tree_cache.prefix_publish_version
+        prefix_reopen = False
+        if running_batch.batch_is_full and self.chunked_req is None:
+            if (
+                len(self.waiting_queue) > 0
+                and self.tree_cache.supports_prefix_sharing()
+                and publish_version != self._last_prefill_publish_version
+            ):
+                prefix_reopen = True
+            else:
+                return False, False
+
+        if len(self.waiting_queue) == 0 and self.chunked_req is None:
+            return False, False
 
         running_bs = len(running_batch.reqs)
         # Skipped during a chunked prefill: that pass must proceed regardless.
@@ -6060,7 +6076,7 @@ class Scheduler(
                 num_waiting_reqs=len(self.waiting_queue),
             )
         ):
-            return False
+            return False, False
 
         num_allocatable_reqs = self.get_num_allocatable_reqs(
             running_bs,
@@ -6089,14 +6105,16 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
-            return False
-        return True
+            self._last_prefill_publish_version = publish_version
+            return False, False
+        return True, prefix_reopen
 
     def _create_prefill_adder(
         self,
         *,
         running_batch: ScheduleBatch,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+        prefix_reopen: bool = False,
     ) -> PrefillAdder:
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
@@ -6122,7 +6140,11 @@ class Scheduler(
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
-            self.decode_token_estimator,
+            (
+                DecodeTokenEstimator.fixed(1.0)
+                if prefix_reopen
+                else self.decode_token_estimator
+            ),
             max_prefill_tokens,
             chunked_prefill_size,
             num_mixed_decode_tokens,
@@ -6135,6 +6157,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            project_all_decodes=prefix_reopen,
         )
 
     def _prefill_running_loras(
@@ -6169,6 +6192,8 @@ class Scheduler(
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
         chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
+        *,
+        prefix_reopen: bool = False,
     ) -> None:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
@@ -6194,6 +6219,7 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
+        stopped_by_quota = False
         passed_over = 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
@@ -6201,6 +6227,8 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
+                if not adder.chunked_req_waits:
+                    stopped_by_quota = True
                 break
             if not self._compatible_prefill_candidate(
                 req=req,
@@ -6232,8 +6260,10 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
                 running_batch.batch_is_full = True
+                if prefix_reopen:
+                    break
 
-            if running_batch.batch_is_full:
+            if running_batch.batch_is_full and not prefix_reopen:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req, self.request_retirer
                 ):
@@ -6249,6 +6279,8 @@ class Scheduler(
                 continue
 
             with scan.match(req) as scope:
+                if prefix_reopen and req.prefix_len <= 0:
+                    break
                 if streaming_sessions_enabled:
                     mm_inputs = getattr(req, "multimodal_inputs", None)
                     if (
@@ -6308,7 +6340,12 @@ class Scheduler(
                     if not outcome.admitted:
                         self.prefill_admission_no_token = True
                 if outcome.scan_verdict != AddReqResult.CONTINUE:
+                    if outcome.scan_verdict == AddReqResult.OTHER:
+                        stopped_by_quota = True
                     break
+
+        if not (prefix_reopen and stopped_by_quota and adder.can_run_list):
+            self._last_prefill_publish_version = self.tree_cache.prefix_publish_version
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
