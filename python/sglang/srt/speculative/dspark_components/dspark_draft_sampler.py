@@ -11,7 +11,7 @@ import torch
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
+from sglang.srt.kernel_plugins.megakernel.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )

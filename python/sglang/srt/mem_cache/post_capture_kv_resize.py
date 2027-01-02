@@ -12,7 +12,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.distributed.communication_op import all_reduce_launch_ranks
-from sglang.srt.kernel_plugins.nvidia.binding import refresh_megakernel_pool_view
+from sglang.srt.kernel_plugins.megakernel.binding import refresh_megakernel_pool_view
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import (
