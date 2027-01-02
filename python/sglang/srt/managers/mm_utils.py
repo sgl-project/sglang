@@ -798,9 +798,7 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
                     mm_item.precomputed_embeddings = host_precomputed
                     offloaded_tensors.append(host_precomputed)
     if offloaded_tensors:
-        event = mm_schedule.host_offload_event
-        if event is None:
-            event = torch.cuda.Event()
+        event = mm_schedule.acquire_host_offload_event()
         event.record(stream)
         mm_schedule.record_host_offload_event(event, offloaded_tensors)
 

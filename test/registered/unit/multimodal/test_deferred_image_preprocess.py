@@ -9,7 +9,7 @@ import gc
 import io
 import unittest
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,26 +18,20 @@ import numpy as np
 import torch
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import Glm4vImageProcessor as HfGlm4vImageProcessor
 from transformers import (
     Glm4vProcessor,
     Glm4vVideoProcessor,
+)
+from transformers import Glm5NextImageProcessor as HfGlm5NextImageProcessor
+from transformers import Glm46VImageProcessor as HfGlm46VImageProcessor
+from transformers import (
     PreTrainedTokenizerFast,
-    Qwen2VLProcessor,
-    Qwen2VLVideoProcessor,
+)
+from transformers import Qwen2VLImageProcessor as HfQwen2VLImageProcessor
+from transformers import (
     Qwen3VLProcessor,
     Qwen3VLVideoProcessor,
-)
-from transformers.models.glm4v.image_processing_glm4v import (
-    Glm4vImageProcessor as HfGlm4vImageProcessor,
-)
-from transformers.models.glm5_next.image_processing_glm5_next import (
-    Glm5NextImageProcessor as HfGlm5NextImageProcessor,
-)
-from transformers.models.glm46v.image_processing_glm46v import (
-    Glm46VImageProcessor as HfGlm46VImageProcessor,
-)
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
-    Qwen2VLImageProcessor as HfQwen2VLImageProcessor,
 )
 
 from sglang.srt.environ import envs
@@ -48,12 +42,16 @@ from sglang.srt.managers.req_types import (
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
+from sglang.srt.models import qwen3_vl as qwen3_vl_mod
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.transformers import TransformersMultiModalForCausalLM
+from sglang.srt.multimodal import deferred_image_preprocess as dip
+from sglang.srt.multimodal import mm_utils as mm_utils_mod
+from sglang.srt.multimodal import packed_pixels as packed_pixels_mod
 from sglang.srt.multimodal.cache.preprocess_cache import estimate_cache_size_bytes
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
@@ -64,11 +62,7 @@ from sglang.srt.multimodal.deferred_image_preprocess import (
     DEFERRED_IMAGE_PREPROCESS_KEY,
     DeferredDeepseekV41ResizeSpec,
     DeferredTorchvisionResizeSpec,
-    _decode_lut_cpu,
-    encode_lut_bytes,
-    get_deferred_image_spec,
     has_deferred_image_preprocess,
-    should_defer_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     plan_deferred_exact_gpu_images,
@@ -79,14 +73,13 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.packed_pixels import (
     PACKED_PIXEL_PATCHES_KEY,
     has_packed_pixel_patches,
-    make_packed_pixel_spec,
-    materialize_pixel_features,
-    materialized_pixel_row_count,
 )
+from sglang.srt.multimodal.processors import kimi_k3 as kimi_k3_mod
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultiModalProcessorOutput,
 )
 from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.multimodal.processors.paddleocr_vlm import PaddleOCRVLImageProcessor
 from sglang.srt.multimodal.processors.points_v15_chat import POINTSV15ChatProcessor
 from sglang.srt.multimodal.processors.qwen_vl import (
@@ -107,26 +100,20 @@ from sglang.test.test_utils import CustomTestCase
 def _ramp_image(height: int, width: int, mode: str = "RGB") -> Image.Image:
     yy = np.linspace(0, 255, height, dtype=np.int32)[:, None]
     xx = np.linspace(0, 255, width, dtype=np.int32)[None, :]
-    r = ((yy + xx) % 256).astype(np.uint8)
-    rgb = np.stack(
-        [
-            r,
-            ((yy * 2 + xx) % 256).astype(np.uint8),
-            ((yy + xx * 3) % 256).astype(np.uint8),
-        ],
-        axis=-1,
+    r, g, b, a = (
+        ((yy * s + xx * t) % 256).astype(np.uint8)
+        for s, t in ((1, 1), (2, 1), (1, 3), (1, 2))
     )
-    a = ((yy + xx * 2) % 256).astype(np.uint8)
-    builders = {
-        "RGB": lambda: Image.fromarray(rgb, mode="RGB"),
-        "RGBA": lambda: Image.fromarray(np.dstack([rgb, a]), mode="RGBA"),
-        "L": lambda: Image.fromarray(r, mode="L"),
-        "LA": lambda: Image.fromarray(np.dstack([r, a]), mode="LA"),
-        "P": lambda: Image.fromarray(rgb, mode="RGB").quantize(64),
-    }
-    if mode not in builders:
-        raise ValueError(mode)
-    return builders[mode]()
+    rgb = np.stack([r, g, b], axis=-1)
+    if mode == "P":
+        return Image.fromarray(rgb, mode="RGB").quantize(64)
+    arr = {
+        "RGB": rgb,
+        "RGBA": np.dstack([rgb, a]),
+        "L": r,
+        "LA": np.dstack([r, a]),
+    }[mode]
+    return Image.fromarray(arr, mode=mode)
 
 
 def _png_bytes(image: Image.Image) -> bytes:
@@ -135,19 +122,11 @@ def _png_bytes(image: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def _make_tv_spec(**overrides) -> DeferredTorchvisionResizeSpec:
+def _make_tv_spec(
+    height=32, width=32, resample_filter="bicubic", patch_size=16, **kw
+) -> DeferredTorchvisionResizeSpec:
     return DeferredTorchvisionResizeSpec(
-        **{
-            "height": 32,
-            "width": 32,
-            "resample_filter": "bicubic",
-            "patch_size": 16,
-            "merge_size": 2,
-            "temporal_patch_size": 2,
-            "lut_bytes": None,
-            "layout": "hwc",
-            **overrides,
-        }
+        height, width, resample_filter, patch_size, 2, 2, **kw
     )
 
 
@@ -166,11 +145,28 @@ def _make_mm_item(
     if spec is not None:
         msd[DEFERRED_IMAGE_PREPROCESS_KEY] = spec
     return MultimodalDataItem(
-        modality=modality,
-        feature=feature,
-        offsets=offsets,
-        model_specific_data=msd,
+        modality=modality, feature=feature, offsets=offsets, model_specific_data=msd
     )
+
+
+def _reset_mm_offload_state() -> None:
+    mm_schedule.host_offload_event = None
+    mm_schedule._reusable_host_offload_event = None
+    mm_schedule._host_offload_tracked_event = None
+    mm_schedule._host_offload_pending.clear()
+
+
+@contextmanager
+def _count_calls(target, attr: str):
+    orig = getattr(target, attr)
+    calls = [0]
+
+    def _wrapped(*a, **kw):
+        calls[0] += 1
+        return orig(*a, **kw)
+
+    with patch.object(target, attr, side_effect=_wrapped):
+        yield calls
 
 
 def _make_word_tokenizer(
@@ -184,14 +180,7 @@ def _make_word_tokenizer(
 
 
 def _init_test_processor(
-    testcase: CustomTestCase,
-    proc_cls,
-    cuda_flag_target: str,
-    hf_config,
-    hf,
-    *,
-    dtype: torch.dtype = torch.bfloat16,
-    **server_arg_overrides,
+    testcase: CustomTestCase, proc_cls, cuda_flag_target: str, hf_config, hf, **kw
 ):
     reset_context()
     server_args = ServerArgs(
@@ -199,7 +188,7 @@ def _init_test_processor(
         mm_process_config={},
         mm_processor_worker_num=1,
         mm_io_worker_num=2,
-        **{"mm_feature_transport": "cpu", **server_arg_overrides},
+        **{"mm_feature_transport": "cpu", **kw},
     )
     publish(server_args, role="test")
     with (
@@ -211,38 +200,22 @@ def _init_test_processor(
         patch("sglang.srt.multimodal.transport.feature_transport._create_cuda_context"),
     ):
         proc = proc_cls(hf_config, server_args, hf, None, skip_mm_pool=True)
-        proc.bind_model_dtype(dtype)
+        proc.bind_model_dtype(torch.bfloat16)
     testcase.addCleanup(proc.shutdown)
     return proc
 
 
-def _make_qwen_config(model_type: str, patch_size: int) -> SimpleNamespace:
-    vision = SimpleNamespace(
-        patch_size=patch_size,
-        spatial_merge_size=2,
-        temporal_patch_size=2,
-        tokens_per_second=2,
-        hidden_size=128,
-        embed_dim=128,
-    )
-    cfg = dict(
-        model_type=model_type,
-        architectures=["Qwen3VLForConditionalGeneration"],
-        vision_start_token_id=1,
-        vision_end_token_id=2,
-        image_token_id=3,
-        video_token_id=4,
-    )
-    return SimpleNamespace(
-        **cfg,
-        vision_config=vision,
-        to_dict=lambda: {**cfg, "vision_config": vars(vision)},
-    )
-
-
 class TestDeferredGuardAndWire(CustomTestCase):
     def test_should_defer_guard_truth_table(self):
-        cases = [
+        self.assertIs(envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.default, True)
+        keys = (
+            "raw_bytes",
+            "processed_bytes",
+            "mm_feature_transport",
+            "processor_device",
+            "is_cuda_available",
+        )
+        for expected, *vals in (
             (True, 100, 400, "cpu", "cuda:0", True),
             (True, 400, 400, "cpu", "cuda:0", True),
             (False, 401, 400, "cpu", "cuda:0", True),
@@ -252,18 +225,44 @@ class TestDeferredGuardAndWire(CustomTestCase):
             (False, 100, 400, "cpu", "cpu", True),
             (False, 100, 400, "cpu", "cuda:0", False),
             (False, 0, 400, "cpu", "cuda:0", True),
-        ]
-        keys = (
-            "raw_bytes",
-            "processed_bytes",
-            "mm_feature_transport",
-            "processor_device",
-            "is_cuda_available",
-        )
-        for expected, *vals in cases:
+        ):
             self.assertEqual(
-                should_defer_gpu_image_preprocess(**dict(zip(keys, vals))), expected
+                dip.should_defer_gpu_image_preprocess(**dict(zip(keys, vals))), expected
             )
+        base_kw = dict(zip(keys, (100, 400, "cpu", "cuda:0", True)))
+        self.assertFalse(
+            dip.should_defer_gpu_image_preprocess(**base_kw, enabled=False)
+        )
+        with envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.override(False):
+            self.assertFalse(dip.should_defer_gpu_image_preprocess(**base_kw))
+            self.assertTrue(
+                dip.should_defer_gpu_image_preprocess(**base_kw, enabled=True)
+            )
+
+    def test_kimi_k3_respects_deferred_kill_switch(self):
+        cfg = SimpleNamespace(
+            patch_size=14,
+            merge_kernel_size=2,
+            in_patch_limit=4096,
+            patch_limit_on_one_side=512,
+            fixed_output_tokens=None,
+        )
+        stub = SimpleNamespace(
+            _feature_transport=SimpleNamespace(mm_feature_transport="cpu"),
+            _processor=SimpleNamespace(preprocess_config=cfg),
+        )
+        img = _ramp_image(64, 64)
+        with (
+            patch.object(kimi_k3_mod, "is_cuda", return_value=True),
+            patch.object(dip, "is_cuda", return_value=True),
+        ):
+            self.assertTrue(
+                KimiK3ImageProcessor._should_defer_gpu_preprocessing(stub, [img])
+            )
+            with envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.override(False):
+                self.assertFalse(
+                    KimiK3ImageProcessor._should_defer_gpu_preprocessing(stub, [img])
+                )
 
     def test_lut_bytes_round_trip_and_preprocess_cache_accounting(self):
         """Compact/per-channel LUT round-trip and cache-size accounting."""
@@ -272,68 +271,47 @@ class TestDeferredGuardAndWire(CustomTestCase):
         mean = torch.tensor([0.48145466, 0.4578275, 0.40821073]).view(3, 1)
         std = torch.tensor([0.26862954, 0.26130258, 0.27577711]).view(3, 1)
         per_ch = (x.view(1, 256) - mean) / std
-        shared_bytes, per_ch_bytes = encode_lut_bytes(shared), encode_lut_bytes(per_ch)
-        self.assertEqual((len(shared_bytes), len(per_ch_bytes)), (1024, 3072))
-        self.assertTrue(torch.equal(_decode_lut_cpu(shared_bytes), shared))
-        self.assertTrue(torch.equal(_decode_lut_cpu(per_ch_bytes), per_ch))
-        self.assertIsNone(encode_lut_bytes(None))
-        self.assertIsNone(_decode_lut_cpu(None))
+        shared_b, per_ch_b = dip.encode_lut_bytes(shared), dip.encode_lut_bytes(per_ch)
+        self.assertEqual((len(shared_b), len(per_ch_b)), (1024, 3072))
+        self.assertTrue(torch.equal(dip._decode_lut_cpu(shared_b), shared))
+        self.assertTrue(torch.equal(dip._decode_lut_cpu(per_ch_b), per_ch))
+        self.assertIsNone(dip.encode_lut_bytes(None))
+        self.assertIsNone(dip._decode_lut_cpu(None))
 
         raw = torch.zeros((56, 56, 3), dtype=torch.uint8)
-
-        def _artifact_size(lut_bytes: bytes | None) -> int:
-            art = QwenVLImagePreprocessArtifact(
-                content_digest="a" * 64,
-                artifact_key="k",
-                feature_hash=1,
-                feature=raw.clone(),
-                model_specific_data={
-                    "image_grid_thw": torch.tensor([[1, 4, 4]]),
-                    DEFERRED_IMAGE_PREPROCESS_KEY: _make_tv_spec(
-                        height=56, width=56, patch_size=14, lut_bytes=lut_bytes
-                    ),
-                },
+        sizes = [
+            estimate_cache_size_bytes(
+                QwenVLImagePreprocessArtifact(
+                    "a" * 64,
+                    "k",
+                    1,
+                    raw.clone(),
+                    {
+                        "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                        DEFERRED_IMAGE_PREPROCESS_KEY: _make_tv_spec(
+                            56, 56, patch_size=14, lut_bytes=lb
+                        ),
+                    },
+                )
             )
-            size = estimate_cache_size_bytes(art)
-            self.assertIsNotNone(size)
-            return size
-
-        none_size, shared_size, per_ch_size = (
-            _artifact_size(None),
-            _artifact_size(shared_bytes),
-            _artifact_size(per_ch_bytes),
-        )
-        self.assertGreaterEqual(shared_size - none_size, 1024 - 64)
-        self.assertEqual(per_ch_size - shared_size, 2048)
+            for lb in (None, shared_b, per_ch_b)
+        ]
+        self.assertTrue(all(s is not None for s in sizes))
+        self.assertGreaterEqual(sizes[1] - sizes[0], 1024 - 64)
+        self.assertEqual(sizes[2] - sizes[1], 2048)
 
     def test_wire_round_trip_local_and_ring_for_all_specs(self):
-        lut_bytes = encode_lut_bytes(
+        lut_b = dip.encode_lut_bytes(
             torch.arange(256, dtype=torch.float32).expand(3, 256).contiguous()
         )
-        specs = [
-            _make_tv_spec(
-                height=112, width=140, patch_size=14, pad_right=28, lut_bytes=lut_bytes
-            ),
-            _make_tv_spec(
-                height=64, width=64, resample_filter="bilinear", layout="chw"
-            ),
-            DeferredDeepseekV41ResizeSpec(
-                height=224,
-                width=224,
-                resize_h=168,
-                resize_w=224,
-                top=28,
-                left=0,
-                patch_size=14,
-            ),
+        specs = (
+            _make_tv_spec(112, 140, patch_size=14, pad_right=28, lut_bytes=lut_b),
+            _make_tv_spec(64, 64, "bilinear", layout="chw"),
+            DeferredDeepseekV41ResizeSpec(224, 224, 168, 224, 28, 0, 14),
             KimiK3DeferredPreprocessing(
-                backend="gpu",
-                image_mean=[0.5, 0.5, 0.5],
-                image_std=[0.5, 0.5, 0.5],
-                transparent_bg_config=None,
-                resize_config={"num_tokens": 4},
+                "gpu", [0.5] * 3, [0.5] * 3, None, {"num_tokens": 4}
             ),
-        ]
+        )
         for spec in specs:
             with self.subTest(spec=type(spec).__name__):
                 self.assertEqual(
@@ -346,7 +324,7 @@ class TestDeferredGuardAndWire(CustomTestCase):
                 )
                 ring_enc = RingEncoder()
                 decoded = RingDecoder(ring_enc.buffers).decode(ring_enc.encode(item))
-                self.assertEqual(get_deferred_image_spec(decoded), spec)
+                self.assertEqual(dip.get_deferred_image_spec(decoded), spec)
                 self.assertEqual(decoded.feature.dtype, torch.uint8)
 
     def test_identity_commits_to_deferred_spec_fields(self):
@@ -402,62 +380,69 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
     def _build_processor(
         self,
         *,
-        model_type: str = "qwen3_5_moe",
-        patch_size: int = 16,
-        cache_mb: int = 0,
-        admission: str = "reuse",
-        transport: str = "cpu",
-        mm_preprocessing_device: str = "auto",
-        model_dtype: torch.dtype = torch.bfloat16,
-        ip_kwargs: dict | None = None,
+        cache_mb=0,
+        transport="cpu",
+        mm_preprocessing_device="auto",
+        ip_kwargs=None,
     ) -> QwenVLImageProcessor:
-        ip_cfg = {
-            "patch_size": patch_size,
-            "temporal_patch_size": 2,
-            "merge_size": 2,
-            "image_mean": [0.5, 0.5, 0.5],
-            "image_std": [0.5, 0.5, 0.5],
-            "size": {"shortest_edge": 64 * 64, "longest_edge": 2048 * 2048},
-            **(ip_kwargs or {}),
+        sp = ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"]
+        vocab = {
+            "<|endoftext|>": 0,
+            **{t: i + 1 for i, t in enumerate(sp)},
+            "Describe": 5,
+            "and": 6,
         }
-        specials = [
-            "<|vision_start|>",
-            "<|vision_end|>",
-            "<|image_pad|>",
-            "<|video_pad|>",
-        ]
         tok = _make_word_tokenizer(
-            {
-                "<|endoftext|>": 0,
-                **{t: i + 1 for i, t in enumerate(specials)},
-                "Describe": 5,
-                "and": 6,
-            },
-            specials,
+            vocab,
+            sp,
             "<|endoftext|>",
             eos_token="<|endoftext|>",
             pad_token="<|endoftext|>",
         )
-        is_q3 = model_type.startswith("qwen3")
-        hf = (Qwen3VLProcessor if is_q3 else Qwen2VLProcessor)(
-            image_processor=HfQwen2VLImageProcessor(**ip_cfg),
-            tokenizer=tok,
-            video_processor=(
-                Qwen3VLVideoProcessor if is_q3 else Qwen2VLVideoProcessor
-            )(),
+        ip = HfQwen2VLImageProcessor(
+            **{
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "image_mean": [0.5] * 3,
+                "image_std": [0.5] * 3,
+                "size": {"shortest_edge": 4096, "longest_edge": 2048 * 2048},
+                **(ip_kwargs or {}),
+            }
+        )
+        hf = Qwen3VLProcessor(ip, tok, video_processor=Qwen3VLVideoProcessor())
+        vis = SimpleNamespace(
+            patch_size=16,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            tokens_per_second=2,
+            hidden_size=128,
+            embed_dim=128,
+        )
+        cfg = dict(
+            model_type="qwen3_5_moe",
+            architectures=["Qwen3VLForConditionalGeneration"],
+            vision_start_token_id=1,
+            vision_end_token_id=2,
+            image_token_id=3,
+            video_token_id=4,
+        )
+        hf_cfg = SimpleNamespace(
+            **cfg,
+            vision_config=vis,
+            to_dict=lambda: {**cfg, "vision_config": vars(vis)},
         )
         return _init_test_processor(
             self,
             QwenVLImageProcessor,
             "sglang.srt.multimodal.processors.qwen_vl._is_cuda",
-            _make_qwen_config(model_type, patch_size),
+            hf_cfg,
             hf,
-            dtype=model_dtype,
             model_impl="sglang",
             mm_feature_transport=transport,
             mm_preprocessing_device=mm_preprocessing_device,
             mm_preprocess_cache_size_mb=cache_mb,
-            mm_preprocess_cache_admission=admission,
+            mm_preprocess_cache_admission="reuse",
         )
 
     @staticmethod
@@ -465,32 +450,26 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
         proc, imgs, prompt, *, cpu_chunked=False, cuda_device=True, extra_patches=()
     ):
         orig_chunked = proc._run_image_processor_chunked
-        stack = [
-            patch(
-                "sglang.srt.multimodal.deferred_image_preprocess.is_cuda",
-                return_value=True,
-            ),
-            *extra_patches,
-        ]
-        if cuda_device:
-            stack.append(
-                patch.object(
-                    proc, "_fast_image_processor_device", return_value="cuda:0"
-                )
-            )
-        if cpu_chunked:
-            stack.append(
-                patch.object(
-                    proc,
-                    "_run_image_processor_chunked",
-                    side_effect=lambda p, e, kw, _d: orig_chunked(
-                        p, e, {**kw, "device": "cpu"}, "cpu"
-                    ),
-                )
-            )
         with ExitStack() as es:
-            for cm in stack:
+            es.enter_context(patch.object(dip, "is_cuda", return_value=True))
+            for cm in extra_patches:
                 es.enter_context(cm)
+            if cuda_device:
+                es.enter_context(
+                    patch.object(
+                        proc, "_fast_image_processor_device", return_value="cuda:0"
+                    )
+                )
+            if cpu_chunked:
+                es.enter_context(
+                    patch.object(
+                        proc,
+                        "_run_image_processor_chunked",
+                        side_effect=lambda p, e, kw, _d: orig_chunked(
+                            p, e, {**kw, "device": "cpu"}, "cpu"
+                        ),
+                    )
+                )
             return asyncio.run(
                 proc.process_mm_data_async(
                     imgs, prompt, GenerateReqInput(text=prompt, image_data=imgs)
@@ -519,25 +498,30 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
         self.assertFalse(has_packed_pixel_patches(item))
         self.assertEqual(item.feature.dtype, torch.uint8)
         self.assertEqual(tuple(item.feature.shape), (128, 192, 3))
-        spec = get_deferred_image_spec(item)
+        spec = dip.get_deferred_image_spec(item)
         self.assertIsInstance(spec, DeferredTorchvisionResizeSpec)
         self.assertEqual((spec.layout, spec.grid_thw), ("hwc", (1, 8, 12)))
         self.assertTrue(torch.equal(item.image_grid_thw, torch.tensor([[1, 8, 12]])))
 
-    def test_respects_mm_preprocessing_device_cpu_and_cuda_ipc(self):
+    def test_respects_mm_preprocessing_device_cpu_cuda_ipc_and_kill_switch(self):
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|>"
         img = _png_bytes(_ramp_image(64, 64))
 
         # --mm-preprocessing-device cpu MUST stay on CPU (never defer to GPU).
-        proc_cpu = self._build_processor(
-            cache_mb=0, transport="cpu", mm_preprocessing_device="cpu"
-        )
+        proc_cpu = self._build_processor(mm_preprocessing_device="cpu")
         out_cpu = self._run_async(proc_cpu, [img], prompt, cuda_device=False)
         self.assertFalse(has_deferred_image_preprocess(out_cpu.mm_items[0]))
         self.assertEqual(out_cpu.mm_items[0].feature.dtype, torch.bfloat16)
 
+        # SGLANG_MM_DEFERRED_IMAGE_PREPROCESS=0 disables deferral on eager GPU path.
+        proc_off = self._build_processor()
+        with envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.override(False):
+            out_off = self._run_async(proc_off, [img], prompt, cpu_chunked=True)
+        self.assertFalse(has_deferred_image_preprocess(out_off.mm_items[0]))
+        self.assertEqual(out_off.mm_items[0].feature.dtype, torch.bfloat16)
+
         # --mm-feature-transport cuda_ipc keeps features on device (never defer).
-        proc_ipc = self._build_processor(cache_mb=0, transport="cuda_ipc")
+        proc_ipc = self._build_processor(transport="cuda_ipc")
         out_ipc = self._run_async(
             proc_ipc,
             [img],
@@ -553,9 +537,7 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
                     ),
                 ),
                 patch.object(
-                    proc_ipc,
-                    "_prepare_mm_items_for_transport",
-                    side_effect=lambda xs: xs,
+                    proc_ipc, "_prepare_mm_items_for_transport", side_effect=lambda x: x
                 ),
             ),
         )
@@ -567,29 +549,25 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
             "Describe <|vision_start|><|image_pad|><|vision_end|> and "
             "<|vision_start|><|image_pad|><|vision_end|>"
         )
-        # Max pixels = 128*128: small (96x128) defers when cache off; large (512x512) stays eager.
         small, large = (
             _png_bytes(_ramp_image(96, 128)),
             _png_bytes(_ramp_image(512, 512)),
         )
         size_kw = {"size": {"shortest_edge": 64 * 64, "longest_edge": 128 * 128}}
-        proc = self._build_processor(cache_mb=64, admission="reuse", ip_kwargs=size_kw)
+        proc = self._build_processor(cache_mb=64, ip_kwargs=size_kw)
         turns = [
             self._run_async(proc, [small, large], prompt, cpu_chunked=True)
             for _ in range(3)
         ]
-        for out in turns:
-            for idx in (0, 1):
-                self.assertFalse(has_deferred_image_preprocess(out.mm_items[idx]))
-                self.assertTrue(has_packed_pixel_patches(out.mm_items[idx]))
-                self.assertEqual(out.mm_items[idx].feature.dtype, torch.uint8)
         for idx in (0, 1):
-            self.assertEqual(
-                turns[0].mm_items[idx].identity, turns[1].mm_items[idx].identity
-            )
-            self.assertEqual(
-                turns[1].mm_items[idx].identity, turns[2].mm_items[idx].identity
-            )
+            ids = [t.mm_items[idx].identity for t in turns]
+            self.assertEqual(ids[0], ids[1])
+            self.assertEqual(ids[1], ids[2])
+            for t in turns:
+                it = t.mm_items[idx]
+                self.assertFalse(has_deferred_image_preprocess(it))
+                self.assertTrue(has_packed_pixel_patches(it))
+                self.assertEqual(it.feature.dtype, torch.uint8)
 
         proc_off = self._build_processor(cache_mb=0, ip_kwargs=size_kw)
         out_off = self._run_async(proc_off, [small, large], prompt, cpu_chunked=True)
@@ -611,9 +589,7 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
                 transport_dtype=torch.bfloat16,
             )
 
-        with patch(
-            "sglang.srt.multimodal.deferred_image_preprocess.is_cuda", return_value=True
-        ):
+        with patch.object(dip, "is_cuda", return_value=True):
             images = [
                 *(_ramp_image(64, 96, m) for m in ("RGB", "RGBA", "L", "LA", "P")),
                 torch.randint(0, 256, (3, 64, 96), dtype=torch.uint8),
@@ -636,6 +612,8 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
                     2
                 ].lut_bytes
             )
+            with envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.override(False):
+                self.assertEqual(plan(images[:2], {}), [None, None])
         self.assertFalse(PaddleOCRVLImageProcessor.supports_deferred_image_preprocess)
         self.assertFalse(POINTSV15ChatProcessor.supports_deferred_image_preprocess)
 
@@ -645,17 +623,10 @@ class TestGlm4vDeferredPreprocess(CustomTestCase):
         reset_context()
 
     def _build_glm_processor(
-        self,
-        image_processor_cls,
-        *,
-        mm_preprocessing_device: str = "auto",
-        ip_kwargs: dict | None = None,
+        self, ip_cls, *, mm_preprocessing_device="auto", ip_kwargs=None
     ):
         tok = _make_word_tokenizer(
-            {
-                w: i
-                for i, w in enumerate(["[UNK]", "[PAD]", "describe", "and", "click"])
-            },
+            {w: i for i, w in enumerate(["[UNK]", "[PAD]", "describe", "and"])},
             [
                 "<|image|>",
                 "<|video|>",
@@ -669,12 +640,12 @@ class TestGlm4vDeferredPreprocess(CustomTestCase):
             pad_token="[PAD]",
         )
         hf = Glm4vProcessor(
-            image_processor=image_processor_cls(**(ip_kwargs or {})),
+            image_processor=ip_cls(**(ip_kwargs or {})),
             tokenizer=tok,
             video_processor=Glm4vVideoProcessor(),
         )
         tid = tok.convert_tokens_to_ids
-        hf_config = SimpleNamespace(
+        hf_cfg = SimpleNamespace(
             model_type="glm4v",
             architectures=["Glm4vForConditionalGeneration"],
             image_token_id=tid("<|image|>"),
@@ -689,16 +660,31 @@ class TestGlm4vDeferredPreprocess(CustomTestCase):
             self,
             Glm4vImageProcessor,
             "sglang.srt.multimodal.processors.glm4v._is_cuda",
-            hf_config,
+            hf_cfg,
             hf,
             mm_preprocessing_device=mm_preprocessing_device,
         )
 
+    @staticmethod
+    def _run_glm(proc, prompt, images, *, cuda_device=True, with_future=False):
+        future = None
+        if with_future:
+            future = Future()
+            future.set_result(proc._encode_image_prompt(prompt))
+        base = BaseMultiModalProcessorOutput(input_text=prompt, images=images)
+        with ExitStack() as es:
+            es.enter_context(patch.object(dip, "is_cuda", return_value=True))
+            if cuda_device:
+                es.enter_context(
+                    patch.object(proc, "_processor_call_device", return_value="cuda:0")
+                )
+            return proc.process_and_combine_mm_data(
+                base, proc.mm_tokens, prompt_ids_future=future
+            )
+
     def test_glm4v_glm46v_glm5next_defer_and_preserve_canvas_padding(self):
         prompt = "describe <|begin_of_image|><|image|><|end_of_image|> and <|begin_of_image|><|image|><|end_of_image|>"
-        img_a = _ramp_image(140, 196)
-        img_b = _ramp_image(100, 175)
-
+        imgs = [_ramp_image(140, 196), _ramp_image(100, 175)]
         for cls, ip_kwargs, expect_pad in (
             (HfGlm4vImageProcessor, {}, False),
             (HfGlm46VImageProcessor, {}, False),
@@ -710,22 +696,9 @@ class TestGlm4vDeferredPreprocess(CustomTestCase):
         ):
             with self.subTest(cls=cls.__name__):
                 proc = self._build_glm_processor(cls, ip_kwargs=ip_kwargs)
-                future = Future()
-                future.set_result(proc._encode_image_prompt(prompt))
-                base_output = BaseMultiModalProcessorOutput(
-                    input_text=prompt,
-                    images=[img_a, img_b],
+                mm_items, input_ids, ret = self._run_glm(
+                    proc, prompt, imgs, with_future=True
                 )
-                with (
-                    patch(
-                        "sglang.srt.multimodal.deferred_image_preprocess.is_cuda",
-                        return_value=True,
-                    ),
-                    patch.object(proc, "_processor_call_device", return_value="cuda:0"),
-                ):
-                    mm_items, input_ids, ret = proc.process_and_combine_mm_data(
-                        base_output, proc.mm_tokens, prompt_ids_future=future
-                    )
                 self.assertEqual(len(mm_items), 2)
                 for item in mm_items:
                     self.assertTrue(has_deferred_image_preprocess(item))
@@ -733,26 +706,25 @@ class TestGlm4vDeferredPreprocess(CustomTestCase):
                 self.assertEqual(tuple(ret.image_grid_thw.shape), (2, 3))
                 self.assertEqual(ret.attention_mask.shape[-1], input_ids.numel())
                 if expect_pad:
-                    spec_b = get_deferred_image_spec(mm_items[1])
+                    spec_b = dip.get_deferred_image_spec(mm_items[1])
                     self.assertGreater(spec_b.pad_bottom + spec_b.pad_right, 0)
 
-    def test_glm4v_respects_mm_preprocessing_device_cpu(self):
+    def test_glm4v_respects_mm_preprocessing_device_cpu_and_kill_switch(self):
         prompt = "describe <|begin_of_image|><|image|><|end_of_image|>"
-        proc = self._build_glm_processor(
+        img = _ramp_image(112, 112)
+        proc_cpu = self._build_glm_processor(
             HfGlm4vImageProcessor, mm_preprocessing_device="cpu"
         )
-        base_output = BaseMultiModalProcessorOutput(
-            input_text=prompt, images=[_ramp_image(112, 112)]
-        )
-        with patch(
-            "sglang.srt.multimodal.deferred_image_preprocess.is_cuda", return_value=True
-        ):
-            mm_items, _, _ = proc.process_and_combine_mm_data(
-                base_output, proc.mm_tokens
-            )
-        self.assertEqual(len(mm_items), 1)
-        self.assertFalse(has_deferred_image_preprocess(mm_items[0]))
-        self.assertEqual(mm_items[0].feature.dtype, torch.bfloat16)
+        items_cpu, _, _ = self._run_glm(proc_cpu, prompt, [img], cuda_device=False)
+        self.assertEqual(len(items_cpu), 1)
+        self.assertFalse(has_deferred_image_preprocess(items_cpu[0]))
+        self.assertEqual(items_cpu[0].feature.dtype, torch.bfloat16)
+
+        proc_off = self._build_glm_processor(HfGlm4vImageProcessor)
+        with envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.override(False):
+            items_off, _, _ = self._run_glm(proc_off, prompt, [img], cuda_device=False)
+        self.assertFalse(has_deferred_image_preprocess(items_off[0]))
+        self.assertEqual(items_off[0].feature.dtype, torch.bfloat16)
 
 
 class TestModelConsumersAndVisionDP(CustomTestCase):
@@ -760,21 +732,21 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
         reset_context()
 
     def test_mixed_deferred_packed_and_plain_batch_materialization(self):
-        lut_bytes = encode_lut_bytes(
+        lut_b = dip.encode_lut_bytes(
             torch.arange(256, dtype=torch.float32).expand(3, 256).contiguous()
         )
         grid = torch.tensor([[1, 2, 2]])
         deferred_item = _make_mm_item(
             torch.full((32, 32, 3), 7, dtype=torch.uint8),
             grid=grid,
-            spec=_make_tv_spec(lut_bytes=lut_bytes),
+            spec=_make_tv_spec(lut_bytes=lut_b),
         )
         packed_lut = torch.arange(256, dtype=torch.bfloat16).expand(3, 256).contiguous()
-        packed_spec = make_packed_pixel_spec(
-            packed_lut, channels=3, temporal_repeat=2, patch_elems=16 * 16
+        packed_spec = packed_pixels_mod.make_packed_pixel_spec(
+            packed_lut, channels=3, temporal_repeat=2, patch_elems=256
         )
         packed_item = _make_mm_item(
-            torch.full((4, 3 * 256), 9, dtype=torch.uint8),
+            torch.full((4, 768), 9, dtype=torch.uint8),
             grid=grid,
             extra={PACKED_PIXEL_PATCHES_KEY: packed_spec},
         )
@@ -782,32 +754,28 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
             torch.full((4, 1536), 11.0, dtype=torch.bfloat16), grid=grid
         )
         for it in (deferred_item, packed_item, plain_item):
-            self.assertEqual(materialized_pixel_row_count(it, it.feature), 4)
-
-        with patch(
-            "sglang.srt.multimodal.packed_pixels.materialize_deferred_torchvision_into",
+            self.assertEqual(
+                packed_pixels_mod.materialized_pixel_row_count(it, it.feature), 4
+            )
+        with patch.object(
+            packed_pixels_mod,
+            "materialize_deferred_torchvision_into",
             side_effect=lambda raw, _s, *, out: out.fill_(float(raw[0, 0, 0].item())),
         ):
-            combined = materialize_pixel_features(
+            combined = packed_pixels_mod.materialize_pixel_features(
                 [deferred_item, packed_item, plain_item],
                 device=torch.device("cpu"),
                 dtype=torch.bfloat16,
             )
         self.assertEqual(tuple(combined.shape), (12, 1536))
-        self.assertTrue(torch.all(combined[:4] == 7.0))
-        self.assertTrue(torch.all(combined[4:8] == 9.0))
-        self.assertTrue(torch.all(combined[8:12] == 11.0))
+        for sl, val in ((slice(0, 4), 7.0), (slice(4, 8), 9.0), (slice(8, 12), 11.0)):
+            self.assertTrue(torch.all(combined[sl] == val))
 
     @staticmethod
     def _make_dp_model_factories():
-        class _DeterministicVisual:
-            device, dtype, spatial_merge_size, out_hidden_size, embed_dim = (
-                torch.device("cpu"),
-                torch.bfloat16,
-                2,
-                4,
-                4,
-            )
+        class _Visual:
+            device, dtype = torch.device("cpu"), torch.bfloat16
+            spatial_merge_size, out_hidden_size, embed_dim = 2, 4, 4
 
             def __call__(self, pixel_values, grid_thw):
                 rows = pixel_values.shape[0]
@@ -821,8 +789,7 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
         def _make_cls(base):
             def _init(self, dp: bool):
                 torch.nn.Module.__init__(self)
-                self.visual = _DeterministicVisual()
-                self.use_data_parallel = dp
+                self.visual, self.use_data_parallel = _Visual(), dp
                 self.config = SimpleNamespace(
                     vision_config=SimpleNamespace(hidden_size=4, embed_dim=4)
                 )
@@ -830,8 +797,8 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
             return type(base.__name__, (base,), {"__init__": _init})
 
         return tuple(
-            (base.__name__, _make_cls(base))
-            for base in (
+            (b.__name__, _make_cls(b))
+            for b in (
                 Qwen3VLForConditionalGeneration,
                 Qwen2_5_VLForConditionalGeneration,
                 Glm4vForConditionalGeneration,
@@ -842,80 +809,58 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
     @staticmethod
     def _run_two_pass_dp(run_rank):
         """Run world_size=2 rank functions in two passes with a real all_gather buffer."""
-        rank_buffers: list[torch.Tensor] = []
+        bufs: list[torch.Tensor] = []
 
-        def record_gather(local, dim=0):
-            rank_buffers.append(local.clone())
+        def rec(local, dim=0):
+            bufs.append(local.clone())
             return torch.cat([local, local], dim=dim)
 
-        def replay_gather(local, dim=0):
-            return torch.cat(rank_buffers, dim=dim)
-
         fake_mm = SimpleNamespace(mm_feature_transport="cpu")
-        final_outputs = []
-        for pass_idx, pass_gather in enumerate((record_gather, replay_gather)):
+        final_out = []
+        for pass_idx, gather in enumerate(
+            (rec, lambda _l, dim=0: torch.cat(bufs, dim))
+        ):
             pass_out = []
             for rank in (0, 1):
-                fake_parallel = SimpleNamespace(
+                fp = SimpleNamespace(
                     attn_tp_size=2,
                     attn_tp_rank=rank,
                     tp_size=2,
-                    attn_tp_group=SimpleNamespace(all_gather=pass_gather),
+                    attn_tp_group=SimpleNamespace(all_gather=gather),
                 )
                 with (
-                    patch(
-                        "sglang.srt.multimodal.mm_utils.get_parallel",
-                        return_value=fake_parallel,
-                    ),
-                    patch(
-                        "sglang.srt.multimodal.mm_utils.get_mm",
-                        return_value=fake_mm,
-                    ),
-                    patch(
-                        "sglang.srt.models.qwen3_vl.get_parallel",
-                        return_value=fake_parallel,
-                    ),
+                    patch.object(mm_utils_mod, "get_parallel", return_value=fp),
+                    patch.object(mm_utils_mod, "get_mm", return_value=fake_mm),
+                    patch.object(qwen3_vl_mod, "get_parallel", return_value=fp),
                 ):
                     pass_out.append(run_rank(rank, pass_idx))
             if pass_idx == 1:
-                final_outputs = pass_out
-        return final_outputs
+                final_out = pass_out
+        return final_out
 
     def test_bundled_multi_grid_encoder_item_dp_matches_unsharded(self):
         """Encoder-only DP requests bundling 2 grids into 1 item must not crash or misorder."""
-        patch_dim = 1176
-        # Unequal grids: grid 0 has 4 patches (1 token), grid 1 has 8 patches (2 tokens).
+        d = 1176
         grids = torch.tensor([[1, 2, 2], [1, 2, 4]], dtype=torch.long)
-        p0 = (
-            torch.arange(1, 4 * patch_dim + 1, dtype=torch.float32).view(4, patch_dim)
-            / 1000.0
-        )
-        p1 = (
-            torch.arange(1, 8 * patch_dim + 1, dtype=torch.float32).view(8, patch_dim)
-            / 1000.0
-            + 50.0
-        )
-        bundled_item = _make_mm_item(
-            torch.cat([p0, p1], dim=0).to(torch.bfloat16), grid=grids
-        )
+        p0 = torch.arange(1, 4 * d + 1, dtype=torch.float32).view(4, d) / 1000.0
+        p1 = torch.arange(1, 8 * d + 1, dtype=torch.float32).view(8, d) / 1000.0 + 50.0
+        bundled = _make_mm_item(torch.cat([p0, p1]).to(torch.bfloat16), grid=grids)
         for name, cls in self._make_dp_model_factories():
             with self.subTest(model=name):
-                expected = cls(dp=False).get_image_feature([bundled_item])
+                expected = cls(dp=False).get_image_feature([bundled])
                 dp_model = cls(dp=True)
                 for rank_out in self._run_two_pass_dp(
-                    lambda _rank, _p: dp_model.get_image_feature([bundled_item])
+                    lambda _r, _p: dp_model.get_image_feature([bundled])
                 ):
                     self.assertTrue(torch.equal(rank_out, expected))
 
     def test_scheduler_encode_miss_chunk_dp_transfers_only_local_deferred_images(self):
         """Scheduler `_encode_miss_chunk` keeps deferred images on CPU until DP rank selection."""
-        # 3 unequal-sized deferred images exercise DP load-balancer reordering:
-        # img 0: 32x32 (1 token), img 1: 32x64 (2 tokens), img 2: 64x64 (4 tokens).
-        specs_and_shapes = [
+        specs_and_shapes = (
             ((32, 32), (1, 2, 2), 1, 11),
             ((32, 64), (1, 2, 4), 2, 23),
             ((64, 64), (1, 4, 4), 4, 37),
-        ]
+        )
         token_counts = [toks for _, _, toks, _ in specs_and_shapes]
 
         def _make_items() -> list[MultimodalDataItem]:
@@ -923,22 +868,23 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
                 _make_mm_item(
                     torch.full((h, w, 3), fill, dtype=torch.uint8),
                     grid=torch.tensor([grid], dtype=torch.long),
-                    spec=_make_tv_spec(height=h, width=w),
+                    spec=_make_tv_spec(h, w),
                 )
                 for (h, w), grid, _, fill in specs_and_shapes
             ]
 
-        def _fill_from_raw(raw: torch.Tensor, spec, *, out: torch.Tensor) -> None:
+        def _fill_from_raw(raw: torch.Tensor, _s, *, out: torch.Tensor) -> None:
             base = float(raw[0, 0, 0].item())
-            row_ids = torch.arange(
+            rows = torch.arange(
                 out.shape[0], device=out.device, dtype=torch.float32
             ).unsqueeze(1)
-            out.copy_((base + row_ids * 0.25).expand_as(out).to(out.dtype))
+            out.copy_((base + rows * 0.25).expand_as(out).to(out.dtype))
 
         for name, cls in self._make_dp_model_factories():
             with self.subTest(model=name):
-                with patch(
-                    "sglang.srt.multimodal.packed_pixels.materialize_deferred_torchvision_into",
+                with patch.object(
+                    packed_pixels_mod,
+                    "materialize_deferred_torchvision_into",
                     side_effect=_fill_from_raw,
                 ):
                     expected = mm_schedule._encode_miss_chunk(
@@ -948,86 +894,65 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
                         device=torch.device("cpu"),
                     )
 
-                # Verify _move_items_to_device skips pre-embed uploads AND skips
-                # unrelated host_offload_event.synchronize() for fresh deferred images,
-                # uses stream.wait_event for offloaded non-deferred CUDA uploads, and
-                # synchronizes when an offloaded tensor is read on CPU.
-                dp_model = cls(dp=True)
-                probe_items = _make_items()
-                unrelated_video_cpu = torch.zeros((4, 8), dtype=torch.bfloat16)
-                synced, waited, pre_embed_uploads = [], [], []
-                fake_event = SimpleNamespace(
+                dp_model, probe_items = cls(dp=True), _make_items()
+                unrelated_cpu = torch.zeros((4, 8), dtype=torch.bfloat16)
+                video_item = MultimodalDataItem(
+                    modality=Modality.VIDEO, feature=unrelated_cpu
+                )
+                synced, waited, uploads = [], [], []
+                fake_ev = SimpleNamespace(
                     synchronize=lambda: synced.append("sync"), wait=lambda: None
                 )
-                fake_stream = SimpleNamespace(wait_event=lambda ev: waited.append(ev))
+                fake_stream = SimpleNamespace(wait_event=waited.append)
                 orig_to = torch.Tensor.to
-                mm_schedule.record_host_offload_event(
-                    fake_event, (unrelated_video_cpu,)
-                )
+                mm_schedule.record_host_offload_event(fake_ev, (unrelated_cpu,))
                 try:
-                    with patch.object(
-                        torch.Tensor,
-                        "to",
-                        lambda t, *a, **kw: (
-                            pre_embed_uploads.append(tuple(t.shape)),
-                            orig_to(t, *a, **kw),
-                        )[1],
+                    with (
+                        _count_calls(
+                            mm_schedule, "_resolve_pending_host_offload"
+                        ) as calls,
+                        patch.object(
+                            torch.Tensor,
+                            "to",
+                            lambda t, *a, **kw: (
+                                uploads.append(tuple(t.shape)),
+                                orig_to(t, *a, **kw),
+                            )[1],
+                        ),
                     ):
                         mm_schedule._move_items_to_device(
                             probe_items,
                             torch.device("meta"),
                             dp_model.get_image_feature,
                         )
-                    self.assertEqual(pre_embed_uploads, [])
-                    self.assertEqual(synced, [])
+                    self.assertEqual((calls[0], uploads, synced), (1, [], []))
                     self.assertTrue(all(it.feature.is_cpu for it in probe_items))
 
-                    # Offloaded non-deferred CUDA upload uses stream.wait_event without host sync.
                     if not mm_schedule._can_skip_pre_embed_feature_move(
                         dp_model.get_image_feature
                     ):
-                        cuda_item = MultimodalDataItem(
-                            modality=Modality.VIDEO, feature=unrelated_video_cpu
-                        )
                         with (
-                            patch(
-                                "sglang.srt.managers.mm_schedule.torch.cuda.current_stream",
+                            patch.object(
+                                mm_schedule.torch.cuda,
+                                "current_stream",
                                 return_value=fake_stream,
                             ),
                             patch.object(torch.Tensor, "to", lambda t, *a, **kw: t),
                         ):
                             mm_schedule._move_items_to_device(
-                                [cuda_item],
+                                [video_item],
                                 torch.device("cuda", 0),
                                 dp_model.get_image_feature,
                             )
-                        self.assertEqual(waited, [fake_event])
-                        self.assertEqual(synced, [])
+                        self.assertEqual((waited, synced), ([fake_ev], []))
 
-                    # Genuinely offloaded buffer read on CPU MUST synchronize once.
                     mm_schedule._move_items_to_device(
-                        [
-                            MultimodalDataItem(
-                                modality=Modality.VIDEO, feature=unrelated_video_cpu
-                            )
-                        ],
-                        torch.device("cpu"),
-                        dp_model.get_image_feature,
+                        [video_item], torch.device("cpu"), dp_model.get_image_feature
                     )
                     self.assertEqual(synced, ["sync"])
                     self.assertIsNone(mm_schedule.host_offload_event)
-
-                    # Releasing the last tracked offloaded tensor clears host_offload_event.
-                    temp_offload = torch.zeros((2, 2), dtype=torch.bfloat16)
-                    mm_schedule.record_host_offload_event(fake_event, (temp_offload,))
-                    self.assertIs(mm_schedule.host_offload_event, fake_event)
-                    del temp_offload
-                    gc.collect()
-                    self.assertIsNone(mm_schedule.host_offload_event)
                 finally:
-                    mm_schedule.host_offload_event = None
-                    mm_schedule._host_offload_tracked_event = None
-                    mm_schedule._host_offload_pending.clear()
+                    _reset_mm_offload_state()
 
                 transfers_by_rank: dict[int, list[int]] = {0: [], 1: []}
 
@@ -1039,24 +964,24 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
                             transfers_by_rank[rank].append(int(raw[0, 0, 0].item()))
                         _fill_from_raw(raw, spec, out=out)
 
-                    with patch(
-                        "sglang.srt.multimodal.packed_pixels.materialize_deferred_torchvision_into",
+                    with patch.object(
+                        packed_pixels_mod,
+                        "materialize_deferred_torchvision_into",
                         side_effect=_tracked,
                     ):
-                        rank_embeds = mm_schedule._encode_miss_chunk(
+                        embs = mm_schedule._encode_miss_chunk(
                             dp_model.get_image_feature,
                             rank_items,
                             token_counts,
                             device=torch.device("cpu"),
                         )
                     self.assertTrue(all(it.feature.is_cpu for it in rank_items))
-                    return rank_embeds
+                    return embs
 
                 for rank_embeds in self._run_two_pass_dp(_run_rank):
                     self.assertEqual(len(rank_embeds), len(expected))
                     for actual_emb, exp_emb in zip(rank_embeds, expected):
                         self.assertTrue(torch.equal(actual_emb, exp_emb))
-
                 self.assertEqual(
                     set(transfers_by_rank[0]) & set(transfers_by_rank[1]), set()
                 )
@@ -1064,6 +989,58 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
                     set(transfers_by_rank[0]) | set(transfers_by_rank[1]), {11, 23, 37}
                 )
                 self.assertTrue(transfers_by_rank[0] and transfers_by_rank[1])
+
+    def test_host_offload_event_reuse_drain_and_single_batch_resolution(self):
+        """Draining or syncing clears pending state without discarding the reusable CUDA event."""
+        created, synced = [], []
+
+        def _fake_ev():
+            ev = SimpleNamespace(
+                idx=len(created), synchronize=lambda: synced.append(ev.idx)
+            )
+            created.append(ev)
+            return ev
+
+        self.addCleanup(_reset_mm_offload_state)
+        _reset_mm_offload_state()
+        with patch.object(mm_schedule.torch.cuda, "Event", side_effect=_fake_ev):
+            ev0 = mm_schedule.acquire_host_offload_event()
+            t1 = torch.zeros((2, 2), dtype=torch.bfloat16)
+            mm_schedule.record_host_offload_event(ev0, (t1,))
+            self.assertIs(mm_schedule.host_offload_event, ev0)
+            del t1
+            gc.collect()
+            self.assertIsNone(mm_schedule.host_offload_event)
+            self.assertIs(mm_schedule.acquire_host_offload_event(), ev0)
+            self.assertEqual(len(created), 1)
+
+            copy_ev = SimpleNamespace(synchronize=lambda: synced.append("copy"))
+            t2 = torch.zeros((2, 2), dtype=torch.bfloat16)
+            mm_schedule.record_host_offload_event(copy_ev, (t2,))
+            self.assertIs(mm_schedule.acquire_host_offload_event(), ev0)
+            mm_schedule._synchronize_host_offload()
+            self.assertIsNone(mm_schedule.host_offload_event)
+            self.assertIs(mm_schedule.acquire_host_offload_event(), ev0)
+            self.assertEqual(len(created), 1)
+
+            direct_ev = SimpleNamespace(synchronize=lambda: synced.append("direct"))
+            mm_schedule.host_offload_event = direct_ev
+            self.assertIs(mm_schedule.acquire_host_offload_event(), direct_ev)
+            items = [
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    precomputed_embeddings=torch.zeros((2, 4), dtype=torch.bfloat16),
+                    offsets=[(i * 2, i * 2 + 1)],
+                )
+                for i in range(3)
+            ]
+            with _count_calls(mm_schedule, "_resolve_pending_host_offload") as calls:
+                out = mm_schedule._get_precomputed_embedding(
+                    items, [0, 3], [0], [6], [[it.offsets[0] for it in items]]
+                )
+            self.assertEqual((calls[0], synced), (1, ["copy", "direct"]))
+            self.assertIsNone(mm_schedule.host_offload_event)
+            self.assertEqual(tuple(out.shape), (6, 4))
 
     def test_transformers_multimodal_consumer_materializes_and_strips_internal_key(
         self,
@@ -1076,42 +1053,34 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
         expected = torch.full((4, 1536), 3.0, dtype=torch.bfloat16)
         captured = {}
 
-        def fake_encoder(pixel_values, **kwargs):
-            captured.update(kwargs)
-            return pixel_values
-
-        class _TransformersHarness(TransformersMultiModalForCausalLM):
+        class _Harness(TransformersMultiModalForCausalLM):
             def __init__(self):
                 torch.nn.Module.__init__(self)
                 self.model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
                 self._mm_feature_kwarg = {"image": "pixel_values"}
 
-            def _get_modality_encoder(self, _m):
-                return fake_encoder
+            _get_modality_encoder = lambda self, _m: (
+                lambda pixel_values, **kw: (captured.update(kw), pixel_values)[1]
+            )
+            _get_modality_dtype_device = lambda self, _m: (
+                torch.bfloat16,
+                torch.device("cpu"),
+            )
+            _prepare_mm_item = lambda self, _item, _dev: False
+            _to_tensor_output = staticmethod(lambda x: x)
 
-            def _get_modality_dtype_device(self, _m):
-                return torch.bfloat16, torch.device("cpu")
-
-            def _prepare_mm_item(self, _item, _dev):
-                return False
-
-            def _to_tensor_output(self, x):
-                return x
-
-        model = _TransformersHarness()
-
+        model = _Harness()
         with patch(
             "sglang.srt.models.transformers.materialize_deferred_image_feature",
             return_value=expected,
         ):
             out = model.get_image_feature([item])
-            forward_batch = SimpleNamespace(
+            fb = SimpleNamespace(
                 forward_mode=SimpleNamespace(is_decode=lambda: False),
                 contains_mm_inputs=lambda: True,
                 mm_inputs=[SimpleNamespace(mm_items=[item])],
             )
-            mm_kwargs = model._collect_mm_kwargs(forward_batch)
-
+            mm_kwargs = model._collect_mm_kwargs(fb)
         self.assertTrue(torch.equal(out, expected))
         self.assertNotIn(DEFERRED_IMAGE_PREPROCESS_KEY, captured)
         self.assertNotIn(DEFERRED_IMAGE_PREPROCESS_KEY, mm_kwargs)
@@ -1126,35 +1095,15 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
             vision_max_wh_ratio=None,
             hidden_size=8,
         )
-        img = _ramp_image(128, 192)
-        pixels, plan, _, _ = prepare_image_gpu(img, cfg)
-        h = plan["height"] // plan["patch_size"]
-        w = plan["width"] // plan["patch_size"]
-
-        def _make_item(extra):
-            return MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=pixels,
-                model_specific_data={"n_vit_h": h, "n_vit_w": w, **extra},
-            )
-
-        unified_item = _make_item(
-            {
-                DEFERRED_IMAGE_PREPROCESS_KEY: DeferredDeepseekV41ResizeSpec.from_plan(
-                    plan
-                )
-            }
-        )
-        legacy_item = _make_item({GPU_PLAN_KEY: dict(plan)})
-
+        pixels, plan, _, _ = prepare_image_gpu(_ramp_image(128, 192), cfg)
+        h, w = plan["height"] // plan["patch_size"], plan["width"] // plan["patch_size"]
         seen = []
 
         class _StubDS:
-            config = cfg
-            use_data_parallel = False
-            image_start = torch.zeros(8, dtype=torch.bfloat16)
-            image_newline = torch.zeros(8, dtype=torch.bfloat16)
-            image_end = torch.zeros(8, dtype=torch.bfloat16)
+            config, use_data_parallel = cfg, False
+            image_start = image_newline = image_end = torch.zeros(
+                8, dtype=torch.bfloat16
+            )
             _encode_spans = DeepseekV4ForCausalLM._encode_spans
 
             def vision(self, patches, vh, vw):
@@ -1168,8 +1117,18 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
                 )
 
         stub = _StubDS()
-        DeepseekV4ForCausalLM.get_image_feature(stub, [unified_item])
-        DeepseekV4ForCausalLM.get_image_feature(stub, [legacy_item])
+        for extra in (
+            {
+                DEFERRED_IMAGE_PREPROCESS_KEY: DeferredDeepseekV41ResizeSpec.from_plan(
+                    plan
+                )
+            },
+            {GPU_PLAN_KEY: dict(plan)},
+        ):
+            DeepseekV4ForCausalLM.get_image_feature(
+                stub,
+                [_make_mm_item(pixels, extra={"n_vit_h": h, "n_vit_w": w, **extra})],
+            )
         ref = materialize_image_gpu(pixels, plan).to(torch.bfloat16)
         self.assertEqual(len(seen), 2)
         self.assertTrue(torch.equal(seen[0], ref))

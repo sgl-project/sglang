@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from sglang.kernels import get_kernel
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     materialize_image_gpu,
@@ -157,8 +158,13 @@ def should_defer_gpu_image_preprocess(
     processor_device: Optional[str] = None,
     use_cuda_kernel: bool = True,
     is_cuda_available: Optional[bool] = None,
+    enabled: Optional[bool] = None,
 ) -> bool:
-    """Defer only under CPU transport, NVIDIA CUDA, and ``0 < raw_bytes <= processed_bytes``."""
+    """Defer only when enabled, under CPU transport, NVIDIA CUDA, and ``0 < raw_bytes <= processed_bytes``."""
+    if enabled is None:
+        enabled = envs.SGLANG_MM_DEFERRED_IMAGE_PREPROCESS.get()
+    if not enabled:
+        return False
     if mm_feature_transport != "cpu":
         return False
     if use_cuda_kernel:

@@ -41,8 +41,22 @@ _is_xpu = is_xpu()
 
 embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
+_reusable_host_offload_event: Optional[torch.cuda.Event] = None
 _host_offload_tracked_event: Optional[torch.cuda.Event] = None
 _host_offload_pending: Dict[int, weakref.ReferenceType[torch.Tensor]] = {}
+
+
+def acquire_host_offload_event() -> torch.cuda.Event:
+    """Return a reusable CUDA event for ``offload_mm_features_to_host``."""
+    global _reusable_host_offload_event
+    if (
+        host_offload_event is not None
+        and _host_offload_tracked_event is not host_offload_event
+    ):
+        return host_offload_event
+    if _reusable_host_offload_event is None:
+        _reusable_host_offload_event = torch.cuda.Event()
+    return _reusable_host_offload_event
 
 
 def _discard_pending_offload(
@@ -78,21 +92,31 @@ def record_host_offload_event(
         )
 
 
-def _has_pending_host_offload() -> bool:
+def _resolve_pending_host_offload() -> Optional[bool]:
+    """Resolve pending offload state once per batch.
+
+    Returns ``None`` when no offload is pending, ``True`` when every CPU tensor
+    must be treated as pending (direct assignment to ``host_offload_event``),
+    or ``False`` when pending tensors are tracked in ``_host_offload_pending``.
+    """
     global host_offload_event, _host_offload_tracked_event
     if host_offload_event is None:
-        return False
-    if _host_offload_tracked_event is host_offload_event and not _host_offload_pending:
-        host_offload_event = None
-        _host_offload_tracked_event = None
+        return None
+    if _host_offload_tracked_event is host_offload_event:
+        if not _host_offload_pending:
+            host_offload_event = None
+            _host_offload_tracked_event = None
+            return None
         return False
     return True
 
 
-def _is_pending_host_offload(tensor: torch.Tensor) -> bool:
-    if not _has_pending_host_offload() or not tensor.is_cpu:
+def _is_tensor_pending_host_offload(
+    tensor: torch.Tensor, *, assume_all_cpu: bool
+) -> bool:
+    if not tensor.is_cpu:
         return False
-    if _host_offload_tracked_event is not host_offload_event:
+    if assume_all_cpu:
         return True
     ref = _host_offload_pending.get(id(tensor))
     return ref is not None and ref() is tensor
@@ -181,9 +205,12 @@ def _get_precomputed_embedding(
     If some but not all have precomputed_embeddings, raise NotImplementedError.
     If none have precomputed_embeddings, return None.
     """
-    if _has_pending_host_offload() and any(
+    offload_all_cpu = _resolve_pending_host_offload()
+    if offload_all_cpu is not None and any(
         isinstance(item.precomputed_embeddings, torch.Tensor)
-        and _is_pending_host_offload(item.precomputed_embeddings)
+        and _is_tensor_pending_host_offload(
+            item.precomputed_embeddings, assume_all_cpu=offload_all_cpu
+        )
         for item in items
     ):
         _synchronize_host_offload()
@@ -364,17 +391,19 @@ def _move_items_to_device(
     data_embedding_func: DataEmbeddingFunc,
 ) -> None:
     """Wait for feature readiness and upload unless the encoder defers the move."""
-    has_offload = _has_pending_host_offload()
+    offload_all_cpu = _resolve_pending_host_offload()
     if _can_skip_pre_embed_feature_move(data_embedding_func):
-        if has_offload and any(
+        if offload_all_cpu is not None and any(
             isinstance(item.feature, torch.Tensor)
-            and _is_pending_host_offload(item.feature)
+            and _is_tensor_pending_host_offload(
+                item.feature, assume_all_cpu=offload_all_cpu
+            )
             for item in items
         ):
             _synchronize_host_offload()
         return
 
-    if not has_offload:
+    if offload_all_cpu is None:
         for item in items:
             feature = item.feature
             if (
@@ -392,7 +421,9 @@ def _move_items_to_device(
         feature = item.feature
         if not isinstance(feature, torch.Tensor):
             continue
-        pending = _is_pending_host_offload(feature)
+        pending = _is_tensor_pending_host_offload(
+            feature, assume_all_cpu=offload_all_cpu
+        )
         if not pending and feature.device == device:
             continue
         deferred = has_deferred_image_preprocess(item)
