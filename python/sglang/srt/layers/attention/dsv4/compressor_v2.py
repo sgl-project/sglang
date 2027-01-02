@@ -183,6 +183,7 @@ class CompressorBackendMixin:
         forward_batch: ForwardBatch,
         layer_id: int,
         compressor: Compressor,
+        kv_score_input: Optional[torch.Tensor] = None,
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
@@ -197,9 +198,10 @@ class CompressorBackendMixin:
             and not _use_online_compress(128)
             and getattr(self, "online_c128_mtp", None) is None
         )
-        kv_score_input = compressor.compute_kv_score(
-            x, forward_batch, keep_bf16=bf16_kv_score
-        )
+        if kv_score_input is None:
+            kv_score_input = compressor.compute_kv_score(
+                x, forward_batch, keep_bf16=bf16_kv_score
+            )
 
         state_pool = compressor.get_state_pool(self)
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
