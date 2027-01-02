@@ -36,6 +36,11 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.dp_kv_cost_router import (
+    KVCostModel,
+    plan_kv_cost_batch_placement,
+    select_best_fit_rank,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -109,6 +114,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    KV_COST_BEST_FIT = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -120,11 +126,19 @@ class LoadBalanceMethod(Enum):
 
 
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    def __init__(
+        self,
+        num_dp_ranks: int,
+        kv_cost_model: KVCostModel | None = None,
+    ):
         self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
+        self.max_running_requests = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self.kv_cost_model = (
+            kv_cost_model if kv_cost_model is not None else KVCostModel()
+        )
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -136,8 +150,16 @@ class DPBudget:
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            max_running = getattr(load, "max_running_requests", 0) or 0
+            if max_running > 0:
+                self.max_running_requests[load.dp_rank] = max_running
 
-    def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
+    def dispatch(
+        self,
+        method: LoadBalanceMethod,
+        estimated_tokens: int = 0,
+        active_ranks: list[int] | None = None,
+    ):
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
             target_rank = self.total_requests.index(min(self.total_requests))
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
@@ -146,13 +168,50 @@ class DPBudget:
                 range(self.num_dp_ranks),
                 key=lambda i: (self.total_tokens[i], self.total_requests[i]),
             )
+        elif method == LoadBalanceMethod.KV_COST_BEST_FIT:
+            max_reqs = (
+                self.max_running_requests if any(self.max_running_requests) else None
+            )
+            target_rank = select_best_fit_rank(
+                estimated_tokens,
+                self.total_tokens,
+                self.total_requests,
+                active_ranks=active_ranks,
+                cost_model=self.kv_cost_model,
+                max_requests_per_rank=max_reqs,
+            )
         else:
             return None
 
         # Increment the load of that worker by one as a heuristic
         self.total_requests[target_rank] += 1
-        self.total_tokens[target_rank] += estimated_tokens
+        self.total_tokens[target_rank] += max(0, estimated_tokens)
         return target_rank
+
+    def dispatch_batch_kv_cost(
+        self,
+        estimated_tokens_list: list[int],
+        active_ranks: list[int] | None = None,
+    ) -> list[int]:
+        """Plan and account for a batch of requests using largest-first Best-Fit."""
+        if not estimated_tokens_list:
+            return []
+
+        max_reqs = self.max_running_requests if any(self.max_running_requests) else None
+        plan = plan_kv_cost_batch_placement(
+            estimated_tokens_list,
+            self.total_tokens,
+            self.total_requests,
+            active_ranks=active_ranks,
+            cost_model=self.kv_cost_model,
+            max_requests_per_rank=max_reqs,
+        )
+        assigned = [0] * len(estimated_tokens_list)
+        for req_idx, target_rank in plan:
+            assigned[req_idx] = target_rank
+            self.total_requests[target_rank] += 1
+            self.total_tokens[target_rank] += max(0, estimated_tokens_list[req_idx])
+        return assigned
 
 
 class DataParallelController:
@@ -196,11 +255,13 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.KV_COST_BEST_FIT: self.kv_cost_best_fit_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.KV_COST_BEST_FIT,
         )
 
         parallel = get_parallel()
@@ -226,7 +287,13 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self.dp_budget = DPBudget(
+            get_parallel().num_dp_ranks,
+            kv_cost_model=KVCostModel(
+                req_cost_a=envs.SGLANG_DP_KV_ROUTER_REQ_COST_A.get(),
+                kv_cost_b=envs.SGLANG_DP_KV_ROUTER_KV_COST_B.get(),
+            ),
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -441,15 +508,65 @@ class DataParallelController:
             self.refresh_load_budget()
         self._dispatch_batch_items(batch_req)
 
+    @staticmethod
+    def _estimate_req_tokens(req: Req) -> int:
+        # input_embeds requests carry input_ids=None.
+        if req.input_ids is not None:
+            return len(req.input_ids)
+        if req.input_embeds is not None:
+            return len(req.input_embeds)
+        return 0
+
     def _dispatch_batch_items(self, batch_req) -> None:
         # Per item: the batch has no rid to abort, and one unroutable item must not
         # strand the rest.
+        if self.load_balance_method == LoadBalanceMethod.KV_COST_BEST_FIT:
+            self._dispatch_batch_items_kv_cost(batch_req)
+            return
         for req in batch_req:
             try:
                 self.dispatching_with_trace(req, refresh_load_budget=False)
             except DPRoutingUnavailable as exc:
                 logger.warning("[DPC] %s (%s)", exc, type(req).__name__)
                 self._abort_undispatchable(req, str(exc))
+
+    def _dispatch_batch_items_kv_cost(self, batch_req) -> None:
+        """Plan unpinned batch requests jointly (largest KV first, Best-Fit)."""
+        routable = self._routable_workers()
+        unpinned_indices: list[int] = []
+        unpinned_tokens: list[int] = []
+        for idx, req in enumerate(batch_req):
+            if is_health_check_generate_req(req) or req.routed_dp_rank is not None:
+                continue
+            unpinned_indices.append(idx)
+            unpinned_tokens.append(self._estimate_req_tokens(req))
+
+        planned_ranks: dict[int, int] = {}
+        if unpinned_tokens and routable:
+            assigned = self.dp_budget.dispatch_batch_kv_cost(
+                unpinned_tokens, active_ranks=routable
+            )
+            planned_ranks = dict(zip(unpinned_indices, assigned))
+
+        for idx, req in enumerate(batch_req):
+            try:
+                if idx in planned_ranks:
+                    self._dispatch_with_planned_rank(req, planned_ranks[idx])
+                else:
+                    self.dispatching_with_trace(req, refresh_load_budget=False)
+            except DPRoutingUnavailable as exc:
+                logger.warning("[DPC] %s (%s)", exc, type(req).__name__)
+                self._abort_undispatchable(req, str(exc))
+
+    def _dispatch_with_planned_rank(self, req: Req, target_worker: int) -> None:
+        time_stats = DPControllerReqTimeStats.new_from_obj(
+            unwrap_from_pickle(req.time_stats)
+        )
+        time_stats.set_dp_dispatch_time()
+        req.time_stats = wrap_as_pickle(time_stats)
+        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        req.time_stats = time_stats
+        req.time_stats.set_dp_dispatch_finish_time()
 
     def init_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
@@ -983,12 +1100,27 @@ class DataParallelController:
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        # input_embeds requests carry input_ids=None.
-        estimated_tokens = (
-            len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
-        )
+        estimated_tokens = self._estimate_req_tokens(req)
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
+        )
+        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+
+    def kv_cost_best_fit_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+
+        active = self._routable_workers()
+        if not active:
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+
+        estimated_tokens = self._estimate_req_tokens(req)
+        target_worker = self.dp_budget.dispatch(
+            LoadBalanceMethod.KV_COST_BEST_FIT,
+            estimated_tokens=estimated_tokens,
+            active_ranks=active,
         )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
