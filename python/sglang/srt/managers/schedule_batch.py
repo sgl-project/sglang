@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_schedule,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
@@ -923,6 +924,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         has_replace_embeds = False
         input_id_pointer = 0
         input_id_lens = [len(input_id) for input_id in input_ids]
+        all_mis_prefill_only = (
+            self.return_logprob
+            and self.is_prefill_only
+            and get_exec().features.enable_mis
+            and len(self.reqs) > 0
+            and all(
+                req.multi_item_delimiter_indices is not None
+                and req.sampling_params.max_new_tokens == 0
+                and getattr(req, "token_indices_to_pool", None) is None
+                for req in self.reqs
+            )
+        )
         extend_input_logprob_token_ids = []
         multimodal_inputs = []
 
@@ -993,7 +1006,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 req.already_computed = seq_len
             req.is_retracted = False
 
-            if self.return_logprob:
+            if self.return_logprob and not all_mis_prefill_only:
                 # Find input logprob token ids.
                 # First, find a global index within origin_input_ids and slide it by 1
                 # to compute input logprobs. It is because you need the next token
@@ -1035,7 +1048,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     )
                 )
 
-        if self.return_logprob:
+        if self.return_logprob and not all_mis_prefill_only:
             # Pin so the non_blocking H2D copy in ForwardBatch.init_new is stream-ordered
             extend_input_logprob_token_ids = torch.tensor(
                 extend_input_logprob_token_ids,

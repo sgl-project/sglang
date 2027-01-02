@@ -675,6 +675,135 @@ class TestGDNMISOutput(CustomTestCase):
                     )
 
     @torch.inference_mode()
+    def test_readonly_single_chunk_and_peeled_multichunk_match_reference(self):
+        torch.manual_seed(17)
+        cases = (
+            ([18, 64, 1, 32], True, 4, 4, False, torch.bfloat16),
+            ([65, 90, 128, 177], False, 4, 4, False, torch.bfloat16),
+            ([18, 64, 32], True, 4, 4, False, torch.float16),
+            ([65, 90], False, 4, 4, False, torch.float16),
+            ([12, 20], True, 4, 4, False, torch.bfloat16),  # total_tokens < 64 fallback
+            (
+                [18, 64, 32],
+                True,
+                2,
+                4,
+                True,
+                torch.bfloat16,
+            ),  # grouped heads + -1 sentinel
+            (
+                [65, 90],
+                False,
+                2,
+                4,
+                True,
+                torch.bfloat16,
+            ),  # multi-chunk grouped + -1 sentinel
+        )
+        for (
+            lengths,
+            single_chunk_only,
+            k_heads,
+            v_heads,
+            include_invalid,
+            dtype,
+        ) in cases:
+            with self.subTest(
+                lengths=lengths,
+                single_chunk_only=single_chunk_only,
+                k_heads=k_heads,
+                v_heads=v_heads,
+                include_invalid=include_invalid,
+                dtype=dtype,
+            ):
+                total_tokens = sum(lengths)
+                dim = 128
+                q = torch.randn(
+                    1, total_tokens, k_heads, dim, device="cuda", dtype=dtype
+                )
+                k = l2norm_fwd(
+                    torch.randn(
+                        1,
+                        total_tokens,
+                        k_heads,
+                        dim,
+                        device="cuda",
+                        dtype=dtype,
+                    )
+                )
+                v = torch.randn(
+                    1, total_tokens, v_heads, dim, device="cuda", dtype=dtype
+                )
+                g = -torch.rand(
+                    1, total_tokens, v_heads, device="cuda", dtype=torch.float32
+                )
+                beta = torch.sigmoid(
+                    torch.randn(
+                        1, total_tokens, v_heads, device="cuda", dtype=torch.float32
+                    )
+                )
+                state = torch.randn(
+                    2, v_heads, dim, dim, device="cuda", dtype=torch.float32
+                )
+                state_before = state.clone()
+                state_indices = torch.zeros(
+                    len(lengths), device="cuda", dtype=torch.int64
+                )
+                if include_invalid:
+                    state_indices[-1] = -1
+                chunks = gdn_backend._build_gdn_mis_chunk_tables(lengths, q.device)
+                mapping = torch.arange(total_tokens, device="cuda", dtype=torch.int64)
+
+                # Reference: inplace_update=True on per-sequence cloned state slots
+                ref_state = torch.zeros(
+                    len(lengths), v_heads, dim, dim, device="cuda", dtype=torch.float32
+                )
+                for idx_i, slot in enumerate(state_indices.tolist()):
+                    if slot >= 0:
+                        ref_state[idx_i].copy_(state[slot])
+                ref_indices = torch.arange(
+                    len(lengths), device="cuda", dtype=torch.int64
+                )
+                if include_invalid:
+                    ref_indices[-1] = -1
+                expected_out = torch.zeros_like(v)
+                expected, _, _ = chunk_gated_delta_rule(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    initial_state=ref_state,
+                    initial_state_indices=ref_indices,
+                    cu_seqlens=chunks.cu_seqlens,
+                    chunk_indices=chunks.indices,
+                    chunk_offsets=chunks.offsets,
+                    inplace_update=True,
+                    out=expected_out,
+                    output_indices=mapping,
+                )
+
+                actual_out = torch.zeros_like(v)
+                actual, _, _ = chunk_gated_delta_rule(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    initial_state=state,
+                    initial_state_indices=state_indices,
+                    cu_seqlens=chunks.cu_seqlens,
+                    chunk_indices=chunks.indices,
+                    chunk_offsets=chunks.offsets,
+                    inplace_update=False,
+                    out=actual_out,
+                    output_indices=mapping,
+                    single_chunk_only=single_chunk_only,
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                torch.testing.assert_close(state, state_before, rtol=0, atol=0)
+
+    @torch.inference_mode()
     def test_invalid_mapped_output_rejected_before_launch(self):
         q = torch.empty(1, 3, 2, 64, device="cuda", dtype=torch.bfloat16)
         out = torch.empty_like(q)
