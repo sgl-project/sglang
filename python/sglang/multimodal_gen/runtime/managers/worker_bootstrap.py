@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
+# A local SDMA failure can leave healthy peers blocked inside RCCL.
+SDMA_FAILURE_EXIT_CODE = 72
+
 _DIFFUSION_PREFIX = "sglang.multimodal_gen."
 _RUNTIME_NAMESPACES = (
     "sglang.multimodal_gen.runtime",
@@ -179,6 +182,9 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         MiniMaxH3DiTConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
 
     backends = set(server_args.component_attention_backends.values())
     backends.add((server_args.attention_backend or "").lower())
@@ -189,6 +195,18 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
         "fa" in backends and precision not in (None, "bf16")
     ):
         import mindiesd  # noqa: F401
+
+        if "ascend_sparse_attn" in backends and isinstance(
+            server_args.pipeline_config, Magi2BasePipelineConfig
+        ):
+            # Check the plugin and the MAGI-2 options before the MXFP8 load.
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                magi2_mix_sparsity,
+                preflight_mixed_attention,
+            )
+
+            magi2_mix_sparsity(server_args.attention_backend_config)
+            preflight_mixed_attention()
     elif isinstance(
         getattr(server_args.pipeline_config, "dit_config", None),
         MiniMaxH3DiTConfig,
@@ -199,6 +217,15 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
             import mindiesd  # noqa: F401
         except ImportError:
             pass
+
+    elif isinstance(server_args.pipeline_config, Magi2BasePipelineConfig):
+        # Register custom operators before the NPU runtime initializes.
+        try:
+            import mindiesd  # noqa: F401
+        except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Optional MindIE-SD preload failed: %s", exc
+            )
 
 
 def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:

@@ -15,6 +15,8 @@ pub enum TensorData {
     I64(Vec<i64>),
     /// Raw BF16 bits, exposed to numpy as u16 without copying the allocation.
     Bf16(Vec<u16>),
+    /// Raw bytes, e.g. resized uint8 pixels a model normalizes itself.
+    U8(Vec<u8>),
 }
 
 impl TensorData {
@@ -23,6 +25,7 @@ impl TensorData {
             Self::F32(data) => data.len(),
             Self::I64(data) => data.len(),
             Self::Bf16(data) => data.len(),
+            Self::U8(data) => data.len(),
         }
     }
 

@@ -9,8 +9,7 @@ export const config = (() => {
       gpus = 2;
       tp = 2;
       flags.push("--tp-size 2", "--num-gpus 2");
-    } else if (s.hw === "a2") flags.push("--num-gpus 1");
-    else if (s.hw === "arc_b" && s.version === "flux2-dev") {
+    } else if (s.hw === "arc_b" && s.version === "flux2-dev") {
       gpus = 4;
       tp = 4;
       flags.push("--num-gpus 4", "--tp-size 4");
@@ -18,7 +17,7 @@ export const config = (() => {
       gpus = 2;
       tp = 2;
       flags.push("--num-gpus 2", "--tp-size 2");
-    } else flags.push("--ulysses-degree=1", "--ring-degree=1");
+    }
     return { flags, gpus, topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 } };
   };
   const defaults = {

@@ -539,8 +539,9 @@ struct ChainSmem {
   // u0 chunk tile via TMA riding mb_tma (measured: this stage was memory-
   // latency-bound on u0's 16 fp32 LDGs — a 100MB L2-spilling stream)
   __align__(1024) float sU0[2][BT][K];
+  // mb_tma[buf]: chunk TMA into buffer buf (one each, so no waiter falls two phases behind)
   // mb_pre/mb_preC: prefix L/c TMA; mb_cmL/mb_cmC: prefix mma-batch commits
-  uint64_t mb_tma, mb_p1, mb_p2, mb_o, mb_pre, mb_preC, mb_cmL, mb_cmC;
+  uint64_t mb_tma[2], mb_p1, mb_p2, mb_o, mb_pre, mb_preC, mb_cmL, mb_cmC;
   uint32_t s_taddr;
 };
 
@@ -1452,7 +1453,8 @@ __device__ static void chain_body(
   auto& mb_o = S.mb_o;
   auto& s_taddr = S.s_taddr;
   if (tid == 0) {
-    ptx::mbar_init(&mb_tma, 1);
+    ptx::mbar_init(&mb_tma[0], 1);
+    ptx::mbar_init(&mb_tma[1], 1);
     ptx::mbar_init(&mb_p1, 1);  // spine: P1 only
     ptx::mbar_init(&mb_p2, 1);  // spine: P2 only
     ptx::mbar_init(&mb_o, 2);   // o-pipe: P3 + P4
@@ -1589,15 +1591,16 @@ __device__ static void chain_body(
   }
   auto tma_issue = [&](int cc) {
     const int bu2 = (cc - c0) & 1;
-    ptx::mbar_arrive_expect_tx(&mb_tma, 6 * 64 * 64 * 2 + 128 * 64 * 2 + BT * K * 4);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][0][0][0]), &pneg_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][1][0][0]), &pneg_map, 64, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sKdT[bu2][0][0]), &kdt_map, 0, (cc * H + h) * K, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][0][0][0]), &qd_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][1][0][0]), &qd_map, 64, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAh[bu2][0][0]), &aqh_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAl[bu2][0][0]), &aql_map, 0, (cc * H + h) * BT, &mb_tma);
-    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sU0[bu2][0][0]), &u0f_map, 0, (cc * H + h) * BT, &mb_tma);
+    uint64_t* const bar = &mb_tma[bu2];
+    ptx::mbar_arrive_expect_tx(bar, 6 * 64 * 64 * 2 + 128 * 64 * 2 + BT * K * 4);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][0][0][0]), &pneg_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sPneg[bu2][1][0][0]), &pneg_map, 64, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sKdT[bu2][0][0]), &kdt_map, 0, (cc * H + h) * K, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][0][0][0]), &qd_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sQd[bu2][1][0][0]), &qd_map, 64, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAh[bu2][0][0]), &aqh_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sAl[bu2][0][0]), &aql_map, 0, (cc * H + h) * BT, bar);
+    ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sU0[bu2][0][0]), &u0f_map, 0, (cc * H + h) * BT, bar);
   };
   if (tid == 0 && (!VL || per_seg > 0)) tma_issue(c0);
   // running gC chunk pointer (chunks are H*K apart — same addresses,
@@ -1666,9 +1669,10 @@ __device__ static void chain_body(
     // below need the cross-proxy visibility this mbarrier's completion
     // gives its waiters (non-issuer threads previously just idled into
     // the mb_p1 wait from here, so no overlap is lost)
-    ptx::mbar_wait_parity(&mb_tma, (c - c0) & 1);
+    ptx::mbar_wait_parity(&mb_tma[buf_idx], ((c - c0) >> 1) & 1);
     if (tid == 0 || tid == 32) {  // dual issuers, disjoint D regions
-      // phase closed: arm the next chunk into the other buffer
+      // arm the next chunk into the other buffer and its own mbarrier: other
+      // warps may not have run their wait on this one yet
       if (tid == 0 && c + 1 < c0 + per_seg) tma_issue(c + 1);
       ptx::tcgen05_fence_after_thread_sync();
       const uint32_t idesc1 = ptx::mma_inst_desc_dense<ptx::MmaDenseKind::F16>(
