@@ -539,13 +539,6 @@ class LayerwiseOffloadableModuleMixin:
             tuple(policy for _, policy in previous),
         )
 
-    def restore_layerwise_residency_layout(
-        self,
-        resident_layers: Sequence[int],
-        residency_policies: Sequence[str],
-    ) -> None:
-        self.set_layerwise_residency_layout(resident_layers, residency_policies)
-
     def layerwise_pinned_layers(self) -> tuple[tuple[int, ...], ...]:
         return tuple(
             manager.pinned_layer_indices()
@@ -601,11 +594,6 @@ class LayerwiseOffloadableModuleMixin:
                 self._apply_layerwise_pinned_layers(tuple(map(set, previous)))
                 raise
             return previous
-
-    def restore_layerwise_pinned_layers(
-        self, pinned_layers: Sequence[Sequence[int]]
-    ) -> None:
-        self.set_layerwise_pinned_layers(pinned_layers)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True

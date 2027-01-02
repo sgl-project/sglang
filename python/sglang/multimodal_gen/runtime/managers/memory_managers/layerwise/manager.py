@@ -3,6 +3,7 @@
 
 import bisect
 import gc
+import os
 import re
 import time
 from collections.abc import Iterable, Iterator
@@ -232,6 +233,7 @@ class LayerwiseOffloadManager:
 
     # dtype streamed layers are cast to on load; None runs the host-store dtype
     _use_dtype: torch.dtype | None = None
+    _courier_retired: bool = False
 
     def __init__(
         self,
@@ -368,7 +370,13 @@ class LayerwiseOffloadManager:
         # others are a file mapping, which may be read-only, or a caller's
         # tensor, and are replaced rather than written
         self._owned_mapped_weights: Dict[int, Set[str]] = {}
+        # layer_idx -> names in _mapped_cpu_weights still backed by a file mapping
+        self._file_backed_mapped_weights: Dict[int, Set[str]] = {}
+        # layer_idx -> names in _mapped_cpu_weights replaced by a CPU tensor
+        # whose file backing is resolved lazily against /proc/self/maps at query time
+        self._pending_refit_cpu_weights: Dict[int, Set[str]] = {}
         self._mapped_bytes = 0
+        self._file_backed_mapped_bytes = 0
         # mps keeps the original CPU tensor for each layer instead of building a
         # second flattened host copy
         self._mps_cpu_weights: Dict[int, Dict[str, torch.Tensor]] = {}
@@ -380,6 +388,7 @@ class LayerwiseOffloadManager:
         self._gpu_layers: Set[int] = set()
         # mapped layers handed to the courier and not yet collected
         self._mapped_courier: Optional[mapped_weights.MappedLayerCourier] = None
+        self._courier_retired = False
         self._mapped_store_dirty = False
         self._courier_inflight: Set[int] = set()
         # layer_idx -> torch.get_device_module().Event for fine-grained sync, to make sure the weight is resident in pre-hook
@@ -772,6 +781,7 @@ class LayerwiseOffloadManager:
             self._strided_cpu_weights[layer_idx] = {}
             self._mapped_cpu_weights[layer_idx] = {}
             self._owned_mapped_weights[layer_idx] = set()
+            self._file_backed_mapped_weights[layer_idx] = set()
             self._weight_metadata[layer_idx] = {}
 
             hosting = layer_hosting.get(layer_idx, "pinned")
@@ -801,6 +811,7 @@ class LayerwiseOffloadManager:
                         self._mapped_cpu_weights[layer_idx][name] = (
                             local_weight.detach().view_as(local_weight)
                         )
+                        self._file_backed_mapped_weights[layer_idx].add(name)
                         self._weight_metadata[layer_idx][name] = {
                             "dtype": local_weight.dtype,
                             "shape": tuple(local_weight.shape),
@@ -808,6 +819,9 @@ class LayerwiseOffloadManager:
                             "mapped": True,
                         }
                         self._mapped_bytes += local_weight.untyped_storage().nbytes()
+                        self._file_backed_mapped_bytes += (
+                            local_weight.numel() * local_weight.element_size()
+                        )
                         weight.data = self._get_shared_empty_tensor_for_target(
                             weight, local_weight.dtype
                         )
@@ -1380,6 +1394,7 @@ class LayerwiseOffloadManager:
                     non_blocking
                     and not envs.SGLANG_DIFFUSION_DISABLE_MAPPED_WILLNEED
                     and not courier.direct_read
+                    and self._file_backed_mapped_weights.get(layer_idx)
                 ):
                     # Schedule the disk read for this layer's pages now, in
                     # one bulk request, so it overlaps the previous layer's
@@ -1501,18 +1516,36 @@ class LayerwiseOffloadManager:
         self._courier_inflight.clear()
         self._mapped_store_dirty = False
 
+    def _should_direct_read_mapped(self) -> bool:
+        """Whether a newly constructed mapped courier should enable O_DIRECT."""
+        self.resolve_pending_file_backed()
+        file_backed_bytes = self._file_backed_mapped_bytes
+        if not file_backed_bytes:
+            return False
+        return (
+            (host_copies_are_redundant() or page_cache_cannot_hold(file_backed_bytes))
+            and not envs.SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ
+            # the size floor guards components re-streamed many times
+            # per request; one armed once (every layer resident) has
+            # no such pass to protect
+            and (
+                file_backed_bytes >= mapped_weights.MAPPED_DIRECT_READ_MIN_BYTES
+                or not self._streamed_order
+            )
+        )
+
     def _ensure_mapped_courier(self) -> Optional[mapped_weights.MappedLayerCourier]:
         """The courier, built on first use; None where it cannot help."""
         if self._mapped_courier is not None:
             return self._mapped_courier
         if envs.SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER:
             return None
-        if getattr(self, "_courier_retired", False):
+        if self._courier_retired:
             # a courier that failed stays retired: its layers keep the synchronous copy
             return None
         if self.copy_stream is None or self._synchronous_mps:
             return None
-        if not self._mapped_bytes:
+        if not any(self._mapped_cpu_weights.values()):
             return None
         try:
             self._mapped_courier = mapped_weights.MappedLayerCourier(
@@ -1529,21 +1562,7 @@ class LayerwiseOffloadManager:
                 # drive every pass anyway, through 4 KiB faults at the mercy
                 # of readahead; O_DIRECT into the slots reads at the drive's
                 # sequential rate (9.4 vs ~1.1 GiB/s on a GB10 NVMe).
-                direct_read=(
-                    (
-                        host_copies_are_redundant()
-                        or page_cache_cannot_hold(self._mapped_bytes)
-                    )
-                    and not envs.SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ
-                    # the size floor guards components re-streamed many times
-                    # per request; one armed once (every layer resident) has
-                    # no such pass to protect
-                    and (
-                        self._mapped_bytes
-                        >= mapped_weights.MAPPED_DIRECT_READ_MIN_BYTES
-                        or not self._streamed_order
-                    )
-                ),
+                direct_read=self._should_direct_read_mapped(),
                 direct_read_always=host_copies_are_redundant(),
                 cold_source=self._mapped_source_is_cold,
                 populate_source=self._mapped_source_may_be_cold,
@@ -1714,7 +1733,7 @@ class LayerwiseOffloadManager:
             # in _gpu_layers. Reset all host-backed bindings on this cold path.
             self._gpu_layers.update(self._weight_metadata)
             self.release_all()
-            if courier is not None and getattr(self, "_courier_retired", False):
+            if courier is not None and self._courier_retired:
                 self._reset_mapped_courier()
         finally:
             self.register_forward_hooks()
@@ -1769,10 +1788,13 @@ class LayerwiseOffloadManager:
         self._strided_cpu_weights.clear()
         self._mapped_cpu_weights.clear()
         self._owned_mapped_weights.clear()
+        self._file_backed_mapped_weights.clear()
+        self._pending_refit_cpu_weights.clear()
         self._mps_cpu_weights.clear()
         self._weight_metadata.clear()
         self._prefetch_events.clear()
         self._mapped_bytes = 0
+        self._file_backed_mapped_bytes = 0
         self._configured = False
 
     @torch.compiler.disable
@@ -1829,6 +1851,38 @@ class LayerwiseOffloadManager:
         if src.device.type == "cuda" and not src.is_contiguous():
             src = src.contiguous()
         dest.copy_(src)
+
+    def _discard_pending_refit_cpu_weight(self, layer_idx: int, name: str) -> None:
+        pending = self._pending_refit_cpu_weights.get(layer_idx)
+        if pending is None:
+            return
+        pending.discard(name)
+        if not pending:
+            del self._pending_refit_cpu_weights[layer_idx]
+
+    def has_pending_file_backed_refits(self) -> bool:
+        """Whether refitted CPU weights still await file-backing resolution."""
+        return bool(self._pending_refit_cpu_weights)
+
+    def resolve_pending_file_backed(self, regions: MappedRegions | None = None) -> None:
+        """Classify pending CPU refits against a fresh process mapping snapshot."""
+        if not self._pending_refit_cpu_weights:
+            return
+        snapshot = MappedRegions() if regions is None else regions
+        for layer_idx, names in self._pending_refit_cpu_weights.items():
+            weights = self._mapped_cpu_weights.get(layer_idx)
+            if not weights:
+                continue
+            file_backed = self._file_backed_mapped_weights.setdefault(layer_idx, set())
+            for name in names:
+                tensor = weights.get(name)
+                if tensor is not None and snapshot.holds(tensor):
+                    if name not in file_backed:
+                        file_backed.add(name)
+                        self._file_backed_mapped_bytes += (
+                            tensor.numel() * tensor.element_size()
+                        )
+        self._pending_refit_cpu_weights.clear()
 
     @torch.compiler.disable
     def update_cpu_weights(
@@ -1918,21 +1972,41 @@ class LayerwiseOffloadManager:
             if meta.get("mapped", False):
                 existing = self._mapped_cpu_weights[layer_idx].get(name)
                 owned = self._owned_mapped_weights.setdefault(layer_idx, set())
+                file_backed = self._file_backed_mapped_weights.setdefault(
+                    layer_idx, set()
+                )
+                was_file_backed = name in file_backed
                 if name in owned and src.data_ptr() == existing.data_ptr():
                     # the caller wrote this manager's own buffer in place
                     host_weight = existing
+                    file_backed.discard(name)
+                    self._discard_pending_refit_cpu_weight(layer_idx, name)
                 elif src.device.type == "cpu":
-                    # kept as it is, as at load: a new checkpoint stays mapped
+                    # kept as it is, as at load: a new checkpoint stays mapped,
+                    # and its file backing is resolved lazily at query time
                     host_weight = src
                     owned.discard(name)
+                    file_backed.discard(name)
+                    self._pending_refit_cpu_weights.setdefault(layer_idx, set()).add(
+                        name
+                    )
                 elif name in owned:
                     host_weight = existing
                     self._issue_host_copy(host_weight, src)
+                    file_backed.discard(name)
+                    self._discard_pending_refit_cpu_weight(layer_idx, name)
                 else:
                     host_weight = torch.empty(meta["shape"], dtype=dtype)
                     self._issue_host_copy(host_weight, src)
                     owned.add(name)
+                    file_backed.discard(name)
+                    self._discard_pending_refit_cpu_weight(layer_idx, name)
                 self._mapped_cpu_weights[layer_idx][name] = host_weight
+                if was_file_backed:
+                    nbytes = host_weight.numel() * host_weight.element_size()
+                    self._file_backed_mapped_bytes = max(
+                        0, self._file_backed_mapped_bytes - nbytes
+                    )
                 self._mapped_store_dirty = True
                 self._courier_inflight.discard(layer_idx)
                 courier = self._mapped_courier
@@ -1994,6 +2068,60 @@ class LayerwiseOffloadManager:
                 tensor.untyped_storage().nbytes() for tensor in tensors.values()
             )
         return totals
+
+    def mapped_layer_bytes(self) -> dict[int, int]:
+        """Per-layer bytes still backed by a checkpoint file mapping."""
+        self.resolve_pending_file_backed()
+        result: dict[int, int] = {}
+        for layer_idx, weights in self._mapped_cpu_weights.items():
+            file_backed = self._file_backed_mapped_weights.get(layer_idx)
+            if not weights or not file_backed:
+                continue
+            nbytes = sum(
+                tensor.numel() * tensor.element_size()
+                for name, tensor in weights.items()
+                if name in file_backed
+            )
+            if nbytes > 0:
+                result[layer_idx] = nbytes
+        return result
+
+    def mapped_layers_use_direct_read(self) -> bool:
+        """Whether mapped layers currently bypass the OS page cache via O_DIRECT."""
+        if not self.enabled:
+            return False
+        self.resolve_pending_file_backed()
+        if not self._file_backed_mapped_bytes:
+            return False
+        courier = self._mapped_courier
+        if courier is not None and not self._mapped_store_dirty:
+            return bool(
+                not courier._broken
+                and courier.direct_read
+                and courier._direct_read_always
+            )
+        if (
+            self._courier_retired
+            or envs.SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER
+            or self.copy_stream is None
+            or self._synchronous_mps
+            or not hasattr(os, "O_DIRECT")
+            or not host_copies_are_redundant()
+        ):
+            return False
+        return self._should_direct_read_mapped()
+
+    def cache_backed_mapped_layer_bytes(self) -> dict[int, int]:
+        """Per-layer file-backed mapped bytes served through the OS page cache."""
+        if self.mapped_layers_use_direct_read():
+            return {}
+        return self.mapped_layer_bytes()
+
+    def direct_read_mapped_layer_bytes(self) -> dict[int, int]:
+        """Per-layer file-backed mapped bytes read directly via O_DIRECT."""
+        if not self.mapped_layers_use_direct_read():
+            return {}
+        return self.mapped_layer_bytes()
 
     def pinned_host_weight_bytes(self) -> int:
         layer_bytes = self.layer_host_store_bytes()

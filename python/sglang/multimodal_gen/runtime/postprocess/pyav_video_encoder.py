@@ -26,6 +26,7 @@ from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
     X264_PRESET,
     x264_auto_thread_count,
+    x264_output_size,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
@@ -500,11 +501,7 @@ def save_video_pyav(
 
     arrays, frame_shape = _validate_frames(frames)
     height, width = frame_shape[:2]
-    macro_block_size = 16
-    output_width = (width + macro_block_size - 1) // macro_block_size * macro_block_size
-    output_height = (
-        (height + macro_block_size - 1) // macro_block_size * macro_block_size
-    )
+    output_width, output_height = x264_output_size(width, height)
 
     audio_arr, selected_sr = _prepare_audio(audio, audio_sample_rate)
     frame_bytes = arrays[0].nbytes

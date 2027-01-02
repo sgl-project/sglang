@@ -105,7 +105,7 @@ def _silu_rounding_table(input: torch.Tensor) -> torch.Tensor | None:
 
 
 SUPPORTED_ACTIVATIONS = {"silu", "gelu", "gelu_tanh"}
-SUPPORTED_UNARY_ACTIVATIONS = {"relu2"}
+SUPPORTED_UNARY_ACTIVATIONS = {"relu2", "gelu_tanh", "quick_gelu"}
 
 
 @register_custom_op(mutates_args=["out"])
@@ -251,9 +251,8 @@ def run_activation(
 def _run_unary_activation_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor, fast_math: bool = True
 ) -> None:
-    last = input.shape[-1]
     module = activation_module(input.dtype, fast_math=fast_math)
-    module.run_unary_activation(input.view(-1, last), out.view(-1, last), op_name)
+    module.run_unary_activation(input.view(-1), out.view(-1), op_name)
 
 
 def run_unary_activation(
@@ -265,14 +264,22 @@ def run_unary_activation(
 ) -> torch.Tensor:
     """Apply a standalone (non-gated) element-wise activation: ``out = act(input)``.
 
-    Unlike :func:`run_activation`, there is no gate/up split — ``input`` and
-    ``out`` share the same shape.
+    Unlike :func:`run_activation`, there is no gate/up split; ``input`` and
+    ``out`` must be contiguous and share the same shape. In-place aliasing
+    (``out=input``) is supported in eager mode only, as ``torch.compile``
+    rejects aliased mutated custom-op inputs during functionalization.
     """
     assert op_name in SUPPORTED_UNARY_ACTIVATIONS, (
         f"Unsupported unary activation: {op_name}"
     )
+    assert input.is_contiguous(), "input must be contiguous"
     if out is None:
         out = torch.empty_like(input)
+    else:
+        assert out.shape == input.shape, (
+            f"Output shape {out.shape} does not match input shape {input.shape}"
+        )
+        assert out.is_contiguous(), "out must be contiguous"
     _run_unary_activation_inplace(op_name, input, out, fast_math)
     return out
 
@@ -285,6 +292,30 @@ def relu2(
 ) -> torch.Tensor:
     """Squared ReLU; disable fast math to preserve BF16 subnormal results."""
     return run_unary_activation("relu2", input, out, fast_math=fast_math)
+
+
+def new_gelu(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    fast_math: Optional[bool] = None,
+) -> torch.Tensor:
+    """Tanh-approximated GELU; disable fast math on FP32 to avoid 1 + tanh cancellation."""
+    if fast_math is None:
+        fast_math = input.dtype != torch.float32
+    return run_unary_activation("gelu_tanh", input, out, fast_math=fast_math)
+
+
+def quick_gelu(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    fast_math: Optional[bool] = None,
+) -> torch.Tensor:
+    """QuickGELU; disable fast math on FP32 to match ATen exp/div rounding."""
+    if fast_math is None:
+        fast_math = input.dtype != torch.float32
+    return run_unary_activation("quick_gelu", input, out, fast_math=fast_math)
 
 
 def silu_and_mul(
