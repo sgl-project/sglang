@@ -15,6 +15,9 @@ ROUTE_MAX_IDS = 4096
 # Larger id counts sort with the CUDA kernel (route.cuh); the Triton bitonic sort
 # is faster below.
 ROUTE_CUDA_MIN_IDS = 512
+# CUDA warp-per-row route_topk8 beats Triton _route_topk from these row counts.
+ROUTE_TOPK_CUDA_MIN_ROWS_SINGLE = 512
+ROUTE_TOPK_CUDA_MIN_ROWS_MULTI = 256
 
 
 @triton.jit
@@ -119,15 +122,64 @@ def _logsigmoid_renorm8(logits, slots):
     return libdevice.exp(log_probs - (max_log_probs + libdevice.log(total)))
 
 
-def route_topk(partials, bias, topk, route_scale=None, global_scale=None):
+def route_topk(
+    partials,
+    bias,
+    topk,
+    route_scale=None,
+    global_scale=None,
+    *,
+    return_logits: bool = True,
+):
     """Sum the router's split-K partials in group order, then sigmoid, bias, and
     stable top-k. With route_scale (top-8 only), also return the
     renorm_topk_logits_scaled weights."""
     groups, m, n = partials.shape
-    logits = torch.empty((m, n), device=partials.device, dtype=torch.float32)
-    ids = torch.empty((m, topk), device=partials.device, dtype=torch.int32)
     fuse_renorm = route_scale is not None
     assert not fuse_renorm or topk == 8
+    use_cuda = (
+        not _is_hip
+        and fuse_renorm
+        and m
+        >= (
+            ROUTE_TOPK_CUDA_MIN_ROWS_SINGLE
+            if groups == 1
+            else ROUTE_TOPK_CUDA_MIN_ROWS_MULTI
+        )
+        and 8 <= n <= 512
+        and partials.dtype == torch.float32
+        and partials.is_contiguous()
+        and (bias is None or (bias.dtype == torch.float32 and bias.is_contiguous()))
+        and global_scale is not None
+        and global_scale.dtype == torch.float32
+    )
+    if use_cuda:
+        ids = torch.empty((m, topk), device=partials.device, dtype=torch.int32)
+        weights = torch.empty((m, topk), device=partials.device, dtype=torch.float32)
+        write_logits = return_logits and groups > 1
+        logits = (
+            partials[0]
+            if (return_logits and groups == 1)
+            else (
+                torch.empty((m, n), device=partials.device, dtype=torch.float32)
+                if write_logits
+                else None
+            )
+        )
+        _route_module().route_topk8(
+            partials,
+            bias if bias is not None else global_scale,
+            logits if write_logits else global_scale,
+            ids,
+            weights,
+            global_scale,
+            float(route_scale),
+            bias is not None,
+            write_logits,
+        )
+        return logits, ids, weights
+    logits = torch.empty((m, n), device=partials.device, dtype=torch.float32)
+    ids = torch.empty((m, topk), device=partials.device, dtype=torch.int32)
     weights = (
         torch.empty((m, topk), device=partials.device, dtype=torch.float32)
         if fuse_renorm
@@ -267,7 +319,10 @@ def _route_module():
     return load_jit(
         "inkling2_route",
         cuda_files=["inkling2/route.cuh"],
-        cuda_wrappers=[("route_metadata", "inkling2_route::route_metadata")],
+        cuda_wrappers=[
+            ("route_metadata", "inkling2_route::route_metadata"),
+            ("route_topk8", "inkling2_route::route_topk8"),
+        ],
     )
 
 

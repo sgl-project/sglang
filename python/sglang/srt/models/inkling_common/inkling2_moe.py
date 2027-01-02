@@ -26,8 +26,10 @@ from sglang.kernels.ops.communication.inkling2_comm import (
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import (
+    can_use_sm100_direct_k_groups,
     linear,
     linear_k_group_partials,
+    linear_k_groups_sm100,
     uses_k_groups,
 )
 from sglang.kernels.ops.gemm.inkling2_moe_gemm_lowm_sm120 import (
@@ -138,14 +140,22 @@ class Inkling2Gate(nn.Module):
     def partials(self, x):
         """FP32 router split-K partials, [groups, tokens, experts]."""
         if uses_k_groups(x, self.weight):
-            return linear_k_group_partials(x.contiguous(), self.weight)
+            x_c = x.contiguous()
+            if can_use_sm100_direct_k_groups(x_c, self.weight):
+                return linear_k_groups_sm100(x_c, self.weight)[None]
+            return linear_k_group_partials(x_c, self.weight)
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
     def forward(self, x):
         partials = self.partials(x)
         if self.topk == 8:
             _, ids, weights = route_topk(
-                partials, self.bias, self.topk, self.route_scale, self._one
+                partials,
+                self.bias,
+                self.topk,
+                self.route_scale,
+                self._one,
+                return_logits=False,
             )
             return weights, ids
         logits, ids = route_topk(partials, self.bias, self.topk)

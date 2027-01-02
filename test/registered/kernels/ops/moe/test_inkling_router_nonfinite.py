@@ -19,21 +19,22 @@ def _neg_nan():
     return torch.tensor(0xFFC00000 - (1 << 32), dtype=torch.int32).view(torch.float32)
 
 
+@pytest.mark.parametrize("rows", [4, 260])
 @pytest.mark.parametrize("bad", ["neg_nan_row", "inf_minus_inf"])
-def test_route_topk_ids_stay_in_range(bad):
+def test_route_topk_ids_stay_in_range(rows, bad):
     from sglang.kernels.ops.moe.inkling2_route import route_topk
 
     torch.manual_seed(0)
     one = torch.ones((), device="cuda")
     bias = torch.randn(384, device="cuda") * 0.1
-    partials = torch.randn(2, 4, 384, device="cuda")
+    partials = torch.randn(2, rows, 384, device="cuda")
     if bad == "neg_nan_row":
         partials[0, 2] = _neg_nan().item()
     else:
         partials[0, 2], partials[1, 2] = float("inf"), -float("inf")
     _, ids, _ = route_topk(partials, bias, 8, 8.0, one)
     assert ((ids >= 0) & (ids < 384)).all(), ids[2].tolist()
-    finite = [0, 1, 3]
+    finite = [0, 1, 3, rows - 1]
     ref = (torch.sigmoid(partials.sum(0)[finite]) + bias).topk(8, dim=-1).indices
     assert torch.equal(ids[finite].long().sort(-1).values, ref.sort(-1).values)
 
