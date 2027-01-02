@@ -15,6 +15,7 @@ from dataclasses import replace
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.expert_pool import ExpertPool, layout_key
 from sglang.srt.hardware_backend.npu.moe.expert_store import NpuPostLoad
+from sglang.srt.hardware_backend.npu.moe import paged_prefetch as _paged_prefetch  # noqa: F401
 from sglang.srt.layers.moe.paged_experts.formats import (
     ExpertFormat,
     UnquantizedFormat,

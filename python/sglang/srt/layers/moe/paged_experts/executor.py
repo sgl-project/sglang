@@ -53,6 +53,8 @@ class EagerExecutor:
         self.device_residency = device_residency
         # Fused host copy: the MoE kernel reads the device residency's count.
         self.fused_host_copy = False
+        # Optional backend-neutral prefetch hook (e.g., Ascend eager prefetch).
+        self.prefetch_backend = None
 
     def run(self, layer, dispatch_output):
         r = self.device_residency
@@ -88,7 +90,14 @@ class EagerExecutor:
         counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=ids.device)
         counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
         r = self.device_residency
-        routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
+        prefetch = self.prefetch_backend
+        prefetch_candidates = None
+        if prefetch is not None and r is None:
+            routed, prefetch_candidates = prefetch.prepare_step(
+                layer, dispatch_output.hidden_states, counts, self.num_experts
+            )
+        else:
+            routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
         distinct = [e for e in range(self.num_experts) if routed[e]]
         with self.store.host_planned():
             waves = plan_waves(
@@ -96,7 +105,16 @@ class EagerExecutor:
                 distinct=distinct,
                 in_host_rows=self.store.in_host_rows(),
             )
-            merged = self._run_waves(layer, dispatch_output, waves, routed, topk_ids)
+            merged = self._run_waves(
+                layer,
+                dispatch_output,
+                waves,
+                routed,
+                topk_ids,
+                prefetch_candidates=prefetch_candidates,
+            )
+        if prefetch is not None:
+            prefetch.finish_step(layer)
         return StandardCombineInput(
             hidden_states=self.contract.finish(
                 merged=merged,
@@ -106,24 +124,46 @@ class EagerExecutor:
             )
         )
 
-    def _run_waves(self, layer, dispatch_output, waves, routed, topk_ids):
+    def _run_waves(
+        self,
+        layer,
+        dispatch_output,
+        waves,
+        routed,
+        topk_ids,
+        prefetch_candidates=None,
+    ):
         """The step's merged entries, or for a runner that combines, its output: one wave's
         as the runner returns it, several waves' added in FP32."""
         merged = None
+        prefetch = self.prefetch_backend
+        phys_waves = (
+            prefetch.promote_waves(layer, waves) if prefetch is not None else None
+        )
         # Every wave's slot map in one upload that does not wait for the GPU. Index E stays
         # -1 for all padding entries.
         to_slot = torch.full((len(waves), self.num_experts + 1), -1, dtype=torch.int32)
         for w, wave in enumerate(waves):
-            to_slot[w, wave.experts] = torch.tensor(wave.slots, dtype=torch.int32)
+            wave_slots = phys_waves[w] if phys_waves is not None else wave.slots
+            to_slot[w, wave.experts] = torch.tensor(wave_slots, dtype=torch.int32)
         if is_pin_memory_available(topk_ids.device):
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
-            self.store.page_in(layer=layer, loads=wave.loads)
+            if prefetch is not None:
+                prefetch.page_in_wave(layer, wave, self.store)
+                if w == len(waves) - 1:
+                    prefetch.launch_next(
+                        layer, dispatch_output.hidden_states, prefetch_candidates
+                    )
+            else:
+                self.store.page_in(layer=layer, loads=wave.loads)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
                 merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
+                if prefetch is not None:
+                    prefetch.after_wave_compute(layer, wave)
                 break
             out = self.contract.run_wave(
                 base_method=self.base_method,
@@ -133,6 +173,8 @@ class EagerExecutor:
                 merged=None if self.contract.combines else merged,
                 num_entries=sum(routed[e] for e in wave.experts),
             )
+            if prefetch is not None:
+                prefetch.after_wave_compute(layer, wave)
             if not self.contract.combines or merged is None:
                 merged = out
             else:
