@@ -40,7 +40,12 @@ class TestPhi3LongRoPE(CustomTestCase):
         self.rotary_dim = 16
         self.orig_max_pos = 8
         self.max_pos = 32
-        self.rope = Phi3LongRoPEScaledRotaryEmbedding(
+        self.short_factor = [1.0] * (self.rotary_dim // 2)
+        self.long_factor = [4.0] * (self.rotary_dim // 2)
+
+    def _run_and_compare(self, positions: torch.Tensor, expect_long: bool):
+        seq_len = positions.numel()
+        rope = Phi3LongRoPEScaledRotaryEmbedding(
             head_size=self.head_size,
             rotary_dim=self.rotary_dim,
             max_position_embeddings=self.max_pos,
@@ -48,19 +53,18 @@ class TestPhi3LongRoPE(CustomTestCase):
             base=10000,
             is_neox_style=True,
             dtype=torch.float32,
-            short_factor=[1.0] * (self.rotary_dim // 2),
-            long_factor=[4.0] * (self.rotary_dim // 2),
+            short_factor=self.short_factor,
+            long_factor=self.long_factor,
+            # The shortest context length that can hold these positions.
+            context_length=max(int(positions.max()) + 1, self.orig_max_pos),
         )
-
-    def _run_and_compare(self, positions: torch.Tensor, expect_long: bool):
-        seq_len = positions.numel()
         q = torch.randn(seq_len, 2 * self.head_size, device=positions.device)
         k = torch.randn(seq_len, 2 * self.head_size, device=positions.device)
-        got_q, got_k = self.rope(positions, q.clone(), k.clone())
-        cache = (
-            self.rope.long_cos_sin_cache
-            if expect_long
-            else self.rope.short_cos_sin_cache
+        got_q, got_k = rope(positions, q.clone(), k.clone())
+        cache = rope._compute_cos_sin_cache(
+            self.max_pos,
+            self.long_factor if expect_long else self.short_factor,
+            rope.long_mscale if expect_long else rope.short_mscale,
         )
         want_q, want_k = _apply_cache(
             cache, positions, q, k, self.head_size, self.rotary_dim
@@ -76,7 +80,7 @@ class TestPhi3LongRoPE(CustomTestCase):
 
     def test_long_boundary_at_k_uses_long_table(self):
         # Sequence length == original_max_position_embeddings + 1 includes position k,
-        # which exceeds short_cos_sin_cache (0..k-1) and must select long_cos_sin_cache.
+        # which the short factors do not cover.
         self._run_and_compare(
             torch.arange(self.orig_max_pos + 1, dtype=torch.long), expect_long=True
         )
