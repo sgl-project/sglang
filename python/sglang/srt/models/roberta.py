@@ -13,7 +13,8 @@ from sglang.srt.layers.sparse_pooler import SparsePooler
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.bert import BertEncoder
+from sglang.srt.models.bert import BertEncoder, get_sentence_transformer_pooling_type
+from sglang.srt.runtime_context import get_model
 
 RobertaConfig = None
 
@@ -228,7 +229,12 @@ class XLMRobertaModel(nn.Module):
             self._special_tokens = [t for t in self._special_tokens if t is not None]
         else:
             self._is_sparse = False
-            self.pooler = Pooler(pooling_type=PoolingType.CLS, normalize=True)
+            self.pooler = Pooler(
+                pooling_type=get_sentence_transformer_pooling_type(
+                    get_model().model_path, get_model().revision
+                ),
+                normalize=True,
+            )
 
     def forward(
         self,

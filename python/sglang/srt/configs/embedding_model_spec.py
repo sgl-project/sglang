@@ -135,7 +135,11 @@ class EmbeddingModelSpec:
 
 
 _EMBEDDING_ARCHITECTURES = {
-    "BertModel": ("bert", EmbeddingExecution.ENCODER_ONLY, PoolingStrategy.CLS),
+    "BertModel": (
+        "bert",
+        EmbeddingExecution.ENCODER_ONLY,
+        PoolingStrategy.MODEL_DEFINED,
+    ),
     "CLIPModel": ("clip", EmbeddingExecution.MULTIMODAL, PoolingStrategy.LAST),
     "Contriever": (
         "contriever",
@@ -155,7 +159,7 @@ _EMBEDDING_ARCHITECTURES = {
     "XLMRobertaModel": (
         "xlm_roberta",
         EmbeddingExecution.ENCODER_ONLY,
-        PoolingStrategy.CLS,
+        PoolingStrategy.MODEL_DEFINED,
     ),
 }
 
@@ -283,6 +287,9 @@ def _native_embedding_spec(
         auto_enable_embedding=True,
         bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        # Pooling requires the full bidirectional input, including any shared prefix.
+        safe_disable_radix_cache=family in ("bert", "xlm_roberta"),
+        safe_disable_chunked_prefill=family in ("bert", "xlm_roberta"),
     )
 
 
@@ -327,6 +334,12 @@ def resolved_embedding_plan(
 
     return {
         **spec.as_dict(),
+        "normalize": spec.normalize
+        and not (
+            spec.family in ("bert", "xlm_roberta")
+            and getattr(model_config, "model_impl", "auto") in ("auto", "sglang")
+            and getattr(config, "disable_normalize_embedding", False)
+        ),
         "enabled": bool(getattr(config, "is_embedding", False)),
         "supports_dimensions": bool(getattr(model_config, "is_matryoshka", False)),
         "matryoshka_dimensions": list(

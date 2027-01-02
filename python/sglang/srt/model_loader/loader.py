@@ -1110,14 +1110,26 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
-        primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
-
-        secondary_weights = cast(
-            Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
-        )
-        for source in secondary_weights:
+        for source in self._get_model_sources(model_config, model):
             yield from self._get_weights_iterator(source)
+
+    @staticmethod
+    def _get_model_sources(model_config, model, *, include_secondary=True):
+        yield DefaultModelLoader.Source.init_new(model_config, model)
+        if include_secondary:
+            yield from cast(
+                Iterable[DefaultModelLoader.Source],
+                getattr(model, "secondary_weights", ()),
+            )
+        for subfolder, prefix in getattr(model, "weight_subfolders", ()):
+            yield DefaultModelLoader.Source(
+                model_or_path=model_config.model_path,
+                revision=model_config.revision,
+                prefix=prefix,
+                fall_back_to_pt=False,
+                allow_patterns_overrides=[f"{subfolder}/model.safetensors"],
+                safetensors_index_file=None,
+            )
 
     def resolve_model_weights(
         self,
@@ -1125,16 +1137,8 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Tuple[ResolvedSource, ...]:
         """Resolve all checkpoint files before background startup prefetching."""
-        sources = [DefaultModelLoader.Source.init_new(model_config, model)]
-        sources.extend(
-            cast(
-                Iterable[DefaultModelLoader.Source],
-                getattr(model, "secondary_weights", ()),
-            )
-        )
-
         resolved_sources = []
-        for source in sources:
+        for source in self._get_model_sources(model_config, model):
             hf_folder, weight_files, use_safetensors = self._prepare_weights(
                 source.model_or_path,
                 source.revision,
@@ -4775,14 +4779,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
-        sources = [self.Source.init_new(model_config, model)]
-        sources.extend(
-            cast(
-                Iterable[RunaiModelStreamerLoader.Source],
-                getattr(model, "secondary_weights", ()),
-            )
-        )
-        for source in sources:
+        for source in DefaultModelLoader._get_model_sources(model_config, model):
             if (
                 hasattr(model_config, "model_weights")
                 and source.model_or_path == model_config.model_path

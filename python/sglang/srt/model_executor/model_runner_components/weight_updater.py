@@ -4,6 +4,7 @@ import contextlib
 import contextvars
 import functools
 import gc
+import itertools
 import logging
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -281,9 +282,12 @@ class WeightUpdater:
             return False, message
 
         def get_weight_iter(active_loader):
-            weights = active_loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(self.model_config, self.get_model())
+            sources = DefaultModelLoader._get_model_sources(
+                self.model_config, self.get_model(), include_secondary=False
             )
+            # Resolve every source before mutating the live weights.
+            iterators = [active_loader._get_weights_iterator(s) for s in sources]
+            weights = itertools.chain.from_iterable(iterators)
             if weight_name_filter is None:
                 return weights
             return ((name, w) for name, w in weights if weight_name_filter(name))
