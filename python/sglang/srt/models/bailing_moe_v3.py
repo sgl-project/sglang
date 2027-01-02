@@ -674,17 +674,6 @@ class BailingMLP(nn.Module):
         self.tp_rank, self.tp_size = get_group_rank_size(self.gate_up_proj.tp_group)
         tp_size = self.tp_size
 
-        if self.padded_intermediate_size > self.intermediate_size:
-            self.padded_size_per_partition = self.padded_intermediate_size // tp_size
-            self.effective_size_per_partition = self.intermediate_size // tp_size
-            self.pad_size_per_partition = (
-                self.padded_size_per_partition - self.effective_size_per_partition
-            )
-        else:
-            self.padded_size_per_partition = None
-            self.effective_size_per_partition = None
-            self.pad_size_per_partition = None
-
         down_quant_method = self.down_proj.quant_method
         local_intermediate_size = self.intermediate_size // tp_size
         if allow_fp8_blockwise_tail and self.down_proj.orig_dtype != torch.bfloat16:
@@ -887,29 +876,15 @@ class BailingMLP(nn.Module):
     ):
         x, _ = self.gate_up_proj(x)
 
-        if self.padded_size_per_partition is not None:
-            gate_padded = x[..., : self.padded_size_per_partition]
-            up_padded = x[..., self.padded_size_per_partition :]
-
-            gate_effective = gate_padded[..., : self.effective_size_per_partition]
-            up_effective = up_padded[..., : self.effective_size_per_partition]
-
-            if self.swiglu_limit is not None:
-                x = F.silu(gate_effective).clamp(
-                    max=self.swiglu_limit
-                ) * up_effective.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-            else:
-                x = F.silu(gate_effective) * up_effective
-
-            x = F.pad(x, (0, self.pad_size_per_partition))
+        # Zero-padded weight rows/columns from padded_intermediate_size remain zero
+        # through SwiGLU (silu(0) * 0 == 0) since gate_up_proj and down_proj have bias=False.
+        if self.swiglu_limit is not None:
+            d = x.shape[-1] // 2
+            gate = F.silu(x[..., :d]).clamp(max=self.swiglu_limit)
+            up = x[..., d:].clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            x = gate * up
         else:
-            if self.swiglu_limit is not None:
-                d = x.shape[-1] // 2
-                gate = F.silu(x[..., :d]).clamp(max=self.swiglu_limit)
-                up = x[..., d:].clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-                x = gate * up
-            else:
-                x = self.act_fn(x)
+            x = self.act_fn(x)
 
         if self.use_prequantized_fp8_tail:
             if x.numel() == 0:
