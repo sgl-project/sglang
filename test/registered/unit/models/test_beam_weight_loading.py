@@ -15,6 +15,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.configs.beam import BeamConfig  # noqa: E402
+from sglang.srt.model_loader.weight_layout import experts  # noqa: E402
 from sglang.srt.models.beam import BeamForCausalLM  # noqa: E402
 from sglang.test.weight_layout_utils import (  # noqa: E402
     WeightLayoutTestCase,
@@ -170,8 +171,18 @@ class TestBeamWeightLoading(WeightLayoutTestCase):
 
     def test_a_mix_of_both_formats_has_no_layout(self):
         """As packed weights with the scales of each expert. ``load_weights`` takes it."""
-        names = {*_checkpoint(packed=True), EXPERTS + "0.down_proj.weight_scale"}
-        self.assertIsNone(BeamForCausalLM.weight_layout(None, names))
+        for expert in (0, 1):
+            names = {
+                *_checkpoint(packed=True),
+                EXPERTS + f"{expert}.down_proj.weight_scale",
+            }
+            self.assertIsNone(BeamForCausalLM.weight_layout(None, names))
+        # Callable on an instance too (@staticmethod).
+        self.assertIsNotNone(
+            object.__new__(BeamForCausalLM).weight_layout(
+                None, set(_checkpoint(packed=True))
+            )
+        )
 
     def test_refuses_packed_experts_of_another_shape(self):
         gate_up, down = EXPERTS + "gate_up_proj", EXPERTS + "down_proj"
@@ -192,6 +203,17 @@ class TestBeamWeightLoading(WeightLayoutTestCase):
                     self.assert_refused(
                         BeamForCausalLM, self._config(), weights, reason
                     )
+        # Uncovered local slots must be refused for packed experts just as for separate ones.
+        with (
+            one_rank(size=1),
+            patch.object(experts, "_num_routed_experts", return_value=2),
+        ):
+            weights = _checkpoint(packed=True)
+            weights[gate_up] = weights[gate_up][:2].contiguous()
+            weights[down] = weights[down][:2].contiguous()
+            self.assert_refused(
+                BeamForCausalLM, self._config(), weights, "2 slots get no w1"
+            )
 
 
 if __name__ == "__main__":

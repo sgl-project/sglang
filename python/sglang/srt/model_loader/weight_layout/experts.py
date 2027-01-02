@@ -116,11 +116,7 @@ class Experts(_ExpertSource):
             experts += shared
         # The slots of the parameter that take each expert, as FusedMoE counts them. An
         # expert of another rank has none here, and no slot may stay without an expert.
-        slots = [
-            set(moe._weight_loader_expert_ids(tensor, i)) for i in range(len(experts))
-        ]
-        if empty := tensor.shape[0] - len(set().union(*slots)):
-            raise Mismatch(f"{empty} slots get no {projection}")
+        slots = _check_expert_slots(moe, tensor, len(experts), projection)
 
         leaf = join(self.projections[projection], plain_name(field, rules))
         fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
@@ -179,6 +175,10 @@ class PackedExperts(_ExpertSource):
             )
         if field != "weight":
             raise Mismatch(f"packed experts have no {field}")
+        fused = getattr(moe, "weight_loader_fused", None)
+        if fused is not None and getattr(tensor, "weight_loader", None) == fused:
+            raise Mismatch("packed experts do not support weight_loader_fused")
+        _check_expert_slots(moe, tensor, _num_routed_experts(moe), projection)
         w13, w2 = self.names
 
         def store(experts):
@@ -195,6 +195,17 @@ class PackedExperts(_ExpertSource):
             convert=partial(_unpack, projection, moe),
             via="PackedExperts",
         )
+
+
+def _check_expert_slots(
+    moe: nn.Module, tensor: nn.Parameter, num_experts: int, projection: str
+) -> list[set[int]]:
+    """The local slots filled by each expert. Refuses any slot left without an expert."""
+    slots = [set(moe._weight_loader_expert_ids(tensor, i)) for i in range(num_experts)]
+    filled = set().union(*slots) if slots else set()
+    if empty := tensor.shape[0] - len(filled):
+        raise Mismatch(f"{empty} slots get no {projection}")
+    return slots
 
 
 def _num_routed_experts(moe: nn.Module) -> int:

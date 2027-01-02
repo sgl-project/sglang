@@ -15,6 +15,7 @@
 import atexit
 import logging
 import math
+import re
 from collections.abc import Set
 from functools import partial
 from typing import Iterable, Optional, Tuple
@@ -1362,10 +1363,11 @@ _PACKED_LAYOUT = _beam_weight_layout(
 
 
 class BeamForCausalLM(nn.Module):
+    @staticmethod
     def weight_layout(config: BeamConfig, names: Set[str]) -> Optional[ModelLayout]:
         packed_names = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
         packed = any(name.endswith(packed_names) for name in names)
-        separate = any(".mlp.experts.0." in name for name in names)
+        separate = any(re.search(r"\.mlp\.experts\.\d+\.", name) for name in names)
         if packed and separate:
             # No layout is for a mix, such as packed weights with a scale per expert.
             return None
