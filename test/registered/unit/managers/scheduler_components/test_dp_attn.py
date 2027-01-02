@@ -112,6 +112,7 @@ class TestDPBalanceStats(CustomTestCase):
         wait_seconds=None,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
+        tbo_split_num_tokens: Optional[int] = None,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -129,8 +130,13 @@ class TestDPBalanceStats(CustomTestCase):
         )
         gathered_mode = forward_mode or ForwardMode.IDLE
         tbo_preparer = Mock()
+        tbo_preparer.local_tbo_split_num_tokens = 0
         tbo_preparer.prepare_all_gather.return_value = (True, gathered_mode.value)
         tbo_preparer.compute_output.return_value = (None, gathered_mode)
+        if tbo_split_num_tokens is not None:
+            tbo_preparer.local_tbo_split_num_tokens = tbo_split_num_tokens
+            tbo_preparer.compute_output.return_value = (1, gathered_mode)
+            tbo_preparer.compute_split_num_tokens.side_effect = torch.Tensor.tolist
 
         def fake_all_gather_single(output, local, group, **_):
             peer = local.clone()
@@ -204,6 +210,13 @@ class TestDPBalanceStats(CustomTestCase):
                 sync_wait_carry=sync_wait_carry,
                 extension_word=extension_word,
             )
+
+    def test_tbo_split_rows_reach_the_batch(self):
+        """The rows are read back from the column they were gathered in."""
+        batch = self._prepare_dp2_batch(
+            ForwardMode.DECODE, local_tokens=4, peer_tokens=8, tbo_split_num_tokens=3
+        )
+        self.assertEqual(batch.global_tbo_split_num_tokens, [3, 3])
 
     def test_extension_word_carries_every_rank_word(self):
         """The gather hands an extension each rank's word and token count, its
@@ -588,6 +601,7 @@ class TestDPStepCounter(CustomTestCase):
     ):
         """One rank's gather against a peer row built from its own row."""
         tbo_preparer = Mock()
+        tbo_preparer.local_tbo_split_num_tokens = 0
         tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.DECODE.value)
         tbo_preparer.compute_output.return_value = (None, ForwardMode.DECODE)
 
