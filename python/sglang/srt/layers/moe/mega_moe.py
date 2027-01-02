@@ -656,9 +656,34 @@ def _run_mega_routed(
                 forward_batch,
             )
 
-    topk_ids, topk_weights, routed_scaling_factor = _select_mega_moe_routes(
-        moe, hidden_states, forward_batch, input_ids_global, num_tokens, routing
-    )
+    inputs_staged = False
+    if (
+        routing is None
+        and num_tokens > 0
+        and envs.SGLANG_OPT_MEGAMOE_NVFP4_ROUTE_STAGE.get()
+        and not moe.is_hash
+        and getattr(moe.gate, "e_score_correction_bias_vl", None) is None
+        and _is_fused_nvfp4_route_stage_eligible(moe)
+    ):
+        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+        if _fused_route_stage_nvfp4(moe, hidden_states, router_logits, buf):
+            inputs_staged = True
+            topk_ids = None
+            topk_weights = None
+            routed_scaling_factor = 1.0
+        else:
+            topk_output = moe.topk(hidden_states, router_logits)
+            topk_ids = topk_output.topk_ids
+            topk_weights = topk_output.topk_weights
+            routed_scaling_factor = (
+                1.0
+                if moe.routed_scaling_factor_fused_in_topk
+                else float(moe.routed_scaling_factor)
+            )
+    else:
+        topk_ids, topk_weights, routed_scaling_factor = _select_mega_moe_routes(
+            moe, hidden_states, forward_batch, input_ids_global, num_tokens, routing
+        )
 
     return run_mega_routed_experts(
         moe.experts,
@@ -679,7 +704,184 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        inputs_staged=inputs_staged,
     )
+
+
+_DEVICE_SM_COUNTS: dict[int, int] = {}
+_NVFP4_ROUTE_STAGE_LOGGED = False
+
+
+def _device_sm_count(device: torch.device) -> int:
+    idx = 0 if device.index is None else int(device.index)
+    count = _DEVICE_SM_COUNTS.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _DEVICE_SM_COUNTS[idx] = count
+    return count
+
+
+def _is_fused_nvfp4_route_stage_eligible(moe: DeepseekV2MoE) -> bool:
+    """Immutable layer eligibility for 3-in-1 NVFP4 route_and_stage_nvfp4.
+
+    Mutable runtime state (``torch_native``, ``is_torch_compile``, waterfill,
+    ``correction_bias``, etc.) is evaluated per call in
+    ``_fused_route_stage_nvfp4`` so transitions never hit a stale cache entry.
+    """
+    cache = moe.__dict__
+    if "_fused_nvfp4_route_stage_ok" in cache:
+        return cache["_fused_nvfp4_route_stage_ok"]
+    topk = moe.topk
+    config = getattr(topk, "topk_config", None)
+    eligible = (
+        config is not None
+        and not _is_hip
+        and _device_sm // 10 == 10
+        and not moe.is_hash
+        and moe.num_fused_shared_experts == 0
+        and moe.mega_shared_l1_weights is None
+        and moe.routed_scaling_factor_fused_in_topk
+        and _mega_moe_mma_type(moe.experts) == "nvfp4xnvfp4"
+        and (
+            not config.use_grouped_topk
+            or (
+                config.num_expert_group == 1
+                and (config.topk_group is None or config.topk_group == 1)
+            )
+        )
+        and config.scoring_func == "sigmoid"
+        and config.num_shared_topk_slots == 0
+        and config.custom_routing_function is None
+    )
+    cache["_fused_nvfp4_route_stage_ok"] = eligible
+    return eligible
+
+
+def _fused_route_stage_nvfp4(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    buf,
+) -> bool:
+    """Route, mask, and NVFP4-stage straight into ``buf`` in one launch.
+
+    Returns False without writing to ``buf`` unless the staged bytes match
+    ``moe.topk`` + ``deep_gemm.mega_moe_pre_dispatch(mma_type='nvfp4xnvfp4')``
+    and the full launch grid (token + tail-pad CTAs) fits in a single wave
+    (``launch_blocks <= num_sms``).
+
+    Forwards ``TopKConfig.aot_gate_numerics`` when present; upstream models
+    without that field default to ``route_warp`` numerics (``False``).
+    """
+    global _NVFP4_ROUTE_STAGE_LOGGED
+    if not envs.SGLANG_OPT_MEGAMOE_NVFP4_ROUTE_STAGE.get():
+        return False
+    if not _is_fused_nvfp4_route_stage_eligible(moe):
+        return False
+    if hidden_states.ndim != 2 or router_logits.ndim != 2:
+        return False
+    topk = moe.topk
+    config = topk.topk_config
+    if (
+        config.torch_native
+        or getattr(config, "fused_gate_packed_ids", False)
+        or getattr(config, "_sigmoid_pad_mask_eligible", False)
+        or topk.enable_waterfill
+        or topk.waterfill_balancer is not None
+        or topk.is_torch_compile
+    ):
+        return False
+    aot_numerics = bool(getattr(config, "aot_gate_numerics", False))
+    if aot_numerics and not (config.use_grouped_topk and config.num_expert_group == 1):
+        return False
+    # Grouped non-AOT top_k==1 can route through FlashInfer fused_topk_deepseek.
+    if not aot_numerics and config.use_grouped_topk and config.top_k == 1:
+        return False
+    from sglang.kernels.fused_op import get_fused_op_backend
+    from sglang.kernels.ops.moe import megamoe_route_stage
+    from sglang.srt.layers.moe.topk import (
+        _resolve_dp_real_rows,
+        routing_simulation_enabled,
+    )
+    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    num_tokens = hidden_states.shape[0]
+    buf_rows = buf.topk_idx.shape[0]
+    if num_tokens <= 0 or num_tokens > buf_rows:
+        return False
+    if megamoe_route_stage.launch_blocks(
+        num_tokens, buf_rows, config.top_k, hidden_states.shape[1]
+    ) > _device_sm_count(hidden_states.device):
+        return False
+    if get_fused_op_backend() is not None or _resolve_dp_real_rows() is not None:
+        return False
+    # Read correction_bias dynamically so weight remapping across aliased layers
+    # is always reflected.
+    bias = config.correction_bias
+    if (
+        bias is None
+        or bias.dtype != torch.float32
+        or bias.ndim != 1
+        or bias.shape[0] != router_logits.shape[1]
+        or router_logits.device != hidden_states.device
+        or bias.device != hidden_states.device
+    ):
+        return False
+    if (
+        routing_simulation_enabled()
+        or (
+            config.allow_routed_experts_capture
+            and get_global_experts_capturer() is not None
+        )
+        or get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
+        return False
+    num_token_non_padded, dispatch_info = topk.routing_inputs()
+    if dispatch_info is not None:
+        return False
+    if num_token_non_padded is not None and (
+        num_token_non_padded.dtype != torch.int32
+        or num_token_non_padded.numel() != 1
+        or num_token_non_padded.device != hidden_states.device
+    ):
+        return False
+    if not megamoe_route_stage.covered(
+        router_logits,
+        bias,
+        hidden_states,
+        config.top_k,
+        aot_gate_numerics=aot_numerics,
+    ):
+        return False
+    megamoe_route_stage.route_and_stage_nvfp4(
+        router_logits,
+        bias,
+        hidden_states,
+        buf,
+        config.top_k,
+        renormalize=config.renormalize,
+        routed_scaling_factor=(
+            1.0
+            if config.routed_scaling_factor is None
+            else config.routed_scaling_factor
+        ),
+        apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
+        num_token_non_padded=num_token_non_padded,
+        aot_gate_numerics=aot_numerics,
+    )
+    if not _NVFP4_ROUTE_STAGE_LOGGED:
+        _NVFP4_ROUTE_STAGE_LOGGED = True
+        logger.info(
+            "MegaMoE NVFP4 fused route_and_stage active "
+            "(first: E=%d, K=%d, H=%d, T=%d, aot=%s)",
+            router_logits.shape[1],
+            config.top_k,
+            hidden_states.shape[1],
+            num_tokens,
+            aot_numerics,
+        )
+    return True
 
 
 def _select_mega_moe_routes(
