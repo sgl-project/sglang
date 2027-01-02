@@ -246,12 +246,14 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
     const float block_max_b = device::warp::reduce_max<4, 32>(fmaxf(b_low, b_high));
     const float next_a = fmaxf(max_a, block_max_a);
     const float next_b = fmaxf(max_b, block_max_b);
-    const float alpha_a = exp2_approx(__fsub_rn(max_a, next_a));
-    const float alpha_b = exp2_approx(__fsub_rn(max_b, next_b));
-    const float p_a_low = exp2_approx(__fsub_rn(a_low, next_a));
-    const float p_b_low = exp2_approx(__fsub_rn(b_low, next_b));
-    const float p_a_high = exp2_approx(__fsub_rn(a_high, next_a));
-    const float p_b_high = exp2_approx(__fsub_rn(b_high, next_b));
+    const float safe_next_a = next_a > -INFINITY ? next_a : 0.f;
+    const float safe_next_b = next_b > -INFINITY ? next_b : 0.f;
+    const float alpha_a = exp2_approx(__fsub_rn(max_a, safe_next_a));
+    const float alpha_b = exp2_approx(__fsub_rn(max_b, safe_next_b));
+    const float p_a_low = exp2_approx(__fsub_rn(a_low, safe_next_a));
+    const float p_b_low = exp2_approx(__fsub_rn(b_low, safe_next_b));
+    const float p_a_high = exp2_approx(__fsub_rn(a_high, safe_next_a));
+    const float p_b_high = exp2_approx(__fsub_rn(b_high, safe_next_b));
     max_a = next_a;
     max_b = next_b;
 
@@ -303,12 +305,16 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
     }
   }
 
+  const float safe_norm_a = norm_a > 0.f ? norm_a : 1.f;
+  const float safe_norm_b = norm_b > 0.f ? norm_b : 1.f;
   __nv_bfloat16* const out_a = p.out + (query * kQueryHeads + group * kGroup + 2 * pair) * kDim;
   __nv_bfloat16* const out_b = out_a + kDim;
 #pragma unroll
   for (int tile = 0; tile < kDim / 16; ++tile) {
-    const uint32_t low = pack_bf16(div_full(accumulator[tile][1], norm_b), div_full(accumulator[tile][0], norm_a));
-    const uint32_t high = pack_bf16(div_full(accumulator[tile][3], norm_b), div_full(accumulator[tile][2], norm_a));
+    const uint32_t low =
+        pack_bf16(div_full(accumulator[tile][1], safe_norm_b), div_full(accumulator[tile][0], safe_norm_a));
+    const uint32_t high =
+        pack_bf16(div_full(accumulator[tile][3], safe_norm_b), div_full(accumulator[tile][2], safe_norm_a));
     out_a[16 * tile + quad] = __ushort_as_bfloat16(static_cast<uint16_t>(low));
     out_b[16 * tile + quad] = __ushort_as_bfloat16(static_cast<uint16_t>(low >> 16));
     out_a[16 * tile + quad + 8] = __ushort_as_bfloat16(static_cast<uint16_t>(high));
