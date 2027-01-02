@@ -569,11 +569,13 @@ class InvokeFormatDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
+        # Anchor the unterminated-block alternatives at the end of the text.
+        # "$" also matches just before a final newline, which would drop it.
         self.tool_call_function_regex = re.compile(
-            r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
+            r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)\Z", re.DOTALL
         )
         self.tool_call_parameter_regex = re.compile(
-            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)$", re.DOTALL
+            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*)\Z", re.DOTALL
         )
 
     @abstractmethod
@@ -597,7 +599,9 @@ class InvokeFormatDetector(BaseFormatDetector):
                     continue
                 pidx = ptxt.index('">')
                 pname = ptxt[:pidx].strip()
-                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
+                # The value is what sits between the tags: both formats write
+                # string parameters raw, so newlines at either end belong to it.
+                pval = ptxt[pidx + 2 :]
                 params[pname] = self._parse_parameter(fname, pname, pval, tools)
             raw = {"name": fname, "arguments": params}
             try:

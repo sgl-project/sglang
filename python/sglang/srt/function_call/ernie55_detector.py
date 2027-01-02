@@ -314,8 +314,8 @@ class Ernie5_5Detector(InvokeFormatDetector):
         if self._param_raw:
             self._param_raw += self._buf
         else:
-            # The non-streaming parse strips leading newlines from the value.
-            self._param_raw = self._buf.lstrip("\n")
+            # The value starts right after the tag, newlines included.
+            self._param_raw = self._buf
         self._buf = ""
         raw = self._param_raw
         ends = [(i, t) for t in self._value_ends if (i := raw.find(t, start)) != -1]
@@ -326,7 +326,7 @@ class Ernie5_5Detector(InvokeFormatDetector):
         end, tag = min(ends)
         # Only </parameter> belongs to the value; the others close more.
         self._buf = raw[end + len(tag) :] if tag == _PARAM_END else raw[end:]
-        value = raw[:end].rstrip("\n")
+        value = raw[:end]
         if self._param_sent is None:
             converted = self._parse_parameter(
                 self._invoke_name, self._param, value, tools
@@ -352,7 +352,7 @@ class Ernie5_5Detector(InvokeFormatDetector):
         lt = raw.rfind("<", max(0, end - self._max_end_prefix))
         if lt != -1 and any(t.startswith(raw[lt:]) for t in self._value_ends):
             end = lt
-        # Hold trailing newlines too: the non-streaming parse strips them.
+        # Hold trailing newlines; _advance_param sends them with the last fragment.
         while end > 0 and raw[end - 1] == "\n":
             end -= 1
         sent = self._param_sent
