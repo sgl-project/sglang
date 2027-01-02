@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -36,8 +37,10 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.mqa import precompile_qsa_mqa_prefill_relative
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
+    precompile_sparse_gqa_paged_prefill,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_fp4_kv_gather_paged_triton,
@@ -351,6 +354,22 @@ def _gather_cp_kv(
     k_full = k_full.reshape(-1, k.shape[1], k.shape[2]).contiguous()
     v_full = v_full.reshape(-1, v.shape[1], v.shape[2]).contiguous()
     return k_full, v_full
+
+
+@lru_cache(maxsize=1)
+def _resolve_gfx950_sparse_attention():
+    """The gfx950 Gluon QSA sparse attention launcher, or None when disabled or unsupported."""
+    if not envs.SGLANG_ROCM_GFX950_QSA_ATTN.get() or torch.version.hip is None:
+        return None
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        return None
+    from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
+        launch_gluon_qsa_sparse_attention_gfx950,
+    )
+
+    return launch_gluon_qsa_sparse_attention_gfx950
 
 
 class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
@@ -1917,6 +1936,33 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._finish_output(output, q.dtype, output_gate)
 
+    def precompile_prefill_kernels(self, attn, indexer, q_dtype) -> None:
+        """Compile the variants that start-up batches miss: they reach only some
+        key-split levels of the scorer and, without a prefix, no paged prefill."""
+        precompile_qsa_mqa_prefill_relative(
+            indexer.index_n_heads,
+            indexer.index_head_dim,
+            self.token_to_kv_pool.qsa_compressed_dtype,
+            self.device,
+        )
+        if self._fp4_kv(attn.layer_id) is None:
+            kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)
+            # The offsets' type is a compile key: int64 from a cumsum, int32 from
+            # prefill CP.
+            offsets_dtypes = [torch.int64]
+            if get_parallel().attn_cp_size > 1:
+                offsets_dtypes.append(torch.int32)
+            for offsets_dtype in offsets_dtypes:
+                precompile_sparse_gqa_paged_prefill(
+                    kv.key(),
+                    kv.value(),
+                    attn.tp_q_head_num,
+                    attn.head_dim,
+                    indexer.token_topk + indexer.compress_ratio - 1,
+                    q_dtype,
+                    offsets_dtype,
+                )
+
     def _forward_extend(
         self,
         q: torch.Tensor,
@@ -2807,6 +2853,29 @@ class QwenSparseAttnBackend(AttentionBackend):
                 batch_invariant=is_batch_invariant_mode_enabled(),
             )
             return output.reshape(q.shape[0], -1)
+        gfx950_attention = _resolve_gfx950_sparse_attention()
+        if (
+            gfx950_attention is not None
+            and kv_scales is None
+            and k_buffer.dim() == 3
+            and k_buffer.dtype == torch.float8_e4m3fn
+            and q.dtype == torch.bfloat16
+        ):
+            logger.info_once("QSA sparse decode runs on the gfx950 Gluon kernel")
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
+            output = gfx950_attention(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                topk_indices,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                metadata.sequence_lengths,
+                scale=layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
@@ -2846,6 +2915,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             else forward_batch.req_pool_indices
         )
         if is_hip():
+            if k_buffer.dim() != 3:
+                raise NotImplementedError(
+                    "QSA sparse decode on ROCm needs the token-major KV layout, got "
+                    f"a {k_buffer.dim()}-D cache."
+                )
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,

@@ -36,6 +36,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -162,6 +163,7 @@ def _configure_hip_dsa_topk_v2(hf_config: Any) -> None:
 
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
+    from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
     from sglang.srt.configs.model_config import (
         NONCAUSAL_FULL_ATTENTION,
         _hf_arch,
@@ -288,13 +290,14 @@ def handle_model_specific_adjustments(server_args: Any):
             chunked_prefill_size=-1,
         )
 
-    if nemotron_decision:
+    if nemotron_decision or ling_sparse_config_of(model_config) is not None:
         # Decision requests finish in prefill and never enter decode.
+        phase = Phase.DECODE if nemotron_decision else Phase.PREFILL
         declare_resolution(
             server_args,
             "_handle_model_specific_adjustments",
             cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                cfg.cuda_graph_config, phase, backend=Backend.DISABLED
             ),
         )
 
@@ -344,9 +347,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_glm5_next_spec_backend_defaults(server_args)
 
-    if model_arch in [
-        "DeepseekV4ForCausalLM",
-    ]:
+    if model_arch in DSV4_TARGET_ARCHS:
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             apply_deepseek_v4_defaults,
         )
@@ -558,9 +559,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
             run_post_process_pass(server_args, _deepseek_spec_moe_resolution)
 
-    elif model_arch in [
-        "DeepseekV4ForCausalLM",
-    ]:
+    elif model_arch in DSV4_TARGET_ARCHS:
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             validate_deepseek_v4_cp,
             validate_deepseek_v41_features,

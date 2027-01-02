@@ -19,10 +19,11 @@ import blake3
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
-from sglang.srt.multimodal.cache.digest import dataclass_items
+from sglang.srt.multimodal.cache.digest import dataclass_items, media_identity
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -140,15 +141,16 @@ def parse_content_hash(value: Optional[str]) -> Optional[str]:
     return CONTENT_HASH_PREFIX + digest.lower()
 
 
-def _digest_bytes(payload: bytes) -> str:
+def _digest_bytes(payload: bytes | bytearray | memoryview) -> str:
     return CONTENT_HASH_PREFIX + hashlib.sha256(payload).hexdigest()
 
 
-def _hash_parts(*parts: bytes) -> str:
+def _hash_parts(*parts: bytes | bytearray | memoryview) -> str:
     hasher = hashlib.sha256()
     for part in parts:
-        hasher.update(len(part).to_bytes(8, "big"))
-        hasher.update(part)
+        view = memoryview(part)
+        hasher.update(view.nbytes.to_bytes(8, "big"))
+        hasher.update(view)
     return CONTENT_HASH_PREFIX + hasher.hexdigest()
 
 
@@ -162,12 +164,29 @@ class MediaSnapshot:
     source: str
 
 
-def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
+def _pil_exif_orientation(image: Image.Image) -> int:
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except Exception:
+        return 1
+    return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
+
+
+def _snapshot_pil(
+    image: Image.Image, *, apply_exif_orientation: bool = True
+) -> MediaSnapshot:
     try:
         snapshot = image.copy()
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    orientation = _pil_exif_orientation(image) if apply_exif_orientation else 1
+    # keep snapshot's live getexif() and serialized info["exif"] aligned with
+    # in-memory orientation edits (including resets back to 1)
+    if apply_exif_orientation and _pil_exif_orientation(snapshot) != orientation:
+        snapshot_exif = snapshot.getexif()
+        snapshot_exif[ExifTags.Base.Orientation] = orientation
+        snapshot.info["exif"] = snapshot_exif.tobytes()
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -189,6 +208,7 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         palette_mode,
         palette,
         transparency_payload,
+        f"exif:{orientation}".encode(),
         payload,
     )
     return MediaSnapshot(snapshot, digest, len(payload), "pil")
@@ -196,26 +216,26 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
 
 def _snapshot_tensor(tensor: torch.Tensor) -> MediaSnapshot:
     snapshot = tensor.detach().to("cpu").contiguous().clone()
-    payload = snapshot.view(torch.uint8).numpy().tobytes()
+    payload = memoryview(snapshot.reshape(-1).view(torch.uint8).numpy()).cast("B")
     digest = _hash_parts(
         b"torch",
         str(snapshot.dtype).encode(),
         json.dumps(list(snapshot.shape)).encode(),
         payload,
     )
-    return MediaSnapshot(snapshot, digest, len(payload), "tensor")
+    return MediaSnapshot(snapshot, digest, payload.nbytes, "tensor")
 
 
 def _snapshot_ndarray(array: np.ndarray) -> MediaSnapshot:
     snapshot = np.ascontiguousarray(array).copy()
-    payload = snapshot.view(np.uint8).tobytes()
+    payload = memoryview(snapshot.reshape(-1)).cast("B")
     digest = _hash_parts(
         b"numpy",
         snapshot.dtype.str.encode(),
         json.dumps(list(snapshot.shape)).encode(),
         payload,
     )
-    return MediaSnapshot(snapshot, digest, len(payload), "ndarray")
+    return MediaSnapshot(snapshot, digest, payload.nbytes, "ndarray")
 
 
 def read_media_bytes(media: str | bytes) -> bytes:
@@ -320,41 +340,63 @@ def fast_uncached_media_identity(
     return None
 
 
-def snapshot_media(media: Any) -> MediaSnapshot:
+def snapshot_media(
+    media: Any,
+    *,
+    modality: Modality = Modality.IMAGE,
+    apply_exif_orientation: bool = True,
+) -> MediaSnapshot:
     """Snapshot media and hash exactly what will be handed to the decoder.
 
     Paths and URLs are deliberately not identities. They are resolved to bytes
     on every untrusted lookup, so changing their contents produces a cache miss.
     """
-    from sglang.srt.multimodal.media_io import ImageData
+    from sglang.srt.multimodal.media_io import (
+        CLIENT_MEDIA_EXCEPTIONS,
+        ImageData,
+        VideoData,
+        get_video_bytes,
+        shorten_media_source,
+    )
 
-    if isinstance(media, ImageData):
+    is_video = modality == Modality.VIDEO
+    wrapper_cls, media_key = (VideoData, "video") if is_video else (ImageData, "image")
+    if isinstance(media, wrapper_cls):
         media = media.url
     elif isinstance(media, Mapping) and "format" not in media:
-        if "url" in media:
-            media = media["url"]
-        elif "image" in media:
-            media = media["image"]
+        media = media.get("url", media.get(media_key, media))
 
     if isinstance(media, (str, bytes)):
-        from sglang.srt.multimodal.media_io import (
-            CLIENT_MEDIA_EXCEPTIONS,
-            shorten_media_source,
-        )
-
         try:
-            payload = read_media_bytes(media)
+            payload = get_video_bytes(media) if is_video else read_media_bytes(media)
         except CLIENT_MEDIA_EXCEPTIONS as e:
             raise ValueError(
                 f"Could not load media {shorten_media_source(str(media))}: {e}"
             ) from e
         return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
-    if isinstance(media, Image.Image):
-        return _snapshot_pil(media)
     if isinstance(media, torch.Tensor):
         return _snapshot_tensor(media)
     if isinstance(media, np.ndarray):
         return _snapshot_ndarray(media)
+    if is_video and isinstance(media, (list, tuple)):
+        if not media:
+            raise ValueError("Video frame sequence must not be empty")
+        frame_snaps = [
+            snapshot_media(frame, apply_exif_orientation=apply_exif_orientation)
+            for frame in media
+        ]
+        digest = _hash_parts(
+            b"video-frames",
+            *(snap.content_digest.encode() for snap in frame_snaps),
+        )
+        return MediaSnapshot(
+            [snap.data for snap in frame_snaps],
+            digest,
+            sum(snap.size_bytes for snap in frame_snaps),
+            "frames",
+        )
+    if not is_video and isinstance(media, Image.Image):
+        return _snapshot_pil(media, apply_exif_orientation=apply_exif_orientation)
     raise TypeError(f"Unsupported media identity input: {type(media).__name__}")
 
 
@@ -437,7 +479,7 @@ def _canonicalize(value: Any) -> Any:
         return {"type": "torch_dtype", "value": str(value)}
     if isinstance(value, torch.Tensor):
         snapshot = value.detach().to("cpu").contiguous()
-        payload = snapshot.view(torch.uint8).numpy().tobytes()
+        payload = memoryview(snapshot.reshape(-1).view(torch.uint8).numpy()).cast("B")
         return {
             "type": "torch_tensor",
             "dtype": str(snapshot.dtype),
@@ -457,7 +499,7 @@ def _canonicalize(value: Any) -> Any:
             "type": "numpy_array",
             "dtype": snapshot.dtype.str,
             "shape": list(snapshot.shape),
-            "digest": _digest_bytes(snapshot.view(np.uint8).tobytes()),
+            "digest": _digest_bytes(memoryview(snapshot.reshape(-1)).cast("B")),
         }
     if isinstance(value, Mapping):
         items = [
@@ -506,6 +548,49 @@ def build_artifact_key(
         "preprocess_kwargs": preprocess_kwargs or {},
     }
     return _digest_bytes(_canonical_json(payload))
+
+
+def derive_artifact_feature_identity(
+    artifact_key: str,
+    *,
+    modality: str,
+    metadata: Any = None,
+    variant: Optional[str] = None,
+) -> bytes:
+    """Derive a 32-byte feature identity from a server-verified artifact key.
+
+    Used by deterministic server-owned preprocess artifacts whose artifact key
+    already commits to the verified raw-media digest, processor fingerprint, and
+    preprocess options, avoiding a redundant full-tensor BLAKE3 scan.
+    """
+    digest = parse_content_hash(artifact_key)
+    if digest is None:
+        raise ValueError("Artifact feature identity requires an artifact key")
+    payload = metadata if variant is None else (variant, metadata)
+    return media_identity(
+        bytes.fromhex(digest[len(CONTENT_HASH_PREFIX) :]),
+        modality=modality,
+        metadata=payload,
+    )
+
+
+def derive_artifact_feature_hash(
+    artifact_key: str,
+    *,
+    modality: str,
+    metadata: Any = None,
+    variant: Optional[str] = None,
+) -> int:
+    """Return the full 256-bit integer form of ``derive_artifact_feature_identity``."""
+    return int.from_bytes(
+        derive_artifact_feature_identity(
+            artifact_key,
+            modality=modality,
+            metadata=metadata,
+            variant=variant,
+        ),
+        "big",
+    )
 
 
 def _multimodal_item_identity_payload(

@@ -115,12 +115,41 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         self.enterContext(published_topology(device="cpu"))
         row = torch.zeros(4, dtype=torch.int32)
         entry = ([row.data_ptr()], [row.nbytes], [row.element_size()], [3])
-        tail = SimpleNamespace(nbytes=16, qsa_pending_state_entries=lambda: entry)
+
+        class _TailCache:
+            nbytes = 16
+
+            def cpu_copy(self, req_pool_index):
+                return {}
+
+            def load_cpu_copy(self, kv_cache_cpu_dict, req_pool_index):
+                pass
+
+            def on_disagg_decode_commit(self, *, slot, seq_len, is_fake_transfer):
+                pass
+
+            def qsa_pending_state_entries(self):
+                return entry
+
         mla = dict(kv_lora_rank=16, qk_rope_head_dim=16, kv_cache_dim=32)
         cpu = dict(dtype=torch.bfloat16, device="cpu", enable_memory_saver=False)
         pages = dict(size=128, page_size=64, layer_num=1, index_head_dim=128)
+        # A provider missing any unconditionally-called member is rejected at
+        # construction instead of crashing the first host offload.
+        with self.assertRaises(TypeError):
+            DSATokenToKVPool(
+                **mla,
+                **cpu,
+                **pages,
+                index_kpool=4,
+                request_tail_cache=SimpleNamespace(nbytes=16),
+            )
+        # Sub-64-token MLA pages stay rejected; only the 64-token page with
+        # 16 or 64 index keys per page is admitted.
+        with self.assertRaises(AssertionError):
+            DSATokenToKVPool(**mla, **{**cpu, **pages, "page_size": 16}, index_kpool=1)
         pool = DSATokenToKVPool(
-            **mla, **cpu, **pages, index_kpool=4, request_tail_cache=tail
+            **mla, **cpu, **pages, index_kpool=4, request_tail_cache=_TailCache()
         )
         self.target = _hybrid_pool(pool)
         args = self._run(None)

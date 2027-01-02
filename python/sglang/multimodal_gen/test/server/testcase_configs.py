@@ -23,7 +23,7 @@ import json
 import os
 import shlex
 import statistics
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
@@ -34,8 +34,12 @@ from sglang.multimodal_gen.registry import (
     get_model_info,
     get_pipeline_config_classes,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import DEFAULT_FPS
 from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.warmup.server import (
+    MINIMUM_PICTURE_BASE64_FOR_WARMUP,
+)
 from sglang.multimodal_gen.test.test_utils import (
     SGL_TEST_FILES_CI_DATA_REPO,
     SGL_TEST_FILES_CI_DATA_REVISION,
@@ -967,6 +971,18 @@ TI2V_sampling_params = DiffusionSamplingParams(
     direct_url_test=True,
 )
 
+# Wan I2V keeps the input image's aspect ratio inside the pixel budget: the square CI image
+# at the 640x384 budget of the T2V smoke comes back as 496x496.
+CONVROT_INT8_I2V_CI_sampling_params = DiffusionSamplingParams(
+    prompt=TI2V_sampling_params.prompt,
+    image_path=TI2V_sampling_params.image_path,
+    direct_url_test=True,
+    output_size="496x496",
+    num_frames=17,
+    # "exact" is the level the H100 baselines were measured at.
+    extras={"num_inference_steps": 12, "seed": 0, "quality": "exact"},
+)
+
 SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     prompt=TI2V_sampling_params.prompt,
     image_path=TI2V_sampling_params.image_path,
@@ -1096,22 +1112,117 @@ def _get_extra_arg_value(extras: Sequence[str], option_name: str) -> str | None:
     return None
 
 
-def get_model_task_type_for_server_args(
+def _get_config_classes_for_server_args(
     server_args: DiffusionServerArgs,
-) -> ModelTaskType:
+) -> tuple[type, type]:
     pipeline_class_name = _get_extra_arg_value(
         server_args.extras, "--pipeline-class-name"
     )
     if pipeline_class_name:
         config_classes = get_pipeline_config_classes(pipeline_class_name)
         if config_classes is not None:
-            pipeline_config_cls, _ = config_classes
-            return pipeline_config_cls.task_type
+            return config_classes
 
     model_info = get_model_info(server_args.model_path)
     if model_info is None:
         raise ValueError(f"Could not resolve model info for {server_args.model_path!r}")
-    return model_info.pipeline_config_cls.task_type
+    return model_info.pipeline_config_cls, model_info.sampling_param_cls
+
+
+def get_model_task_type_for_server_args(
+    server_args: DiffusionServerArgs,
+) -> ModelTaskType:
+    pipeline_config_cls, _ = _get_config_classes_for_server_args(server_args)
+    return pipeline_config_cls.task_type
+
+
+def supports_auto_residency_for_server_args(
+    server_args: DiffusionServerArgs,
+) -> bool:
+    pipeline_config_cls, _ = _get_config_classes_for_server_args(server_args)
+    return pipeline_config_cls.supports_auto_residency
+
+
+def get_sampling_param_field_names_for_server_args(
+    server_args: DiffusionServerArgs,
+) -> frozenset[str]:
+    _, sampling_param_cls = _get_config_classes_for_server_args(server_args)
+    return frozenset(item.name for item in fields(sampling_param_cls))
+
+
+def case_warmup_sampling_params(case: DiffusionTestCase) -> dict[str, Any]:
+    """Representative workload passed to startup residency calibration."""
+    sampling = case.sampling_params
+    if sampling is None:
+        return {}
+    sampling_field_names = get_sampling_param_field_names_for_server_args(
+        case.server_args
+    )
+    overrides = {
+        name: value
+        for name, value in sampling.extras.items()
+        if name in sampling_field_names
+    }
+    if sampling.output_size:
+        width, height = sampling.output_size.lower().split("x", 1)
+        overrides.update(width=int(width), height=int(height))
+    if "num_frames" in sampling_field_names:
+        if sampling.num_frames is not None:
+            overrides["num_frames"] = sampling.num_frames
+        elif case.server_args.modality == "image":
+            # Omni pipelines can expose a video-oriented model default even when
+            # this case calls /v1/images, whose implicit temporal extent is one.
+            overrides["num_frames"] = 1
+        elif case.server_args.modality == "video":
+            # /v1/videos resolves an omitted num_frames from seconds * fps.
+            overrides["num_frames"] = sampling.seconds * (sampling.fps or DEFAULT_FPS)
+    if sampling.fps is not None and "fps" in sampling_field_names:
+        overrides["fps"] = sampling.fps
+    if (
+        sampling.num_outputs_per_prompt > 1
+        and "num_outputs_per_prompt" in sampling_field_names
+    ):
+        overrides["num_outputs_per_prompt"] = sampling.num_outputs_per_prompt
+    if (
+        isinstance(sampling.image_path, (list, tuple))
+        and "image_path" in sampling_field_names
+    ):
+        # Explicit paths bypass the server's synthetic image. Preserve the
+        # reference count without reading user inputs during calibration.
+        overrides["image_path"] = [MINIMUM_PICTURE_BASE64_FOR_WARMUP] * len(
+            sampling.image_path
+        )
+    return overrides
+
+
+def inject_case_warmup_sampling_params(extra_args: str, case: DiffusionTestCase) -> str:
+    if not supports_auto_residency_for_server_args(case.server_args):
+        return extra_args
+    warmup_params = case_warmup_sampling_params(case)
+    if not warmup_params:
+        return extra_args
+    tokens = shlex.split(extra_args)
+    option = "--warmup-sampling-params"
+    remaining: list[str] = []
+    existing: dict[str, Any] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        name, separator, value = token.partition("=")
+        if name == option:
+            if not separator:
+                index += 1
+                value = tokens[index]
+            existing.update(json.loads(value))
+        else:
+            remaining.append(token)
+        index += 1
+    # quality is also injected by the shared testcase defaults;
+    # it must not suppress the actual request's calibration shape
+    if set(existing) <= {"quality"}:
+        existing = warmup_params | existing
+    remaining.extend([option, json.dumps(existing, separators=(",", ":"))])
+    return shlex.join(remaining)
 
 
 def get_default_sampling_params_for_model_task(
@@ -1149,6 +1260,7 @@ MODELOPT_QWEN_IMAGE_EDIT_FP8_TRANSFORMER = (
     "lmsys/qwen-image-edit-modelopt-fp8-sglang-transformer"
 )
 MODELOPT_FLUX2_NVFP4_WEIGHTS = "black-forest-labs/FLUX.2-dev-NVFP4"
+MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL = "black-forest-labs/FLUX.2-klein-4b-nvfp4"
 MODELOPT_QWEN_IMAGE_2512_NVFP4_MODEL = "lmsys/qwen-image-2512-modelopt-nvfp4-sglang"
 MODELOPT_WAN22_NVFP4_MODEL = "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4"
 MODELOPT_NVFP4_B200_ENV_VARS = {}
@@ -1246,6 +1358,7 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
+    min_input_first_frame_psnr: float | None = None,
     disabled: str | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
@@ -1260,6 +1373,7 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
+        min_input_first_frame_psnr=min_input_first_frame_psnr,
         disabled=disabled,
     )
 

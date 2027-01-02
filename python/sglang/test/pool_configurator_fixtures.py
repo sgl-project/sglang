@@ -5,7 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
+from sglang.srt.runtime_context import (
+    get_context,
+    get_parallel,
+    get_schedule,
+    get_server_args,
+)
 
 
 class _MockModelRunner(MagicMock):
@@ -249,6 +254,9 @@ def make_model_runner(
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None
+    # FP8 DeepSeek-V4 main-KV rows unless a test opts in (a bare MagicMock
+    # attribute would read as truthy and take the BF16 pricing branch).
+    mr.dsv4_main_kv_bf16 = False
 
     return mr
 
@@ -260,3 +268,49 @@ def configure_dsa_model(model_runner):
     hf_config.index_head_dim = 128
     hf_config.index_n_heads = 64
     model_runner.model_config.index_head_dim = 128
+
+
+def make_sizing_configurator(cls, *, context_len, num_draft_pools=0):
+    """Construct a dense target for sizing tests without allocating a KV pool."""
+    import torch
+    from transformers import PretrainedConfig
+
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    model_config = SimpleNamespace(
+        context_len=context_len,
+        hf_config=PretrainedConfig(architectures=["LlamaForCausalLM"]),
+        linear_attn_registry_result=None,
+        is_hybrid_swa=False,
+    )
+    return cls(
+        device="cpu",
+        gpu_id=0,
+        attn_dp_size=1,
+        pp_size=get_parallel().pp_size,
+        pp_group=None,
+        model=None,
+        model_config=model_config,
+        server_args=get_server_args(),
+        kv_cache_dtype=torch.bfloat16,
+        model_dtype=torch.bfloat16,
+        page_size=get_schedule().page_size,
+        sliding_window_size=None,
+        spec_algorithm=SpeculativeAlgorithm.EAGLE
+        if num_draft_pools
+        else SpeculativeAlgorithm.NONE,
+        is_draft_worker=False,
+        post_capture_kv_active=False,
+        draft_runners=tuple(
+            SimpleNamespace(model_config=model_config) for _ in range(num_draft_pools)
+        ),
+        is_hybrid_swa=False,
+        is_hybrid_swa_compress=False,
+        use_mla_backend=False,
+        layer_info=SimpleNamespace(draft_owns_its_depth=False),
+        forward_stream=None,
+        req_to_token_pool=None,
+        sampling_params_pool=None,
+        token_to_kv_pool_allocator=None,
+        memory_pool_config=None,
+    )

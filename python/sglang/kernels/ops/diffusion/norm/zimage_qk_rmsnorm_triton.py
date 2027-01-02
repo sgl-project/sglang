@@ -122,7 +122,6 @@ def can_use_qk_rmsnorm_native(
 ) -> bool:
     return (
         x.is_cuda
-        and weight.is_cuda
         and x.device == weight.device
         and x.dtype == weight.dtype == torch.bfloat16
         and x.numel() > 0
@@ -148,9 +147,7 @@ def zimage_qk_rmsnorm_native(
     head_dim = x.shape[-1]
     if not can_use_qk_rmsnorm_native(x, weight, head_dim):
         return None
-    token_stride = _qk_head_token_stride(x, head_dim)
-    if token_stride is None:
-        return None
+    token_stride = x.stride(1)
     nheads = x.shape[2]
     n_rows = x.shape[0] * x.shape[1] * nheads
     is_sm103 = current_arch().is_sm(10, 3)
@@ -316,8 +313,7 @@ def can_use_qk_rmsnorm_rope_native(
         return False
     if positions is not None:
         if not (
-            positions.is_cuda
-            and positions.device == q.device
+            positions.device == q.device
             and positions.dtype in (torch.int32, torch.int64)
             and positions.is_contiguous()
             and positions.numel() == q.shape[0] * q.shape[1]
@@ -344,10 +340,8 @@ def zimage_qk_rmsnorm_rope_native(
         q, k, q_weight, k_weight, head_dim, cos_sin_cache, positions
     ):
         return None
-    q_token_stride = _qk_head_token_stride(q, head_dim)
-    k_token_stride = _qk_head_token_stride(k, head_dim)
-    if q_token_stride is None or k_token_stride is None:
-        return None
+    q_token_stride = q.stride(1)
+    k_token_stride = k.stride(1)
 
     seq_len = q.shape[1]
     q_nheads = q.shape[2]

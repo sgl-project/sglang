@@ -44,12 +44,14 @@ def profile(
     draft_ring,
     dfly_buffer=0.0,
     indexpool_ring=0.0,
+    tp_size=1,
+    post_capture=False,
 ):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
     configurator.gpu_id = 0
     configurator.mambaish_config = None
-    configurator.post_capture_kv_active = False
+    configurator.post_capture_kv_active = post_capture
     configurator.model_config = SimpleNamespace(is_multimodal=True)
     schedule = SimpleNamespace(
         mem_fraction_static=mem_fraction_static, prefill_max_requests=None
@@ -60,7 +62,9 @@ def profile(
             kcc,
             "get_parallel",
             return_value=SimpleNamespace(
-                launch_world_size=1, world_group=SimpleNamespace(cpu_group=None)
+                launch_world_size=1,
+                tp_size=tp_size,
+                world_group=SimpleNamespace(cpu_group=None),
             ),
         ),
         patch.object(kcc, "get_schedule", return_value=schedule),
@@ -127,6 +131,18 @@ class TestBudgetHint(CustomTestCase):
             draft_ring=0.0,
             indexpool_ring=0.5,
         )
+
+    def test_symmetric_memory_prealloc(self):
+        """The pool is allocated after the KV cache is sized, so it needs room in
+        the budget. TP 1 frees it at once, and post-capture sizing already sees it."""
+        budget = dict(available=41.0, pre=45.0, mm_reservation=0.0, draft_ring=0.0)
+        with kcc.envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.override(4):
+            unreserved = profile(0.9, **budget)
+            self.assertEqual(unreserved - profile(0.9, tp_size=2, **budget), 4 << 30)
+            self.assertEqual(
+                profile(0.9, tp_size=2, post_capture=True, **budget), unreserved
+            )
+            self.assert_hint_is_the_minimum(0.10, tp_size=2, **budget)
 
 
 if __name__ == "__main__":

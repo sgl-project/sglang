@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -47,10 +48,12 @@ from sglang.srt.configs.step5 import (
     step5_verify_tokens,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.ling.csa_pending import ling_csa_pending_bytes
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache import deepseek_v4_memory_pool
 from sglang.srt.mem_cache.allocation_sizing import (
     get_max_decode_ahead,
+    get_req_to_token_row_width,
     get_spec_decode_headroom,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -88,6 +91,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.page_interleave import compute_page_shard_scratch_bytes
 from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_memory,
@@ -409,6 +413,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         dcp_size=dcp_size,
                     )
 
+        if num_layers and (sparse := ling_sparse_config_of(kvc.model_config)):
+            index_bytes = (sparse.index_head_dim + 4) * num_layers
+            self._cell_size += ceil_div(index_bytes, sparse.compress_ratio)
+            limit = get_schedule().max_running_requests
+            reqs = 4096 if limit is None else max(1, limit // kvc.attn_dp_size)
+            slots = kvc._req_pool_rows(reqs) + kvc._req_pool_pre_alloc_size() + 1
+            tokens = get_spec().speculative_num_draft_tokens or 0
+            win = tokens if kvc.spec_algorithm.is_dspark() else 0
+            pending = ling_csa_pending_bytes(sparse, slots, num_layers, win)
+            self._fixed_overhead_bytes += pending
+
     def _draft_runner_cell_size(
         self,
         kvc: KVCacheConfigurator,
@@ -454,6 +469,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     sizing_helpers.calculate_mla_kv_cache_dim(
                         model_config=draft_mc,
                         kv_cache_dtype=draft_dtype,
+                        kv_cache_dtype_str=draft_dtype_str,
                     )
                     * torch._utils._element_size(draft_dtype)
                     * draft_num_layers
@@ -466,6 +482,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 target_indexer_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=self._num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not dsa_shards_index_k():
                     target_indexer_size *= dcp_size
@@ -484,6 +501,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 num_layers=draft_num_layers,
                 allocate_all_layers=True,
                 kv_cache_dtype=draft_dtype,
+                kv_cache_dtype_str=draft_dtype_str,
             )
             return (draft_kv_size + draft_indexer_size) * dcp_size
 
@@ -502,6 +520,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             and (
                 (
                     draft_runner.use_mla_backend
+                    # A dense MLA draft has no DSA indexer even when KV dimensions match.
+                    and not is_deepseek_dsa(target_mc.hf_config)
                     and draft_mc.kv_lora_rank == target_mc.kv_lora_rank
                     and draft_mc.qk_rope_head_dim == target_mc.qk_rope_head_dim
                 )
@@ -518,10 +538,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             # Under DCP a non-DSA draft pool spans the allocator's widened ids
             # (KVCacheConfigurator.loc_space_scale) while keeping its KV heads
             # unreplicated (ModelConfig.get_num_kv_heads).
+            # The draft's dense attention stores no SDSA index keys.
             draft_cell_size = (
                 self._compute_cell_size(kvc, self._num_layers, dcp_size=1)
                 if dcp_size > 1
                 else target_cell_size
+            ) - self._compute_sdsa_cell_size(
+                hf_config=target_mc.hf_config, num_layers=self._num_layers
             )
             draft_kv_size = int(
                 draft_cell_size * draft_num_layers / int(self._num_layers)
@@ -611,6 +634,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kv_cache_dim = sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
             )
             per_layer_bytes = kv_cache_dim * kv_size
             cell_size = per_layer_bytes * effective_num_layers
@@ -633,6 +657,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_cell_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
@@ -797,14 +822,19 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
     @staticmethod
     def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
-        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_dtype,
+            sdsa_index_head_dim,
+        )
         from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
 
         index_head_dim = sdsa_index_head_dim(hf_config)
         if index_head_dim is None or num_layers == 0:
             return 0
         return SdsaTokenToKVPool.sdsa_bytes_per_token(
-            index_head_dim=index_head_dim, num_layers=num_layers
+            index_head_dim=index_head_dim,
+            index_dtype=sdsa_index_dtype(hf_config),
+            num_layers=num_layers,
         )
 
     @staticmethod
@@ -841,6 +871,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         num_layers: int,
         allocate_all_layers: bool = False,
         kv_cache_dtype: Optional[torch.dtype] = None,
+        kv_cache_dtype_str: Optional[str] = None,
     ) -> int:
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
@@ -868,6 +899,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype,
                     dtype,
+                    main_kv_cache_dtype_str=kv_cache_dtype_str,
                     kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
                     and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
@@ -905,7 +937,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             indexer_ratio = parse_hisparse_config().host_to_device_ratio
 
         if allocate_all_layers or not sizing_helpers.should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
+            is_draft_worker=kvc.is_draft_worker,
+            kv_cache_dtype=dtype,
+            kv_cache_dtype_str=kv_cache_dtype_str,
         ):
             num_indexer_layers = num_layers
         else:
@@ -1672,6 +1706,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
+    _main_kv_bf16 = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
@@ -1680,6 +1715,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
     ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
+        is_npu = sizing_helpers._is_npu
+        self._main_kv_bf16 = not is_npu and bool(
+            getattr(kvc, "dsv4_main_kv_bf16", False)
+        )
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
         self.qk_rope_head_dim = cfg.qk_rope_head_dim
@@ -1711,7 +1750,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self._unified:
             # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
             self.kv_bytes = self._unified_row_bytes
-        elif get_exec().kernel.dsv4_attn_backend == "trtllm":
+        elif self._main_kv_bf16:
+            # Plain BF16 rows, no scales and no page padding.
+            self.kv_bytes = self.attn_head_dim * torch.bfloat16.itemsize
+        elif not is_npu and get_exec().kernel.dsv4_attn_backend == "trtllm":
             self.kv_bytes = self.attn_head_dim
         else:
             # One FlashMLA-layout latent slot, in bytes.
@@ -1721,6 +1763,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
             sizing_helpers._is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            use_bf16_indexer=not is_npu and get_exec().kernel.enable_bf16_indexer,
         )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
@@ -1745,6 +1788,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         )
         self.sliding_window_size = kvc.sliding_window_size
         self.page_size = kvc.page_size
+        if self._main_kv_bf16:
+            from sglang.srt.layers.attention.deepseek_v4_backend import (
+                DEFAULT_INDEX_TOPK,
+            )
+
+            self._bf16_decode_index_topk = getattr(
+                cfg.hf_text_config, "index_topk", DEFAULT_INDEX_TOPK
+            )
+            # The request row width the attention backend sizes decode indices by.
+            self._bf16_decode_max_kv_len = get_req_to_token_row_width(self.context_len)
         self.is_speculative = get_spec().speculative_algorithm is not None
         self.online_c128_mtp_max_draft_tokens = max_speculative_num_draft_tokens() or 0
         self.attn_dp_size = kvc.attn_dp_size
@@ -1803,13 +1856,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 max_speculative_num_draft_tokens() or 0
             )
 
-        self.encoder_replay = get_exec().features.enable_encoder_swa_bounded_replay
-        draft_layers = 0
+        self.encoder_replay = (
+            not is_npu or get_context().is_config_namespace_published("exec")
+        ) and get_exec().features.enable_encoder_swa_bounded_replay
+        draft_layers = draft_ring_layers = 0
         if self.encoder_replay and kvc.spec_algorithm.is_dspark() and kvc.draft_runners:
             draft_layers = live_draft_layers
             assert draft_layers > 0, "DSpark draft layer count is required"
-        # A draft SWA ring is budgeted with the request windows, not per SWA token.
-        draft_ring_layers = draft_layers if uses_draft_swa_ring() else 0
+            # A draft SWA ring is budgeted with the request windows, not per SWA token.
+            if uses_draft_swa_ring():
+                draft_ring_layers = draft_layers
         self.paged_draft_layers = draft_layers - draft_ring_layers
         self.request_window_bytes = 0
         if self.encoder_replay:
@@ -1988,14 +2044,19 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         headroom = self.swa_prefix_tails * (self.sliding_window_size + self.page_size)
         return ceil_align(cap + headroom, self.page_size)
 
-    def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
-        # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
-        if (
+    def _paged_kv_has_no_page_pad(self) -> bool:
+        # Unified rings, the NPU pool, the CUDA BF16 pool and the trtllm
+        # uniform-FP8 pool do not go through DeepSeekV4SingleKVPool.create_buffer,
+        # so they carry no page pad.
+        return (
             self._unified
             or sizing_helpers._is_npu
+            or self._main_kv_bf16
             or get_exec().kernel.dsv4_attn_backend == "trtllm"
-        ):
+        )
+
+    def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
+        if self._paged_kv_has_no_page_pad():
             return self.kv_bytes
 
         layout, compressed_option = deepseek_v4_memory_pool.select_dsv4_kv_layout()
@@ -2053,11 +2114,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
-        if (
-            self._unified
-            or sizing_helpers._is_npu
-            or get_exec().kernel.dsv4_attn_backend == "trtllm"
-        ):
+        if self._paged_kv_has_no_page_pad():
             return 0
 
         padding_bytes = 0
@@ -2219,6 +2276,37 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         indexer_bytes = 4 * self.indexer_head_dim * c4_state_dtype_size
         return state_rows * (core_bytes + indexer_bytes) * num_layers
 
+    def _bf16_decode_workspace_fixed_bytes(self, max_running_requests: int) -> int:
+        """BF16 main KV: the decode gather workspace the attention backend
+        allocates outside the pool; 0 otherwise."""
+        if not self._main_kv_bf16:
+            return 0
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            PAGE_INDEX_ALIGNED_SIZE,
+            SWA_WINDOW,
+        )
+        from sglang.srt.layers.attention.dsv4.bf16_decode import (
+            bf16_decode_workspace_bytes,
+            bf16_decode_workspace_shape,
+        )
+
+        num_req_slots = self._get_num_req_slots(max_running_requests)
+        max_num_queries, max_index_width = bf16_decode_workspace_shape(
+            num_req_slots=num_req_slots,
+            decode_graph_bs=get_exec().graph.cuda_graph_config.decode.bs,
+            stage_ratios=self.stage_owner_layers.keys(),
+            swa_window=SWA_WINDOW,
+            index_align=PAGE_INDEX_ALIGNED_SIZE,
+            index_topk=self._bf16_decode_index_topk,
+            max_kv_len=self._bf16_decode_max_kv_len,
+            page_size=self.page_size,
+        )
+        return bf16_decode_workspace_bytes(
+            max_num_queries=max_num_queries,
+            max_index_width=max_index_width,
+            num_req_slots=num_req_slots,
+        )
+
     def _resolve_max_running_requests_per_worker(self, available_bytes: int) -> int:
         # Approximates ModelRunner._resolve_max_num_reqs. Over-estimating is safe:
         # a larger fixed bias yields a smaller full_token.
@@ -2312,6 +2400,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             max_running_requests_per_worker
         )
 
+        bf16_decode_workspace_fixed_bytes = self._bf16_decode_workspace_fixed_bytes(
+            max_running_requests_per_worker
+        )
+
         swa_fixed_bytes = self._get_swa_fixed_bytes()
         fixed_bytes = (
             c128_state_fixed_bytes
@@ -2319,6 +2411,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + swa_fixed_bytes
             + swa_ring_fixed_bytes
             + c4_state_fixed_bytes
+            + bf16_decode_workspace_fixed_bytes
         )
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
         full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
@@ -2352,6 +2445,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             f"swa_fixed={swa_fixed_bytes / (1 << 30):.2f} GB, "
             f"swa_ring_fixed={swa_ring_fixed_bytes / (1 << 30):.2f} GB, "
             f"c4_state_fixed={c4_state_fixed_bytes / (1 << 30):.2f} GB, "
+            f"bf16_decode_workspace_fixed="
+            f"{bf16_decode_workspace_fixed_bytes / (1 << 30):.2f} GB, "
             f"full_token={sizes.full_max_total_num_tokens}"
         )
         return self._to_config(sizes)

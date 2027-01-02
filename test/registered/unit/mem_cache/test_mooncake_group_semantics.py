@@ -108,6 +108,7 @@ def _fake_store_class():
             self.has_memory_segment = True
             self.existing_keys = set()
             self.objects = {}
+            self.failed_keys = set()
             type(self).instances.append(self)
 
         def setup(self, *args, **kwargs):
@@ -152,8 +153,17 @@ def _fake_store_class():
                     "args": args,
                 }
             )
-            self.existing_keys.update(keys)
-            return [0] * len(keys)
+            self.existing_keys.update(
+                key for key in keys if key not in self.failed_keys
+            )
+            return [-1 if key in self.failed_keys else 0 for key in keys]
+
+        def batch_get_into(self, keys, ptrs, sizes, *args):
+            # Mooncake reports the bytes read per object.
+            return [
+                -1 if key in self.failed_keys else size
+                for key, size in zip(keys, sizes)
+            ]
 
         def batch_put_from_multi_buffers(self, keys, ptrs, sizes, *args):
             self.batch_put_calls.append(
@@ -252,6 +262,7 @@ def _make_config(
     tp_rank=0,
     tp_size=1,
     tp_lcm_size=None,
+    enable_storage_metrics=False,
 ):
     if enable_ssd_offload is None:
         enable_ssd_offload = dfs_replica_num > 0
@@ -280,7 +291,7 @@ def _make_config(
         attn_cp_rank=0,
         attn_cp_size=1,
         is_mla_model=is_mla_model,
-        enable_storage_metrics=False,
+        enable_storage_metrics=enable_storage_metrics,
         is_page_first_layout=True,
         model_name=model_name,
         tp_lcm_size=tp_lcm_size,
@@ -307,6 +318,7 @@ def _make_store(
     tp_size=1,
     tp_lcm_size=None,
     storage_config=None,
+    enable_storage_metrics=False,
     global_segment_size=1024 * 1024,
     local_buffer_size=_UNSET,
 ):
@@ -325,6 +337,7 @@ def _make_store(
         tp_rank=tp_rank,
         tp_size=tp_size,
         tp_lcm_size=tp_lcm_size,
+        enable_storage_metrics=enable_storage_metrics,
     )
 
     if storage_config is None:
@@ -1029,6 +1042,56 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertEqual(keys_a, ["org-model-a_page0_0_k", "org-model-a_page0_0_v"])
         self.assertEqual(keys_b, ["org-model-b_page0_0_k", "org-model-b_page0_0_v"])
         self.assertTrue(set(keys_a).isdisjoint(keys_b))
+
+
+class TestMooncakeStorageMetrics(CustomTestCase):
+    def test_v2_metrics_count_completed_pages_and_moved_bytes(self):
+        """A page with a failed object is not counted; the bytes of its other
+        objects are."""
+
+        class TwoObjectDraftPool:
+            page_size = 1
+
+            def __init__(self):
+                self.kv_buffer = torch.empty((128,), dtype=torch.uint8)
+
+            def get_page_buffer_meta(self, indices):
+                ptrs, sizes = [], []
+                for i in indices:
+                    ptrs.extend([5000 + int(i) * 10, 5001 + int(i) * 10])
+                    sizes.extend([8, 8])
+                return ptrs, sizes
+
+        for operation in ("backup", "prefetch"):
+            with self.subTest(operation=operation):
+                store, fake_store = _make_store(
+                    extra_backend_tag="tag", enable_storage_metrics=True
+                )
+                store.register_mem_host_pool_v2(TwoObjectDraftPool(), PoolName.DRAFT)
+                fake_store.failed_keys.add("tag_page1_0_draft_v")
+                transfer = PoolTransfer(
+                    name=PoolName.DRAFT,
+                    keys=["page0", "page1"],
+                    host_indices=torch.tensor([5, 6]),
+                )
+
+                with patch(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.time.perf_counter",
+                    side_effect=[0.0, 0.5],
+                ):
+                    if operation == "backup":
+                        store.batch_set_v2([transfer])
+                    else:
+                        store.batch_get_v2([transfer])
+
+                stats = store.get_stats()
+                bandwidth = 24 / 0.5 / (1 << 30)
+                recorded = (stats.backup_pgs, stats.backup_bandwidth)
+                other = (stats.prefetch_pgs, stats.prefetch_bandwidth)
+                if operation == "prefetch":
+                    recorded, other = other, recorded
+                self.assertEqual(recorded, ([1], [bandwidth]))
+                self.assertEqual(other, ([], []))
 
 
 if __name__ == "__main__":

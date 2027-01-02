@@ -3,7 +3,6 @@
 
 import asyncio
 import concurrent.futures
-import pickle
 import threading
 import time
 
@@ -28,7 +27,8 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import (
     decode_request,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    request_pickle_globals,
+    encode_message,
+    request_types,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_world_group
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
@@ -38,6 +38,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import TraceNullContext
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = init_logger(__name__)
 
@@ -58,7 +59,7 @@ def run_partition(scheduler, req, device_module):
     if scheduler._is_multi_rank():
         group = get_world_group()
         statuses = [None] * len(group.ranks)
-        dist.all_gather_object(statuses, (error, peak), group=group.cpu_group)
+        gather_values(statuses, (error, peak), group=group.cpu_group)
         error = next((item[0] for item in statuses if item[0]), None)
         peak = max(item[1] for item in statuses)
     req.extra["_deployment_peak_memory_mb"] = peak
@@ -259,7 +260,7 @@ class DeploymentWorker:
                 raise ValueError(f"Unknown deployment worker method: {method}")
         except Exception as exc:
             reply = {"error": str(exc)}
-        await socket.send_multipart([*envelope, pickle.dumps(reply)])
+        await socket.send_multipart([*envelope, encode_message(reply)])
 
     async def run(self):
         self.device_module.set_device(self.device)
@@ -272,7 +273,7 @@ class DeploymentWorker:
         self.context = zmq.asyncio.Context()
         socket = self.context.socket(zmq.ROUTER)
         socket.setsockopt(zmq.LINGER, 0)
-        allowed_globals = request_pickle_globals(self.sampling_params_cls)
+        allowed_types = request_types(self.sampling_params_cls)
         bind_router(self.context, socket, self.args.stage_endpoint)
         logger.info(
             "Stage role %s ready at %s", self.role.name, self.args.stage_endpoint
@@ -296,7 +297,7 @@ class DeploymentWorker:
                     frames = await asyncio.wait_for(socket.recv_multipart(), 1)
                 except asyncio.TimeoutError:
                     continue
-                message = await decode_request(socket, frames, allowed_globals)
+                message = await decode_request(socket, frames, allowed_types)
                 if message is None:
                     continue
                 task = asyncio.create_task(self._handle(socket, frames[:-1], message))
