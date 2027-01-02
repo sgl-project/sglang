@@ -589,7 +589,10 @@ class AITerImpl(AttentionImpl):
         cu_seqlens_k: torch.Tensor | None = None,
         max_seqlen_k: int | None = None,
         cu_seqlens_k_host: tuple[int, ...] | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """``out``, a contiguous tensor of the output's shape and dtype, takes
+        the result in place of a new tensor and is returned."""
         del cu_seqlens_k_host
         is_asymmetric = cu_seqlens_k is not None
         used = None
@@ -635,21 +638,33 @@ class AITerImpl(AttentionImpl):
                     used, query.shape[1], value.shape[-1], query.device
                 )
             ):
-                output = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
+                output = (
+                    query.new_empty(query.shape[0], query.shape[1], value.shape[2])
+                    if out is None
+                    else out
+                )
                 _tail_split_attention(
                     q, k, v, self.softmax_scale, output[:used], full_rows
                 )
                 output[used:].zero_()
                 return output
+            elif out is not None and self.sinks is None:
+                _flash(q, k, v, self.softmax_scale, out=out[None, :used])
+                out[used:].zero_()
+                return out
             else:
                 if self.sinks is not None:
                     o_b, lse_b = _flash(q, k, v, self.softmax_scale, return_lse=True)
                     live = apply_attention_sink(o_b[0], lse_b[0], self.sinks)
                 else:
                     live = _flash(q, k, v, self.softmax_scale)[0]
-            if used == query.shape[0]:
+            if out is None and used == query.shape[0]:
                 return live
-            output = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
+            output = (
+                query.new_empty(query.shape[0], query.shape[1], value.shape[2])
+                if out is None
+                else out
+            )
             output[:used] = live
             output[used:].zero_()
             return output
@@ -667,6 +682,8 @@ class AITerImpl(AttentionImpl):
         extra = (
             {"window_size": self.window_size} if self.window_size != (-1, -1) else {}
         )
+        if out is not None:
+            extra["out"] = out
         output = attention_func(
             q=query.contiguous(),
             k=key.contiguous(),
