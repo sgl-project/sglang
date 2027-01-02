@@ -28,7 +28,6 @@ from ._isa import (
     _STREAM,
     BLOCKS,
     SLOT_COLS,
-    SLOT_TASKS,
     TAB0,
     TAB_PAIR,
     TAB_SLOT,
@@ -38,6 +37,7 @@ from ._isa import (
     read_lane,
     routed,
     rsrc,
+    slot_tasks,
     uniform,
 )
 from .mxfp4_bf16 import perm
@@ -119,7 +119,7 @@ def _write_slots(tab, masks, word, expert, first_slot, count, done):
 
 
 @flyc.jit
-def _build_table(ids, gam, tab, rows, lane):
+def _build_table(ids, gam, tab, rows, lane, tasks):
     lo0, hi0 = _row_masks(ids, gam, rows, lane, 0)
     lo1, hi1 = _row_masks(ids, gam, rows, lane, 1)
     count_lo = _popcount(_any(lo0)) + _popcount(_any(lo1))
@@ -135,14 +135,14 @@ def _build_table(ids, gam, tab, rows, lane):
     _write_slots(tab, hi1, 1, lane + 64, first_hi, count_hi, done)
     if lane == 0:
         slots = total_lo + total_hi
-        bo.buffer_store(slots * SLOT_TASKS, rsrc(tab), 0)
+        bo.buffer_store(slots * tasks, rsrc(tab), 0)
         bo.buffer_store(slots, rsrc(tab), 1)
 
 
 @flyc.jit
-def _run(ids, gam, x, tab, xp, rows, bid, tid):
+def _run(ids, gam, x, tab, xp, rows, bid, tid, tasks):
     if (bid == 0) & (uniform(tid // 64) == 0):
-        _build_table(ids, gam, tab, rows, tid % 64)
+        _build_table(ids, gam, tab, rows, tid % 64, tasks)
     for v in range(bid * THREADS + tid, rows * (HIDDEN // 8), BLOCKS * THREADS):
         w = ld_vec(x, 4 * v, 4)
         out = fx.Vector.from_elements(
@@ -159,10 +159,12 @@ def _run(ids, gam, x, tab, xp, rows, bid, tid):
 
 # launch(ids, gam, x, tab, xp, rows, stream): ids int32 and gam f32 [S, 4],
 # x and xp BF16 [S, 6144], tab int32 of tab_words(4 S).
-def build_prep():
+def build_prep(inter: int):
+    tasks = slot_tasks(inter)
+
     @flyc.kernel(name="w4a16_experts_gfx942_prep", known_block_size=[THREADS, 1, 1])
     def kernel(ids: Int64, gam: Int64, x: Int64, tab: Int64, xp: Int64, rows: Int32):
-        _run(ids, gam, x, tab, xp, rows, fx.block_idx.x, fx.thread_idx.x)
+        _run(ids, gam, x, tab, xp, rows, fx.block_idx.x, fx.thread_idx.x, tasks)
 
     @flyc.jit
     def launch(
