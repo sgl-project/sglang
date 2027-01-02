@@ -410,6 +410,9 @@ class KimiK3MoEHip:
             and moe._eligible_for_fused_front
             # the merged front is [gate_up | router | latent] (not the EP pair)
             and len(moe._front_sizes) == 3
+            # both read the top-k ids of every row, not only this rank's
+            and not get_exec().features.enable_return_routed_experts
+            and get_exec().moe.expert_distribution_recorder_mode is None
         ):
             return
         self._row_front_on = True
