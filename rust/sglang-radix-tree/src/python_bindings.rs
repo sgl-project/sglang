@@ -2277,6 +2277,10 @@ macro_rules! __tree_core_methods {
                 py.detach(|| self.core().set_is_write_back(is_write_back));
             }
 
+            fn set_waiting_mamba_node(&self, py: Python<'_>, node_id: Option<NodeId>) {
+                py.detach(|| self.core().waiting_mamba_node = node_id);
+            }
+
             fn set_mamba_path_cap_counts_host(&self, py: Python<'_>, enabled: bool) {
                 py.detach(|| self.core().set_mamba_path_cap_counts_host(enabled));
             }
@@ -3663,6 +3667,13 @@ macro_rules! tree_core_binding {
             /// The current write-back (vs write-through) policy.
             fn is_write_back(&self, py: Python<'_>) -> PyResult<bool> {
                 catch_native_panic(|| Ok(self.inner.is_write_back(py)))
+            }
+
+            fn set_waiting_mamba_node(&self, py: Python<'_>, node_id: Option<NodeId>) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_waiting_mamba_node(py, node_id);
+                    Ok(())
+                })
             }
 
             /// Make the per-path Mamba cap count and free host copies; decided at HiCache init.

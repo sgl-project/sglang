@@ -80,6 +80,7 @@ class MambaComponent(TreeComponent):
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    waiting_node_id: NodeId | None = None
     # Nothing parked, for the same subclasses (they reach _try_alloc_mamba_slot).
     _parked: Sequence = ()
     _step = 0
@@ -581,6 +582,9 @@ class MambaComponent(TreeComponent):
             if not has_device and not host_freeable:
                 continue
             if node in self.tree_core.evictable_device_leaves:
+                continue
+            if node.id == self.waiting_node_id:
+                excess -= 1
                 continue
             free_host = (
                 cd.host_value is not None

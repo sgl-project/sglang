@@ -694,6 +694,7 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     /// The per-path Mamba cap also counts host copies and frees the host
     /// copies of the states it caps (decided at HiCache init).
     pub(crate) mamba_path_cap_counts_host: bool,
+    pub(crate) waiting_mamba_node: Option<NodeId>,
 
     /// Per-component monotonic sources for lock-segment UUIDs.
     pub(crate) component_uuid_counters: [i64; NUM_COMPONENT_TYPES],
@@ -1083,6 +1084,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             namespaced_event_hashes: HashMap::new(),
             write_through_threshold: params.write_through_threshold,
             mamba_path_cap_counts_host: false,
+            waiting_mamba_node: None,
             component_uuid_counters: COMPONENT_UUID_INITIAL_VALUES,
             empty_device_indices: params.empty_device_indices,
             ongoing_insert_walk_state: None,
