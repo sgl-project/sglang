@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     strategies as residency_strategies,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    RESIDENT,
     ComponentResidencyError,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
@@ -1713,20 +1714,84 @@ def _patch_cuda_warmup_platform(
     return device_module
 
 
+def _patch_warmup_stats(
+    monkeypatch,
+    *,
+    alloc: int = 4,
+    res: int = 5,
+    live_alloc: int = 2,
+    live_res: int = 3,
+    mem_get_info=None,
+) -> dict[str, int]:
+    stats = {
+        "alloc": alloc,
+        "res": res,
+        "live_alloc": live_alloc,
+        "live_res": live_res,
+    }
+
+    def reset_peak_memory_stats():
+        stats["alloc"] = stats["live_alloc"]
+        stats["res"] = stats["live_res"]
+
+    _patch_cuda_warmup_platform(
+        monkeypatch,
+        max_memory_allocated=lambda: stats["alloc"],
+        max_memory_reserved=lambda: stats["res"],
+        memory_allocated=lambda: stats["live_alloc"],
+        memory_reserved=lambda: stats["live_res"],
+        reset_peak_memory_stats=reset_peak_memory_stats,
+        mem_get_info=mem_get_info,
+    )
+    return stats
+
+
+def _manager_for_stage(
+    stages,
+    modules=None,
+    *,
+    server_args=None,
+    strategies=None,
+    strategy=None,
+    is_warmup: bool = False,
+    begin_request: bool = True,
+    before_first_stage: bool = False,
+):
+    stage_map = stages if isinstance(stages, dict) else {"stage": stages}
+    stage_list = list(stage_map.values())
+    pipeline = SimpleNamespace(
+        modules={} if modules is None else modules,
+        _stage_name_mapping=stage_map,
+        component_residency_strategies={} if strategies is None else strategies,
+    )
+    if server_args is None:
+        server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    if strategy is not None:
+        manager.strategy_for = Mock(return_value=strategy)
+    manager.refresh_pipeline(pipeline)
+    if begin_request:
+        batch = SimpleNamespace(is_warmup=is_warmup)
+        manager.begin_request(stage_list, batch, server_args)
+        if before_first_stage:
+            manager.before_stage(stage_list[0], 0, batch, server_args)
+    return manager, server_args
+
+
 def test_warmup_records_use_and_transition_peaks(monkeypatch):
     _patch_cuda_warmup_platform(monkeypatch)
 
     use = ComponentUse("denoise", "transformer")
     stage = _Stage(use)
     module = torch.nn.Linear(2, 2)
-    pipeline = _residency_pipeline({"transformer": module}, {"denoise": stage})
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=Mock())
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
+    manager, server_args = _manager_for_stage(
+        {"denoise": stage},
+        {"transformer": module},
+        strategy=Mock(),
+        is_warmup=True,
+        before_first_stage=True,
+    )
 
-    manager.before_stage(stage, 0, SimpleNamespace(is_warmup=True), server_args)
     manager.begin_stage()
     manager.end_stage()
     manager.finish_request()
@@ -1771,14 +1836,14 @@ def test_warmup_records_same_component_dtype_prepare_as_transition(monkeypatch):
     second = ComponentUse("stage", "transformer", target_dtype=torch.bfloat16)
     stage = _Stage(first, second)
     module = torch.nn.Linear(2, 2)
-    pipeline = _residency_pipeline({"transformer": module}, {"stage": stage})
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
     strategy = Mock()
-    manager.strategy_for = Mock(return_value=strategy)
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
-    manager.before_stage(stage, 0, SimpleNamespace(is_warmup=True), server_args)
+    manager, _ = _manager_for_stage(
+        stage,
+        {"transformer": module},
+        strategy=strategy,
+        is_warmup=True,
+        before_first_stage=True,
+    )
 
     manager.begin_use(first, module=module)
     manager.begin_use(second, module=module)
@@ -1803,22 +1868,16 @@ def test_warmup_attributes_prefetch_peak_to_prefetched_component(monkeypatch):
         "text_encoder": torch.nn.Linear(2, 2),
         "transformer": torch.nn.Linear(2, 2),
     }
-    pipeline = _residency_pipeline(
-        modules, {"encode": encode_stage, "denoise": denoise_stage}
-    )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
     strategy = Mock()
     strategy.prefetch_for_use.return_value = True
-    manager.strategy_for = Mock(return_value=strategy)
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request(
-        [encode_stage, denoise_stage],
-        SimpleNamespace(is_warmup=True),
-        server_args,
+    manager, server_args = _manager_for_stage(
+        {"encode": encode_stage, "denoise": denoise_stage},
+        modules,
+        strategy=strategy,
+        is_warmup=True,
+        before_first_stage=True,
     )
 
-    manager.before_stage(encode_stage, 0, SimpleNamespace(is_warmup=True), server_args)
     manager.begin_stage()
     manager.end_stage()
     manager.before_stage(denoise_stage, 1, SimpleNamespace(is_warmup=True), server_args)
@@ -1847,13 +1906,13 @@ def test_warmup_splits_sequential_component_transition(monkeypatch):
         "text_encoder": torch.nn.Linear(2, 2),
         "transformer": torch.nn.Linear(2, 2),
     }
-    pipeline = _residency_pipeline(modules, {"stage": stage})
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=Mock())
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
-    manager.before_stage(stage, 0, SimpleNamespace(is_warmup=True), server_args)
+    manager, _ = _manager_for_stage(
+        stage,
+        modules,
+        strategy=Mock(),
+        is_warmup=True,
+        before_first_stage=True,
+    )
 
     manager.begin_use(first)
     manager.begin_use(second)
@@ -1873,17 +1932,9 @@ def test_warmup_splits_sequential_component_transition(monkeypatch):
 
 def _warmup_manager(monkeypatch, *uses):
     _patch_cuda_warmup_platform(monkeypatch)
-    stage = _Stage(*uses)
-    pipeline = SimpleNamespace(
-        modules={},
-        _stage_name_mapping={"stage": stage},
-        component_residency_strategies={},
+    manager, _ = _manager_for_stage(
+        _Stage(*uses), {}, is_warmup=True, before_first_stage=True
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
-    manager.before_stage(stage, 0, SimpleNamespace(is_warmup=True), server_args)
     return manager
 
 
@@ -1934,18 +1985,16 @@ def test_warmup_phase_layout_includes_resident_device_component(monkeypatch):
     vae = torch.nn.Linear(2, 2)
     transformer = torch.nn.Linear(2, 2)
     dormant_layerwise = torch.nn.Linear(2, 2)
-    pipeline = SimpleNamespace(
-        modules={
+    manager, server_args = _manager_for_stage(
+        {"denoise": stage},
+        {
             "vae": vae,
             "transformer": transformer,
             "audio_dit": dormant_layerwise,
         },
-        _stage_name_mapping={"denoise": stage},
-        component_residency_strategies={},
+        strategy=Mock(),
+        begin_request=False,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=Mock())
     monkeypatch.setattr(
         manager,
         "_module_device",
@@ -1956,7 +2005,6 @@ def test_warmup_phase_layout_includes_resident_device_component(monkeypatch):
         "is_layerwise_offloaded_module",
         lambda module: module is dormant_layerwise,
     )
-    manager.refresh_pipeline(pipeline)
     manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
     manager.before_stage(stage, 0, SimpleNamespace(is_warmup=True), server_args)
     manager.begin_stage()
@@ -1975,40 +2023,23 @@ def test_warmup_phase_layout_includes_resident_device_component(monkeypatch):
 
 
 def test_warmup_preserves_reserved_peak_across_phase_resets(monkeypatch):
-    stats = {"alloc": 4, "res": 5, "live_alloc": 2, "live_res": 4}
-
-    def reset_peak_memory_stats():
-        stats["alloc"] = stats["live_alloc"]
-        stats["res"] = stats["live_res"]
-
-    _patch_cuda_warmup_platform(
-        monkeypatch,
-        max_memory_allocated=lambda: stats["alloc"],
-        max_memory_reserved=lambda: stats["res"],
-        memory_allocated=lambda: stats["live_alloc"],
-        memory_reserved=lambda: stats["live_res"],
-        reset_peak_memory_stats=reset_peak_memory_stats,
-    )
+    stats = _patch_warmup_stats(monkeypatch, alloc=4, res=5, live_alloc=2, live_res=4)
     denoise_use = ComponentUse("denoise", "transformer", memory_intensive=True)
     decode_use = ComponentUse("decode", "vae")
     denoise_stage = _Stage(denoise_use)
     decode_stage = _Stage(decode_use)
-    pipeline = SimpleNamespace(
-        modules={
+    manager, server_args = _manager_for_stage(
+        {"denoise": denoise_stage, "decode": decode_stage},
+        {
             "transformer": torch.nn.Linear(2, 2),
             "vae": torch.nn.Linear(2, 2),
         },
-        _stage_name_mapping={"denoise": denoise_stage, "decode": decode_stage},
-        component_residency_strategies={},
+        strategy=Mock(),
+        is_warmup=True,
+        before_first_stage=True,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=Mock())
-    manager.refresh_pipeline(pipeline)
     batch = SimpleNamespace(is_warmup=True)
-    manager.begin_request([denoise_stage, decode_stage], batch, server_args)
 
-    manager.before_stage(denoise_stage, 0, batch, server_args)
     manager.begin_stage()
     stats["alloc"] = 20
     stats["res"] = 24
@@ -2035,20 +2066,13 @@ def test_warmup_preserves_reserved_peak_across_phase_resets(monkeypatch):
 
 @pytest.mark.parametrize("outcome", ["skipped", "oom", "loaded"])
 def test_warmup_cleanup_layout_reflects_actual_preload_outcome(monkeypatch, outcome):
-    stats = {"alloc": 2, "res": 3, "live_alloc": 2, "live_res": 3}
-
-    def reset_peak_memory_stats():
-        stats["alloc"] = stats["live_alloc"]
-        stats["res"] = stats["live_res"]
-
     free_bytes = 64 if outcome == "skipped" else 8 * 1024**3
-    _patch_cuda_warmup_platform(
+    stats = _patch_warmup_stats(
         monkeypatch,
-        max_memory_allocated=lambda: stats["alloc"],
-        max_memory_reserved=lambda: stats["res"],
-        memory_allocated=lambda: stats["live_alloc"],
-        memory_reserved=lambda: stats["live_res"],
-        reset_peak_memory_stats=reset_peak_memory_stats,
+        alloc=2,
+        res=3,
+        live_alloc=2,
+        live_res=3,
         mem_get_info=lambda: (free_bytes, 16 * 1024**3),
     )
     text_encoder = torch.nn.Linear(64, 64)
@@ -2088,13 +2112,12 @@ def test_warmup_cleanup_layout_reflects_actual_preload_outcome(monkeypatch, outc
 
     use = ComponentUse("encode", "text_encoder", preferred_ready_after_request=True)
     stage = _Stage(use)
-    pipeline = SimpleNamespace(
-        modules={"text_encoder": text_encoder, "vae": vae},
-        _stage_name_mapping={"encode": stage},
-        component_residency_strategies={"text_encoder": strategy},
+    manager, server_args = _manager_for_stage(
+        {"encode": stage},
+        {"text_encoder": text_encoder, "vae": vae},
+        strategies={"text_encoder": strategy},
+        begin_request=False,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
     monkeypatch.setattr(
         manager,
         "_module_device",
@@ -2102,7 +2125,6 @@ def test_warmup_cleanup_layout_reflects_actual_preload_outcome(monkeypatch, outc
             devices["text_encoder"] if module is text_encoder else devices["vae"]
         ),
     )
-    manager.refresh_pipeline(pipeline)
     batch = SimpleNamespace(is_warmup=True)
     manager.begin_request([stage], batch, server_args)
     manager.before_stage(stage, 0, batch, server_args)
@@ -2209,16 +2231,12 @@ def test_ltx2_two_stage_cleanup_outcome_reaches_the_warmup_record(
     transformer_2 = torch.nn.Linear(2, 2)
     use = ComponentUse("denoise", "transformer_2", preferred_ready_after_request=True)
     stage = _Stage(use)
-    pipeline = SimpleNamespace(
-        modules={"transformer_2": transformer_2},
-        _stage_name_mapping={"denoise": stage},
-        component_residency_strategies={},
-    )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
     # stage2 is the phase of transformer_2; enter_phase only switches to it
     # when the controller can, and leaves the active phase alone when it cannot
-    controller = SimpleNamespace(_active_phase="stage1")
+    controller = SimpleNamespace(
+        _active_phase="stage1",
+        server_args=SimpleNamespace(residency_mode=lambda _name: RESIDENT),
+    )
     strategy = LTX2TwoStageResidencyStrategy(controller)
     strategy.enter_phase = Mock(
         side_effect=lambda phase: (
@@ -2226,11 +2244,13 @@ def test_ltx2_two_stage_cleanup_outcome_reaches_the_warmup_record(
         )
     )
     strategy.finish_use = Mock()
-    manager.strategy_for = Mock(return_value=strategy)
-    manager.refresh_pipeline(pipeline)
-    batch = SimpleNamespace(is_warmup=True)
-    manager.begin_request([stage], batch, server_args)
-    manager.before_stage(stage, 0, batch, server_args)
+    manager, _ = _manager_for_stage(
+        {"denoise": stage},
+        {"transformer_2": transformer_2},
+        strategy=strategy,
+        is_warmup=True,
+        before_first_stage=True,
+    )
     manager._uses_seen["transformer_2"] = use
     manager._modules_seen["transformer_2"] = transformer_2
     manager.finish_request()
@@ -2249,25 +2269,21 @@ def test_warmup_includes_shared_components_in_stage_use_timeline(monkeypatch):
     audio_dit = torch.nn.Linear(2, 2)
     video_dit = torch.nn.Linear(2, 2)
     vae = torch.nn.Linear(2, 2)
-    pipeline = SimpleNamespace(
-        modules={"audio_dit": audio_dit, "video_dit": video_dit, "vae": vae},
-        _stage_name_mapping={"denoise": denoise_stage, "decode": decode_stage},
-        component_residency_strategies={},
-    )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=Mock())
     # Even a layerwise shared module skipped by the device scan stays attributed.
     monkeypatch.setattr(
         component_manager_module,
         "is_layerwise_offloaded_module",
         lambda module: module is audio_dit,
     )
-    manager.refresh_pipeline(pipeline)
+    manager, server_args = _manager_for_stage(
+        {"denoise": denoise_stage, "decode": decode_stage},
+        {"audio_dit": audio_dit, "video_dit": video_dit, "vae": vae},
+        strategy=Mock(),
+        is_warmup=True,
+        before_first_stage=True,
+    )
     batch = SimpleNamespace(is_warmup=True)
-    manager.begin_request([denoise_stage, decode_stage], batch, server_args)
 
-    manager.before_stage(denoise_stage, 0, batch, server_args)
     manager.ensure_ready(audio_use, module=audio_dit)
     manager.begin_use(video_use, module=video_dit)
     manager.end_stage()
@@ -2311,18 +2327,13 @@ def test_warmup_includes_shared_component_prepared_during_active_use(monkeypatch
     refine_stage = _Stage(refiner_use, vae_use)
     refiner = torch.nn.Linear(2, 2)
     vae = torch.nn.Linear(2, 2)
-    pipeline = SimpleNamespace(
-        modules={"transformer_2": refiner, "vae": vae},
-        _stage_name_mapping={"refine": refine_stage},
-        component_residency_strategies={},
+    manager, _ = _manager_for_stage(
+        {"refine": refine_stage},
+        {"transformer_2": refiner, "vae": vae},
+        strategy=Mock(),
+        is_warmup=True,
+        before_first_stage=True,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=Mock())
-    manager.refresh_pipeline(pipeline)
-    batch = SimpleNamespace(is_warmup=True)
-    manager.begin_request([refine_stage], batch, server_args)
-    manager.before_stage(refine_stage, 0, batch, server_args)
 
     manager.begin_use(refiner_use, module=refiner)
     manager.ensure_ready(vae_use, module=vae)
@@ -2349,20 +2360,7 @@ def test_warmup_includes_shared_component_prepared_during_active_use(monkeypatch
 def test_warmup_tracks_next_request_prefetch_before_idle_snapshot(
     monkeypatch, prefetch_succeeds
 ):
-    stats = {"alloc": 7, "res": 9, "live_alloc": 2, "live_res": 3}
-
-    def reset_peak_memory_stats():
-        stats["alloc"] = stats["live_alloc"]
-        stats["res"] = stats["live_res"]
-
-    _patch_cuda_warmup_platform(
-        monkeypatch,
-        max_memory_allocated=lambda: stats["alloc"],
-        max_memory_reserved=lambda: stats["res"],
-        memory_allocated=lambda: stats["live_alloc"],
-        memory_reserved=lambda: stats["live_res"],
-        reset_peak_memory_stats=reset_peak_memory_stats,
-    )
+    stats = _patch_warmup_stats(monkeypatch, alloc=7, res=9, live_alloc=2, live_res=3)
     use = ComponentUse(
         "denoise",
         "transformer",
@@ -2387,18 +2385,15 @@ def test_warmup_tracks_next_request_prefetch_before_idle_snapshot(
     strategy = Mock()
     strategy.prefetch_for_use.side_effect = prefetch_for_use
     strategy.finish_request.return_value = False
-    pipeline = SimpleNamespace(
-        modules={"transformer": transformer},
-        _stage_name_mapping={"denoise": stage},
-        component_residency_strategies={},
+    manager, server_args = _manager_for_stage(
+        {"denoise": stage},
+        {"transformer": transformer},
+        strategy=strategy,
+        begin_request=False,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=strategy)
     monkeypatch.setattr(
         manager, "_module_device", lambda module: devices["transformer"]
     )
-    manager.refresh_pipeline(pipeline)
     batch = SimpleNamespace(is_warmup=True)
     manager.begin_request([stage], batch, server_args)
     manager.before_stage(stage, 0, batch, server_args)
@@ -2429,24 +2424,20 @@ def test_ordinary_request_skips_warmup_layout_construction(monkeypatch):
     upcoming = ComponentUse("decode", "vae", memory_intensive=True)
     denoise_stage = _Stage(first, second)
     decode_stage = _Stage(upcoming)
-    pipeline = SimpleNamespace(
-        modules={
+    strategy = Mock()
+    strategy.prefetch_for_use.return_value = True
+    strategy.finish_request.return_value = False
+    manager, server_args = _manager_for_stage(
+        {"denoise": denoise_stage, "decode": decode_stage},
+        {
             "transformer": torch.nn.Linear(2, 2),
             "transformer_2": torch.nn.Linear(2, 2),
             "vae": torch.nn.Linear(2, 2),
         },
-        _stage_name_mapping={"denoise": denoise_stage, "decode": decode_stage},
-        component_residency_strategies={},
+        strategy=strategy,
+        is_warmup=False,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    strategy = Mock()
-    strategy.prefetch_for_use.return_value = True
-    strategy.finish_request.return_value = False
-    manager.strategy_for = Mock(return_value=strategy)
-    manager.refresh_pipeline(pipeline)
     batch = SimpleNamespace(is_warmup=False)
-    manager.begin_request([denoise_stage, decode_stage], batch, server_args)
     assert manager._track_warmup_memory is False
 
     stage_used_uses = Mock(
@@ -2470,20 +2461,7 @@ def test_ordinary_request_skips_warmup_layout_construction(monkeypatch):
 
 
 def test_warmup_tail_prefetch_oom_preserves_completed_phases(monkeypatch):
-    stats = {"alloc": 4, "res": 5, "live_alloc": 2, "live_res": 3}
-
-    def reset_peak_memory_stats():
-        stats["alloc"] = stats["live_alloc"]
-        stats["res"] = stats["live_res"]
-
-    _patch_cuda_warmup_platform(
-        monkeypatch,
-        max_memory_allocated=lambda: stats["alloc"],
-        max_memory_reserved=lambda: stats["res"],
-        memory_allocated=lambda: stats["live_alloc"],
-        memory_reserved=lambda: stats["live_res"],
-        reset_peak_memory_stats=reset_peak_memory_stats,
-    )
+    stats = _patch_warmup_stats(monkeypatch)
     use = ComponentUse(
         "denoise",
         "transformer",
@@ -2492,22 +2470,16 @@ def test_warmup_tail_prefetch_oom_preserves_completed_phases(monkeypatch):
         prefetch_after_request=True,
     )
     stage = _Stage(use)
-    transformer = torch.nn.Linear(2, 2)
     strategy = Mock()
     strategy.finish_request.return_value = False
     strategy.prefetch_for_use.side_effect = torch.OutOfMemoryError("CUDA out of memory")
-    pipeline = SimpleNamespace(
-        modules={"transformer": transformer},
-        _stage_name_mapping={"denoise": stage},
-        component_residency_strategies={},
+    manager, _ = _manager_for_stage(
+        {"denoise": stage},
+        {"transformer": torch.nn.Linear(2, 2)},
+        strategy=strategy,
+        is_warmup=True,
+        before_first_stage=True,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=strategy)
-    manager.refresh_pipeline(pipeline)
-    batch = SimpleNamespace(is_warmup=True)
-    manager.begin_request([stage], batch, server_args)
-    manager.before_stage(stage, 0, batch, server_args)
     manager.begin_stage()
     stats["alloc"] = 20
     stats["res"] = 24
@@ -2529,20 +2501,7 @@ def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypa
     from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_module
     from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 
-    stats = {"alloc": 4, "res": 5, "live_alloc": 2, "live_res": 3}
-
-    def reset_peak_memory_stats():
-        stats["alloc"] = stats["live_alloc"]
-        stats["res"] = stats["live_res"]
-
-    _patch_cuda_warmup_platform(
-        monkeypatch,
-        max_memory_allocated=lambda: stats["alloc"],
-        max_memory_reserved=lambda: stats["res"],
-        memory_allocated=lambda: stats["live_alloc"],
-        memory_reserved=lambda: stats["live_res"],
-        reset_peak_memory_stats=reset_peak_memory_stats,
-    )
+    stats = _patch_warmup_stats(monkeypatch)
     use = ComponentUse(
         "denoise",
         "transformer",
@@ -2561,18 +2520,13 @@ def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypa
     strategy = Mock()
     strategy.finish_request.return_value = False
     strategy.prefetch_for_use.side_effect = prefetch_for_use
-    pipeline = SimpleNamespace(
-        modules={"transformer": torch.nn.Linear(2, 2)},
-        _stage_name_mapping={"denoise": stage},
-        component_residency_strategies={},
+    manager, _ = _manager_for_stage(
+        {"denoise": stage},
+        {"transformer": torch.nn.Linear(2, 2)},
+        strategy=strategy,
+        is_warmup=True,
+        before_first_stage=True,
     )
-    server_args = _server_args()
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.strategy_for = Mock(return_value=strategy)
-    manager.refresh_pipeline(pipeline)
-    batch = SimpleNamespace(is_warmup=True)
-    manager.begin_request([stage], batch, server_args)
-    manager.before_stage(stage, 0, batch, server_args)
     manager.begin_stage()
     stats["alloc"] = 20
     stats["res"] = 24
@@ -2592,7 +2546,6 @@ def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypa
             req=SimpleNamespace(metrics=None),
             workload=(64, 64, 1, 1),
             baseline_allocated_bytes=2,
-            baseline_reserved_bytes=3,
             succeeded=False,
         )
 
@@ -2614,15 +2567,6 @@ def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypa
     assert "request:untracked" not in record.phase_peak_allocated_bytes
 
 
-def _manager_for_stage(stage, modules):
-    pipeline = _residency_pipeline(modules, {"stage": stage})
-    server_args = SimpleNamespace(enable_layerwise_nvtx_marker=False)
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request([stage], SimpleNamespace(is_warmup=False), server_args)
-    return manager, server_args
-
-
 def test_declared_use_dtypes_skips_components_whose_uses_disagree():
     """Only a dtype every use agrees on may be baked into a layerwise host store;
     an I2V VAE encodes in fp32 and decodes in bf16, so it keeps its load dtype."""
@@ -2641,14 +2585,14 @@ def test_declared_use_dtypes_skips_components_whose_uses_disagree():
 
 
 def _dtype_manager(stage, modules, residency="resident"):
-    pipeline = _residency_pipeline(modules, {"stage": stage})
     server_args = SimpleNamespace(
         enable_layerwise_nvtx_marker=False,
         residency_mode=lambda _: residency,
         pin_cpu_memory=False,
     )
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
+    manager, _ = _manager_for_stage(
+        stage, modules, server_args=server_args, begin_request=False
+    )
     return manager
 
 
@@ -2875,12 +2819,13 @@ def _server_args_with_component_offload(component_name):
 
 def test_explicit_component_offload_requires_a_declared_request_use():
     stage = _Stage()
-    pipeline = _residency_pipeline(
-        {"auxiliary": torch.nn.Linear(2, 2)}, {"stage": stage}
-    )
     server_args = _server_args_with_component_offload("auxiliary")
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
+    manager, _ = _manager_for_stage(
+        stage,
+        {"auxiliary": torch.nn.Linear(2, 2)},
+        server_args=server_args,
+        begin_request=False,
+    )
 
     with pytest.raises(
         ComponentResidencyError,
@@ -2891,14 +2836,11 @@ def test_explicit_component_offload_requires_a_declared_request_use():
 
 def test_declared_component_use_admits_explicit_component_offload():
     stage = _Stage(ComponentUse("stage", "auxiliary"))
-    pipeline = _residency_pipeline(
-        {"auxiliary": torch.nn.Linear(2, 2)}, {"stage": stage}
+    _manager_for_stage(
+        stage,
+        {"auxiliary": torch.nn.Linear(2, 2)},
+        server_args=_server_args_with_component_offload("auxiliary"),
     )
-    server_args = _server_args_with_component_offload("auxiliary")
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
-
-    manager.begin_request([stage], SimpleNamespace(is_warmup=False), server_args)
 
 
 @pytest.mark.parametrize(
@@ -2908,14 +2850,15 @@ def test_partial_execution_validates_the_full_pipeline(mode):
     validation = _Stage()
     encoding = _Stage(ComponentUse("encode", "text_encoder"))
     denoising = _Stage(ComponentUse("denoise", "transformer"))
-    pipeline = _residency_pipeline(
-        {name: torch.nn.Linear(2, 2) for name in ("text_encoder", "transformer")},
-        {"validate": validation, "encode": encoding, "denoise": denoising},
-    )
+    modules = {name: torch.nn.Linear(2, 2) for name in ("text_encoder", "transformer")}
     server_args = _server_args_with_component_offload("transformer")
-    server_args.component_residency = dict.fromkeys(pipeline.modules, mode)
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
+    server_args.component_residency = dict.fromkeys(modules, mode)
+    manager, _ = _manager_for_stage(
+        {"validate": validation, "encode": encoding, "denoise": denoising},
+        modules,
+        server_args=server_args,
+        begin_request=False,
+    )
 
     for stages in ([validation], [encoding, denoising]):
         manager.begin_request(stages, SimpleNamespace(is_warmup=False), server_args)
@@ -3074,17 +3017,12 @@ def test_adjacent_stages_reuse_the_same_component_interval():
     second_use = ComponentUse("second", "text_encoder")
     first_stage = _Stage(first_use)
     second_stage = _Stage(second_use)
-    pipeline = _residency_pipeline(
-        {"text_encoder": module}, {"first": first_stage, "second": second_stage}
-    )
-    server_args = SimpleNamespace(enable_layerwise_nvtx_marker=False)
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request(
-        [first_stage, second_stage], SimpleNamespace(is_warmup=False), server_args
-    )
     strategy = Mock()
-    manager.strategy_for = Mock(return_value=strategy)
+    manager, server_args = _manager_for_stage(
+        {"first": first_stage, "second": second_stage},
+        {"text_encoder": module},
+        strategy=strategy,
+    )
 
     manager.before_stage(first_stage, 0, SimpleNamespace(is_warmup=False), server_args)
     manager.begin_stage()
@@ -3104,16 +3042,9 @@ def test_adjacent_same_component_replacement_finishes_old_instance():
     second_use = ComponentUse("second", "text_encoder")
     first_stage = _Stage(first_use)
     second_stage = _Stage(second_use)
-    pipeline = _residency_pipeline(
-        {"text_encoder": first_module}, {"first": first_stage, "second": second_stage}
-    )
-    server_args = SimpleNamespace(enable_layerwise_nvtx_marker=False)
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
-    manager.begin_request(
-        [first_stage, second_stage],
-        SimpleNamespace(is_warmup=False),
-        server_args,
+    manager, _ = _manager_for_stage(
+        {"first": first_stage, "second": second_stage},
+        {"text_encoder": first_module},
     )
     first_strategy = Mock()
     second_strategy = Mock()
@@ -3192,16 +3123,11 @@ def _dual_expert_manager():
     }
     denoise = _Stage(*uses.values())
     decode = _Stage(ComponentUse("decode", "vae", memory_intensive=True))
-    pipeline = _residency_pipeline(
-        {name: torch.nn.Linear(2, 2) for name in (*names, "vae")},
+    manager, _ = _manager_for_stage(
         {"denoise": denoise, "decode": decode},
+        {name: torch.nn.Linear(2, 2) for name in (*names, "vae")},
+        before_first_stage=True,
     )
-    server_args = SimpleNamespace(enable_layerwise_nvtx_marker=False)
-    manager = ComponentResidencyManager(pipeline, server_args)
-    manager.refresh_pipeline(pipeline)
-    batch = SimpleNamespace(is_warmup=False)
-    manager.begin_request([denoise, decode], batch, server_args)
-    manager.before_stage(denoise, 0, batch, server_args)
     return manager, uses
 
 

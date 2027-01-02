@@ -18,7 +18,6 @@ export const config = (() => {
               "--text-encoder-cpu-offload false",
               "--vae-config.use-parallel-decode true",
               "--vae-config.parallel-decode-mode spatial",
-              "--enable-torch-compile false",
             ]),
       ],
     ];
@@ -50,7 +49,6 @@ export const config = (() => {
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {

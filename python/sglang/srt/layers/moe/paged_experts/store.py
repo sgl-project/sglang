@@ -190,6 +190,23 @@ class HostExpertStore:
             return torch.empty(shape, dtype=dtype, device="cpu")
         return pinned_host(shape, dtype)
 
+    def use_transposed_rows(self, name: str, *, deinterleave: bool = False) -> None:
+        """Repack after cache writes finish, using one expert's worth of CPU scratch."""
+        host = self.host[name]
+        num_experts, rows, columns = host.shape
+        physical = host.view(num_experts, columns, rows)
+        scratch = torch.empty((columns, rows), dtype=host.dtype, device="cpu")
+        for source, dest in zip(host, physical):
+            transposed = source.t()
+            if deinterleave:
+                gate, up = scratch.chunk(2, dim=-1)
+                gate.copy_(transposed[:, ::2])
+                up.copy_(transposed[:, 1::2])
+            else:
+                scratch.copy_(transposed)
+            dest.copy_(scratch)
+        self.host[name] = physical.transpose(1, 2)
+
     @contextlib.contextmanager
     def host_planned(self):
         """Around the planning and the waves of a host-planned step."""
@@ -220,11 +237,18 @@ class HostExpertStore:
             row_bytes = host[0].numel() * host.element_size()
             if row_bytes == 0:
                 continue  # e.g. GPTQ without act-order keeps empty g_idx tensors
-            if not (gpu.is_contiguous() and row_bytes % 2 == 0):
+            same_dense_layout = host.is_contiguous() and gpu.is_contiguous()
+            if not same_dense_layout and host.ndim == gpu.ndim == 3:
+                same_dense_layout = (
+                    host.stride() == gpu.stride()
+                    and host.transpose(1, 2).is_contiguous()
+                    and gpu.transpose(1, 2).is_contiguous()
+                )
+            if not (same_dense_layout and row_bytes % 2 == 0):
                 raise RuntimeError(
-                    f"Paged experts: CUDA graphs need contiguous expert rows of an even "
-                    f"size; {name} has {row_bytes} bytes per expert, "
-                    f"contiguous={gpu.is_contiguous()}"
+                    f"Paged experts: device gathers need matching dense expert rows "
+                    f"of even size; {name} has {row_bytes} bytes per expert, "
+                    f"host strides={host.stride()}, device strides={gpu.stride()}"
                 )
             hosts.append(_as_int64(paged_experts_host_device_pointer(host)))
             gpus.append(_as_int64(gpu.data_ptr()))

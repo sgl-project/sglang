@@ -66,7 +66,7 @@ def _request(
     uncond_len,
     edit,
     dtype,
-    quality=None,
+    quality="lossless",
     skip_softmax=None,
 ):
     generator = torch.Generator().manual_seed(1)
@@ -127,7 +127,7 @@ def _denoise_step(
     stage=None,
     resident_layers=0,
     free_gib=1024.0,
-    quality=None,
+    quality="lossless",
     skip_softmax=None,
     steps=1,
     reusable_bytes=0,
@@ -375,7 +375,13 @@ def test_exact_quality_runs_cfg_serially(single_process_model_parallel):
     """Batching changes the reduction order, which the bit-exact tier forbids."""
     model = _tiny_dit(QwenImageDitConfig())
     serial, _ = _denoise_step(
-        QwenImagePipelineConfig(), model, 7, 3, edit=False, streamed=False
+        QwenImagePipelineConfig(),
+        model,
+        7,
+        3,
+        edit=False,
+        streamed=False,
+        quality="exact",
     )
     out, widths = _denoise_step(
         QwenImagePipelineConfig(),

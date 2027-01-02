@@ -10,7 +10,6 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
 import itertools
 import os
 
@@ -18,7 +17,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.speculative.dflash_select import (
     dflash_local_topk,
@@ -30,8 +28,8 @@ from sglang.kernels.ops.speculative.dflash_select import (
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     request_symm_workspace,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -45,17 +43,10 @@ MAX_ROWS, MAX_K = 512, 32
 def _lease():
     """Per worker: the group of every rank and its symmetric workspace (None when it cannot host one)."""
     local_rank = int(os.environ["LOCAL_RANK"])
-    world = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = ps.init_world_group(
-        ranks=list(range(world)), local_rank=local_rank, backend="nccl"
-    )
-    get_parallel().override_permanently(world_group=ps._WORLD)
-    atexit.register(dist.destroy_process_group)
+    coord = init_world_group_once(non_default_stream=False, silence_logging=False)
     request = get_dflash_select_workspace_request(MAX_ROWS, MAX_K)
     return request_symm_workspace(
-        ps._WORLD.cpu_group, torch.device("cuda", local_rank), request
+        coord.cpu_group, torch.device("cuda", local_rank), request
     )
 
 

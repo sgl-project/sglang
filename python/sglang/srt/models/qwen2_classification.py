@@ -77,7 +77,7 @@ class Qwen2ForSequenceClassification(nn.Module):
         for name, w in weights:
             if not name.startswith("lm_head"):
                 filtered_weights.append((name, w))
-        return Qwen2ForCausalLM._legacy_load_weights(self, filtered_weights)
+        return Qwen2ForCausalLM.load_weights(self, filtered_weights)
 
 
 EntryClass = [
