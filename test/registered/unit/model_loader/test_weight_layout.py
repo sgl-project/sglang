@@ -18,6 +18,7 @@ from torch import nn
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config
@@ -165,6 +166,7 @@ class TestWeightLayout(CustomTestCase):
             model = nn.ModuleDict(
                 {
                     "out": RowParallelLinear(16, 16, bias=False),
+                    "rep": ReplicatedLinear(16, 16, bias=False),
                     # Both ranks have a copy of the one head of K and V.
                     "qkv": QKVParallelLinear(16, 8, 2, 1),
                     "mlp": MergedColumnParallelLinear(
@@ -180,6 +182,7 @@ class TestWeightLayout(CustomTestCase):
             )
         shapes = {
             "out.weight": (16, 16),
+            "rep.weight": (16, 16),
             "q.weight": (16, 16),
             "q.bias": (16,),
             **{f"{name}.weight": (8, 16) for name in "kv"},
@@ -216,6 +219,7 @@ class TestWeightLayout(CustomTestCase):
         check({})
         for name, shape in (
             ("out.weight", (16, 13)),
+            ("rep.weight", (14, 16)),
             ("q.weight", (13, 16)),
             # This dimension is not split, so only the copy would stop it.
             ("q.weight", (16, 15)),
@@ -348,6 +352,8 @@ class TestWeightLayout(CustomTestCase):
         weights = _checkpoint()
         with self.assertRaisesRegex(RuntimeError, "tok.weight arrived twice"):
             plan.load([*weights.items(), ("tok.weight", weights["tok.weight"])])
+        with self.assertRaisesRegex(RuntimeError, "norm.weight: expected"):
+            plan.load({**weights, "norm.weight": torch.tensor([5.0])}.items())
         del weights["blocks.1.bottom"]
         with self.assertRaisesRegex(RuntimeError, "blocks.1.bottom"):
             plan.load(weights.items())
@@ -395,8 +401,14 @@ class TestWeightLayout(CustomTestCase):
         class Subclass(_Model):
             """Its checkpoint may differ from the parent's."""
 
+        class StaticChooser(nn.Module):
+            @staticmethod
+            def weight_layout(config, names):
+                return ModelLayout()
+
         self.assertIsNone(get_weight_layout(Subclass()))
         self.assertIsNone(get_weight_layout(_Model(model_type="other")))
+        self.assertIs(get_weight_layout(StaticChooser()), StaticChooser.weight_layout)
         # A dict asks for values inside a config attribute, which can be a dict itself.
         inside = ModelLayout(when={"quantization": {"method": "fp8"}})
         for quantization, applies in (
@@ -415,6 +427,8 @@ class TestWeightLayout(CustomTestCase):
             ({"a?.b": "c"}, "is not a module or parameter"),
             # A placeholder is a whole part of a path.
             ({"a{n}": "b"}, "is not a module or parameter"),
+            ({"layers.{0}": "blocks"}, "is not a module or parameter"),
+            ({"layers.{n}": "blocks.{0}"}, "is not a checkpoint name"),
             ({"a": "b "}, "is not a checkpoint name"),
             ({"a": "b.{layer}"}, "uses .*layer.*, but its key does not"),
             ({"a.{n}.b.{n}": "c"}, "has a placeholder twice"),

@@ -20,11 +20,13 @@ from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.parameter import (
     BlockQuantScaleParameter,
     ChannelQuantScaleParameter,
+    PerTensorScaleParameter,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 
@@ -54,12 +56,12 @@ class LoadStep(msgspec.Struct, frozen=True, eq=False):
             raise Mismatch(f"the checkpoint has no {', '.join(absent)}")
         try:
             value = self._value(headers)
-            for check in self.checks:
-                check(value)
         except Mismatch:
             raise
         except Exception as e:
             raise Mismatch(f"{self.via} rejects {', '.join(self.inputs)}: {e}") from e
+        for check in self.checks:
+            check(value)
 
     @torch.no_grad()
     def run(self, tensors: Mapping[str, torch.Tensor]) -> None:
@@ -121,7 +123,11 @@ def _check_shape(param: nn.Parameter, value: torch.Tensor) -> None:
     pads, so with one, only two things are certain: another number of dimensions, and a
     size of 1 that the copy would repeat. One value fits one value in any shape.
     """
-    if value.shape == param.shape or value.numel() == param.numel() == 1:
+    if (
+        value.shape == param.shape
+        or value.numel() == param.numel() == 1
+        or (isinstance(param, PerTensorScaleParameter) and value.numel() == 1)
+    ):
         return
     if (
         not hasattr(param, "weight_loader")
@@ -178,13 +184,17 @@ def _check_linear(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
             size = sizes[shard]
         else:
             return
+    elif isinstance(layer, ReplicatedLinear):
+        split, size = None, 0
     else:
         return
     expected = list(layer.weight.shape if block_scale else tensor.shape)
     if split is not None:
         expected[split] = size
     if block_scale:
-        blocks = layer._scale_block_size()
+        blocks = list(layer._scale_block_size())
+        if getattr(tensor, "format_ue8m0", False):
+            blocks[0] = 1
         expected = [-(-n // block) for n, block in zip(expected, blocks)]
     if list(value.shape) != expected:
         raise Mismatch(

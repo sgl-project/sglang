@@ -188,6 +188,9 @@ class LoadPlan:
                 use_async = all(map(should_async_load, tensors.values()))
                 if use_async:
                     room.acquire()
+                    if failed.is_set():
+                        room.release()
+                        break
                 maybe_executor_submit(
                     executor=executor,
                     futures=futures,
@@ -211,6 +214,12 @@ class LoadPlan:
                 continue
             if name not in missing:
                 raise RuntimeError(f"{name} arrived twice")
+            expected = self._checkpoint[name]
+            if tensor.shape != expected.shape or tensor.dtype != expected.dtype:
+                raise RuntimeError(
+                    f"{name}: expected {tuple(expected.shape)} {expected.dtype}, "
+                    f"got {tuple(tensor.shape)} {tensor.dtype}"
+                )
             missing.remove(name)
             for step in self._readers[name]:
                 arrived[step][name] = tensor

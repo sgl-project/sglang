@@ -12,9 +12,9 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
-_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_]\w*)\}")
 # A placeholder is a whole part, as the number that it stands for.
-_PART = r"(\w+|\{\w+\})"
+_PART = r"(\w+|\{[A-Za-z_]\w*\})"
 _PATH = re.compile(rf"({_PART}(\.{_PART})*)?")
 # A number that is a part of a name, or an index in brackets.
 _NUMBER = re.compile(r"(?<=[.\[])\d+(?=[.\]]|$)")

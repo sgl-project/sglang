@@ -110,6 +110,8 @@ def get_weight_layout(
     checkpoint would otherwise load through its parent's layout.
     """
     declared = vars(type(model)).get("weight_layout")
+    if isinstance(declared, staticmethod):
+        declared = declared.__func__
     if isinstance(declared, ModelLayout) and not declared.applies_to(model.config):
         return None
     return declared
