@@ -193,8 +193,9 @@ class RuntimeEndpoint(BaseBackend):
         self._assert_success(res)
 
         obj = res.json()
-        comp = obj["text"]
-        return comp, obj["meta_info"]
+        if isinstance(obj, list):
+            return [item["text"] for item in obj], [item["meta_info"] for item in obj]
+        return obj["text"], obj["meta_info"]
 
     def generate_stream(
         self,
