@@ -155,7 +155,12 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                                 embedding_port=embedding_port,
                             )
                         )
-                    await asyncio.gather(*tasks)
+                    if not all(await asyncio.gather(*tasks)):
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details(
+                            f"no staged embedding for req_id={request.req_id}"
+                        )
+                        return encoder_pb2.EncodeResponse()
                     await self.encoder.release_request(request.req_id)
                 return encoder_pb2.EncodeResponse()
             elif get_disagg().encoder_transfer_backend == "zmq_to_tokenizer":
