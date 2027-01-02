@@ -41,6 +41,9 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.spec_sampling_mask import (
+    capture_eagle_greedy_sampling_mask,
+)
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
@@ -985,6 +988,14 @@ def run_eagle_verify(
             accept.accept_lens,
             accept.accept_index,
         )
+        if (
+            batch.sampling_info is not None
+            and batch.sampling_info.sampling_mask_batch_indices is not None
+            and not batch.forward_mode.is_idle()
+        ):
+            capture_eagle_greedy_sampling_mask(
+                batch.sampling_info, logits_output, predict, accept_index, accept_lens
+            )
         if (c := target_worker.model_runner.canary_manager) is not None:
             c.on_verify_accept(
                 logits_output=logits_output,
@@ -1028,6 +1039,21 @@ def run_eagle_verify(
         accept.accept_lens,
         accept.accept_index,
     )
+    if (
+        sampling_info is not None
+        and sampling_info.sampling_mask_batch_indices is not None
+        and not batch.forward_mode.is_idle()
+    ):
+        if logits_output.sampling_mask_output is None:
+            capture_eagle_greedy_sampling_mask(
+                sampling_info, logits_output, predict, accept_index, accept_lens
+            )
+        elif sampling_info.facts.custom_logit_processor:
+            logits_output.sampling_mask_output.num_accept_tokens = (
+                accept_lens.index_select(
+                    0, sampling_info.sampling_mask_batch_indices
+                ).clone()
+            )
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
     if fused_commit_outputs and topk == 1:

@@ -672,6 +672,25 @@ def _verify_uses_greedy(
     return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
 
 
+def is_eagle_sampling_verify_available() -> bool:
+    """Whether EAGLE verify can commit stochastic (non-greedy) samples on this backend."""
+    return not _verify_uses_greedy(
+        is_all_greedy=False,
+        is_cpu=_is_cpu,
+        is_hip=_is_hip,
+        is_xpu=_is_xpu,
+        use_rejection_sampling=get_spec().speculative_use_rejection_sampling,
+    )
+
+
+def _needs_mask_target_probs(sampling_info) -> bool:
+    """Whether EAGLE verify must materialize dense target probabilities for sampling-mask capture."""
+    return (
+        not sampling_info.facts.all_greedy
+        and getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
+    )
+
+
 def _can_use_sparse_uno_tree_target_sampling(
     max_top_k: Optional[int],
     sampling_info: SamplingBatchInfo,
@@ -918,10 +937,11 @@ def eagle_sample(
         if logits_layout is not None and logits_layout.kind == "vocab"
         else None
     )
+    need_mask_probs = _needs_mask_target_probs(sampling_info)
     if vocab_shard is not None and not _sharded_sampling_applies(
         verify_input=verify_input,
         facts=sampling_info.facts,
-        return_logprob=batch.return_logprob,
+        return_logprob=(batch.return_logprob or need_mask_probs),
         has_local_keys=local_keys is not None,
     ):
         logits = logits_output.gather_vocab_shard()
@@ -983,9 +1003,14 @@ def _tree_accept(
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
     )
-    sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
-        uno_target_max_top_k,
-        sampling_info,
+    need_mask_probs = _needs_mask_target_probs(sampling_info)
+    sparse = (
+        not greedy
+        and not need_mask_probs
+        and _can_use_sparse_uno_tree_target_sampling(
+            uno_target_max_top_k,
+            sampling_info,
+        )
     )
     sharded_predict = None
     if vocab_shard is not None:
@@ -1163,6 +1188,7 @@ def _tree_accept(
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
     else:
+        captured_target_probs = None
         if next_token_logits.device.type == "mlu":
             from sglang.srt.hardware_backend.mlu.speculative.sampling import (
                 sample_verify,
@@ -1186,8 +1212,12 @@ def _tree_accept(
             else:
                 sampling_fn = tree_speculative_sampling_target_only
 
-            if use_rejection_sampling and _can_use_sparse_rejection_target_probs(
-                uno_target_max_top_k, sampling_info
+            if (
+                use_rejection_sampling
+                and not need_mask_probs
+                and _can_use_sparse_rejection_target_probs(
+                    uno_target_max_top_k, sampling_info
+                )
             ):
                 target_probs = _sparse_rejection_target_probs(
                     next_token_logits,
@@ -1269,6 +1299,7 @@ def _tree_accept(
                 threshold_acc=get_spec().speculative_accept_threshold_acc,
                 deterministic=True,
             )
+            captured_target_probs = target_probs if need_mask_probs else None
             del (
                 target_probs,
                 draft_probs,
@@ -1292,6 +1323,22 @@ def _tree_accept(
                 tp_group.broadcast(predict, src=0)
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
+
+        if captured_target_probs is not None:
+            from sglang.srt.speculative.spec_sampling_mask import (
+                capture_eagle_sampling_mask_from_probs,
+            )
+
+            capture_eagle_sampling_mask_from_probs(
+                sampling_info=sampling_info,
+                logits_output=logits_output,
+                target_probs=captured_target_probs,
+                predict=predict,
+                accept_index=accept_index,
+                accept_lens=num_correct_drafts + 1,
+                tp_group=tp_group,
+            )
+            del captured_target_probs
 
     if SIMULATE_ACC_LEN > 0 and accept_lens is None:
         # Do simulation. The helper builds (and returns) a replacement
