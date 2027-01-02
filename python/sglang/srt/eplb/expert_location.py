@@ -972,6 +972,13 @@ def compute_initial_expert_location_metadata(
     if data == "trivial":
         return ExpertLocationMetadata.init_trivial(model_config, moe_ep_rank)
 
+    if data == "covariance":
+        from sglang.srt.eplb.covariance_init import compute_covariance_initial_map
+
+        return ExpertLocationMetadata.init_by_mapping(
+            model_config, compute_covariance_initial_map(model_config), moe_ep_rank
+        )
+
     # TODO unify with the utils function
     if data.endswith(".pt"):
         data_dict = torch.load(data, weights_only=True, map_location="cpu")
