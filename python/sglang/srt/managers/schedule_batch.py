@@ -3,6 +3,7 @@ from __future__ import annotations
 from sglang.srt.runtime_context import (
     get_disagg,
     get_schedule,
+    get_serving,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import is_pin_memory_available
@@ -571,6 +572,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     has_grammar: bool = False
 
     has_bidir_reqs: bool = False
+    has_eviction_reqs: bool = False
 
     # The sum of all sequence lengths
     seq_lens_sum: int = None
@@ -673,6 +675,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 any(req.bidir_prefix_len >= 0 for req in reqs)
                 if has_bidir_reqs is None
                 else has_bidir_reqs
+            ),
+            has_eviction_reqs=(
+                bool(reqs)
+                and get_serving().enable_streaming_session
+                and any(req.eviction_request is not None for req in reqs)
             ),
             device=device,
             spec_algorithm=spec_algorithm,
@@ -1409,6 +1416,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.reqs = []
             self._clear_tracking()
             self.has_bidir_reqs = False
+            self.has_eviction_reqs = False
             # Release the requests the decode rows hold.
             self.decode_rows = None
             self.return_hidden_states = False
@@ -1457,6 +1465,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.has_grammar = any(req.grammar for req in self.reqs)
         self.has_bidir_reqs = self.has_bidir_reqs and any(
             req.bidir_prefix_len >= 0 for req in self.reqs
+        )
+        self.has_eviction_reqs = self.has_eviction_reqs and any(
+            req.eviction_request is not None for req in self.reqs
         )
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
@@ -1527,6 +1538,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_logprob = self.return_logprob or other.return_logprob
         self.has_grammar = self.has_grammar or other.has_grammar
         self.has_bidir_reqs = self.has_bidir_reqs or other.has_bidir_reqs
+        self.has_eviction_reqs = self.has_eviction_reqs or other.has_eviction_reqs
         self.return_hidden_states_mode = max(
             self.return_hidden_states_mode, other.return_hidden_states_mode
         )
@@ -1558,6 +1570,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_logprob=self.return_logprob,
             has_grammar=self.has_grammar,
             has_bidir_reqs=self.has_bidir_reqs,
+            has_eviction_reqs=self.has_eviction_reqs,
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,

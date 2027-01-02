@@ -495,6 +495,12 @@ from sglang.srt.rust_server.server import (
 )
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.session.attention_eviction import (
+    EvictionRollbackSnapshot,
+    eviction_can_stop_early,
+    needs_eviction_rollback_snapshot,
+    supports_eviction_rollback_snapshot,
+)
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
@@ -2679,9 +2685,9 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            last_result_pending = bool(self.inflight_steps)
+            pending_step = self.inflight_steps.oldest() if self.inflight_steps else None
             process_last_batch_early = (
-                last_result_pending
+                pending_step is not None
                 and self.should_process_last_batch_early(self.last_batch)
             )
             if process_last_batch_early:
@@ -2711,9 +2717,13 @@ class Scheduler(
             else:
                 self._sched_idled = True
 
-            # Process the last batch
+            # Process the last batch (skip if already drained during ingest or planning)
             if self.last_batch:
-                if last_result_pending and not process_last_batch_early:
+                if (
+                    pending_step is not None
+                    and self.inflight_steps
+                    and self.inflight_steps.oldest() is pending_step
+                ):
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -4401,6 +4411,8 @@ class Scheduler(
         ):
             # Session exists and is not closing: create request from session
             session = self.session_controller.get(session_id)
+            if session.streaming:
+                self._drain_if_same_session_inflight(session)
             req = session.create_req(
                 recv_req,
                 self.tokenizer,
@@ -6533,16 +6545,48 @@ class Scheduler(
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             if finishing_reqs:
                 running_batch.batch_is_full = False
+            held_indices: Optional[List[int]] = None
+            mix_indices: Optional[List[int]] = None
+            if running_batch.has_eviction_reqs:
+                for i, req in enumerate(running_batch.reqs):
+                    if self._eviction_req_needs_sync_before_decode(req):
+                        if held_indices is None:
+                            held_indices = [i]
+                            mix_indices = list(range(i))
+                        else:
+                            held_indices.append(i)
+                    elif mix_indices is not None:
+                        mix_indices.append(i)
+                if held_indices is not None and not mix_indices:
+                    new_batch.decoding_reqs = None
+                    return running_batch
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
-                running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
-                new_batch.decoding_reqs = running_batch.reqs
-                running_batch = ScheduleBatch(
-                    reqs=[], batch_is_full=running_batch.batch_is_full
-                )
+            can_mix = not running_batch.is_empty() and (
+                running_batch.check_decode_mem(selected_indices=mix_indices)
+                if mix_indices is not None
+                else running_batch.check_decode_mem()
+            )
+            if can_mix:
+                if held_indices is not None:
+                    # hold back only dependent eviction rows so regular running
+                    # requests still mix into this prefill step
+                    mix_batch = copy.copy(running_batch)
+                    mix_batch.filter_batch(keep_indices=mix_indices)
+                    running_batch.filter_batch(keep_indices=held_indices)
+                    running_batch.batch_is_full = False
+                else:
+                    mix_batch = running_batch
+                mix_batch.prepare_for_decode()
+                new_batch.mix_with_running(mix_batch)
+                new_batch.decoding_reqs = mix_batch.reqs
+                if held_indices is None:
+                    running_batch = ScheduleBatch(
+                        reqs=[], batch_is_full=running_batch.batch_is_full
+                    )
+            else:
+                new_batch.decoding_reqs = None
         else:
             new_batch.decoding_reqs = None
 
@@ -6702,16 +6746,123 @@ class Scheduler(
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
 
+    def _drain_if_same_session_inflight(self, session) -> bool:
+        """Serialize consecutive turns of one streaming session against pending overlap steps."""
+        if (
+            session._inflight
+            and self.inflight_steps
+            and session._inflight_req.inflight_steps > 0
+        ):
+            self._drain_overlap_results()
+            return True
+        return False
+
+    def _eviction_req_needs_sync_before_decode(self, req: Req) -> bool:
+        """Whether an in-flight eviction turn must settle on CPU before its next decode.
+
+        1. DFLASH verify clamps accept length against committed output_ids and must
+           not overwrite GDN state with an extra speculative verify step.
+        2. Non-speculative early-stoppable turns fall back to sync when two eager
+           ping-pong rollback slots are unavailable (e.g. --disable-radix-cache or lazy).
+        """
+        if req.eviction_request is None or req.inflight_steps <= 0:
+            return False
+        if not self.spec_algorithm.is_none():
+            return True
+        if not eviction_can_stop_early(req):
+            return False
+        mamba = get_exec().mamba
+        return not supports_eviction_rollback_snapshot(
+            req,
+            enable_decode_tracking=mamba.enable_mamba_decode_tracking,
+            lazy=mamba.enable_mamba_extra_buffer_lazy,
+        )
+
+    def _drain_for_eviction_decode_if_needed(
+        self, running_batch: ScheduleBatch
+    ) -> bool:
+        if not self.inflight_steps:
+            return False
+        if not any(
+            self._eviction_req_needs_sync_before_decode(r) for r in running_batch.reqs
+        ):
+            return False
+        self._drain_overlap_results()
+        return True
+
+    def _capture_eviction_rollback_snapshots(
+        self, batch: ScheduleBatch
+    ) -> Optional[Dict[int, EvictionRollbackSnapshot]]:
+        """Record per-row GDN rollback snapshots on forward_stream for eviction turns."""
+        if not batch.has_eviction_reqs or not batch.spec_algorithm.is_none():
+            return None
+        if batch.forward_mode.is_decode():
+            plan = batch.decode_tracking
+            if plan is None or plan.boundaries is None:
+                return None
+            snapshots: Dict[int, EvictionRollbackSnapshot] = {}
+            for i, (req, written) in enumerate(
+                zip(batch.reqs, plan.boundaries.mask, strict=True)
+            ):
+                if req.eviction_request is not None and written:
+                    snapshots[i] = EvictionRollbackSnapshot(
+                        slot_pos=plan.positions[i],
+                        committed_len=req.kv.kv_committed_len,
+                    )
+            return snapshots or None
+
+        if not batch.forward_mode.is_extend():
+            return None
+        mamba = get_exec().mamba
+        src_indices: List[torch.Tensor] = []
+        dst_indices: List[torch.Tensor] = []
+        snapshots = {}
+        for i, req in enumerate(batch.reqs):
+            if req is batch.chunked_req or not needs_eviction_rollback_snapshot(
+                req,
+                enable_decode_tracking=mamba.enable_mamba_decode_tracking,
+                lazy=mamba.enable_mamba_extra_buffer_lazy,
+            ):
+                continue
+            slot_pos = req.decode_batch_idx & 1
+            src_indices.append(req.kv.mamba_pool_idx)
+            dst_indices.append(req.kv.mamba_ping_pong_track_buffer[slot_pos])
+            snapshots[i] = EvictionRollbackSnapshot(
+                slot_pos=slot_pos,
+                committed_len=req.kv.kv_committed_len,
+            )
+        if src_indices:
+            state = self.token_to_kv_pool_allocator.state
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).copy_state(
+                state.sub_pool,
+                torch.stack(src_indices),
+                torch.stack(dst_indices),
+            )
+        return snapshots or None
+
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
-        """Requests whose step in flight commits their last output by length."""
+        """Requests whose step in flight commits their last output by length or abort."""
         if not self.enable_skip_finishing_decode:
             return []
+        has_eviction = batch.has_eviction_reqs
         return [
             req
             for req in batch.reqs
             if req.inflight_steps > 0
             and req.beam_group is None
-            and req.next_output_finishes_by_length()
+            and (
+                req.next_output_finishes_by_length()
+                or (
+                    has_eviction
+                    and req.eviction_request is not None
+                    and (
+                        req.to_finish is not None
+                        or req.discard_output_reason is not None
+                    )
+                )
+            )
         ]
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
@@ -6733,6 +6884,14 @@ class Scheduler(
         if batch.is_empty():
             batch.batch_is_full = False
             return batch
+
+        if batch.has_eviction_reqs and self._drain_for_eviction_decode_if_needed(batch):
+            # the drain already processed every inflight result (including finishing_reqs)
+            finishing_reqs = []
+            batch.filter_batch()
+            if batch.is_empty():
+                batch.batch_is_full = False
+                return batch
 
         if self.uocr_runtime is not None:
             # Retained document windows yield to running requests before retraction.
@@ -7019,6 +7178,9 @@ class Scheduler(
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.active_worker.forward_batch_generation(
                             batch, **fwd_kwargs
+                        )
+                        batch_result.eviction_rollback_snapshots = (
+                            self._capture_eviction_rollback_snapshots(batch)
                         )
                         if checker is not None:
                             checker.on_result_ready(

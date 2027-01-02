@@ -93,6 +93,7 @@ class _FakeBatch:
     def __init__(self, reqs):
         self.reqs = reqs
         self.has_grammar = any(req.grammar is not None for req in reqs)
+        self.has_eviction_reqs = False
         self.forward_mode = _FakeForwardMode()
         self.spec_algorithm = _FakeSpecAlgorithm()
         self.return_logprob = False

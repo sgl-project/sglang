@@ -907,12 +907,22 @@ class SessionController:
         session_id = recv_req.session_id
         if getattr(recv_req, "attention_eviction", False):
             from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-            from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
+            from sglang.srt.runtime_context import (
+                get_disagg,
+                get_exec,
+                get_schedule,
+                get_spec,
+            )
 
             spec_alg = get_spec().speculative_algorithm
             spec_ok = (
                 spec_alg is None
                 or SpeculativeAlgorithm.from_string(spec_alg).is_dflash()
+            )
+            # no_buffer does not support overlap scheduling (also asserted in mamba_hook)
+            strategy_ok = (
+                get_schedule().disable_overlap_schedule
+                or get_exec().mamba.mamba_radix_cache_strategy != "no_buffer"
             )
             supported = (
                 bool(recv_req.streaming)
@@ -921,14 +931,15 @@ class SessionController:
                 and self.tree_cache.req_to_token_pool.holds_state_slots
                 and self.tree_cache.token_to_kv_pool_allocator.state.can_resume_after_decode
                 and spec_ok
-                and get_schedule().disable_overlap_schedule
+                and strategy_ok
                 and get_disagg().disaggregation_mode == "null"
             )
             if not supported:
                 logger.error(
                     "Attention eviction requires a GDN recurrent MRoPE model with a "
                     "unified streaming cache, self-contained recurrent state, no disaggregation, "
-                    "--disable-overlap-schedule, and either no speculation or DFLASH."
+                    "either no speculation or DFLASH, and --mamba-radix-cache-strategy extra_buffer "
+                    "(or --disable-overlap-schedule when using no_buffer)."
                 )
                 return OpenSessionReqOutput(session_id=session_id, success=False)
         if session_id in self.sessions:
@@ -1031,11 +1042,11 @@ class SessionController:
     @staticmethod
     def _has_live_readers(session: Session) -> bool:
         """Whether a request still reads what closing `session` frees: the
-        streaming turn in flight, or a turn holding media that is unfinished or
-        still carried by a step in flight."""
+        streaming turn in flight, a streaming turn still carried by an in-flight
+        step, or a turn holding media that is unfinished or in flight."""
         return session._inflight or any(
             (not turn.finished() or turn.inflight_steps > 0)
-            and turn.multimodal_inputs is not None
+            and (session.streaming or turn.multimodal_inputs is not None)
             for turn in session.turns.values()
         )
 

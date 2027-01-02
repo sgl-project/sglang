@@ -665,6 +665,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         metrics_reporter=SimpleNamespace(enable_metrics=False),
                         init_req_max_new_tokens=_clamp_output,
                         _add_request_to_queue=queued.append,
+                        _drain_if_same_session_inflight=noop,
                         _maybe_namespace_elastic_radix_cache=noop,
                         _record_kv_event_lora_name=noop,
                         validate_dllm_request=lambda r: dllm_cfg.validate_request(r),

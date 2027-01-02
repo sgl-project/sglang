@@ -418,6 +418,7 @@ class Req(ReqDllmMixin):
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
     eviction_request: Optional[Any] = None
+    pending_eviction_rollback: Optional[Any] = None
 
     def __init__(
         self,
@@ -547,6 +548,7 @@ class Req(ReqDllmMixin):
             }
         self.sampling_params = sampling_params
         self.eviction_request = None
+        self.pending_eviction_rollback = None
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
@@ -2008,6 +2010,7 @@ class Req(ReqDllmMixin):
             if self.session is not None:
                 self.session.abort_req(self)
             self.eviction_request = None
+        self.pending_eviction_rollback = None
         self.token_indices_to_pool = None
         self.multi_item_delimiter_indices = None
         self.decision_layout = None

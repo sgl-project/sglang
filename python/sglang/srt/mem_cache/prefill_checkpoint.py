@@ -67,6 +67,9 @@ def _select_checkpoint(
     prefix = req.prefix_len
     end = req.extend_end
     position = req.kv.mamba_next_track_idx
+    if req.eviction_request is not None:
+        # eviction turns never checkpoint into the radix tree; keep ping-pong slots free for overlap rollback
+        return PrefillCheckpoint(position)
     grid = mamba_checkpoint_grid(tree_page)
 
     if req.shares_history and prefix % grid:
