@@ -32,6 +32,33 @@ def _session_raising(exc):
     return session
 
 
+def _png_bytes(width: int = 16, height: int = 16) -> bytes:
+    arr = (np.random.RandomState(0).rand(height, width, 3) * 255).astype("uint8")
+    buf = io.BytesIO()
+    Image.fromarray(arr, "RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _broken_chunk_png_bytes() -> bytes:
+    """A structurally-valid PNG with a corrupted IDAT chunk length byte.
+
+    PIL raises SyntaxError (not OSError) for this, matching the fixture in
+    test_common.py::TestLoadImage.
+    """
+    broken = bytearray(_png_bytes())
+    idat_pos = broken.index(b"IDAT")
+    broken[idat_pos - 1] -= 6
+    return bytes(broken)
+
+
+def _decompression_bomb_png_bytes() -> bytes:
+    # 15000 x 15000 exceeds 2 * Image.MAX_IMAGE_PIXELS, so Image.open raises
+    # DecompressionBombError; as a 1-bit PNG it is only ~27 KB.
+    buf = io.BytesIO()
+    Image.new("1", (15000, 15000)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 class TestResolveMediaItemIsClientError(CustomTestCase):
     """_resolve_media_item() -- empty/unreachable media URL (image or audio)."""
 
@@ -108,6 +135,31 @@ class TestEncodeImageBytesIsClientError(CustomTestCase):
         self.assertIn("Could not decode image", str(ctx.exception))
         self.assertIsInstance(ctx.exception.__cause__, OSError)
 
+    def test_truncated_image_raises_value_error(self):
+        # A recognizable-but-corrupt header (truncated PNG signature) must also
+        # be reclassified, not just a fully unrecognized format.
+        with self.assertRaisesRegex(ValueError, "Could not decode image"):
+            self._encode(b"\x89PNG\r\n\x1a\n")
+
+    def test_broken_chunk_png_raises_value_error(self):
+        # PIL raises SyntaxError (not OSError) for a structurally-valid PNG
+        # with a corrupted chunk; must be reclassified too.
+        with self.assertRaises(ValueError) as ctx:
+            self._encode(_broken_chunk_png_bytes())
+        self.assertIsInstance(ctx.exception.__cause__, SyntaxError)
+
+    def test_decompression_bomb_raises_value_error(self):
+        # DecompressionBombError subclasses Exception, not OSError; a small
+        # crafted image must still be a client error, not a server error.
+        with self.assertRaises(ValueError) as ctx:
+            self._encode(_decompression_bomb_png_bytes())
+        self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+
+    def test_valid_image_still_decodes(self):
+        # Regression guard: the try/except must not change behavior for valid input.
+        result = self._encode(_png_bytes())
+        self.assertEqual(result.shape[-1], 3)
+
 
 class TestPilDecodeIsClientError(CustomTestCase):
     """_pil_decode() (image_processing_rust.py) -- the default image decode path."""
@@ -117,6 +169,20 @@ class TestPilDecodeIsClientError(CustomTestCase):
             _pil_decode(b"definitely not an image")
         self.assertIn("Could not decode image", str(ctx.exception))
         self.assertIsInstance(ctx.exception.__cause__, OSError)
+
+    def test_broken_chunk_png_raises_value_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            _pil_decode(_broken_chunk_png_bytes())
+        self.assertIsInstance(ctx.exception.__cause__, SyntaxError)
+
+    def test_decompression_bomb_raises_value_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            _pil_decode(_decompression_bomb_png_bytes())
+        self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+
+    def test_valid_image_still_decodes(self):
+        result = _pil_decode(_png_bytes())
+        self.assertEqual(result.shape[-1], 3)
 
 
 class TestLoadImageBytesIsClientError(CustomTestCase):
