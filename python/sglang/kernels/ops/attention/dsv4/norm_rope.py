@@ -323,6 +323,20 @@ def fused_k_norm_rope_flashmla(
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
     head_dim = kv.shape[-1]
     rope_dim = freqs_real.shape[-1]
+    if _is_cpu:
+        torch.ops.sgl_kernel.rmsnorm_rope_store_kv_cpu(
+            kv,
+            kv_weight,
+            float(eps),
+            freqs_real.contiguous(),
+            positions,
+            out_loc,
+            kvcache,
+            page_size,
+            layout.layout_id,
+            q,
+        )
+        return
     if _is_xpu:
         assert layout is KVLayout.V4, "the V4.1 KV layouts are CUDA (sm100) only"
         assert q is None, "the XPU K kernel does not rope q"

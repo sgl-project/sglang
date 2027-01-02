@@ -169,5 +169,116 @@ def test_mha_fp8_e4m3_pool_decode_numerics(k_scale, v_scale):
     torch.testing.assert_close(output, output_ref, atol=3e-2, rtol=1e-6)
 
 
+def test_store_and_gather_fp4_index_k_cpu():
+    torch.manual_seed(0)
+    num_tokens = 12
+    page_size = 4
+    num_pages = 8
+    x = torch.randn(num_tokens, 128, dtype=torch.bfloat16) * 0.5
+    cache = torch.zeros(num_pages, page_size * 68, dtype=torch.uint8)
+    slots = torch.tensor([0, 1, 2, 3, 5, 6, 9, 10, 14, 15, 20, 25], dtype=torch.long)
+
+    torch.ops.sgl_kernel.store_fp4_index_k_cpu(x, cache, slots, page_size)
+    out = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(cache, slots, page_size)
+    assert out.shape == x.shape
+    assert out.dtype == torch.bfloat16
+    cos_sim = torch.nn.functional.cosine_similarity(x.float(), out.float(), dim=-1)
+    assert (cos_sim > 0.95).all()
+
+
+@pytest.mark.parametrize("layout", [1, 2, 4, 5])
+def test_store_paged_kv_and_rope_fake_quant_cpu(layout):
+    torch.manual_seed(1)
+    num_tokens = 6
+    page_size = 4
+    num_pages = 4
+    row_bytes = page_size * (288 if layout in (2, 5) else 528)
+    cache = torch.zeros(num_pages, row_bytes, dtype=torch.uint8)
+    kv = torch.randn(num_tokens, 512, dtype=torch.bfloat16)
+    indices = torch.arange(num_tokens, dtype=torch.long)
+
+    torch.ops.sgl_kernel.store_paged_kv_cpu(kv, cache, indices, page_size, layout, None)
+    assert cache.any()
+
+    freqs = torch.view_as_complex(
+        torch.stack([torch.ones(num_tokens, 32), torch.zeros(num_tokens, 32)], dim=-1)
+    )
+    fq = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(kv, freqs, 64, True, None)
+    assert fq.shape == kv.shape
+    cos_sim = torch.nn.functional.cosine_similarity(kv.float(), fq.float(), dim=-1)
+    assert (cos_sim > 0.95).all()
+
+
+@pytest.mark.parametrize("layout", [1, 2, 4, 5])
+def test_rmsnorm_rope_store_kv_cpu(layout):
+    torch.manual_seed(2)
+    B, H = 4, 4
+    page_size = 4
+    num_pages = 4
+    row_bytes = page_size * (288 if layout in (2, 5) else 528)
+    cache = torch.zeros(num_pages, row_bytes, dtype=torch.uint8)
+    kv = torch.randn(B, 512, dtype=torch.bfloat16)
+    kv_weight = torch.randn(512, dtype=torch.float32) * 0.5 + 1.0
+    angles = torch.randn(16, 32, dtype=torch.float32)
+    freqs_cis = torch.polar(torch.ones_like(angles), angles)
+    positions = torch.tensor([0, 3, 7, 11], dtype=torch.long)
+    out_loc = torch.tensor([0, 1, -1, 5], dtype=torch.long)
+    q = torch.randn(B, H, 512, dtype=torch.bfloat16)
+    q_ref = q.clone()
+
+    torch.ops.sgl_kernel.rmsnorm_rope_store_kv_cpu(
+        kv, kv_weight, 1e-6, freqs_cis, positions, out_loc, cache, page_size, layout, q
+    )
+    assert cache.any()
+
+    # Verify q was roped in-place for all tokens, including out_loc == -1.
+    f_real = torch.view_as_real(freqs_cis).flatten(-2)[positions]
+    c = f_real[:, 0::2].unsqueeze(1)
+    s = f_real[:, 1::2].unsqueeze(1)
+    q_tail = q_ref[..., -64:].float()
+    x, y = q_tail[..., 0::2], q_tail[..., 1::2]
+    q_rot = torch.stack([x * c - y * s, y * c + x * s], dim=-1).flatten(-2).to(q.dtype)
+    q_ref[..., -64:] = q_rot
+    torch.testing.assert_close(q, q_ref, rtol=1e-2, atol=1e-2)
+
+
+def test_kvcache_cpu_compile_fake_ops():
+    from sglang.srt.model_executor.cpu_graph_runner import (
+        register_fake_ops,
+        register_inductor_fallback_ops,
+    )
+
+    register_fake_ops(1)
+    register_inductor_fallback_ops()
+
+    @torch.compile(fullgraph=True)
+    def compiled_ops(x_idx, idx_cache, slots, kv, kv_w, freqs, pos, kv_cache):
+        torch.ops.sgl_kernel.store_fp4_index_k_cpu(x_idx, idx_cache, slots, 4)
+        gathered = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(
+            idx_cache, slots, 4
+        )
+        torch.ops.sgl_kernel.store_paged_kv_cpu(kv, kv_cache, slots, 4, 1, None)
+        torch.ops.sgl_kernel.rmsnorm_rope_store_kv_cpu(
+            kv, kv_w, 1e-6, freqs, pos, slots, kv_cache, 4, 1, None
+        )
+        fq = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(kv, freqs, 64, True, pos)
+        return gathered, fq
+
+    x_idx = torch.randn(4, 128, dtype=torch.bfloat16)
+    idx_cache = torch.zeros(4, 4 * 68, dtype=torch.uint8)
+    slots = torch.arange(4, dtype=torch.long)
+    kv = torch.randn(4, 512, dtype=torch.bfloat16)
+    kv_w = torch.ones(512, dtype=torch.float32)
+    freqs = torch.ones(8, 64, dtype=torch.float32)
+    pos = torch.arange(4, dtype=torch.long)
+    kv_cache = torch.zeros(4, 4 * 528, dtype=torch.uint8)
+
+    gathered, fq = compiled_ops(
+        x_idx, idx_cache, slots, kv, kv_w, freqs, pos, kv_cache
+    )
+    assert gathered.shape == (4, 128) and gathered.dtype == torch.bfloat16
+    assert fq.shape == (4, 512) and fq.dtype == torch.bfloat16
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
