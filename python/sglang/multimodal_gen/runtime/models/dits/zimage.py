@@ -243,6 +243,8 @@ def zimage_npu_qk_rmsnorm_rope(
     """Single-launch Ascend NPU Q/K ZImageRMSNorm + interleaved RoPE."""
     if (
         cos_sin_cache is None
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
         or type(norm_q) is not ZImageRMSNorm
         or type(norm_k) is not ZImageRMSNorm
         or norm_q._forward_pre_hooks

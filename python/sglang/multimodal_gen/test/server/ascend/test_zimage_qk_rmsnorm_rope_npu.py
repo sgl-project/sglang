@@ -40,21 +40,34 @@ def _ref_zimage_qk_norm_rope(
     b, s = q.shape[:2]
     half = q.shape[-1] // 2
     if positions is not None:
+        # Matches rotary_embedding/utils.py:196-202 + fallback_npu BF16 RoPE path.
         idx = positions.to(torch.long).reshape(b, s)
-        cs = cos_sin_cache[idx]
-    else:
-        cs = cos_sin_cache[:s].unsqueeze(0).expand(b, s, -1)
+        cs = cos_sin_cache[idx].to(q.dtype)
+        c = cs[..., :half].unsqueeze(2)
+        sn = cs[..., half:].unsqueeze(2)
+
+        def _rot(t: torch.Tensor) -> torch.Tensor:
+            t0 = t[..., 0::2]
+            t1 = t[..., 1::2]
+            o0 = t0 * c - t1 * sn
+            o1 = t1 * c + t0 * sn
+            return torch.stack((o0, o1), dim=-1).flatten(-2)
+
+        return _rot(qn), _rot(kn)
+
+    # Matches RotaryEmbedding.forward_npu -> _apply_rotary_emb_complex (FP32).
+    cs = cos_sin_cache[:s].unsqueeze(0).expand(b, s, -1)
     c = cs[..., :half].unsqueeze(2)
     sn = cs[..., half:].unsqueeze(2)
 
-    def _rot(t: torch.Tensor) -> torch.Tensor:
+    def _rot_fp32(t: torch.Tensor) -> torch.Tensor:
         t0 = t[..., 0::2].float()
         t1 = t[..., 1::2].float()
         o0 = (t0 * c - t1 * sn).to(t.dtype)
         o1 = (t1 * c + t0 * sn).to(t.dtype)
         return torch.stack((o0, o1), dim=-1).flatten(-2)
 
-    return _rot(qn), _rot(kn)
+    return _rot_fp32(qn), _rot_fp32(kn)
 
 
 def test_cpu_rejection_and_registry_capabilities():
@@ -216,6 +229,13 @@ def test_zimage_qk_rmsnorm_rope_npu_guards():
 
     with torch.no_grad(), mock.patch("torch.compiler.is_compiling", return_value=True):
         assert not can_use_zimage_qk_rmsnorm_rope_npu(q, k, qw, kw, 128, cs)
+
+    # Lazy-negative views rejected (storage pointer holds unnegated values).
+    with torch.no_grad():
+        assert not can_use_zimage_qk_rmsnorm_rope_npu(
+            q, k, qw.detach()._neg_view(), kw, 128, cs
+        )
+        assert not can_use_zimage_qk_rmsnorm_rope_npu(q._neg_view(), k, qw, kw, 128, cs)
 
     import torch_npu
 

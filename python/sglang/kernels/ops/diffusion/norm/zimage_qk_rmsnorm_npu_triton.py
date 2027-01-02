@@ -106,6 +106,8 @@ def _is_plain_npu_tensor(
         return False
     if torch.is_grad_enabled() and t.requires_grad:
         return False
+    if t.is_neg():
+        return False
     if torch_npu is None or torch_npu.get_npu_format(t) not in _NPU_PLAIN_FORMATS:
         return False
     return True
@@ -332,19 +334,34 @@ if triton is not None:
                 in_bounds = (pos >= 0) & (pos < cs_n)
                 safe_pos = tl.where(in_bounds, pos, 0)
                 cs_off = safe_pos * cs_rs
-                c = tl.load(cs_ptr + cs_off + half_d, mask=in_bounds, other=1.0).to(
-                    tl.float32
+                # Batched explicit-position NPU fallback casts cos/sin to BF16
+                # (rotary_embedding/utils.py:196-197) and rotates in BF16.
+                c_b = (
+                    tl.load(cs_ptr + cs_off + half_d, mask=in_bounds, other=1.0)
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
                 )
-                s = tl.load(
-                    cs_ptr + cs_off + HALF_DIM + half_d, mask=in_bounds, other=0.0
-                ).to(tl.float32)
+                s_b = (
+                    tl.load(
+                        cs_ptr + cs_off + HALF_DIM + half_d, mask=in_bounds, other=0.0
+                    )
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
+                )
+                o0 = (
+                    (y0_f * c_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                    - (y1_f * s_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                ).to(tl.bfloat16)
+                o1 = (
+                    (y1_f * c_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                    + (y0_f * s_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                ).to(tl.bfloat16)
             else:
                 cs_off = s_idx * cs_rs
                 c = tl.load(cs_ptr + cs_off + half_d).to(tl.float32)
                 s = tl.load(cs_ptr + cs_off + HALF_DIM + half_d).to(tl.float32)
-
-            o0 = (y0_f * c[None, :] - y1_f * s[None, :]).to(tl.bfloat16)
-            o1 = (y1_f * c[None, :] + y0_f * s[None, :]).to(tl.bfloat16)
+                o0 = (y0_f * c[None, :] - y1_f * s[None, :]).to(tl.bfloat16)
+                o1 = (y1_f * c[None, :] + y0_f * s[None, :]).to(tl.bfloat16)
             tl.store(q_out_ptr + dst_base, tl.interleave(o0, o1), mask=h_mask[:, None])
 
         k_work = nt64 * K_HEAD_TILES
@@ -399,19 +416,32 @@ if triton is not None:
                 in_bounds = (pos >= 0) & (pos < cs_n)
                 safe_pos = tl.where(in_bounds, pos, 0)
                 cs_off = safe_pos * cs_rs
-                c = tl.load(cs_ptr + cs_off + half_d, mask=in_bounds, other=1.0).to(
-                    tl.float32
+                c_b = (
+                    tl.load(cs_ptr + cs_off + half_d, mask=in_bounds, other=1.0)
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
                 )
-                s = tl.load(
-                    cs_ptr + cs_off + HALF_DIM + half_d, mask=in_bounds, other=0.0
-                ).to(tl.float32)
+                s_b = (
+                    tl.load(
+                        cs_ptr + cs_off + HALF_DIM + half_d, mask=in_bounds, other=0.0
+                    )
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
+                )
+                o0 = (
+                    (y0_f * c_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                    - (y1_f * s_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                ).to(tl.bfloat16)
+                o1 = (
+                    (y1_f * c_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                    + (y0_f * s_b[None, :]).to(tl.bfloat16).to(tl.float32)
+                ).to(tl.bfloat16)
             else:
                 cs_off = s_idx * cs_rs
                 c = tl.load(cs_ptr + cs_off + half_d).to(tl.float32)
                 s = tl.load(cs_ptr + cs_off + HALF_DIM + half_d).to(tl.float32)
-
-            o0 = (y0_f * c[None, :] - y1_f * s[None, :]).to(tl.bfloat16)
-            o1 = (y1_f * c[None, :] + y0_f * s[None, :]).to(tl.bfloat16)
+                o0 = (y0_f * c[None, :] - y1_f * s[None, :]).to(tl.bfloat16)
+                o1 = (y1_f * c[None, :] + y0_f * s[None, :]).to(tl.bfloat16)
             tl.store(k_out_ptr + dst_base, tl.interleave(o0, o1), mask=h_mask[:, None])
 
 
