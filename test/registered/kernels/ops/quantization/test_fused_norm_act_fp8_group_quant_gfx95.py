@@ -1,6 +1,6 @@
-"""Fused 1x128 FP8 input quant (RMSNorm and SiLU-and-mul) vs the unfused path
-that feeds the gfx95 bpreshuffle block-FP8 GEMM: bf16 norm / activation, then
-aiter's per-1x128 quant."""
+"""Fused 1x128 FP8 input quant (RMSNorm, SiLU-and-mul and Qwen3.5's output gates)
+vs the unfused path that feeds the gfx95 bpreshuffle block-FP8 GEMM: bf16 norm /
+activation / gate, then aiter's per-1x128 quant."""
 
 import itertools
 import os
@@ -27,9 +27,12 @@ FP8 = torch.float8_e4m3fn
 # normalized value can land on the other side of a rounding boundary: allow
 # one e4m3 step on a small fraction of elements, and a scale within the bf16
 # rounding of the group amax. The fused SiLU-and-mul rounds like SiluAndMul,
-# so its fp8 output and scales must match exactly.
+# so its fp8 output and scales must match exactly. Qwen3.5's output gates give
+# aiter's scales, but multiply by 448 / amax where aiter multiplies by the inverse
+# of the scale, which moves about 0.1 % of the elements by one step.
 NORM_MAX_MISMATCH = 0.05
 SILU_MAX_MISMATCH = 0.0
+GATE_MAX_MISMATCH = 0.005
 SCALE_RTOL = 2**-7
 
 
@@ -69,7 +72,8 @@ class TestFusedNormActFp8GroupQuant(CustomTestCase):
     def _compare(self, name, q, s, q_ref, s_ref, max_mismatch):
         self.assertEqual(q.shape, q_ref.shape)
         self.assertEqual(s.shape, s_ref.shape)
-        self.assertEqual(s.stride(), s_ref.stride())
+        # The row stride of a one-row scale is arbitrary.
+        self.assertEqual(s.stride(1), s_ref.stride(1))
         qf, qr = q.float(), q_ref.float()
         q_mismatch = (q.view(torch.uint8) != q_ref.view(torch.uint8)).float().mean()
         s_mismatch = (s != s_ref).float().mean()
@@ -157,6 +161,40 @@ class TestFusedNormActFp8GroupQuant(CustomTestCase):
                         torch.equal(q_row.view(torch.uint8), q.view(torch.uint8))
                     )
                     self.assertTrue(torch.equal(s_row, s))
+
+    def test_qwen35_output_gates_fp8_group_quant(self):
+        from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
+        from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+        fused = {"block_fp8_quant": True, "scale_transposed": True}
+        # 3 tokens: scale columns padded to a multiple of 4 would need a copy.
+        # 1, 16 and 64 tokens run the norm with 1, 2 and 4 rows a block on 256 CUs.
+        for dim, m in itertools.product((4096, 6144, 8192), (1, 3, 16, 64, 2048)):
+            torch.manual_seed(m)
+            x = torch.randn(m, dim, dtype=torch.bfloat16, device="cuda")
+            packed = torch.randn(m, 2 * dim, dtype=torch.bfloat16, device="cuda")
+
+            with self.subTest("GDN norm", dim=dim, m=m):
+                heads = dim // 128
+                weight = torch.randn(128, dtype=torch.bfloat16, device="cuda")
+                args = (x.view(-1, 128), weight, None, 1e-6)
+                kwargs = {"z": packed[:, dim:].unflatten(1, (heads, 128))}
+                kwargs |= {"is_rms_norm": True, "activation": "silu"}
+                y = _layer_norm_fwd(*args, **kwargs)[0].view(m, dim)
+                q, s = _layer_norm_fwd(
+                    *args, **kwargs, quant_heads=heads, return_stats=False, **fused
+                )[0]
+                self._compare(
+                    f"gdn d={dim} m={m}", q, s, *_ref_quant(y), GATE_MAX_MISMATCH
+                )
+
+            with self.subTest("attention gate", dim=dim, m=m):
+                gate = packed.unflatten(1, (dim // 256, 512))[..., 256:]
+                q, s = fused_sigmoid_mul(x, gate, **fused)
+                y = fused_sigmoid_mul(x, gate)
+                self._compare(
+                    f"gate d={dim} m={m}", q, s, *_ref_quant(y), GATE_MAX_MISMATCH
+                )
 
 
 if __name__ == "__main__":

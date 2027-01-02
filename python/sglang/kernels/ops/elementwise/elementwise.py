@@ -190,7 +190,8 @@ def fused_sigmoid_mul(
             device=q.device,
             group_size=128,
             column_major_scales=scale_transposed,
-            scale_tma_aligned=scale_transposed,
+            # aiter_w8a8_block_fp8_linear would copy padded scale columns.
+            scale_tma_aligned=scale_transposed and not _is_hip,
             scale_ue8m0=scale_ue8m0,
         )
         if num_tokens == 0:
