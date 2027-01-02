@@ -126,6 +126,12 @@ To use reasoning output:
 **Note for Qwen3-Thinking models:** These models always generate thinking content and do not support the `enable_thinking` parameter. Use `--reasoning-parser qwen3-thinking` or `--reasoning-parser qwen3` to parse the thinking content.
 </Note>
 
+For the Solar-Open-100B chat template, select `--reasoning-parser solar_open` and
+`--tool-call-parser solar_open` explicitly. The parser separates reasoning and the
+answer, and preserves the generated tool-call identifiers for tool responses.
+`reasoning_effort: "low"` prefills an empty reasoning block. Required or named tool
+choices use the generic JSON constraint.
+
 #### Example: Qwen3 Models
 
 ```python Example
