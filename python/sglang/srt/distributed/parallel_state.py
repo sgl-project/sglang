@@ -1137,6 +1137,14 @@ class GroupCoordinator:
             and self.tlx_ar_comm.should_all_reduce(input_)
         ):
             return "tlx"
+        # Check quick reduce before ``ca`` so overlapping sizes honor
+        # ROCM_QUICK_REDUCE_QUANTIZATION.
+        if (
+            self.qr_comm is not None
+            and not self.qr_comm.disabled
+            and self.qr_comm.should_quick_allreduce(input_)
+        ):
+            return "qr"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1154,12 +1162,6 @@ class GroupCoordinator:
             and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
         ):
             return "pcie_ipc"
-        if (
-            self.qr_comm is not None
-            and not self.qr_comm.disabled
-            and self.qr_comm.should_quick_allreduce(input_)
-        ):
-            return "qr"
         if self.pymscclpp_comm is not None and should_use_pymscclpp_allreduce:
             return "pymscclpp"
         if (
