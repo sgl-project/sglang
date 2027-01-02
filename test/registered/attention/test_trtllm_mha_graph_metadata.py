@@ -1200,6 +1200,35 @@ def test_windowed_draft_eager_verify_shares_a_window_only_when_every_kv_fits(
         assert backend.forward_metadata.encoder_page_table is None
 
 
+@pytest.mark.parametrize("floor_recorded", [True, False])
+def test_windowed_ring_draft_shares_a_window_above_the_floors_it_recorded(
+    monkeypatch, floor_recorded
+):
+    backend, ring = _windowed_ring_backend(monkeypatch)
+    # Slot 1 had a 300-token prefix hit, so its draft reads 240 keys.
+    seq_lens = [540, 12]
+    slots = torch.tensor([1, 0], dtype=torch.int64)
+    generation = torch.ones(4, dtype=torch.int64)
+    if floor_recorded:
+        reqs = [SimpleNamespace(kv=SimpleNamespace(req_pool_idx=int(s))) for s in slots]
+        ring.record_floors(reqs, [300, 0], generation)
+    forward_batch = _eager_batch(seq_lens, ForwardMode.TARGET_VERIFY, tokens_per_req=8)
+    forward_batch.req_pool_indices = slots
+    # As the DFlash worker passes it; its host lengths count the block.
+    forward_batch.max_seq_len_host = ring.max_relative_seq_len_host(
+        slots, forward_batch.seq_lens_cpu + 8, generation
+    )
+    assert forward_batch.max_seq_len_host == (248 if floor_recorded else 548)
+    backend.runner_ids.bind_own_plan(forward_batch)
+    backend.init_forward_metadata(forward_batch)
+    # A floor only the device holds, as on PD decode, keeps the per-position calls.
+    assert backend.forward_metadata.shares_verify_window == floor_recorded
+    if floor_recorded:
+        _assert_reads_the_ring(
+            backend, ring, forward_batch.req_pool_indices, seq_lens, 8
+        )
+
+
 def _eager_batch(seq_lens, forward_mode, spec_info=None, tokens_per_req=1):
     seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
     bs = seq_lens.numel()

@@ -143,8 +143,8 @@ def _verify_window_graph_variants(
     One shared window reads what the per-position windows read while the KV,
     prefix plus block, is at most ``window + 1`` keys. The host lengths bound
     the prefix: a compact draft's and a DSpark batch's leave out the block, so
-    the limit leaves room for it. Under a draft KV ring they also count the
-    keys below the ring's floor, which only the device holds.
+    the limit leaves room for it. Under a draft KV ring the DFlash worker
+    passes the bound above the ring's floors as ``max_seq_len_host``.
     """
     if window is None or block <= 1 or window + 1 <= block:
         return None

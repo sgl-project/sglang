@@ -4301,6 +4301,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
+            if self.draft_kv_ring.paged:
+                # The draft attends only the keys above each request's floor.
+                forward_batch.max_seq_len_host = (
+                    self.draft_kv_ring.max_relative_seq_len_host(
+                        batch.req_pool_indices_cpu,
+                        seq_lens_cpu,
+                        self.model_runner.req_to_token_pool.req_generation,
+                    )
+                )
 
         if (
             self.selector is not None
