@@ -341,6 +341,7 @@ class TestC128PrefetchCleanup(CustomTestCase):
             page_size=128,
             entry_map={
                 name: SimpleNamespace(
+                    name=name,
                     host_pool=SimpleNamespace(page_size=size),
                     is_primary_index_anchor=False,
                 )
@@ -352,10 +353,8 @@ class TestC128PrefetchCleanup(CustomTestCase):
             },
             free=MagicMock(),
         )
-        cc.host_mem_release_queue = Queue()
-        cc.extra_host_mem_release_queues = {
-            name: Queue() for name in cc.mem_pool_host.entry_map
-        }
+        cc.mem_pool_host.entries = cc.mem_pool_host.entry_map.values()
+        cc._init_host_mem_release_queues()
         cc.prefetch_hit_queue = Queue()
         cc.ack_prefetch_queue = Queue()
         cc.ack_backup_queue = Queue()

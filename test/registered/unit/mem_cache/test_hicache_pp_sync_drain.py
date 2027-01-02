@@ -19,7 +19,9 @@ from sglang.srt.disaggregation.kv_events import (
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.managers.cache_controller import HostMemReleaseQueue
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
 from sglang.srt.mem_cache.unified_radix_cache import (
@@ -384,9 +386,9 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
             "prefetch_hit_queue",
             "ack_prefetch_queue",
             "ack_backup_queue",
-            "host_mem_release_queue",
         ):
             setattr(cc, name, Queue())
+        cc.host_mem_release_queue = HostMemReleaseQueue(cache.page_size)
         cc.extra_host_mem_release_queues = {}
         cc.backup_skip = False
         for _ in range(backups):
@@ -437,6 +439,41 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
         while not condition():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
+
+    def test_release_minimum_counts_pages_across_chunk_boundaries(self):
+        cache = self._storage_stage(0, None, backups=0)
+        cc = cache.cache_controller
+        kv = cc.host_mem_release_queue
+        swa = HostMemReleaseQueue(page_size=2)
+        cc.extra_host_mem_release_queues = {PoolName.SWA: swa}
+        freed = {None: [], PoolName.SWA: []}
+
+        def free(indices, *, pool=None):
+            freed[pool].extend(indices.tolist())
+
+        cc.mem_pool_host = SimpleNamespace(free=free)
+        kv.put(torch.arange(7))
+        swa.put(torch.arange(10, 17))
+        swa.put(torch.arange(17, 21))
+        with self.assertRaises(ValueError):
+            swa.drain(7)
+
+        # Two cuts in the first chunk, then cross its short last page.
+        for limits, expected in (
+            ((2, 1), (2, 2)),
+            ((1, 1), (3, 4)),
+            ((3, 3), (6, 9)),
+            ((2, 2), (7, 11)),
+            ((1, 1), (7, 11)),
+        ):
+            peer = torch.tensor([0, 0, 0, *limits], dtype=torch.int)
+            cache._all_reduce.side_effect = lambda counts, op: torch.minimum(
+                counts, peer, out=counts
+            )
+            cache.drain_storage_control_queues()
+            self.assertEqual(freed[None], list(range(expected[0])))
+            self.assertEqual(freed[PoolName.SWA], list(range(10, 10 + expected[1])))
+        self.assertEqual((kv.qsize(), swa.qsize()), (0, 0))
 
     def test_cache_mode_pp_drains_only_what_every_stage_received(self):
         """In cache mode PP1 drains the storage-ack count PP0 relays, blocking
