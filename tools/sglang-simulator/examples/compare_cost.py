@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -68,6 +69,10 @@ def compare(args):
     if args.capacity_fraction > 1:
         raise ValueError("capacity fraction cannot exceed one")
 
+    # Binary rounding at exact capacity can add an entire deployment.
+    required_goodput = Fraction(str(args.target_goodput)) / Fraction(
+        str(args.capacity_fraction)
+    )
     results = []
     baseline_lengths = None
     for i, (directory, rate, size) in enumerate(args.run):
@@ -90,8 +95,8 @@ def compare(args):
         cost = hourly_cost * duration / 3600
         goodput = qualified / duration
         copies = (
-            math.ceil(args.target_goodput / (goodput * args.capacity_fraction))
-            if goodput
+            math.ceil(required_goodput * Fraction(str(duration)) / qualified)
+            if qualified
             else None
         )
         tokens = metrics["total_input"] + metrics["total_output"]
