@@ -3395,7 +3395,7 @@ class FlashAttentionBackend(AttentionBackend):
                 ),
                 "page_table": torch.zeros(
                     max_bs,
-                    self.max_kv_len,
+                    self.max_num_pages,
                     dtype=torch.int32,
                     device=self.device,
                 ),
@@ -3885,7 +3885,8 @@ class FlashAttentionBackend(AttentionBackend):
             metadata.swa_page_table,
             full_to_swa_index_mapping=(
                 self._swa_full_to_swa_index_mapping()
-                if self.use_sliding_window_kv_pool
+                if metadata.swa_page_table is not None
+                and self.use_sliding_window_kv_pool
                 and not self.runner_ids.is_translating
                 else None
             ),
@@ -3959,31 +3960,16 @@ class FlashAttentionBackend(AttentionBackend):
                     if self.page_size > 1:
                         # First attention handles seq_lens - last_page_lens if page size > 1.
                         last_page_lens = seq_lens % self.page_size
-                        seq_lens = seq_lens - last_page_lens
-                    metadata.cache_seqlens_int32.copy_(seq_lens)
-                    # metadata.max_seq_len_q = self.topk, already set in capture
-                    # metadata.cu_seqlens_q already set in capture
-                    # metadata.cu_seqlens_k is not needed
-
-                    # Tight page-table bound when the CPU mirror is free.
-                    metadata.max_seq_len_k = (
-                        seq_lens_cpu.max().item()
-                        if seq_lens_cpu is not None
-                        else self.max_kv_len
+                        prefix_seq_lens = seq_lens - last_page_lens
+                    else:
+                        prefix_seq_lens = seq_lens
+                    self._set_decode_page_metadata(
+                        plan,
+                        metadata,
+                        req_pool_indices,
+                        prefix_seq_lens,
+                        self._spec_read_seq_len_delta(forward_mode, spec_info),
                     )
-                    max_seq_pages = (
-                        metadata.max_seq_len_k + self.page_size - 1
-                    ) // self.page_size
-                    strided_indices = self.decode_cuda_graph_metadata["strided_indices"]
-                    strided_indices = strided_indices[:max_seq_pages]
-                    page_table = (
-                        self.req_to_token[
-                            req_pool_indices[:, None],  # shape [bs, 1]
-                            strided_indices[None, :],  # shape [1, max_seq_pages]
-                        ]
-                        // self.page_size
-                    )
-                    metadata.page_table[:, :max_seq_pages].copy_(page_table)
                     # 2. The second half of metadata for draft tokens (per_batch_num_tokens = topk)
                     metadata_expand = self.draft_decode_metadata_topk_expand[bs]
                     decode_length = self.speculative_step_id + 1
@@ -4368,14 +4354,79 @@ class FlashAttentionMultiStepBackend:
             )
         self.attn_backend_list = self.attn_backends
         self.forward_metadata = None
+        self._multistep_cache_seqlens: Optional[torch.Tensor] = None
+        self._multistep_cu_seqlens_k: Optional[torch.Tensor] = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        for i in range(self.speculative_num_steps - 1):
+        num_steps = len(self.attn_backends)
+        if (
+            num_steps > 1
+            and self.topk <= 1
+            and forward_batch.forward_mode.is_decode_or_idle()
+            and forward_batch.spec_info is not None
+            and forward_batch.encoder_lens is None
+            and not self.attn_backends[0].use_sliding_window_kv_pool
+            and self.attn_backends[0].local_attn_builder is None
+            and self.attn_backends[0]._kv_shard_pool is None
+            and not self.attn_backends[0]._use_mla_dcp()
+        ):
+            last = self.attn_backends[-1]
+            last.init_forward_metadata(forward_batch)
+            meta_last = last.forward_metadata
+            ramp = torch.arange(
+                forward_batch.batch_size + 1,
+                dtype=torch.int32,
+                device=meta_last.cu_seqlens_k.device,
+            )
+            for i in range(num_steps - 1):
+                diff = (num_steps - 1) - i
+                meta = FlashAttentionMetadata()
+                meta.cache_seqlens_int32 = meta_last.cache_seqlens_int32 - diff
+                meta.max_seq_len_k = meta_last.max_seq_len_k - diff
+                meta.cu_seqlens_q = meta_last.cu_seqlens_q
+                meta.cu_seqlens_k = meta_last.cu_seqlens_k - diff * ramp
+                meta.page_table = meta_last.page_table
+                self.attn_backends[i].forward_metadata = meta
+                self.attn_backends[i].forward_metadata_spec_decode_expand = None
+            return
+
+        for i in range(num_steps):
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
-        for i in range(self.speculative_num_steps - 1):
+        num_steps = len(self.attn_backends)
+        for i in range(num_steps):
             self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
+        if num_steps <= 1:
+            return
+        b0 = self.attn_backends[0]
+        if self.topk <= 1:
+            self._multistep_cache_seqlens = torch.zeros(
+                (num_steps, max_bs), dtype=torch.int32, device=b0.device
+            )
+            self._multistep_cu_seqlens_k = torch.zeros(
+                (num_steps, max_bs + 1), dtype=torch.int32, device=b0.device
+            )
+            shared_pt = b0.decode_cuda_graph_metadata.get("page_table_draft_decode")
+            shared_swa = b0.decode_cuda_graph_metadata.get("swa_page_table")
+            for i, b in enumerate(self.attn_backends):
+                b.decode_cuda_graph_metadata["cache_seqlens"] = (
+                    self._multistep_cache_seqlens[i]
+                )
+                b.decode_cuda_graph_metadata["cu_seqlens_k"] = (
+                    self._multistep_cu_seqlens_k[i]
+                )
+                if i > 0:
+                    if shared_pt is not None:
+                        b.decode_cuda_graph_metadata["page_table_draft_decode"] = (
+                            shared_pt
+                        )
+                    if shared_swa is not None:
+                        b.decode_cuda_graph_metadata["swa_page_table"] = shared_swa
+        else:
+            shared_normal = b0.draft_decode_metadata_topk_normal
+            for b in self.attn_backends[1:]:
+                b.draft_decode_metadata_topk_normal = dict(shared_normal)
 
     def init_forward_metadata_out_graph(
         self,
@@ -4393,12 +4444,121 @@ class FlashAttentionMultiStepBackend:
             forward_mode=ForwardMode.DECODE,
             encoder_lens=forward_batch.encoder_lens,
         )
-        for i in range(self.speculative_num_steps - 1):
-            # TODO: incrementally update the metadata for the later steps,
-            # so that they do not need to recompute everything from scratch.
-            self.attn_backends[i].init_forward_metadata_out_graph(
-                inner_fb, in_capture=in_capture
+        num_steps = len(self.attn_backends)
+        if (
+            num_steps <= 1
+            or inner_fb.encoder_lens is not None
+            or any(b._use_mla_dcp() for b in self.attn_backends)
+        ):
+            for i in range(num_steps):
+                self.attn_backends[i].init_forward_metadata_out_graph(
+                    inner_fb, in_capture=in_capture
+                )
+            return
+
+        bs = inner_fb.batch_size
+        out_cache_loc = inner_fb.out_cache_loc
+        b0 = self.attn_backends[0]
+
+        if self.topk <= 1 and self._multistep_cache_seqlens is not None:
+            num_tokens = inner_fb.positions.numel() if in_capture else 0
+            for b in self.attn_backends:
+                if b.use_sliding_window_kv_pool and out_cache_loc is not None:
+                    b._refill_swa_write_locations(inner_fb, in_capture=in_capture)
+                if in_capture:
+                    b._bind_metadata_buffers(
+                        bs,
+                        num_tokens,
+                        None,
+                        ForwardMode.DECODE,
+                        inner_fb.spec_info,
+                        inner_fb.seq_lens.device,
+                    )
+                b.forward_metadata = b.decode_cuda_graph_metadata[bs]
+                b.forward_metadata_spec_decode_expand = None
+
+            meta0 = b0.forward_metadata
+            translated = b0.runner_ids.reads_are_translated
+            ring = b0._draft_kv_ring is not None
+            req_pool_indices = inner_fb.req_pool_indices[:bs]
+            seq_lens = inner_fb.seq_lens[:bs]
+            normal_decode_set_metadata(
+                meta0.cache_seqlens_int32,
+                meta0.cu_seqlens_k,
+                meta0.page_table,
+                b0.req_to_token,
+                req_pool_indices,
+                b0.max_num_pages,
+                seq_lens,
+                b0._spec_read_seq_len_delta(ForwardMode.DECODE, inner_fb.spec_info),
+                b0.page_size,
+                meta0.swa_page_table,
+                full_to_swa_index_mapping=(
+                    b0._swa_full_to_swa_index_mapping()
+                    if meta0.swa_page_table is not None
+                    and b0.use_sliding_window_kv_pool
+                    and not b0.runner_ids.is_translating
+                    else None
+                ),
+                skip_page_table=translated or ring,
+                num_steps=num_steps,
+                cache_seqlens_step_stride=self._multistep_cache_seqlens.stride(0),
+                cu_seqlens_k_step_stride=self._multistep_cu_seqlens_k.stride(0),
             )
+            if ring:
+                b0._fill_ring_page_table(req_pool_indices, meta0.page_table[:bs])
+            if translated:
+                plan = inner_fb.iteration_ids
+                b0.runner_ids.copy_page_table(plan, out=meta0.page_table[:bs])
+                if meta0.swa_page_table is not None:
+                    b0.runner_ids.copy_page_table(
+                        plan,
+                        out=meta0.swa_page_table[:bs],
+                        kind=IdSpaceKind.SLIDING_WINDOW,
+                    )
+            return
+
+        if in_capture:
+            for b in self.attn_backends:
+                b.init_forward_metadata_out_graph(inner_fb, in_capture=True)
+            return
+
+        # topk > 1 replay: build the step-invariant prefix metadata once on step 0,
+        # then populate only each subsequent step's draft suffix expand table.
+        b0.init_forward_metadata_out_graph(inner_fb, in_capture=False)
+        shared_prefix = b0.forward_metadata
+        last_page_lens = (
+            inner_fb.seq_lens[:bs] % b0.page_size if b0.page_size > 1 else None
+        )
+        cache_loc_all = out_cache_loc.view(-1, self.speculative_num_steps)
+        num_seqs = cache_loc_all.shape[0]
+        for b in self.attn_backends[1:]:
+            if b.use_sliding_window_kv_pool and out_cache_loc is not None:
+                b._refill_swa_write_locations(inner_fb, in_capture=False)
+            metadata_expand = b.draft_decode_metadata_topk_expand[bs]
+            decode_length = b.speculative_step_id + 1
+            if b.page_size > 1:
+                cache_loc = cache_loc_all[:, :decode_length]
+                assert_buffer_fits(
+                    cache_loc.shape[1],
+                    metadata_expand.page_table.shape[1],
+                    "draft expand page_table (width decode_length + 1)",
+                )
+                draft_decode_set_expand_metadata(
+                    cache_seqlens_int32=metadata_expand.cache_seqlens_int32,
+                    page_table=metadata_expand.page_table,
+                    last_page_lens=last_page_lens,
+                    decode_length=decode_length,
+                    cache_loc=cache_loc,
+                    topk=self.topk,
+                    page_size=b.page_size,
+                )
+            else:
+                metadata_expand.page_table[:num_seqs, :decode_length].copy_(
+                    cache_loc_all[:, :decode_length]
+                )
+            b.forward_metadata = shared_prefix
+            b.forward_metadata_spec_decode_expand = metadata_expand
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         for i in range(self.speculative_num_steps - 1):

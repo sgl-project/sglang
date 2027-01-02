@@ -434,6 +434,83 @@ class TestNormalDecodeSetMetadata(CustomTestCase):
             )
         )
 
+    def test_multistep_draft_decode_metadata_matches_per_step_reference(self):
+        """One multistep launch matches per-step reference calls across page sizes."""
+        for page_size in (1, 16):
+            for num_steps in (2, 4, 6):
+                with self.subTest(page_size=page_size, num_steps=num_steps):
+                    test_data = self._create_test_data(
+                        batch_size=8,
+                        max_seq_len=512,
+                        page_size=page_size,
+                        has_swa=False,
+                        seq_len_delta=num_steps,
+                    )
+                    max_bs = 16
+                    bs = 8
+                    multistep_cache = torch.zeros(
+                        (num_steps, max_bs), dtype=torch.int32, device=self.device
+                    )
+                    multistep_cu = torch.zeros(
+                        (num_steps, max_bs + 1), dtype=torch.int32, device=self.device
+                    )
+                    normal_decode_set_metadata(
+                        multistep_cache[0, :bs],
+                        multistep_cu[0, : bs + 1],
+                        test_data["page_table"],
+                        test_data["req_to_token"],
+                        test_data["req_pool_indices"],
+                        test_data["max_seq_pages"],
+                        test_data["seq_lens"],
+                        1,
+                        page_size,
+                        None,
+                        None,
+                        num_steps=num_steps,
+                        cache_seqlens_step_stride=multistep_cache.stride(0),
+                        cu_seqlens_k_step_stride=multistep_cu.stride(0),
+                    )
+                    for step in range(num_steps):
+                        delta = step + 1
+                        ref_cache = torch.zeros(
+                            bs, dtype=torch.int32, device=self.device
+                        )
+                        ref_cu = torch.zeros(
+                            bs + 1, dtype=torch.int32, device=self.device
+                        )
+                        ref_pt = torch.full_like(test_data["page_table"], -1)
+                        reference_normal_decode_set_metadata(
+                            ref_cache,
+                            ref_cu,
+                            ref_pt,
+                            test_data["req_to_token"],
+                            test_data["req_pool_indices"],
+                            test_data["max_seq_pages"],
+                            test_data["seq_lens"],
+                            delta,
+                            page_size,
+                            None,
+                            None,
+                        )
+                        self.assertTrue(
+                            torch.equal(multistep_cache[step, :bs], ref_cache)
+                        )
+                        self.assertTrue(
+                            torch.equal(multistep_cu[step, : bs + 1], ref_cu)
+                        )
+                        live_mask = page_table_live_mask(
+                            test_data["seq_lens"],
+                            delta,
+                            page_size,
+                            test_data["max_seq_pages"],
+                            test_data["page_table"].shape[1],
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                test_data["page_table"][live_mask], ref_pt[live_mask]
+                            )
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

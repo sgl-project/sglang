@@ -723,5 +723,246 @@ class TestDraftKVRingReads(CustomTestCase):
                     b.set_draft_kv_ring(ring)
 
 
+class TestFlashAttentionMultiStepIncrementalMetadata(CustomTestCase):
+    def _make_multistep(self, *, topk: int, num_steps: int = 4, page_size: int = 1):
+        spec = SimpleNamespace(
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=topk,
+            speculative_num_draft_tokens=num_steps,
+        )
+        runner = _DraftWidthModelRunner(
+            algorithm=SpeculativeAlgorithm.EAGLE,
+            is_draft_worker=True,
+            sample_from_anchor=False,
+        )
+        runner.page_size = page_size
+        runner.req_to_token_pool.req_to_token = torch.arange(
+            3 * 128, dtype=torch.int32
+        ).view(3, 128)
+        runner.runner_ids = SimpleNamespace(
+            is_translating=False,
+            reads_are_translated=False,
+            write_ids=lambda *_a, **_kw: None,
+        )
+        parallel = SimpleNamespace(
+            attn_cp_size=1,
+            attn_tp_size=1,
+            enable_prefill_cp=False,
+            attn_dp_enabled=False,
+        )
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+        model = SimpleNamespace(is_embedding=False)
+        schedule = SimpleNamespace(
+            chunked_prefill_size=-1, prefill_only_disable_kv_cache=False
+        )
+        memory = SimpleNamespace(disable_radix_cache=False)
+        modules = {
+            "sgl_fa3": _fake_attention_module("sgl_fa3", with_scheduler_metadata=True),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(flashattention_module, "get_spec", return_value=spec),
+            patch.object(model_runner_module, "get_spec", return_value=spec),
+            patch.object(spec_utils, "get_spec", return_value=spec),
+            patch.object(flashattention_module, "get_parallel", return_value=parallel),
+            patch.object(flashattention_module, "get_exec", return_value=execution),
+            patch.object(flashattention_module, "get_model", return_value=model),
+            patch.object(flashattention_module, "get_schedule", return_value=schedule),
+            patch.object(flashattention_module, "get_memory", return_value=memory),
+            patch.object(flashattention_module, "get_kv_shard_pool", return_value=None),
+            patch.object(
+                flashattention_module, "get_device_capability", return_value=(8, 0)
+            ),
+        ):
+            return flashattention_module.FlashAttentionMultiStepBackend(
+                runner,
+                topk=topk,
+                speculative_num_steps=num_steps,
+                fa_impl_ver=3,
+            )
+
+    def test_topk1_out_graph_uses_single_fused_launch_and_shared_page_table(self):
+        ms = self._make_multistep(topk=1, num_steps=5)
+        ms.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+        self.assertEqual(len(ms.attn_backends), 4)
+        for b in ms.attn_backends[1:]:
+            self.assertEqual(
+                b.decode_cuda_graph_metadata["page_table_draft_decode"].data_ptr(),
+                ms.attn_backends[0]
+                .decode_cuda_graph_metadata["page_table_draft_decode"]
+                .data_ptr(),
+            )
+
+        calls = []
+
+        def _fake_set_meta(
+            cache_seqlens,
+            cu_seqlens_k,
+            page_table,
+            req_to_token,
+            req_pool_indices,
+            max_seq_pages,
+            seq_lens,
+            seq_len_delta,
+            page_size,
+            *args,
+            **kwargs,
+        ):
+            num_steps = kwargs.get("num_steps", 1)
+            cs_stride = kwargs.get("cache_seqlens_step_stride", 0)
+            cu_stride = kwargs.get("cu_seqlens_k_step_stride", 0)
+            calls.append((num_steps, seq_len_delta))
+            bs = seq_lens.numel()
+            cs_storage = ms._multistep_cache_seqlens.view(-1)
+            cu_storage = ms._multistep_cu_seqlens_k.view(-1)
+            for s in range(num_steps):
+                vals = (seq_lens + seq_len_delta + s).to(torch.int32)
+                cs_storage[s * cs_stride : s * cs_stride + bs].copy_(vals)
+                cu_storage[s * cu_stride] = 0
+                cu_storage[s * cu_stride + 1 : s * cu_stride + bs + 1].copy_(
+                    torch.cumsum(vals, dim=0, dtype=torch.int32)
+                )
+            max_k = int((seq_lens + seq_len_delta + num_steps - 1).max().item())
+            page_table[:bs, :max_k].copy_(req_to_token[req_pool_indices[:bs], :max_k])
+
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            seq_lens=torch.tensor([10, 25], dtype=torch.int64),
+            out_cache_loc=torch.arange(10, dtype=torch.int64),
+            seq_lens_sum=35,
+            seq_lens_cpu=torch.tensor([10, 25], dtype=torch.int64),
+            positions=torch.tensor([10, 25], dtype=torch.int64),
+            spec_info=SimpleNamespace(is_draft_input=lambda: True),
+            encoder_lens=None,
+        )
+        with patch.object(
+            flashattention_module, "normal_decode_set_metadata", _fake_set_meta
+        ):
+            ms.init_forward_metadata_out_graph(fb, in_capture=True)
+            calls.clear()
+            ms.init_forward_metadata_out_graph(fb, in_capture=False)
+
+        self.assertEqual(calls, [(4, 1)])
+        for step_idx, b in enumerate(ms.attn_backends):
+            delta = step_idx + 1
+            meta = b.forward_metadata
+            self.assertEqual(
+                meta.cache_seqlens_int32.tolist(), [10 + delta, 25 + delta]
+            )
+            self.assertEqual(
+                meta.cu_seqlens_k.tolist(), [0, 10 + delta, 35 + 2 * delta]
+            )
+            self.assertTrue(
+                torch.equal(
+                    meta.page_table[0, : 10 + delta],
+                    b.req_to_token[1, : 10 + delta],
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    meta.page_table[1, : 25 + delta],
+                    b.req_to_token[2, : 25 + delta],
+                )
+            )
+
+    def test_topk1_eager_and_topk_gt1_share_prefix_metadata(self):
+        ms1 = self._make_multistep(topk=1, num_steps=4)
+        fb1 = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            seq_lens=torch.tensor([12, 20], dtype=torch.int64),
+            out_cache_loc=torch.arange(8, dtype=torch.int64),
+            seq_lens_sum=32,
+            seq_lens_cpu=torch.tensor([12, 20], dtype=torch.int64),
+            positions=torch.tensor([12, 20], dtype=torch.int64),
+            spec_info=SimpleNamespace(is_draft_input=lambda: True),
+            encoder_lens=None,
+        )
+        ms1.init_forward_metadata(fb1)
+        shared_pt = ms1.attn_backends[-1].forward_metadata.page_table
+        for i, b in enumerate(ms1.attn_backends):
+            delta = i + 1
+            self.assertIs(b.forward_metadata.page_table, shared_pt)
+            self.assertEqual(
+                b.forward_metadata.cache_seqlens_int32.tolist(),
+                [12 + delta, 20 + delta],
+            )
+            self.assertEqual(
+                b.forward_metadata.cu_seqlens_k.tolist(),
+                [0, 12 + delta, 32 + 2 * delta],
+            )
+
+        ms4 = self._make_multistep(topk=4, num_steps=4)
+        ms4.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+        for b in ms4.attn_backends[1:]:
+            self.assertEqual(
+                b.draft_decode_metadata_topk_normal["page_table"].data_ptr(),
+                ms4.attn_backends[0]
+                .draft_decode_metadata_topk_normal["page_table"]
+                .data_ptr(),
+            )
+        fb4 = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            input_ids=torch.zeros(8, dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            seq_lens=torch.tensor([12, 20], dtype=torch.int64),
+            out_cache_loc=torch.arange(100, 132, dtype=torch.int64),
+            seq_lens_sum=32,
+            seq_lens_cpu=torch.tensor([12, 20], dtype=torch.int64),
+            positions=torch.zeros(8, dtype=torch.int64),
+            spec_info=SimpleNamespace(is_draft_input=lambda: True),
+            encoder_lens=None,
+        )
+        prefix_calls = []
+
+        def _fake_prefix_meta(
+            cache_seqlens,
+            cu_seqlens_k,
+            page_table,
+            req_to_token,
+            req_pool_indices,
+            max_seq_pages,
+            seq_lens,
+            seq_len_delta,
+            page_size,
+            *args,
+            **kwargs,
+        ):
+            prefix_calls.append(seq_len_delta)
+            bs = seq_lens.numel()
+            vals = (seq_lens + seq_len_delta).to(torch.int32)
+            cache_seqlens[:bs].copy_(vals)
+            cu_seqlens_k[0] = 0
+            cu_seqlens_k[1 : bs + 1].copy_(torch.cumsum(vals, dim=0, dtype=torch.int32))
+            max_k = int(vals.max().item())
+            page_table[:bs, :max_k].copy_(req_to_token[req_pool_indices[:bs], :max_k])
+
+        with patch.object(
+            flashattention_module, "normal_decode_set_metadata", _fake_prefix_meta
+        ):
+            ms4.init_forward_metadata_out_graph(fb4, in_capture=True)
+            prefix_calls.clear()
+            ms4.init_forward_metadata_out_graph(fb4, in_capture=False)
+
+        self.assertEqual(prefix_calls, [0])
+        prefix0 = ms4.attn_backends[0].forward_metadata
+        self.assertEqual(prefix0.cache_seqlens_int32.tolist(), [12, 20])
+        cache_loc = fb4.out_cache_loc.view(-1, 4).to(torch.int32)
+        for i, b in enumerate(ms4.attn_backends):
+            self.assertIs(b.forward_metadata, prefix0)
+            exp = b.forward_metadata_spec_decode_expand
+            self.assertTrue(
+                torch.equal(exp.page_table[:8, : i + 1], cache_loc[:, : i + 1])
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
