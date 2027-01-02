@@ -74,7 +74,9 @@ class DecodeTokenEstimator(msgspec.Struct, kw_only=True):
             total_decoded_tokens
             + envs.SGLANG_RETRACT_DECODE_STEPS.get() * len(kept_reqs)
         ) / (total_max_new_tokens + 1)  # avoid zero division
-        self.new_token_ratio = min(1.0, new_estimate_ratio)
+        # With max_new_tokens near the context length, the estimate is below the
+        # floor that decode steps keep.
+        self.new_token_ratio = min(1.0, max(new_estimate_ratio, self.min_ratio))
 
     def admitted_decode(self, req: Req) -> int:
         slots = _fixed_decode_slots(req)
