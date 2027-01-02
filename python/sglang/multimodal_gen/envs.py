@@ -219,6 +219,8 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_CPU_PARALLEL_LOAD: bool
     SGLANG_MAGI2_LOAD_THREADS: int
     SGLANG_MAGI2_LOAD_DIRECT_IO: str
+    SGLANG_MAGI2_PREFETCH_METRICS: bool
+    SGLANG_MAGI2_PREFETCH_RESIDENT_BUDGET: int
     SGLANG_MAGI2_AUDIO_OVERLAP: bool
     SGLANG_MAGI2_QWEN_FAST: bool
     SGLANG_MAGI2_QWEN_FLA_GDN: bool
@@ -638,6 +640,10 @@ _register_number("SGLANG_MAGI2_LOAD_THREADS", int, default=0)
 # Direct I/O mode for MAGI-2 Base parallel loader: "auto" (O_DIRECT when cold,
 # buffered when page cache is hot), "never", or "always".
 _register_str("SGLANG_MAGI2_LOAD_DIRECT_IO", "auto")
+# Opt-in perf counters for MAGI-2 ExpertPrefetch. Default off.
+_register_bool("SGLANG_MAGI2_PREFETCH_METRICS", default=False)
+# Resident budget (bytes) for cross-step ExpertPrefetch. 0 = off (default).
+_register_number("SGLANG_MAGI2_PREFETCH_RESIDENT_BUDGET", int, default=0)
 # MAGI-2 Base: Decode audio and video concurrently outside quality="exact".
 _register_bool("SGLANG_MAGI2_AUDIO_OVERLAP", "true")
 # MAGI-2 Base: Triton Conv1d and gated-delta kernels in the Qwen3.5 text encoder (CUDA and ROCm).

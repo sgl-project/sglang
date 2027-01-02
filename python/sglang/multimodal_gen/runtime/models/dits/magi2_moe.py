@@ -6,6 +6,7 @@ import functools
 import hashlib
 import os
 import socket
+import time
 import weakref
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -597,6 +598,7 @@ class Magi2MultiHeadRouter(nn.Module):
 
 # Keep host weights immutable even for simultaneous or interrupted forwards.
 _prefetch_state = ContextVar("magi2_prefetched_experts", default=None)
+_prefetch_metrics_acc = {"acquire_wait_s": 0.0}
 _PREFETCH_CHUNK = 32 << 20
 
 
@@ -604,11 +606,23 @@ def acquire_experts(experts):
     state = _prefetch_state.get()
     if state is None:
         return None, None, None
-    pending, submit, take_head = state
+    pending, submit, take_head = state[0], state[1], state[2]
+    resident_slots = state[3] if len(state) > 3 else None
+    resident_events = state[4] if len(state) > 4 else None
+    res_keys = state[5] if len(state) > 5 else set()
+    # Resident path (layer mode only): if this unit is resident, return resident slot directly.
+    if take_head is None and resident_slots is not None and (id(experts), 0) in res_keys:
+        slot = resident_slots.get((id(experts), 0))
+        if slot is not None:
+            ev = (resident_events or {}).get((id(experts), 0))
+            if ev is not None:
+                torch.cuda.current_stream().wait_event(ev)
+            return slot, None, None
     if (experts, 0) not in pending:
         return None, None, None
     if take_head is not None:
         return None, None, functools.partial(take_head, experts)
+    _t0 = time.perf_counter()
     upload = pending.pop((experts, 0))
     try:
         ready, packed = upload.result()
@@ -618,13 +632,18 @@ def acquire_experts(experts):
             raise FatalDistributedForward("MAGI-2 expert upload failed") from exc
         raise
     torch.cuda.current_stream().wait_event(ready)
+    _wait = time.perf_counter() - _t0
+    try:
+        _prefetch_metrics_acc["acquire_wait_s"] += _wait
+    except Exception:
+        pass
     return packed, submit, None
 
 
 class ExpertPrefetch:
     """Overlap uploads of CPU-backed INT4 or NVFP4 experts with MoE compute."""
 
-    def __init__(self, experts, *, expert_files=None, heads=1):
+    def __init__(self, experts, *, expert_files=None, heads=1, resident_budget_bytes=0):
         self.experts = experts
         self.heads = heads
         self._direct = set()
@@ -648,6 +667,23 @@ class ExpertPrefetch:
         self._staging = None
         self._inflight = [None, None]
         self._slot = 0
+        self._resident_budget_bytes = int(resident_budget_bytes or 0)
+        self._metrics_enabled = bool(envs.SGLANG_MAGI2_PREFETCH_METRICS)
+        self._metrics = {
+            "steps": 0,
+            "units_considered": 0,
+            "units_uploaded": 0,
+            "units_resident_skip": 0,
+            "bytes_uploaded": 0,
+            "upload_wall_s": 0.0,
+            "acquire_wait_s": 0.0,
+        }
+        self._resident_keys = None
+        self._resident_slots = None
+        self._resident_events = {}
+        self._resident_uploaded = False
+        # PR C: per-unit metrics for V_i ranking.
+        self._unit_metrics = {}  # (id(expert), head) -> {bytes, upload_s, count}
 
     def _weights(self, expert):
         if self.heads == 1:
@@ -655,8 +691,53 @@ class ExpertPrefetch:
         # Keep NVFP4 global scales live for all heads in the SM120 wrapper.
         return tuple(t for t in expert.host if t.ndim > 1)
 
+    def _compute_resident_keys(self):
+        """Return set of (id(expert), head) for resident units under budget.
+
+        PR C: if per-unit metrics are available, rank by V_i =
+        upload_time / bytes (descending). Otherwise fall back to fixed
+        expert-major, head-minor order.
+        """
+        if self._resident_budget_bytes <= 0:
+            return set()
+        sample = self.experts[0]
+        unit_size = sum(
+            (t.nbytes // self.heads if self.heads > 1 else t.nbytes)
+            for t in self._weights(sample)
+        )
+        if unit_size <= 0:
+            return set()
+        max_units = self._resident_budget_bytes // unit_size
+        total_units = len(self.experts) * self.heads
+        max_units = min(max_units, total_units)
+        if max_units <= 0:
+            return set()
+
+        candidates = []
+        for expert in self.experts:
+            for h in range(self.heads):
+                _key = (id(expert), h)
+                _um = self._unit_metrics.get(_key)
+                if _um and _um.get("count", 0) > 0:
+                    _v = _um["upload_s"] / max(_um["bytes"], 1)
+                else:
+                    _v = 0.0
+                candidates.append((_key, _v))
+
+        has_metrics = any(
+            self._unit_metrics.get(k, {}).get("count", 0) > 0 for k, _ in candidates
+        )
+        if has_metrics:
+            candidates.sort(key=lambda x: x[1], reverse=True)
+
+        keys = set()
+        for _key, _ in candidates[:max_units]:
+            keys.add(_key)
+        return keys
+
     @torch.no_grad()
     def _upload(self, stream, free, src, dst, head):
+        _t0 = time.perf_counter() if self._metrics_enabled else None
         with torch.cuda.device(stream.device), torch.cuda.stream(stream):
             stream.wait_event(free)
             for cpu, gpu in zip(self._weights(src), dst, strict=True):
@@ -707,6 +788,18 @@ class ExpertPrefetch:
                         np.copyto(host.numpy(), part.numpy(), casting="no")
                     target[offset : offset + size].copy_(host, non_blocking=True)
                     self._inflight[i].record(stream)
+            if self._metrics_enabled:
+                _bytes = sum(int(t.nbytes) for t in dst) if isinstance(dst, (tuple, list)) else int(getattr(dst, 'nbytes', 0))
+                self._metrics["units_uploaded"] += 1
+                self._metrics["bytes_uploaded"] += _bytes
+                _elapsed = time.perf_counter() - _t0
+                self._metrics["upload_wall_s"] += _elapsed
+                # PR C: per-unit metrics.
+                _key = (id(src), head)
+                _um = self._unit_metrics.setdefault(_key, {"bytes": 0, "upload_s": 0.0, "count": 0})
+                _um["bytes"] = _bytes
+                _um["upload_s"] += _elapsed
+                _um["count"] += 1
             return stream.record_event(), dst
 
     @contextmanager
@@ -748,7 +841,20 @@ class ExpertPrefetch:
                 return
 
             pending = {}
-            queue = ((src, h) for src in self.experts for h in range(self.heads))
+            if self._resident_budget_bytes > 0 and self._resident_keys is None:
+                self._resident_keys = self._compute_resident_keys()
+            _res_keys = self._resident_keys or set()
+            if self._metrics_enabled:
+                self._metrics["steps"] += 1
+                self._metrics["units_considered"] += len(self.experts) * self.heads
+                if self._resident_uploaded:
+                    self._metrics["units_resident_skip"] += len(_res_keys)
+                global _prefetch_metrics_acc
+                _prefetch_metrics_acc = {"acquire_wait_s": 0.0}
+            queue = (
+                (src, h) for src in self.experts for h in range(self.heads)
+                if (id(src), h) not in _res_keys
+            )
 
             def submit(slot):
                 key = next(queue, None)
@@ -762,6 +868,19 @@ class ExpertPrefetch:
 
             def take_head(src, head):
                 nonlocal previous
+                _key = (id(src), head)
+                # Resident: return resident slot, no upload/submit needed.
+                if _res_keys and _key in _res_keys and self._resident_slots is not None:
+                    _slot = self._resident_slots.get(_key)
+                    if _slot is not None:
+                        _ev = (self._resident_events or {}).get(_key)
+                        if _ev is not None:
+                            compute.wait_event(_ev)
+                        # Still submit previous transient slot if any.
+                        if previous is not None and (id(previous) not in [id(s) for s in (self._resident_slots or {}).values()]):
+                            submit(previous)
+                        previous = _slot
+                        return previous
                 # The previous head's kernels have now been enqueued on compute.
                 if previous is not None:
                     submit(previous)
@@ -770,10 +889,72 @@ class ExpertPrefetch:
                 return previous
 
             token = _prefetch_state.set(
-                (pending, submit, take_head if self.heads > 1 else None)
+                (pending, submit, take_head if self.heads > 1 else None, self._resident_slots, self._resident_events, _res_keys)
             )
             try:
                 with ThreadPoolExecutor(max_workers=1) as worker:
+                    # Upload resident units on first run (PR B).
+                    if self._resident_keys and self._resident_slots is None:
+                        try:
+                            with torch.inference_mode(False):
+                                _template = self._weights(self.experts[0])
+                                if self.heads > 1:
+                                    _template = tuple(t[: len(t) // self.heads] for t in _template)
+                                self._resident_slots = {}
+                                self._resident_events = {}
+                                _res_pending = {}
+                                for _key in self._resident_keys:
+                                    _eid, _h = _key
+                                    _exp = None
+                                    for _e in self.experts:
+                                        if id(_e) == _eid:
+                                            _exp = _e
+                                            break
+                                    if _exp is None:
+                                        continue
+                                    _slot = tuple(torch.empty_like(t, device=device) for t in _template)
+                                    self._resident_slots[_key] = _slot
+                                    self._resident_events[_key] = torch.cuda.Event()
+                                    _res_pending[_key] = worker.submit(
+                                        self._upload, stream, compute.record_event(), _exp, _slot, _h,
+                                    )
+                            # Wait for all resident uploads to complete.
+                            for _key, _fut in _res_pending.items():
+                                try:
+                                    _ready, _dst = _fut.result()
+                                    self._resident_events[_key] = _ready
+                                except Exception as _exc:
+                                    logger.warning("Resident upload failed: %s", _exc)
+                                    # Drain remaining futures.
+                                    for _k, _f in _res_pending.items():
+                                        try:
+                                            _f.result()
+                                        except Exception:
+                                            pass
+                                    self._resident_budget_bytes = 0
+                                    self._resident_keys = set()
+                                    self._resident_slots = None
+                                    self._resident_events = {}
+                                    break
+                            self._resident_uploaded = True
+                        except torch.OutOfMemoryError:
+                            logger.warning("MAGI-2 resident prefetch OOM, disabling residency")
+                            # Drain pending uploads.
+                            for _k, _f in list(_res_pending.items()) if '_res_pending' in dir() else []:
+                                try:
+                                    _f.result()
+                                except Exception:
+                                    pass
+                            self._resident_budget_bytes = 0
+                            self._resident_keys = set()
+                            self._resident_slots = None
+                            self._resident_events = {}
+                    # Publish resident state to context var now that slots are ready.
+                    if self._resident_slots is not None:
+                        _prefetch_state.reset(token)
+                        token = _prefetch_state.set(
+                            (pending, submit, take_head if self.heads > 1 else None, self._resident_slots, self._resident_events, _res_keys)
+                        )
                     # The upload futures own the slots until their last MoE use.
                     # Holding them through the trailing dense blocks wastes VRAM.
                     while slots:
@@ -783,6 +964,16 @@ class ExpertPrefetch:
                 _prefetch_state.reset(token)
                 compute.wait_stream(stream)
                 pending.clear()
+                if self._metrics_enabled:
+                    self._metrics["acquire_wait_s"] += _prefetch_metrics_acc.get("acquire_wait_s", 0.0)
+                    m = self._metrics
+                    logger.info(
+                        "[magi2-prefetch-metrics] steps=%d considered=%d uploaded=%d "
+                        "resident_skip=%d bytes=%d upload_wall=%.3fs acquire_wait=%.3fs",
+                        m["steps"], m["units_considered"], m["units_uploaded"],
+                        m["units_resident_skip"], m["bytes_uploaded"],
+                        m["upload_wall_s"], m["acquire_wait_s"],
+                    )
         finally:
             self._lock.release()
 
