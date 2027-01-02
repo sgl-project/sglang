@@ -370,6 +370,30 @@ class TestDraftKVRingLayout(CustomTestCase):
         self.assertEqual(first[kept].unique().numel(), ring.span)
         self.assertTrue(bool((second != 0).all()))
 
+    def test_trim_context_preserves_non_sink_positions(self):
+        ring = _ring(1)
+        for lengths in ([ring.span + 7], [9, ring.span + 7, 0, ring.span + 1]):
+            prefixes = [i * 17 for i in range(len(lengths))]
+            hidden = torch.arange(sum(lengths) + 3).view(-1, 1)
+            rows, kept, starts = ring.trim_context(hidden, lengths, prefixes)
+
+            def positions(lens, offsets):
+                return torch.cat(
+                    [torch.arange(p, p + n) for n, p in zip(lens, offsets)]
+                )
+
+            original = positions(lengths, prefixes)
+            locs = ring.extend_locs(
+                req_pool_indices=torch.arange(len(lengths)),
+                positions=original,
+                extend_lens=torch.tensor(lengths),
+                seq_ends=torch.tensor(prefixes) + torch.tensor(lengths),
+            )
+            torch.testing.assert_close(positions(kept, starts), original[locs != 0])
+            torch.testing.assert_close(rows, hidden[: sum(lengths)][locs != 0])
+            if len(lengths) == 1:
+                self.assertEqual(rows.data_ptr(), hidden[7:].data_ptr())
+
     def test_the_floor_resets_when_the_slot_is_allocated_again(self):
         pool = ReqToTokenPool(
             size=3, row_width=8, device="cpu", enable_memory_saver=False
