@@ -164,12 +164,16 @@ class PrometheusExpositionProcess:
 
     async def aclose(self) -> None:
         """Stops the helper; the next ``render`` would start a new one."""
-        helper, self._helper = self._helper, None
         if (
-            helper is None
+            self._lock is None
             or self._pid != os.getpid()
             or self._loop is not asyncio.get_running_loop()
         ):
+            return
+        # A cancelled scrape can leave a shielded exchange still starting the helper.
+        async with self._lock:
+            helper, self._helper = self._helper, None
+        if helper is None:
             return
         if helper.proc.returncode is None:
             helper.proc.stdin.close()
