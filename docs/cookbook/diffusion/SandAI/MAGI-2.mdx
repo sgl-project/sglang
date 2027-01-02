@@ -300,8 +300,8 @@ For dialogue or multiple references, generate a Reference clip with the same pro
 
 ### Try SSA2 on CUDA
 
-MAGI-2 Base supports opt-in grouped-query SSA2 for text-to-video generation. It fits
-Ritz axes per KV group, sorts tokens within 512-token windows and scores
+MAGI-2 Base supports opt-in grouped-query SSA2 with or without references.
+It fits Ritz axes per KV group, sorts tokens within 512-token windows and scores
 128-token query and KV blocks using four subblocks on each side. It combines
 selected blocks with a focusEven estimate for the remaining video tokens,
 the dense context and the attention sink.
@@ -314,22 +314,26 @@ Use `--quality high` with the following flags.
 ```
 
 The defaults are 80% sparsity and two initial dense steps. SSA2 rounds the
-selected budget up to whole KV parents and counts only valid tokens. The
-remaining video tokens after the last complete 64-token block join the dense
-audio and text context.
+selected budget up to whole KV blocks and counts only valid tokens.
+
+Sparsity applies only within the generated video. The sparse prefix ends at
+its last complete 64-token block, even when reference videos or images
+immediately follow it. All reference tokens, audio, text and remaining
+target rows stay dense. Each sparse query attends to this entire context,
+and context queries attend to all valid keys.
 
 Sage computes the selected video blocks. On H200 it uses Triton with
 INT8 QK and FP8 PV. On B200, B300 and RTX PRO 6000 Blackwell, install
 FlashInfer with the corresponding Sage block-sparse kernels.
 
-Reference inputs, first-frame conditioning, rollout, `exact` and `lossless`
-use dense attention.
+Requests with a fixed first frame, rollout, Ring Attention, `exact` or
+`lossless` use dense attention throughout.
 
 For a graph-compatible resident DiT, use `--enable-breakable-cuda-graph`
-with Cache-DiT off. Warm up the target resolution, frame count and prompt
-token length at `high` quality. Dense and sparse steps use separate graphs.
-Each sparse replay selects blocks from the current inputs. Unmatched
-shapes run eagerly. Leave `--enable-torch-compile` off when using SSA2.
+with Cache-DiT off. Warm up the target resolution, frame count, prompt
+length and reference lengths at `high` quality. Dense and sparse steps use
+separate graphs. Each sparse replay selects blocks from the current inputs.
+Unmatched shapes run eagerly. Leave `--enable-torch-compile` off when using SSA2.
 
 <a id="try-sol-on-four-nvidia-gpus" />
 

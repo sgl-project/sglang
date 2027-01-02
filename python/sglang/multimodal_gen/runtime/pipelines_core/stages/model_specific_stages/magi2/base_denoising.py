@@ -1003,12 +1003,12 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         self._maybe_enable_cache_dit(len(times), batch)
         ssa2 = server_args.pipeline_config.ssa2_config
         partition = None
-        # Each Ulysses rank must see the complete unanchored video sequence.
+        # Only the generated video grid defines the sparse prefix. Visual
+        # references follow it even when grouped into the same modality.
         if (
             ssa2 is not None
             and ssa2[1] < len(times)
             and batch.sampling_params.quality == "high"
-            and not refs
             and first_frame is None
             and not rollout
             and self._ring_size(transformer, server_args) == 1
