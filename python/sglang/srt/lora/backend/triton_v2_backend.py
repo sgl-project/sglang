@@ -246,6 +246,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
         batch.num_tokens = num_tokens
         batch.use_graph_workspace = batch.use_cuda_graph
         self.batch_info = batch
+        single_adapter = None
+        if not batch.use_cuda_graph and num_tokens > 0 and weight_indices:
+            slot = weight_indices[0]
+            if (
+                0 <= slot < len(lora_ranks)
+                and slot < len(scalings)
+                and lora_ranks[slot] > 0
+                and all(idx == slot for idx in weight_indices[1:])
+            ):
+                single_adapter = (slot, int(lora_ranks[slot]), float(scalings[slot]))
         self.runner.begin_batch(
             token_slots=batch.token_slots,
             lora_ranks=batch.lora_ranks,
@@ -258,6 +268,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             ),
             graph_mode=batch.use_graph_workspace,
             is_prefill_graph=use_prefill_cuda_graph,
+            single_adapter=single_adapter,
         )
         if self.lm_head_runner is not None:
             self.lm_head_batch_info, self.lm_head_pass_batch_infos = (

@@ -20,6 +20,10 @@ from sglang.kernels.ops.lora.common.lora_b import (
 )
 from sglang.kernels.ops.lora.common.route_view import RouteView, RouteViewKind
 from sglang.kernels.ops.lora.common.routing import build_route
+from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+    is_batch_invariant_mode_enabled,
+)
+from sglang.srt.environ import envs
 from sglang.srt.lora.dense.plan import (
     AFamily,
     BFamily,
@@ -79,6 +83,7 @@ class DenseLoraRunner:
     def reset_routes(self) -> None:
         """Start a forward without dropping bound metadata or workspace storage."""
         self._raw_route: RouteView | None = None
+        self._single_adapter: tuple[int, int, float] | None = None
         self.workspace.routes.clear()
 
     def begin_batch(
@@ -91,10 +96,12 @@ class DenseLoraRunner:
         phase: Phase,
         graph_mode: bool,
         is_prefill_graph: bool = False,
+        single_adapter: tuple[int, int, float] | None = None,
     ) -> None:
         """Bind the token-to-adapter metadata for this batch."""
         self.phase = phase
         self.bind_token_slots(token_slots, num_tokens)
+        self._single_adapter = None if graph_mode else single_adapter
         self.lora_ranks = lora_ranks
         self.scalings = scalings
         # Target verify uses prefill plans inside a decode graph.
@@ -387,6 +394,47 @@ class DenseLoraRunner:
                 )
         return out
 
+    def _single_adapter_dense_spec(
+        self,
+        x: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        offsets: tuple[int, ...],
+        stack: int,
+        plan: DensePlan,
+        lora_ranks: torch.Tensor | None,
+        scalings: torch.Tensor | None,
+        bridge_slices: int,
+        a_windowed: bool,
+        a_fn: Callable[[], torch.Tensor] | None,
+        delta_dtype: torch.dtype | None,
+    ) -> tuple[int, int, float] | None:
+        single = self._single_adapter
+        if (
+            single is None
+            or plan.overlap is not Overlap.NONE
+            or envs.SGLANG_LORA_DENSE_CONFIG_DIR.get()
+            or torch.are_deterministic_algorithms_enabled()
+            or is_batch_invariant_mode_enabled()
+            or not x.is_cuda
+            or x.dim() != 2
+            or x.shape[0] <= 0
+            or a_fn is not None
+            or a_windowed
+            or bridge_slices != 0
+            or lora_ranks is not None
+            or scalings is not None
+            or delta_dtype is not None
+            or stack != 1
+            or len(offsets) != 2
+            or offsets[0] != 0
+            or not (x.dtype == a.dtype == b.dtype)
+            or b.shape[1] < offsets[1]
+        ):
+            return None
+        return single
+
     def apply(
         self,
         x: torch.Tensor,
@@ -440,6 +488,41 @@ class DenseLoraRunner:
                 scalings=scalings,
                 bridge_slices=bridge_slices,
             )
+
+        single = self._single_adapter_dense_spec(
+            x,
+            a,
+            b,
+            offsets=offsets,
+            stack=stack,
+            plan=plan,
+            lora_ranks=lora_ranks,
+            scalings=scalings,
+            bridge_slices=bridge_slices,
+            a_windowed=a_windowed,
+            a_fn=a_fn,
+            delta_dtype=delta_dtype,
+        )
+        if single is not None:
+            slot, rank, scaling = single
+            base = base_fn()
+            if (
+                base.dim() == 2
+                and base.shape[0] == x.shape[0]
+                and base.shape[1] >= offsets[1]
+                and base.dtype == x.dtype
+            ):
+                # Uniform eager batch: dense cuBLAS GEMMs skip routing & grouped indirection.
+                bridge_tensor = torch.mm(x, a[slot, :rank].t())
+                base[:, : offsets[1]].addmm_(
+                    bridge_tensor,
+                    b[slot, : offsets[1], :rank].t(),
+                    beta=1.0,
+                    alpha=scaling,
+                )
+                return all_reduce(base) if all_reduce is not None else base
+            run_b(run_a(), base, True)
+            return all_reduce(base) if all_reduce is not None else base
 
         if plan.overlap is Overlap.AB_DELTA:
             # The delta covers the output columns the LoRA slices reach.
