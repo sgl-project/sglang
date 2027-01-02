@@ -101,6 +101,8 @@ class StageBoundary:
         stream: ResidualStream,
         forward_batch: ForwardBatch,
         steps: Optional[StagePath] = None,
+        *,
+        skip_attn_tp_gather: bool = False,
         **call,
     ):
         """The stage's input and the residual, from the previous stage's output
@@ -125,7 +127,9 @@ class StageBoundary:
         hidden_states, residual = entry.prepare(
             hidden_states, residual, forward_batch, self.norm, **call
         )
-        if entry.input_move is not None:
+        if entry.input_move is not None and not (
+            skip_attn_tp_gather and self._is_attn_tp_only_gather(forward_batch, steps)
+        ):
             hidden_states = entry.input_move(
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
@@ -168,7 +172,15 @@ class StageBoundary:
     def input_on_attn_tp_slices(self):
         return self.plan.input_on_attn_tp_slices
 
-    def prepare(self, hidden_states, forward_batch, *, cache=None, **call):
+    def prepare(
+        self,
+        hidden_states,
+        forward_batch,
+        *,
+        cache=None,
+        skip_attn_tp_gather: bool = False,
+        **call,
+    ):
         """Finish the previous contribution and produce this stage's compute input.
 
         Args:
@@ -176,6 +188,9 @@ class StageBoundary:
                 forward's residual stream. Do not unwrap or modify a partial sum.
             forward_batch: Batch owning the stream and selecting the prepared path.
             cache: FFN-only NPU weight cache prefetched on the FFN input path.
+            skip_attn_tp_gather: Leave an ATTN_TP-sharded input on its local
+                token slice instead of gathering it before compute; the
+                consumer exchanges the narrower operands it needs itself.
             **call: Read/adapter options: quant_format (attention, or an FFN
                 declared with a quantizing read; non-empty only where
                 reads_quantized holds for the batch, and only a request: a
@@ -200,7 +215,11 @@ class StageBoundary:
             else self._prepare_input
         )
         hidden_states, forward_batch.residual_stream = prepare(
-            hidden_states, stream_of(forward_batch), forward_batch, **call
+            hidden_states,
+            stream_of(forward_batch),
+            forward_batch,
+            skip_attn_tp_gather=skip_attn_tp_gather,
+            **call,
         )
         return hidden_states
 
@@ -408,6 +427,18 @@ class StageBoundary:
         hidden_states, steps = self._select(hidden_states, forward_batch)
         return self._prepare(hidden_states, stream, forward_batch, steps, **call)
 
+    def _is_attn_tp_only_gather(self, forward_batch, steps: StagePath) -> bool:
+        """Whether the entry's input move only gathers ATTN_TP token slices,
+        leaving the residual on those slices (so compute can gather a narrower
+        operand itself)."""
+        edge = self.plan.edges[self.plan.variant_for(forward_batch)].incoming
+        return (
+            edge.produced.layout.sharded - edge.need.layout.sharded
+            == {TokenAxis.ATTN_TP}
+            and edge.residual == edge.residual_to
+            and steps.entry.input_rows == edge.need.layout
+        )
+
     def _select(self, hidden_states, forward_batch):
         """This call's path, looked up once the flags that select it are set:
         the stack's first stage starts a sequence-parallel batch. Publishes
@@ -448,6 +479,8 @@ class StageBoundary:
         quant_format: str = "",
         capture: Optional[Callable] = None,
         read_context=None,
+        *,
+        skip_attn_tp_gather: bool = False,
     ):
         # Aux consumers need a materialized output before the input norm.
         # Complete communication here, preserving the existing add+norm kernel
@@ -472,6 +505,7 @@ class StageBoundary:
             stream,
             forward_batch,
             steps,
+            skip_attn_tp_gather=skip_attn_tp_gather,
             quant_format=quant_format,
             post_residual_addition=post_residual_addition,
             read_context=read_context,

@@ -250,6 +250,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "attn_cp_size",
                     "dcp_comm_backend",
                     "dcp_replicate_q_proj",
+                    "npu_dsa_stream_weights",
                     "enable_cp_tp_group_sharing",
                     "disable_overlap_schedule",
                     "num_continuous_decode_steps",

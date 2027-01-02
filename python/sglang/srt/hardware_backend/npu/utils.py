@@ -589,6 +589,24 @@ def get_indexer_weight_stream():
     return indexer_weight_stream
 
 
+_dsa_gather_stream = None
+
+
+def get_dsa_gather_stream():
+    """One shared side stream for the layer-ahead DSA gathers.
+
+    The q_b/w_kc pair prefetch and the DCP packed-prefix KV gather are both
+    parity-slot (`layer_id % 2`), one-layer-ahead HCCL gathers whose results
+    are consumed at different points in the next layer. Sharing a single FIFO
+    stream serializes them without adding latency (weights, needed first, are
+    enqueued first) and saves one NPU stream / SDMA channel reservation.
+    """
+    global _dsa_gather_stream
+    if _dsa_gather_stream is None:
+        _dsa_gather_stream = torch.npu.Stream(priority=0)
+    return _dsa_gather_stream
+
+
 def init_zbal(world_size, gpu_id, world_rank, do_check=True):
     """
     init zbal, if is mix alloc mode, only register for sma & comm

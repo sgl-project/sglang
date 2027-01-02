@@ -84,7 +84,14 @@ def get_dsa_token_shard_plan(
 
 def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
     parallel = get_parallel()
-    if parallel.attn_tp_size <= 1:
+    try:
+        attn_tp_size = parallel.attn_tp_size
+    except RuntimeError:
+        # The parallel config may not be published at all (e.g. CPU unit tests);
+        # without an attention-TP width there is nothing to shard.
+        print_info_once("DSA token-shard is off: attention TP size is unavailable")
+        return None
+    if attn_tp_size <= 1:
         print_info_once("DSA token-shard is off: attention TP size is 1")
         return None
 
@@ -134,7 +141,7 @@ def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
     plan = plan_dsa_token_shard(
         extend_lens,
         [p + e for p, e in zip(prefix_lens, extend_lens)],
-        parallel.attn_tp_size,
+        attn_tp_size,
         parallel.attn_tp_rank,
     )
     if gathered_dcp_metadata is not None:
@@ -150,9 +157,9 @@ def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
             )
             return None
 
-    if plan.num_tokens < parallel.attn_tp_size:
+    if plan.num_tokens < attn_tp_size:
         print_info_once(
-            f"DSA token-shard is off for batches under {parallel.attn_tp_size} "
+            f"DSA token-shard is off for batches under {attn_tp_size} "
             f"tokens (this one has {plan.num_tokens}): the slice would be mostly "
             "padding"
         )
@@ -173,7 +180,7 @@ def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
     # absence of a refusal proves nothing.
     print_info_once(
         f"DSA token-shard is ON: the attention query is sharded across "
-        f"{parallel.attn_tp_size} ranks at extend"
+        f"{attn_tp_size} ranks at extend"
     )
     return plan
 
@@ -229,6 +236,28 @@ def dsa_token_shard_slice(x: torch.Tensor, plan: DsaTokenShardPlan) -> torch.Ten
     if missing <= 0:
         return sliced
     return torch.cat([sliced, sliced.new_zeros((missing, *x.shape[1:]))], dim=0)
+
+
+def dsa_token_shard_gather_tokens(
+    x: torch.Tensor, plan: DsaTokenShardPlan
+) -> torch.Tensor:
+    """All-gather ``[rows, ...]`` token slices into ``[num_tokens_pad, ...]``.
+
+    Used when attention input arrives already token-sharded (e.g. MegaMoE
+    local rows): only the narrow KV/index-K operands are exchanged instead of
+    the full-width hidden states.
+    """
+    assert x.shape[0] == plan.rows, (
+        f"token-shard gather got {x.shape[0]} rows, expected {plan.rows}"
+    )
+    send = x.contiguous()
+    full = torch.empty(
+        (plan.num_tokens_pad, *send.shape[1:]),
+        dtype=send.dtype,
+        device=send.device,
+    )
+    get_parallel().attn_tp_group.all_gather_into_tensor(full, send)
+    return full
 
 
 def dsa_token_shard_redistribute_heads(

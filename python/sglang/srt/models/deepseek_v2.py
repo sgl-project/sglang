@@ -76,7 +76,10 @@ from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
-from sglang.srt.layers.attention.dsa.dsa_token_shard import dsa_token_shard_enabled
+from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_enabled,
+    get_dsa_token_shard_plan,
+)
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_full_attention_kv,
 )
@@ -2756,6 +2759,12 @@ class DeepseekV2AttentionMLA(
         # Full-head bf16 w_vc for project-before-merge: the V up-projection runs
         # on every group head before the DCP a2a, so the wire carries v_head_dim.
         self.w_vc_qrep = None
+        # Local q_b / w_kc shards for ahead-streamed full-head pair on DSA
+        # token-sharded extend (--npu-dsa-stream-weights stream-qb-wkc).
+        self.q_b_stream_shard = None
+        self.q_b_stream_full_scale = None
+        self.w_kc_stream_shard = None
+        self.w_kc_stream_transposed = False
 
         self.w_scale_k = None
         self.w_scale_v = None
@@ -3355,6 +3364,44 @@ class DeepseekV2DecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
 
+    def _skip_attn_tp_input_gather(
+        self,
+        hidden_states,
+        forward_batch: ForwardBatch,
+        captured_last_layer_outputs,
+    ) -> bool:
+        """Keep MegaMoE-local token rows sharded into DSA attention.
+
+        Only the narrow KV latent and index-K are all-gathered inside the
+        attention/indexer instead of the 6144-wide hidden states.
+        """
+        if (
+            not _is_npu
+            or captured_last_layer_outputs is not None
+            or forward_batch.can_run_tbo
+            or not isinstance(hidden_states, torch.Tensor)
+        ):
+            return False
+        from sglang.srt.hardware_backend.npu.qb_wkc_stream import (
+            qb_wkc_stream_enabled,
+        )
+
+        shard_plan = get_dsa_token_shard_plan(forward_batch)
+        if shard_plan is None or hidden_states.shape[0] != shard_plan.rows:
+            return False
+        if not qb_wkc_stream_enabled(self.self_attn, shard_plan, forward_batch):
+            return False
+        attn = self.self_attn
+        if not (
+            (attn.skip_topk and not attn.is_nextn)
+            or getattr(attn.indexer, "supports_token_sharded_input", False)
+        ):
+            return False
+        residual = residual_batch.stream_of(forward_batch).residual
+        return residual is None or (
+            isinstance(residual, torch.Tensor) and residual.shape[0] == shard_plan.rows
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -3368,11 +3415,19 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        skip_attn_tp_gather = self._skip_attn_tp_input_gather(
+            hidden_states, forward_batch, captured_last_layer_outputs
+        )
+        # Record the boundary's decision where the DSA indexer and the NPU
+        # attention prepare read it: positions can arrive unpadded, so neither
+        # can re-derive "the input is this rank's token rows" from widths.
+        forward_batch.npu_dsa_token_sharded_input = skip_attn_tp_gather
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
             quant_format=self._resolve_gfx95_quant_format(),
+            skip_attn_tp_gather=skip_attn_tp_gather,
         )
 
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
