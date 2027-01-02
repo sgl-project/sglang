@@ -2496,11 +2496,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch, pages_per_row, page, device
         )
         capacity_rows = self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
-        # TRTLLM-gen takes BF16 q with FP8-E4M3 KV, so an FP8 pool stays FP8 here;
-        # validated on SM10x only, SM120 keeps the BF16 scratch.
+        # FlashInfer paged decode (TRTLLM-gen on SM10x, XQA on SM120) accepts
+        # FP8-E4M3 KV directly, so an FP8 pool stays FP8 here.
         packed_dtype = (
             k_buffer.dtype
-            if k_buffer.dtype == torch.float8_e4m3fn and is_sm100_supported()
+            if k_buffer.dtype == torch.float8_e4m3fn
+            and (is_sm100_supported() or is_sm120())
             else q.dtype
         )
         num_kv_heads = k_buffer.shape[1]
