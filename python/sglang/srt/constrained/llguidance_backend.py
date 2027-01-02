@@ -19,7 +19,7 @@ from functools import cache
 from typing import Iterable, List, Optional, Union
 
 import torch
-from llguidance import LLExecutor, LLMatcher, LLTokenizer, StructTag, grammar_from
+from llguidance import LLExecutor, LLMatcher, LLTokenizer, grammar_from
 from llguidance.hf import from_tokenizer
 from llguidance.torch import (
     allocate_token_bitmask,
@@ -67,6 +67,183 @@ def _normalize_eos_token_ids(
     if eos_token_ids is None or isinstance(eos_token_ids, int):
         return eos_token_ids
     return list(eos_token_ids)
+
+
+def _split_special_tokens(
+    text: str, llguidance_tokenizer: Optional[LLTokenizer]
+) -> List[Union[int, str]]:
+    """Split text into plain substrings and special token IDs."""
+    if not text:
+        return []
+    if llguidance_tokenizer is None:
+        return [text]
+    token_ids = llguidance_tokenizer.tokenize_str(text)
+    if not any(llguidance_tokenizer.is_special_token(tid) for tid in token_ids):
+        return [text]
+
+    parts: List[Union[int, str]] = []
+    pos = 0
+    for tid in token_ids:
+        if llguidance_tokenizer.is_special_token(tid):
+            tok_text = llguidance_tokenizer.decode_str([tid])
+            idx = text.find(tok_text, pos) if tok_text else -1
+            if idx == -1:
+                fallback: List[Union[int, str]] = []
+                plain_ids: List[int] = []
+                for t in token_ids:
+                    if llguidance_tokenizer.is_special_token(t):
+                        if plain_ids:
+                            decoded = llguidance_tokenizer.decode_str(plain_ids)
+                            if decoded:
+                                fallback.append(decoded)
+                            plain_ids = []
+                        fallback.append(t)
+                    else:
+                        plain_ids.append(t)
+                if plain_ids:
+                    decoded = llguidance_tokenizer.decode_str(plain_ids)
+                    if decoded:
+                        fallback.append(decoded)
+                return fallback
+            if idx > pos:
+                parts.append(text[pos:idx])
+            parts.append(tid)
+            pos = idx + len(tok_text)
+    if pos < len(text):
+        parts.append(text[pos:])
+    return parts
+
+
+def _format_lark_parts(parts: Iterable[Union[int, str]]) -> str:
+    return " ".join(
+        f"<[{part}]>" if isinstance(part, int) else json.dumps(part)
+        for part in parts
+        if isinstance(part, int) or part
+    )
+
+
+def _build_legacy_structural_tag_grammar(
+    structural_tag: dict, llguidance_tokenizer: Optional[LLTokenizer]
+) -> str:
+    """Build an llguidance Lark grammar for a legacy structural_tag spec.
+
+    Resolves special tokens in trigger, begin, and end delimiters to explicit
+    `<[token_id]>` literals via the tokenizer instead of relying on
+    StructTag's string-only heuristic, groups structures sharing a trigger to
+    keep Earley state counts bounded, and honors ``at_least_one``.
+    """
+    triggers = structural_tag["triggers"]
+    structures = structural_tag["structures"]
+    if not triggers:
+        raise ValueError("triggers must not be empty")
+    if not structures:
+        raise ValueError("structures must not be empty")
+
+    side_grammars = []
+    trigger_groups: dict[tuple[Union[int, str], ...], List[tuple[int, str]]] = {}
+
+    for tag_idx, structure in enumerate(structures):
+        begin = structure["begin"]
+        end = structure["end"]
+        schema = structure["schema"]
+
+        matching_triggers = [t for t in triggers if begin.startswith(t)]
+        trigger = max(matching_triggers, key=len) if matching_triggers else triggers[0]
+        if not trigger:
+            raise ValueError("trigger must not be empty")
+        if not begin.startswith(trigger):
+            raise ValueError("begin must start with trigger")
+
+        begin_parts = _split_special_tokens(begin, llguidance_tokenizer)
+        if (
+            begin_parts
+            and isinstance(begin_parts[0], int)
+            and llguidance_tokenizer is not None
+            and len(llguidance_tokenizer.decode_str([begin_parts[0]])) > len(trigger)
+        ):
+            trig_parts: List[Union[int, str]] = [begin_parts[0]]
+            suffix_parts: List[Union[int, str]] = begin_parts[1:]
+        else:
+            trig_parts = _split_special_tokens(trigger, llguidance_tokenizer)
+            suffix_parts = _split_special_tokens(
+                begin[len(trigger) :], llguidance_tokenizer
+            )
+        end_parts = _split_special_tokens(end, llguidance_tokenizer)
+
+        if isinstance(schema, str):
+            if schema.lstrip().startswith("{"):
+                grm = "%json " + schema
+            else:
+                gname = f"tag_{tag_idx}_grm"
+                side_grammars.append({"name": gname, "lark_grammar": schema})
+                grm = "@" + gname
+        elif isinstance(schema, (dict, bool)):
+            grm = "%json " + json.dumps(schema)
+        else:
+            raise ValueError("grammar must be a string or a dictionary")
+
+        body_pieces = [
+            _format_lark_parts(suffix_parts),
+            grm,
+            _format_lark_parts(end_parts),
+        ]
+        body_expr = " ".join(piece for piece in body_pieces if piece)
+        trigger_groups.setdefault(tuple(trig_parts), []).append((tag_idx, body_expr))
+
+    at_least_one = bool(structural_tag.get("at_least_one", False))
+    trig_options = " | ".join(f"trig_{i}" for i in range(len(trigger_groups)))
+    if at_least_one:
+        first_trig_options = " | ".join(
+            f"trig_{i}_first" for i in range(len(trigger_groups))
+        )
+        start_rule = f"start: ({first_trig_options}) ({trig_options})* tag_end"
+    else:
+        start_rule = f"start: ({trig_options})* tag_end"
+    lines = [
+        "%llguidance {}",
+        start_rule,
+        "tag_end: TAG_TEXT",
+        r"TAG_TEXT: /(.|\n)*/",
+    ]
+
+    for group_idx, (trig_key, bodies) in enumerate(trigger_groups.items()):
+        lines.append("")
+        for tag_idx, body_expr in bodies:
+            lines.append(f"tag_{tag_idx}: {body_expr}")
+        if len(bodies) == 1:
+            body_ref = f"tag_{bodies[0][0]}"
+        else:
+            body_ref = f"trig_{group_idx}_body"
+            lines.append(
+                f"{body_ref}: " + " | ".join(f"tag_{idx}" for idx, _ in bodies)
+            )
+        trig_expr = _format_lark_parts(trig_key)
+        if at_least_one:
+            lines.append(f"trig_{group_idx}_first: {trig_expr} {body_ref}")
+        if isinstance(trig_key[0], int):
+            lines.append(f"trig_{group_idx}: TAG_TEXT {trig_expr} {body_ref}")
+        else:
+            head_expr = _format_lark_parts((trig_key[0],))
+            tail_expr = _format_lark_parts(trig_key[1:])
+            lines.append(f"trig_{group_idx}_hd[lazy]: TAG_TEXT {head_expr}")
+            if tail_expr:
+                lines.append(
+                    f"trig_{group_idx}: trig_{group_idx}_hd {tail_expr} {body_ref}"
+                )
+            else:
+                lines.append(f"trig_{group_idx}: trig_{group_idx}_hd {body_ref}")
+
+    lark = "\n".join(lines) + "\n"
+    if side_grammars:
+        return json.dumps(
+            {
+                "grammars": [
+                    {"name": "struct_tag", "lark_grammar": lark},
+                    *side_grammars,
+                ]
+            }
+        )
+    return lark
 
 
 def _create_llguidance_tokenizer(
@@ -294,26 +471,9 @@ class GuidanceBackend(BaseGrammarBackend):
         try:
             structural_tag = json.loads(key_string)
             assert is_legacy_structural_tag(structural_tag)
-            # Pair each structure with a trigger that prefixes its own
-            # ``begin`` — StructTag asserts begin.startswith(trigger), and
-            # detectors with per-tool triggers (e.g. Inkling's
-            # <|message_model|>{name}<|content_invoke_tool_json|>) emit a
-            # distinct trigger per tool, so triggers[0] matches only one of
-            # them and multi-tool grammars fail to compile.
-            triggers = structural_tag["triggers"]
-            tags = [
-                StructTag(
-                    begin=structure["begin"],
-                    grammar=structure["schema"],
-                    end=structure["end"],
-                    trigger=next(
-                        (t for t in triggers if structure["begin"].startswith(t)),
-                        triggers[0],
-                    ),
-                )
-                for structure in structural_tag["structures"]
-            ]
-            g = StructTag.to_grammar(tags)
+            g = _build_legacy_structural_tag_grammar(
+                structural_tag, getattr(self, "llguidance_tokenizer", None)
+            )
             return self._from_serialized(g)
         except Exception as e:
             logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
