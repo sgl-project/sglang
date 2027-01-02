@@ -20,6 +20,8 @@ Requirements:
 """
 
 import argparse
+import csv
+import io
 import json
 import os
 import re
@@ -1875,17 +1877,34 @@ def main():
     if args.output == "table":
         print_table(results, repo, report_generated_time, report_time)
     elif args.output == "csv":
-        lines = [
-            "job_name,status,is_stuck,conclusion,created_at,started_at,queue_time,duration,runner,run_status,run_conclusion,pr_number,branch,url"
-        ]
+        output = io.StringIO()
+        writer = csv.writer(output)
+        output.write(
+            "job_name,status,is_stuck,conclusion,created_at,started_at,queue_time,duration,runner,run_status,run_conclusion,pr_number,branch,url\r\n"
+        )
         for r in sorted(results, key=lambda x: x["created_at"], reverse=True):
             queue_time = calculate_queue_time(r, report_time)
             duration = calculate_duration(r["started_at"], r["completed_at"])
             is_stuck = "true" if r.get("is_stuck", False) else "false"
-            lines.append(
-                f'"{r["job_name"]}",{r["status"]},{is_stuck},{r["conclusion"]},{r["created_at"]},{r["started_at"]},{queue_time},{duration},{r["runner_name"]},{r.get("run_status", "-")},{r.get("run_conclusion", "-")},{r["pr_number"] or ""},{r["branch"]},{r["html_url"]}'
+            writer.writerow(
+                [
+                    r["job_name"],
+                    r["status"],
+                    is_stuck,
+                    r["conclusion"],
+                    r["created_at"],
+                    r["started_at"],
+                    queue_time,
+                    duration,
+                    r["runner_name"],
+                    r.get("run_status", "-"),
+                    r.get("run_conclusion", "-"),
+                    r["pr_number"] or "",
+                    r["branch"],
+                    r["html_url"],
+                ]
             )
-        output_content = "\n".join(lines)
+        output_content = output.getvalue().removesuffix("\r\n")
         print(output_content)
     elif args.output == "json":
         json_results = []
@@ -1912,7 +1931,9 @@ def main():
         print(output_content)
 
     if args.output_file and output_content:
-        with open(args.output_file, "w") as f:
+        with open(
+            args.output_file, "w", newline="" if args.output == "csv" else None
+        ) as f:
             f.write(output_content)
         print(f"\nOutput written to {args.output_file}", file=sys.stderr)
 
