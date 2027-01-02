@@ -1,4 +1,4 @@
-"""CPU regressions for the V4.1 Torch indexer with interleaved CP rows."""
+"""Request-local top-k positions for V4.1 prefill and decode."""
 
 import unittest
 from types import SimpleNamespace
@@ -16,6 +16,66 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+class TestDSV41IndexerCapture(CustomTestCase):
+    def test_capture_counts_index_sources_instead_of_c4_layers(self):
+        from sglang.srt.configs.model_config import get_num_indexer_layers
+
+        config = SimpleNamespace(
+            architectures=["DeepseekV4ForCausalLM"],
+            model_type="deepseek_v41",
+            compress_ratios=[0, 2, 2, 1, 1],
+            index_source_layer_ids=[1, 3, 4],
+        )
+        self.assertEqual(get_num_indexer_layers(config), 3)
+
+    def test_dspark_rejects_incomplete_decode_capture(self):
+        from sglang.srt.arg_groups import deepseek_v4_hook as hook
+
+        cfg = SimpleNamespace(
+            dsv4_attn_backend="flashmla",
+            enable_return_indexer_topk=True,
+            speculative_algorithm="DSPARK",
+        )
+        model = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+        with (
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(hook, "model_config_of", return_value=model),
+            self.assertRaisesRegex(ValueError, "speculative decoding"),
+        ):
+            hook.validate_deepseek_v41_features(cfg)
+
+    def test_decode_recovers_prefill_positions_across_recycled_pages(self):
+        from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
+
+        def rows(values):
+            return torch.tensor(values, dtype=torch.int32)
+
+        core = DSV4AttnMetadata(
+            page_size=8,
+            page_table=rows([[7, 3, 7], [3, 7, 9]]),
+            raw_out_loc=rows([27, 58]),
+            cuda_int32_kwargs={"dtype": torch.int32},
+            seq_lens_casual=rows([12, 11]),
+            positions_casual=rows([11, 10]),
+            swa_page_indices=rows([[27], [58]]),
+            swa_topk_lengths=rows([1, 1]),
+            index_topk=4,
+            present_ratios=(1, 2),
+        )
+        # The same physical slot belongs to a different page in each request.
+        core.c2_sparse_page_indices = rows([[12, 30, 14, -1], [12, 28, 29, 36]])
+        expected = rows([[4, 2, -1, -1], [0, 4, -1, -1]])
+        torch.testing.assert_close(core.indexer_positions_for_capture(2), expected)
+        core.c1_sparse_page_indices = rows([[25, 57, 28, -1], [25, 57, 59, -1]])
+        torch.testing.assert_close(
+            core.indexer_positions_for_capture(1),
+            rows([[9, 1, -1, -1], [1, 9, -1, -1]]),
+        )
+        core.c2_sparse_raw_indices = expected
+        core.c2_sparse_page_indices = None
+        torch.testing.assert_close(core.indexer_positions_for_capture(2), expected)
 
 
 class TestDSV41FullTopKCP(CustomTestCase):

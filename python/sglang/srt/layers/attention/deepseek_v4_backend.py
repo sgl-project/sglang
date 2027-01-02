@@ -168,6 +168,7 @@ from sglang.srt.speculative.ragged_verify import (
     compute_uniform_extend_lengths,
     read_ragged_verify_mode,
 )
+from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import ceil_align, is_cuda, is_xpu
 from sglang.srt.utils.device import async_h2d
 
@@ -637,6 +638,23 @@ class DSV4AttnMetadata:
         elif compress_ratio == 4:
             return self.c4_sparse_raw_indices
         raise ValueError(f"invalid {compress_ratio=}")
+
+    def indexer_positions_for_capture(self, compress_ratio: int) -> torch.Tensor:
+        """Recover request-local compressed positions from the decode pool slots."""
+        raw = self.sparse_raw_indices(compress_ratio)
+        if raw is not None:
+            return raw[:, : self.index_topk]
+
+        slots = self.sparse_page_indices(compress_ratio)[:, : self.index_topk]
+        slots_per_page = self.page_size // compress_ratio
+        # Padded columns can repeat a live page. Keep its first occurrence.
+        pages, logical = self.page_table.sort(dim=1, stable=True)
+        physical = slots // slots_per_page
+        column = torch.searchsorted(pages, physical).clamp_max(pages.shape[1] - 1)
+        positions = logical.gather(1, column) * slots_per_page + slots % slots_per_page
+        valid = (slots >= 0) & (pages.gather(1, column) == physical)
+        valid &= positions < (self.seq_lens_casual[:, None] // compress_ratio)
+        return torch.where(valid, positions, -1).to(torch.int32)
 
     def set_sparse_topk(
         self,
@@ -1365,6 +1383,11 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        if self.is_dsv41:
+            self.indexer_capture_slots = {
+                layer: slot
+                for slot, layer in enumerate(sorted(cfg.index_source_layer_ids))
+            }
         # Keep short queries on the paged path on HIP (incorrect sparse
         # results on MI355X). With prefill CP only V4.1's chunk cache is
         # validated. Use the target config here, including for draft runners.
@@ -3071,7 +3094,6 @@ class DeepseekV4AttnBackend(
     def _use_sparse_prefill(
         self, forward_batch: ForwardBatch, *, num_qo_tokens: int
     ) -> bool:
-
         cp_active = is_cp_active(forward_batch)
         cp_sparse_prefill = (
             cp_active
@@ -3692,11 +3714,16 @@ class DeepseekV4AttnBackend(
                         self.forward_metadata.candidate_metadata = (
                             candidates.bind_prefill_graph_table(table)
                         )
-            return
-        if run_compressor and layer.compressor is not None:
-            self._low_ratio_compress(
-                layer, x, req, pos, forward_batch, compressor_ops=compressor_ops
-            )
+        else:
+            if run_compressor and layer.compressor is not None:
+                self._low_ratio_compress(
+                    layer, x, req, pos, forward_batch, compressor_ops=compressor_ops
+                )
+            if run_indexer and layer.indexer is not None:
+                self._low_ratio_index_topk(
+                    layer, x, q_lora, req, pos, forward_batch, index_q=index_q
+                )
+
         if run_indexer and layer.indexer is not None:
             layout = (
                 cp_decode_query_layout(forward_batch, x.shape[0])
@@ -3720,6 +3747,14 @@ class DeepseekV4AttnBackend(
                         tuple(layout.select(t, pad=False) for t in index_q)
                         if index_q is not None
                         else None
+                    ),
+                )
+            capturer = get_global_indexer_capturer()
+            if capturer is not None:
+                capturer.capture(
+                    self.indexer_capture_slots[layer.layer_id],
+                    meta.core_metadata.indexer_positions_for_capture(
+                        layer.compress_ratio
                     ),
                 )
 
