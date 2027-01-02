@@ -68,6 +68,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
     # Whether freed pages can wait for in-flight KV writes before PD reuse.
     supports_reuse_guard = False
+    # Private request pages freed by retraction count in the prefill budget's units.
+    supports_private_kv_preemption_credit = False
     # Whether a freed page's next writer runs behind the forward stream's later work.
     frees_follow_forward_stream = False
     # Whether a free changes its pages' state on the freeing stream at once.

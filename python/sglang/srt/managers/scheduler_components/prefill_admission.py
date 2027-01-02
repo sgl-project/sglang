@@ -348,6 +348,26 @@ class PrefillAdder:
 
         return AddReqResult.OTHER
 
+    def _releasable_private_kv_tokens(self, req: Req) -> int:
+        # SWA prices full and window capacity separately. A request's owned
+        # length can predict full pages but cannot tell which window pages
+        # are still resident. Streaming sessions can also retain the KV row.
+        if (
+            not self.token_to_kv_pool_allocator.supports_private_kv_preemption_credit
+            or is_cp_sharded_padded()
+            or not req.kv.holds_kv
+            or req.session is not None
+        ):
+            return 0
+        # Retraction frees the last private page even when only part of it is
+        # occupied. Exclude pages covered by the protected prefix.
+        round_to_page = self.memory_budget.ceil_paged_tokens
+        return max(
+            0,
+            round_to_page(req.owned_kv_len())
+            - round_to_page(req.kv.cache_protected_len),
+        )
+
     def mm_patches_fit(
         self, req: Req, start: int = 0, end: Optional[int] = None
     ) -> bool:
@@ -1526,7 +1546,9 @@ class PrefillAdder:
                 victim_tokens = self.estimator.running_decode(running_req)
                 preemptible_reqs.append(running_req)
                 preemptible_tokens.append(victim_tokens)
-                min_tokens_to_remove -= victim_tokens
+                min_tokens_to_remove -= (
+                    victim_tokens + self._releasable_private_kv_tokens(running_req)
+                )
                 if min_tokens_to_remove <= 0:
                     break
             else:
