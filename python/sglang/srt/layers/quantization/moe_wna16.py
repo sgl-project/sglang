@@ -64,8 +64,7 @@ class MoeWNA16Config(QuantizationConfig):
         self.linear_quant_method = linear_quant_method
         self.full_config = full_config
         self.use_marlin = False
-        self._gptq_config: Optional[GPTQConfig | GPTQMarlinConfig] = None
-        # Avoid circular import
+        self._linear_config: GPTQConfig | GPTQMarlinConfig | AWQConfig | None = None
 
         if self.linear_quant_method == "gptq":
             self.use_marlin = GPTQMarlinConfig.is_gptq_marlin_compatible(full_config)
@@ -76,9 +75,8 @@ class MoeWNA16Config(QuantizationConfig):
             gptq_cfg_dict.setdefault("sym", not self.has_zp)
             gptq_cfg_dict.setdefault("lm_head", self.lm_head_quantized)
             cfg_cls = GPTQMarlinConfig if self.use_marlin else GPTQConfig
-            self._gptq_config = cfg_cls.from_config(gptq_cfg_dict)
-            if self._gptq_config.packed_modules_mapping:
-                self.packed_modules_mapping = self._gptq_config.packed_modules_mapping
+            self._linear_config = cfg_cls.from_config(gptq_cfg_dict)
+            self.packed_modules_mapping = self._linear_config.packed_modules_mapping
         elif self.linear_quant_method == "awq":
             capability_tuple = get_device_capability()
             device_capability = (
@@ -94,6 +92,9 @@ class MoeWNA16Config(QuantizationConfig):
                     f"Minimum capability: {awq_min_capability}. "
                     f"Current capability: {device_capability}."
                 )
+            self.packed_modules_mapping = (
+                full_config.get("packed_modules_mapping") or {}
+            )
         else:
             raise ValueError("moe_wna16 only support gptq and awq.")
 
@@ -179,36 +180,34 @@ class MoeWNA16Config(QuantizationConfig):
 
         return gptq_compatible or awq_compatible
 
-    @property
-    def uses_checkpoint_tensor_manifest(self) -> bool:
-        return self._gptq_config is not None
+    uses_checkpoint_tensor_manifest = True
 
-    def _get_gptq_config(self) -> Optional[GPTQConfig | GPTQMarlinConfig]:
-        if self._gptq_config is None:
-            return None
-        if self.packed_modules_mapping:
-            self._gptq_config.packed_modules_mapping = self.packed_modules_mapping
-        return self._gptq_config
+    def _get_linear_config(self) -> GPTQConfig | GPTQMarlinConfig | AWQConfig:
+        # Marlin can use WNA16 for experts alone, without an AWQ linear kernel.
+        if self._linear_config is None:
+            self._linear_config = AWQConfig.from_config(self.full_config)
+        self._linear_config.packed_modules_mapping = self.packed_modules_mapping
+        return self._linear_config
+
+    def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
+        if self.linear_quant_method == "awq":
+            mapping = {
+                **(self.full_config.get("packed_modules_mapping") or {}),
+                **mapping,
+            }
+        super().update_packed_modules_mapping(mapping)
 
     def set_checkpoint_tensor_names(
         self, tensor_names: Optional[Iterable[str]]
     ) -> None:
-        if self._gptq_config is not None:
-            self._gptq_config.set_checkpoint_tensor_names(tensor_names)
+        self._get_linear_config().set_checkpoint_tensor_names(tensor_names)
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper) -> None:
-        if self._gptq_config is not None:
-            self._gptq_config.apply_weight_name_mapper(hf_to_sglang_mapper)
-
-    def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
-        super().update_packed_modules_mapping(mapping)
-        if self._gptq_config is not None:
-            self._gptq_config.packed_modules_mapping = mapping
+        self._get_linear_config().apply_weight_name_mapper(hf_to_sglang_mapper)
 
     def is_linear_unquantized(self, prefix: str) -> bool:
-        gptq_config = self._get_gptq_config()
-        if gptq_config is not None:
-            return gptq_config.is_linear_unquantized(prefix)
+        if self.linear_quant_method == "gptq":
+            return self._get_linear_config().is_linear_unquantized(prefix)
         return super().is_linear_unquantized(prefix)
 
     def get_quant_method(
@@ -218,26 +217,19 @@ class MoeWNA16Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        if is_layer_skipped_quant(prefix, self.modules_to_not_convert):
+        use_awq_manifest = (
+            isinstance(layer, LinearBase)
+            and isinstance(self._linear_config, AWQConfig)
+            and self._linear_config._checkpoint_tensor_manifest is not None
+        )
+        if not use_awq_manifest and is_layer_skipped_quant(
+            prefix, self.modules_to_not_convert
+        ):
             if isinstance(layer, FusedMoE):
                 return UnquantizedFusedMoEMethod()
             return UnquantizedLinearMethod()
         elif isinstance(layer, LinearBase):
-            if self.linear_quant_method == "gptq":
-                return self._get_gptq_config().get_quant_method(layer, prefix)
-            elif self.linear_quant_method == "awq":
-                awq_config = AWQConfig.from_config(self.full_config)
-                # Keep the mapping models update at init (Gemma 4 K=V layers).
-                if self.packed_modules_mapping:
-                    awq_config.update_packed_modules_mapping(
-                        {
-                            **awq_config.packed_modules_mapping,
-                            **self.packed_modules_mapping,
-                        }
-                    )
-                return awq_config.get_quant_method(layer, prefix)
-            else:
-                raise ValueError("moe_wna16 only support gptq and awq.")
+            return self._get_linear_config().get_quant_method(layer, prefix)
         elif isinstance(layer, FusedMoE):
             return MoeWNA16Method(self)
         return None

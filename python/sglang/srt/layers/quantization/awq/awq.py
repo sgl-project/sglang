@@ -15,6 +15,7 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.checkpoint import _CheckpointMixin
 from sglang.srt.layers.quantization.marlin_utils import (
     check_marlin_supported,
     check_marlin_supports_layer,
@@ -86,7 +87,7 @@ def _names_whole_module(entry: str, path: str) -> bool:
 
 
 def _fused_layer_shard_paths(
-    quant_config: QuantizationConfig, prefix: str
+    quant_config: AWQConfig | AWQMarlinConfig, prefix: str
 ) -> Optional[List[str]]:
     proj_name = prefix.rsplit(".", 1)[-1]
     leaf, scoped = {}, {}
@@ -107,8 +108,10 @@ def _fused_layer_shard_paths(
 
     if proj_name in leaf:
         shards = leaf[proj_name]
-    elif any(k.rsplit(".", 1)[-1] == proj_name for k in scoped):
-        # Scoped elsewhere only, so here it is one tensor (Qwen2.5-VL vision).
+    elif quant_config._checkpoint_tensor_manifest is None and any(
+        k.rsplit(".", 1)[-1] == proj_name for k in scoped
+    ):
+        # Without a manifest, a scope elsewhere can signal a single vision tensor.
         return None
     else:
         shards = _FALLBACK_FUSED_SHARDS.get(proj_name)
@@ -122,13 +125,22 @@ def is_layer_skipped_awq(
     prefix: str,
     *,
     modules_to_not_convert: List[str],
-    quant_config: QuantizationConfig,
+    quant_config: AWQConfig | AWQMarlinConfig,
 ) -> bool:
+    manifest = quant_config._checkpoint_tensor_manifest
+    if manifest is not None:
+        state = manifest.classify_module(prefix)
+        if state is not None:
+            return state == "dense"
+
     shard_paths = _fused_layer_shard_paths(quant_config, prefix)
     # A mapping back to the layer itself (ChatGLM's dense_h_to_4h) is one
     # tensor: keep AutoAWQ's plain substring match, so "mlp.dense_" covers it.
     if not shard_paths or shard_paths == [prefix]:
         return any(module_name in prefix for module_name in modules_to_not_convert)
+
+    if manifest is not None:
+        return manifest.is_fused_layer_dense(prefix, shard_paths, require_all=True)
 
     # The list names checkpoint shards (self_attn.q_proj), not SGLang's fused
     # layer (self_attn.qkv_proj). An entry that matches the fused layer only
@@ -154,7 +166,7 @@ def is_layer_skipped_awq(
     return False
 
 
-class AWQConfig(QuantizationConfig):
+class AWQConfig(_CheckpointMixin, QuantizationConfig):
     """Config class for AWQ.
 
     Reference: https://arxiv.org/abs/2306.00978
@@ -405,7 +417,7 @@ class AWQXPUConfig(AWQConfig):
         return AWQXPULinearScheme(self)
 
 
-class AWQMarlinConfig(QuantizationConfig):
+class AWQMarlinConfig(_CheckpointMixin, QuantizationConfig):
     """Config class for AWQ Marlin"""
 
     # num_bits -> type
@@ -541,9 +553,12 @@ class AWQMarlinConfig(QuantizationConfig):
                     "Layer '%s' is not supported by AWQMarlin. Falling back to unoptimized AWQ kernels.",  # noqa: E501
                     prefix,
                 )
-                return AWQConfig.from_config(self.full_config).get_quant_method(
-                    layer, prefix
+                awq_config = AWQConfig.from_config(self.full_config)
+                awq_config._checkpoint_tensor_manifest = (
+                    self._checkpoint_tensor_manifest
                 )
+                awq_config.update_packed_modules_mapping(self.packed_modules_mapping)
+                return awq_config.get_quant_method(layer, prefix)
             layer.scheme = self.get_linear_scheme(layer)
             return AWQLinearMethod(self)
         elif isinstance(layer, FusedMoE):
