@@ -209,7 +209,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_AITER_FP8_ATTN: bool
     SGLANG_MAGI2_FP8_ATTN: str
     SGLANG_MAGI2_SM90_EP_OVERLAP: bool
-    SGLANG_MAGI2_SM90_EP_DIRECT: bool
     SGLANG_MAGI2_SOL_ATTN_BETA: str
     SGLANG_MAGI2_SM103_EP_OVERLAP: bool
     SGLANG_MAGI2_BASE_TIER: str
@@ -606,7 +605,6 @@ _register_str("SGLANG_MAGI2_FP8_ATTN", "")
 # MAGI-2 Base: overlap NCCL all-to-all with independent experts on Hopper EP8
 # or B300 EP4. Enable the corresponding flag on all ranks.
 _register_bool("SGLANG_MAGI2_SM90_EP_OVERLAP")
-_register_bool("SGLANG_MAGI2_SM90_EP_DIRECT")
 # ROCm (gfx950): opt-in AITER Sol-Attn (arXiv 2607.24027) sparse+pooled routing
 # threshold beta for MAGI-2-Base in quality="high" (exact/lossless always stay
 # dense). Empty/0/false/off disables sparse routing; 1/true selects beta=1.0;

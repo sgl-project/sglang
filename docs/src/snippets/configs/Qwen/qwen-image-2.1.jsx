@@ -406,7 +406,7 @@ const config = {
       const flags = [s.weights === "turbo" ? '--model-path "{{TURBO_MODEL_PATH}}"' : '--model-path "{{MODEL_PATH}}"'];
       if (world > 1) flags.push(`--num-gpus ${world}`);
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
-      if (world > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
+      if (topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (topology.ring_degree > 1) flags.push(`--ring-degree ${topology.ring_degree}`);
       if (s.hw === "a3") flags.push("--warmup-mode request");
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");

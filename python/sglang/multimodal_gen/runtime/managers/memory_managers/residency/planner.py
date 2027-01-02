@@ -94,15 +94,10 @@ def vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> 
     return max(int(budget_bytes * reserve_fraction), capped_floor)
 
 
-def current_placement_reserve_shortfall_bytes(
+def current_placement_reserve_deficit_bytes(
     reports: Iterable[RankResidencyReport],
 ) -> int:
-    """Return the largest allocation or reserve deficit of the measured placement.
-
-    This checks the placement that just executed without regenerating a
-    candidate frontier or running the optimizer. It is therefore suitable for
-    the single post-adjustment validation pass.
-    """
+    """Return the largest explicit VRAM reserve deficit of the measured placement."""
     reports = list(reports)
     if not reports:
         return 0
@@ -129,6 +124,23 @@ def current_placement_reserve_shortfall_bytes(
         # must still leave the same reserve for the next request.
         realized_footprint = max(measured_peak, report.observed_reserved_bytes)
         shortfalls.append(realized_footprint + reserve - report.budget_bytes)
+    return max(0, max(shortfalls, default=0))
+
+
+def current_placement_allocation_limit_shortfall_bytes(
+    reports: Iterable[RankResidencyReport],
+) -> int:
+    """Return the largest violation of frozen peak or per-phase allocation limits."""
+    shortfalls = []
+    for report in reports:
+        if report.estimated_peak_bytes is None:
+            continue
+        measured_peak = max(
+            [
+                report.estimated_peak_bytes,
+                *report.estimated_peak_bytes_by_phase.values(),
+            ]
+        )
         if report.peak_allocation_limit_bytes is not None:
             shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
         for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
@@ -138,6 +150,22 @@ def current_placement_reserve_shortfall_bytes(
             if phase_limit is not None:
                 shortfalls.append(phase_peak - phase_limit)
     return max(0, max(shortfalls, default=0))
+
+
+def current_placement_reserve_shortfall_bytes(
+    reports: Iterable[RankResidencyReport],
+) -> int:
+    """Return the largest allocation or reserve deficit of the measured placement.
+
+    This checks the placement that just executed without regenerating a
+    candidate frontier or running the optimizer. It is therefore suitable for
+    the single post-adjustment validation pass.
+    """
+    reports = list(reports)
+    return max(
+        current_placement_reserve_deficit_bytes(reports),
+        current_placement_allocation_limit_shortfall_bytes(reports),
+    )
 
 
 def _phase_base_name(phase_name: str) -> str:
@@ -460,6 +488,28 @@ def _consensus_candidates(
                 target_pinned_host_bytes=max(
                     candidate.target_pinned_host_bytes for candidate in rank_candidates
                 ),
+                overlappable_streamed_bytes=min(
+                    candidate.overlappable_streamed_bytes
+                    for candidate in rank_candidates
+                ),
+                overlappable_streamed_transfers=min(
+                    candidate.overlappable_streamed_transfers
+                    for candidate in rank_candidates
+                ),
+                total_managed_layer_calls=min(
+                    candidate.total_managed_layer_calls for candidate in rank_candidates
+                ),
+                unclamped_h2d_bytes_per_request=(
+                    min(
+                        candidate.unclamped_h2d_bytes_per_request
+                        for candidate in rank_candidates
+                    )
+                    if all(
+                        candidate.unclamped_h2d_bytes_per_request is not None
+                        for candidate in rank_candidates
+                    )
+                    else None
+                ),
             )
         )
     return merged
@@ -562,7 +612,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         for report in reports
     }
     reserve = max(reserves_by_rank.values())
-    current_placement_reserve_shortfall = current_placement_reserve_shortfall_bytes(
+    current_placement_reserve_shortfall = current_placement_reserve_deficit_bytes(
         reports
     )
 
