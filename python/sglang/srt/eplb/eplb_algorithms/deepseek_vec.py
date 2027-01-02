@@ -3,33 +3,26 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.srt.eplb.eplb_algorithms.deepseek import _greedy_packing
+
 
 def pack_groups(tokens_per_group: torch.Tensor, num_nodes: int) -> torch.Tensor:
-    num_layers, num_groups = tokens_per_group.shape
+    num_groups = tokens_per_group.shape[1]
     assert num_groups % num_nodes == 0
     groups_per_rank = num_groups // num_nodes
 
-    indices = tokens_per_group.float().sort(-1, descending=True).indices.cpu()
-    ret = torch.full_like(
-        tokens_per_group, fill_value=-1, dtype=torch.int64, device="cpu"
+    order = tokens_per_group.float().sort(-1, descending=True).indices.cpu()
+    # With one node or one group per node, the slot is the group's sorted position.
+    if num_nodes == 1 or groups_per_rank == 1:
+        return order.argsort(dim=-1)
+
+    node, slot = _greedy_packing(
+        order.numpy(),
+        tokens_per_group.detach().cpu().numpy(),
+        num_nodes,
+        groups_per_rank,
     )
-    for layer in range(num_layers):
-        node_tokens = [0] * num_nodes
-        node_groups = [0] * num_nodes
-        for group in indices[layer]:
-
-            def key_func(rank: int) -> int:
-                if node_groups[rank] >= groups_per_rank:
-                    return 1, 0
-                else:
-                    return 0, node_tokens[rank]
-
-            rank = min(range(num_nodes), key=key_func)
-            assert node_groups[rank] < groups_per_rank
-            ret[layer, group] = rank * groups_per_rank + node_groups[rank]
-            node_tokens[rank] += tokens_per_group[layer, group]
-            node_groups[rank] += 1
-    return ret
+    return torch.from_numpy(node * groups_per_rank + slot)
 
 
 def make_redundant_experts_chunkwise(

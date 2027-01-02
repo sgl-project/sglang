@@ -9,6 +9,7 @@ import unittest
 import torch
 
 from sglang.srt.eplb.eplb_algorithms.deepseek import balanced_packing
+from sglang.srt.eplb.eplb_algorithms.deepseek_vec import pack_groups
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -73,6 +74,23 @@ class TestBalancedPacking(CustomTestCase):
             pack_weights[p] += weight[0, i]
         # Max pack weight should be 10 (9+1), not 11 (9+1+1)
         self.assertEqual(pack_weights.max().item(), 10.0)
+
+    def test_prefill_group_placement(self):
+        """Prefill assigns slots in load order and breaks FP32 ties by node id."""
+        loads = torch.tensor([[2.0, 8.0, 6.0, 4.0]])
+        for nodes in (1, 4):
+            self.assertEqual(
+                pack_groups(loads, num_nodes=nodes).tolist(), [[3, 0, 1, 2]]
+            )
+
+        # Adding one token to 2**24 keeps the two node loads tied in FP32.
+        loads = torch.tensor(
+            [[2**24, 2**24, 1, 1, 1, 1], [2, 8, 1, 17, 16, 4]], dtype=torch.float32
+        )
+        self.assertEqual(
+            pack_groups(loads, num_nodes=2).tolist(),
+            [[0, 3, 1, 2, 4, 5], [2, 4, 5, 0, 3, 1]],
+        )
 
     def test_matches_reference_greedy(self):
         """Identical to the per-layer Python greedy, ties and integer weights included."""
