@@ -109,6 +109,8 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     row_shard: Optional[RowShard] = None
     # Rows in pool index order, ending at each request's newest position.
     rows_grouped: bool = False
+    # Length at each request's last local query on an interleaved CP rank.
+    cp_local_seq_lens: Optional[List[int]] = None
 
     def reset_outputs(self) -> None:
         self.out_raw_indices.fill_(-1)
