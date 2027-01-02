@@ -130,12 +130,17 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             )
             support_tokens = support_tokens.to(torch.int32)
             support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
+            # Normalize as Sampler does: top-p renormalization can leave a lone
+            # kept token slightly above 1, whose logprob would be positive.
+            support_mass = support_probs.sum(dim=-1, keepdim=True)
             selected_logprobs = torch.log(
-                target_probs.gather(-1, output_tokens.unsqueeze(-1)).squeeze(-1)
-            )
+                target_probs.gather(-1, output_tokens.unsqueeze(-1)) / support_mass
+            ).squeeze(-1)
             if self.support_capture_indices is not None:
                 support_logprobs = torch.log(
-                    support_probs.index_select(0, self.support_capture_indices)
+                    (support_probs / support_mass).index_select(
+                        0, self.support_capture_indices
+                    )
                 )
             if greedy_mask is not None:
                 greedy_rows = greedy_mask[:, None]
