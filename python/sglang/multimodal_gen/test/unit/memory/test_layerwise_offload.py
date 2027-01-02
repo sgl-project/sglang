@@ -2928,20 +2928,26 @@ def test_an_update_never_writes_into_a_tensor_it_was_handed(tmp_path, monkeypatc
     first = checkpoint(1.0)
     assert update(first).data_ptr() == first.data_ptr()
     assert not manager.cpu_weight_is_writable(name)
+    assert manager.mapped_layer_bytes() == {0: _BLOCK_BYTES}
     # a caller's tensor, then a device one, replace the mapping
     anonymous = torch.full((8, 8), 2.0)
     assert update(anonymous).data_ptr() == anonymous.data_ptr()
     assert not manager.cpu_weight_is_writable(name)
+    assert manager.mapped_layer_bytes() == {}
     if torch.cuda.is_available():
         own = update(torch.full((8, 8), 3.0, device="cuda"))
         assert manager.cpu_weight_is_writable(name)
+        assert manager.mapped_layer_bytes() == {}
         assert update(torch.full((8, 8), 4.0, device="cuda")) is own
         own.fill_(5.0)
         assert update(own) is own and manager.cpu_weight_is_writable(name)
+        assert manager.mapped_layer_bytes() == {}
     second = checkpoint(6.0)
     assert update(second).data_ptr() == second.data_ptr()
     assert not manager.cpu_weight_is_writable(name)
+    assert manager.mapped_layer_bytes() == {0: _BLOCK_BYTES}
     assert torch.equal(update(torch.full((8, 8), 7.0)), torch.full((8, 8), 7.0))
+    assert manager.mapped_layer_bytes() == {}
     assert torch.equal(first, torch.full((8, 8), 1.0))
     assert torch.equal(anonymous, torch.full((8, 8), 2.0))
     assert torch.equal(second, torch.full((8, 8), 6.0))
@@ -3213,23 +3219,56 @@ def test_a_non_contiguous_mapped_weight_keeps_its_layout(tmp_path, monkeypatch):
 
 
 def test_refitting_a_mapped_weight_updates_the_store(tmp_path, monkeypatch):
-    """A refit must reach a mapped weight without writing to the checkpoint."""
+    """A refit must reach a mapped weight without writing to the checkpoint,
+    and anonymous CPU or owned host replacements must leave mapped_layer_bytes."""
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
     path = tmp_path / "weights.bin.0"
     manager = _mapped_manager(
-        tmp_path, monkeypatch, available_gib=0.001, pin_budget_bytes=0
+        tmp_path, monkeypatch, available_gib=0.001, pin_budget_bytes=0, num_blocks=2
     )
-    name = "blocks.0.weight"
-    assert manager._weight_metadata[0][name]["mapped"] is True
+    name0 = "blocks.0.weight"
+    name1 = "blocks.1.weight"
+    assert manager._weight_metadata[0][name0]["mapped"] is True
+    assert manager.mapped_layer_bytes() == {0: _BLOCK_BYTES, 1: _BLOCK_BYTES}
     on_disk_before = path.read_bytes()
 
     new_weight = torch.full((8, 8), 3.0)
-    updated = manager.update_cpu_weights({name: new_weight})
+    updated = manager.update_cpu_weights({name0: new_weight})
 
-    assert updated == {name}
-    assert torch.equal(manager._mapped_cpu_weights[0][name], new_weight)
+    assert updated == {name0}
+    assert torch.equal(manager._mapped_cpu_weights[0][name0], new_weight)
     assert path.read_bytes() == on_disk_before, "the checkpoint was written to"
+    assert manager.mapped_layer_bytes() == {1: _BLOCK_BYTES}
+
+    # Replacing a mapped weight via a device tensor allocates a manager-owned
+    # host buffer; it must not remain counted as a file-backed mapping either.
+    owned_src = torch.full((8, 8), 4.0)
+    if torch.cuda.is_available():
+        gpu_update = owned_src.to("cuda")
+    else:
+
+        class _FakeDeviceTensor:
+            def __init__(self, data: torch.Tensor) -> None:
+                self._data = data
+                self.shape = data.shape
+                self.dtype = data.dtype
+                self.device = SimpleNamespace(type="cuda")
+
+            def detach(self):
+                return self
+
+            def is_contiguous(self) -> bool:
+                return True
+
+        gpu_update = _FakeDeviceTensor(owned_src)
+        monkeypatch.setattr(
+            manager, "_issue_host_copy", lambda dst, src: dst.copy_(src._data)
+        )
+    assert manager.update_cpu_weights({name1: gpu_update}) == {name1}
+    assert manager.cpu_weight_is_writable(name1)
+    assert torch.equal(manager._mapped_cpu_weights[1][name1], owned_src)
+    assert manager.mapped_layer_bytes() == {}
 
 
 def test_layerwise_tuning_defaults_match_the_group():
