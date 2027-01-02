@@ -335,6 +335,7 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     memory_pool_config: MemoryPoolConfig
     loc_space_scale: int = 1
     modelslim_cache_layout: Optional[Any] = None
+    runtime_reserve_gb: float = 0.0
 
 
 class _InitializedPools(msgspec.Struct, frozen=True, kw_only=True):
@@ -483,6 +484,7 @@ class KVCacheConfigurator:
     # The mamba state pool is a VA reservation backed after capture, its slot
     # count split from the post-capture budget with the KV pool's.
     post_capture_mamba_active: bool = field(init=False, default=False)
+    runtime_reserve_gb: float = field(init=False, default=0.0)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -693,6 +695,7 @@ class KVCacheConfigurator:
             memory_pool_config=config,
             loc_space_scale=self.loc_space_scale,
             modelslim_cache_layout=self.modelslim_cache_layout,
+            runtime_reserve_gb=self.runtime_reserve_gb,
         )
 
     @property
@@ -3891,6 +3894,7 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        runtime_reserve_gb = 0.0
         if (
             self.device == "npu"
             and not self.is_draft_worker
@@ -3918,10 +3922,10 @@ class KVCacheConfigurator:
                 kv_element_size=self.kv_cache_dtype.itemsize,
                 page_size=get_schedule().page_size,
             )
-            slack_gb += gather_bytes / (1 << 30)
-            logger.info(
-                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
-            )
+            runtime_reserve_gb = gather_bytes / (1 << 30)
+            slack_gb += runtime_reserve_gb
+            logger.info("NPU DCP runtime gather reserve: %.3f GiB", runtime_reserve_gb)
+        self.runtime_reserve_gb = runtime_reserve_gb
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
