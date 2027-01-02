@@ -23,7 +23,7 @@ _MAX_BATCH = 65535 // _KV_HEADS
 
 # Measured on SM120: 16 single-warp CTAs per SM, L1-cached K/V gather, 2 KB smem/warp.
 _MIN_BLOCKS = 16
-_AHEAD = 0
+_AHEAD = 1  # Prefetching one slice raises shared memory from 2 to 4 KB per warp.
 _CACHE_L1 = True
 _WARPS = 1
 
