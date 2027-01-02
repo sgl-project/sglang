@@ -2024,6 +2024,20 @@ class Qwen3_5ForCausalLM(nn.Module):
                 or not layer.mlp.supports_deferred_finalize
             ]
             if unsupported_layers:
+                fp32_router_layers = [
+                    layer.layer_id
+                    for layer in self.layers
+                    if isinstance(layer.mlp, Qwen2MoeSparseMoeBlock)
+                    and layer.mlp.router_dtype == torch.float32
+                ]
+                if fp32_router_layers:
+                    raise RuntimeError(
+                        "Qwen3.5 FlashInfer MNNVL CuTe DSL fusion is incompatible "
+                        "with router_dtype='fp32'; FP32 routing requires materialized "
+                        "TopK and disables deferred finalize. Disable this fusion or "
+                        "leave router_dtype unset. Unsupported layers: "
+                        f"{fp32_router_layers}"
+                    )
                 raise RuntimeError(
                     "Qwen3.5 FlashInfer MNNVL CuTe DSL fusion currently "
                     "requires block-FP8 MoE weights with FlashInfer TRTLLM "
