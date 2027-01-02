@@ -5909,6 +5909,16 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        self.transform_weights(is_nextn=is_nextn)
+        if not is_nextn:
+            self._link_layers()
+
+    def transform_weights(self, is_nextn=False) -> None:
+        """Rewrite loaded weights and derive new ones from them.
+
+        What sets up this process belongs in ``bind_runtime``. One such thing is still
+        here: ``setup_mega_attention`` can compile the kernel that its weights are for.
+        """
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
@@ -5936,6 +5946,25 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+
+    @torch.no_grad()
+    def bind_runtime(self) -> None:
+        """Set up this process to serve finished weights, without changing them.
+
+        Every rank calls it: shared Engram tables and the prewarm wait for the others.
+        A second call changes nothing.
+        """
+        self._link_layers()
+        self._wait_for_ranks()
+
+    def _wait_for_ranks(self) -> None:
+        """The steps of the binding in which every rank waits for the others."""
+        for i, layer in enumerate(self.model.layers):
+            if getattr(layer, "engram", None) is not None:
+                layer.engram.embed.finish_load(label=f"layer {i}")
+        self._prewarm_mhc_kernels()
+
+    def _link_layers(self) -> None:
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
@@ -6443,13 +6472,10 @@ class DeepseekV4ForCausalLM(
                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
             )
 
+        # The hook has linked the layers, so only the rest of ``bind_runtime`` is left.
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
-
         if not is_nextn:
-            for i, layer in enumerate(self.model.layers):
-                if getattr(layer, "engram", None) is not None:
-                    layer.engram.embed.finish_load(label=f"layer {i}")
-            self._prewarm_mhc_kernels()
+            self._wait_for_ranks()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

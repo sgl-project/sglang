@@ -269,12 +269,13 @@ class TestDefaultModelLoader(CustomTestCase):
                     model, weights, target_device
                 )
 
-        for loader_class, enabled in (
-            (DefaultModelLoader, False),
-            (DefaultModelLoader, True),
-            (CustomModelLoader, True),
+        for loader_class, enabled, split in (
+            (DefaultModelLoader, False, False),
+            (DefaultModelLoader, True, False),
+            (DefaultModelLoader, True, True),
+            (CustomModelLoader, True, False),
         ):
-            with self.subTest(loader_class.__name__, layouts=enabled):
+            with self.subTest(loader_class.__name__, layouts=enabled, split=split):
                 events = []
                 by_layout = enabled and loader_class is DefaultModelLoader
 
@@ -295,6 +296,11 @@ class TestDefaultModelLoader(CustomTestCase):
                     ("load", list(weights))
                 )
                 model.post_load_weights = lambda: events.append("hook")
+                if split:
+                    model.transform_weights = lambda: events.append("transform")
+                    model.bind_runtime = lambda: events.append("bind")
+                else:
+                    del model.transform_weights
                 module = Mock()
                 module.quant_method.process_weights_after_loading.side_effect = (
                     lambda _: events.append("postprocess")
@@ -359,7 +365,15 @@ class TestDefaultModelLoader(CustomTestCase):
                     expected.extend([("load", weights), "postprocess"])
                 # A layout replaces only the serial load of the default loader. Its plan
                 # refers to every parameter, so packing must not run beside it.
-                if by_layout:
+                if by_layout and split:
+                    expected[:2] = [
+                        "plan",
+                        "transform",
+                        "release",
+                        "postprocess",
+                        "bind",
+                    ]
+                elif by_layout:
                     expected[:2] = ["plan", "hook", "release", "postprocess"]
                 self.assertEqual(events, expected)
                 get_weights.assert_called_once_with(
