@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
+    _max_smem_per_block_optin,
+    _resolve_device_index,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -46,8 +51,30 @@ def _jit_hopper_fp8_block32_gemv_module(
     )
 
 
+def _smem_bytes_b32(max_m: int, row_tiles: int, k_split: int, k: int) -> int:
+    rem = k & 127
+    pad = (32 - rem) if rem <= 32 else (160 - rem)
+    sx_stride = k + pad
+    nkb = k // 32
+    sred = (k_split * row_tiles * 32 * (max_m // 2) * 4) if k_split > 1 else 0
+    return max_m * sx_stride + max_m * nkb * 4 + sred
+
+
+@functools.lru_cache(maxsize=None)
+def _fits_smem_b32(max_m: int, n: int, k: int, device_index: int) -> bool:
+    _, row_tiles, k_split, _ = _config_b32(max_m, n, k)
+    return _smem_bytes_b32(max_m, row_tiles, k_split, k) <= _max_smem_per_block_optin(
+        device_index
+    )
+
+
 def use_hopper_fp8_block32_gemv(
-    m: int, n: int, k: int, block_size: Optional[Sequence[int]] = None
+    m: int,
+    n: int,
+    k: int,
+    block_size: Optional[Sequence[int]] = None,
+    *,
+    device: Optional[torch.device | int] = None,
 ) -> bool:
     if not (
         1 <= m <= _MAX_M
@@ -62,7 +89,13 @@ def use_hopper_fp8_block32_gemv(
         return False
     # Past M=8 a second MMA column group doubles compute and shared memory;
     # on H200 it beats DeepGEMM only on narrow-N, wide-K shapes with enough row tiles.
-    return m <= 8 or (1280 <= n <= 2048 and k >= 4096)
+    if not (m <= 8 or (1280 <= n <= 2048 and k >= 4096)):
+        return False
+    if torch.version.hip is not None:
+        return False
+    if not torch.cuda.is_available():
+        return True
+    return _fits_smem_b32(8 if m <= 8 else 16, n, k, _resolve_device_index(device))
 
 
 def hopper_fp8_block32_gemv_bf16(
