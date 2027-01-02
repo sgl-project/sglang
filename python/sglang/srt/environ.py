@@ -2741,6 +2741,8 @@ class Envs:
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Overlap the Ulysses all-to-all chunks with QKV / O projections on a side stream.
     SGLANG_ROCM_MUSE_ULYSSES_PIPELINE = EnvBool(True)
+    # Opt in to the gfx942 FNUZ joint kernel with its 64-KiB LDS launch table.
+    SGLANG_ROCM_GFX942_JOINT_FP8 = EnvBool(False)
     # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
     # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
