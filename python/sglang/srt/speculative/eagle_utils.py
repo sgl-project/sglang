@@ -269,6 +269,7 @@ def organize_draft_results(
     num_draft_token: int,
 ):
     # b, n, topk; n = 1 + (num_steps-1) * topk
+    num_steps = len(score_list)
     score_list = torch.cat(score_list, dim=1).flatten(1)
     # b, (topk + (num_steps-1) * topk)
     ss_token_list = torch.cat(token_list, dim=1)
@@ -283,12 +284,16 @@ def organize_draft_results(
     )
     draft_tokens = torch.gather(ss_token_list, index=top_scores_index, dim=1)
 
-    if len(parents_list) > 1:
-        parent_list = torch.cat(parents_list[:-1], dim=1)
+    if len(parents_list) == num_steps:
+        active_parents = parents_list[:-1]
     else:
-        batch_size = parents_list[0].shape[0]
+        active_parents = parents_list
+    if active_parents:
+        parent_list = torch.cat(active_parents, dim=1)
+    else:
+        batch_size = score_list.shape[0]
         parent_list = torch.empty(
-            batch_size, 0, dtype=torch.long, device=parents_list[0].device
+            batch_size, 0, dtype=torch.long, device=score_list.device
         )
 
     return parent_list, top_scores_index, draft_tokens

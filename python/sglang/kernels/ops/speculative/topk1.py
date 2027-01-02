@@ -47,8 +47,10 @@ def _draft_topk1_finalize_kernel(
     draft_tokens,
     draft_tokens_stride,
     draft_token_column,
+    hot_token_id,
     num_splits: tl.constexpr,
     WRITE_DRAFT_TOKEN: tl.constexpr,
+    MAP_HOT_TOKEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -62,6 +64,8 @@ def _draft_topk1_finalize_kernel(
 
     split = tl.argmax(vals, axis=0)
     index = tl.load(partial_indices + row * num_splits + split).to(tl.int64)
+    if MAP_HOT_TOKEN:
+        index = tl.load(hot_token_id + index).to(tl.int64)
     tl.store(topk_index + row, index)
     tl.store(topk_p + row, 1.0)
     if WRITE_DRAFT_TOKEN:
@@ -76,6 +80,7 @@ def draft_topk1_postprocess(
     positions: torch.Tensor,
     draft_tokens: torch.Tensor | None = None,
     draft_token_column: int = 0,
+    hot_token_id: torch.Tensor | None = None,
 ):
     """Argmax draft logits for topk=1 and advance positions.
 
@@ -85,7 +90,9 @@ def draft_topk1_postprocess(
 
     If ``draft_tokens`` is given, the finalize kernel also stores the argmax
     into ``draft_tokens[:, draft_token_column]``, mutating the caller-owned
-    buffer in place. ``topk_p`` is returned as constant 1.0: topk=1 drafting
+    buffer in place. If ``hot_token_id`` is given, the finalize kernel maps the
+    argmax through ``hot_token_id`` before storing to ``topk_index`` and
+    ``draft_tokens``. ``topk_p`` is returned as constant 1.0: topk=1 drafting
     is greedy and the chain probabilities are unused downstream.
     """
     assert next_token_logits.ndim == 2
@@ -102,8 +109,15 @@ def draft_topk1_postprocess(
         assert draft_tokens.shape[0] == next_token_logits.shape[0]
         assert draft_tokens.stride(1) == 1
         assert 0 <= draft_token_column < draft_tokens.shape[1]
-
     bs, vocab_size = next_token_logits.shape
+    map_hot_token = hot_token_id is not None
+    if map_hot_token:
+        assert hot_token_id.ndim == 1
+        assert hot_token_id.stride(0) == 1
+        assert hot_token_id.dtype in (torch.int32, torch.int64)
+        assert hot_token_id.device == next_token_logits.device
+        assert hot_token_id.shape[0] >= vocab_size
+
     topk_p = torch.empty((bs, 1), dtype=torch.float32, device=next_token_logits.device)
     topk_index = torch.empty(
         (bs, 1), dtype=torch.int64, device=next_token_logits.device
@@ -130,9 +144,8 @@ def draft_topk1_postprocess(
         BLOCK=block,
         num_warps=8,
     )
-    # Dummy operand for the disabled draft-token slot: the pointer must be
-    # valid even though the kernel never dereferences it (gated off by
-    # WRITE_DRAFT_TOKEN).
+    # Dummy operands for disabled slots: the pointers must be valid even though
+    # the kernel never dereferences them (gated off by the constexpr flags).
     _draft_topk1_finalize_kernel[(bs,)](
         partial_vals,
         partial_indices,
@@ -142,8 +155,10 @@ def draft_topk1_postprocess(
         draft_tokens if write_draft_token else topk_index,
         draft_tokens.stride(0) if write_draft_token else 0,
         draft_token_column,
+        hot_token_id if map_hot_token else topk_index,
         num_splits,
         WRITE_DRAFT_TOKEN=write_draft_token,
+        MAP_HOT_TOKEN=map_hot_token,
         BLOCK=triton.next_power_of_2(num_splits),
         num_warps=1,
     )
