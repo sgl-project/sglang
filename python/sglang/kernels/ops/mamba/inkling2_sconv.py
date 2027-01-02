@@ -241,7 +241,8 @@ def _sconv_prefill_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    # 64-bit so that rows * SX and rows * D do not wrap past 2**31.
+    rows = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)
     col = tl.program_id(1) * BN + tl.arange(0, BN)
     valid = (rows < n_rows)[:, None] & (col < D)[None, :]
     rows = tl.minimum(rows, n_rows - 1)
