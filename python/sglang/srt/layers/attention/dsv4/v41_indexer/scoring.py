@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     flat_selection_slots,
     fp4_index_logits_decode,
     fp4_index_logits_paged,
+    fp4_index_logits_paged_compact,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
@@ -595,6 +596,8 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
     ratio: int
     plan: Optional[torch.Tensor]  # None when the caller skips the top-k v2 plan
     has_candidate_mask: bool
+    topk_lens: Optional[torch.Tensor] = None
+    candidate_blocks: Optional[torch.Tensor] = None
     row_shard: Optional[RowShard] = None
 
 
@@ -604,6 +607,9 @@ def decode_scores(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidates: Optional[torch.Tensor | CandidateRows] = None,
+    candidate_blocks: Optional[torch.Tensor] = None,
+    compact_lens: Optional[torch.Tensor] = None,
+    compact_plan: Optional[torch.Tensor] = None,
     workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
     row_shard: Optional[RowShard] = None,
@@ -648,6 +654,37 @@ def decode_scores(
             req, lens = req[rows], lens[rows]
             bs = req.shape[0]
         lens = lens.to(torch.int32)
+        if candidate_blocks is not None:
+            assert compact_lens is not None
+            compact_width = min(((lmax + 7) // 8) * 8, candidate_blocks.shape[1] * 8)
+            plan = compact_plan
+            scores = fp4_index_logits_paged_compact(
+                q,
+                weights,
+                req,
+                req_to_token,
+                lens,
+                table,
+                table.shape[1] // 68,
+                candidate_blocks,
+                compact_lens,
+                compact_width,
+                ratio,
+            )
+            return PagedDecodeScores(
+                bs=bs,
+                lmax=lmax,
+                lens=lens,
+                scores=scores,
+                req=req,
+                req_to_token=req_to_token,
+                ratio=ratio,
+                plan=plan,
+                has_candidate_mask=True,
+                topk_lens=compact_lens,
+                candidate_blocks=candidate_blocks,
+                row_shard=row_shard,
+            )
         # Prepare the device-side plan before scoring, away from its top-k consumer.
         plan = plan_topk_v2(lens) if compute_topk_plan else None
         scores = fp4_index_logits_paged(
@@ -702,7 +739,8 @@ def select_decode(
     k = min(topk, d.lmax)
     if isinstance(d, PagedDecodeScores):
         idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
-        selector.raw(d.scores, d.lens, out=idx, plan=d.plan)
+        topk_lens = d.topk_lens if d.topk_lens is not None else d.lens
+        selector.raw(d.scores, topk_lens, out=idx, plan=d.plan)
         pages = inputs.out_page_indices
         shard = d.row_shard
         raw = None
@@ -721,6 +759,7 @@ def select_decode(
             raw,
             d.ratio,
             d.has_candidate_mask,
+            blocks=d.candidate_blocks,
         )
         if shard is not None:
             # Gather logical indices. Each peer has its own physical KV slots.
@@ -730,6 +769,7 @@ def select_decode(
                 starts,
                 d.req_to_token.view(-1),
                 inputs.out_page_indices,
+                ratio=d.ratio,
             )
             inputs.out_page_indices[rows:].fill_(-1)
     else:

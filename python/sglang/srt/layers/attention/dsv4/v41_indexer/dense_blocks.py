@@ -24,6 +24,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     finish_paged_indexer_topk,
 )
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
+from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_platform
 
@@ -68,6 +69,8 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
     # Paged decode: a mask over all positions, or only the candidates' slots.
     decode_candidates: Optional[torch.Tensor | CandidateRows] = None
     verify_workspace: Optional[VerifyWorkspace] = None
+    compact_lens: Optional[torch.Tensor] = None
+    compact_plan: Optional[torch.Tensor] = None
     row_shard: Optional[RowShard] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
@@ -85,26 +88,35 @@ def _verify_row_shard(
 ) -> Optional[RowShard]:
     # Sharing the selection requires replicated queries. Overlapped
     # Engram projections can diverge across TP ranks on SM120.
+    platform = get_platform()
+    is_sm90 = getattr(platform, "is_sm90", False)
+    is_sm120 = getattr(platform, "is_sm120", False)
     if not (
         inputs.is_verify
         and envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
-        and get_platform().is_sm120
-        and inputs.compress_ratio == 1
+        and (is_sm120 or is_sm90)
+        and (inputs.compress_ratio == 1 or (is_sm90 and inputs.compress_ratio == 2))
         and selector.backend.is_sgl_kernel()
-        and envs.SGLANG_TOPK_V2_MODE.get() == 2
+        and (
+            envs.SGLANG_TOPK_V2_MODE.get() == 2
+            or (is_sm90 and envs.SGLANG_TOPK_V2_MODE.get() == 1)
+        )
         and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
-        and not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+        and (is_sm90 or not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get())
     ):
         return None
     parallel = get_parallel()
     world = parallel.attn_tp_size
     if world == 1 or world != parallel.tp_size:
         return None
+    meta = getattr(inputs, "paged_metadata", None)
+    rpr = getattr(meta, "rows_per_request", 1) if meta is not None else 1
+    row_align = rpr if (is_sm90 and rpr > 1) else 1
     shard = RowShard(
         group=parallel.attn_tp_group,
         rank=parallel.attn_tp_rank,
         world=world,
-        row_align=1,
+        row_align=row_align,
     )
     # Check the last rank on all peers before committing to the collective.
     rows = inputs.req_rows.numel()
@@ -196,17 +208,42 @@ class DenseBlocksBackend:
                 candidates = _candidate_rows(
                     blocks=blocks, nblocks=nblocks, valid_lens=valid_lens, d=d
                 )
+                published = BlockIds(
+                    blocks=blocks,
+                    decode_candidates=candidates,
+                    verify_workspace=None,
+                    row_shard=d.row_shard,
+                )
+            elif (
+                inputs.is_verify
+                and get_platform().is_sm90
+                and self.selector.backend.is_sgl_kernel()
+            ):
+                compact_lens = (
+                    nblocks.clamp_max(self.topk_blocks) * self.block_size
+                ).to(torch.int32)
+                compact_plan = (
+                    plan_topk_v2(compact_lens)
+                    if self.selector.needs_topk_plan
+                    else None
+                )
+                published = BlockIds(
+                    blocks=blocks,
+                    compact_lens=compact_lens,
+                    compact_plan=compact_plan,
+                    row_shard=d.row_shard,
+                )
             else:
                 candidates = candidate_block_mask(
                     blocks=blocks, width=d.lmax, block_size=self.block_size
                 )
-            # Paged consumers read only decode_candidates, so the blocks' order is free.
-            published = BlockIds(
-                blocks=blocks,
-                decode_candidates=candidates,
-                verify_workspace=VerifyWorkspace() if inputs.is_verify else None,
-                row_shard=d.row_shard,
-            )
+                # Paged consumers read only decode_candidates, so the blocks' order is free.
+                published = BlockIds(
+                    blocks=blocks,
+                    decode_candidates=candidates,
+                    verify_workspace=VerifyWorkspace() if inputs.is_verify else None,
+                    row_shard=d.row_shard,
+                )
         else:
             blocks = select_candidate_block_ids(
                 d.scores,
@@ -224,20 +261,28 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        use_compact = published is not None and published.compact_lens is not None
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            candidates=published.decode_candidates if published is not None else None,
+            candidates=(
+                published.decode_candidates
+                if (published is not None and not use_compact)
+                else None
+            ),
+            candidate_blocks=published.blocks if use_compact else None,
+            compact_lens=published.compact_lens if use_compact else None,
+            compact_plan=published.compact_plan if use_compact else None,
             workspace=published.verify_workspace if published is not None else None,
             row_shard=published.row_shard if published is not None else None,
-            compute_topk_plan=self.selector.needs_topk_plan,
+            compute_topk_plan=self.selector.needs_topk_plan and not use_compact,
         )
         if d is None:
             return
         assert published is not None and published.blocks.shape[0] == d.bs
         if isinstance(d, PagedDecodeScores):
-            assert published.decode_candidates is not None
+            assert use_compact or published.decode_candidates is not None
             select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
             return
         k = min(inputs.indexer.index_topk, d.lmax)

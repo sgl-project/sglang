@@ -28,6 +28,8 @@ INDEX_K_SLOT_BYTES = INDEX_K_PAYLOAD_BYTES.value + INDEX_K_SCALE_BYTES.value
 _PAGED_BALANCED_MAX_BATCH = 4096
 # Shorter contexts cost less to score directly than to compact and gather.
 _SPARSE_MIN_LEN = 65536
+# Stacked key tiles are 256 positions; eight warps hold their accumulators.
+_STACKED_TILE_BLOCKS = 32
 
 
 @triton.jit(do_not_specialize=["length"])
@@ -107,6 +109,7 @@ def _finish_paged_indexer_topk_kernel(
     ReqTable,
     Pages,
     Raw,
+    Blocks,
     BATCH,
     K: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -116,19 +119,29 @@ def _finish_paged_indexer_topk_kernel(
     TABLE_STRIDE: tl.constexpr,
     PAGE_STRIDE: tl.constexpr,
     RAW_STRIDE: tl.constexpr,
+    BLOCK_STRIDE: tl.constexpr,
+    CAND_BLOCK: tl.constexpr,
     RATIO: tl.constexpr,
     MASK_SCORES: tl.constexpr,
+    HAS_BLOCKS: tl.constexpr,
     WRITE_RAW: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    SENTINEL: tl.constexpr = 0x7FFFFFFF
     row = tl.program_id(0)
     col = tl.arange(0, BLOCK)
-    idx = tl.load(Indices + row * IDX_STRIDE + col, (row < BATCH) & (col < K), WIDTH)
-    if MASK_SCORES:
+    idx = tl.load(Indices + row * IDX_STRIDE + col, (row < BATCH) & (col < K), SENTINEL)
+    if HAS_BLOCKS:
         valid = (row < BATCH) & (col < K) & (idx >= 0) & (idx < WIDTH)
         score = tl.load(Scores + row * SCORE_STRIDE + idx, valid, -float("inf"))
-        idx = tl.where(valid & (score > -float("inf")), idx, WIDTH)
-    idx = tl.sort(tl.where(idx >= 0, idx, WIDTH), descending=False)
+        blk = tl.load(Blocks + row * BLOCK_STRIDE + (idx // CAND_BLOCK), valid, -1)
+        mapped = blk * CAND_BLOCK + (idx % CAND_BLOCK)
+        idx = tl.where(valid & (score > -float("inf")) & (blk >= 0), mapped, SENTINEL)
+    elif MASK_SCORES:
+        valid = (row < BATCH) & (col < K) & (idx >= 0) & (idx < WIDTH)
+        score = tl.load(Scores + row * SCORE_STRIDE + idx, valid, -float("inf"))
+        idx = tl.where(valid & (score > -float("inf")), idx, SENTINEL)
+    idx = tl.sort(tl.where(idx >= 0, idx, SENTINEL), descending=False)
     length = tl.load(Lengths + row, row < BATCH, 0)
     req = tl.load(Requests + row, row < BATCH, 0)
     valid = (row < BATCH) & (col < K) & (idx < length)
@@ -158,6 +171,8 @@ def finish_paged_indexer_topk(
     raw_indices: torch.Tensor | None,
     ratio: int,
     mask_scores: bool,
+    blocks: torch.Tensor | None = None,
+    candidate_block_size: int = CANDIDATE_BLOCK_SIZE,
 ) -> None:
     """Sort selected positions and map them to compressed KV slots.
 
@@ -174,6 +189,7 @@ def finish_paged_indexer_topk(
         req_table,
         page_indices,
         raw_indices,
+        blocks if blocks is not None else indices,
         lengths.numel(),
         indices.shape[1],
         scores.shape[1],
@@ -183,8 +199,11 @@ def finish_paged_indexer_topk(
         req_table.stride(0),
         page_indices.stride(0),
         raw_indices.stride(0) if raw_indices is not None else 0,
+        blocks.stride(0) if blocks is not None else 0,
+        candidate_block_size,
         ratio,
         mask_scores,
+        blocks is not None,
         raw_indices is not None,
         triton.next_power_of_2(max(page_indices.shape[1], indices.shape[1])),
         num_warps=4,
@@ -200,13 +219,17 @@ def _flat_selection_slots_kernel(
     K: tl.constexpr,
     RAW_STRIDE: tl.constexpr,
     PAGE_STRIDE: tl.constexpr,
+    RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     raw = tl.load(Raw + row * RAW_STRIDE + col, col < K, -1)
     chosen = raw >= 0
-    slot = tl.load(Slots + (raw + tl.load(Starts + row)), chosen, -1)
+    slot = tl.load(
+        Slots + (tl.load(Starts + row) + raw.to(tl.int64) * RATIO), chosen, -1
+    )
+    slot = tl.where(chosen, slot.to(tl.int64) // RATIO, -1)
     tl.store(Pages + row * PAGE_STRIDE + col, slot.to(tl.int32), col < K)
 
 
@@ -215,9 +238,10 @@ def flat_selection_slots(
     request_starts: torch.Tensor,
     slots: torch.Tensor,
     page_indices: torch.Tensor,
+    ratio: int = 1,
 ) -> None:
-    """``page_indices[r, j] = slots[request_starts[r] + raw_indices[r, j]]``, or -1
-    where the request-local position ``raw_indices[r, j]`` is negative."""
+    """``page_indices[r, j] = slots[request_starts[r] + raw_indices[r, j] * ratio] // ratio``,
+    or -1 where the request-local position ``raw_indices[r, j]`` is negative."""
     rows, k = raw_indices.shape
     if not rows or not k:
         return
@@ -234,6 +258,7 @@ def flat_selection_slots(
         k,
         raw_indices.stride(0),
         page_indices.stride(0),
+        ratio,
         triton.next_power_of_2(k),
         num_warps=4,
     )
@@ -666,6 +691,33 @@ def fp4_index_logits_paged(
             alignment_bytes=get_input_stride_alignment_bytes(),
         )
     if not batch or not max_len:
+        return out
+    if (
+        candidate_mask is None
+        and 1 < rows_per_request <= 8
+        and batch % rows_per_request == 0
+        and heads == 32
+        and current_arch().is_sm(9)
+    ):
+        groups = batch // rows_per_request
+        workers = min(
+            triton.cdiv(max_len, _STACKED_TILE_BLOCKS * CANDIDATE_BLOCK_SIZE),
+            triton.cdiv(current_arch().num_sms * 4, groups),
+        )
+        _launch_fp4_index_logits_paged_stacked(
+            q,
+            weights,
+            req,
+            req_table,
+            lens,
+            table,
+            out,
+            page_size,
+            max_len,
+            ratio,
+            rows_per_request,
+            workers,
+        )
         return out
     if (
         1 < rows_per_request <= 16
@@ -1173,3 +1225,364 @@ def _launch_fp4_index_logits_paged_balanced(
         BLOCK_B=triton.next_power_of_2(batch),
         num_warps=num_warps,
     )
+
+
+@triton.jit
+def _fp4_index_queries_t(
+    q,
+    weights,
+    first_row,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    R: tl.constexpr,
+    H: tl.constexpr,
+    HALF_D: tl.constexpr,
+):
+    """R rows' query halves as [HALF_D, R * H] dot operands, with their head weights."""
+    n = tl.arange(0, R * H)
+    row = (first_row + n // H).to(tl.int64)
+    offs_i = tl.arange(0, HALF_D)
+    ptr = (
+        q
+        + row[:, None] * stride_qb
+        + (n % H)[:, None] * stride_qh
+        + 2 * offs_i[None, :]
+    )
+    w = tl.load(weights + row * stride_wb + n % H).to(tl.float32)
+    return tl.trans(tl.load(ptr)), tl.trans(tl.load(ptr + 1)), w
+
+
+@triton.jit
+def _fp4_index_rows_logits(
+    q_even_t,
+    q_odd_t,
+    w,
+    k_low,
+    k_high,
+    R: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+):
+    """[R, BLOCK_L] logits of R rows against one key tile, heads on the dot's N axis."""
+    acc = tl.dot(k_low, q_even_t)  # [BLOCK_L, R * H] fp32
+    acc += tl.dot(k_high, q_odd_t)
+    s = acc.to(tl.bfloat16).to(tl.float32)
+    s = tl.maximum(s, 0.0)
+    s = (s * w[None, :]).to(tl.bfloat16).to(tl.float32)
+    logits = tl.sum(tl.reshape(s, (BLOCK_L, R, H)), axis=2)
+    return tl.trans(logits.to(tl.bfloat16).to(tl.float32))
+
+
+@triton.jit
+def _fp4_index_store_dense_rows(
+    out,
+    lens,
+    logits,
+    first_row,
+    cols,
+    valid,
+    width,
+    out_stride,
+    R: tl.constexpr,
+):
+    r = tl.arange(0, R)
+    rows = (first_row + r).to(tl.int64)
+    row_lens = tl.minimum(tl.load(lens + first_row + r), width)
+    visible = valid[None, :] & (cols[None, :] < row_lens[:, None])
+    tl.store(
+        out + rows[:, None] * out_stride + cols[None, :],
+        tl.where(visible, logits, float("-inf")),
+        (cols[None, :] < width) & (r[:, None] < R),
+    )
+
+
+@triton.jit
+def _fp4_index_logits_paged_stacked_kernel(
+    q,
+    weights,
+    req,
+    req_table,
+    lens,
+    table,
+    out,
+    width,
+    page_size,
+    cache_stride,
+    req_stride,
+    out_stride,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    RATIO: tl.constexpr,
+    GROUP: tl.constexpr,
+    LANES: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    HALF_D: tl.constexpr,
+    H: tl.constexpr,
+    R_A: tl.constexpr,
+    R_B: tl.constexpr,
+    R_C: tl.constexpr,
+):
+    """Score a verify request's rows on shared key tiles using Hopper wgmma
+    (6 rows -> 4 + 2), keeping each piece's queries resident across tiles."""
+    g = tl.program_id(0)
+    first = g * GROUP
+    lanes = tl.arange(0, LANES)
+    max_len = tl.minimum(
+        tl.max(tl.load(lens + first + lanes, lanes < GROUP, 0), 0), width
+    )
+    request = tl.load(req + first).to(tl.int64)
+    qa_even, qa_odd, wa = _fp4_index_queries_t(
+        q, weights, first, stride_qb, stride_qh, stride_wb, R_A, H, HALF_D
+    )
+    if R_B > 0:
+        qb_even, qb_odd, wb = _fp4_index_queries_t(
+            q, weights, first + R_A, stride_qb, stride_qh, stride_wb, R_B, H, HALF_D
+        )
+    if R_C > 0:
+        qc_even, qc_odd, wc = _fp4_index_queries_t(
+            q,
+            weights,
+            first + R_A + R_B,
+            stride_qb,
+            stride_qh,
+            stride_wb,
+            R_C,
+            H,
+            HALF_D,
+        )
+    tiles = tl.cdiv(max_len, BLOCK_L)
+    for tile in range(tl.program_id(1), tiles, tl.num_programs(1)):
+        cols = tile * BLOCK_L + tl.arange(0, BLOCK_L)
+        valid = cols < max_len
+        slots = (
+            tl.load(
+                req_table + request * req_stride + cols.to(tl.int64) * RATIO,
+                valid,
+                0,
+            ).to(tl.int64)
+            // RATIO
+        )
+        k_low, k_high = _fp4_index_k_tile(
+            table, slots, valid, page_size, cache_stride, BLOCK_L, HALF_D
+        )
+        logits = _fp4_index_rows_logits(
+            qa_even, qa_odd, wa, k_low, k_high, R_A, H, BLOCK_L
+        )
+        _fp4_index_store_dense_rows(
+            out, lens, logits, first, cols, valid, width, out_stride, R_A
+        )
+        if R_B > 0:
+            logits = _fp4_index_rows_logits(
+                qb_even, qb_odd, wb, k_low, k_high, R_B, H, BLOCK_L
+            )
+            _fp4_index_store_dense_rows(
+                out, lens, logits, first + R_A, cols, valid, width, out_stride, R_B
+            )
+        if R_C > 0:
+            logits = _fp4_index_rows_logits(
+                qc_even, qc_odd, wc, k_low, k_high, R_C, H, BLOCK_L
+            )
+            _fp4_index_store_dense_rows(
+                out,
+                lens,
+                logits,
+                first + R_A + R_B,
+                cols,
+                valid,
+                width,
+                out_stride,
+                R_C,
+            )
+
+
+def _stacked_row_pieces(rows: int) -> tuple[int, int, int]:
+    pieces = []
+    while rows:
+        pieces.append(min(4, 1 << (rows.bit_length() - 1)))
+        rows -= pieces[-1]
+    assert len(pieces) <= 3
+    return tuple(pieces + [0] * (3 - len(pieces)))
+
+
+def _launch_fp4_index_logits_paged_stacked(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    req: torch.Tensor,
+    req_table: torch.Tensor,
+    lens: torch.Tensor,
+    table: torch.Tensor,
+    out: torch.Tensor,
+    page_size: int,
+    max_len: int,
+    ratio: int,
+    rows_per_request: int,
+    workers: int,
+) -> None:
+    r_a, r_b, r_c = _stacked_row_pieces(rows_per_request)
+    groups = q.shape[0] // rows_per_request
+    _fp4_index_logits_paged_stacked_kernel[(groups, workers)](
+        q,
+        weights,
+        req,
+        req_table,
+        lens,
+        table,
+        out,
+        max_len,
+        page_size,
+        table.stride(0),
+        req_table.stride(0),
+        out.stride(0),
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        RATIO=ratio,
+        GROUP=rows_per_request,
+        LANES=triton.next_power_of_2(rows_per_request),
+        BLOCK_L=_STACKED_TILE_BLOCKS * CANDIDATE_BLOCK_SIZE,
+        HALF_D=INDEX_HEAD_DIM // 2,
+        H=q.shape[1],
+        R_A=r_a,
+        R_B=r_b,
+        R_C=r_c,
+        num_warps=8,
+    )
+
+
+@triton.jit
+def _fp4_index_logits_paged_compact_kernel(
+    q_ptr,
+    w_ptr,
+    req_ptr,
+    req_table_ptr,
+    lens_ptr,
+    table_ptr,
+    blocks_ptr,
+    compact_lens_ptr,
+    out_ptr,
+    compact_width,
+    page_size,
+    table_stride,
+    req_stride,
+    blocks_stride,
+    out_stride,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    RATIO: tl.constexpr,
+    CAND_BLOCK: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    HALF_D: tl.constexpr,
+    H: tl.constexpr,
+):
+    """Score only each row's published candidate blocks into a compact [B, compact_width]
+    float32 tensor using Hopper wgmma, keeping queries resident across tiles."""
+    b = tl.program_id(0)
+    n_compact = tl.minimum(tl.load(compact_lens_ptr + b), compact_width)
+    row_len = tl.load(lens_ptr + b)
+    req = tl.load(req_ptr + b).to(tl.int64)
+    q_even_t, q_odd_t, w = _fp4_index_queries_t(
+        q_ptr, w_ptr, b, stride_qb, stride_qh, stride_wb, 1, H, HALF_D
+    )
+    for tile in range(
+        tl.program_id(1), tl.cdiv(n_compact, BLOCK_L), tl.num_programs(1)
+    ):
+        offs = tile * BLOCK_L + tl.arange(0, BLOCK_L)
+        in_range = offs < n_compact
+        blk = tl.load(
+            blocks_ptr + b * blocks_stride + (offs // CAND_BLOCK),
+            mask=in_range,
+            other=-1,
+        )
+        pos = blk * CAND_BLOCK + (offs % CAND_BLOCK)
+        valid = in_range & (blk >= 0) & (pos < row_len)
+        slots = (
+            tl.load(
+                req_table_ptr + req * req_stride + pos.to(tl.int64) * RATIO,
+                mask=valid,
+                other=0,
+            ).to(tl.int64)
+            // RATIO
+        )
+        k_low, k_high = _fp4_index_k_tile(
+            table_ptr, slots, valid, page_size, table_stride, BLOCK_L, HALF_D
+        )
+        acc = tl.dot(k_low, q_even_t)
+        acc += tl.dot(k_high, q_odd_t)
+        s = acc.to(tl.bfloat16).to(tl.float32)
+        s = tl.maximum(s, 0.0)
+        s = (s * w[None, :]).to(tl.bfloat16).to(tl.float32)
+        logit = tl.sum(s, axis=1).to(tl.bfloat16).to(tl.float32)
+        logit = tl.where(valid, logit, float("-inf"))
+        tl.store(out_ptr + b * out_stride + offs, logit, mask=offs < compact_width)
+
+
+def fp4_index_logits_paged_compact(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    req: torch.Tensor,
+    req_table: torch.Tensor,
+    lens: torch.Tensor,
+    table: torch.Tensor,
+    page_size: int,
+    blocks: torch.Tensor,
+    compact_lens: torch.Tensor,
+    compact_width: int,
+    ratio: int,
+    candidate_block_size: int = CANDIDATE_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Score each row's published candidate blocks into a compact [B, compact_width] tensor."""
+    assert q.dtype == torch.bfloat16 and q.shape[-1] == INDEX_HEAD_DIM
+    assert table.dtype == torch.uint8 and table.ndim == 2
+    assert ratio in (1, 2)
+    assert table.data_ptr() % 4 == 0 and table.stride(0) % 4 == 0
+    assert req_table.stride(1) == 1
+    assert blocks.dtype == torch.int32 and blocks.stride(1) == 1
+    batch, heads, _ = q.shape
+    q = q.contiguous()
+    weights = weights.to(torch.bfloat16).contiguous()
+    req = req.contiguous()
+    lens = lens.contiguous()
+    compact_lens = compact_lens.contiguous()
+    out = aligned_new_empty(
+        shape=(batch, compact_width),
+        dtype=torch.float32,
+        device=q.device,
+        alignment_bytes=get_input_stride_alignment_bytes(),
+    )
+    if not batch or not compact_width:
+        return out
+    BLOCK_L = 128
+    workers = min(
+        triton.cdiv(compact_width, BLOCK_L),
+        triton.cdiv(current_arch().num_sms * 4, batch),
+    )
+    _fp4_index_logits_paged_compact_kernel[(batch, workers)](
+        q,
+        weights,
+        req,
+        req_table,
+        lens,
+        table,
+        blocks,
+        compact_lens,
+        out,
+        compact_width,
+        page_size,
+        table.stride(0),
+        req_table.stride(0),
+        blocks.stride(0),
+        out.stride(0),
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        RATIO=ratio,
+        CAND_BLOCK=candidate_block_size,
+        BLOCK_L=BLOCK_L,
+        HALF_D=INDEX_HEAD_DIM // 2,
+        H=heads,
+        num_warps=4,
+    )
+    return out

@@ -19,6 +19,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
 
+from .dense_blocks import _verify_row_shard
 from .scoring import (
     decode_scores,
     dense_prefill_topk,
@@ -219,17 +220,18 @@ class FullTopKIndexer:
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
 
     def _torch_decode(self, inputs: DecodeInputs) -> None:
+        row_shard = _verify_row_shard(inputs, self.selector)
+        use_deep_select = self.use_deep_select_decode and row_shard is None
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            compute_topk_plan=(
-                self.selector.needs_topk_plan and not self.use_deep_select_decode
-            ),
+            compute_topk_plan=(self.selector.needs_topk_plan and not use_deep_select),
+            row_shard=row_shard,
         )
         if d is None:
             return
-        if self.use_deep_select_decode:
+        if use_deep_select:
             metadata = inputs.paged_metadata
             topk_page_transform(
                 d.scores,
