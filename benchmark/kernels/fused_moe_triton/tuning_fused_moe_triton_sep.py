@@ -8,7 +8,7 @@ import os
 import time
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import ray
 import torch
@@ -161,6 +161,7 @@ def benchmark_config(
     tune_round: str = "both",
     down_use_tma_map: dict = None,
     is_gated: bool = True,
+    w2_block_shape: Optional[List[int]] = None,
 ) -> float:
     ncu_enable = os.getenv("NCU_ENABLE", "0") == "1"
     if ncu_enable:
@@ -254,10 +255,11 @@ def benchmark_config(
             a2_scale = torch.randn(1, dtype=torch.float32)
         else:
             block_n, block_k = block_shape[0], block_shape[1]
+            w2_bn, w2_bk = w2_block_shape or block_shape
             n_tiles_w1 = (shard_intermediate_size + block_n - 1) // block_n
-            n_tiles_w2 = (hidden_size + block_n - 1) // block_n
+            n_tiles_w2 = (hidden_size + w2_bn - 1) // w2_bn
             k_tiles_w1 = (hidden_size + block_k - 1) // block_k
-            k_tiles_w2 = (down_size + block_k - 1) // block_k
+            k_tiles_w2 = (down_size + w2_bk - 1) // w2_bk
             w1_scale = torch.rand(
                 (num_experts, n_tiles_w1, k_tiles_w1), dtype=torch.float32
             )
@@ -349,7 +351,7 @@ def benchmark_config(
 
     # For "up" round, c_sorted must match what down TMA decided at runtime
     if tune_round == "up":
-        c_sorted = down_use_tma_map.get(config["BLOCK_SIZE_M"], False)
+        c_sorted = (down_use_tma_map or {}).get(config["BLOCK_SIZE_M"], False)
     else:
         c_sorted = False
 
@@ -382,7 +384,7 @@ def benchmark_config(
             inner_iter=inner_iter,
         )
         up_kernels.append(kernel0)
-        if enable_up_tma or tune_round == "up":
+        if enable_up_tma:
             kernel0_tma = KernelWrapper(
                 A=hidden_states,
                 B=w1,
@@ -413,6 +415,12 @@ def benchmark_config(
 
     down_kernels = []
     if build_down:
+        down_block_shape = w2_block_shape or block_shape
+        down_config = (
+            {**config, "BLOCK_SIZE_K": min(config["BLOCK_SIZE_K"], w2_block_shape[1])}
+            if w2_block_shape is not None
+            else config
+        )
         kernel1 = KernelWrapper(
             A=intermediate_cache2,
             B=w2,
@@ -425,14 +433,14 @@ def benchmark_config(
             moe_inputs=moe_inputs,
             mul_routed_weight=not apply_router_weight_on_input,
             top_k=1,
-            config=config,
+            config=down_config,
             compute_type=compute_type,
             use_fp8_w8a8=use_fp8_w8a8,
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             use_int4_w4a16=use_int4_w4a16,
             per_channel_quant=False,
-            block_shape=block_shape,
+            block_shape=down_block_shape,
             a_use_tma=False,
             b_use_tma=False,
             filter_expert=False,
@@ -452,14 +460,14 @@ def benchmark_config(
             moe_inputs=moe_inputs,
             mul_routed_weight=not apply_router_weight_on_input,
             top_k=1,
-            config=config,
+            config=down_config,
             compute_type=compute_type,
             use_fp8_w8a8=use_fp8_w8a8,
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             use_int4_w4a16=use_int4_w4a16,
             per_channel_quant=False,
-            block_shape=block_shape,
+            block_shape=down_block_shape,
             a_use_tma=True,
             b_use_tma=True,
             filter_expert=False,
@@ -579,6 +587,7 @@ class BenchmarkWorker:
         ep_size: int = 1,
         enable_up_tma: bool = False,
         is_gated: bool = True,
+        w2_block_shape: Optional[List[int]] = None,
     ) -> Tuple[Dict[str, int], float]:
         device_module.manual_seed_all(0)
         topk_ids_list = [load_topk_ids(topk_ids_dir, i) for i in range(100)]
@@ -608,6 +617,7 @@ class BenchmarkWorker:
                     is_gated=is_gated,
                     enable_up_tma=True,
                     tune_round="down",
+                    w2_block_shape=w2_block_shape,
                 )
                 down_use_tma = kt1_no_tma > kt1_tma
                 kt0_no_tma, kt0_tma, _, _ = benchmark_config(
@@ -629,6 +639,7 @@ class BenchmarkWorker:
                     enable_up_tma=True,
                     tune_round="up",
                     down_use_tma_map={cfg["BLOCK_SIZE_M"]: down_use_tma},
+                    w2_block_shape=w2_block_shape,
                 )
                 kernel_time = (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma)
             else:
@@ -650,6 +661,7 @@ class BenchmarkWorker:
                     is_gated=is_gated,
                     enable_up_tma=False,
                     tune_round="both",
+                    w2_block_shape=w2_block_shape,
                 )
         return cfg, kernel_time
 
@@ -671,8 +683,18 @@ class BenchmarkWorker:
         ep_size: int = 1,
         enable_up_tma: bool = False,
         is_gated: bool = True,
+        w2_block_shape: Optional[List[int]] = None,
     ) -> Dict[str, int]:
         topk_ids_list = [load_topk_ids(topk_ids_dir, i) for i in range(100)]
+        if w2_block_shape is not None:
+            up_space = [
+                c for c in search_space if block_shape[1] % c["BLOCK_SIZE_K"] == 0
+            ]
+            down_space = [
+                c for c in up_space if w2_block_shape[1] % c["BLOCK_SIZE_K"] == 0
+            ]
+        else:
+            up_space = down_space = search_space
 
         if not enable_up_tma:
             # Default path: single round, up c_sorted=False, no up TMA.
@@ -685,7 +707,11 @@ class BenchmarkWorker:
                 if _is_xpu or _is_hip
                 else nullcontext()
             ):
-                for config in tqdm(search_space):
+                for config in tqdm(up_space):
+                    tune_down = (
+                        w2_block_shape is None
+                        or w2_block_shape[1] % config["BLOCK_SIZE_K"] == 0
+                    )
                     try:
                         kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma = benchmark_config(
                             config,
@@ -705,7 +731,8 @@ class BenchmarkWorker:
                             is_gated=is_gated,
                             num_iters=100,
                             enable_up_tma=False,
-                            tune_round="both",
+                            tune_round="both" if tune_down else "up",
+                            w2_block_shape=w2_block_shape,
                         )
                     except triton.runtime.autotuner.OutOfResources:
                         continue
@@ -713,10 +740,11 @@ class BenchmarkWorker:
                         config,
                         (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma),
                     )
-                    trace1.update(
-                        config,
-                        (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma),
-                    )
+                    if tune_down:
+                        trace1.update(
+                            config,
+                            (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma),
+                        )
         else:
             # Two-round coupled tuning: first tune down to determine c_sorted,
             # then tune up with the correct c_sorted that matches runtime.
@@ -729,7 +757,7 @@ class BenchmarkWorker:
                 if _is_xpu or _is_hip
                 else nullcontext()
             ):
-                for config in tqdm(search_space, desc="Round 1 (down)"):
+                for config in tqdm(down_space, desc="Round 1 (down)"):
                     try:
                         _, _, kt1_no_tma, kt1_tma = benchmark_config(
                             config,
@@ -750,6 +778,7 @@ class BenchmarkWorker:
                             num_iters=100,
                             enable_up_tma=True,
                             tune_round="down",
+                            w2_block_shape=w2_block_shape,
                         )
                     except triton.runtime.autotuner.OutOfResources:
                         continue
@@ -773,7 +802,7 @@ class BenchmarkWorker:
                 if _is_xpu or _is_hip
                 else nullcontext()
             ):
-                for config in tqdm(search_space, desc="Round 2 (up)"):
+                for config in tqdm(up_space, desc="Round 2 (up)"):
                     try:
                         kt0_no_tma, kt0_tma, _, _ = benchmark_config(
                             config,
@@ -795,6 +824,7 @@ class BenchmarkWorker:
                             enable_up_tma=True,
                             tune_round="up",
                             down_use_tma_map=down_use_tma_map,
+                            w2_block_shape=w2_block_shape,
                         )
                     except triton.runtime.autotuner.OutOfResources:
                         continue
@@ -836,6 +866,7 @@ class BenchmarkWorker:
         topk_ids_dir: str,
         ep_size: int = 1,
         is_gated: bool = True,
+        w2_block_shape: Optional[List[int]] = None,
     ):
         # compare performance of different configs
         cmp_configs = []
@@ -876,6 +907,7 @@ class BenchmarkWorker:
                         block_shape,
                         ep_size=ep_size,
                         is_gated=is_gated,
+                        w2_block_shape=w2_block_shape,
                     )
                     kernel_times.append(kernel_time)
                 print(f"batch_size={bs=}:")
@@ -927,12 +959,14 @@ def main(args: argparse.Namespace):
         model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size
     )
 
+    use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     model_config = get_model_config(
         args.model,
         args.tp_size,
         args.ep_size,
         args.disable_shared_experts_fusion,
         args.topk_ids_dir,
+        allow_split_block_shape=use_fp8_w8a8,
     )
 
     E = model_config["num_experts"]
@@ -942,8 +976,8 @@ def main(args: argparse.Namespace):
     is_gated = model_config["is_gated"]
     dtype = model_config["dtype"]
     block_shape = model_config["block_shape"]
+    w2_block_shape = model_config.get("w2_block_shape")
 
-    use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a8 = args.dtype == "int8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
     use_int4_w4a16 = args.dtype == "int4_w4a16"
@@ -973,6 +1007,7 @@ def main(args: argparse.Namespace):
             topk_ids_dir,
             args.ep_size,
             is_gated=is_gated,
+            w2_block_shape=w2_block_shape,
         )
         return
 
@@ -997,6 +1032,7 @@ def main(args: argparse.Namespace):
                 args.ep_size,
                 enable_up_tma=args.enable_tune_up_tma,
                 is_gated=is_gated,
+                w2_block_shape=w2_block_shape,
             )
         else:
             cfg = {
@@ -1025,6 +1061,7 @@ def main(args: argparse.Namespace):
                 args.ep_size,
                 enable_up_tma=args.enable_tune_up_tma,
                 is_gated=is_gated,
+                w2_block_shape=w2_block_shape,
             )
             print(f"{t0=}, {t0_tma=}, {t1=}, {t1_tma=}")
         return
@@ -1094,6 +1131,7 @@ def main(args: argparse.Namespace):
                 args.ep_size,
                 args.enable_tune_up_tma,
                 is_gated,
+                w2_block_shape,
             )
             for batch_size in batch_sizes
         ],
