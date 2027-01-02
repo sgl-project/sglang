@@ -20,6 +20,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [DFlash Decoding](#dflash-decoding)
   - [XPress refinement](#xpress-refinement)
 - [Clover autoregressive verification](#clover-autoregressive-verification)
+- [DFly2 on GLM-5.3-Flash](#dfly2-on-glm-53-flash)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
@@ -968,6 +969,28 @@ Clover sets preferred sampling defaults of `presence_penalty=0.9` and `repetitio
 
 ---
 
+## DFly2 on GLM-5.3-Flash
+
+Use `--speculative-algorithm DFLY` with the [AngelSlim DFly2 B6 checkpoint](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6). The BF16 draft reuses the target's paged TRT-LLM DSA KV latents and KPool4 selections. The checkpoint sets the verify width to six, with an anchor and five draft candidates.
+
+The following command serves the NVFP4 text target and the B6 draft on two NVIDIA Blackwell GPUs.
+
+```bash
+sglang serve \
+    --model-path nv-community/GLM-5.3-Flash-NVFP4 \
+    --disable-multimodal \
+    --tp 2 --ep 2 \
+    --quantization modelopt_fp4 \
+    --kv-cache-dtype fp8_e4m3 \
+    --dsa-prefill-backend trtllm --dsa-decode-backend trtllm \
+    --speculative-algorithm DFLY \
+    --speculative-draft-model-path AngelSlim/GLM-5.3-Flash-DFly2-B6 \
+    --speculative-draft-model-quantization unquant \
+    --speculative-moe-runner-backend triton
+```
+
+---
+
 ## Standalone Speculative Decoding (Small Draft Model)
 
 Besides EAGLE/MTP, SGLang also supports **token-level speculative decoding** using a smaller **draft model**. Enable it with `--speculative-algorithm STANDALONE` and provide a draft model via `--speculative-draft-model-path`.
@@ -1233,7 +1256,8 @@ When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--s
 | EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
 | Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
 | DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
-| NGRAM, UNO, DFLY, CLOVER | no draft model | no draft model |
+| DFLY with an external GLM-5.3-Flash draft | `--speculative-moe-runner-backend` | `none` |
+| NGRAM, UNO, bundled DFLY, CLOVER | no draft model | no draft model |
 
 For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
 

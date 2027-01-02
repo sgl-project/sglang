@@ -499,6 +499,7 @@ from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.dfly_validation import (
+    dfly_targets_glm53,
     dfly_targets_hy4_flash,
     validate_dfly_request,
 )
@@ -1475,7 +1476,11 @@ class Scheduler(
 
     def init_model_execution_configs(self):
         model_configs = {ModelRole.TARGET: self.model_config}
-        if ModelRole.DRAFT in roles_with_models(self.spec_algorithm):
+        # GLM loads a separate model without building a second runner or KV pool.
+        if ModelRole.DRAFT in roles_with_models(self.spec_algorithm) or (
+            self.spec_algorithm.is_dfly()
+            and dfly_targets_glm53(self.model_config.hf_config.architectures)
+        ):
             spec = get_spec()
             model_configs[ModelRole.DRAFT] = ModelConfig.from_server_args(
                 self.server_args,
@@ -4501,6 +4506,9 @@ class Scheduler(
             if self.spec_algorithm.is_dfly():
                 error_msg = validate_dfly_request(
                     req,
+                    targets_glm53=dfly_targets_glm53(
+                        self.model_config.hf_config.architectures
+                    ),
                     targets_hy4_flash=dfly_targets_hy4_flash(
                         self.model_config.hf_config.architectures
                     ),

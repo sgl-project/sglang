@@ -8,7 +8,10 @@ import torch
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.runtime_context import get_spec as get_spec_config
-from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+from sglang.srt.speculative.dfly_validation import (
+    dfly_targets_glm53,
+    dfly_targets_hy4_flash,
+)
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
     CustomSpecAlgo,
@@ -242,6 +245,9 @@ class SpeculativeAlgorithm(Enum):
         """(own runner, own all-to-all): whether the worker builds its draft
         with the draft's own MoE runner and all-to-all backend
         (``--speculative-moe-*``) instead of the target's."""
+        # Only an external DFly draft installs a separate model role.
+        if self.is_dfly():
+            return True, True
         return eagle_family_draft_moe_backends(self)
 
     def create_future_map(
@@ -424,8 +430,9 @@ class SpeculativeAlgorithm(Enum):
                 HY4DFlyWorkerV2,
             )
 
-            if dfly_targets_hy4_flash(
-                model_config_of(server_args).hf_config.architectures
+            architectures = model_config_of(server_args).hf_config.architectures
+            if dfly_targets_hy4_flash(architectures) or dfly_targets_glm53(
+                architectures
             ):
                 return DFlyWorkerV2
             return HY4DFlyWorkerV2

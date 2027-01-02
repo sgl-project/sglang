@@ -1904,6 +1904,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.moe_a2a_backend = get_moe_a2a_backend()
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
+        self.dfly = None
         text_config = config.text_config
         self.encoder_only = bool(getattr(config, "encoder_only", False))
         self.language_only = bool(getattr(config, "language_only", False))
@@ -2344,6 +2345,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        if self.dfly is not None and forward_batch.forward_mode.is_target_verify():
+            self.dfly.draft_into_verify(input_ids, positions, forward_batch)
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 

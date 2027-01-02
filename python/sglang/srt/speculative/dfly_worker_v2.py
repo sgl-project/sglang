@@ -1,4 +1,4 @@
-"""Spec-v2 DFly workers for Hy4-Flash and Hy4.
+"""Spec-v2 DFly workers for Hy4-Flash, Hy4 and GLM-5.3-Flash.
 
 Each decode step runs one target verify forward. Before the target embeds its
 input, the draft runs over the anchor plus ``N`` mask queries through the
@@ -81,6 +81,7 @@ from sglang.srt.speculative.dfly_utils import (
     plan_dfly_block,
     split_dfly_drafts_for_verify,
 )
+from sglang.srt.speculative.dfly_validation import dfly_targets_glm53
 from sglang.srt.speculative.draft_worker_common import (
     alloc_draft_runner_memory_pool,
     build_draft_model_runner,
@@ -93,6 +94,9 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
     SIMULATE_ACC_TOKEN_MODE,
     check_simulate_acc_token_mode,
+    commit_mamba_states_after_verify,
+    record_stream_each,
+    record_stream_for_v2_verify,
     simulated_acc_len_generator,
 )
 from sglang.srt.utils import async_h2d_stack
@@ -135,6 +139,9 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         self.server_args = server_args
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        self._standalone_draft = dfly_targets_glm53(
+            self.model_runner.model_config.hf_config.architectures
+        )
         self._init_draft(gpu_id, nccl_port)
         self._tp_sync = SpecTpSync(get_dp_tp_group())
 
@@ -290,6 +297,15 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         )
         if verify is not None:
             accept = verify.commit(accept, logits_output=logits_output)
+        if self._standalone_draft:
+            # A processor can cut the committed prefix after sampling.
+            commit_mamba_states_after_verify(
+                self.target_worker,
+                batch,
+                accept.accept_lens,
+                accept.accept_rows(),
+                self.block_size,
+            )
         new_seq_lens = accept.new_seq_lens
         if on_publish is not None:
             on_publish(new_seq_lens)
@@ -344,13 +360,18 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
 
 
 class DFlyWorkerV2(_BaseDFlyWorkerV2):
-    """Hy4-Flash embeds its draft and binds sampling before launching the target."""
+    """Hy4-Flash and GLM run the draft inside the target verify forward."""
 
     _draft_input_error = "DFLY expects DFlashDraftInputV2 on the running batch"
 
     def _init_draft(self, gpu_id, nccl_port):
         self.device = self.model_runner.device
-        self.dfly = self.model_runner.model.dfly
+        if self._standalone_draft:
+            from sglang.srt.speculative.dfly_glm53 import load_glm53_dfly_draft
+
+            self.dfly = load_glm53_dfly_draft(self.server_args, self.model_runner)
+        else:
+            self.dfly = self.model_runner.model.dfly
         if self.dfly is None:
             raise ValueError("DFLY requires a target model with a bundled DFly draft")
         self.dfly_config = self.dfly.dfly_config
@@ -388,7 +409,7 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
         for i, layer_id in enumerate(config.target_index_layers):
             indexer = model.layers[layer_id].self_attn.indexer
             indexer.dfly_topk_capture = capture[i]
-        hasher = model.engram_hasher
+        hasher = None if self._standalone_draft else model.engram_hasher
         if hasher is not None:
             hasher.verify_recent = torch.zeros(
                 (self._max_rows, hasher.max_ngram_size - 1),
@@ -419,6 +440,12 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
             dtype=self.model_runner.dtype,
             device=self.device,
         )
+        candidates_out = torch.zeros(
+            self._max_rows, dtype=torch.int64, device=self.device
+        )
+        if self._standalone_draft:
+            self.dfly.bind_buffers(state=self.state, candidates_out=candidates_out)
+            return
         self.dfly.bind_buffers(
             state=self.state,
             draft_rows=torch.full(
@@ -430,13 +457,15 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
             draft_counts=torch.zeros(
                 self._max_rows, dtype=torch.int32, device=self.device
             ),
-            candidates_out=torch.zeros(
-                self._max_rows, dtype=torch.int64, device=self.device
-            ),
+            candidates_out=candidates_out,
         )
 
     def init_attention_backends(self):
-        if not isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend):
+        if self._standalone_draft:
+            from sglang.srt.speculative.dfly_glm53 import validate_glm53_dfly_backend
+
+            validate_glm53_dfly_backend(self.model_runner.attn_backend)
+        elif not isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend):
             raise ValueError("DFLY requires the DSA attention backend")
 
     def _save_prefill(self, batch, hidden_states):
@@ -448,11 +477,25 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
         )
 
     def _verify(self, batch, draft_input):
-        batch.seq_lens.record_stream(torch.cuda.current_stream())
+        stream = torch.cuda.current_stream()
         bs = len(batch.seq_lens)
         width = self.block_size
-        # Filled by the target forward, which drafts the candidates.
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
+        if self._standalone_draft:
+            record_stream_for_v2_verify(batch, None, stream)
+            record_stream_each((draft_input.bonus_tokens,), stream)
+            forward_batch = self._prepare_verify(batch, draft_input)
+            record_stream_each(
+                (batch.input_ids, batch.out_cache_loc, forward_batch.positions), stream
+            )
+            rows = VerifyRows.block(
+                candidates, forward_batch.positions.view_as(candidates)
+            )
+            verify = self.model_runner.sampling_pipeline.bind_verify(batch, rows)
+            target_out = self._run_target(forward_batch)
+            target_out.logits_output.gather_vocab_shard()
+            return target_out, candidates, verify
+        batch.seq_lens.record_stream(stream)
         verify = self.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(candidates)
         )
@@ -486,7 +529,11 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
             hidden=hidden_states[source_rows],
             topk=self._topk_capture[:, source_rows],
         )
-        hasher = self.model_runner.model.model.engram_hasher
+        hasher = (
+            None
+            if self._standalone_draft
+            else self.model_runner.model.model.engram_hasher
+        )
         if hasher is not None:
             hasher.commit_verify(batch.req_pool_indices, source_rows)
 

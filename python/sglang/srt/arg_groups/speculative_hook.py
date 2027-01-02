@@ -1002,6 +1002,18 @@ DEFAULT_DFLY_BLOCK_SIZE = 6
 def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
     from sglang.srt.hf_transformers import get_config
 
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        hf_config = _load_draft_hf_config(cfg)
+        draft = getattr(hf_config, "dflash_config", None)
+        if not isinstance(draft, dict) or draft.get("block_size") is None:
+            raise ValueError(
+                "GLM-5.3-Flash DFly2 requires dflash_config.block_size in the "
+                "draft checkpoint."
+            )
+        if int(draft["block_size"]) != 6:
+            raise ValueError("GLM-5.3-Flash DFly2 requires a block size of 6.")
+        return 6
+
     hf_config = get_config(
         cfg.model_path,
         trust_remote_code=cfg.trust_remote_code,
@@ -1017,17 +1029,21 @@ def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
 
 
 def _handle_dfly(server_args: ServerArgs) -> None:
-    from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+    from sglang.srt.speculative.dfly_validation import (
+        dfly_targets_glm53,
+        dfly_targets_hy4_flash,
+    )
 
-    if dfly_targets_hy4_flash(model_config_of(server_args).hf_config.architectures):
-        _handle_flash_dfly(server_args)
+    archs = model_config_of(server_args).hf_config.architectures
+    if dfly_targets_hy4_flash(archs) or dfly_targets_glm53(archs):
+        _handle_flash_dfly(server_args, external=dfly_targets_glm53(archs))
     else:
         _handle_hy4_dfly(server_args)
     # Both drafts size the request state and verify buffers before the KV pool.
     _declare_speculative_max_running_requests(server_args, "_handle_dfly")
 
 
-def _handle_flash_dfly(server_args: ServerArgs) -> None:
+def _handle_flash_dfly(server_args: ServerArgs, *, external: bool) -> None:
     cfg = resolving_view(server_args)
     if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
         raise ValueError("DFLY does not support DP attention, PP or CP.")
@@ -1035,8 +1051,18 @@ def _handle_flash_dfly(server_args: ServerArgs) -> None:
         raise ValueError("DFLY does not support PD disaggregation.")
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
-    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
-        raise ValueError("DFLY drafts live in the target checkpoint.")
+    if external:
+        if cfg.speculative_draft_model_path in (None, cfg.model_path):
+            raise ValueError(
+                "GLM-5.3-Flash DFLY requires --speculative-draft-model-path."
+            )
+        if cfg.speculative_dfly_block_size not in (
+            None,
+            6,
+        ) or cfg.speculative_num_draft_tokens not in (None, 6):
+            raise ValueError("GLM-5.3-Flash DFly2 requires a block size of 6.")
+    elif cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        raise ValueError("An external DFLY draft requires a GLM-5.3-Flash target.")
     if cfg.speculative_draft_attention_backend is not None:
         raise ValueError("DFLY drafts run on the target attention backend.")
     for name in ("speculative_num_steps", "speculative_eagle_topk"):

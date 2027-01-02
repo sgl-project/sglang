@@ -37,8 +37,23 @@ def dfly_targets_hy4_flash(architectures: Optional[Sequence[str]]) -> bool:
     return bool(architectures) and architectures[0] == _HY4_FLASH_ARCHITECTURE
 
 
-def validate_dfly_request(req: Req, *, targets_hy4_flash: bool) -> Optional[str]:
-    if targets_hy4_flash:
+def dfly_targets_glm53(architectures: Optional[Sequence[str]]) -> bool:
+    return (
+        bool(architectures) and architectures[0] == "Glm5NextForConditionalGeneration"
+    )
+
+
+def validate_dfly_request(
+    req: Req, *, targets_hy4_flash: bool, targets_glm53: bool = False
+) -> Optional[str]:
+    if targets_glm53 and req.sampling_params.top_k != 1:
+        from sglang.srt.speculative.dflash_utils import (
+            is_dflash_sampling_verify_available,
+        )
+
+        if not is_dflash_sampling_verify_available():
+            return "GLM-5.3 DFLY needs target-only sampling verification for non-greedy requests."
+    if targets_hy4_flash or targets_glm53:
         from sglang.srt.speculative.dflash_utils import validate_dflash_request
 
         return validate_dflash_request(req, bound_runtime=False)
