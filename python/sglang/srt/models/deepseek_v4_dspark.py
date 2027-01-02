@@ -721,6 +721,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 "KV cache scales, not in this checkpoint"
             ),
             "stages.{stage}.mlp": "mtp.{stage}.ffn",
+            "stages.{stage}.mlp.topk.tid2eid?": "mtp.{stage}.ffn.gate.tid2eid",
             "stages.{stage}.mlp.gate.e_score_correction_bias": "mtp.{stage}.ffn.gate.bias",
             "stages.{stage}.mlp.gate.e_score_correction_bias_vl?": "mtp.{stage}.ffn.gate.bias_vl",
             "stages.{stage}.mlp.experts": Experts(

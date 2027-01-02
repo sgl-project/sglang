@@ -117,14 +117,19 @@ class Experts(Source):
             raise Mismatch(f"{empty} slots get no {projection}")
 
         leaf = join(self.projections[projection], plain_name(field, rules))
+        fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
+        dtype_check = (
+            partial(_check_fp4_weight_dtype, tensor)
+            if fp4 and field == "weight"
+            else partial(check_dtype, tensor)
+        )
         # One check of the shape for all experts: each must be like the first.
         as_built = [
-            partial(check_dtype, tensor),
+            dtype_check,
             _SameShape(),
             partial(_check_sizes, projection, field, param),
         ]
         as_fp4 = partial(_check_becomes_fp4, projection, field, param)
-        fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
         for i, expert in enumerate(experts):
             # FusedMoE makes FP4 of an FP8 shared expert itself. The file's tensor is
             # then not what the parameter stores.
@@ -236,6 +241,13 @@ def _check_sizes(
         )
 
 
+def _check_fp4_weight_dtype(param: nn.Parameter, value: torch.Tensor) -> None:
+    """Packed FP4 expert checkpoints may store raw bytes as uint8 or int8."""
+    if value.dtype == torch.uint8 and param.dtype == torch.int8:
+        return
+    check_dtype(param, value)
+
+
 def _check_becomes_fp4(
     projection: str, field: str, param: ModelParam, value: torch.Tensor
 ) -> None:
@@ -253,10 +265,24 @@ def _check_becomes_fp4(
     rows, columns = value.shape
     if field == "weight":
         # FP4 has two values in a byte.
+        if columns % 2:
+            raise Mismatch(f"{tuple(value.shape)} has an odd number of columns for FP4")
         columns //= 2
     else:
         # An FP8 scale is for a block of the weight. FP4 has one for 32 values of a row.
-        block_rows, block_columns = param.module.quant_config.weight_block_size
+        weight_block_size = getattr(
+            param.module.quant_config, "weight_block_size", None
+        )
+        if not weight_block_size:
+            raise Mismatch(
+                "FP8-to-FP4 shared expert conversion requires weight_block_size"
+            )
+        block_rows, block_columns = weight_block_size
+        if (columns * block_columns) % 32:
+            raise Mismatch(
+                f"{tuple(value.shape)} with block size {tuple(weight_block_size)} "
+                "does not align to 32-value FP4 scale blocks"
+            )
         rows, columns = rows * block_rows, columns * block_columns // 32
     try:
         _check_sizes(projection, field, param, value.new_empty(rows, columns))

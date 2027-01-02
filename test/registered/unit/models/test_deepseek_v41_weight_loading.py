@@ -350,6 +350,10 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
                 r"weight\[4\].w1: as FP4, .* 32 along the intermediate size, not 64",
             ),
             (
+                {f"{shared}.weight": torch.cat((weight, weight[:, :1]), dim=1)},
+                r"weight\[4\].w1: .* odd number of columns for FP4",
+            ),
+            (
                 {f"{shared}.scale": scale[:1]},
                 r"scale_inv\[4\].w1: as FP4, .* 32 along the intermediate size, not 64",
             ),
