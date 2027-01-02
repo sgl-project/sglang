@@ -59,10 +59,31 @@ class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
                 backend._prepare_cuda_graph_metadata(2, 2, mode, None)
                 self.assertIs(getattr(backend.forward_metadata, field), first)
 
-                # A re-initialized state (recapture) binds new buffers.
+                # A re-initialized state (recapture) binds new buffers while
+                # preserving full-prefill CUDA graph wrappers captured earlier.
+                paged = [object()]
+                ragged = [object()]
+                backend.full_cg_prefill_wrappers = paged
+                backend.full_cg_prefill_ragged_wrappers = ragged
                 backend.init_cuda_graph_state(
                     4, 4, kv_indices_buf=torch.zeros(16, dtype=torch.int32)
                 )
+                self.assertIs(backend.full_cg_prefill_wrappers, paged)
+                self.assertIs(backend.full_cg_prefill_ragged_wrappers, ragged)
+                for no_prefix in (True, False):
+                    backend._prepare_cuda_graph_metadata(
+                        2,
+                        8,
+                        ForwardMode.EXTEND,
+                        None,
+                        full_cg_prefill_no_prefix=no_prefix,
+                    )
+                    self.assertIs(backend.forward_metadata.prefill_wrappers, paged)
+                    self.assertIs(backend.forward_metadata.ragged_wrappers, ragged)
+                    self.assertTrue(backend.forward_metadata.use_ragged)
+                    self.assertEqual(
+                        backend.forward_metadata.extend_no_prefix, no_prefix
+                    )
                 backend._prepare_cuda_graph_metadata(2, 2, mode, None)
                 self.assertIsNot(getattr(backend.forward_metadata, field), first)
 
