@@ -284,6 +284,49 @@ On NVIDIA and AMD, use `"scm_preset": "magi2_s5"` for Balanced and Fast. The cac
 
 For dialogue or multiple references, generate a Reference clip with the same prompt, seed and inputs. Compare spoken words, timing, motion and subject identity before choosing a faster profile.
 
+### Try SSA2 on CUDA
+
+MAGI-2 Base supports opt-in grouped-query SSA2 with or without references.
+It fits Ritz axes per KV group, sorts tokens within 512-token windows and scores
+128-token query and KV blocks using four subblocks on each side. It combines
+selected blocks with a focusEven estimate for the remaining video tokens,
+the dense context and the attention sink.
+
+Use `--quality high` with the following flags.
+
+```bash
+--attention-backend fa \
+--attention-backend-config '{"ssa2":true,"sparsity":0.9,"dense_steps":3}'
+```
+
+The defaults are 80% sparsity and two initial dense steps. SSA2 rounds the
+selected budget up to whole KV blocks and counts only valid tokens.
+
+Sparsity applies only within the generated video. The sparse prefix ends at
+its last complete 64-token block, even when reference videos or images
+immediately follow it. All reference tokens, audio, text and remaining
+target rows stay dense. Each sparse query attends to this entire context,
+and context queries attend to all valid keys.
+
+The default SSA2 backend is `auto`. On SM100, SM103 and SM120, SSA2
+uses NVFP4 DECO for selected video blocks when the installed FlashInfer
+provides [sparse DECO](https://github.com/flashinfer-ai/flashinfer/pull/11665).
+Both optional DECO approximations stay off. Otherwise these GPUs use
+FlashInfer's Sage block-sparse kernels. SM90 uses SGLang's Triton Sage
+kernel with INT8 QK and FP8 PV.
+
+Set `SGLANG_MAGI2_SSA2_BACKEND=sage` before launch to force Sage.
+Set it to `deco` to require DECO and fail if the GPU or API is unsupported.
+
+Requests with a fixed first frame, rollout, Ring Attention, `exact` or
+`lossless` use dense attention throughout.
+
+For a graph-compatible resident DiT, use `--enable-breakable-cuda-graph`
+with Cache-DiT off. Warm up the target resolution, frame count, prompt
+length and reference lengths at `high` quality. Dense and sparse steps use
+separate graphs. Each sparse replay selects blocks from the current inputs.
+Unmatched shapes run eagerly. Leave `--enable-torch-compile` off when using SSA2.
+
 <a id="try-sol-on-four-nvidia-gpus" />
 
 ### Try Sol on NVIDIA GPUs

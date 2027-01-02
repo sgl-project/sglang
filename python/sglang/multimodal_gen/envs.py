@@ -210,6 +210,7 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_FP8_ATTN: str
     SGLANG_MAGI2_SM90_EP_OVERLAP: bool
     SGLANG_MAGI2_SOL_ATTN_BETA: str
+    SGLANG_MAGI2_SSA2_BACKEND: str
     SGLANG_MAGI2_SM103_EP_OVERLAP: bool
     SGLANG_MAGI2_BASE_TIER: str
     SGLANG_MAGI2_EXPERT_MXFP4: str
@@ -612,6 +613,7 @@ _register_bool("SGLANG_MAGI2_SM90_EP_OVERLAP")
 # mean + beta * std with pooled tail approximation and full dense protection on
 # non-video (audio/text) tokens via force_block_mask.
 _register_str("SGLANG_MAGI2_SOL_ATTN_BETA", "")
+_register_str("SGLANG_MAGI2_SSA2_BACKEND", "auto")
 _register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
 # MAGI-2 Base precision tier. Empty/bf16 keeps the default BF16 behavior.
 # B300 fp8_experts streams FP8 experts. fp8_experts_fast also enables BF16x3
