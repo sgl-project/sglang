@@ -234,15 +234,35 @@ def num_splits_heuristic(
 
 
 def num_splits_heuristic_sm90_decode(total_mblocks, num_SMs, num_n_blocks, max_splits):
-    """Conservative short-span decode policy; host-side bounds only.
+    """Wave-efficiency SM90 decode SplitKV heuristic; host-side bounds only.
 
-    A short span (at most 32 KV tiles) with at least a quarter-SM wave of independent
-    query/head blocks amortizes poorly across split/reduce launches: keep it unsplit. Sparse
-    grids and longer spans keep the occupancy heuristic. A policy, not an autotuned optimum.
+    When multiple splits fit in a single SM wave (``total_mblocks * 2 <= num_SMs``),
+    fill idle SMs with ``num_splits_heuristic``. Otherwise, when ``total_mblocks``
+    leaves a large tail of idle SMs in the final wave, pick the smallest split count
+    whose wave efficiency is within 85% of the best (with a small penalty for the
+    split-combine launch and at least 2 KV tiles per split).
     """
-    if num_n_blocks <= 32 and total_mblocks * 4 >= num_SMs:
+    if total_mblocks == 0 or num_n_blocks <= 4:
         return 1
-    return max(1, num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, max_splits))
+    base = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, max_splits)
+    if base > 1:
+        return base
+    max_s = min(max_splits, num_n_blocks // 2, 8)
+    if max_s <= 1:
+        return 1
+    best_eff = 0.0
+    effs: list[tuple[int, float]] = []
+    for sp in range(1, max_s + 1):
+        blocks = total_mblocks * sp
+        waves = ceil_div(blocks, num_SMs)
+        eff = (blocks / (waves * num_SMs)) * (1.0 if sp == 1 else 0.92)
+        effs.append((sp, eff))
+        if eff > best_eff:
+            best_eff = eff
+    for sp, eff in effs:
+        if eff >= 0.85 * best_eff:
+            return sp
+    return 1
 
 
 def fixed_seqlen_k_num_splits(inputs: FwdHeuristicInputs) -> int:
