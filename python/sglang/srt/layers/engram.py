@@ -119,13 +119,12 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
 
 
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
-    """e8m0 bytes -> fp32 as 2**(e - 127), the arithmetic of torch's own cast.
-
-    Assemble the float bits directly, as in the fused gather kernel.
-    """
-    exps = raw.to(torch.int32)
-    # E == 0 is 2**-127, a subnormal, not what zero exponent bits bitcast to.
-    return (exps << 23).view(torch.float32).masked_fill(exps == 0, 2.0**-127)
+    fp32_bits = raw.to(torch.int32, copy=True)
+    # The FP32 exponent starts at bit 23. A tensor shift uses int64 on Ascend.
+    fp32_bits.mul_(1 << 23)
+    # Only byte 0 needs the subnormal 2**-127, encoded by bit 22 alone.
+    fp32_bits.clamp_min_(1 << 22)
+    return fp32_bits.view(torch.float32)
 
 
 def _is_prime(n: int) -> bool:
