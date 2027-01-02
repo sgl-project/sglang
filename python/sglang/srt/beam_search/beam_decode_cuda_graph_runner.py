@@ -48,6 +48,7 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
     from sglang.srt.beam_search.shared_context_attention_variable_width import (
         VariableWidthSharedContextInput,
     )
@@ -262,19 +263,26 @@ class BeamGraphInputs:
             FixedWidthSharedContextInput | VariableWidthSharedContextInput
         ],
         logits_in_lm_head_dtype: bool,
+        gr_paged_input: Optional[GRPagedBeamGraphInputs] = None,
     ):
         self.trie_levels_input = trie_levels_input
         self.shared_context_input = shared_context_input
         self._logits_in_lm_head_dtype = logits_in_lm_head_dtype
+        self.gr_paged_input = gr_paged_input
 
     def _inputs_with_batch_values(self, beam: BeamForwardInputs):
         return (
             (self.trie_levels_input, beam.trie_levels),
             (self.shared_context_input, beam.attention_metadata),
+            (self.gr_paged_input, beam.gr_paged_metadata),
         )
 
     def can_capture(self, graph_size: int) -> bool:
-        graph_inputs = (self.trie_levels_input, self.shared_context_input)
+        graph_inputs = (
+            self.trie_levels_input,
+            self.shared_context_input,
+            self.gr_paged_input,
+        )
         return all(
             graph_input.can_capture(graph_size)
             for graph_input in graph_inputs
@@ -294,6 +302,11 @@ class BeamGraphInputs:
                 else self.shared_context_input.prepare_capture_inputs(graph_size)
             ),
             logits_in_lm_head_dtype=self._logits_in_lm_head_dtype,
+            gr_paged_metadata=(
+                None
+                if self.gr_paged_input is None
+                else self.gr_paged_input.prepare_capture_inputs(graph_size)
+            ),
         )
 
     def can_replay(self, beam: BeamForwardInputs, *, graph_size: int) -> bool:
@@ -314,8 +327,17 @@ class BeamGraphInputs:
     @classmethod
     def create(cls, model_runner: ModelRunner) -> Optional[BeamGraphInputs]:
         max_rows = model_runner.max_decode_logits_rows()
+        gr_paged_input = None
         shared_context_input = None
-        if shared_context_attention.enabled() and (
+        if model_runner.decode_attention_backend_str == "gr_paged":
+            from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
+
+            gr_paged_input = GRPagedBeamGraphInputs.create(
+                model_runner, max_rows=max_rows
+            )
+            if gr_paged_input is None:
+                return None
+        elif shared_context_attention.enabled() and (
             shared_context_attention.supports_shared_context(model_runner)
         ):
             input_class = FixedWidthSharedContextInput
@@ -335,7 +357,11 @@ class BeamGraphInputs:
             if model_runner.beam_trie_compact_enabled
             else None
         )
-        if trie_levels_input is None and shared_context_input is None:
+        if (
+            trie_levels_input is None
+            and shared_context_input is None
+            and gr_paged_input is None
+        ):
             logger.info(
                 "No beam decode graphs captured; all-beam batches run neither the "
                 "compact trie head nor shared-context attention and replay the "
@@ -349,6 +375,7 @@ class BeamGraphInputs:
                 model_runner.model_config,
                 runs_shared_context_attention=shared_context_input is not None,
             ),
+            gr_paged_input=gr_paged_input,
         )
 
 
@@ -391,13 +418,18 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         if captured_sizes:
             logger.info(
                 "Beam decode graphs captured for %s rows (compact trie head %s, "
-                "shared-context attention %s).",
+                "shared-context attention %s, GR paged attention %s).",
                 captured_sizes,
                 "on" if graph_inputs.trie_levels_input is not None else "off",
                 "on" if graph_inputs.shared_context_input is not None else "off",
+                "on" if graph_inputs.gr_paged_input is not None else "off",
             )
         else:
-            width = graph_inputs.shared_context_input.config.beam_width
+            width = (
+                graph_inputs.shared_context_input.config.beam_width
+                if graph_inputs.shared_context_input is not None
+                else graph_inputs.gr_paged_input.beam_width
+            )
             logger.warning(
                 "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but no decode graph size "
                 "in %s holds a beam graph, so all-beam batches run eagerly. With "

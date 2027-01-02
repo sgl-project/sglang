@@ -126,6 +126,7 @@ def _decode_batch(widths, prompt_len=7, decode_len=2):
     seq_lens = torch.tensor(leader_lens + member_lens, dtype=torch.int64)
     return SimpleNamespace(
         reqs=reqs,
+        gr_paged_metadata=None,
         seq_lens=seq_lens,
         seq_lens_cpu=seq_lens,
         beam_tail=SimpleNamespace(num_base_rows=len(reqs), entries=entries),

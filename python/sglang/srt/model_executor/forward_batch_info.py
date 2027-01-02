@@ -95,7 +95,12 @@ from sglang.srt.utils.device import (
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
+    from sglang.srt.beam_search.paged_kv import (
+        GRPagedBatchMetadata,
+        GRPagedForwardMetadata,
+    )
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.attention.gr_paged_backend import _DecodeMetadata
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
@@ -680,6 +685,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 
     # === Borrowed from ScheduleBatch: compound (carry their own device tensors) ===
+    gr_paged_metadata: Optional[
+        GRPagedForwardMetadata | GRPagedBatchMetadata | _DecodeMetadata
+    ] = None
     # Sampling info
     sampling_info: SamplingBatchInfo = None
     # Speculative decoding
@@ -1238,6 +1246,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
             ),
             # Compound (carry their own device tensors)
+            gr_paged_metadata=batch.gr_paged_metadata,
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
             ragged_verify_layout=ragged_verify_layout,

@@ -30,6 +30,12 @@ class Serving(msgspec.Struct):
     """Namespace ``serving``."""
 
     _NS_PATH = "serving"
+    enable_gr: A[
+        bool,
+        "Enable fixed-length generative recommendation. Require a positive "
+        "max_new_tokens, ignore EOS, reject stop settings, and select "
+        "beam_width candidates per beam.",
+    ] = False
     enable_response_store: A[
         bool,
         "Enable in-memory Responses storage for retrieval, chaining, and background "

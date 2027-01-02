@@ -134,8 +134,8 @@ def beam_launch_complete(req: Req) -> bool:
 
 
 def num_beam_member_rows(reqs) -> int:
-    """Extra decode-slot demand: one slot per member row per step (beam
-    requires page_size == 1)."""
+    """One slot per member for ordinary beams. The caller excludes paged GR
+    groups, whose decode slots are already reserved."""
     return sum(r.beam_group.num_member_rows for r in reqs if r.beam_group is not None)
 
 
