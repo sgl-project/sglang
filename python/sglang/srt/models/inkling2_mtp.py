@@ -457,6 +457,11 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
                 missing.add(f"{name} shards {sorted(expected - pieces)}")
         if missing:
             raise ValueError(f"Missing MTP checkpoint tensors: {sorted(missing)}")
+        self.post_load_weights()
+        return loaded
+
+    def post_load_weights(self) -> None:
+        # Also what the dummy and remote loaders call; they bypass load_weights.
         fuse_alpha = torch.softmax(self.fuse_weight.float(), dim=-1).to(
             self.fuse_weight.dtype
         )
@@ -464,7 +469,6 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
             self._fuse_alpha = fuse_alpha
         else:
             self._fuse_alpha.copy_(fuse_alpha)
-        return loaded
 
 
 EntryClass = Inkling2ForConditionalGenerationMTP
