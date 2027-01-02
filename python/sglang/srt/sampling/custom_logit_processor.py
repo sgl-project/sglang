@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
 import dill
 import meteorjson
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
@@ -455,9 +456,7 @@ def _ngram_banned_tokens(
 
     # vLLM hands the processor generated tokens only, so the window
     # slides over the output, not the prompt.
-    if params.get(NGRAM_OUTPUT_ONLY_KEY):
-        sequence = output_ids[-window_size:]
-    elif len(output_ids) >= window_size:
+    if params.get(NGRAM_OUTPUT_ONLY_KEY) or len(output_ids) >= window_size:
         sequence = output_ids[-window_size:]
     else:
         # only the searched tail can contribute a repeated n-gram
@@ -466,20 +465,28 @@ def _ngram_banned_tokens(
     if len(sequence) < ngram_size:
         return []
 
-    search_start = max(0, len(sequence) - window_size)
-    search_end = len(sequence) - ngram_size + 1
-    if search_end <= search_start:
-        return []
-
-    if ngram_size > 1:
+    window_len = len(sequence) - ngram_size + 1
+    if ngram_size > 1 and (window_len < 256 or ngram_size > 9):
         current_prefix = sequence[-(ngram_size - 1) :]
+        banned_tokens: Set[int] = set()
+        for idx in range(window_len):
+            if sequence[idx : idx + ngram_size - 1] == current_prefix:
+                banned_tokens.add(sequence[idx + ngram_size - 1])
     else:
-        current_prefix = array("q")
-
-    banned_tokens: Set[int] = set()
-    for idx in range(search_start, search_end):
-        if ngram_size == 1 or sequence[idx : idx + ngram_size - 1] == current_prefix:
-            banned_tokens.add(sequence[idx + ngram_size - 1])
+        arr = np.frombuffer(sequence, dtype=np.int64)
+        if ngram_size == 1:
+            banned_tokens = set(arr.tolist())
+        else:
+            prefix_len = ngram_size - 1
+            prefix = arr[-prefix_len:]
+            matches = np.flatnonzero(arr[:window_len] == prefix[0])
+            if matches.size == 0:
+                return []
+            for offset in range(1, prefix_len):
+                matches = matches[arr[matches + offset] == prefix[offset]]
+                if matches.size == 0:
+                    return []
+            banned_tokens = set(arr[matches + prefix_len].tolist())
 
     whitelist_ids = params.get("whitelist_token_ids") or []
     try:
@@ -643,6 +650,23 @@ def apply_custom_logit_processor(
                 # The gather path scatters the return value back implicitly, so
                 # a processor that builds a fresh tensor must still land here.
                 logits.copy_(result)
+        elif (
+            rows_host
+            and logits.is_contiguous()
+            and not (first_row_only and rows_per_request > 1)
+            and rows_host[-1] - rows_host[0] + 1 == len(rows_host)
+        ):
+            start = rows_host[0] * rows_per_request
+            stop = (rows_host[-1] + 1) * rows_per_request
+            selected = logits[start:stop]
+            result = entry.processor(selected, custom_params)
+            if result is not selected:
+                if result.shape != selected.shape:
+                    raise ValueError(
+                        f"Custom logit processor returned shape {tuple(result.shape)}, "
+                        f"expected {tuple(selected.shape)}"
+                    )
+                selected.copy_(result.to(logits.dtype))
         else:
             if first_row_only:
                 logit_rows = logit_rows * rows_per_request
