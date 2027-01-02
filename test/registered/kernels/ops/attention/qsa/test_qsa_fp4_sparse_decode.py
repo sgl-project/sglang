@@ -83,10 +83,14 @@ def _reference(q, k, v, req_to_token, row_req, seq, idx):
     return out
 
 
-# FP4 and BF16 pools at the NEXTN (4) and DFlash (8) verify widths; the gather +
-# FlashInfer XQA path it replaces is 0.42-0.45% off the same reference.
-@pytest.mark.parametrize("pool", ["fp4", "bf16", "bf16_hnd"])
-@pytest.mark.parametrize("rows", [1, 4, 8])
+# FP4 and BF16 pools at the NEXTN (4) and DFlash (8) verify widths, plus the FP4 pool
+# at 8 and 32 NEXTN requests; the gather + FlashInfer XQA path it replaces is
+# 0.42-0.45% off the same reference.
+@pytest.mark.parametrize(
+    "pool, rows",
+    [(pool, rows) for pool in ("fp4", "bf16", "bf16_hnd") for rows in (1, 4, 8)]
+    + [("fp4", 32), ("fp4", 128)],
+)
 @torch.inference_mode()
 def test_qsa_sparse_decode_matches_reference(pool, rows):
     q, (kc, vc), (ks, vs), req_to_token, row_req, seq, idx = _setup(rows, seed=rows)
