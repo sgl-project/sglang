@@ -3056,9 +3056,14 @@ def _post_process_topk_ids(
             and not eplb_remap_enabled
             and (use_per_rank_shared_slots or not _skip_hip_pad_mask)
         )
-        _fold_pad_weights_into_append = (
-            _fold_pad_into_append and not use_per_rank_shared_slots
-        )
+        # Both fused append kernels (the non-per-rank fused_append_shared_experts
+        # and the per-rank deepep append+remap) zero the padded weights in place
+        # when asked, folding the trailing _zero_topk_weights_padded_region pass.
+        # Only do so where that pass would have run: SGLANG_MORI_NO_PAD_MASK
+        # deliberately leaves padded weights live, and on the per-rank path the
+        # id fold still engages there (aiter needs in-range ids) -- so gate the
+        # weight fold on _skip_hip_pad_mask, not just on the id fold.
+        _fold_pad_weights_into_append = _fold_pad_into_append and not _skip_hip_pad_mask
         _megamoe_pad_mask = megamoe_topk_masks_padded_rows(topk_config)
         if _megamoe_pad_mask:
             if not padded_rows_masked:
@@ -3092,10 +3097,7 @@ def _post_process_topk_ids(
             topk_ids = topk_ids_logical_to_physical(
                 topk_ids, expert_location_dispatch_info
             )
-        # NOTE (HIP): padded-token routing-weight zeroing is deferred to the
-        # single pass at the end of this function (gated by SGLANG_MORI_NO_PAD_MASK).
-        # That final pass re-zeros after any shared-expert append/remap, so a
-        # second zeroing here would be redundant (zeroing is idempotent).
+        # Zero weights during append or after remap, once shared slots exist.
 
     else:
         # Non-CUDA/HIP backends (Ascend NPU, CPU, XPU, ...). LP dispatch still
@@ -3170,6 +3172,9 @@ def _post_process_topk_ids(
             num_token_non_padded=(
                 num_token_non_padded if _fold_pad_into_append else None
             ),
+            # Fill padded ids whenever the fold engaged, but only zero their
+            # weights when the trailing pass would have (i.e. not NO_PAD_MASK).
+            zero_pad_weights=_fold_pad_weights_into_append,
         )
     elif _aiter_append:
         N = router_logits.shape[1]
@@ -3238,6 +3243,11 @@ def _post_process_topk_ids(
         # Shared-expert append/remap can introduce non-zero weights after the
         # initial HIP padding mask above. Ensure padded tokens leave this helper
         # with all expert weights zeroed.
+        #
+        # Skipped when _fold_pad_weights_into_append engaged (either fused append
+        # kernel -- non-per-rank fused_append_shared_experts or per-rank deepep
+        # append+remap): that kernel was asked to zero both the routed and the
+        # shared weights on padded rows, making this a redundant per-layer launch.
         _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
 
     # Rows the router already sent to -1 stay -1 through the identity remap and
