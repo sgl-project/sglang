@@ -17,11 +17,12 @@ bounds:
 * ``max_chunks = cdiv(bucket, 64) + max_seqs`` delta-rule chunks,
 * ``max_conv_blocks = cdiv(bucket, 8) + max_seqs`` conv blocks.
 
-Before every replay ``fill`` rebuilds the tables from the batch's CPU lengths
-(one host-to-device copy plus a few device gathers, no synchronization). The
-captured kernels launch fixed grids over the bounds; padded rows point past
-their sequence (chunk tables) or carry ``PAD_SLOT_ID`` (conv blocks, state
-slots) and return immediately.
+Before every replay ``fill`` refreshes the tables from the batch's CPU lengths
+(reusing the host-built tables and skipping the host-to-device copy when the
+sequence lengths and track plan are unchanged, plus a few device copies, no
+synchronization). The captured kernels launch fixed grids over the bounds;
+padded rows point past their sequence (chunk tables) or carry ``PAD_SLOT_ID``
+(conv blocks, state slots) and return immediately.
 """
 
 from __future__ import annotations
@@ -77,6 +78,12 @@ class KDAPrefillTrackRows(msgspec.Struct, frozen=True):
     dst: torch.Tensor
 
 
+class _HostTableCache(msgspec.Struct):
+    """Mutable cache slot for the frozen metadata struct."""
+
+    key: Optional[tuple] = None
+
+
 class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
     """Static per-bucket tables read by the captured KDA extend."""
 
@@ -105,6 +112,7 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
     track_dst: torch.Tensor  # [max_seqs] int64
     token_index: torch.Tensor  # [num_tokens] int32 arange
     flashinfer: Optional[FlashInferKDAPrefillGraph] = None
+    _host_cache: _HostTableCache = msgspec.field(default_factory=_HostTableCache)
 
     @classmethod
     def allocate(
@@ -190,20 +198,37 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
         extend_prefix_lens: torch.Tensor,
         track_rows: Optional[KDAPrefillTrackRows],
     ) -> None:
-        """Rebuild the tables for this batch. ``cache_indices`` and
+        """Refresh the tables for this batch. ``cache_indices`` and
         ``extend_prefix_lens`` are the batch's device tensors."""
         bs = len(extend_seq_lens)
         assert self.can_fit(extend_seq_lens), (
             f"batch of {bs} sequences / {sum(extend_seq_lens)} tokens exceeds the "
             f"captured bounds ({self.max_seqs} / {self.num_tokens})"
         )
-        self._write_host_tables(
-            lens=np.asarray(extend_seq_lens, dtype=np.int64), track_rows=track_rows
+        track_key = (
+            None
+            if track_rows is None
+            else (
+                tuple(track_rows.chunk_rows),
+                tuple(track_rows.final_rows),
+                tuple(track_rows.conv_rows),
+                track_rows.conv_len,
+            )
         )
+        host_key = (tuple(extend_seq_lens), track_key)
+        if host_key != self._host_cache.key:
+            self._host_cache.key = None
+            self._write_host_tables(
+                lens=np.asarray(extend_seq_lens, dtype=np.int64),
+                track_rows=track_rows,
+            )
 
-        # A pinned block from the caching host allocator keeps the copy
-        # asynchronous and is not reused before the copy completes.
-        self.packed.copy_(torch.from_numpy(self.host).pin_memory(), non_blocking=True)
+            # A pinned block from the caching host allocator keeps the copy
+            # asynchronous and is not reused before the copy completes.
+            self.packed.copy_(
+                torch.from_numpy(self.host).pin_memory(), non_blocking=True
+            )
+            self._host_cache.key = host_key
         self.cache_indices[:bs].copy_(cache_indices[:bs])
         self.cache_indices[bs:].fill_(PAD_SLOT_ID)
         torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
