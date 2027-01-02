@@ -50,9 +50,9 @@ DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
 
 
 def dflash_dcp_mla_draft_backend() -> str:
-    """The draft backend of a DFLASH MLA draft under DCP; on gfx950, triton's
-    rank-local MLA window verify."""
-    return "triton" if get_platform().is_gfx95 else "cutedsl_mla"
+    """Use rank-local Triton window verify on gfx950 and SM90 drafts."""
+    platform = get_platform()
+    return "triton" if platform.is_gfx95 or platform.is_sm90 else "cutedsl_mla"
 
 
 def dflash_draft_reads_rows_by_position(

@@ -1,9 +1,10 @@
-"""DCP8 draft partials over the draft KV ring must merge to dense fp32 attention
+"""DCP draft partials over the draft KV ring must merge to dense fp32 attention
 over each row's window."""
 
 import math
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ import torch
 from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
-from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
+from sglang.srt.layers.attention.triton_draft_mla import MlaDcpWindowVerify
 from sglang.srt.layers.dcp.layout import is_mla_dcp_lse_base_on_e
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.dflash_draft_ring import (
@@ -19,19 +20,20 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
 )
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
+register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=14, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 PAGE = 64
-Q_LEN = 8  # the draft block
+Q_LEN = 8 if torch.version.hip else 5  # the draft block
 # window_left = HF sliding_window - 1 (get_dflash_attention_sliding_window_size),
 # MLA5's 1024; the window only sets each row's key count, so k4s's 256 takes no other path.
 WINDOW_LEFT = 1023
-# All 96 heads: under DCP the layer attends with the group's gathered q.
-HEADS, KV_LORA, ROPE = 96, 512, 64
+# The layer attends with the group's gathered query heads.
+HEADS = 96 if torch.version.hip else 24
+KV_LORA, ROPE = 512, 64
 SCALE = (128 + 64) ** -0.5
-DCP = 8
 # 48 rows x 6 head blocks exceed MI355X's 256 CUs (fused sparse kernel).
 CONTEXTS = [0, 5, 250, 256, 300, 3000]
 
@@ -72,7 +74,7 @@ def _backend(rank, req_to_token, kv_shard, ring):
             req_to_token=req_to_token,
             token_to_kv_pool=SimpleNamespace(get_key_buffer=lambda _: kv_shard),
             page_size=PAGE,
-            dcp_size=DCP,
+            dcp_size=ring.dcp_size,
             dcp_rank=rank,
         ),
     )
@@ -90,8 +92,8 @@ def _forward_batch(pool_idx, positions):
     )
 
 
-def _inputs(ctx):
-    req_to_token, pool_idx, num_locs = _layout(ctx, DCP, seed=DCP + len(ctx))
+def _inputs(ctx, dcp):
+    req_to_token, pool_idx, num_locs = _layout(ctx, dcp, seed=dcp + len(ctx))
     positions = torch.tensor(
         [c + i for c in ctx for i in range(Q_LEN)], dtype=torch.int64
     )
@@ -122,7 +124,7 @@ def _merged_rank_partials(q, keys, req_to_token, pool_idx, positions, ring, floo
     rows = positions.numel()
     forward_batch = _forward_batch(pool_idx, positions)
     outs, lses = [], []
-    for rank in range(DCP):
+    for rank in range(ring.dcp_size):
         shard = _ring_shard(ring, keys, req_to_token, pool_idx, positions, rank, floors)
         backend = _backend(rank, req_to_token.cuda(), shard, ring)
         out, lse = backend._forward_extend_dcp(
@@ -131,7 +133,7 @@ def _merged_rank_partials(q, keys, req_to_token, pool_idx, positions, ring, floo
         assert out.shape == (rows, HEADS * KV_LORA) and lse.shape == (rows, HEADS)
         outs.append(out.view(rows, HEADS, KV_LORA))
         lses.append(lse)
-    # The log base forward_absorb_rocm_core hands the merge for this backend.
+    # The log base the MLA forward hands the merge for this backend.
     base_e = is_mla_dcp_lse_base_on_e("triton")
     out, lse = dcp_lse_combine_triton(
         torch.stack(outs), torch.stack(lses), is_lse_base_on_e=base_e, return_lse=True
@@ -149,16 +151,48 @@ def _ring_shard(ring, keys, req_to_token, pool_idx, positions, rank, floors):
         page_size=PAGE,
     )
     shard = torch.zeros(rows, *keys.shape[1:], device="cuda", dtype=keys.dtype)
+    # Index the storage bytes, including on builds without FP8 advanced indexing.
+    key_bytes = keys.view(torch.uint8)
+    all_locs, all_rows = [], []
     for i, req in enumerate(pool_idx.tolist()):
         end = int(positions[i * Q_LEN + Q_LEN - 1]) + 1
         pos = torch.arange(max(0, end - ring.span), end)
-        pos = pos[pos % ring.dcp_size == rank]
         locs = ring.locs(torch.full_like(pos, req), pos)
-        rows = keys[req_to_token[req, pos].long().cuda()]
+        rows = key_bytes[req_to_token[req, pos].long().cuda()]
         stale = (pos < floors[i]).cuda()
-        rows[stale] = (rows[stale].float() * -4).to(rows.dtype)
-        shard[(locs // ring.dcp_size).cuda()] = rows
-    return shard
+        rows[stale] = (
+            (rows[stale].view(keys.dtype).float() * -4).to(keys.dtype).view(torch.uint8)
+        )
+        owned = pos % ring.dcp_size == rank
+        shard.view(torch.uint8)[(locs[owned] // ring.dcp_size).cuda()] = rows[
+            owned.cuda()
+        ]
+        all_locs.append(locs)
+        all_rows.append(rows)
+    if torch.version.hip:
+        return shard
+
+    # CUDA passes the widened ring locations to the pool, which selects owners.
+    # Compare every FP8 byte, including untouched rows, before using the result.
+    from sglang.kernels.ops.kvcache import mla_buffer
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    pool = MLATokenToKVPool.__new__(MLATokenToKVPool)
+    pool.use_dsa = pool.dsa_kv_cache_store_fp8 = False
+    pool.dtype, pool.store_dtype = keys.dtype, torch.uint8
+    written = torch.zeros_like(shard)
+    parallel = SimpleNamespace(attn_dcp_size=ring.dcp_size, attn_dcp_rank=rank)
+    with patch.object(mla_buffer, "get_parallel", return_value=parallel):
+        pool._write_mla_kv_buffer(
+            written.view(torch.uint8),
+            torch.cat(all_locs).cuda(),
+            *torch.cat(all_rows)
+            .view(keys.dtype)
+            .bfloat16()
+            .split((KV_LORA, ROPE), dim=-1),
+        )
+    assert torch.equal(written.view(torch.uint8), shard.view(torch.uint8))
+    return written
 
 
 def _reference(q, keys, req_to_token, pool_idx, positions, floors):
@@ -170,7 +204,7 @@ def _reference(q, keys, req_to_token, pool_idx, positions, floors):
         req = int(pool_idx[r // Q_LEN])
         lo = max(0, p - WINDOW_LEFT, floors[r // Q_LEN])
         locs = req_to_token[req, lo : p + 1].long().cuda()
-        k = keys[locs, 0].float()  # exact for bf16 and fp8
+        k = keys.view(torch.uint8)[locs, 0].view(keys.dtype).float()
         s = (q[r].float() @ k.T) * SCALE
         lses.append(torch.logsumexp(s, -1))
         outs.append(torch.softmax(s, -1) @ k[:, :KV_LORA])
@@ -181,17 +215,21 @@ def _assert_matches(out, lse, ref_out, ref_lse):
     # Rounding the partials, probabilities and output to BF16 costs a few 1e-3;
     # FP8 q and probabilities, or a wrong window or log base, cost far more.
     err = ((out.float() - ref_out).norm() / ref_out.norm()).item()
-    assert err < 1e-2, err
+    cosine = torch.nn.functional.cosine_similarity(
+        out.double().flatten(), ref_out.double().flatten(), dim=0
+    )
+    assert err < 1e-2 and cosine > 0.9999, (err, cosine.item())
     torch.testing.assert_close(lse, ref_lse, rtol=0, atol=2e-3)
 
 
-def test_ring_rows_read_as_the_request_window():
-    req_to_token, pool_idx, positions, keys, q = _inputs(CONTEXTS)
+@pytest.mark.parametrize("dcp", [8] if torch.version.hip else [2, 4])
+def test_ring_rows_read_as_the_request_window(dcp):
+    req_to_token, pool_idx, positions, keys, q = _inputs(CONTEXTS, dcp)
     ring = DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_rows_per_req(
-            window_left=WINDOW_LEFT, block_size=Q_LEN, dcp_size=DCP
+            window_left=WINDOW_LEFT, block_size=Q_LEN, dcp_size=dcp
         ),
-        dcp_size=DCP,
+        dcp_size=dcp,
         req_to_token_rows=req_to_token.shape[0],
         device="cuda",
         window_left=WINDOW_LEFT,
@@ -200,6 +238,9 @@ def test_ring_rows_read_as_the_request_window():
     )
     # Prefix-cache hits must not read stale keys below the first extend.
     floors = [max(0, c - 37) for c in CONTEXTS]
+    if not torch.version.hip:
+        # Read a full wrapped window as well as short, warm prefixes.
+        floors[-1] = 0
     ring.min_pos[pool_idx.cuda()] = torch.tensor(
         floors, dtype=torch.int32, device="cuda"
     )
