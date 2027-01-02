@@ -5,6 +5,7 @@ from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -433,6 +434,77 @@ class TestGlm47SchemaTypes(CustomTestCase):
             ]
         }
         self.check_arguments(schema, {"meta": "1, 2", "kind": "a"})
+
+
+class TestGlm47ToolCallTagsInArguments(CustomTestCase):
+    def setUp(self):
+        self.tools = [
+            function_tool(
+                name="edit_file",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "new_string": {"type": "string"},
+                        "path": {"type": "string"},
+                    },
+                },
+            ),
+            function_tool(name="ping", parameters={"type": "object"}),
+        ]
+
+    def test_tool_call_tags_inside_a_value_stay_in_the_value(self):
+        """A quoted </tool_call> must not cut the value or drop later arguments."""
+        for value in (
+            'return s.replace("<tool_call>", "").replace("</tool_call>", "")',
+            "</tool_call><tool_call>ping</tool_call>",
+        ):
+            text = (
+                "Editing.<tool_call>edit_file"
+                f"<arg_key>new_string</arg_key><arg_value>{value}</arg_value>"
+                "<arg_key>path</arg_key><arg_value>a.py</arg_value></tool_call>"
+                "<tool_call>ping</tool_call>"
+            )
+            expected = [
+                ("edit_file", {"new_string": value, "path": "a.py"}),
+                ("ping", {}),
+            ]
+            for size in (0, 1, 7, len(text)):
+                with self.subTest(value=value, chunk_size=size):
+                    detector = Glm47MoeDetector()
+                    if size == 0:
+                        results = [detector.detect_and_parse(text, self.tools)]
+                    else:
+                        results = [
+                            result
+                            for offset in range(0, len(text), size)
+                            for result in detector.parse_streaming_segments(
+                                text[offset : offset + size], self.tools
+                            )
+                        ]
+                    calls = {}
+                    for call in (call for result in results for call in result.calls):
+                        name, arguments = calls.get(call.tool_index, ("", ""))
+                        calls[call.tool_index] = (
+                            name + (call.name or ""),
+                            arguments + call.parameters,
+                        )
+                    self.assertEqual(
+                        [(name, json.loads(args)) for name, args in calls.values()],
+                        expected,
+                    )
+                    self.assertEqual(
+                        "".join(result.normal_text for result in results), "Editing."
+                    )
+
+    def test_call_cut_off_inside_a_value_is_not_reported(self):
+        """A call cut off by max_tokens must not run without the unfinished argument."""
+        text = (
+            "<tool_call>edit_file<arg_key>path</arg_key><arg_value>a.py</arg_value>"
+            '<arg_key>new_string</arg_key><arg_value>tag = "</tool_call>"'
+        )
+        result = Glm47MoeDetector().detect_and_parse(text, self.tools)
+        self.assertEqual(result.calls, [])
+        self.assertEqual(result.normal_text, text)
 
 
 if __name__ == "__main__":
