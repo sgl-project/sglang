@@ -73,7 +73,7 @@ class TestRegistration(unittest.TestCase):
         mods, hooks = make_sglang_stubs(lambda err: [err])
         with (
             patch.dict(sys.modules, mods),
-            patch.dict(os.environ, {plugin.ENABLE_ENV: "1"}),
+            patch.dict(os.environ, {plugin.ENABLE_ENV: "1", plugin.SOCKET_ENV: ""}),
         ):
             plugin._registered = False
             plugin.register()

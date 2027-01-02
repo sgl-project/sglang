@@ -176,7 +176,8 @@ def engine(runner_cls=Runner):
         tp_group=types.SimpleNamespace(cpu_group=dist.group.WORLD),
         tp_worker=types.SimpleNamespace(model_runner=runner),
         flush_cache=lambda: True,
-        is_fully_idle=lambda: True,
+        pause_state=types.SimpleNamespace(paused=False),
+        is_fully_idle=lambda *, ignore_waiting: True,
     )
     return runner, scheduler
 
