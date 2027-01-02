@@ -22,7 +22,7 @@ from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.managers.scheduler_components.dp_attn import MLPSyncBatchInfo
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -378,6 +378,45 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         fb.post_forward_mlp_sync_batch(logits_output)
         self.assertEqual(logits_output.next_token_logits.shape[0], 8)
         self.assertIsNone(logits_output.hidden_states)
+
+    def test_draft_extend_full_hidden_states_unpads_to_original_num_tokens(self):
+        spec_info = SimpleNamespace(
+            spec_input_type=SpecInputType.EAGLE_DRAFT_EXTEND,
+            num_tokens_per_req=1,
+            num_correct_drafts=None,
+            num_accept_tokens=None,
+            hidden_states=torch.randn(5, 8),
+            is_draft_input=lambda: True,
+            pad_batch=lambda *args: None,
+        )
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.arange(5),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([5]),
+            out_cache_loc=torch.arange(5),
+            seq_lens_sum=5,
+            positions=torch.arange(5),
+            seq_lens_cpu=torch.tensor([5]),
+            extend_seq_lens=torch.tensor([5]),
+            spec_info=spec_info,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+        fb._original_batch_size = fb.batch_size
+        fb._pad_inputs_to_size(_mock_model_runner(), num_tokens=8, bs=1)
+
+        hidden = torch.arange(8 * 4, dtype=torch.float32).view(8, 4)
+        logits_output = SimpleNamespace(
+            next_token_logits=torch.randn(8, 16),
+            hidden_states=hidden,
+            last_hidden_states=None,
+            mm_input_embeds=None,
+        )
+        fb.post_forward_mlp_sync_batch(logits_output)
+
+        self.assertEqual(logits_output.next_token_logits.shape[0], 1)
+        torch.testing.assert_close(logits_output.hidden_states, hidden[:5])
 
     def test_draft_extend_dummy_request_pads_cpu_and_gpu_lens(self):
         spec_info = MagicMock()
