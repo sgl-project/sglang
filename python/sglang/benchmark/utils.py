@@ -1,23 +1,22 @@
+from __future__ import annotations
+
 import json
 import os
 import resource
 from json import JSONDecodeError
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 import requests
 from tqdm.asyncio import tqdm
-from transformers import (
-    AutoProcessor,
-    AutoTokenizer,
-    PreTrainedTokenizer,
-    PreTrainedTokenizerFast,
-)
 
 from sglang.srt.environ import envs
-from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
 
-# This module loads tokenizers and processors straight from transformers.
-apply_all_hf_patches()
+if TYPE_CHECKING:
+    from transformers import (
+        AutoProcessor,
+        PreTrainedTokenizer,
+        PreTrainedTokenizerFast,
+    )
 
 
 def remove_prefix(text: str, prefix: str) -> str:
@@ -80,6 +79,11 @@ def get_tokenizer(
         pretrained_model_name_or_path
     ):
         pretrained_model_name_or_path = get_model(pretrained_model_name_or_path)
+    from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
+
+    apply_all_hf_patches()
+    from transformers import AutoTokenizer
+
     return AutoTokenizer.from_pretrained(
         pretrained_model_name_or_path, trust_remote_code=True
     )
@@ -93,6 +97,9 @@ def get_processor(
         and pretrained_model_name_or_path != ""
     )
 
+    from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
+
+    apply_all_hf_patches()
     from sglang.srt.hf_transformers import get_processor as _srt_get_processor
 
     if not pretrained_model_name_or_path.endswith(

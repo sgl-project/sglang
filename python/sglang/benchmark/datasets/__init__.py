@@ -1,36 +1,58 @@
+import importlib
+from collections.abc import Iterator, Mapping
 from typing import Dict, Tuple, Type
 
-from sglang.benchmark.datasets.agentic_trace import AgenticTraceDataset
 from sglang.benchmark.datasets.common import BaseDataset, DatasetRow
-from sglang.benchmark.datasets.custom import CustomDataset
-from sglang.benchmark.datasets.generated_shared_prefix import (
-    GeneratedSharedPrefixDataset,
-)
-from sglang.benchmark.datasets.image import ImageDataset
-from sglang.benchmark.datasets.longbench_v2 import LongBenchV2Dataset
-from sglang.benchmark.datasets.mmmu import MMMUDataset
-from sglang.benchmark.datasets.mooncake import MooncakeDataset
-from sglang.benchmark.datasets.openai_dataset import OpenAIDataset
-from sglang.benchmark.datasets.random import RandomDataset
-from sglang.benchmark.datasets.sharegpt import ShareGPTDataset
-from sglang.benchmark.datasets.speed_bench import SpeedBenchDataset
 
-DATASET_MAPPING: Dict[str, Type[BaseDataset]] = {
-    "agentic-trace": AgenticTraceDataset,
-    "sharegpt": ShareGPTDataset,
-    "custom": CustomDataset,
-    "openai": OpenAIDataset,
+_DATASET_SPECS: Dict[str, Tuple[str, str]] = {
+    "agentic-trace": ("agentic_trace", "AgenticTraceDataset"),
+    "sharegpt": ("sharegpt", "ShareGPTDataset"),
+    "custom": ("custom", "CustomDataset"),
+    "openai": ("openai_dataset", "OpenAIDataset"),
     # TODO: "random" vs "random-ids" should be a flag (e.g. --random-source=sharegpt|integers),
     # not two separate dataset names sharing the same class.
-    "random": RandomDataset,
-    "random-ids": RandomDataset,
-    "generated-shared-prefix": GeneratedSharedPrefixDataset,
-    "mmmu": MMMUDataset,
-    "image": ImageDataset,
-    "mooncake": MooncakeDataset,
-    "longbench_v2": LongBenchV2Dataset,
-    "speed-bench": SpeedBenchDataset,
+    "random": ("random", "RandomDataset"),
+    "random-ids": ("random", "RandomDataset"),
+    "generated-shared-prefix": (
+        "generated_shared_prefix",
+        "GeneratedSharedPrefixDataset",
+    ),
+    "mmmu": ("mmmu", "MMMUDataset"),
+    "image": ("image", "ImageDataset"),
+    "mooncake": ("mooncake", "MooncakeDataset"),
+    "longbench_v2": ("longbench_v2", "LongBenchV2Dataset"),
+    "speed-bench": ("speed_bench", "SpeedBenchDataset"),
 }
+
+
+class _LazyDatasetMapping(Mapping[str, Type[BaseDataset]]):
+    """Dataset registry that imports each dataset module on first lookup."""
+
+    def __init__(self, specs: Mapping[str, Tuple[str, str]]) -> None:
+        self._specs = specs
+        self._cache: Dict[str, Type[BaseDataset]] = {}
+
+    def __getitem__(self, key: str) -> Type[BaseDataset]:
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        module_name, class_name = self._specs[key]
+        module = importlib.import_module(f"{__name__}.{module_name}")
+        dataset_cls: Type[BaseDataset] = getattr(module, class_name)
+        self._cache[key] = dataset_cls
+        return dataset_cls
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._specs)
+
+    def __len__(self) -> int:
+        return len(self._specs)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._specs
+
+
+DATASET_MAPPING: Mapping[str, Type[BaseDataset]] = _LazyDatasetMapping(_DATASET_SPECS)
 
 DATASET_RESULT_ARG_KEYS: Dict[str, Tuple[str, ...]] = {
     "agentic-trace": ("sharegpt_output_len",),
