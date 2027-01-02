@@ -79,13 +79,14 @@ class StoragePrefetchRetries:
 
 
 def take_unprefetched_in_window(waiting_queue: list[Req], window: int) -> list[Req]:
-    """Requests due their first L3 lookup: the queue head plus those behind it
-    whose prompts still fit in `window` tokens."""
+    """Requests due an L3 lookup: the queue head plus those behind it whose prompts
+    fit in `window` tokens."""
     due = []
     for i, req in enumerate(waiting_queue):
-        window -= req.seqlen
-        if window < 0 and i > 0:
-            break
+        if i > 0:
+            window -= req.seqlen
+            if window < 0:
+                break
         if req.storage_prefetch_last_match_len is None:
             due.append(req)
     return due

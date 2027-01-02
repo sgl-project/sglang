@@ -5133,6 +5133,9 @@ class Scheduler(
                 return
             if self.tree_cache.storage_prefetch_window() is None:
                 self._prefetch_kvcache(req)
+            else:
+                # Looked up near admission. A preempted request needs a new lookup.
+                req.storage_prefetch_last_match_len = None
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
             elif not self.uocr_runtime.enqueue(
@@ -6399,11 +6402,12 @@ class Scheduler(
             req.storage_prefetch_last_match_len is None
             and self.tree_cache.storage_prefetch_window() is not None
         ):
-            # The scan is past the window; one lookup at a time still makes progress
-            # when the policy admits in another order than the queue's.
-            if self.tree_cache.ongoing_prefetch:
-                return False
+            # The scan is past the window: there is room to admit this request, or
+            # the policy admits in another order than the queue's.
             self._prefetch_kvcache(req)
+            # best_effort would stop a lookup in the pass that issued it.
+            if req.cache_request_handle in self.tree_cache.ongoing_prefetch:
+                return False
         prefetch_done = self.tree_cache.check_prefetch_progress(
             req.cache_request_handle
         )
