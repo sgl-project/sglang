@@ -217,6 +217,9 @@ impl TryFrom<api::SamplingParams> for SamplingParams {
             stop_token_ids_only: p
                 .stop_token_ids_only
                 .unwrap_or(defaults.stop_token_ids_only),
+            disable_speculative_decoding: p
+                .disable_speculative_decoding
+                .unwrap_or(defaults.disable_speculative_decoding),
             skip_special_tokens: p
                 .skip_special_tokens
                 .unwrap_or(defaults.skip_special_tokens),
@@ -436,6 +439,25 @@ mod tests {
         {
             SamplingInput::One(p) => vec![*p],
             SamplingInput::Many(v) => v,
+        }
+    }
+
+    #[test]
+    fn speculative_opt_out_is_independent_of_stop_token_ids_only() {
+        for opt_out in [None, Some(false), Some(true)] {
+            for stop_only in [false, true] {
+                let params = SamplingParams::try_from(api::SamplingParams {
+                    disable_speculative_decoding: opt_out,
+                    stop_token_ids_only: Some(stop_only),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(
+                    params.disable_speculative_decoding,
+                    opt_out.unwrap_or(false)
+                );
+                assert_eq!(params.stop_token_ids_only, stop_only);
+            }
         }
     }
 

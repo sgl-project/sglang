@@ -130,6 +130,9 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
     # Per-row top_k of mask requests (1 elsewhere); bounds the capture width.
     sampling_mask_top_ks: Optional[List[int]] = None
 
+    # Request rows limited to one target token each, or None on the default path.
+    spec_opt_out_rows: Optional[torch.Tensor] = None
+
     # The facts over the rows and the stages' inputs, built last.
     facts: SamplingFacts = SamplingFacts()
 
@@ -209,6 +212,7 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
         has_custom_logit_processor = False
         mask_rows: List[int] = []
         capture_rows: List[int] = []
+        opt_out_rows: List[int] = []
         for i, r in enumerate(reqs):
             if r.grammar is not None:
                 if grammars is None:
@@ -221,6 +225,8 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
                     enable_custom_processor or proc == UOCR_PAGE_GUARD_PROCESSOR
                 ):
                     has_custom_logit_processor = True
+            if r.sampling_params.disable_speculative_decoding:
+                opt_out_rows.append(i)
             if r.return_sampling_mask:
                 if r.sampling_logprobs_mode == "support":
                     capture_rows.append(len(mask_rows))
@@ -292,6 +298,11 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
             sampling_mask_batch_indices=sampling_mask_batch_indices,
             sampling_support_logprobs_capture_indices=sampling_support_logprobs_capture_indices,
             sampling_mask_top_ks=sampling_mask_top_ks,
+            spec_opt_out_rows=(
+                async_h2d(opt_out_rows, dtype=torch.long, device=device)
+                if opt_out_rows
+                else None
+            ),
             facts=facts,
         )
 

@@ -418,6 +418,29 @@ class TestStepBuilds(CustomTestCase):
         super().setUp()
         publish_sampling_context(self)
 
+    def test_spec_opt_out_rows_follow_each_launch(self):
+        enabled = make_sampling_req()
+        disabled = make_sampling_req(disable_speculative_decoding=True)
+        for requests, expected in (
+            ([enabled, disabled], [1]),
+            ([disabled, enabled], [0]),
+            ([disabled, disabled], [0, 1]),
+            ([enabled], None),
+            ([disabled], [0]),
+            ([], None),
+        ):
+            with self.subTest(rows=expected):
+                with patch.object(
+                    torch.Tensor, "item", side_effect=AssertionError("device sync")
+                ):
+                    snapshot = SamplingBatchInfo.for_launch(
+                        requests, vocab_size=VOCAB_SIZE, device=DEVICE
+                    )
+                if expected is None:
+                    self.assertIsNone(snapshot.spec_opt_out_rows)
+                else:
+                    self.assertEqual(snapshot.spec_opt_out_rows.tolist(), expected)
+
     def test_mask_rows(self):
         """Mask rows index the batch; support rows index the mask rows."""
         reqs = [

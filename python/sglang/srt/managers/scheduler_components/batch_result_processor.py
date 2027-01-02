@@ -1157,9 +1157,16 @@ class SchedulerBatchResultProcessor:
         # instead of doing a synchronous GPU->CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
         if self.spec_worker is not None:
-            self.spec_worker.on_verify_complete_cpu(
-                result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
-            )
+            # Opted-out rows contribute to batch size, but not draft accuracy.
+            adaptive_acceptance = [
+                count
+                for req, count in zip(batch.reqs, result.num_correct_drafts_per_req_cpu)
+                if not req.sampling_params.disable_speculative_decoding
+            ]
+            if adaptive_acceptance:
+                self.spec_worker.on_verify_complete_cpu(
+                    adaptive_acceptance, batch_size=len(batch.reqs)
+                )
 
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
