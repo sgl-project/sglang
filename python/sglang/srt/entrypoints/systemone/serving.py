@@ -16,12 +16,15 @@ from fastapi import Request
 from PIL import Image
 
 from sglang.srt.entrypoints.openai.serving_decisions import (
+    YES_NO_LABEL_VARIANTS,
     EncodedQuestion,
     OpenAIServingDecisions,
     QuestionView,
     default_labels,
+    grouped_logprobs,
     label_context,
     label_mass,
+    label_softmax,
     label_token_id,
     render_question,
     render_text,
@@ -364,6 +367,7 @@ class SystemOneServing(OpenAIServingDecisions):
                     labels=labels,
                     chat_template_kwargs=chat_template_kwargs,
                     images=request.images,
+                    variants=(YES_NO_LABEL_VARIANTS if view.kind == "yes_no" else None),
                 )
             except ValueError as e:
                 raise ValueError(f"question {question_id!r}: {e}") from e
@@ -452,30 +456,33 @@ class SystemOneServing(OpenAIServingDecisions):
             if self.question_encoder is not None
             else None
         )
-        _, _, result = await self._score(
+        temperature = (
+            1.0 if self.decision_config is None else self.decision_config["temperature"]
+        )
+        _, _, label_groups, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
             read_kwargs=request.read_kwargs,
-            temperature=(
-                1.0
-                if self.decision_config is None
-                else self.decision_config["temperature"]
-            ),
+            temperature=temperature,
             lora_path=adapter,
         )
         answers = {}
         for i, question_id in enumerate(request.questions):
             probabilities = result.scores[i]
+            token_logprobs = result.token_logprobs[i]
             if self.question_encoder is not None:
                 probabilities = self.question_encoder.calibrate(
                     request.questions[question_id].type,
                     probabilities,
-                    result.token_logprobs[i],
+                    token_logprobs,
                 )
+            if label_groups[i] is not None:
+                token_logprobs = grouped_logprobs(token_logprobs, label_groups[i])
+                probabilities = label_softmax(token_logprobs, temperature)
             answers[question_id] = _answer(
                 view=views[i],
                 probabilities=probabilities,
-                mass=label_mass(result.token_logprobs[i]),
+                mass=label_mass(token_logprobs),
                 question_id=question_id,
             )
         response = SystemOneResponse(

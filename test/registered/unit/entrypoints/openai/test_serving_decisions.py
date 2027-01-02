@@ -15,8 +15,12 @@ from transformers import AutoTokenizer
 from sglang.srt.entrypoints.openai import chat_encoding
 from sglang.srt.entrypoints.openai.protocol import DecisionRequest
 from sglang.srt.entrypoints.openai.serving_decisions import (
+    YES_NO_LABEL_VARIANTS,
     OpenAIServingDecisions,
+    _encode_label_groups,
     _encode_labels,
+    grouped_logprobs,
+    label_softmax,
 )
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
 from sglang.srt.entrypoints.systemone.serving import (
@@ -64,10 +68,15 @@ def _request(input_, questions, **kwargs):
 
 
 def _encoded(handler, request):
-    """Prompt and label ids for every question, as the handler scores them."""
+    """Prompt and label ids, and label groups, as the handler scores them."""
     encoded, _ = handler._convert_to_internal_request(request)
-    prompts, label_ids, _ = zip(*encoded)
-    return list(prompts), list(label_ids)
+    prompts, label_ids, _, label_groups = zip(*encoded)
+    return list(prompts), list(label_ids), list(label_groups)
+
+
+def _logsumexp(values):
+    top = max(values)
+    return top + math.log(math.fsum(math.exp(value - top) for value in values))
 
 
 def _handler(
@@ -123,6 +132,26 @@ class PlainTokenizer:
 
     def __len__(self):
         return self.vocab_size
+
+
+class GreedyTokenizer:
+    """Encodes text by greedy longest match over a fixed token vocabulary."""
+
+    def __init__(self, vocabulary):
+        self.vocabulary = vocabulary
+
+    def encode(self, text, add_special_tokens=False):
+        ids, index = [], 0
+        while index < len(text):
+            for end in range(len(text), index, -1):
+                token = text[index:end]
+                if token in self.vocabulary:
+                    ids.append(self.vocabulary[token])
+                    index = end
+                    break
+            else:
+                raise ValueError(f"no token in the vocabulary matches {text[index:]!r}")
+        return ids
 
 
 class ScoringManager(TokenizerManagerScoreMixin):
@@ -323,8 +352,16 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kwargs=kwargs, server_kwargs=server_kwargs):
                 handler.default_chat_template_kwargs = server_kwargs
                 request = _request("s", questions, **kwargs)
-                prompts, ids = _encoded(handler, request)
-                self.assertEqual(ids, label_ids)
+                prompts, ids, groups = _encoded(handler, request)
+                self.assertEqual(ids[:2], label_ids[:2])
+                self.assertEqual(ids[2][:2], label_ids[2])
+                self.assertIsNone(groups[0])
+                self.assertIsNone(groups[1])
+                self.assertEqual(groups[2][0][0], 0)
+                self.assertEqual(groups[2][1][0], 1)
+                self.assertEqual(
+                    sorted(groups[2][0] + groups[2][1]), list(range(len(ids[2])))
+                )
                 for prompt in prompts:
                     self.assertTrue(
                         self.tokenizer.decode(prompt).endswith("</think>\n\n")
@@ -352,6 +389,74 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
                 labels=["A", "B"],
                 added_tokens={},
             )
+
+    def test_yes_no_variants_are_distinct_single_tokens(self):
+        tokenizer = GreedyTokenizer(
+            {
+                "P": 1,
+                "yes": 2,
+                "Yes": 2,
+                " yes": 3,
+                " Yes": 4,
+                "no": 5,
+                "No": 6,
+                " no": 7,
+                " No": 8,
+            }
+        )
+        label_ids, groups = _encode_label_groups(
+            tokenizer=tokenizer,
+            prompt="P",
+            prompt_ids=[1],
+            labels=["yes", "no"],
+            added_tokens={},
+            variants=YES_NO_LABEL_VARIANTS,
+        )
+        # "Yes" repeats "yes", so it is not scored twice.
+        self.assertEqual(label_ids, [2, 5, 3, 4, 6, 7, 8])
+        self.assertEqual(groups, [[0, 2, 3], [1, 4, 5, 6]])
+
+    def test_yes_no_variants_must_be_one_token(self):
+        tokenizer = GreedyTokenizer(
+            {
+                "P": 1,
+                "yes": 2,
+                "no": 5,
+                " ": 9,
+                "Y": 10,
+                "N": 11,
+                "e": 12,
+                "s": 13,
+                "o": 14,
+            }
+        )
+        label_ids, groups = _encode_label_groups(
+            tokenizer=tokenizer,
+            prompt="P",
+            prompt_ids=[1],
+            labels=["yes", "no"],
+            added_tokens={},
+            variants=YES_NO_LABEL_VARIANTS,
+        )
+        self.assertEqual(label_ids, [2, 5])
+        self.assertEqual(groups, [[0], [1]])
+
+    def test_yes_no_groups_sum_surface_form_logprobs(self):
+        token_logprobs = [
+            math.log(0.5),
+            math.log(0.25),
+            math.log(0.125),
+            math.log(0.125),
+        ]
+        grouped = grouped_logprobs(token_logprobs, [[0, 2], [1, 3]])
+        self.assertAlmostEqual(grouped[0], math.log(0.625))
+        self.assertAlmostEqual(grouped[1], math.log(0.375))
+        for actual, expected in zip(label_softmax(grouped), [0.625, 0.375]):
+            self.assertAlmostEqual(actual, expected)
+        hot = label_softmax(grouped, temperature=2.0)
+        weights = [math.exp(logprob / 2) for logprob in grouped]
+        for actual, weight in zip(hot, weights):
+            self.assertAlmostEqual(actual, weight / sum(weights))
 
     async def test_questions_yield_to_other_requests(self):
         noul = {"type": "noul", "instructions": "x"}
@@ -414,6 +519,33 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
             [answers[q]["label_token_ids"] for q in ("team", "urgent")],
             scored.token_ids_logprob,
         )
+
+    async def test_yes_no_folds_surface_variants_into_probabilities(self):
+        manager = ScoringManager(self.tokenizer)
+        handler = _handler(manager)
+        request = _request(
+            "s", {"q": _question("yes_no")}, return_prompt_token_ids=True
+        )
+        _, label_ids, groups = _encoded(handler, request)
+        ids, (yes_group, no_group) = label_ids[0], groups[0]
+        self.assertGreater(len(ids), 2)
+        self.assertEqual(sorted(yes_group + no_group), list(range(len(ids))))
+        logits = manager.logprobs.clone()
+        for index, token_id in enumerate(ids):
+            logits[token_id] = -0.5 * index
+        manager.logprobs = torch.log_softmax(logits, dim=0)
+        response = await handler.handle_request(request, None)
+        self.assertEqual(response.status_code, 200, response.body)
+        answer = json.loads(response.body)["answers"]["q"]
+        self.assertEqual(answer["label_token_ids"], ids)
+        logprobs = [manager.logprobs[token_id].item() for token_id in ids]
+        lp_yes = _logsumexp([logprobs[index] for index in yes_group])
+        lp_no = _logsumexp([logprobs[index] for index in no_group])
+        total = math.exp(lp_yes) + math.exp(lp_no)
+        self.assertAlmostEqual(answer["probabilities"]["yes"], math.exp(lp_yes) / total)
+        self.assertAlmostEqual(answer["probabilities"]["no"], math.exp(lp_no) / total)
+        self.assertAlmostEqual(answer["label_mass"], total)
+        self.assertLessEqual(answer["label_mass"], 1.0)
 
     async def test_refusals_name_the_question_and_skip_scoring(self):
         request = _request("s", {"first": _question("choice", {"a": None, "b": None})})
@@ -493,7 +625,7 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
                     manager = ScoringManager(self.tokenizer)
                     handler = _handler(manager, serving_class=serving_class)
                     text_request = request.model_copy(update={"images": []})
-                    text_prompts, text_labels = _encoded(handler, text_request)
+                    text_prompts, text_labels, _ = _encoded(handler, text_request)
                     response = await handler.handle_request(request, None)
                     self.assertEqual(response.status_code, 200, response.body)
                     self.assertEqual(len(manager.requests), 1)
