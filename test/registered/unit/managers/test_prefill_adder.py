@@ -641,6 +641,37 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_a_longer_request_fills_the_pass_of_a_last_chunk(self):
+        planner = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        adder = self.create_shortest_prefill_adder()
+        continuation = self.create_shared_req("continuation")
+        continuation.full_untruncated_fill_ids = list(range(16384))
+        continuation.prefix_len = 16384 - 1024
+        longer = self.create_shared_req("longer")
+        longer.origin_input_ids = longer.full_untruncated_fill_ids = list(range(8192))
+        longer.num_matched_prefix_tokens = 0
+        chunk_tokens, allows = planner.plan_chunked_req(
+            continuation,
+            [longer],
+            adder.chunk_budget(continuation),
+            adder.page_size,
+            processed_tokens=0,
+        )
+        self.assertIsNone(allows)
+        # Finished, so the scheduler may cut another request in this pass.
+        self.assertIsNone(adder.add_chunked_req(continuation, chunk_tokens))
+        _add_req(adder, longer, has_chunked_req=False)
+        self.assertEqual(adder.can_run_list, [continuation, longer])
+        self.assertIs(adder.new_chunked_req, longer)
+        self.assertEqual(longer.extend_end - longer.prefix_len, 4096 - 1024)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
         while one is unfinished is refused and leaves the budget unchanged,

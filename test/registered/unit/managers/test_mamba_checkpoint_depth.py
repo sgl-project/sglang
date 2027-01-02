@@ -409,6 +409,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         planner._forced_skip = ForcedChunkSkip(0.0)
         planner._chunk_share_min_tokens = 0
+        planner._priority_fcfs = SimpleNamespace(priority_sign=None)
         cuts = PrefillCuts(page_size=CHUNK, grid=CHUNK, policy=GridPolicy.RESERVE_ONE)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -427,9 +428,10 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             floor_tokens, allows = planner.plan_chunked_req(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
-            self.assertIsNotNone(allows)
-            self.assertEqual(floor_tokens, 16)
             remaining = prompt - prefix
+            # The last chunk takes the pass instead of a shared floor.
+            self.assertEqual(allows is None, remaining <= 64)
+            self.assertEqual(floor_tokens, 64 if remaining <= 64 else 16)
             limit = cuts.continuation_limit(
                 chunked,
                 remaining=remaining,

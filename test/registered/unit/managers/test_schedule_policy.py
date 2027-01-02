@@ -441,6 +441,37 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                 floor_tokens, allows = plan_chunk([req], 4096)
                 self.assertIsNotNone(allows)
                 self.assertFalse(allows(req, 4096 - floor_tokens))
+        for name, remaining, shares in [
+            ("the last chunk leaves room", 1024, False),
+            ("the last chunk fills the pass", 4096, False),
+            ("one token more than the pass", 4097, True),
+        ]:
+            with self.subTest(name):
+                continuation.prefix_len = 16384 - remaining
+                waiting = [self.make_req("short", 512), self.make_req("long", 8192)]
+                floor_tokens, allows = plan_chunk(waiting, 4096)
+                self.assertEqual(floor_tokens, page if shares else 4096)
+                self.assertEqual(allows is not None, shares)
+        small_class = ShortestPrefillTiers(small_tokens=512)
+        for name, planner in [
+            (
+                "a small class",
+                _make_planner(
+                    "shortest-prefill-first", shortest_prefill_tiers=small_class
+                ),
+            ),
+            (
+                "an explicit floor",
+                _make_planner("fcfs", prefill_chunk_share_min_tokens=page),
+            ),
+        ]:
+            with self.subTest("the last chunk still shares", setting=name):
+                continuation.prefix_len = 16384 - 4096
+                small = self.make_req("small", 512)
+                floor_tokens, allows = plan_chunk([small], 4096, planner=planner)
+                self.assertEqual(floor_tokens, page)
+                self.assertTrue(allows(small, 4096 - floor_tokens))
+        continuation.prefix_len = 0
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5

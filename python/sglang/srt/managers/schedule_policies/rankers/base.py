@@ -65,6 +65,8 @@ class BaseRanker:
     # `SchedulePlanner` polls storage prefetches before ranking and shares the
     # active prefill pass with requests ranked ahead of the chunk.
     ranks_by_prefill_work: bool = False
+    # Small requests are promised room beside every chunk of a longer prompt.
+    reserves_small_prefill_room: bool = False
     uses_consensus_clock: bool = False
 
     def set_consensus_clock(self, now: Optional[float]) -> None:
