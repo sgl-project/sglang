@@ -1,3 +1,8 @@
+"""NUMA placement of the processes that drive a GPU.
+
+A launcher of NVIDIA GPUs can use this module before it imports torch.
+"""
+
 from __future__ import annotations
 
 import atexit
@@ -8,8 +13,10 @@ import math
 import multiprocessing
 import multiprocessing.spawn
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Sequence
@@ -18,18 +25,47 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
-import torch
-
 from sglang.srt.environ import envs
-from sglang.srt.utils import get_cpu_ids_by_node, is_cuda, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
-_is_cuda = is_cuda()
-_is_xpu = is_xpu()
-
 logger = logging.getLogger("sglang.srt.utils.numa_utils")
+
+
+# Whether NVIDIA GPUs are in use. False where only torch can tell.
+def _is_cuda_without_torch() -> bool:
+    from sglang.srt.debug_utils.rocprofiler_register import torch_built_with
+
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
+    if (
+        "torch" in sys.modules
+        or not re.fullmatch(r"\d+(,\d+)*", visible)
+        or not torch_built_with("cuda")
+    ):
+        return False
+    gpus = [int(gpu) for gpu in visible.split(",")]
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            # A repeated index hides every GPU, an unknown one those after it.
+            return (
+                len(set(gpus)) == len(gpus) and max(gpus) < pynvml.nvmlDeviceGetCount()
+            )
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        return False
+
+
+if _is_cuda_without_torch():
+    _is_cuda, _is_xpu = True, False
+else:
+    from sglang.srt.utils.device import is_cuda, is_xpu
+
+    _is_cuda, _is_xpu = is_cuda(), is_xpu()
 
 
 @contextmanager
@@ -159,6 +195,12 @@ def _mp_set_executable(executable: str, debug_str: str):
 
 
 def _get_nvml_device_index(device_id: int) -> int:
+    if "torch" not in sys.modules:
+        # _is_cuda_without_torch has accepted only plain indices.
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        return device_id if visible is None else int(visible.split(",")[device_id])
+    import torch
+
     # _get_nvml_device_index is an internal PyTorch helper, so fall back to
     # device_id directly if the helper is unavailable.
     get_nvml_device_index = getattr(torch.cuda, "_get_nvml_device_index", None)
@@ -185,9 +227,11 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
     Returns:
         The NUMA node for the given GPU id or None if it is not available.
     """
-    from sglang.srt.arg_groups.model_override_base import resolved_view
+    nodes = server_args.numa_node
+    if vars(server_args).get("_resolved_overrides"):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
 
-    nodes = resolved_view(server_args).numa_node
+        nodes = resolved_view(server_args).numa_node
     if nodes is not None:
         return nodes[gpu_id]
     if not envs.SGLANG_AUTO_NUMA_BIND.get():
@@ -530,6 +574,12 @@ def _query_numa_node_for_gpu(device_id: int):
             pass  # Ignore shutdown errors
 
 
+def get_cpu_ids_by_node() -> list[str]:
+    from sglang.srt.utils import device
+
+    return device.get_cpu_ids_by_node()
+
+
 def init_threads_binding(
     *,
     numa_index: int,
@@ -681,6 +731,8 @@ def _xpu_pci_address(device_id: int) -> Optional[str]:
             "configuration for XPU"
         )
         return None
+
+    import torch
 
     # device_count() is the runtime's own count and needs no XPU init.
     device_count = torch.xpu.device_count()

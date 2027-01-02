@@ -4,23 +4,21 @@ import os
 import subprocess
 from functools import lru_cache
 
-from huggingface_hub.errors import GatedRepoError
-
 from sglang.srt.environ import envs
-from sglang.utils import (
-    has_diffusion_overlay_registry_match,
-    load_diffusion_overlay_registry_from_env,
-)
 
 logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
 def _load_overlay_registry() -> dict:
+    from sglang.utils import load_diffusion_overlay_registry_from_env
+
     return load_diffusion_overlay_registry_from_env()
 
 
 def _is_overlay_diffusion_model(model_path: str) -> bool:
+    from sglang.utils import has_diffusion_overlay_registry_match
+
     return has_diffusion_overlay_registry_match(model_path, _load_overlay_registry())
 
 
@@ -123,6 +121,8 @@ def get_is_diffusion_model(model_path: str) -> bool:
 
         return _is_diffusers_model_dir(os.path.dirname(file_path))
     except Exception as e:
+        from huggingface_hub.errors import GatedRepoError  # lazy: 0.1 s
+
         logger.debug("Failed to auto-detect diffusion model for %s: %s", model_path, e)
         if not use_modelscope and isinstance(e, GatedRepoError):
             return _is_gated_diffusion_repo(model_path)

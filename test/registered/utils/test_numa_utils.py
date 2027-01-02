@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 
 from sglang.srt.utils.numa_utils import (
     _create_numactl_executable,
+    _get_nvml_device_index,
+    _is_cuda_without_torch,
     _node_cpus,
     _numactl_cpu_mem_args,
     _pin_process_threads,
@@ -347,6 +349,43 @@ class TestSpawnOnGpuNumaNode(unittest.TestCase):
         affinity = queue.get(timeout=120)
         child.join(timeout=60)
         self.assertEqual(affinity, expected)
+
+
+class TestVisibleGpusWithoutTorch(unittest.TestCase):
+    def test_all_but_plain_indices_of_existing_gpus_are_left_to_torch(self):
+        nvml = MagicMock(nvmlDeviceGetCount=lambda: 4)
+        for visible, expected in (
+            ("3,0", True),
+            ("0,0", False),
+            ("0,4", False),
+            ("GPU-0", False),
+            ("MIG-0", False),
+            ("", False),
+        ):
+            with (
+                self.subTest(visible),
+                patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": visible}),
+                patch.dict(sys.modules, {"pynvml": nvml}),
+                patch(
+                    "sglang.srt.debug_utils.rocprofiler_register.torch_built_with",
+                    return_value=True,
+                ),
+            ):
+                del sys.modules["torch"]
+                self.assertEqual(_is_cuda_without_torch(), expected)
+
+    def test_same_gpu_before_and_after_torch_is_imported(self):
+        for visible in ("2", "3,0,1"):
+            with (
+                self.subTest(visible),
+                patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": visible}),
+            ):
+                gpus = range(len(visible.split(",")))
+                with_torch = [_get_nvml_device_index(gpu) for gpu in gpus]
+                with patch.dict(sys.modules):
+                    del sys.modules["torch"]
+                    without_torch = [_get_nvml_device_index(gpu) for gpu in gpus]
+                self.assertEqual(without_torch, with_torch)
 
 
 class TestNumactlWrapperScript(unittest.TestCase):

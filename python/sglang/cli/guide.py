@@ -14,7 +14,6 @@ from typing import NoReturn
 
 from sglang.cli import catalog
 from sglang.cli.main import COOKBOOK_URL
-from sglang.srt.utils.device import get_device_count, get_device_name, is_hip
 
 # The Guide launches the first of these the Cookbook has for the machine.
 MODES = ("balanced", "low-latency", "high-throughput")
@@ -80,6 +79,8 @@ def recipes_for_this_machine(model: str) -> list[dict]:
     hardware = _hardware_ids(device_name)
     matching = [r for r in recipes if r["hw"] in hardware and r["gpus"] == gpus]
     if not matching:
+        from sglang.srt.utils.device import is_hip
+
         machine = f"{gpus}x {device_name}" if gpus else "this machine (no GPU)"
         available = ", ".join(sorted({f"{r['gpus']}x {r['hw']}" for r in recipes}))
         devices_env = "HIP_VISIBLE_DEVICES" if is_hip() else "CUDA_VISIBLE_DEVICES"
@@ -364,6 +365,8 @@ def _load_recipes(model: str) -> list[dict]:
 
 
 def _detect_gpus() -> tuple[str | None, int]:
+    from sglang.srt.utils.device import get_device_count, get_device_name
+
     count = get_device_count()
     return (get_device_name() if count else None), count
 

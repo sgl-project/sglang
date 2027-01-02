@@ -2,6 +2,8 @@
 
 import platform as _platform
 import sys as _sys
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING
 
 from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as _is_hip
 
@@ -35,37 +37,39 @@ if _sys.platform == "darwin" and _platform.machine() == "arm64":
     _install_platform_stubs()
 
 from sglang._lazy_import import LazyImport
-from sglang.lang.api import (
-    Runtime,
-    assistant,
-    assistant_begin,
-    assistant_end,
-    flush_cache,
-    function,
-    gen,
-    gen_int,
-    gen_string,
-    get_server_info,
-    image,
-    select,
-    separate_reasoning,
-    set_default_backend,
-    system,
-    system_begin,
-    system_end,
-    user,
-    user_begin,
-    user_end,
-    video,
-)
-from sglang.lang.backend.runtime_endpoint import RuntimeEndpoint
-from sglang.lang.choices import (
-    greedy_token_selection,
-    token_length_normalized,
-    unconditional_likelihood_normalized,
-)
-from sglang.lang.global_config import global_config
 from sglang.version import __version__
+
+if TYPE_CHECKING:
+    from sglang.lang.api import (
+        Runtime,
+        assistant,
+        assistant_begin,
+        assistant_end,
+        flush_cache,
+        function,
+        gen,
+        gen_int,
+        gen_string,
+        get_server_info,
+        image,
+        select,
+        separate_reasoning,
+        set_default_backend,
+        system,
+        system_begin,
+        system_end,
+        user,
+        user_begin,
+        user_end,
+        video,
+    )
+    from sglang.lang.backend.runtime_endpoint import RuntimeEndpoint
+    from sglang.lang.choices import (
+        greedy_token_selection,
+        token_length_normalized,
+        unconditional_likelihood_normalized,
+    )
+    from sglang.lang.global_config import global_config
 
 # Lazy backend clients
 Anthropic = LazyImport("sglang.lang.backend.anthropic", "Anthropic")
@@ -114,3 +118,29 @@ __all__ = [
     "user_end",
     "video",
 ]
+
+
+# The modules of the frontend language, other than sglang.lang.api, by public name
+_FRONTEND_MODULES = {
+    "RuntimeEndpoint": "backend.runtime_endpoint",
+    "global_config": "global_config",
+    "greedy_token_selection": "choices",
+    "token_length_normalized": "choices",
+    "unconditional_likelihood_normalized": "choices",
+}
+
+
+def __getattr__(name: str):
+    """Import the frontend language on first use, as a server does without it."""
+    if name not in __all__ and name not in ("lang", "utils"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = _import_module(f"sglang.lang.{_FRONTEND_MODULES.get(name, 'api')}")
+    # sglang.lang.backend.runtime_endpoint works after a plain `import sglang`.
+    _import_module("sglang.lang.backend.runtime_endpoint")
+    if name in __all__:
+        globals()[name] = getattr(module, name)
+    return globals()[name]
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
