@@ -1699,6 +1699,24 @@ class MMEncoder:
                     fallback_slices,
                 )
 
+            if encoder_metrics_collector is not None and not ctx.is_health_check:
+                token_counts = ctx.preprocess_result.token_counts
+                fallback_index_set = set(fallback_indices)
+                effective_hit_indices = [
+                    idx for idx in hit_indices if idx not in fallback_index_set
+                ]
+                modality_str = ctx.modality.name.lower()
+                encoder_metrics_collector.record_cache_tokens(
+                    int(sum(token_counts[idx] for idx in effective_hit_indices)),
+                    int(sum(token_counts)),
+                    modality=modality_str,
+                )
+                encoder_metrics_collector.record_cache_files(
+                    len(effective_hit_indices),
+                    len(token_counts),
+                    modality=modality_str,
+                )
+
             self._launch_global_cache_insert(
                 ctx,
                 miss_hashes + fallback_hashes,
