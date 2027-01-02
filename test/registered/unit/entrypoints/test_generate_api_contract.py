@@ -39,6 +39,26 @@ class TestGenerateContract(CustomTestCase):
         )
         self.assertIsNotNone(error)
 
+    def test_int64_lists_reject_booleans_and_copy_input(self):
+        """A JSON boolean must not be accepted as the token ID 1."""
+        from sglang.api.v1 import api_types
+
+        for decode in (
+            api_types.decode_TokenIds,
+            api_types.decode_Int64List,
+            api_types.decode_MatchedTokens,
+        ):
+            with self.subTest(decoder=decode.__name__):
+                ids = [0, 17, (1 << 63) - 1]
+                result = decode(ids)
+                self.assertEqual(result, ids)
+                self.assertIsNot(result, ids)
+                with self.assertRaisesRegex(
+                    api_types.JsonContractError,
+                    "invalid type: boolean `true`, expected i64",
+                ):
+                    decode([0, True])
+
     def test_mixed_list_shapes_are_rejected(self):
         error = generate_contract_error({"text": "hi", "image_data": ["a", ["b"]]})
         self.assertIsNotNone(error)
