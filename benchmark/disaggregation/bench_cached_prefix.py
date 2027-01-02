@@ -57,6 +57,11 @@ async def main(args):
             elapsed = time.perf_counter() - start
             if result is None or "error" in result:
                 raise RuntimeError(result)
+            finish_reason = result["meta_info"]["finish_reason"]
+            if finish_reason is None or finish_reason["type"] != "length":
+                raise RuntimeError(
+                    f"Request did not run to completion: {finish_reason}"
+                )
             return {"ttft_s": first, "elapsed_s": elapsed, "response": result}
 
         # Warm both cold-prefill and cached-prefix/concurrent shapes. Clear both
