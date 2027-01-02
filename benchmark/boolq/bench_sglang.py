@@ -13,7 +13,9 @@ from sglang.utils import read_jsonl
 
 
 def get_example(lines, i, answer):
-    prompt = "Question: " + lines[i]["question"] + lines[i]["passage"] + "\nAnswer:"
+    prompt = (
+        f"Question: {lines[i]['question']}\nPassage: {lines[i]['passage']}\nAnswer:"
+    )
     if answer:
         prompt += str(lines[i]["answer"])
     return prompt
