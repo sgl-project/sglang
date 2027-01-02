@@ -131,7 +131,9 @@ def _skip_reason(
         return None
     # SUM_LEN: every rank must reach the same verdict (it decides the collective each
     # rank issues), so only rank-uniform state may skip there.
-    if not do_shared_local:
+    # A shared expert fused into the routed call (no separate module) takes the
+    # routed experts' MXFP8 rows, so it needs no local copy.
+    if not do_shared_local and moe.shared_experts is not None:
         return "shared expert not local (SGLANG_DP_SHARED_EXPERT_LOCAL)"
     if getattr(moe, "is_nextn", False):
         return None  # draft layers keep the bf16 gather, not worth a warning
