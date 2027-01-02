@@ -266,7 +266,7 @@ class StorageAttachment:
 
         try:
             self._release_pending_storage_ops()
-            cache.drain_storage_control_queues_local()
+            cache.drain_storage_control_queues_local(workers_stopped=True)
         except Exception:
             logger.exception("Failed post-detach cleanup of storage bookkeeping.")
 
@@ -453,11 +453,12 @@ class StorageAttachment:
 
         * no cross-rank barrier -- at process exit the other ranks may already be
           gone, and a barrier there would hang;
-        * only the completed prefix of a prefetch is freed. The prefetch IO thread
-          owns ``host_indices[completed_tokens:]`` and frees it as it drains, so
-          freeing the whole range here would double-free whatever it already
-          returned. Leaking the tail of an interrupted prefetch is the safer
-          failure of the two.
+        * only the completed prefix of a prefetch is freed here. The unread
+          tail ``host_indices[completed_tokens:]`` is owned by the prefetch
+          ack path (``ack_releases_incomplete_host_indices``) and is released
+          when ``detach`` drains ``ack_prefetch_queue`` after the storage
+          workers stop. Freeing the whole range here would double-free pages
+          already released by that ack drain.
         """
         cache = self._cache
         controller = cache.cache_controller
