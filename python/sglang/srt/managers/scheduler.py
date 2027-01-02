@@ -8964,6 +8964,9 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # Stop during Scheduler() must not close the init pipe; keep handlers saved
+    # by connectors/allocators callable, then ignore SIGINT after initialization.
+    signal.signal(signal.SIGINT, lambda sig, frame: None)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
@@ -9009,6 +9012,7 @@ def run_scheduler_process(
     try:
         install_megakernel_hooks(server_args, gpu_id=gpu_id)
         scheduler = Scheduler(server_args, port_args)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # after Scheduler() handlers
         get_foundry_adapter().log_init_summary()
 
         # Send initialization info back to the parent process

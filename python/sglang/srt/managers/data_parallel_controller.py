@@ -1062,6 +1062,7 @@ def run_data_parallel_controller_process(
     setproctitle.setproctitle("sglang::data_parallel_controller")
     faulthandler.enable()
     kill_itself_when_parent_died()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     parent_process = psutil.Process().parent()
 
     load_plugins()

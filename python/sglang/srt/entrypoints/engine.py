@@ -401,9 +401,17 @@ class Engine(EngineScoreMixin, EngineBase):
             self._multi_tokenizer_shm = write_data_for_multi_tokenizer(
                 port_args, server_args, scheduler_info
             )
-            self.tokenizer_manager, self.template_manager = self._init_tokenizer_worker(
-                server_args, port_args, scheduler_info
-            )
+            try:
+                self.tokenizer_manager, self.template_manager = (
+                    self._init_tokenizer_worker(server_args, port_args, scheduler_info)
+                )
+            except KeyboardInterrupt:
+                self._stop_subprocesses(
+                    scheduler_init_result,
+                    subprocess_watchdog,
+                    weight_cache_daemon_procs,
+                )
+                raise
             self.tokenizer_manager._subprocess_watchdog = subprocess_watchdog
 
         # Enable tracing
@@ -444,6 +452,48 @@ class Engine(EngineScoreMixin, EngineBase):
 
         logger.debug(f"routed_dp_rank: {routed_dp_rank}")
         return routed_dp_rank
+
+    # KeyboardInterrupt raised inside handle_loop would end it, and every later call would hang.
+    def _run_interruptible(self, awaitable):
+        default = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if threading.current_thread() is not threading.main_thread() or not default:
+            return self.loop.run_until_complete(awaitable)
+        task = asyncio.ensure_future(awaitable, loop=self.loop)
+        interrupted = False
+
+        def on_sigint(signum, frame):
+            nonlocal interrupted
+            interrupted = True
+            self.loop.call_soon_threadsafe(task.cancel)
+
+        signal.signal(signal.SIGINT, on_sigint)
+        try:
+            return self.loop.run_until_complete(task)
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            if interrupted:
+                raise KeyboardInterrupt from None
+
+    @classmethod
+    def _stop_subprocesses(cls, scheduler_init_result, watchdog, daemon_procs):
+        # A rank failing a collective sends SIGQUIT and a second Stop sends
+        # SIGINT while rollback is still killing the remaining workers.
+        previous = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGQUIT):
+                previous[sig] = signal.getsignal(sig)
+        try:
+            for sig in previous:
+                signal.signal(sig, signal.SIG_IGN)
+            if watchdog is not None:
+                watchdog.stop()
+            if scheduler_init_result is not None:
+                for pid in scheduler_init_result.all_child_pids:
+                    kill_process_tree(pid)
+            cls._terminate_weight_cache_daemons(daemon_procs)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
     def generate(
         self,
@@ -544,16 +594,17 @@ class Engine(EngineScoreMixin, EngineBase):
         if stream:
 
             def generator_wrapper():
-                while True:
-                    try:
-                        chunk = self.loop.run_until_complete(generator.__anext__())
-                        yield chunk
-                    except StopAsyncIteration:
-                        break
+                try:
+                    while True:
+                        yield self._run_interruptible(generator.__anext__())
+                except StopAsyncIteration:
+                    pass
+                finally:
+                    self.loop.run_until_complete(generator.aclose())
 
             return generator_wrapper()
         else:
-            ret = self.loop.run_until_complete(generator.__anext__())
+            ret = self._run_interruptible(generator.__anext__())
             return ret
 
     async def async_generate(
@@ -693,7 +744,7 @@ class Engine(EngineScoreMixin, EngineBase):
             rid=rid,
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
-        ret = self.loop.run_until_complete(generator.__anext__())
+        ret = self._run_interruptible(generator.__anext__())
         return ret
 
     async def async_encode(
@@ -831,6 +882,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     tp_rank=tp_rank,
                     pp_rank=pp_rank,
                     dist_init_method=dist_init_method,
+                    no_sigint=True,
                 )
 
                 daemon_procs.append(proc)
@@ -902,15 +954,30 @@ class Engine(EngineScoreMixin, EngineBase):
         for p in procs:
             if p.is_alive():
                 p.terminate()  # SIGTERM -> daemon cleanup handler runs
+        # One shared bound per signal: kill_process_tree waits 60s for a
+        # SIGKILLed child, GPU teardown can outlast 1s, and a live pid makes
+        # the next launch refuse the stale socket instead of cleaning it.
+        reap_timeout = 60.0
+        deadline = time.monotonic() + timeout
         for p in procs:
-            p.join(timeout=timeout)
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        stragglers = [p for p in procs if p.is_alive()]
+        for p in stragglers:
+            logger.warning(
+                f"Weight cache daemon (pid={p.pid}) did not exit within "
+                f"{timeout}s of SIGTERM; sending SIGKILL."
+            )
+            p.kill()
+        deadline = time.monotonic() + reap_timeout
+        for p in stragglers:
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        for p in stragglers:
             if p.is_alive():
                 logger.warning(
-                    f"Weight cache daemon (pid={p.pid}) did not exit within "
-                    f"{timeout}s of SIGTERM; sending SIGKILL."
+                    f"Weight cache daemon (pid={p.pid}) not reaped within "
+                    f"{reap_timeout}s of SIGKILL; its .sock/.ready files "
+                    f"may be left behind."
                 )
-                p.kill()
-                p.join()
 
     @classmethod
     def _launch_scheduler_processes(
@@ -1027,6 +1094,11 @@ class Engine(EngineScoreMixin, EngineBase):
                 # The controller passes the hook preload on to its schedulers.
                 with foundry_adapter.configure_subprocess(server_args):
                     proc.start()
+            except BaseException:
+                for p in [*scheduler_procs, proc]:
+                    if p.pid is not None:
+                        kill_process_tree(p.pid)
+                raise
             finally:
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()
@@ -1324,6 +1396,7 @@ class Engine(EngineScoreMixin, EngineBase):
             restore_context(context_before_publish)
             raise
 
+        scheduler_init_result = subprocess_watchdog = None
         try:
             # Launch scheduler processes
             # Passed only when there is one: this hook is an override point, and a
@@ -1454,7 +1527,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     port_args,
                     scheduler_init_result,
                     subprocess_watchdog,
-                    None,
+                    weight_cache_daemon_procs,
                 )
 
             # Launch detokenizer process(es) — optionally fronted by a router when
@@ -1525,6 +1598,9 @@ class Engine(EngineScoreMixin, EngineBase):
                 weight_cache_daemon_procs,
             )
         except BaseException:
+            cls._stop_subprocesses(
+                scheduler_init_result, subprocess_watchdog, weight_cache_daemon_procs
+            )
             if reserved_metrics_socket is not None:
                 reserved_metrics_socket.close()
             raise

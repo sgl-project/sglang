@@ -194,7 +194,7 @@ class TestDaemonEntryPoint(CustomTestCase):
             def release_nccl_communicators(self):
                 step("release")
 
-            def serve(self):
+            def serve(self, no_sigint=False):
                 step("serve")
 
         def gather(message):

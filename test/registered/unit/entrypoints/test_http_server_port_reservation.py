@@ -63,7 +63,9 @@ def _launch(monkeypatch, server_args, during_load, http_server_func):
             None,
             None,
             None,
-            SimpleNamespace(scheduler_infos=[], reserved_metrics_socket=None),
+            SimpleNamespace(
+                scheduler_infos=[], all_child_pids=[], reserved_metrics_socket=None
+            ),
             None,
             [],
         )

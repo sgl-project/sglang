@@ -592,7 +592,7 @@ class WeightCacheDaemon:
                 f"loading used, in {time.perf_counter() - tic:.2f}s"
             )
 
-    def serve(self):
+    def serve(self, no_sigint: bool = False):
         """Block and serve IPC handles over Unix socket."""
         # Do NOT unlink an existing socket here: stale-file cleanup is the launch
         # path's job (cleanup_stale_daemon_files refuses to remove a socket whose
@@ -625,7 +625,7 @@ class WeightCacheDaemon:
             self._running = False
 
         signal.signal(signal.SIGTERM, _signal_handler)
-        signal.signal(signal.SIGINT, _signal_handler)
+        signal.signal(signal.SIGINT, signal.SIG_IGN if no_sigint else _signal_handler)
 
         try:
             while self._running:
@@ -783,6 +783,7 @@ def run_weight_cache_daemon(
     tp_rank: int,
     pp_rank: int,
     dist_init_method: Optional[str] = None,
+    no_sigint: bool = False,
 ):
     """Entry point for running a weight cache daemon process."""
     logging.basicConfig(
@@ -813,7 +814,7 @@ def run_weight_cache_daemon(
         # Destruction itself can wait for peers. Exit immediately on failure.
         daemon.release_nccl_communicators()
         daemon._sync_publication(RankMessage())
-    daemon.serve()
+    daemon.serve(no_sigint=no_sigint)
 
 
 def spawn_weight_cache_daemon(
@@ -823,12 +824,13 @@ def spawn_weight_cache_daemon(
     tp_rank: int,
     pp_rank: int,
     dist_init_method: str,
+    no_sigint: bool = False,
 ):
     """Start one daemon from the complete resolved server configuration."""
     ctx = multiprocessing.get_context("spawn")
     proc = ctx.Process(
         target=run_weight_cache_daemon,
-        args=(server_args, gpu_id, tp_rank, pp_rank, dist_init_method),
+        args=(server_args, gpu_id, tp_rank, pp_rank, dist_init_method, no_sigint),
     )
     proc.start()
     return proc
