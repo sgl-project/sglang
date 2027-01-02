@@ -21,8 +21,11 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
+from sglang.test.unified_allocator_fixtures import build_window_chain
 
 
 def make_params(enable_session: bool) -> CacheInitParams:
@@ -58,6 +61,23 @@ def make_params(enable_session: bool) -> CacheInitParams:
         eviction_policy="lru",
         enable_session_radix_cache=enable_session,
         tree_slots=tree_slots_of((ComponentType.FULL,)),
+    )
+
+
+def make_swa_cache() -> UnifiedRadixCache:
+    _, allocator, _ = build_window_chain(n_full_slots=48, n_swa_slots=48)
+    return UnifiedRadixCache(
+        CacheInitParams(
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            disable=False,
+            sliding_window_size=4,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
+            tree_core_backend="python",
+            eviction_policy="lru",
+            enable_session_radix_cache=True,
+        )
     )
 
 
@@ -123,6 +143,28 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
         self.assertEqual(match_len(self.cache, [7, 8, 9]), 0)
         self.assertEqual(match_len(self.cache, [1, 2, 3, 4]), 4)
         self.assertEqual(self.full.session_ref(referenced), 1)
+
+    def test_swa_eviction_prefers_unreferenced_windows(self):
+        """A session's referenced SWA window outlives an unreferenced branch end,
+        though the SWA walk spares branch ends over other windows."""
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        cache = make_swa_cache()
+        insert(cache, [1, 2, 3, 4, 5])
+        insert(cache, list(range(1, 10)))
+        insert(cache, [20, 21, 22, 23])
+        # The session also references [2..5], a full window above its leaf [6..9].
+        register(cache, list(range(1, 10)), "s1")
+
+        cache.evict(
+            EvictParams(
+                window_num_tokens={cache.window_sub_pool_of_slot(ComponentType.SWA): 2}
+            )
+        )
+
+        self.assertEqual(match_len(cache, [20, 21, 22, 23]), 0)
+        self.assertEqual(match_len(cache, list(range(1, 9))), 8)
 
 
 if __name__ == "__main__":
