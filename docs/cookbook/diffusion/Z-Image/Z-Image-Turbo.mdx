@@ -57,7 +57,7 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 
 **2D SP validation (MI350X ROCm `aiter`, `main @ 139be336`):** At `1024×1024`, 8 steps, seed 42 (`--warmup-mode off`), 4-GPU `--sp-degree 4` (auto `U2×K2`), explicit `U2×K2`, and 1D `K4` all completed end to end with identical **29.22 dB** pixel PSNR against 1-GPU; 8-GPU `--sp-degree 8` (auto `U2×K4`), explicit `U2×K4`, and 1D `K8` all completed end to end with identical **32.03 dB** pixel PSNR against 1-GPU.
 
-**AMD ROCm Notes**: Requires SGLang >= v0.5.8.
+**AMD ROCm Notes**: Requires SGLang >= v0.5.8. On ROCm, large VAE attention (head_dim > 256) is chunked with math SDPA to avoid materializing the full score matrix.
 
 ## 4. API Usage
 
