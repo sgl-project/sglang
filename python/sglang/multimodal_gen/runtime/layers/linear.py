@@ -8,6 +8,7 @@ from abc import abstractmethod
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
@@ -54,6 +55,21 @@ USE_CPU_AMX = current_platform.is_cpu() and cpu_has_amx_support()
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm
+_IS_CUDA = current_platform.is_cuda()
+_WAN_SM120_LINEAR_BY_DEVICE: dict[torch.device, object] = {}
+
+
+def _resolve_wan_sm120_linear(device: torch.device):
+    from sglang.multimodal_gen.runtime.layers.wan_sm120_linear import (
+        is_wan_sm120_hardware,
+        try_wan_sm120_linear,
+    )
+
+    fn = try_wan_sm120_linear if is_wan_sm120_hardware(device) else False
+    _WAN_SM120_LINEAR_BY_DEVICE[device] = fn
+    return fn
+
+
 # gfx1250 has no tuned hipBLASLt bf16 kernels. For FLUX.2 shapes FlyDSL's a16w16
 # runs 930-960 TFLOPS vs 650-700 for Inductor's templates and ~880 for tgemm, and
 # the TDM kernel another 9-15% on top of that once tuned, loaded or idle. Both are
@@ -365,6 +381,15 @@ def apply_unquantized_linear(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply a plain linear projection with the runtime's reference semantics."""
+    if _IS_CUDA and x.is_cuda and not torch.compiler.is_compiling():
+        try_fixed_tile = _WAN_SM120_LINEAR_BY_DEVICE.get(x.device)
+        if try_fixed_tile is None:
+            try_fixed_tile = _resolve_wan_sm120_linear(x.device)
+        if try_fixed_tile:
+            result = try_fixed_tile(x, weight, bias)
+            if result is not None:
+                return result
+
     if x.device.type == "mps":
         if x.dtype == weight.dtype and (bias is None or bias.dtype == x.dtype):
             return F.linear(x, weight, bias)
@@ -398,6 +423,9 @@ def pack_rows_into_one_buffer(params: list[torch.Tensor]) -> None:
     """Move the tensors into consecutive rows of one new buffer and leave each a
     view of its rows, so one GEMM can read them all (``rows_of_one_buffer``).
     Only the views hold the buffer: moving or offloading a layer frees it."""
+    if any(isinstance(param, DTensor) for param in params):
+        # FSDP-sharded: FSDP owns the shard storage and gathers it per forward
+        return
     with torch.no_grad():
         packed = torch.cat([param.data for param in params])
     offset = 0
@@ -410,6 +438,9 @@ def pack_rows_into_one_buffer(params: list[torch.Tensor]) -> None:
 def rows_of_one_buffer(parts: list[torch.Tensor]) -> torch.Tensor | None:
     """``torch.cat(parts)`` without a copy while the parts are still consecutive
     rows of one buffer; None once a move, load or offload gave one its own."""
+    if any(isinstance(part, DTensor) for part in parts):
+        # FSDP-sharded parameters have no plain storage to read
+        return None
     first = parts[0]
     storage = first.untyped_storage().data_ptr()
     offset = first.storage_offset()

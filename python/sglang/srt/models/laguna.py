@@ -56,6 +56,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.lora.utils import get_default_hidden_dim
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.utils import configure_dflash_capture
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import LazyValue
 
@@ -829,21 +831,13 @@ class LagunaForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
         if not self.pp_group.is_last_rank:
             return
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        # SGLang captures "before layer i". To capture the hidden state after
-        # target layer `k` (HF-style), capture before layer `k + 1`.
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
 
 EntryClass = LagunaForCausalLM

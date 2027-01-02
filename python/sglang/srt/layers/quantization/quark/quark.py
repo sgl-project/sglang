@@ -14,6 +14,7 @@ from sglang.srt.layers.quantization.base_config import (  # noqa: E501
     LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
+    SchemeLinearMethodMixin,
 )
 from sglang.srt.layers.quantization.fp8 import (
     Fp8Config,
@@ -1077,6 +1078,13 @@ class QuarkConfig(QuantizationConfig):
 
         # Find the quant_scheme
         scheme = self._get_scheme_from_config(layer_quant_config)
+        if (
+            isinstance(scheme, QuarkW4A4MXFP4)
+            and self.model_type == "kimi_k3"
+            and ".shared_experts." in layer_name
+            and get_exec().kernel.enable_amd_monokernel
+        ):
+            scheme.dequantize_to_bf16 = True
 
         # Raise error if device does not support the scheme
         # (e.g. fp8 needs ada lovelace)
@@ -1362,56 +1370,10 @@ class QuarkConfig(QuantizationConfig):
         )
 
 
-class QuarkLinearMethod(LinearMethodBase):
+class QuarkLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
     def __init__(self, quantization_config: QuarkConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.scheme.process_weights_after_loading(layer)
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        """
-        Use the QuarkLinearScheme associated with the layer to create
-        the necessary parameters for the layer. See LinearMethodBase for param
-        details
-        """
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.scheme.create_weights(
-            layer=layer,
-            input_size=input_size,
-            input_size_per_partition=input_size_per_partition,
-            output_partition_sizes=output_partition_sizes,
-            output_size=output_size,
-            params_dtype=params_dtype,
-            weight_loader=weight_loader,
-        )
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ):
-        """
-        Use the output of create_weights and the QuarkLinearScheme
-        associated with the layer to apply the forward pass with the
-        layer input.  See LinearMethodBase for param details
-
-        """
-        scheme = layer.scheme
-        if scheme is None:
-            raise ValueError("A scheme must be defined for each layer")
-        return scheme.apply_weights(layer, x, bias=bias)
 
 
 class QuarkFusedMoEMethod(FusedMoEMethodBase):

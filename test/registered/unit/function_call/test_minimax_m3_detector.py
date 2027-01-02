@@ -129,19 +129,72 @@ def _parse_segments(segments, tools):
     ], result.normal_text
 
 
+# Use identical token boundaries for streaming and one-shot parsing.
+_WEATHER_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="get_weather">',
+    "<city>Beijing",
+    "</city>",
+    "</invoke>",
+    "</tool_call>",
+)
+
+_MULTI_INVOKE_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="get_weather">',
+    "<city>Beijing",
+    "</city>",
+    "</invoke>",
+    '<invoke name="get_weather">',
+    "<city>Tokyo",
+    "</city>",
+    "</invoke>",
+    "</tool_call>",
+)
+
+_TYPED_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="search">',
+    "<query>pizza",
+    "</query>",
+    "<count>7",
+    "</count>",
+    "<ratio>0.5",
+    "</ratio>",
+    "<verbose>true",
+    "</verbose>",
+    "</invoke>",
+    "</tool_call>",
+)
+
+_NESTED_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="create_event">',
+    "<title>Standup",
+    "</title>",
+    "<location>",
+    "<city>NYC",
+    "</city>",
+    "<zip>10001",
+    "</zip>",
+    "</location>",
+    "<tags>",
+    "<item>red",
+    "</item>",
+    "<item>blue",
+    "</item>",
+    "</tags>",
+    "</invoke>",
+    "</tool_call>",
+)
+
+
 class TestMinimaxM3DetectAndParse(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
 
     def test_single_tool_call(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _WEATHER_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["name"], "get_weather")
@@ -180,18 +233,7 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertEqual(calls[1]["args"]["city"], "Tokyo")
 
     def test_multiple_invokes_one_block(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            '<invoke name="get_weather">',
-            "<city>Tokyo",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _MULTI_INVOKE_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["args"]["city"], "Beijing")
@@ -213,20 +255,7 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertEqual(result.normal_text, "Let me check the weather.")
 
     def test_typed_scalars(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="search">',
-            "<query>pizza",
-            "</query>",
-            "<count>7",
-            "</count>",
-            "<ratio>0.5",
-            "</ratio>",
-            "<verbose>true",
-            "</verbose>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _TYPED_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         args = calls[0]["args"]
         self.assertEqual(args["query"], "pizza")
@@ -236,26 +265,7 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertIs(args["verbose"], True)
 
     def test_nested_object_and_array(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="create_event">',
-            "<title>Standup",
-            "</title>",
-            "<location>",
-            "<city>NYC",
-            "</city>",
-            "<zip>10001",
-            "</zip>",
-            "</location>",
-            "<tags>",
-            "<item>red",
-            "</item>",
-            "<item>blue",
-            "</item>",
-            "</tags>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _NESTED_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(len(calls), 1)
         self.assertEqual(
@@ -328,48 +338,9 @@ class TestMinimaxM3Streaming(CustomTestCase):
 
     def test_streaming_matches_non_streaming(self):
         cases = {
-            "weather": (
-                "<tool_call>",
-                '<invoke name="get_weather">',
-                "<city>Beijing",
-                "</city>",
-                "</invoke>",
-                "</tool_call>",
-            ),
-            "typed": (
-                "<tool_call>",
-                '<invoke name="search">',
-                "<query>pizza",
-                "</query>",
-                "<count>7",
-                "</count>",
-                "<ratio>0.5",
-                "</ratio>",
-                "<verbose>true",
-                "</verbose>",
-                "</invoke>",
-                "</tool_call>",
-            ),
-            "nested": (
-                "<tool_call>",
-                '<invoke name="create_event">',
-                "<title>Standup",
-                "</title>",
-                "<location>",
-                "<city>NYC",
-                "</city>",
-                "<zip>10001",
-                "</zip>",
-                "</location>",
-                "<tags>",
-                "<item>red",
-                "</item>",
-                "<item>blue",
-                "</item>",
-                "</tags>",
-                "</invoke>",
-                "</tool_call>",
-            ),
+            "weather": _WEATHER_SEGMENTS,
+            "typed": _TYPED_SEGMENTS,
+            "nested": _NESTED_SEGMENTS,
             "special": (
                 "<tool_call>",
                 '<invoke name="add_note">',
@@ -378,18 +349,7 @@ class TestMinimaxM3Streaming(CustomTestCase):
                 "</invoke>",
                 "</tool_call>",
             ),
-            "multi_invoke": (
-                "<tool_call>",
-                '<invoke name="get_weather">',
-                "<city>Beijing",
-                "</city>",
-                "</invoke>",
-                '<invoke name="get_weather">',
-                "<city>Tokyo",
-                "</city>",
-                "</invoke>",
-                "</tool_call>",
-            ),
+            "multi_invoke": _MULTI_INVOKE_SEGMENTS,
         }
         for name, segments in cases.items():
             with self.subTest(case=name):
@@ -398,18 +358,7 @@ class TestMinimaxM3Streaming(CustomTestCase):
                 self.assertEqual(non_stream, stream)
 
     def test_streaming_sequential_tool_index(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            '<invoke name="get_weather">',
-            "<city>Tokyo",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _MULTI_INVOKE_SEGMENTS
         detector = MinimaxM3Detector()
         all_calls = []
         for seg in _segments(*segments):

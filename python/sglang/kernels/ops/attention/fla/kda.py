@@ -110,9 +110,6 @@ def fused_recurrent_kda_fwd(
     else:
         final_state = q.new_empty(N, HV, V, K, dtype=initial_state.dtype)
 
-    stride_init_state_token = initial_state.stride(0)
-    stride_final_state_token = final_state.stride(0)
-
     # if ssm_state_indices is None:
     #     stride_indices_seq, stride_indices_tok = 1, 1
     # elif ssm_state_indices.ndim == 1:
@@ -1226,8 +1223,18 @@ def chunk_kda(
         scale = k.shape[-1] ** -0.5
 
     if use_qk_l2norm_in_kernel:
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
+        from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
+            kda_qkv_pack,
+            supports_kda_qkv_pack,
+        )
+
+        if supports_kda_qkv_pack(q, k, v):
+            # Read the conv output's strided Q/K/V directly. Preserve the
+            # l2norm reduction/division, but omit temporary Q/K copies.
+            q, k, v = kda_qkv_pack(q, k, v)
+        else:
+            q = l2norm_fwd(q.contiguous())
+            k = l2norm_fwd(k.contiguous())
 
     # Returns o [B, T, H, V] when output_intermediate_states=False, or (o, h [B, NT, H, V, K]) when output_intermediate_states=True.
     return chunk_kda_fwd(
