@@ -188,6 +188,56 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertEqual(out.state, CheckpointState.PREPARED)
         self.assertEqual(calls, ["pause", "release", "release"])
 
+    def test_single_rank_restore_can_finish_after_state_read(self):
+        """A single rank that drains between STATE and RESTORE needs no retry."""
+        tokenizer, (rank,), calls = _server(False)
+        _prepare(tokenizer)
+        self.assertFalse(_restore(tokenizer).success)
+        self.assertEqual(rank.state, CheckpointState.PREPARING)
+        send = tokenizer.checkpoint_communicator
+
+        async def drain_after_state(req):
+            replies = await send(req)
+            if req.req_type == CheckpointReqType.STATE:
+                rank._is_fully_idle.return_value = True
+                rank.check_pending()
+            return replies
+
+        tokenizer.checkpoint_communicator = drain_after_state
+        out = _restore(tokenizer)
+        self.assertTrue(out.success)
+        self.assertEqual(out.state, CheckpointState.RUNNING)
+        self.assertEqual(calls, ["pause", "release", "resume_kv", "continue"])
+
+    def test_refused_restore_preserves_prepared_dp_rank(self):
+        """An early restore must let the pending prepare finish on every DP rank."""
+        tokenizer, ranks, calls = _server(True, False)
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.PREPARING)
+
+        out = _restore(tokenizer)
+        self.assertFalse(out.success)
+        self.assertEqual(out.state, CheckpointState.PREPARING)
+        self.assertEqual(ranks[0].state, CheckpointState.PREPARED)
+        self.assertEqual(calls, ["pause", "release"])
+
+        ranks[1]._is_fully_idle.return_value = True
+        _on_ranks(ranks[1].check_pending)
+        status = asyncio.run(TokenizerControlMixin.checkpoint_state(tokenizer))
+        self.assertEqual(status.state, CheckpointState.PREPARED)
+        self.assertEqual(_restore(tokenizer).state, CheckpointState.RUNNING)
+
+    def test_restore_redelivery_finishes_partial_progress(self):
+        """A retry must resume only the DP ranks that missed the first restore."""
+        tokenizer, ranks, calls = _server(True, True)
+        _prepare(tokenizer)
+        ranks[0].handle(CheckpointReqInput(req_type=CheckpointReqType.RESTORE))
+        status = asyncio.run(TokenizerControlMixin.checkpoint_state(tokenizer))
+        self.assertEqual(status.state, CheckpointState.RESTORING)
+        calls.clear()
+
+        self.assertEqual(_restore(tokenizer).state, CheckpointState.RUNNING)
+        self.assertEqual(calls, ["resume_kv", "continue"])
+
     def test_continue_queries_the_scheduler_only_after_a_prepare(self):
         """The scripted runtime answers /continue_generation without stepping
         the scheduler, so a state query before any prepare would never return."""
@@ -265,6 +315,15 @@ class TestCheckpointManager(unittest.TestCase):
         )
         self.assertEqual(out.state, CheckpointState.FAILED)
         self.assertIn("oom", out.message)
+
+        before = [r.state for r in ranks]
+        calls.clear()
+        out = _restore(tokenizer)
+        self.assertFalse(out.success)
+        self.assertEqual(out.state, CheckpointState.FAILED)
+        self.assertIn("oom", out.message)
+        self.assertEqual([r.state for r in ranks], before)
+        self.assertEqual(calls, [])
 
     def test_tp_ranks_release_together(self):
         """The KV cache release runs collectives over the TP ranks, so a rank

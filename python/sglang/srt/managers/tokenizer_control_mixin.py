@@ -221,6 +221,17 @@ def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
         )
 
 
+async def _checkpoint_round(
+    tokenizer: TokenizerManager, req_type: CheckpointReqType
+) -> tuple[CheckpointReqOutput, int]:
+    results = await tokenizer.checkpoint_communicator(
+        CheckpointReqInput(req_type=req_type)
+    )
+    out = CheckpointReqOutput.merge(results)
+    tokenizer.checkpoint_active = out.state != CheckpointState.RUNNING
+    return out, len(results)
+
+
 class TokenizerControlMixin:
     """Mixin for TokenizerManager's control-plane operations (weights, cache, lora,
     profile, internal state, etc.) -- everything that talks to the scheduler via
@@ -1031,7 +1042,17 @@ class TokenizerControlMixin:
         """Bring the KV cache back and continue generation."""
         self.auto_create_handle_loop()
         async with self.checkpoint_lock:
-            before = await self._call_checkpoint(CheckpointReqType.STATE)
+            before, dp_replies = await _checkpoint_round(self, CheckpointReqType.STATE)
+            if before.state == CheckpointState.FAILED:
+                return before
+            # A lone rank can finish draining before RESTORE. With multiple
+            # ranks, one could resume while another refuses the same request.
+            if dp_replies > 1 and before.state == CheckpointState.PREPARING:
+                return CheckpointReqOutput(
+                    success=False,
+                    message="Cannot restore while preparing",
+                    state=before.state,
+                )
             out = await self._call_checkpoint(CheckpointReqType.RESTORE)
             # Continue only the pause this cycle started, not a later user pause.
             # With DP ranks restored by an earlier call, `before` is mixed.
@@ -1045,12 +1066,7 @@ class TokenizerControlMixin:
     async def _call_checkpoint(
         self: TokenizerManager, req_type: CheckpointReqType
     ) -> CheckpointReqOutput:
-        results = await self.checkpoint_communicator(
-            CheckpointReqInput(req_type=req_type)
-        )
-        # DP ranks move independently.
-        out = CheckpointReqOutput.merge(results)
-        self.checkpoint_active = out.state != CheckpointState.RUNNING
+        out, _ = await _checkpoint_round(self, req_type)
         return out
 
     async def _refuse_continue_during_checkpoint(self: TokenizerManager) -> None:
