@@ -1194,13 +1194,14 @@ def _tp_split_gather_topk_rounds(
 
 
 class Fp32LayerNormHip(LayerNorm):
-    """An fp32-weight LayerNorm (Kimi-K3.1's index k_norm) whose bf16 / fp16 input
-    runs on gfx950 as fp32 math in one launch instead of upcast + layer_norm +
-    downcast: the fused norm without a gate is a LayerNorm."""
+    """An fp32-weight LayerNorm (Kimi-K3.1's index k_norm, Mistral-Large-4's
+    q_input_norm) whose bf16 / fp16 input runs on gfx942 / gfx950 as fp32 math in one
+    launch instead of upcast + layer_norm + downcast: the fused norm without a gate
+    is a LayerNorm."""
 
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
         if (
-            _is_gfx95
+            (_is_gfx95 or _is_gfx942)
             and x.dtype in (torch.bfloat16, torch.float16)
             and self.dtype == torch.float32
             and self.elementwise_affine

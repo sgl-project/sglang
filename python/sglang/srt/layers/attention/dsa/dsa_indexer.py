@@ -18,7 +18,9 @@ from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     aiter_fused_fp8_qk_write,
     aiter_fused_fp8_writer_available,
     fused_fp8_writer_geometry_supported,
+    has_aiter_rope_tables,
     prepare_aiter_rope_caches,
+    split_cos_sin_cache,
 )
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
@@ -437,6 +439,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and _use_aiter
             and not self.skip_rope
             and not index_k_uses_rmsnorm
+            # On gfx942 the writer is measured with Mistral-Large-4 only.
+            and (_is_gfx95_supported or is_mistral_large_4(config))
             and fused_fp8_writer_geometry_supported(
                 self.head_dim, self.rope_head_dim, self.block_size
             )
@@ -495,8 +499,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.k_norm = RMSNorm(self.head_dim, **k_norm_eps_kwargs)
         else:
             k_norm_cls = LayerNorm
-            if _is_gfx95_supported and getattr(config, "index_k_norm_fp32", False):
-                # Kimi-K3.1's fp32 index k_norm runs in one launch on gfx950
+            if (
+                _is_gfx95_supported and getattr(config, "index_k_norm_fp32", False)
+            ) or (_use_aiter_gfx942 and self.use_aiter_fused_fp8_writer):
+                # One launch for Kimi-K3.1's fp32 index k_norm on gfx950, and on
+                # gfx942 for the K-only store beside the fused writer.
                 k_norm_cls = dsa_indexer_hip.Fp32LayerNormHip
             self.k_norm = k_norm_cls(
                 self.head_dim,
@@ -521,12 +528,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 device=get_device().device,
             )
         )
-        if self.use_aiter_fused_fp8_writer and not (
-            hasattr(self.rotary_emb, "cos_cache")
-            and hasattr(self.rotary_emb, "sin_cache")
-        ):
+        if self.use_aiter_fused_fp8_writer and not self._has_writer_rope_tables():
             self.use_aiter_fused_fp8_writer = False
-            self.k_norm = LayerNorm(self.head_dim, dtype=torch.bfloat16)
+            self.k_norm = LayerNorm(
+                self.head_dim,
+                dtype=(
+                    torch.float32
+                    if getattr(config, "index_k_norm_fp32", False)
+                    else torch.bfloat16
+                ),
+                **k_norm_eps_kwargs,
+            )
         if self.use_aiter_fused_fp8_writer:
             self._fused_fp8_rope_cache_key = None
             self._fused_fp8_cos_cache = None
@@ -1052,8 +1064,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 kw = torch.mm(x, self._wk_gate_weight.t())
         return kw.split([self.head_dim, self.n_heads], dim=-1)
 
-    def _aiter_fused_fp8_active(self, forward_batch: ForwardBatch) -> bool:
-        if not self.use_aiter_fused_fp8_writer:
+    def _has_writer_rope_tables(self) -> bool:
+        # Combined tables are measured on gfx942 only.
+        return has_aiter_rope_tables(self.rotary_emb, allow_combined=_use_aiter_gfx942)
+
+    def _aiter_fused_fp8_active(
+        self, forward_batch: ForwardBatch, positions: torch.Tensor
+    ) -> bool:
+        # The kernel indexes the RoPE tables with 1-D positions only.
+        if not self.use_aiter_fused_fp8_writer or positions.ndim != 1:
+            return False
+        # A model can replace the rope after __init__, and the writer stores every
+        # token, not this rank's shard.
+        if not self._has_writer_rope_tables() or dsa_shards_index_k():
             return False
         if is_cp_active(forward_batch) or forward_batch.attn_cp_metadata is not None:
             return False
@@ -1063,6 +1086,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _aiter_fused_fp8_rope_caches(
         self, device: torch.device, dtype: torch.dtype
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not hasattr(self.rotary_emb, "cos_cache"):
+            return split_cos_sin_cache(self.rotary_emb, device=device, dtype=dtype)
         key = (str(device), dtype)
         if self._fused_fp8_rope_cache_key != key:
             self._fused_fp8_cos_cache, self._fused_fp8_sin_cache = (
@@ -1086,8 +1111,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        query, _ = self.wq_b(q_lora)
-        query = query.view(-1, self.n_heads, self.head_dim)
+        query = self._project_q(q_lora, num_tokens=num_tokens).view(
+            -1, self.n_heads, self.head_dim
+        )
         if self.use_dsa_indexer_fusion:
             key, weights_raw = self._fused_k_weights(x)
         else:
@@ -1096,7 +1122,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
-            query = query[:num_tokens]
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
             positions = positions[:num_tokens]
@@ -3365,7 +3390,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
 
         if (
-            self._aiter_fused_fp8_active(forward_batch)
+            self._aiter_fused_fp8_active(forward_batch, positions)
             and not in_piecewise_or_breakable_cuda_graph
             and not weights_proj_lora
         ):

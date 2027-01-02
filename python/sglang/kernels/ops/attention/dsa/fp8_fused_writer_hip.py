@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -23,10 +23,9 @@ def fused_fp8_writer_geometry_supported(
 
 
 def aiter_fused_fp8_writer_available() -> bool:
-    from sglang.srt.utils import is_gfx95_supported
+    from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
-    # gfx950-only kernel. gfx942 may still import the Python symbol.
-    if not is_gfx95_supported():
+    if not (is_gfx95_supported() or is_gfx942_supported()):
         return False
     try:
         from aiter.ops.cache import indexer_qk_rope_quant_and_cache  # noqa: F401
@@ -54,6 +53,43 @@ def prepare_aiter_rope_caches(
         return prepared.to(device=device, dtype=dtype).contiguous()
 
     return _prepare(cos_cache), _prepare(sin_cache)
+
+
+def has_aiter_rope_tables(rope: Any, *, allow_combined: bool) -> bool:
+    """Whether the writer can read this rope: split tables, or a combined one."""
+    if hasattr(rope, "cos_cache") and hasattr(rope, "sin_cache"):
+        return True
+    return allow_combined and isinstance(
+        getattr(rope, "cos_sin_cache", None), torch.Tensor
+    )
+
+
+def split_cos_sin_cache(
+    rope: Any, *, device: torch.device, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """cos and sin tables of a rope with a combined cos_sin_cache.
+
+    Indexer layers share their rope modules, so the split copy lives on the rope,
+    in the slot DeepseekScalingRotaryEmbedding refreshes when LeRoPE rewrites the table.
+    """
+    source = rope.cos_sin_cache
+    cached = getattr(rope, "_aiter_cos_sin", None)
+    if (
+        cached is None
+        or cached[0] is not source
+        or cached[1].dtype != dtype
+        or cached[1].device != device
+    ):
+        rows, width = source.shape
+        cos, sin = (
+            half.to(device=device, dtype=dtype)
+            .reshape(rows, 1, 1, width // 2)
+            .contiguous()
+            for half in source.chunk(2, dim=-1)
+        )
+        cached = rope._aiter_cos_sin = (source, cos, sin)
+    _, cos, sin = cached
+    return cos.flatten(1), sin.flatten(1)
 
 
 def aiter_fused_fp8_qk_write(
