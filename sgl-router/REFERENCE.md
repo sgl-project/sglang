@@ -1035,7 +1035,7 @@ change for a launch that passed no `--chat-routing`:
 
 - `--policy` defaults to `power_of_two` instead of `round_robin`.
 - Flags only the previous path supports fail at startup, and the error names
-  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
+  the fix: `--policy round_robin`, `random`, `fused_score`,
   `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
   `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
   `--stable-pair`; the `global-*` session affinity modes; the pressure-guard
@@ -1045,3 +1045,7 @@ change for a launch that passed no `--chat-routing`:
 
 `--chat-routing legacy` restores the previous path with all of the above, and
 logs a warning at startup. A later release removes it.
+
+Both paths accept `--policy load_based`. For plain and prefill workers, the
+default path estimates time to first token (TTFT). The legacy path prefers
+the least-loaded worker.
