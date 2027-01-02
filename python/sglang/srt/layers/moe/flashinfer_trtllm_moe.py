@@ -1,7 +1,9 @@
+from functools import lru_cache
 from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -397,3 +399,85 @@ def trtllm_fp8_per_tensor_scale_routed_moe_out_wrapper(
 
         kwargs["activation_type"] = ActivationType(activation_type)
     trtllm_fp8_per_tensor_scale_routed_moe(**kwargs)
+
+
+@lru_cache(maxsize=1)
+def has_trtllm_gen_routing() -> bool:
+    try:
+        from flashinfer.fused_moe.trtllm_gen_routing import (
+            _max_num_ctas_in_batch_dim,
+            get_trtllm_gen_routing_module,
+        )
+    except ImportError:
+        return False
+    return callable(_max_num_ctas_in_batch_dim) and callable(
+        get_trtllm_gen_routing_module
+    )
+
+
+def trtllm_gen_routing_and_mask_packed_padded(
+    routing_logits: torch.Tensor,
+    routing_bias: Optional[torch.Tensor],
+    num_token_non_padded: torch.Tensor,
+    *,
+    top_k: int,
+    n_group: int,
+    topk_group: Optional[int],
+    local_expert_offset: int,
+    local_num_experts: int,
+    routed_scaling_factor: float,
+    routing_method_type: int,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Run FlashInfer's native TRT-LLM routing kernel and mask padded rows to -1.
+
+    Returns packed ``[num_tokens, top_k]`` int32 ``(expert_id << 16) | weight_bf16``
+    matching ``trtllm_fp8_block_scale_routed_moe`` with zero host sync.
+    """
+    from flashinfer.fused_moe.trtllm_gen_routing import (
+        _max_num_ctas_in_batch_dim,
+        get_trtllm_gen_routing_module,
+    )
+
+    tile_tokens_dim = 8
+
+    device = routing_logits.device
+    num_tokens, num_experts = routing_logits.shape
+    max_ctas = _max_num_ctas_in_batch_dim(
+        num_tokens, top_k, num_experts, tile_tokens_dim
+    )
+    max_padded = max_ctas * tile_tokens_dim
+    histogram_size = max(2 * num_experts, 2 * 256)
+
+    def _empty_i32(*shape: int) -> torch.Tensor:
+        return torch.empty(shape, dtype=torch.int32, device=device)
+
+    topk_packed = _empty_i32(num_tokens, top_k)
+    topk_weights = torch.empty((num_tokens, top_k), dtype=torch.bfloat16, device=device)
+    get_trtllm_gen_routing_module().trtllm_gen_routing(
+        routing_logits,
+        routing_bias,
+        topk_packed,
+        topk_weights,
+        _empty_i32(histogram_size),
+        _empty_i32(1),
+        _empty_i32(num_tokens, top_k),
+        _empty_i32(max_padded),
+        _empty_i32(max_ctas),
+        _empty_i32(max_ctas),
+        _empty_i32(1),
+        top_k,
+        0,
+        n_group,
+        0 if topk_group is None else topk_group,
+        local_expert_offset,
+        local_num_experts,
+        float(routed_scaling_factor),
+        tile_tokens_dim,
+        int(routing_method_type),
+        True,  # norm_topk_prob
+        enable_pdl,
+    )
+
+    _fill_padded_rows(topk_packed, num_token_non_padded, -1)
+    return topk_packed
