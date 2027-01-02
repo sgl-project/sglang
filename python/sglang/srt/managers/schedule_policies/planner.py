@@ -221,8 +221,9 @@ class SchedulePlanner:
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
-        # Passes each waiting request has spent in the unprioritized long-queue LPM head.
-        self._long_lpm_head_passes: dict[int, int] = {}
+        # Passes on which each request in the unprioritized long-queue LPM head may
+        # have been passed over, by rid.
+        self._long_lpm_head_passes: dict[str, int] = {}
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
@@ -330,21 +331,25 @@ class SchedulePlanner:
         temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
-        head_order = {id(r): idx for idx, r in enumerate(head)}
+        head_order = {r.rid: idx for idx, r in enumerate(head)}
         self.ranker.sort(head, temporary_deprioritized)
         if not self._lpm_with_priority and tail:
             # Cap how many passes a request in the head window can be passed over.
-            next_passes = {
-                id(r): self._long_lpm_head_passes.get(id(r), 0) + 1 for r in head
-            }
+            # A pass counts only if a head request left since the previous one:
+            # nobody is passed over while the batch is full, and counting those
+            # passes would turn the whole head back into arrival order.
+            passes = self._long_lpm_head_passes
+            waiting_rids = {r.rid for r in waiting_queue}
+            step = int(any(rid not in waiting_rids for rid in passes))
+            next_passes = {r.rid: passes.get(r.rid, 0) + step for r in head}
             self._long_lpm_head_passes = next_passes
             starved = [
-                r for r in head if next_passes[id(r)] > WAITING_QUEUE_PREFIX_MATCH_MAX
+                r for r in head if next_passes[r.rid] >= WAITING_QUEUE_PREFIX_MATCH_MAX
             ]
             if starved:
-                starved.sort(key=lambda r: head_order[id(r)])
-                starved_ids = {id(r) for r in starved}
-                head = starved + [r for r in head if id(r) not in starved_ids]
+                starved.sort(key=lambda r: head_order[r.rid])
+                starved_rids = {r.rid for r in starved}
+                head = starved + [r for r in head if r.rid not in starved_rids]
         else:
             self._long_lpm_head_passes.clear()
         return head + tail

@@ -708,6 +708,26 @@ class TestLpmWithPriority(_ServerArgsTestCase):
             queue.append(self.make_req("late_high", priority=10, arrived=1_000.0))
             self.assertEqual(self.sort(planner, queue)[0], "late_high")
 
+    def test_blocked_passes_do_not_turn_long_lpm_into_fcfs(self):
+        """On a long queue without priorities, passes that admit nobody must not
+        age requests into arrival order; one passed over by admissions still leads."""
+        limit = planner_mod.WAITING_QUEUE_PREFIX_MATCH_MAX
+        planner = _make_planner("lpm", bounded_lpm_enabled=False)
+        queue = [self.make_req("miss", priority=0)] + [
+            self.make_req(f"hit{i}", priority=0, cached=100, arrived=float(i + 1))
+            for i in range(3 * limit)
+        ]
+        for _ in range(2 * limit):
+            order = self.sort(planner, queue)
+        self.assertEqual(order[0], "hit0")
+
+        for admitted in range(2 * limit):
+            leader = self.sort(planner, queue)[0]
+            if leader == "miss":
+                break
+            queue = [r for r in queue if r.rid != leader]
+        self.assertEqual((leader, admitted), ("miss", limit))
+
     def test_decode_server_keeps_prealloc_prefix(self):
         """A PD decode server sorts by priority only; matching would overwrite
         the prefix_len and last_node set at prealloc or retraction."""
