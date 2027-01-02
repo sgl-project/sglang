@@ -762,6 +762,32 @@ def _reject_unsupported_sink_fp8_kv(
 def _learnable_sink_dsa_backends(
     view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
 ) -> dict:
+    if (
+        model_arch == "HYV4FlashForConditionalGeneration"
+        and capability in ((12, 0), (12, 1))
+        and get_platform().is_cuda
+        and "triton_sparse_mla" in (view.dsa_prefill_backend, view.dsa_decode_backend)
+    ):
+        if view.dsa_triton_union:
+            raise ValueError(
+                "Hy4-Flash sparse MLA does not support --dsa-triton-union."
+            )
+        if view.speculative_algorithm is not None:
+            raise ValueError(
+                "Hy4-Flash triton_sparse_mla does not support speculative decoding."
+            )
+        if view.dcp_size > 1 or view.enable_prefill_cp:
+            raise ValueError(
+                "Hy4-Flash triton_sparse_mla does not support context parallelism."
+            )
+        return _pin_dsa_backends(
+            view,
+            "triton_sparse_mla",
+            lambda option, value: (
+                f"Hy4-Flash requires {option} 'triton_sparse_mla' when opted in, got {value!r}."
+            ),
+        )
+
     fp8_kv = kv_cache_dtype == "fp8_e4m3"
     if fp8_kv:
         _reject_unsupported_sink_fp8_kv(
