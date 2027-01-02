@@ -69,6 +69,16 @@ sgl_per_token_group_quant_int8 = sgl_per_token_group_quant_8bit
 
 
 def shuffle_rows(input_tensor, dst2src_map, output_tensor_shape):
+    num_rows = input_tensor.shape[0]
+    # Reject before launch: out-of-range dst2src_map entries previously made
+    # the kernel silently write zero rows (indices outside the input produce
+    # no error and yield garbage output).
+    if ((dst2src_map < 0) | (dst2src_map >= num_rows)).any().item():
+        raise ValueError(
+            f"dst2src_map must be within [0, {num_rows}) for input_tensor with "
+            f"{num_rows} rows, got min={dst2src_map.min().item()}, "
+            f"max={dst2src_map.max().item()}"
+        )
     output_tensor = torch.empty(
         output_tensor_shape,
         device=input_tensor.device,
