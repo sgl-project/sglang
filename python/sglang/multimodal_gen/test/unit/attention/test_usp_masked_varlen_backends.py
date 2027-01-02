@@ -37,6 +37,9 @@ requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",
 )
+requires_xpu = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()), reason="XPU required"
+)
 
 
 def _ref_masked_sdpa(q, k, v, mask, scale):
@@ -267,6 +270,47 @@ def test_single_rank_bs2_ragged_routes_to_forward_varlen_and_caches_host_bounds(
     assert torch.all(out[1, 3:txt_bucket] == 0)
 
 
+@requires_xpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("bs", [1, 2])
+def test_xpu_fa_masked_varlen_matches_sdpa_with_the_real_kernel(bs, dtype):
+    from sglang.multimodal_gen.runtime.layers.attention.backends.xpu_backend import (
+        XPUAttentionImpl,
+    )
+
+    torch.manual_seed(3)
+    device = torch.device("xpu")
+    H, D, txt_bucket, img_len = 4, 128, 16, 64
+    attn, _ = _make_usp(AttentionBackendEnum.FA, head_dim=D)
+    attn.attn_impl = XPUAttentionImpl(
+        num_heads=H, head_size=D, causal=False, softmax_scale=attn.softmax_scale
+    )
+    shape = (bs, txt_bucket + img_len, H, D)
+    q = torch.randn(shape, device=device, dtype=dtype)
+    k = torch.randn(shape, device=device, dtype=dtype)
+    v = torch.randn(shape, device=device, dtype=dtype)
+    mask = torch.zeros(bs, txt_bucket + img_len, dtype=torch.bool, device=device)
+    mask[0, :11] = True
+    if bs == 2:
+        mask[1, :4] = True
+    mask[:, txt_bucket:] = True
+    meta = build_varlen_mask_meta(mask)
+
+    with (
+        patch(
+            f"{_LAYER}.get_forward_context",
+            return_value=SimpleNamespace(attn_metadata=None),
+        ),
+        patch(f"{_LAYER}.get_sequence_parallel_world_size", return_value=1),
+        patch(f"{_LAYER}.flash_attn_varlen_func", side_effect=AssertionError),
+    ):
+        out = attn.forward(q, k, v, attn_mask=mask, attn_mask_meta=meta)
+
+    ref = _ref_masked_sdpa(q, k, v, mask, attn.softmax_scale)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    assert torch.all(out[~mask] == 0)
+
+
 def test_build_varlen_mask_meta_from_ranges_populates_host_bounds():
     meta = build_varlen_mask_meta_from_ranges(
         [[(0, 3), (7, 12)], [(0, 5), (7, 12)]],
@@ -447,6 +491,8 @@ def test_kv_gather_masked_routes_to_asymmetric_varlen_on_dynamic_cudnn():
             False,
         ),
         (AttentionBackendEnum.DYNAMIC_CUDNN_SDPA, "cpu", torch.bfloat16, None, False),
+        (AttentionBackendEnum.DYNAMIC_CUDNN_SDPA, "xpu", torch.bfloat16, None, False),
+        (AttentionBackendEnum.FA, "xpu", torch.bfloat16, None, True),
         (AttentionBackendEnum.DYNAMIC_CUDNN_SDPA, "cuda", torch.float32, None, False),
         (AttentionBackendEnum.SPARGE_ATTN, "cuda", torch.bfloat16, None, False),
     ],
