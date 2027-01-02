@@ -1067,19 +1067,17 @@ impl ChatResponder {
 
     /// `_handle_non_streaming_request` over a `/generate` response.
     pub fn unary(self, mut ret: Vec<GenerateResponse>) -> Option<Reply> {
-        for item in &mut ret {
+        let mut choices = Vec::with_capacity(ret.len());
+        for (index, item) in ret.iter_mut().enumerate() {
             if let Some(meta) = &mut item.meta_info {
                 self.report_prompt_tokens(meta);
             }
-        }
-        let mut choices = Vec::with_capacity(ret.len());
-        for (index, item) in ret.iter().enumerate() {
+            let (reasoning, text, calls) = self.parse_output(item);
             let default_meta = GenerateMetaInfo::default();
             let meta = item.meta_info.as_ref().unwrap_or(&default_meta);
             let logprobs = self.logprobs.then(|| {
                 json!({"content": self.token_logprobs(meta.output_token_logprobs.as_ref().map_or(&[], |p| &p.entries), &meta.output_top_logprobs)})
             });
-            let (reasoning, text, calls) = self.parse_output(item);
             let (mut finish_type, mut matched_stop) = finish_fields(meta.finish_reason.as_ref());
             let mut tool_calls = Value::Null;
             if !calls.is_empty() {
@@ -1122,12 +1120,12 @@ impl ChatResponder {
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
     /// text parsers' calls as `_process_tool_calls` parses them.
-    fn parse_output(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+    fn parse_output(&self, item: &mut GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
         if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
             return deepseek.unary(item);
         }
         let (reasoning_config, tools) = self.parsing.text_parsers();
-        let mut text = item.text.clone();
+        let mut text = std::mem::take(&mut item.text);
         let mut reasoning = String::new();
         if let Some(config) = reasoning_config {
             (reasoning, text) = ThinkDetector::new(config.think, &config.options).parse(&text);
