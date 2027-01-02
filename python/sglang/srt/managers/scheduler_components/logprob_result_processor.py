@@ -452,12 +452,13 @@ class SchedulerLogprobResultProcessor:
         output: LogitsProcessorOutput,
     ):
         """Attach logprobs to the return values."""
+        has_zero_output_budget = req.sampling_params.max_new_tokens == 0
         self.append_output_token_logprobs(
             req,
             next_token_ids[i],
             (
                 output.next_token_logprobs[i]
-                if output.next_token_logprobs is not None
+                if not has_zero_output_budget and output.next_token_logprobs is not None
                 else None
             ),
             row=i,

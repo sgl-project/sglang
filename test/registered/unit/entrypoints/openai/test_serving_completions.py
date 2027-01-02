@@ -587,6 +587,77 @@ class ServingCompletionTestCase(unittest.TestCase):
             },
         )
 
+    def test_echo_zero_output_clips_scoring_top_logprobs(self):
+        in_tok = [(None, 11, "a"), (-0.1, 12, "b"), (-0.2, 13, "c"), (-0.3, 14, "d")]
+        in_top = [None, [(-0.1, 12, "b")], [(-0.2, 13, "c")], [(-0.3, 14, "d")]]
+        item = {
+            "text": "",
+            "index": 0,
+            "meta_info": {
+                "id": "cmpl-zero-budget",
+                "prompt_tokens": 4,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "weight_version": "default",
+                "finish_reason": {"type": "length", "length": 0},
+                "input_token_logprobs": in_tok,
+                "input_top_logprobs": in_top,
+                "output_token_logprobs": [],
+                "output_token_logprobs_length": 0,
+                "output_top_logprobs": [[(-0.4, 99, "z")]],
+            },
+        }
+        self.sc.tokenizer_manager.tokenizer = None
+        req = CompletionRequest(model="x", prompt="abcd", echo=True, logprobs=1)
+        lp = (
+            self.sc._build_completion_response(req, [item], 1234567890)
+            .choices[0]
+            .logprobs
+        )
+        self.assertEqual(
+            (
+                len(lp.tokens),
+                len(lp.token_logprobs),
+                len(lp.top_logprobs),
+                len(lp.text_offset),
+            ),
+            (4, 4, 4, 4),
+        )
+
+        async def _mock_stream(*args, **kwargs):
+            yield item
+
+        self.sc.tokenizer_manager.generate_request = _mock_stream
+        stream_req = req.model_copy(update={"stream": True})
+        adapted, _ = self.sc._convert_to_internal_request(stream_req)
+        for incremental in (True, False):
+            with self.subTest(incremental=incremental):
+                with get_context().override_server_args(
+                    incremental_streaming_output=incremental
+                ):
+                    chunks = self._collect_stream(adapted, stream_req)
+                lp_chunk = next(
+                    data["choices"][0]["logprobs"]
+                    for c in chunks
+                    if c.startswith("data: ") and c.strip() != "data: [DONE]"
+                    if (data := json.loads(c[len("data: ") :]))["choices"][0][
+                        "logprobs"
+                    ]
+                    is not None
+                )
+                self.assertEqual(
+                    tuple(
+                        len(lp_chunk[k])
+                        for k in (
+                            "tokens",
+                            "token_logprobs",
+                            "top_logprobs",
+                            "text_offset",
+                        )
+                    ),
+                    (4, 4, 4, 4),
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
