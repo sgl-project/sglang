@@ -294,10 +294,11 @@ class TestDSABackendDPPadding(CustomTestCase):
         extend_len=4,
         kernel_heads=None,
         prefill_batch=None,
+        seq_lens=None,
     ):
         """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
-        writes into out= when given, as the kernel does. Returns the result and the out= it
-        got."""
+        writes each row's seq_lens into out= when given, as the kernel does. Returns the
+        result and the out= it got."""
         real_rows = bs * extend_len
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.full((bs,), 12, dtype=torch.int32),
@@ -329,10 +330,12 @@ class TestDSABackendDPPadding(CustomTestCase):
             query = kwargs["query"]
             out = captured["out"]
             if out is None:
-                out = torch.empty(
+                out = torch.zeros(
                     (query.shape[0], 1, query.shape[2], 2), dtype=torch.bfloat16
                 )
-            out.fill_(1)
+            # CUDA caps gridDim.z, and a failed launch only prints to stderr.
+            if query.shape[0] <= 65535:
+                out.copy_(kwargs["seq_lens"].view(-1, 1, 1, 1))
             return out
 
         flashinfer = ModuleType("flashinfer")
@@ -378,7 +381,11 @@ class TestDSABackendDPPadding(CustomTestCase):
                 layer=layer,
                 forward_batch=prefill_batch
                 or SimpleNamespace(forward_mode=mode, _attn_output=attn_output),
-                seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
+                seq_lens=(
+                    torch.ones(real_rows, dtype=torch.int32)
+                    if seq_lens is None
+                    else seq_lens
+                ),
                 save_kv_cache=False,
                 topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
                 is_prefill=is_prefill,
@@ -425,6 +432,20 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertTrue(torch.all(buf == 1))
         # The eager attention step skips its copy when the result starts at the buffer.
         self.assertEqual(run.output.data_ptr(), buf.data_ptr())
+
+    def test_trtllm_prefill_above_the_launch_limit_attends_every_row(self):
+        """One launch over 65535 rows silently leaves the whole attention output unwritten."""
+        rows = 65537
+        seq_lens = torch.arange(rows, dtype=torch.int32) % 12 + 1
+        for buf in (None, torch.zeros((rows, 2 * 2), dtype=torch.bfloat16)):
+            with self.subTest(in_place=buf is not None):
+                run = self._trtllm_attn_out(buf, extend_len=rows, seq_lens=seq_lens)
+                self.assertEqual(run.output.shape[0], rows)
+                self.assertTrue(
+                    torch.all(run.output.flatten(1) == seq_lens.unsqueeze(1))
+                )
+                if buf is not None:
+                    self.assertEqual(run.output.data_ptr(), buf.data_ptr())
 
     def test_trtllm_attention_output_falls_back_to_a_copy(self):
         """Outside its conditions the kernel allocates (no out=) and leaves the buffer alone. Each buffer
