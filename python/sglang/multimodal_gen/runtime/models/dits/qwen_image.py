@@ -993,7 +993,10 @@ class QwenImageCrossAttention(nn.Module):
         from sglang.multimodal_gen.runtime.managers.forward_context import (
             request_allows_lossless,
         )
+        from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 
+        if get_bool_env_var("SGLANG_ENABLE_DETERMINISTIC_INFERENCE"):
+            return False
         if not request_allows_lossless():
             return False
         norms = (self.norm_q, self.norm_k, self.norm_added_q, self.norm_added_k)
@@ -1263,13 +1266,7 @@ class QwenImageCrossAttention(nn.Module):
             # Its prefix tensors must go through the ordinary normalization.
             and attn_mask is None
             and encoder_hidden_states_mask is None
-            and (
-                not current_platform.is_npu()
-                or (
-                    not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE
-                    and self._npu_epilogue_norms_compatible()
-                )
-            )
+            and (not current_platform.is_npu() or self._npu_epilogue_norms_compatible())
         ):
             joint_qkv = try_fused_qwen_qkv_epilogue(
                 img_query,

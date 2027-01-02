@@ -95,6 +95,21 @@ def test_cpu_rejection_and_registry_capabilities():
     assert not triton_spec.is_available(PlatformInfo("cuda", 9, 0))
 
 
+def test_qwen_image_deterministic_env_guard_uses_common_helper():
+    import pathlib
+
+    qwen_path = (
+        pathlib.Path(__file__).resolve().parents[3]
+        / "runtime"
+        / "models"
+        / "dits"
+        / "qwen_image.py"
+    )
+    src = qwen_path.read_text()
+    assert "envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE" not in src
+    assert 'get_bool_env_var("SGLANG_ENABLE_DETERMINISTIC_INFERENCE")' in src
+
+
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
