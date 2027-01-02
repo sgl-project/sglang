@@ -73,6 +73,7 @@ from sglang.srt.layers.logprob_processor import (
     gather_token_id_logprobs,
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
+    input_log_softmax,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -2502,7 +2503,7 @@ class LogitsProcessor(nn.Module):
                 if processor.enable_fast_input_logprobs:
                     normalizer = compute_row_log_normalizer(logits)
                 else:
-                    logits = torch.nn.functional.log_softmax(logits, dim=-1)
+                    logits = input_log_softmax(logits)
                     normalizer = None
 
                 # A chunk boundary can split a request or skip empty ones.

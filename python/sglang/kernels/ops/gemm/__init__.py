@@ -720,6 +720,7 @@ for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
 
+register_op("gemm.int_exact_gemm", KernelBackend.TRITON, spec.HIP_ONLY)
 
 # DeepSeek-V4 gfx950 attention projections, bound per layer at load by
 # srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py; each returns None (the

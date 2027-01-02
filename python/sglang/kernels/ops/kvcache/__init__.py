@@ -94,3 +94,10 @@ register_op(
     spec.CUDA_ONLY,
     module="peer_page_gather",
 )
+
+register_op(
+    "kvcache.int_exact_store_kv",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="int_exact_store",
+)
