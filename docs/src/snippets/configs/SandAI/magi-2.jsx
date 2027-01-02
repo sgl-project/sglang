@@ -18,7 +18,8 @@ export const config = (() => {
 
   const extraFlagsOf = (gpus) => {
     if (gpus === 8)
-      return ["--pipeline-config-path {{PIPELINE_CONFIG}}", "--performance-mode speed", "--enable-torch-compile false"];
+    if (gpus === 8)
+      return ["--pipeline-config-path {{PIPELINE_CONFIG}}", "--performance-mode speed"];
     if (gpus === 2)
       return [
         "--performance-mode memory",
@@ -46,7 +47,11 @@ export const config = (() => {
 
   const plan = (s) => {
     const gpus = Number(s.gpus_per_node);
-    const flags = ["--model-path " + MODEL, "--num-gpus " + gpus, "--ulysses-degree " + gpus, ...extraFlagsOf(gpus)];
+    const flags = [
+      "--model-path " + MODEL,
+      ...(gpus > 1 ? ["--num-gpus " + gpus, "--ulysses-degree " + gpus] : []),
+      ...extraFlagsOf(gpus),
+    ];
     const topology = { tp_size: 1, ulysses_degree: gpus, ring_degree: 1 };
     const summary = "Ulysses " + gpus + " / EP " + epSizeOf(gpus);
     // Both DiTs stay resident through the 1080p decode, which needs one ~9 GiB block.

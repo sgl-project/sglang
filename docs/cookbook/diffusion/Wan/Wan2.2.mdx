@@ -116,6 +116,21 @@ The command builder also exposes single- and multi-GPU recipes for **RTX PRO 600
 
 Discrete NVIDIA and AMD layerwise-offload commands in the builder also include `--layerwise-background-copy` so any overflow layers that stay in pageable host memory overlap compute on a background copy stream (a no-op when all streamed layers fit in pinned host memory; omitted on DGX Spark unified memory, Ascend NPUs, and Xeon CPUs).
 
+### 3.4 Fixed-tile BF16 projections on one RTX 5090
+
+On a single RTX 5090 (SM120) with cuBLASLt 13.1.1, a single-GPU BF16 T2V A14B
+server automatically enables a pinned cuBLASLt algorithm for three DiT
+projections at 832×480 and 1280×720 (81 frames) when serving `quality: "exact"`
+requests (default Wan requests use `quality: "lossless"`). The first call for
+each shape compares the result with Torch bit for bit and falls back to Torch
+if the kernel is unavailable or the check fails. Other GPUs, multi-GPU runs,
+LoRA/quantized services, and other cuBLASLt versions stay on the Torch path.
+
+On one RTX 5090 with layerwise DiT offload and a 33 GiB service memory limit,
+a 40-step `quality: "exact"` request took 725.47 → 665.90 seconds at 832×480
+and 2,593.8 → 2,459.6 seconds at 1280×720. The MP4 files and all decoded RGB
+frames matched the Torch path byte for byte.
+
 ## 4. Model Invocation
 
 ### 4.1 Basic Usage

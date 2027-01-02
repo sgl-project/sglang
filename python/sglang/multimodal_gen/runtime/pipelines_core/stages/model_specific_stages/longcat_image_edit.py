@@ -22,6 +22,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+    hidden_states_only_encoder_kwargs,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -69,6 +72,7 @@ class LongCatImageEditTextEncodingStage(PipelineStage):
     ):
         super().__init__()
         self.text_encoder = text_encoder
+        self._logits_kwargs = hidden_states_only_encoder_kwargs(text_encoder)
         self.tokenizer = tokenizer
         self.text_processor = text_processor
         self.text_encoder_dtype = text_encoder_dtype
@@ -160,6 +164,7 @@ class LongCatImageEditTextEncodingStage(PipelineStage):
                 image_grid_thw=image_grid_thw,
                 output_hidden_states=True,
                 use_cache=False,
+                **self._logits_kwargs,
             )
 
         hidden_states = outputs.hidden_states[-1]

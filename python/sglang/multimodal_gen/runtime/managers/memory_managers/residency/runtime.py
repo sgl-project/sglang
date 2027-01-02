@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 import msgspec
 
@@ -152,6 +152,36 @@ def _full_device_weight_bytes_by_component(
     return full_weights
 
 
+def _untracked_gap_bytes(
+    estimated_peak: int | None, phase_peaks: Mapping[str, int]
+) -> int:
+    if phase_peaks and estimated_peak is not None:
+        return max(0, estimated_peak - max(phase_peaks.values()))
+    return 0
+
+
+def _phase_change_delta_bytes(
+    change: ResidencyTarget,
+    *,
+    active: Collection[str],
+    used: Collection[str],
+    prefetched: Collection[str],
+    full_weight_transitions: Collection[str],
+    current_mode: str,
+    full_device_weight_bytes: int,
+) -> int:
+    return candidate_phase_device_delta_bytes(
+        change,
+        present_components=active,
+        measured_components=active,
+        used_components=used,
+        prefetched_components=prefetched,
+        full_weight_transition_components=full_weight_transitions,
+        current_mode=current_mode,
+        full_device_weight_bytes=full_device_weight_bytes,
+    )
+
+
 def _rebase_runtime_report(
     report: RankResidencyReport,
     *,
@@ -165,24 +195,19 @@ def _rebase_runtime_report(
         active.update(calibrated_residents)
     full_weights = _full_device_weight_bytes_by_component(report)
     estimated_peak = report.estimated_peak_bytes
-    untracked_gap = (
-        max(0, estimated_peak - max(phase_peaks.values()))
-        if phase_peaks and estimated_peak is not None
-        else 0
-    )
+    untracked_gap = _untracked_gap_bytes(estimated_peak, phase_peaks)
 
     for runtime_round in applied_rounds:
         for change in runtime_round.plan.changes:
             name = change.component_name
             if phase_peaks:
                 for phase, (active, used, prefetched, fwt) in phase_sets.items():
-                    delta = candidate_phase_device_delta_bytes(
+                    delta = _phase_change_delta_bytes(
                         change,
-                        present_components=active,
-                        measured_components=active,
-                        used_components=used,
-                        prefetched_components=prefetched,
-                        full_weight_transition_components=fwt,
+                        active=active,
+                        used=used,
+                        prefetched=prefetched,
+                        full_weight_transitions=fwt,
                         current_mode=change.residency_mode,
                         full_device_weight_bytes=full_weights.get(name, 0),
                     )
@@ -226,20 +251,16 @@ def prepare_runtime_report(
 ) -> RankResidencyReport:
     """Adapt a warmup-derived report for runtime demotion planning.
 
-    Rebases startup phase peaks through prior runtime rounds, drops startup
-    peak caps, enforces the live physical budget, and raises the constrained
-    phase(s) once to cover ``measured_need_bytes`` and ``required_savings_bytes``.
+    Rebases startup phase peaks through prior runtime rounds, enforces the live
+    physical budget, and raises the constrained phase(s) once to cover
+    ``measured_need_bytes`` and ``required_savings_bytes``.
     """
     estimated_peak, phase_peaks, active_by_phase = _rebase_runtime_report(
         report,
         calibrated_residents=calibrated_residents,
         applied_rounds=applied_rounds,
     )
-    untracked_gap = (
-        max(0, estimated_peak - max(phase_peaks.values()))
-        if phase_peaks and estimated_peak is not None
-        else 0
-    )
+    untracked_gap = _untracked_gap_bytes(estimated_peak, phase_peaks)
     target_phases = _target_phases(phase_peaks, constrained_phases)
     max_target_peak = (
         max(phase_peaks[phase] for phase in target_phases)
@@ -276,8 +297,6 @@ def prepare_runtime_report(
         estimated_peak_bytes_by_phase=phase_peaks,
         active_components_by_phase=active_by_phase,
         enforce_measured_budget=True,
-        peak_allocation_limit_bytes=None,
-        phase_allocation_limit_bytes={},
     )
 
 
@@ -316,13 +335,12 @@ def plan_peak_vram_savings_bytes(
         else:
             active, used, prefetched, fwt = _phase_components(report, phase)
             delta = sum(
-                candidate_phase_device_delta_bytes(
+                _phase_change_delta_bytes(
                     change,
-                    present_components=active,
-                    measured_components=active,
-                    used_components=used,
-                    prefetched_components=prefetched,
-                    full_weight_transition_components=fwt,
+                    active=active,
+                    used=used,
+                    prefetched=prefetched,
+                    full_weight_transitions=fwt,
                     current_mode=current_modes.get(
                         change.component_name, change.residency_mode
                     ),
@@ -342,7 +360,12 @@ class RuntimeResidencyGovernor:
     before trusting warmed shapes, with 5% budget headroom.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_oom_demotion: Callable[[], None] | None = None,
+    ) -> None:
+        self._on_oom_demotion = on_oom_demotion
         self.records: list[WarmupMemoryRecord] = []
         self.calibrated_budget_bytes = 0
         self.calibrated_residents: frozenset[str] = frozenset()
@@ -509,10 +532,16 @@ class RuntimeResidencyGovernor:
         self._failed_demotion = None
 
     def record_round(
-        self, plan: AutoResidencyPlan, applied: list[AppliedResidencyChange]
+        self,
+        plan: AutoResidencyPlan,
+        applied: list[AppliedResidencyChange],
+        *,
+        from_oom: bool = False,
     ) -> None:
         self.rounds.append(RuntimeRound(plan=plan, applied=applied))
         self._placement_changed()
+        if from_oom and self._on_oom_demotion is not None:
+            self._on_oom_demotion()
 
     def pop_round(self) -> RuntimeRound:
         self._placement_changed()

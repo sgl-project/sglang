@@ -135,7 +135,7 @@ class LayerwiseOffloadableModuleMixin:
         host = parameter.detach().to("cpu", copy=True)
         if not self._should_pin_parked_weights():
             return host
-        if host.is_pinned:
+        if host.is_pinned():
             return host
         try:
             return host.pin_memory()
@@ -196,7 +196,7 @@ class LayerwiseOffloadableModuleMixin:
                     continue
                 # Pinned host copies DMA directly. Pageable copies still stage
                 # through the driver's bounce buffer and stay synchronous.
-                if host_tensor.is_pinned:
+                if host_tensor.is_pinned():
                     parameter.data = host_tensor.to(device, non_blocking=True)
                     issued_async = True
                 else:
@@ -540,13 +540,6 @@ class LayerwiseOffloadableModuleMixin:
             tuple(policy for _, policy in previous),
         )
 
-    def restore_layerwise_residency_layout(
-        self,
-        resident_layers: Sequence[int],
-        residency_policies: Sequence[str],
-    ) -> None:
-        self.set_layerwise_residency_layout(resident_layers, residency_policies)
-
     def layerwise_pinned_layers(self) -> tuple[tuple[int, ...], ...]:
         return tuple(
             manager.pinned_layer_indices()
@@ -602,11 +595,6 @@ class LayerwiseOffloadableModuleMixin:
                 self._apply_layerwise_pinned_layers(tuple(map(set, previous)))
                 raise
             return previous
-
-    def restore_layerwise_pinned_layers(
-        self, pinned_layers: Sequence[Sequence[int]]
-    ) -> None:
-        self.set_layerwise_pinned_layers(pinned_layers)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True

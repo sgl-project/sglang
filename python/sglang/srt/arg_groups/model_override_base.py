@@ -10,9 +10,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
-from sglang.srt.utils.device import is_mps
+from sglang.srt.utils.device import is_gfx1250_supported, is_mps
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +271,45 @@ def ep_offset_joiner_of(cfg: Any) -> bool:
     """Joiner taking a specific global rank: scale, or recover into a retired slot."""
     return cfg.ep_join_mode == "scale" or (
         cfg.ep_join_mode == "recover" and cfg.ep_join_rank_offset > 0
+    )
+
+
+def local_worker_gpu_ids(cfg: Any) -> list[int]:
+    """Sorted local GPU IDs the launcher places a worker on (empty under Ray)."""
+    if cfg.use_ray:
+        return []
+    from sglang.srt.runtime_context import attn_dp_enabled_of
+    from sglang.srt.utils.device import (
+        local_worker_gpu_id,
+        local_worker_rank_ranges,
+    )
+
+    pp_rank_range, tp_rank_range, pp_per_node, tp_per_node = local_worker_rank_ranges(
+        nnodes=cfg.nnodes,
+        node_rank=cfg.node_rank,
+        pp_size=cfg.pp_size,
+        tp_size=cfg.tp_size,
+    )
+    if ep_offset_joiner_of(cfg):
+        # Offset joiners enumerate their full local TP span.
+        tp_rank_range, tp_per_node = range(cfg.tp_size), cfg.tp_size
+    num_dp_groups = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
+    dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
+    return sorted(
+        {
+            local_worker_gpu_id(
+                cfg.base_gpu_id,
+                cfg.gpu_id_step,
+                tp_per_node,
+                tp_rank,
+                pp_rank,
+                pp_per_node,
+                dp_gpu_offset=dp_rank * dp_stride,
+            )
+            for dp_rank in range(num_dp_groups)
+            for pp_rank in pp_rank_range
+            for tp_rank in tp_rank_range
+        }
     )
 
 
@@ -761,6 +801,19 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     return True
 
 
+def _gfx1250_keeps_aiter_mha(model_config: Any) -> bool:
+    """Whether a non-MLA model stays on aiter on gfx1250, although aiter builds
+    paged_attention_ragged and the CK batch prefill for GFX9 only. Drop once it has both."""
+    return (
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.get()
+        # No other backend reads this KV layout.
+        or envs.SGLANG_AITER_KV_CACHE_LAYOUT.get().lower() == "vectorized_5d"
+        # A sliding-window KV pool runs on unified_attention;
+        # _hybrid_swa_memory_backend_disable drops the pool of layer_types-only models.
+        or (model_config.is_hybrid_swa and not model_config.is_layer_types_hybrid_swa)
+    )
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -813,6 +866,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         ):
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
+            if is_gfx1250_supported() and not _gfx1250_keeps_aiter_mha(model_config):
+                return "triton"
             return "aiter"
         elif (
             get_platform().is_xpu
