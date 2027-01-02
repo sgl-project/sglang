@@ -228,7 +228,9 @@ def check_mega_moe_shapes(
     # same 128 only. Non-gated ReLU2 requires intermediate % 256.
     # Keep the existing restrictions on the other MMA paths.
     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
-    if relu2:
+    # The SM90 FP8 symmetric buffer in sgl-deep-gemm 0.3.0 requires
+    # 256-wide intermediate groups even for gated experts.
+    if relu2 or (_device_sm == 90 and mma_type == "fp8xfp8"):
         align = 256
     else:
         align = (

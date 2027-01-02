@@ -110,7 +110,11 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
     assert w13.dtype == torch.float8_e4m3fn
     assert w2.dtype == torch.float8_e4m3fn
 
+    # FP8 post-load dispatch can bypass build_mega_moe_experts_weights.
+    from sglang.srt.layers.moe.mega_moe import check_mega_moe_shapes
+
     num_groups, n1, k1 = w13.shape
+    check_mega_moe_shapes(k1, w2.shape[2], "fp8xfp8")
     _, n2, k2 = w2.shape
     scale_group_mn, scale_group_k = 128, 128
 
