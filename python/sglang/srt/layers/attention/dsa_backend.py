@@ -251,6 +251,26 @@ def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) 
     return static_width
 
 
+def _set_layer_split_read_set(
+    pool, forward_batch: ForwardBatch, page_table: torch.Tensor, kv_lens: torch.Tensor
+) -> None:
+    """Hand a layer-split pool the pool rows this forward reads, so its owner
+    broadcasts move those rows instead of each layer's whole buffer."""
+    pool = getattr(pool, "full_kv_pool", pool)
+    if (
+        not getattr(pool, "layer_shard_enabled", False)
+        # TBO children share the pool: the parent's read set covers both.
+        or forward_batch.tbo_parent_token_range is not None
+        # A capture records whole-layer broadcasts.
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    in_range = (
+        torch.arange(page_table.shape[1], device=page_table.device) < kv_lens[:, None]
+    )
+    pool.set_read_set(torch.unique(page_table[in_range]))
+
+
 def _to_2d_context_lens(seqlens_32: torch.Tensor) -> torch.Tensor:
     # Always normalize to (N_total, 1) layout, to avoid deadlock at deep_gemm.fp8_paged_mqa_logits
     if seqlens_32.dim() == 2:
@@ -2071,6 +2091,9 @@ class DeepseekSparseAttnBackend(
             self.req_to_token_pool.req_to_token,
             forward_batch.req_pool_indices,
             max_seqlen_k,
+        )
+        _set_layer_split_read_set(
+            self.token_to_kv_pool, forward_batch, page_table, cache_seqlens_int32
         )
         reads_translated = (
             self.runner_ids is not None and self.runner_ids.reads_are_translated
