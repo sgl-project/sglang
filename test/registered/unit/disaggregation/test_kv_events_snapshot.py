@@ -256,6 +256,26 @@ class TestKVCacheShadow(CustomTestCase):
             [([1], None)],
         )
 
+    def test_storage_tier_stores_are_left_out(self):
+        # storage_backup_events announces a finished backup, but nothing
+        # publishes its removal yet: held here, those blocks would only add up.
+        page = dict(
+            parent_block_hash=None,
+            token_ids=list(range(16)),
+            block_size=16,
+            lora_id=None,
+        )
+        events = [BlockStored(block_hashes=[1], medium=CPU, **page)]
+        for medium in (StorageMedium.DISK, StorageMedium.EXTERNAL.value):
+            events.append(BlockStored(block_hashes=[1], medium=medium, **page))
+            events.append(BlockStored(block_hashes=[2], medium=medium, **page))
+        shadow = self._fold([KVEventBatch(ts=0.0, events=events)])
+        self.assertEqual(len(shadow), 1)
+        self.assertEqual(
+            [(e.block_hashes, e.medium) for e in self._export(shadow)],
+            [([1], CPU)],
+        )
+
     def test_a_split_keeps_track_of_a_later_copy(self):
         # The middle of a run goes while its tail also lives in a newer run.
         def store(hashes, parent):

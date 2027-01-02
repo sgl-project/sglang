@@ -24,7 +24,7 @@ use crate::unified_tree_core::KvCacheEvent;
 use crate::unified_tree_core::{
     BufferBackupSnapshot, BufferBackupState, CacheActions, CacheInitParams, CacheTransferPhase,
     DecLockRefParams, EvictLayer, InsertStepResult, PoolHitPolicy, PoolName, PoolTransfer,
-    UnifiedTreeCore,
+    StorageMedium, UnifiedTreeCore,
 };
 pub use crate::unified_tree_core::{
     CacheAction, EvictionStepResult, InsertParams, InsertResult, MatchPrefixParams, MatchResult,
@@ -2322,6 +2322,32 @@ macro_rules! __tree_core_methods {
                 py.detach(|| self.core().record_all_cleared_event());
             }
 
+            /// Queue a store event on `medium` ("DISK" or "EXTERNAL") for a node
+            /// whose backup reached storage whole; false when the node no
+            /// longer spans the backup.
+            fn record_storage_backup_event(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                backed_tokens: usize,
+                medium: &str,
+            ) -> PyResult<bool> {
+                let medium = match medium {
+                    "DISK" => StorageMedium::Disk,
+                    "EXTERNAL" => StorageMedium::External,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "a storage backup is announced on DISK or EXTERNAL, not {other}"
+                        )));
+                    }
+                };
+                py.detach(|| {
+                    self.core()
+                        .record_storage_backup_event(node_id, backed_tokens, medium)
+                })
+                .map_err(node_access_error)
+            }
+
             fn storage_event_metadata(
                 &self,
                 py: Python<'_>,
@@ -3714,6 +3740,22 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| {
                     self.inner.record_all_cleared_event(py);
                     Ok(())
+                })
+            }
+
+            /// Queue a store event on `medium` ("DISK" or "EXTERNAL") for a node
+            /// whose backup reached storage whole; false when the node no
+            /// longer spans the backup.
+            fn record_storage_backup_event(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                backed_tokens: usize,
+                medium: &str,
+            ) -> PyResult<bool> {
+                catch_native_panic(|| {
+                    self.inner
+                        .record_storage_backup_event(py, node_id, backed_tokens, medium)
                 })
             }
 
