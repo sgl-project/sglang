@@ -9,9 +9,11 @@ def _validate_conv_state_indices(
     pad_slot_id: int,
     name: str,
 ) -> None:
-    # pad_slot_id is the only accepted out-of-range value; reading the ids on
-    # the host synchronizes once per public call, outside the device loop.
+    # pad_slot_id is the only accepted out-of-range value; the host read below
+    # synchronizes, so capture relies on the kernel guard instead.
     if indices is None or conv_states is None:
+        return
+    if indices.is_cuda and torch.cuda.is_current_stream_capturing():
         return
     num_states = conv_states.shape[0]
     values = indices.detach().to(device="cpu", dtype=torch.int64)
