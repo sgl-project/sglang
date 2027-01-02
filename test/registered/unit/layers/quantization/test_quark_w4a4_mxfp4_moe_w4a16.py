@@ -9,6 +9,7 @@ moe.w4a16_experts_gfx942; everything else must stay.
 """
 
 import importlib
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +23,10 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
+)
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _export_static_state,
+    _import_static_state,
 )
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -253,7 +258,8 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
-    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
+    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4,
+    # Mistral-Large-4 at TP8.
     COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
 
     @classmethod
@@ -350,16 +356,48 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
     def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
         # The kernel reads w13 in place, as the loader leaves it: gate rows first;
         # a loader that reorders the rows must fail here, in both forms of gate/up.
-        scheme, layer = self._covered()
-        for num_tokens in (1, 33):  # every slot one pair; slots of up to 16 pairs
+        plain = dict(gemm1_alpha=None, gemm1_clamp_limit=None)  # Mistral-Large-4
+        alpha_only = dict(gemm1_clamp_limit=None)  # plain too: alpha alone is ignored
+        # num_tokens: every slot one pair; slots of up to 16 pairs
+        for config, num_tokens in itertools.product(({}, plain, alpha_only), (1, 33)):
+            scheme, layer = self._covered(**config)
             batch = self._batch(num_tokens)
-            with self.subTest(num_tokens=num_tokens):
+            with self.subTest(config=config, num_tokens=num_tokens):
                 with self._kernel_calls() as kernel:
                     from_kernel = _run(scheme, layer, **batch)
                     self.assertEqual(kernel.call_count, 1)
                 self.assert_matches_triton_kernels(
                     scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
                 )
+
+    def test_the_kernel_gives_the_same_bits_after_the_weights_were_released(self):
+        # Released weights come back at their old addresses with other bytes. The caller
+        # loads the weights again; everything else the kernel reads must be a buffer.
+        for config in ({}, dict(gemm1_alpha=None, gemm1_clamp_limit=None)):
+            with self.subTest(config=config):
+                scheme, layer = self._covered(**config)
+                batch = self._batch(8)
+                want = _run(scheme, layer, **batch)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = _run(scheme, layer, **batch)
+
+                static_state = _export_static_state(layer)
+                experts = scheme._w4a16_experts
+                weights = [owner.clone() for owner in experts.owners]
+                for tensor in (*experts.owners, experts.act_table):
+                    tensor.zero_()
+                for owner, saved in zip(experts.owners, weights):
+                    owner.copy_(saved)
+                _import_static_state(layer, static_state)
+
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(replayed, want))
+                self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                # A layer prepared afterwards shares the table.
+                later = self._covered(**config)
+                self.assertTrue(torch.equal(_run(*later, **batch), want))
 
     def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
         # No router does this; the two paths must still agree on what it means.
@@ -389,10 +427,9 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         self.assertIsNone(scheme._w4a16_experts)
 
     def test_what_the_kernel_is_not_for_stays_on_triton_kernels(self):
-        # The kernel is SwiGLU-OAI with a clamp, takes top_k columns alone,
-        # and is not batch invariant: its sums follow the batch's routing.
+        # The kernel has no clamped SiLU, takes top_k columns alone, and is not
+        # batch invariant: its sums follow the batch's routing.
         for name, config, deterministic in (
-            ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
             (
                 "clamp without alpha",
                 dict(gemm1_alpha=None, gemm1_clamp_limit=None, swiglu_limit=7.0),
