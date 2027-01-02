@@ -6,7 +6,13 @@ It is based on https://github.com/pytorch-labs/gpt-fast/blob/32971d3129541c5bfb4
 import torch
 from torch.nn import functional as F
 
-from sglang.srt.layers.activation import GeluAndMul, ReLU2, SiluAndMul, SituAndMul
+from sglang.srt.layers.activation import (
+    GeluAndMul,
+    ReLU2,
+    SiluAndMul,
+    SituAndMul,
+    situ_and_mul_native,
+)
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
     swiglu_gpt_oss_sigmoid_alpha,
@@ -16,6 +22,12 @@ from sglang.srt.layers.moe.token_dispatcher import (
     StandardDispatchOutput,
 )
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+
+def _clamp_swiglu_inputs(
+    gate: torch.Tensor, up: torch.Tensor, limit: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return gate.clamp(max=limit), up.clamp(min=-limit, max=limit)
 
 
 def fused_moe_forward_native(
@@ -40,24 +52,26 @@ def fused_moe_forward_native(
     else:
         w1_weights, w3_weights = torch.chunk(w13_weights, 2, dim=2)
         x1 = torch.einsum("ti,taoi -> tao", x, w1_weights)
+        x3 = torch.einsum("ti, taoi -> tao", x, w3_weights)
         if moe_runner_config.activation == "silu":
-            x1 = F.silu(x1)
+            if moe_runner_config.swiglu_limit is not None:
+                x1, x3 = _clamp_swiglu_inputs(x1, x3, moe_runner_config.swiglu_limit)
+            expert_acts = F.silu(x1) * x3
         elif moe_runner_config.activation == "gelu":
-            x1 = F.gelu(x1)
+            expert_acts = F.gelu(x1) * x3
         elif moe_runner_config.activation == "gelu_tanh":
-            x1 = F.gelu(x1, approximate="tanh")
+            expert_acts = F.gelu(x1, approximate="tanh") * x3
         elif moe_runner_config.activation == "situ":
             beta = (
                 moe_runner_config.gemm1_alpha
                 if moe_runner_config.gemm1_alpha is not None
                 else 4.0
             )
-            x1 = beta * torch.tanh(x1.float() / beta) * torch.sigmoid(x1.float())
-            x1 = x1.to(x.dtype)
+            expert_acts = situ_and_mul_native(
+                x1, x3, beta, moe_runner_config.gemm1_clamp_limit
+            )
         else:
             raise ValueError(f"Unsupported activation: {moe_runner_config.activation=}")
-        x3 = torch.einsum("ti, taoi -> tao", x, w3_weights)
-        expert_acts = x1 * x3
     expert_outs = torch.einsum("tao, taio -> tai", expert_acts, w2_weights)
     expert_outs = torch.einsum(
         "tai,ta -> ti", expert_outs, topk_weights.to(expert_outs.dtype)
@@ -88,7 +102,9 @@ def moe_forward_native(
     sorted_tokens = x[idxs // topk_ids.shape[1]]
     tokens_per_expert = tokens_per_expert.cpu().numpy()
 
+    swiglu_limit = None
     if moe_runner_config.activation == "silu":
+        swiglu_limit = moe_runner_config.swiglu_limit
         act = SiluAndMul()
     elif moe_runner_config.activation in ("gelu", "gelu_tanh"):
         act = GeluAndMul()
@@ -145,6 +161,10 @@ def moe_forward_native(
                 moe_runner_config.gemm1_alpha,
                 moe_runner_config.gemm1_clamp_limit,
             )
+        elif swiglu_limit is not None:
+            gate, up = gate_up.chunk(2, dim=-1)
+            gate, up = _clamp_swiglu_inputs(gate, up, swiglu_limit)
+            gate_up = F.silu(gate) * up
         else:
             gate_up = act(gate_up)
 

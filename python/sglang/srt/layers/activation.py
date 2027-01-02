@@ -198,6 +198,17 @@ class SiluAndMul(BaseFusedOp):
         return self.forward_native(x)
 
 
+def situ_and_mul_native(
+    gate: torch.Tensor, up: torch.Tensor, beta: float, linear_beta: float | None
+) -> torch.Tensor:
+    dtype = gate.dtype
+    gate, up = gate.float(), up.float()
+    gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    if linear_beta is not None:
+        up = linear_beta * torch.tanh(up / linear_beta)
+    return (gate * up).to(dtype)
+
+
 class SituAndMul(BaseFusedOp):
     """SituGLU activation used by Kimi K3.
 
@@ -213,12 +224,7 @@ class SituAndMul(BaseFusedOp):
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2
-        gate = x[..., :d].float()
-        up = x[..., d:].float()
-        gate = self.beta * torch.tanh(gate / self.beta) * torch.sigmoid(gate)
-        if self.linear_beta is not None:
-            up = self.linear_beta * torch.tanh(up / self.linear_beta)
-        return (gate * up).to(x.dtype)
+        return situ_and_mul_native(x[..., :d], x[..., d:], self.beta, self.linear_beta)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.activation import situ_and_mul
