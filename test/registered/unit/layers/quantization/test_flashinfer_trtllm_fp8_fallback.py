@@ -144,5 +144,173 @@ class TestFlashinferPrequantizedInput(CustomTestCase):
             self._invoke("cutlass", 512, torch.zeros((M, 3), dtype=torch.float32))
 
 
+class TestFlashinferGroupwiseFallback(CustomTestCase):
+    """FlashInfer groupwise FP8 kernels hardcode (1, 128, 128) scale
+    granularity and 128-aligned N/K. Shapes, block sizes, or dtypes outside
+    the active backend's contract must fall back to Triton."""
+
+    def _run_case(
+        self,
+        *,
+        backend: str,
+        m: int,
+        n: int,
+        k: int,
+        block_size: list[int],
+        dtype: torch.dtype = torch.bfloat16,
+        prequantized: bool = False,
+        column_major_input_scale: bool = False,
+    ):
+        bn, bk = block_size
+        out_dtype = torch.bfloat16 if prequantized else dtype
+        if prequantized:
+            x = torch.zeros((m, k), dtype=torch.float8_e4m3fn)
+            scales = torch.arange(m * (k // bk), dtype=torch.float32).view(m, k // bk)
+            input_scale = (
+                scales.t().contiguous().t() if column_major_input_scale else scales
+            )
+        else:
+            x = torch.zeros((m, k), dtype=dtype)
+            input_scale = None
+        weight = torch.zeros((n, k), dtype=torch.float8_e4m3fn)
+        weight_scale = torch.ones(
+            ((n + bn - 1) // bn, (k + bk - 1) // bk), dtype=torch.float32
+        )
+
+        triton_spy = MagicMock(return_value=torch.zeros((m, n), dtype=out_dtype))
+        gemm_spy = MagicMock(return_value=torch.zeros((m, n), dtype=out_dtype))
+
+        def fake_row_padded_quant(inp, group_size, row_alignment=4):
+            rows = inp.shape[0]
+            q = torch.zeros((rows, inp.shape[1]), dtype=torch.float8_e4m3fn)
+            s = torch.ones((rows, inp.shape[1] // group_size), dtype=torch.float32)
+            return q, s
+
+        def fake_quant(inp, group_size, column_major_scales=False):
+            rows = inp.shape[0]
+            q = torch.zeros((rows, inp.shape[1]), dtype=torch.float8_e4m3fn)
+            s = torch.ones((rows, inp.shape[1] // group_size), dtype=torch.float32)
+            return q, s.t().contiguous().t() if column_major_scales else s
+
+        with (
+            patch.object(
+                fp8_utils,
+                "_get_flashinfer_groupwise_backend",
+                return_value=backend,
+                create=True,
+            ),
+            patch.object(fp8_utils, "gemm_fp8_nt_groupwise", gemm_spy, create=True),
+            patch.object(fp8_utils, "triton_w8a8_block_fp8_linear", triton_spy),
+            patch.object(
+                fp8_utils, "sglang_per_token_group_quant_fp8", side_effect=fake_quant
+            ),
+            patch.object(
+                fp8_utils,
+                "sglang_per_token_group_quant_fp8_row_padded",
+                side_effect=fake_row_padded_quant,
+            ),
+        ):
+            out = fp8_utils.flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
+                x, weight, block_size, weight_scale, input_scale=input_scale
+            )
+        return out, triton_spy, gemm_spy, input_scale
+
+    def test_unaligned_n_falls_back_to_triton(self):
+        # DeepSeek-V3/R1 kv_a_proj_with_mqa uses N=576 (576 % 128 == 64).
+        for backend in ("cutlass", "trtllm"):
+            for prequantized in (False, True):
+                with self.subTest(backend=backend, prequantized=prequantized):
+                    out, triton_spy, gemm_spy, input_scale = self._run_case(
+                        backend=backend,
+                        m=M,
+                        n=576,
+                        k=512,
+                        block_size=[128, 128],
+                        prequantized=prequantized,
+                        column_major_input_scale=prequantized,
+                    )
+                    self.assertEqual(out.shape, (M, 576))
+                    gemm_spy.assert_not_called()
+                    triton_spy.assert_called_once()
+                    if prequantized:
+                        passed_scale = triton_spy.call_args.args[4]
+                        self.assertTrue(passed_scale.is_contiguous())
+                        self.assertTrue(torch.equal(passed_scale, input_scale))
+
+    def test_non_128_block_size_falls_back_to_triton(self):
+        for backend in ("cutlass", "trtllm"):
+            for n, k, block_size in (
+                (256, 512, [64, 128]),
+                (256, 192, [64, 64]),
+            ):
+                with self.subTest(backend=backend, k=k, block_size=block_size):
+                    out, triton_spy, gemm_spy, _ = self._run_case(
+                        backend=backend,
+                        m=M,
+                        n=n,
+                        k=k,
+                        block_size=block_size,
+                    )
+                    self.assertEqual(out.shape, (M, n))
+                    gemm_spy.assert_not_called()
+                    triton_spy.assert_called_once()
+
+    def test_output_dtype_routing_per_backend(self):
+        # CUTLASS accepts bf16 and fp16, but fp32 must fall back to Triton.
+        out, triton_spy, gemm_spy, _ = self._run_case(
+            backend="cutlass",
+            m=M,
+            n=N,
+            k=512,
+            block_size=[128, 128],
+            dtype=torch.float32,
+        )
+        self.assertEqual(out.dtype, torch.float32)
+        gemm_spy.assert_not_called()
+        triton_spy.assert_called_once()
+
+        out, triton_spy, gemm_spy, _ = self._run_case(
+            backend="cutlass",
+            m=M,
+            n=N,
+            k=512,
+            block_size=[128, 128],
+            dtype=torch.float16,
+        )
+        self.assertEqual(out.dtype, torch.float16)
+        triton_spy.assert_not_called()
+        gemm_spy.assert_called_once()
+        self.assertEqual(gemm_spy.call_args.kwargs["backend"], "cutlass")
+        self.assertEqual(gemm_spy.call_args.kwargs["out_dtype"], torch.float16)
+
+        # TRT-LLM remains bf16-only (fp16 falls back to Triton).
+        out, triton_spy, gemm_spy, _ = self._run_case(
+            backend="trtllm",
+            m=M,
+            n=N,
+            k=512,
+            block_size=[128, 128],
+            dtype=torch.float16,
+        )
+        self.assertEqual(out.dtype, torch.float16)
+        gemm_spy.assert_not_called()
+        triton_spy.assert_called_once()
+
+    def test_empty_batch_returns_empty_without_launching_gemm(self):
+        for backend in ("cutlass", "trtllm"):
+            with self.subTest(backend=backend):
+                out, triton_spy, gemm_spy, _ = self._run_case(
+                    backend=backend,
+                    m=0,
+                    n=N,
+                    k=512,
+                    block_size=[128, 128],
+                )
+                self.assertEqual(out.shape, (0, N))
+                self.assertEqual(out.dtype, torch.bfloat16)
+                gemm_spy.assert_not_called()
+                triton_spy.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=3)

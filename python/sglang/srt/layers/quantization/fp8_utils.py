@@ -1752,21 +1752,37 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     # (m, k // block_k) scales, row- or column-major, and gives bf16 like the
     # other backends that accept one.
     out_dtype = torch.bfloat16 if input_scale is not None else input_2d.dtype
+    output_shape = [*input.shape[:-1], weight.shape[0]]
+    num_tokens = input_2d.shape[0]
+    if num_tokens == 0:
+        return torch.empty(output_shape, dtype=out_dtype, device=input.device)
+
+    supported_block_and_shape = (
+        list(block_size) == [128, 128]
+        and weight.shape[0] % 128 == 0
+        and weight.shape[1] % 128 == 0
+    )
     if (
         backend == "trtllm"
+        and supported_block_and_shape
         and out_dtype == torch.bfloat16
-        and weight.shape[0] % block_size[0] == 0
         and _trtllm_block_fp8_prefers_cutlass(
-            input_2d.shape[0], weight.shape[0], input_2d.shape[1]
+            num_tokens, weight.shape[0], input_2d.shape[1]
         )
     ):
         # Decided per call, so each CUDA graph batch size gets its own kernel.
         backend = "cutlass"
-    # Fall back to triton for non-supported formats.
-    # TODO: Check if flashinfer supports other output dtypes besides bf16.
-    if backend == "trtllm" and (
+    # FlashInfer groupwise FP8 kernels hardcode (1, 128, 128) scale granularity
+    # and require 128-aligned N/K; TRT-LLM also requires K % 256 == 0 and bf16,
+    # while CUTLASS supports bf16 and fp16. Fall back to Triton otherwise.
+    trtllm_unsupported = backend == "trtllm" and (
         input_2d.shape[1] % 256 != 0 or out_dtype != torch.bfloat16
-    ):
+    )
+    cutlass_unsupported = backend == "cutlass" and out_dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    )
+    if not supported_block_and_shape or trtllm_unsupported or cutlass_unsupported:
         return triton_w8a8_block_fp8_linear(
             input,
             weight,
@@ -1777,8 +1793,6 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
             bias,
         )
 
-    output_shape = [*input.shape[:-1], weight.shape[0]]
-    num_tokens = input_2d.shape[0]
     # FlashInfer runs CUTLASS M <= 32 on a small-batch kernel that takes any M;
     # the SM100 kernel above it rejects M % 4 != 0 (e.g. M = 1025).
     row_alignment = 4 if num_tokens > 32 else 1
