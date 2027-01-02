@@ -1,5 +1,6 @@
 import json
 import logging
+import weakref
 from typing import Any, Literal
 
 import torch
@@ -25,7 +26,32 @@ _BYTE_DECODER: dict[str, int] = {}
 
 # Tokenizer-level cache: once verified, we know whether *all* tokens from a
 # given tokenizer can safely use the byte decoder. Avoids per-token checks.
-_BYTE_LEVEL_VERDICTS: dict[int, bool] = {}
+# Store a weakref alongside each verdict so entries are evicted on GC and
+# never return a stale verdict when a new tokenizer reuses the same id().
+_BYTE_LEVEL_VERDICTS: dict[int, tuple[weakref.ReferenceType, bool]] = {}
+
+
+def _get_cached_byte_level_verdict(tokenizer) -> bool | None:
+    entry = _BYTE_LEVEL_VERDICTS.get(id(tokenizer))
+    if entry is not None and entry[0]() is tokenizer:
+        return entry[1]
+    return None
+
+
+def _cache_byte_level_verdict(tokenizer, verdict: bool) -> bool:
+    tid = id(tokenizer)
+
+    def _evict(dead_ref, _tid=tid, _cache=_BYTE_LEVEL_VERDICTS):
+        current = _cache.get(_tid)
+        if current is not None and current[0] is dead_ref:
+            _cache.pop(_tid, None)
+
+    try:
+        ref = weakref.ref(tokenizer, _evict)
+    except TypeError:
+        return verdict
+    _BYTE_LEVEL_VERDICTS[tid] = (ref, verdict)
+    return verdict
 
 
 def _build_byte_decoder() -> dict[str, int]:
@@ -66,14 +92,13 @@ def _is_byte_level_tokenizer(tokenizer) -> bool:
     tokenizer then answers with its declared decoder; other tokenizers are
     probed on a few sampled vocabulary pieces.
     """
-    tid = id(tokenizer)
-    if tid in _BYTE_LEVEL_VERDICTS:
-        return _BYTE_LEVEL_VERDICTS[tid]
+    cached = _get_cached_byte_level_verdict(tokenizer)
+    if cached is not None:
+        return cached
 
     is_bl = getattr(tokenizer, "is_byte_level", None)
     if isinstance(is_bl, bool):
-        _BYTE_LEVEL_VERDICTS[tid] = is_bl
-        return is_bl
+        return _cache_byte_level_verdict(tokenizer, is_bl)
 
     if isinstance(tokenizer, PreTrainedTokenizerFast):
         # fastokens backs the tokenizer with a shim whose decoder carries no type
@@ -83,8 +108,7 @@ def _is_byte_level_tokenizer(tokenizer) -> bool:
             # Custom decoders may not support serialization; display fallback is safe.
             decoder = None
         is_bl = _is_byte_level_decoder(decoder)
-        _BYTE_LEVEL_VERDICTS[tid] = is_bl
-        return is_bl
+        return _cache_byte_level_verdict(tokenizer, is_bl)
 
     # Slow path: probe with a known é token.
     global _BYTE_DECODER
@@ -103,11 +127,9 @@ def _is_byte_level_tokenizer(tokenizer) -> bool:
             # If any char in the piece is NOT in the byte decoder table,
             # this tokenizer does NOT use byte-level encoding.
             if any(ch not in _BYTE_DECODER for ch in piece):
-                _BYTE_LEVEL_VERDICTS[tid] = False
-                return False
+                return _cache_byte_level_verdict(tokenizer, False)
         # All sampled tokens are byte-decodable → likely byte-level BPE.
-        _BYTE_LEVEL_VERDICTS[tid] = True
-        return True
+        return _cache_byte_level_verdict(tokenizer, True)
     except Exception:
         return False
 
