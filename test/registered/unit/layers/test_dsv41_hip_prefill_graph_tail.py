@@ -456,6 +456,15 @@ class TestHipDecoderTailGraphs(CustomTestCase):
                     "get_parallel",
                     return_value=SimpleNamespace(attn_dp_size=dp_size),
                 ),
+                patch.object(
+                    replay_tail,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        deterministic=SimpleNamespace(
+                            enable_deterministic_inference=False
+                        )
+                    ),
+                ),
             ):
                 tail = replay_tail.DecoderReplayTail.maybe_create(model)
                 self.assertEqual(tail is not None, created)
