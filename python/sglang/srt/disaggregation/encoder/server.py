@@ -952,11 +952,17 @@ class MMEncoder:
             hf_cfg, "audio_config", None
         )
         if audio_cfg is not None:
-            for attr in ("output_dim", "d_model"):
-                val = getattr(audio_cfg, attr, None)
-                if val and int(val) > 0:
-                    dims[Modality.AUDIO] = int(val)
-                    break
+            output_dim = getattr(audio_cfg, "output_dim", None)
+            d_model = getattr(audio_cfg, "d_model", None)
+            if output_dim and int(output_dim) > 0:
+                dims[Modality.AUDIO] = int(output_dim)
+            elif getattr(self.model, "multi_modal_projector", None) is not None:
+                # The projector maps the audio tower output to the language
+                # model, so the encoder returns hidden_size-wide embeddings
+                # (Qwen2-Audio: d_model 1280, projected to 4096).
+                pass
+            elif d_model and int(d_model) > 0:
+                dims[Modality.AUDIO] = int(d_model)
 
         logger.info(f"Global cache embedding dims: {dims}")
         return dims
