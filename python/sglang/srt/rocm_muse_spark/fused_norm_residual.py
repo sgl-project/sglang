@@ -21,6 +21,10 @@ import triton.language as tl
 from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import fused_op_tuning
 from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp
+from sglang.srt.rocm_muse_spark.ffn_boundary import (
+    hip_ffn_boundary,
+    hip_ffn_boundary_supported,
+)
 from sglang.srt.rocm_muse_spark.layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNormWithInputScale,
@@ -377,6 +381,36 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
                 )
                 return output, new_stream, None
 
+        residual_gate_channel_wise = (
+            self._use_residual_gate
+            and self._residual_add.gate.numel() == self._hidden_size
+        )
+        if hip_ffn_boundary_supported(
+            stream,
+            branch,
+            post_norm_is_input_scale=self._post_norm_is_input_scale,
+            post_norm_has_weight=self._post_norm.has_weight,
+            use_residual_gate=self._use_residual_gate,
+            residual_gate_channel_wise=residual_gate_channel_wise,
+            pre_norm_has_weight=self._pre_norm.has_weight,
+            branch_dtype=branch_dtype,
+            router_dtype=router_dtype,
+            pre_norm_dtype=pre_norm_dtype,
+            fp8_out=fp8_out,
+        ):
+            return hip_ffn_boundary(
+                stream,
+                branch,
+                self._cc_post_weight,
+                self._cc_pre_weight,
+                self._cc_alpha,
+                self._cc_beta,
+                self._post_norm.eps,
+                self._pre_norm.eps,
+                pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+                fp8_out=fp8_out,
+            )
+
         output = torch.empty(M, H, dtype=branch_dtype, device=branch.device)
         new_stream_out = torch.empty(M, H, dtype=torch.float32, device=branch.device)
         out_fp8 = (
@@ -397,11 +431,6 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         block_h = triton.next_power_of_2(H)
         # decode / mid / prefill regime for _fused_norm_residual_config.
         m_bucket = 0 if M <= 256 else (1 if M <= 2048 else 2)
-        residual_gate_channel_wise = (
-            self._use_residual_gate
-            and self._residual_add.gate.numel() == self._hidden_size
-        )
-
         num_warps, num_stages, extra = _fused_norm_residual_config(
             H, m_bucket, M, self._post_norm_is_input_scale
         )
