@@ -7,6 +7,10 @@ import torch
 from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.h20_sink_route import (
+    forward_h20_sink_small_heads,
+    use_h20_sink_route,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -358,6 +362,31 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
         else:
             num_tokens, num_heads, head_dim = q_all.shape
             q_dtype = q_all.dtype
+        # A stashed q (fused rope/KV/q-pad prep, SM100+) is already roped and
+        # padded for FlashMLA; the H20 route only takes calls without one.
+        if (
+            self._h20_sink_route
+            and stash is None
+            and use_h20_sink_route(
+                num_heads=num_heads,
+                head_dim=head_dim,
+                v_head_dim=v_head_dim,
+                q_dtype=q_dtype,
+                kv_dtype=kv_cache.dtype,
+                attn_sink=attn_sink,
+            )
+        ):
+            return forward_h20_sink_small_heads(
+                self,
+                q_all=q_all,
+                q_parts=q_parts,
+                kv_cache=kv_cache,
+                v_head_dim=v_head_dim,
+                page_table_1=page_table_1,
+                sm_scale=sm_scale,
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+            )
         use_small_heads = (
             allow_small_heads
             and self.sparse_prefill_small_heads
