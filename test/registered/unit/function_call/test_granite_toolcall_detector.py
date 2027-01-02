@@ -188,6 +188,80 @@ class TestGraniteToolCallDetector(CustomTestCase):
                     arguments = json.loads("".join(c.parameters for c in calls))
                     self.assertEqual(arguments, {"value": expected})
 
+    def test_streaming_preserves_markup_outside_tool_call(self):
+        """XML tags outside <tool_call> stay normal text and never emit tool calls."""
+        cases = [
+            "Example: <function=get_weather><parameter=city>Paris</parameter></function>",
+            "Close tag </function> in text",
+            "Stray <parameter=city>Paris</parameter> and </tool_call>",
+        ]
+        for text in cases:
+            for chunk_size in (1, 5, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    parser = FunctionCallParser(self.tools, "granite_toolcall_parser")
+                    normal = []
+                    calls = []
+                    for offset in range(0, len(text), chunk_size):
+                        chunk_text, chunk_calls = parser.parse_stream_chunk(
+                            text[offset : offset + chunk_size]
+                        )
+                        normal.append(chunk_text)
+                        calls.extend(chunk_calls)
+                    end_text, end_calls = parser.parse_stream_end()
+                    normal.append(end_text)
+                    calls.extend(end_calls)
+                    self.assertEqual("".join(normal), text)
+                    self.assertEqual(calls, [])
+
+    def test_streaming_flushes_trailing_partial_opener_on_finish(self):
+        """A trailing partial <tool_call> prefix in plain text must flush at EOF."""
+        for text in ("x <", "x <tool", "x <tool_call"):
+            for chunk_size in (1, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    parser = FunctionCallParser(self.tools, "granite_toolcall_parser")
+                    normal = []
+                    calls = []
+                    for offset in range(0, len(text), chunk_size):
+                        chunk_text, chunk_calls = parser.parse_stream_chunk(
+                            text[offset : offset + chunk_size]
+                        )
+                        normal.append(chunk_text)
+                        calls.extend(chunk_calls)
+                    end_text, end_calls = parser.parse_stream_end()
+                    normal.append(end_text)
+                    calls.extend(end_calls)
+                    self.assertEqual("".join(normal), text)
+                    self.assertEqual(calls, [])
+
+    def test_streaming_ignores_stray_tags_inside_tool_call_without_active_function(
+        self,
+    ):
+        """Duplicate </function> or stray <parameter=...> without an open function must not corrupt tool JSON."""
+        text = (
+            "<tool_call>\n"
+            "<parameter=stray>ignored</parameter>\n"
+            "<function=get_weather>\n"
+            "<parameter=city>Paris</parameter>\n"
+            "</function>\n"
+            "</function>\n"
+            "<parameter=extra>ignored</parameter>\n"
+            "</tool_call>"
+        )
+        for chunk_size in (1, 7, len(text)):
+            with self.subTest(chunk_size=chunk_size):
+                parser = FunctionCallParser(self.tools, "granite_toolcall_parser")
+                calls = []
+                for offset in range(0, len(text), chunk_size):
+                    calls.extend(
+                        parser.parse_stream_chunk(text[offset : offset + chunk_size])[1]
+                    )
+                calls.extend(parser.parse_stream_end()[1])
+                self.assertTrue(all(c.tool_index == 0 for c in calls))
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in calls)),
+                    {"city": "Paris"},
+                )
+
 
 if __name__ == "__main__":
     import unittest
