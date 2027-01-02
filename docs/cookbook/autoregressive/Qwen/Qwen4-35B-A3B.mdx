@@ -203,7 +203,7 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 On a 96 GB RTX PRO 6000 Blackwell, keep all NVFP4 experts and the FP8 PLE embedding table on the GPU (`--no-ple-offload-embedding`, `--mem-fraction-static 0.85`, `--chunked-prefill-size 8192`). All three NVFP4 strategies (**None**, **MTP**, and **DFlash2**) and **FP8 + DFlash2** use FlashInfer GDN (`--linear-attn-prefill-backend flashinfer`, `--linear-attn-decode-backend flashinfer`), `--qsa-indexer-dtype fp8_e4m3`, radix cache enabled, and full decode CUDA graphs; both DFlash2 cells enable `--speculative-use-block-verification`.
 
-On SM12x, SGLang auto-selects **Marlin** for ModelOpt NVFP4 routed experts (NVFP4 weights, BF16 activations), which delivers the highest single-request and DFlash2 decode throughput (320.3 tok/s at `temp=0.6` `c=1`, 1,167.8 tok/s at `c=8`, and 1,757.2 tok/s at `c=32` on ShareGPT with NVFP4 + DFlash2). For long-prompt TTFT (-9 to 10% at 8K input) or high-concurrency NEXTN (`c=32`), you can pass `--moe-runner-backend flashinfer_cutlass` to run W4A4 NVFP4 activations as well as weights.
+On SM12x, `--moe-runner-backend auto` runs ModelOpt NVFP4 routed experts on `flashinfer_cutlass` (W4A4). The RTX PRO 6000 recipes pass `--moe-runner-backend marlin` (NVFP4 weights, BF16 activations), which delivers the highest single-request and DFlash2 decode throughput (320.3 tok/s at `temp=0.6` `c=1`, 1,167.8 tok/s at `c=8`, and 1,757.2 tok/s at `c=32` on ShareGPT with NVFP4 + DFlash2). For long-prompt TTFT (-9 to 10% at 8K input) or high-concurrency NEXTN (`c=32`), use `--moe-runner-backend flashinfer_cutlass` instead.
 
 <a id="nvfp4-on-rtx-5090" />
 
@@ -213,6 +213,7 @@ RTX 5090 (32 GB) serves the **NVFP4** checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`
 
 - **None** and **DFlash2** (with `--speculative-use-block-verification`) run with `--mem-fraction-static 0.90`, `--max-total-tokens 32768`, and radix cache enabled (`~27.9–29.6 GiB` VRAM).
 - **MTP** with FlashInfer GDN + NEXTN `3/1/4` peaks at `~28.8 GiB` VRAM and sets `--mem-fraction-static 0.93 --disable-radix-cache --max-total-tokens 16384 --max-running-requests 4 --cuda-graph-max-bs-decode 4`.
+- All three strategies pass `--moe-runner-backend marlin`, which shortens each decode step by 3 to 8% compared with `auto` (`flashinfer_cutlass`) at the same peak VRAM.
 
 ### 2.7 NVFP4 throughput with 8K input and 1K output
 
