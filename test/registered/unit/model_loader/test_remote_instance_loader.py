@@ -165,6 +165,21 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "tp_rank=1"):
                 tp2(r, (cds[0], d_vlm))
 
+    def test_transfer_trigger_surfaces_seed_failure_message(self):
+        response = Mock()
+        response.raise_for_status.side_effect = requests.HTTPError(response=response)
+        response.json.return_value = {
+            "success": False,
+            "message": "Failed to send weights: simulated seed failure.",
+        }
+        with patch.object(u.requests, "post", return_value=response):
+            with self.assertRaisesRegex(
+                RuntimeError, "Failed to send weights: simulated seed failure."
+            ):
+                u.trigger_transferring_weights_request(
+                    "127.0.0.1", 30000, [29500], "client"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
