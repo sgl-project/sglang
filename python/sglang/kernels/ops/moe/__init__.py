@@ -18,6 +18,7 @@ _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 for _op, _mod, _caps in (
     ("moe.ep_scatter_sail", "ep_moe_kernels", spec.CUDA_ONLY),
     ("moe.ep_gather", "ep_moe_kernels", spec.CUDA_ONLY),
+    ("moe.map_topk_ids_to_local_experts", "map_local_experts", spec.CUDA_ONLY),
     ("moe.moe_finalize_gate_add", None, spec.CUDA_ONLY),
     ("moe.pack_shared_routed", "ergo", spec.CUDA_OR_HIP),
     ("moe.expert_rmsnorm_weighted_sum_indexed", "ep_moe_kernels", spec.CUDA_OR_HIP),
