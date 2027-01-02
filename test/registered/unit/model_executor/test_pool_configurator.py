@@ -1,6 +1,7 @@
 """CPU-only tests for pool_sizing.py: available_bytes -> MemoryPoolConfig."""
 
 import contextlib
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -8,7 +9,14 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.distributed.utils import get_pp_indices
+from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.model_runner_components.layer_setup import (
+    resolve_layer_indices,
+)
+from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -761,6 +769,123 @@ class TestAllSWAConfigurator(CustomTestCase):
             config = cfg.calculate_pool_sizes_from_max_tokens(500, page_size=1)
         self.assertEqual(config.max_total_num_tokens, 500)
         self.assertEqual(config.swa_max_total_num_tokens, 500)
+
+
+class _Gemma4ConditionalGenerationStandIn:
+    """Gemma4ForConditionalGeneration's layer-range properties over a stand-in stack."""
+
+    start_layer = Gemma4ForConditionalGeneration.start_layer
+    end_layer = Gemma4ForConditionalGeneration.end_layer
+
+    def __init__(self, language_model):
+        self.language_model = language_model
+
+
+class TestGemma4PipelineStagePools(CustomTestCase):
+    """A split that leaves a stage one attention kind builds unsplit-model pools."""
+
+    NUM_LAYERS = 30
+    # Gemma 4 26B: every sixth layer attends fully, the rest slide.
+    FULL_IDS = list(range(5, NUM_LAYERS, 6))
+    SWA_IDS = sorted(set(range(NUM_LAYERS)) - set(FULL_IDS))
+
+    def _stage_model(self, pp_rank, pp_size):
+        start, end = get_pp_indices(self.NUM_LAYERS, pp_rank, pp_size)
+        return _Gemma4ConditionalGenerationStandIn(
+            SimpleNamespace(
+                start_layer=start,
+                end_layer=end,
+                pp_group=SimpleNamespace(world_size=pp_size),
+                config=SimpleNamespace(
+                    num_hidden_layers=self.NUM_LAYERS,
+                    layer_types=[
+                        "full_attention" if i in self.FULL_IDS else "sliding_attention"
+                        for i in range(self.NUM_LAYERS)
+                    ],
+                ),
+            )
+        )
+
+    def _build_pools(self, model):
+        page_size = 64
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            num_layers=self.NUM_LAYERS,
+            full_attention_layer_ids=self.FULL_IDS,
+            swa_attention_layer_ids=self.SWA_IDS,
+            page_size=page_size,
+        )
+        mr.model_config.num_hidden_layers = self.NUM_LAYERS
+        mr.model_config.num_attention_layers = self.NUM_LAYERS
+        mr.model_config.num_nextn_predict_layers = None
+
+        with mock_cpu_env():
+            cfg = KVCacheConfigurator(
+                device="cpu",
+                gpu_id=0,
+                attn_dp_size=1,
+                pp_size=1,
+                pp_group=mr.pp_group,
+                model=None,
+                model_config=mr.model_config,
+                server_args=mr.server_args,
+                kv_cache_dtype=torch.bfloat16,
+                model_dtype=torch.bfloat16,
+                page_size=page_size,
+                sliding_window_size=None,
+                spec_algorithm=mr.spec_algorithm,
+                is_draft_worker=False,
+                post_capture_kv_active=False,
+                is_hybrid_swa=True,
+                is_hybrid_swa_compress=False,
+                use_mla_backend=False,
+                layer_info=resolve_layer_indices(
+                    model=model, model_config=mr.model_config, is_draft_worker=False
+                ),
+                forward_stream=None,
+                req_to_token_pool=None,
+                sampling_params_pool=None,
+                token_to_kv_pool_allocator=None,
+                memory_pool_config=None,
+            )
+            sizes = cfg.config_from_budget(10_000_000)
+            pool = cfg._build_hybrid_swa_kv_pool(
+                full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+                swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                mha_pool_class=MHATokenToKVPool,
+            )
+            allocator = cfg._build_token_to_kv_pool_allocator(
+                sizes=sizes,
+                token_to_kv_pool=pool,
+                is_compressed_kv_model=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+            )
+        return (
+            type(allocator),
+            sizes.full_max_total_num_tokens,
+            sizes.swa_max_total_num_tokens,
+            pool.get_kv_size_bytes(),
+        )
+
+    def _assert_every_stage_matches_unsplit(self, pp_size):
+        stages = [
+            self._build_pools(self._stage_model(rank, pp_size))
+            for rank in range(pp_size)
+        ]
+        # A model without a layer range sizes for every layer.
+        unsplit = self._build_pools(SimpleNamespace())
+        self.assertEqual(stages, [unsplit] * pp_size)
+
+    def test_stage_with_only_full_attention_layers(self):
+        with patch.dict(os.environ, {"SGLANG_PP_LAYER_PARTITION": "29,1"}):
+            self._assert_every_stage_matches_unsplit(pp_size=2)
+
+    def test_default_split_with_a_sliding_only_stage(self):
+        with patch.dict(os.environ):
+            os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
+            self._assert_every_stage_matches_unsplit(pp_size=6)
 
 
 class TestEagleConfigurator(CustomTestCase):
