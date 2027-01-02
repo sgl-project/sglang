@@ -141,7 +141,8 @@ jobs:
         # SM120-only diffusion unit tests
         (cd python && python3 -m pytest -v -rs \
           sglang/multimodal_gen/test/unit/test_fp8_fa_sm120_attn.py \
-          sglang/multimodal_gen/test/unit/test_subblock_sparse_attention.py::TestSubBlockNumerics)
+          sglang/multimodal_gen/test/unit/test_subblock_sparse_attention.py::TestSubBlockNumerics \
+          sglang/multimodal_gen/test/unit/test_magi2_sm120_tma_swiglu7.py)
     secrets: inherit
 
   multimodal-gen-test-2-gpu:
