@@ -264,21 +264,23 @@ bool is_valid_config(
       q_type == W_TYPE && thread_m_blocks == THREAD_M_BLOCKS && thread_n_blocks == THREAD_N_BLOCKS &&                  \
       thread_k_blocks == THREAD_K_BLOCKS && m_block_size_8 == M_BLOCK_SIZE_8 && group_blocks == GROUP_BLOCKS &&        \
       num_threads == NUM_THREADS && is_zp_float == IS_ZP_FLOAT) {                                                      \
-    constexpr auto S_TYPE = W_TYPE == host::kFE2M1f                                                                    \
-                                ? (GROUP_BLOCKS == 1 ? host::kFE4M3fn : host::kFE8M0fnu)                               \
-                                : (std::is_same<scalar_t, half>::value ? host::kFloat16 : host::kBFloat16);            \
-    kernel = Marlin<                                                                                                   \
-        scalar_t,                                                                                                      \
-        W_TYPE.id(),                                                                                                   \
-        S_TYPE.id(),                                                                                                   \
-        NUM_THREADS,                                                                                                   \
-        THREAD_M_BLOCKS,                                                                                               \
-        THREAD_N_BLOCKS,                                                                                               \
-        THREAD_K_BLOCKS,                                                                                               \
-        M_BLOCK_SIZE_8,                                                                                                \
-        pipe_stages,                                                                                                   \
-        GROUP_BLOCKS,                                                                                                  \
-        IS_ZP_FLOAT>;                                                                                                  \
+    if constexpr (W_TYPE.id() == b_q_type_id) {                                                                        \
+      constexpr auto S_TYPE = W_TYPE == host::kFE2M1f                                                                  \
+                                  ? (GROUP_BLOCKS == 1 ? host::kFE4M3fn : host::kFE8M0fnu)                             \
+                                  : (std::is_same<scalar_t, half>::value ? host::kFloat16 : host::kBFloat16);          \
+      kernel = Marlin<                                                                                                 \
+          scalar_t,                                                                                                    \
+          W_TYPE.id(),                                                                                                 \
+          S_TYPE.id(),                                                                                                 \
+          NUM_THREADS,                                                                                                 \
+          THREAD_M_BLOCKS,                                                                                             \
+          THREAD_N_BLOCKS,                                                                                             \
+          THREAD_K_BLOCKS,                                                                                             \
+          M_BLOCK_SIZE_8,                                                                                              \
+          pipe_stages,                                                                                                 \
+          GROUP_BLOCKS,                                                                                                \
+          IS_ZP_FLOAT>;                                                                                                \
+    }                                                                                                                  \
   }
 
 // COMMON: cases for (group_blocks in [-1, 2, 4, 8] and is_zp_float == false)
@@ -414,7 +416,7 @@ bool is_valid_config(
   ACT_GET_IF_M234(W_TYPE, 8, 4, 128)  \
   ACT_GET_IF_M234(W_TYPE, 4, 8, 128)
 
-template <typename scalar_t>
+template <typename scalar_t, int64_t b_q_type_id>
 MarlinFuncPtr get_marlin_kernel(
     const host::ScalarType q_type,
     int thread_m_blocks,
@@ -461,7 +463,7 @@ MarlinFuncPtr get_marlin_kernel(
   return kernel;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int64_t b_q_type_id>
 exec_config_t determine_exec_config(
     const host::ScalarType& q_type,
     int prob_m,
@@ -519,7 +521,7 @@ exec_config_t determine_exec_config(
       group_blocks = group_size == -1 ? -1 : group_size / 16;
     }
 
-    auto kernel = get_marlin_kernel<scalar_t>(
+    auto kernel = get_marlin_kernel<scalar_t, b_q_type_id>(
         q_type,
         thread_m_blocks,
         th_config.thread_n / 16,
@@ -543,7 +545,7 @@ exec_config_t determine_exec_config(
   return exec_cfg;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int64_t b_q_type_id>
 void marlin_mm(
     const void* A,
     const void* B,
@@ -667,7 +669,7 @@ void marlin_mm(
       host::RuntimeCheck(prob_k % thread_k == 0, "prob_k = ", prob_k, " is not divisible by thread_k = ", thread_k);
     } else {
       // Auto config
-      exec_cfg = determine_exec_config<scalar_t>(
+      exec_cfg = determine_exec_config<scalar_t, b_q_type_id>(
           q_type,
           prob_m_split,
           prob_n,
@@ -743,7 +745,7 @@ void marlin_mm(
         ", max_shared_mem_new = ",
         max_shared_mem_new);
 
-    auto kernel = get_marlin_kernel<scalar_t>(
+    auto kernel = get_marlin_kernel<scalar_t, b_q_type_id>(
         q_type,
         thread_m_blocks,
         thread_n_blocks,
@@ -819,7 +821,7 @@ void marlin_mm(
 
 }  // namespace device::marlin
 
-template <typename scalar_t>
+template <typename scalar_t, int64_t b_q_type_id>
 void gptq_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView b_q_weight,
@@ -832,7 +834,6 @@ void gptq_marlin_gemm(
     tvm::ffi::TensorView c_tmp,
     tvm::ffi::TensorView a_tmp,
     tvm::ffi::TensorView workspace,
-    int64_t b_q_type_id,
     bool is_k_full,
     bool use_atomic_add,
     bool use_fp32_reduce,
@@ -1017,7 +1018,7 @@ void gptq_marlin_gemm(
   // Compute c_tmp and a_tmp pointers
   // c_tmp and a_tmp are pre-allocated by caller
 
-  device::marlin::marlin_mm<scalar_t>(
+  device::marlin::marlin_mm<scalar_t, b_q_type_id>(
       a.data_ptr(),
       b_q_weight.data_ptr(),
       c.data_ptr(),
