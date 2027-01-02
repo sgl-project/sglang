@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.hybrid_cache.host_backend import HiCacheHostBackend
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
         BaseEvictionResult,
     )
@@ -283,6 +284,8 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    host_backend: HiCacheHostBackend | None = None
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
