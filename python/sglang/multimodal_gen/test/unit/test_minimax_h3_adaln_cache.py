@@ -291,6 +291,37 @@ def test_sidecar_cache_loaded_under_inference_mode_can_invalidate(tmp_path):
     assert cache.plan_lengths.tolist() == [0, 0]
 
 
+def test_cache_dtype_conversion_under_inference_mode_keeps_buffers_regular(tmp_path):
+    """Moving/converting cache slabs under inference mode must recreate them as
+    regular tensors, not inference tensors."""
+    cache = _online_cache(tmp_path, scale=1.0)
+    with torch.inference_mode():
+        cache.to(torch.float32)
+
+    assert not cache.block_params.is_inference()
+    assert not cache.final_params.is_inference()
+    cache.invalidate()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CPU-to-CUDA move requires CUDA"
+)
+def test_online_cache_cpu_to_cuda_move_under_inference_mode_keeps_slabs_writable(
+    tmp_path,
+):
+    """The offload prefetch moves a CPU-loaded cache to CUDA under inference
+    mode; the moved slabs must remain writable for build()/invalidate()."""
+    cache = _online_cache(tmp_path, scale=1.0)
+    with torch.inference_mode():
+        cache.to(torch.device("cuda"))
+
+    assert not cache.plan_timesteps.is_inference()
+    assert not cache.plan_lengths.is_inference()
+    assert not cache.block_params.is_inference()
+    assert not cache.final_params.is_inference()
+    cache.invalidate()
+
+
 def test_host_tier_swap_in_restores_evicted_plans_bit_exactly(tmp_path):
     """A GPU-evicted plan set must return from the host tier byte-identical,
     without another checkpoint pass."""

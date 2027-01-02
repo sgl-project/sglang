@@ -739,6 +739,13 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.register_buffer("block_params", block_params.to(device), persistent=False)
         self.register_buffer("final_params", final_params.to(device), persistent=False)
 
+    def _apply(self, fn, recurse=True):
+        # The offload prefetch path moves these buffers between CPU and CUDA
+        # under an outer inference_mode. Let the move recreate them as regular
+        # tensors so the in-place writes in build() and invalidate() stay valid.
+        with torch.inference_mode(False):
+            return super()._apply(fn, recurse=recurse)
+
     def _allocate(self, device: torch.device) -> None:
         """Empty slab for the rebuild path; its pointers must never move.
 
