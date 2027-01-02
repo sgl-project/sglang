@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import regex
 import soundfile as sf
 from fastapi import Request
 
@@ -125,6 +126,7 @@ def normalize_whitespace(text: str) -> str:
     return _PUNCT_WS_RE.sub(r"\1", text)
 
 
+_UNIFIED_IDEOGRAPH = regex.compile(r"\p{Unified_Ideograph}")
 _NO_SPACE_BEFORE = frozenset(".,!?;:%)]}，。！？；：、）】》」』")
 _NO_SPACE_AFTER = frozenset("([{（【《「『")
 
@@ -142,6 +144,8 @@ def _is_cjk(c: str) -> bool:
         or 0x3400 <= cp <= 0x4DBF  # CJK Unified Ideographs Ext A
         or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
         or 0xFF00 <= cp <= 0xFFEF  # Halfwidth & Fullwidth Forms (fullwidth ASCII)
+        # Supplementary ideographs such as 𠮷 can also straddle two deltas.
+        or (cp > 0xFFFF and _UNIFIED_IDEOGRAPH.fullmatch(c) is not None)
     )
 
 
