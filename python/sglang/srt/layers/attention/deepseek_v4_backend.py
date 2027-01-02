@@ -4797,6 +4797,8 @@ class DeepseekV4AttnBackend(
             if (
                 self.is_dsv41
                 and get_platform().is_sm100
+                # Interleaved rows have the same widths but different scale offsets.
+                and not self._swa_interleaved
                 and can_use_swapab_attention(
                     q,
                     swa_k_cache,
