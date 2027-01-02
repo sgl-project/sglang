@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Set, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -26,6 +27,98 @@ _ERR_ADDRESS_OVERLAPPED = -7
 
 # Module-level shared engine instance, set by init_mooncake_transfer_engine().
 _mooncake_transfer_engine: Optional[KVTransferEngine] = None
+
+_MOONCAKE_TCP_ADMISSION_LIMIT_ENVS = (
+    "MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER",
+    "MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER",
+)
+_MOONCAKE_TCP_MAX_ADMISSION_LIMIT = 65535
+_MOONCAKE_TCP_FALLBACK_ADMISSION_LIMIT = 1024
+
+
+def get_mooncake_tcp_queued_transfers_per_peer() -> int:
+    """Return the per-peer TCP queue capacity matching Mooncake's integer parser."""
+    # not a knob: mirrors Mooncake C++ getenv() parsing of MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER
+    value = os.environ.get(
+        _MOONCAKE_TCP_ADMISSION_LIMIT_ENVS[0], str(_MOONCAKE_TCP_MAX_ADMISSION_LIMIT)
+    )
+    if (
+        value.isascii()
+        and value.isdigit()
+        and 0 < int(value) <= _MOONCAKE_TCP_MAX_ADMISSION_LIMIT
+    ):
+        return int(value)
+    return _MOONCAKE_TCP_FALLBACK_ADMISSION_LIMIT
+
+
+_IB_SYSFS_PATH = "/sys/class/infiniband"
+
+
+def _uses_tent_engine() -> bool:
+    # not a knob: mirrors Mooncake C++ getenv() of MC_USE_TENT
+    return os.environ.get("MC_USE_TENT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _ibverbs_openable_devices() -> Optional[Set[str]]:
+    try:
+        lib = ctypes.CDLL("libibverbs.so.1")
+    except OSError:
+        return None
+    lib.ibv_get_device_list.restype = ctypes.POINTER(ctypes.c_void_p)
+    lib.ibv_get_device_list.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    lib.ibv_get_device_name.restype = ctypes.c_char_p
+    lib.ibv_get_device_name.argtypes = [ctypes.c_void_p]
+    lib.ibv_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    num = ctypes.c_int(0)
+    devices = lib.ibv_get_device_list(ctypes.byref(num))
+    if not devices:
+        return set()
+    try:
+        return {lib.ibv_get_device_name(devices[i]).decode() for i in range(num.value)}
+    finally:
+        lib.ibv_free_device_list(devices)
+
+
+def _port_is_active(ports_dir: str) -> bool:
+    try:
+        ports = os.listdir(ports_dir)
+    except OSError:
+        return False
+    for port in ports:
+        try:
+            with open(os.path.join(ports_dir, port, "state"), encoding="utf-8") as f:
+                if "ACTIVE" in f.read().upper():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _has_usable_rdma_device(device_name: Optional[str]) -> bool:
+    if not os.path.isdir(_IB_SYSFS_PATH):
+        return False
+    try:
+        candidates = (
+            [d.strip() for d in device_name.split(",") if d.strip()]
+            if device_name
+            else os.listdir(_IB_SYSFS_PATH)
+        )
+    except OSError:
+        return False
+    active = [
+        dev
+        for dev in candidates
+        if _port_is_active(os.path.join(_IB_SYSFS_PATH, dev, "ports"))
+    ]
+    if not active:
+        return False
+    openable = _ibverbs_openable_devices()
+    return bool(openable and any(dev in openable for dev in active))
 
 
 def parse_ib_device_config(
@@ -115,6 +208,8 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 class MooncakeTransferEngine(KVTransferEngine):
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
+    _uses_tcp_transport: bool = False
+
     def __init__(
         self,
         hostname: str,
@@ -130,15 +225,24 @@ class MooncakeTransferEngine(KVTransferEngine):
                 "to run SGLang with MooncakeTransferEngine."
             ) from e
 
+        # Workaround for kvcache-ai/Mooncake#4063 until the minimum Mooncake is 0.3.14:
+        # 0.3.13.post1 admits 1024 per peer and can stop serving a peer that overflows.
+        # The transport reads these once, when initialize() installs it.
+        for name in _MOONCAKE_TCP_ADMISSION_LIMIT_ENVS:
+            os.environ.setdefault(name, str(_MOONCAKE_TCP_MAX_ADMISSION_LIMIT))
+
         self.engine = TransferEngine()
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
         # in which case RDMA HCA selection is irrelevant; pass empty device.
-        if os.environ.get("MC_FORCE_TCP") == "1":
+        # not a knob: mirrors Mooncake C++ getenv() of MC_FORCE_TCP
+        force_tcp = os.environ.get("MC_FORCE_TCP") == "1"
+        if force_tcp:
             self.ib_device = ""
         else:
             self.ib_device = get_ib_devices_for_gpu(ib_device, self.gpu_id)
+        self._uses_tcp_transport = force_tcp
 
         self.initialize(
             hostname=self.hostname,
@@ -238,6 +342,18 @@ class MooncakeTransferEngine(KVTransferEngine):
             # MOONCAKE_PROTOCOL selects the transport (rdma | efa | tcp | ...).
             # Default is "rdma"; set MOONCAKE_PROTOCOL=efa on AWS EFA hardware.
             protocol = envs.MOONCAKE_PROTOCOL.get()
+        normalized_protocol = protocol.strip().lower()
+        # not a knob: mirrors Mooncake C++ getenv() of MC_FORCE_TCP
+        if os.environ.get("MC_FORCE_TCP") == "1" or normalized_protocol == "tcp":
+            self._uses_tcp_transport = True
+        elif normalized_protocol in ("ascend", "efa"):
+            self._uses_tcp_transport = False
+        elif normalized_protocol in ("", "rdma"):
+            self._uses_tcp_transport = not (
+                _uses_tent_engine() or _has_usable_rdma_device(device_name)
+            )
+        else:
+            self._uses_tcp_transport = False
 
         def initialize_engine():
             # Ascend Direct reads the device context of the deadline thread.
@@ -331,6 +447,9 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def get_ib_device(self):
         return self.ib_device
+
+    def uses_tcp_transport(self) -> bool:
+        return self._uses_tcp_transport
 
 
 def init_mooncake_transfer_engine(

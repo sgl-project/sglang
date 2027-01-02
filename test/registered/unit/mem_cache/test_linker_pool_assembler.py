@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -257,6 +258,32 @@ class TestDevicePoolEntry(CustomTestCase):
 
 
 class TestDevicePoolGroup(CustomTestCase):
+    def test_mla_broadcast_restores_packed_draft_buffers(self):
+        from contextlib import ExitStack
+
+        from sglang.srt.mem_cache import mla_host_dedup as mhd
+        from sglang.srt.mem_cache.unified_cache import linker_mla_dedup as lmd
+
+        bufs = [torch.zeros((4, w), dtype=torch.uint8) for w in (3, 5)]
+        meta = [[(4, 1, b.shape[1]) for b in bufs]]
+        entry = SimpleNamespace(
+            layer_mapping={0: (0, 1)}, components=[bufs], page_size=1, buffer_meta=meta
+        )
+        grp = SimpleNamespace(
+            rank_replicated=True, entry_map={PoolName.KV: entry}, num_layers=1
+        )
+        bcast = lambda c, vals=iter((7, 11)), **_: c.fill_(next(vals))
+        with ExitStack() as s:
+            s.enter_context(patch("torch.distributed.get_rank", return_value=1))
+            s.enter_context(
+                patch.object(mhd, "mla_dedup_rank_and_size", return_value=(1, 2))
+            )
+            s.enter_context(patch("torch.distributed.broadcast", side_effect=bcast))
+            bc = lmd.LinkerMLADedupBroadcaster(grp, None, 0)
+            bc.broadcast_loaded_layer(0, {PoolName.KV: (torch.tensor([2]), None)})
+        for b, v in zip(bufs, (7, 11)):
+            assert torch.all(b[2] == v) and b[:2].sum().item() == 0
+
     def test_resolve_transfers_expands_physical_pools(self):
         entries = [
             SimpleNamespace(
@@ -435,6 +462,84 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         for layer in range(group.num_layers):
             broadcaster.broadcast_loaded_layer(layer, prepared)
         self.assertEqual(sorted(index for is_kv, index in sent if is_kv), [0, 1, 2])
+
+    def test_dsa_window_group_and_compact_indexer_tag(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _compact_indexer_key_tag,
+        )
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.runtime_context import get_parallel
+
+        mla = dict(page_size=64, kv_lora_rank=8, qk_rope_head_dim=8)
+        mla.update(device="cpu", enable_memory_saver=False)
+        dsa = dict(**mla, index_head_dim=128, kv_cache_dim=16)
+        skw = dict(
+            full_kv_pool_class=DSATokenToKVPool, swa_kv_pool_class=MLATokenToKVPool
+        )
+        skw["full_kv_pool_kwargs"] = dict(**dsa, skip_topk_layers=[False, True, False])
+        skw["swa_kv_pool_kwargs"] = mla
+        with get_parallel().override(attn_dcp_size=1):
+            cache = SWAKVPool(
+                128, 128, 64, torch.bfloat16, 1, 16, [2], [0, 1, 3], "cpu", **skw
+            )
+            draft = DSATokenToKVPool(size=128, layer_num=1, dtype=torch.bfloat16, **dsa)
+            gkw = dict(
+                kvcache=cache,
+                page_size=64,
+                components={ComponentType.FULL, ComponentType.SWA},
+            )
+            gkw["params"] = SimpleNamespace(mtp_draft_device_pools=(draft,))
+            group = resolve_hybrid_device_pool_group(**gkw)
+        assert (group.num_layers, group.entry_map[PoolName.SWA].layer_mapping) == (
+            4,
+            {2: 0},
+        )
+        assert group.entry_map[PoolName.INDEXER].layer_mapping == {0: (0, 2), 3: 1}
+        assert _compact_indexer_key_tag((0, 1, 2), 3) == ""
+        assert _compact_indexer_key_tag((0, 2), 3) != _compact_indexer_key_tag(
+            (0, 1), 3
+        )
+        kv_tag = group.entry_map[PoolName.KV].key_tag
+        idx_tag = group.entry_map[PoolName.INDEXER].key_tag
+        assert kv_tag.startswith("swa-full-") and idx_tag.startswith(f"{kv_tag}_c")
+        with get_parallel().override(attn_dcp_size=1):
+            all_l = DSATokenToKVPool(size=128, layer_num=4, dtype=torch.bfloat16, **dsa)
+            no_d = SimpleNamespace(mtp_draft_device_pools=())
+            dg = resolve_hybrid_device_pool_group(
+                kvcache=all_l,
+                page_size=64,
+                params=no_d,
+                components={ComponentType.FULL},
+            )
+            hd = SWAKVPool(
+                128,
+                128,
+                64,
+                torch.bfloat16,
+                1,
+                16,
+                [2],
+                [0, 1, 3],
+                "cpu",
+                **dict(skw, full_kv_pool_kwargs=dsa),
+            )
+            hg = resolve_hybrid_device_pool_group(
+                kvcache=hd,
+                page_size=64,
+                params=no_d,
+                components={ComponentType.FULL, ComponentType.SWA},
+            )
+        assert (
+            dg.entry_map[PoolName.KV].key_tag,
+            dg.entry_map[PoolName.INDEXER].key_tag,
+        ) == ("", "")
+        h_kv = hg.entry_map[PoolName.KV].key_tag
+        assert (
+            h_kv.startswith("swa-full-")
+            and hg.entry_map[PoolName.INDEXER].key_tag == h_kv
+        )
+        assert hg.entry_map[PoolName.INDEXER].key_tag != idx_tag
 
     def test_unified_linker_requires_plain_mla(self):
         """Only token-major MLA pages may use the shared MLA keys."""

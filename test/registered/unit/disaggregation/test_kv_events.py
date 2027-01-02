@@ -752,5 +752,70 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.assertFalse(self.publisher._pending_replays)
 
 
+class TestMultiNodeKvEventsHostGather(CustomTestCase):
+    def test_resolve_advertise_host_and_gather_dp_rank_hosts(self):
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.disaggregation import kv_events as kve
+        from sglang.srt.runtime_context import describe_kv_events_publisher
+        from sglang.srt.server_args import ServerArgs
+        from sglang.srt.utils.network import parse_peer_host_port
+
+        assert parse_peer_host_port("fd00::2") == ("fd00::2", 80)
+        assert parse_peer_host_port("[fd00::1]:20000") == ("fd00::1", 20000)
+        base = dict(model_path="dummy", attn_dp_size=2, tp_size=4, nnodes=2)
+        base["page_size"] = 64
+        with patch.object(kve, "get_local_ip_auto", return_value="[fd00::2%eth0]"):
+            r_host = kve.resolve_kv_events_advertise_host
+            assert r_host("[fd00::1]:20000", endpoint_host="[::]") == "[fd00::2]"
+            assert r_host("[fd00::1]:20000", endpoint_host="*") is None
+            c1 = '{"publisher":"zmq","endpoint":"tcp://[::]:34720",'
+            c1 += '"snapshot_endpoint":"tcp://*:34724"}'
+            mixed = ServerArgs(
+                **base, kv_events_config=c1, load_publish_endpoint="tcp://[::]:34724"
+            )
+            desc = describe_kv_events_publisher(mixed)
+            hosts = kve._bound_socket_hosts(mixed, desc)
+            assert "load_endpoint_port_base" not in desc and hosts == ("[::]", "*")
+            for bh in (hosts, ("[fd00::2]", "*")):
+                assert r_host("[fd00::1]:20000", bound_hosts=bh) is None
+
+        ep, sp = "inproc://kv-events-ipv6-snap-test", "tcp://[::1]:0"
+        pub = kve.ZmqEventPublisher(0, endpoint=ep, snapshot_endpoint=sp)
+        try:
+            assert pub._snapshot.getsockopt(zmq.IPV6) == 1
+        finally:
+            pub.shutdown()
+
+        cfg2 = '{"publisher":"zmq","endpoint":"tcp://*:34720"}'
+        args = ServerArgs(**base, kv_events_config=cfg2, load_publish_endpoint="auto")
+        seen = []
+        ag = lambda x: seen.append(x) or [x, (1, "192.0.2.23", 1)]
+        par = NS(pp_rank=0, attn_tp_rank=0, attn_cp_rank=0, attn_dp_size=2)
+        par.attn_dp_rank, par.dp_rank, par.tp_rank, par.nnodes = 0, None, 0, 2
+        par.node_rank, par.dist_init_addr = 0, "192.0.2.9:20000"
+        par.tp_group = NS(all_gather_object=ag)
+        pm = dict(get_parallel=lambda: par)
+        pm["get_observability"] = lambda: NS(kv_events_config=cfg2)
+        pm["get_exec"] = lambda: NS(moe=NS(is_ep_joiner=False))
+        pm["resolve_kv_events_advertise_host"] = lambda *_, **__: "192.0.2.9"
+        with patch.multiple(kve, **pm):
+            assert kve.gather_kv_events_dp_rank_hosts(args) == [
+                "192.0.2.9",
+                "192.0.2.23",
+            ]
+            assert seen == [(0, "192.0.2.9", 0)]
+            par.nnodes = 1
+            assert kve.gather_kv_events_dp_rank_hosts(args) is None
+
+        from sglang.srt.arg_groups import validation_hook as vh
+
+        with self.assertNoLogs(vh.logger, level="WARNING"):
+            vh.warn_multi_node_kv_events(ServerArgs(**base, kv_events_config=cfg2))
+        with self.assertLogs(vh.logger, level="WARNING") as wlogs:
+            vh.warn_multi_node_kv_events(args)
+        assert "load reports" in wlogs.output[0] and "KV events" not in wlogs.output[0]
+
+
 if __name__ == "__main__":
     unittest.main()

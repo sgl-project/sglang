@@ -257,6 +257,10 @@ def make_model_runner(
     # FP8 DeepSeek-V4 main-KV rows unless a test opts in (a bare MagicMock
     # attribute would read as truthy and take the BF16 pricing branch).
     mr.dsv4_main_kv_bf16 = False
+    mr._req_pool_pre_alloc_size.return_value = (
+        disaggregation_decode_extra_slots if disaggregation_mode == "decode" else 0
+    )
+    mr._req_pool_rows.side_effect = lambda n: n
 
     return mr
 

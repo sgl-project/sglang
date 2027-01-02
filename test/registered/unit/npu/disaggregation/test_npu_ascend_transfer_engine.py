@@ -87,6 +87,7 @@ class TestConstruction(CustomTestCase):
         self.assertEqual(engine.npu_id, 3)
         self.assertEqual(engine.store_url, "1.2.3.4:9000")
         self.assertEqual(engine.session_id, "10.0.0.7:12345")
+        self.assertIs(engine.uses_tcp_transport(), False)
         self.assertEqual(
             fake.init_calls,
             [("1.2.3.4:9000", "10.0.0.7:12345", "Prefill", 3, _OpType.SDMA)],

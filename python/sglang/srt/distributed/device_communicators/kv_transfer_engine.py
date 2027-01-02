@@ -43,6 +43,10 @@ class KVTransferEngine(ABC):
         self.batch_register([ptr], [length])
         return True
 
+    def uses_tcp_transport(self) -> bool:
+        """Whether this engine uses a TCP transport (forced or automatic fallback)."""
+        return False
+
     @abstractmethod
     def batch_deregister(self, ptrs: List[int]) -> int: ...
 

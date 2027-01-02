@@ -85,9 +85,9 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
-    is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
+    pd_kv_is_mla,
     poll_and_all_reduce,
     poll_and_all_reduce_pp,
     poll_and_all_reduce_with_staging,
@@ -96,6 +96,7 @@ from sglang.srt.disaggregation.utils import (
     setup_page_row_kv_args,
     setup_state_kv_args,
     state_indices_per_entry,
+    transfer_draft_kv_pool,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -243,13 +244,38 @@ class _ReceiveScan:
 
     def __init__(self, queue: DecodePreallocQueue):
         self.queue = queue
-        self.credit = queue.preallocator.running_credit(
-            queue.scheduler.running_batch.reqs
-        )
-        self.restore_tokens = queue._hicache_pending_restore_tokens()
+        self._credit: Optional[RunningCredit] = None
+        self._restore_tokens: Optional[int] = None
+        self._stats = _HostStagedAdmissionStats()
         self.device_count = 0
         self.remaining = float("inf")
         self._budget = None
+        self._admitted_peaks: Optional[
+            Tuple[Req, int, Dict[str, Tuple[int, int, int, int]]]
+        ] = None
+
+    @property
+    def credit(self) -> RunningCredit:
+        if self._credit is None:
+            self._credit = self.queue.preallocator.running_credit(
+                self.queue.scheduler.running_batch.reqs,
+                clip=CLIP_MAX_NEW_TOKEN,
+            )
+        return self._credit
+
+    @credit.setter
+    def credit(self, value: RunningCredit) -> None:
+        self._credit = value
+
+    @property
+    def restore_tokens(self) -> int:
+        if self._restore_tokens is None:
+            self._restore_tokens = self.queue._hicache_pending_restore_tokens()
+        return self._restore_tokens
+
+    @restore_tokens.setter
+    def restore_tokens(self, value: int) -> None:
+        self._restore_tokens = value
 
     def budget(self) -> PreallocBudget:
         if self._budget is None:
@@ -257,6 +283,7 @@ class _ReceiveScan:
                 extra_reserved_reqs=self.device_count,
                 credit=self.credit,
                 restore_tokens=self.restore_tokens,
+                stats=self._stats,
             )
         return self._budget
 
@@ -273,19 +300,45 @@ class _ReceiveScan:
     ) -> ReceiveStatus | ReclaimShortfall:
         memory = self.queue.preallocator
         allocated = memory.prepare_receive(req, fill, resident)
-        return memory.admit_receive(
+        peaks_out: Dict[str, Tuple[int, int, int, int]] = {}
+        status = memory.admit_receive(
             req,
             allocated=allocated,
             resident=resident,
             credit=self.credit,
             budget=self.budget(),
             clip=CLIP_MAX_NEW_TOKEN,
+            window_peaks_out=peaks_out,
         )
+        self._admitted_peaks = (
+            (req, CLIP_MAX_NEW_TOKEN, peaks_out)
+            if status is ReceiveStatus.READY and peaks_out
+            else None
+        )
+        return status
 
-    def record_take(self, restore_tokens: int):
+    def record_take(self, restore_tokens: int, req: Optional[Req] = None):
+        cached = self._admitted_peaks
+        self._admitted_peaks = None
+        cached_peaks = (
+            cached[2]
+            if cached is not None
+            and cached[0] is req
+            and cached[1] == CLIP_MAX_NEW_TOKEN
+            else None
+        )
         self.remaining -= 1
+        self.device_count += 1
         self._budget = None
         self.restore_tokens += restore_tokens
+        if self._stats.load is not None:
+            self.queue.preallocator.note_admitted(
+                self._stats.load,
+                req,
+                restore_tokens=restore_tokens,
+                clip=CLIP_MAX_NEW_TOKEN,
+                cached_window_peaks=cached_peaks,
+            )
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -725,7 +778,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.draft_kv_ring = draft_kv_ring
         self.corrector_context = corrector_context
         self.corrector_on_wire = corrector_on_wire
-        self.is_mla_backend = is_mla_backend(self.token_to_kv_pool)
+        self.is_mla_backend = pd_kv_is_mla(
+            self.token_to_kv_pool,
+            kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator),
+        )
         # Whether the last move_preallocated stopped on a full host staging pool.
         self.host_pool_blocked = False
         self.metadata_buffers = metadata_buffers
@@ -892,11 +948,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             kv_item_lens += device_kv_item_lens[c4_layer_num:]
             kv_data_mem_kinds += ["VRAM"] * len(device_kv_data_ptrs[c4_layer_num:])
         num_draft_entries = 0
-        if self.draft_token_to_kv_pool is not None:
+        draft_kv_pool = transfer_draft_kv_pool(storage, self.draft_token_to_kv_pool)
+        if draft_kv_pool is not None:
             # Draft KV shares target virtual ids. Unified target KV is transferred
             # with physical ids, so it needs a separate draft index vector.
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
-                self.draft_token_to_kv_pool.get_contiguous_buf_infos()
+                draft_kv_pool.get_contiguous_buf_infos()
             )
             kv_data_ptrs += draft_kv_data_ptrs
             kv_data_lens += draft_kv_data_lens
@@ -909,12 +966,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.kv_item_lens = kv_item_lens
         kv_args.num_draft_entries = num_draft_entries
         kv_args.draft_rows_dcp_collapsed = (
-            self.draft_token_to_kv_pool is not None
-            and self.draft_token_to_kv_pool.rows_are_dcp_collapsed
+            draft_kv_pool is not None and draft_kv_pool.rows_are_dcp_collapsed
         )
         kv_args.kv_layer_ids = build_kv_layer_ids(
             token_to_kv_pool=self.token_to_kv_pool,
-            draft_token_to_kv_pool=self.draft_token_to_kv_pool,
+            draft_token_to_kv_pool=draft_kv_pool,
             num_draft_entries=num_draft_entries,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
             storage=storage,
@@ -1332,6 +1388,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return []
 
         resumed_reqs = []
+        stats = _HostStagedAdmissionStats()
         for req in self.retracted_queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
@@ -1340,9 +1397,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 break
 
             budget = self._admission_budget(
-                credit=None, extra_reserved_reqs=len(resumed_reqs)
+                credit=None,
+                extra_reserved_reqs=len(resumed_reqs),
+                extra_reqs=resumed_reqs,
+                stats=stats,
             )
-            if not self.preallocator.admit_resume(req, budget):
+            if not self.preallocator.admit_resume(req, budget, clip=CLIP_MAX_NEW_TOKEN):
                 break
 
             resumed_reqs.append(req)
@@ -1364,6 +1424,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
             )
+            if stats.load is not None:
+                self.preallocator.note_admitted(
+                    stats.load, req, clip=CLIP_MAX_NEW_TOKEN
+                )
 
         move(resumed_reqs, dst)
 
@@ -1814,8 +1878,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # No prefill sends this request's floors.
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
-            scan.record_take(total_prefix_len - prefix_len)
             decode_req.req.kv.protect_prefix(total_prefix_len)
+            scan.record_take(total_prefix_len - prefix_len, req=decode_req.req)
 
             if self._defer_publish:
                 decode_req.metadata_buffer_index = (
@@ -1860,7 +1924,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total_prefix_len=total_prefix_len,
                     fill_len=fill_len,
                 )
-            scan.device_count += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
@@ -1990,6 +2053,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 total_prefix_len,
                 seq_len,
                 self.token_to_kv_pool.page_size,
+                allocator=self.token_to_kv_pool_allocator,
                 on_device=on_device,
             )
 
@@ -2011,6 +2075,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 total_prefix_len,
                 seq_len,
                 dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
+                allocator=self.token_to_kv_pool_allocator,
                 on_device=on_device,
             )
 
@@ -2450,7 +2515,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return False
         req = decode_req.req
         if stats is None or stats.load is None:
-            credit = self.preallocator.running_credit(self.scheduler.running_batch.reqs)
+            credit = self.preallocator.running_credit(
+                self.scheduler.running_batch.reqs, clip=CLIP_MAX_NEW_TOKEN
+            )
             load = self._decode_load(credit=credit)
             if stats is not None:
                 stats.load = load
@@ -2460,7 +2527,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
-        load.active += 1
+        self.preallocator.note_admitted(load, req, clip=CLIP_MAX_NEW_TOKEN)
         return True
 
     def _host_destinations_quiescent(self) -> bool:
@@ -2524,36 +2591,52 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         *,
         credit: Optional[RunningCredit],
         extra_reserved_reqs: int = 0,
+        extra_reqs: Sequence[Req] = (),
         restore_tokens: int = 0,
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
+        retracted = self.retracted_queue if credit is not None else ()
+        no_backup = get_disagg().disaggregation_decode_retraction_backup == "none"
+        if not self.preallocator.bind_window_tails and not no_backup:
+            transfers = sum(
+                not r.host_staged for r in self.transfer_queue.queue.items()
+            )
+            return DecodeLoad(
+                active=(
+                    len(running)
+                    + transfers
+                    + len(self.scheduler.waiting_queue)
+                    + max(len(extra_reqs), extra_reserved_reqs)
+                ),
+                prebuilt=len(self._prebuilt_reqs()),
+                running=running,
+                retracted=retracted,
+                credit=credit,
+                restore_tokens=restore_tokens,
+            )
         transfers = [
-            decode_req.req
-            for decode_req in self.transfer_queue.queue.items()
-            if not decode_req.host_staged
+            r.req for r in self.transfer_queue.queue.items() if not r.host_staged
         ]
-        prebuilt = self._prebuilt_reqs()
+        waiting = tuple(self.scheduler.waiting_queue)
+        in_flight = (*transfers, *waiting, *extra_reqs)
+        prebuilt_reqs = self._prebuilt_reqs()
+        unattributed = max(0, extra_reserved_reqs - len(extra_reqs))
+        bind_tails = self.preallocator.bind_window_tails
         load = DecodeLoad(
-            active=len(running)
-            + len(transfers)
-            + len(self.scheduler.waiting_queue)
-            + extra_reserved_reqs,
-            prebuilt=len(prebuilt),
+            active=len(running) + len(in_flight) + unattributed,
+            prebuilt=len(prebuilt_reqs),
             running=running,
-            retracted=self.retracted_queue if credit is not None else (),
+            in_flight=in_flight if bind_tails else (),
+            prebuilt_reqs=prebuilt_reqs if bind_tails else (),
+            retracted=retracted,
             credit=credit,
             restore_tokens=restore_tokens,
         )
-        if get_disagg().disaggregation_decode_retraction_backup == "none":
+        if no_backup:
             load.max_running = self.scheduler.max_running_requests
             load.unreleased = self.transfer_queue.num_pending_deferred_releases()
             # The takes of this pass (`extra_reserved_reqs`) are not yet listed.
-            load.held = (
-                *running,
-                *transfers,
-                *self.scheduler.waiting_queue,
-                *prebuilt,
-            )
+            load.held = (*running, *in_flight, *prebuilt_reqs)
         return load
 
     def _admission_budget(
@@ -2561,13 +2644,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         *,
         credit: Optional[RunningCredit],
         extra_reserved_reqs: int = 0,
+        extra_reqs: Sequence[Req] = (),
         restore_tokens: int = 0,
+        stats: Optional[_HostStagedAdmissionStats] = None,
     ) -> PreallocBudget:
-        load = self._decode_load(
-            credit=credit,
-            extra_reserved_reqs=extra_reserved_reqs,
-            restore_tokens=restore_tokens,
-        )
+        if stats is not None and stats.load is not None:
+            load = stats.load
+        else:
+            load = self._decode_load(
+                credit=credit,
+                extra_reserved_reqs=extra_reserved_reqs,
+                extra_reqs=extra_reqs,
+                restore_tokens=restore_tokens,
+            )
+            if stats is not None:
+                stats.load = load
         return self.preallocator.budget(load, clip=CLIP_MAX_NEW_TOKEN)
 
     def _prebuilt_reqs(self) -> Sequence[Req]:

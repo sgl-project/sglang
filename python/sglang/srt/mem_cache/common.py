@@ -79,16 +79,23 @@ def suffix_page_indices(
     seq_len: int,
     page_size: int,
     *,
+    allocator,
     on_device: bool = False,
 ) -> np.ndarray | torch.Tensor:
-    """Pages of a request's tokens [prefix_len, seq_len).
+    """Pages of a request's tokens [prefix_len, seq_len), as the PD transfer
+    engine addresses them.
 
     PD prefill and decode both call this with the same page-aligned prefix
     (decode_prefix_len), so their lists pair up page by page even though their
-    rows point at different physical pages.
+    rows point at different physical pages. A unified pool's ``req_to_token``
+    holds virtual ids while its pages sit at physical ids, so they go through
+    the allocator's transfer translation first (an identity on static pools).
     """
+    tokens = req_to_token[req_pool_idx, prefix_len:seq_len]
     return kv_to_page_indices(
-        req_to_token[req_pool_idx, prefix_len:seq_len], page_size, on_device=on_device
+        allocator.translate_kv_indices_for_transfer(tokens),
+        page_size,
+        on_device=on_device,
     )
 
 

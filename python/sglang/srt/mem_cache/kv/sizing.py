@@ -85,6 +85,52 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
         return dict(self.state_units)[name]
 
 
+DEFAULT_MAX_RUNNING_REQUESTS_FLOOR = 2048
+DEFAULT_MAX_RUNNING_REQUESTS_CEIL = 4096
+DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES = 2 << 30
+DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD = 262_144
+
+
+def _resolve_default_row_width(context_len: int, fallback_page_size: int = 1) -> int:
+    try:
+        from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
+
+        return max(context_len, get_req_to_token_row_width(context_len))
+    except (TypeError, ValueError, RuntimeError):
+        return context_len + max(1, fallback_page_size)
+
+
+def estimate_default_max_running_requests(
+    token_capacity: int,
+    context_len: int,
+    *,
+    req_to_token_row_width: Optional[int] = None,
+    pre_alloc_rows: int = 0,
+    rows_per_request: int = 1,
+    fallback_page_size: int = 1,
+) -> int:
+    ctx = max(1, context_len)
+    estimated = int(token_capacity / ctx * 512)
+    if ctx <= DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD:
+        return max(
+            min(estimated, DEFAULT_MAX_RUNNING_REQUESTS_CEIL),
+            DEFAULT_MAX_RUNNING_REQUESTS_FLOOR,
+        )
+    row_width = (
+        _resolve_default_row_width(ctx, fallback_page_size)
+        if req_to_token_row_width is None
+        else max(ctx, req_to_token_row_width)
+    )
+    max_physical_rows = DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES // (4 * row_width)
+    budget_cap = max(
+        1, (max_physical_rows - max(0, pre_alloc_rows) - 1) // max(1, rows_per_request)
+    )
+    return max(
+        min(estimated, min(DEFAULT_MAX_RUNNING_REQUESTS_CEIL, budget_cap)),
+        min(DEFAULT_MAX_RUNNING_REQUESTS_FLOOR, budget_cap),
+    )
+
+
 def _request_estimate(plan, inp):
     if inp.max_running_requests is not None:
         running = inp.max_running_requests
@@ -93,13 +139,13 @@ def _request_estimate(plan, inp):
             tokens = inp.full_tokens
         else:
             tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
-        running = max(
-            1,
-            min(
-                tokens // 2,
-                max(2048, min(4096, tokens * 512 // max(1, inp.context_len or 1))),
-            ),
+        estimated = estimate_default_max_running_requests(
+            tokens,
+            inp.context_len or 1,
+            req_to_token_row_width=inp.req_to_token_row_width,
+            pre_alloc_rows=inp.pre_alloc_rows,
         )
+        running = max(1, min(tokens // 2, estimated))
     return running if inp.running_cap is None else min(running, inp.running_cap)
 
 

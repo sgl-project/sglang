@@ -233,6 +233,7 @@ class TestSwaHybridStageOffsets(CustomTestCase):
 
 class _RecordingKVManager:
     get_mha_kv_ptrs_with_pp = CommonKVManager.get_mha_kv_ptrs_with_pp
+    _mla_kv_entry_span_with_pp = CommonKVManager._mla_kv_entry_span_with_pp
     get_mla_kv_ptrs_with_pp = CommonKVManager.get_mla_kv_ptrs_with_pp
     _generic_entry_pairs = MooncakeKVManager._generic_entry_pairs
     _state_stride_mismatch = MooncakeKVManager._state_stride_mismatch
@@ -247,6 +248,7 @@ class _RecordingKVManager:
         self.is_hybrid_mla_backend = False
         self.enable_custom_mem_pool = False
         self.max_transfer_batch_indices = 0
+        self.max_transfer_batch_descriptors = 0
         self.pp_size = pp_size
         self.kv_args = SimpleNamespace(
             prefill_start_layer=prefill_start_layer,
@@ -912,6 +914,74 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
         )
+
+    def test_dsa_tail_state_indices_supports_standalone_npu_and_hybrid_pools(self):
+        import torch
+
+        from sglang.srt.disaggregation import utils as du
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        exp, bf16 = [3, 4, 2, 0, 1, 6], torch.bfloat16
+        mem = dict(page_size=256, device="cpu", enable_memory_saver=False)
+        com = dict(size=256, dtype=bf16, **mem)
+        mla = dict(kv_lora_rank=64, qk_rope_head_dim=8, index_head_dim=128)
+        mla.update(index_kpool=4, index_kpool_compress=True, tail_extra_slots=2)
+        mla["max_running_requests"] = 4
+        ov_kw = dict(model_path="dummy", disable_radix_cache=True, page_size=256)
+        ov = get_context().override_server_args(**ov_kw)
+        ov.install()
+        try:
+            with get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0):
+                dsa = DSATokenToKVPool(layer_num=1, kv_cache_dim=72, **com, **mla)
+                npu = NPUMLATokenToKVPool(layer_num=1, index_size=256, **com, **mla)
+                fk = dict(index_size=256, **mem, **mla)
+                sk = dict(full_kv_pool_class=NPUMLATokenToKVPool)
+                sk["full_kv_pool_kwargs"] = fk
+                swa = SWAKVPool(256, 256, 256, bf16, 1, 16, [0], [1], "cpu", **sk)
+                hk = dict(head_num=1, head_dim=16, full_attention_layer_ids=[0])
+                hk.update(enable_kv_cache_copy=False, mamba_pool=None, use_mla=True)
+                hk.update(use_dsa=True, kv_cache_dim=72)
+                hyb = HybridLinearKVPool(**hk, **com, **mla)
+                for pool in (dsa, npu, swa, hyb):
+                    assert du.get_dsa_tail_state_indices(pool, 3, 19) == exp
+                sp, _, si = npu.get_compress_tail_buf_infos()
+                dp, _, di = swa.full_kv_pool.get_compress_tail_buf_infos()
+                dst_idx = du.get_dsa_tail_state_indices(swa, 2, 19)
+                blks = du.build_dsa_tail_transfer_blocks(
+                    sp, si, dp, exp, dst_idx, dst_item_lens=di
+                )
+                assert len(blks) == 4
+        finally:
+            ov.restore()
+
+        full_ids, swa_ids = [0, 3, 6, 7, 8, 9], [1, 2, 4, 5, 10, 11]
+        dst_swa = [0] * len(swa_ids)
+        mc = SimpleNamespace(
+            hf_text_config=None,
+            full_attention_layer_ids=full_ids,
+            swa_attention_layer_ids=swa_ids,
+        )
+        for start, count in ((0, 6), (6, 6)):
+            p, ka = _plain_pool(layer_num=count), KVArgs()
+            p.start_layer = start
+            _set_stage_list_offsets(
+                ka, pool=p, model_config=mc, layer_shard_enabled=False
+            )
+            owned = [lid for lid in swa_ids if start <= lid < start + count]
+            mgr = _RecordingKVManager(
+                prefill_start_layer=ka.prefill_start_layer, pp_size=2
+            )
+            mgr.is_mla_backend, mgr.kv_args = True, ka
+            pkw = dict(num_src_entries=len(owned), num_dst_entries=len(swa_ids))
+            pkw.update(item_lens=[32] * len(owned), dst_item_lens=[32] * len(swa_ids))
+            pkw.update(state_type=StateType.SWA, force_flat=False)
+            pkw.update(src_layer_ids=None, dst_layer_ids=None)
+            for src_i, dst_j, _ in mgr._generic_entry_pairs(**pkw):
+                dst_swa[dst_j] = 100 + owned[src_i]
+        assert dst_swa == [100 + lid for lid in swa_ids]
 
 
 if __name__ == "__main__":

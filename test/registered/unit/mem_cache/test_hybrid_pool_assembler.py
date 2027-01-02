@@ -16,6 +16,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
+    SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
@@ -623,6 +624,50 @@ class TestKvHostPoolRow(CustomTestCase):
                 pool, (draft,), host_cls=hybrid_pool_assembler.MLATokenToKVPoolHost
             )
         self._build(pool, (_dsa_pool_stub(layer_num=1),))
+
+
+class TestHybridSwaDeclaredIndexer(CustomTestCase):
+    def test_full_side_declares_indexer_packs_draft_and_keys_apart(self):
+        from sglang.srt.managers.cache_controller import storage_model_name
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        hpa, NS = hybrid_pool_assembler, SimpleNamespace
+        fp = _dsa_pool_stub(layer_num=3)
+        fp.skip_topk_layers = [False, True, False]
+        sp = MLATokenToKVPool(4096, 64, torch.bfloat16, 512, 64, 2, "cpu", False)
+        prm = NS(mtp_draft_device_pools=(_dsa_pool_stub(layer_num=1),))
+        assert hpa._mtp_swa_device_pools(prm, full_indices=False) == ()
+        mem = NS(hicache_ratio=2, hicache_size=0, hicache_io_backend="kernel")
+        mem.hicache_mem_layout = "page_first"
+        pm = dict(
+            DSAIndexerPoolHost=partial(
+                pool_host_dsa.DSAIndexerPoolHost, pin_memory=False
+            )
+        )
+        pm["MLATokenToKVPoolHost"] = partial(MLATokenToKVPoolHost, pin_memory=False)
+        pm.update(get_parallel=lambda: NS(dcp_enabled=False), get_memory=lambda: mem)
+        pm["_get_allocator_type"] = lambda: "default"
+        gkw = dict(page_size=64, full_kv_pool=fp, swa_kv_pool=sp)
+        gkw.update(
+            full_layer_mapping={0: 0, 2: 1, 4: 2}, swa_layer_mapping={1: 0, 3: 1}
+        )
+        gkw["mtp_full_device_pools"] = hpa._mtp_full_device_pools(prm)
+        with patch.multiple(hpa, **pm):
+            grp = hpa.build_hybrid_swa_group(**gkw)
+        self.addCleanup(grp.get_pool(PoolName.INDEXER).destroy)
+        kv, idx, swa = (
+            grp.entry_map[n] for n in (PoolName.KV, PoolName.INDEXER, PoolName.SWA)
+        )
+        assert [kv.layer_mapper(t) for t in range(6)] == [0, None, 1, None, 2, 3]
+        assert [idx.layer_mapper(t) for t in range(6)] == [0, None, None, None, 2, 3]
+        assert [swa.layer_mapper(t) for t in range(6)] == [None, 0, None, 1, None, None]
+        assert hpa._full_index_sidecar_specs(grp) == [
+            SidecarPoolSpec(PoolName.INDEXER, PoolName.KV)
+        ]
+        assert (
+            storage_model_name("m", kv.host_pool, torch.bfloat16) != "m-dtype_bfloat16"
+        )
 
 
 class TestDevicePoolPlanning(CustomTestCase):

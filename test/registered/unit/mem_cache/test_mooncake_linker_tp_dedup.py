@@ -13,7 +13,9 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _resolve_cp_sharing,
     _storage_sharing,
+    _storage_suffix,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -253,6 +255,36 @@ class TestStorageSharing(CustomTestCase):
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())
+
+    def test_cp_sharing_and_pp_compact_indexer_lookup(self):
+        base = dict(rank_replicated=True, tp_rank=0)
+        cases = ((0, 0, 0, (True, 0)), (2, 0, 0, (False, 0)), (2, 1, 0, (True, None)))
+        for cp, kvs, dcps, exp in (*cases, (2, 0, 1, (True, 2))):
+            kw = dict(attn_cp_rank=cp, kv_sharded=bool(kvs), dcp_sharded=bool(dcps))
+            assert _resolve_cp_sharing(**base, **kw) == exp
+        sk = dict(rank_replicated=True, tp_rank=1, attn_cp_rank=0, pp_rank=0)
+        assert _storage_suffix(**sk) == "cp0_pp0"
+
+        kv_t = PoolTransfer(PoolName.KV, keys=["p0"])
+        idx_t = PoolTransfer(PoolName.INDEXER, keys=["p0"])
+        probed: list[str] = []
+        s0 = {PoolName.KV: "cp0_pp0", PoolName.INDEXER: "cp0_pp0_c5"}
+        st = SimpleNamespace(_tag_keys=lambda ks: ks)
+        st._get_hybrid_page_component_keys = lambda ks, t, s: (
+            [f"{k}_{s}_{t.name}" for k in ks],
+            1,
+        )
+        st._batch_exist = lambda ks: probed.extend(ks) or [1] * len(ks)
+        pg = SimpleNamespace(resolve_transfers=lambda _: [kv_t, idx_t])
+        lnk = SimpleNamespace(
+            pp_rank=0, pp_stage_suffixes=[s0, {PoolName.KV: "cp0_pp1"}]
+        )
+        lnk.pool_group, lnk.storage, lnk._record_lookup = pg, st, lambda *_: None
+        assert MooncakeDirectLinker.lookup_many(lnk, [("r1", [kv_t])]) == [[1]]
+        assert probed == ["p0_cp0_pp0_kv", "p0_cp0_pp0_c5_indexer", "p0_cp0_pp1_kv"]
+        lnk.pp_stage_suffixes = [{PoolName.KV: "cp0_pp0"}, {}]
+        with self.assertRaises(KeyError):
+            MooncakeDirectLinker.lookup_many(lnk, [("r1", [kv_t])])
 
 
 if __name__ == "__main__":

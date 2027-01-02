@@ -84,6 +84,11 @@ from sglang.srt.mem_cache.index_pool_ring import (
     indexpool_ring_rows,
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
+from sglang.srt.mem_cache.kv.sizing import (
+    DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES,
+    DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD,
+    estimate_default_max_running_requests,
+)
 from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
 from sglang.srt.mem_cache.kv_cache_configurator.pool_config import MemoryPoolConfig
 from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
@@ -2175,6 +2180,7 @@ class KVCacheConfigurator:
             token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                max_running_requests=req_to_token_pool.req_to_token.shape[0],
                 is_dsa_model=is_dsa_model,
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
@@ -2983,6 +2989,7 @@ class KVCacheConfigurator:
         *,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
+        max_running_requests: int,
         is_dsa_model: bool,
         mla_pool_class: type,
         dsa_pool_class: type,
@@ -3005,14 +3012,32 @@ class KVCacheConfigurator:
             "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
         }
         if is_dsa_model:
+            hf_config = self.model_config.hf_config
             full_pool_kwargs.update(
-                index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
+                index_head_dim=get_dsa_index_head_dim(hf_config),
                 kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                     model_config=self.model_config,
                     kv_cache_dtype=self.kv_cache_dtype,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 ),
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
+                index_kpool=get_dsa_index_kpool(hf_config),
+                index_kpool_compress=get_dsa_index_kpool_compress(hf_config),
+                tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
+                max_running_requests=max_running_requests,
+                kv_scale_ue8m0=is_kimi_k31(hf_config),
+                fp8_cast_on_write=uses_dsa_fp8_cast_on_write(hf_config),
             )
+            if sizing_helpers.should_elide_dsa_index_k(
+                is_draft_worker=self.is_draft_worker,
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
+            ):
+                # Indexed by the full sub-pool's own layer order.
+                full_pool_kwargs["skip_topk_layers"] = [
+                    dsa_layer_skips_topk(hf_config, layer_id)
+                    for layer_id in self.layer_info.full_attention_layer_ids
+                ]
 
         self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
@@ -4136,14 +4161,41 @@ class KVCacheConfigurator:
         token capacity."""
         if get_memory().enable_unified_memory and self._unified_sized is not None:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
-        # Estimate pool size (used as upper bound when user specifies max_running_requests)
-        estimated = int(token_capacity / self.model_config.context_len * 512)
-        estimated = max(min(estimated, 4096), MIN_DEFAULT_MAX_RUNNING_REQUESTS)
+        context_len = self.model_config.context_len
+        if context_len > DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD:
+            pre_alloc_rows = self._req_pool_pre_alloc_size() or 0
+            rows_per_request = self._req_pool_rows(1)
+        else:
+            pre_alloc_rows = 0
+            rows_per_request = 1
+        estimated = estimate_default_max_running_requests(
+            token_capacity,
+            context_len,
+            pre_alloc_rows=pre_alloc_rows,
+            rows_per_request=rows_per_request,
+        )
 
         max_num_reqs = get_schedule().max_running_requests
         if max_num_reqs is not None:
             requested_per_worker = max(1, max_num_reqs // self.attn_dp_size)
             max_num_reqs = min(requested_per_worker, token_capacity // 2)
+            if context_len > DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD:
+                row_width = (
+                    get_req_to_token_row_width(context_len)
+                    if get_schedule().page_size is not None
+                    else context_len + 1
+                )
+                req_rows = self._req_pool_rows(max_num_reqs)
+                req_to_token_bytes = (req_rows + pre_alloc_rows + 1) * row_width * 4
+                if req_to_token_bytes > 2 * DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES:
+                    logger.warning(
+                        "Explicit --max-running-requests resolves to %d per DP worker at "
+                        "context_len=%d, allocating %.2f GiB/GPU for req_to_token alone; "
+                        "consider lowering --max-running-requests if GPU memory is tight.",
+                        max_num_reqs,
+                        context_len,
+                        req_to_token_bytes / (1 << 30),
+                    )
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
