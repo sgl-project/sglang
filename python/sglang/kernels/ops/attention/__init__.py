@@ -78,6 +78,18 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_op(
+    "attention.qsa_tcgen05_prefill_sm100",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+)
+register_op(
+    "attention.qsa_nvfp4_prefill_sm100",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103
+    | frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+register_op("attention.qsa_nvfp4_sparse_decode", KernelBackend.JIT, spec.CUDA_SM90_PLUS)
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)

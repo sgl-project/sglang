@@ -146,9 +146,9 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         kv_cache_dtype = overrides["kv_cache_dtype"] = "fp4_e4m3_block16"
         logger.info("Use fp4_e4m3_block16 KV cache by default for Qwen4 on Blackwell")
     if kv_cache_dtype == "fp4_e4m3_block16":
-        if not fp4_kv_supported:
+        if not (fp4_kv_supported or (platform.is_cuda and platform.is_sm90)):
             raise ValueError(
-                "--kv-cache-dtype fp4_e4m3_block16 requires a Blackwell GPU"
+                "--kv-cache-dtype fp4_e4m3_block16 requires a Hopper or Blackwell GPU"
             )
         if fp4_kv_unsupported_features:
             raise ValueError(
