@@ -194,9 +194,6 @@ class TestKimiLinearMoEQuantPrefix(CustomTestCase):
         self.assertIsInstance(shared.gate_up_proj.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(shared.down_proj.quant_method, UnquantizedLinearMethod)
         self._assert_routed_wna16(layer, "model.layers.1.block_sparse_moe.experts")
-        self.assertIsInstance(
-            layer.block_sparse_moe.gate.quant_method, UnquantizedLinearMethod
-        )
 
     def test_native_fused_shared_experts_ignore(self):
         """Native block_sparse_moe ignore listing fused gate_up_proj and down_proj."""
@@ -359,19 +356,14 @@ class TestKimiLinearMoEQuantPrefix(CustomTestCase):
             self._build_layer(1, ct_cfg)
 
     def test_gate_stays_unquantized_regardless_of_ignore(self):
-        """Router gate passes quant_config=None whether or not listed in ignore."""
-        ct_cfg = _make_ct_wna16_config(
-            ignore=[
-                "model.layers.1.block_sparse_moe.gate",
-                "model.layers.1.block_sparse_moe.shared_experts.gate_proj",
-                "model.layers.1.block_sparse_moe.shared_experts.up_proj",
-                "model.layers.1.block_sparse_moe.shared_experts.down_proj",
-            ]
-        )
-        layer = self._build_layer(1, ct_cfg)
-        self.assertIsInstance(
-            layer.block_sparse_moe.gate.quant_method, UnquantizedLinearMethod
-        )
+        x = torch.arange(128, dtype=torch.float32).unsqueeze(0)
+        for ignore in ([], ["model.layers.1.block_sparse_moe.gate"]):
+            with self.subTest(ignore=ignore):
+                layer = self._build_layer(1, _make_ct_wna16_config(ignore))
+                gate = layer.block_sparse_moe.gate
+                self.assertEqual(gate.weight.dtype, torch.get_default_dtype())
+                torch.nn.init.eye_(gate.weight)
+                torch.testing.assert_close(gate(x), x[:, :4])
 
 
 if __name__ == "__main__":
