@@ -115,7 +115,6 @@ def calculate_metrics(
     tpots: List[float] = []
     ttfts: List[float] = []
     e2e_latencies: List[float] = []
-    retokenized_itls: List[float] = []
 
     use_retokenized_itl = (
         accept_length is not None
@@ -154,7 +153,7 @@ def calculate_metrics(
                         continue
                     adjusted_itl = (itl + pending_itl) / num_tokens
                     pending_itl = 0.0
-                    retokenized_itls.extend([adjusted_itl] * num_tokens)
+                    itls.extend([adjusted_itl] * num_tokens)
             else:
                 itls += outputs[i].itl
             ttfts.append(outputs[i].ttft)
@@ -256,7 +255,8 @@ def calculate_metrics(
             else:
                 print("tip: install termplotlib and gnuplot to plot the metrics")
 
-    itls = retokenized_itls if use_retokenized_itl else itls
+    itl_values = np.asarray(itls or [0.0])
+    p90_itl, p95_itl, p99_itl = np.percentile(itl_values, [90, 95, 99])
     metrics = BenchmarkMetrics(
         completed=completed,
         total_input=total_input,
@@ -284,13 +284,13 @@ def calculate_metrics(
         p90_tpot_ms=np.percentile(tpots or 0, 90) * 1000,
         p95_tpot_ms=np.percentile(tpots or 0, 95) * 1000,
         p99_tpot_ms=np.percentile(tpots or 0, 99) * 1000,
-        mean_itl_ms=np.mean(itls or 0) * 1000,
-        median_itl_ms=np.median(itls or 0) * 1000,
-        std_itl_ms=np.std(itls or 0) * 1000,
-        p90_itl_ms=np.percentile(itls or 0, 90) * 1000,
-        p95_itl_ms=np.percentile(itls or 0, 95) * 1000,
-        p99_itl_ms=np.percentile(itls or 0, 99) * 1000,
-        max_itl_ms=np.max(itls or 0) * 1000,
+        mean_itl_ms=np.mean(itl_values) * 1000,
+        median_itl_ms=np.median(itl_values) * 1000,
+        std_itl_ms=np.std(itl_values) * 1000,
+        p90_itl_ms=p90_itl * 1000,
+        p95_itl_ms=p95_itl * 1000,
+        p99_itl_ms=p99_itl * 1000,
+        max_itl_ms=np.max(itl_values) * 1000,
         mean_e2e_latency_ms=np.mean(e2e_latencies or 0) * 1000,
         median_e2e_latency_ms=np.median(e2e_latencies or 0) * 1000,
         std_e2e_latency_ms=np.std(e2e_latencies or 0) * 1000,
