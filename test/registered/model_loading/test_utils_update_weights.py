@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from transformers import AutoModelForCausalLM
 
+from sglang.srt.distributed.parallel_state import get_default_distributed_backend
 from sglang.srt.entrypoints.engine import Engine
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
@@ -14,11 +15,13 @@ from sglang.srt.managers.io_struct import (
     EndWeightUpdateReqInput,
     GetWeightsByNameReqInput,
 )
+from sglang.srt.utils import get_device, get_device_module
 from sglang.srt.weight_sync.utils import update_weights
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST, CustomTestCase
 
 register_cuda_ci(est_time=49, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=65, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
 
 class AsyncEngine(Engine):
@@ -97,7 +100,7 @@ class TestUtilsUpdateWeights(CustomTestCase):
         if not dist.is_initialized():
             try:
                 dist.init_process_group(
-                    backend="nccl" if torch.cuda.is_available() else "gloo"
+                    backend=get_default_distributed_backend(get_device())
                 )
             except Exception as e:
                 raise unittest.SkipTest(
@@ -107,8 +110,10 @@ class TestUtilsUpdateWeights(CustomTestCase):
         cls.rank = dist.get_rank()
         cls.world_size = dist.get_world_size()
 
-        if torch.cuda.is_available():
-            torch.cuda.set_device(cls.rank % torch.cuda.device_count())
+        if get_device_module().is_available():
+            get_device_module().set_device(
+                cls.rank % get_device_module().device_count()
+            )
 
         # Set up environment variables
         os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
@@ -141,7 +146,9 @@ class TestUtilsUpdateWeights(CustomTestCase):
                 trust_remote_code=True,
                 low_cpu_mem_usage=True,
                 torch_dtype=(
-                    torch.float16 if torch.cuda.is_available() else torch.float32
+                    torch.float16
+                    if get_device_module().is_available()
+                    else torch.float32
                 ),
             )
         except Exception as e:
@@ -150,12 +157,12 @@ class TestUtilsUpdateWeights(CustomTestCase):
     @classmethod
     def setup_device_mesh(cls):
         """Create device mesh for testing"""
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA not available for device mesh")
+        if not get_device_module().is_available():
+            raise unittest.SkipTest("No accelerator available for device mesh")
 
         cls.device_mesh_key = "tp"
         cls.mesh = init_device_mesh(
-            "cuda", (cls.world_size,), mesh_dim_names=(cls.device_mesh_key,)
+            get_device(), (cls.world_size,), mesh_dim_names=(cls.device_mesh_key,)
         )
 
     def test_utils_update_weights(self):
@@ -191,7 +198,9 @@ class TestUtilsUpdateWeights(CustomTestCase):
                     f"Updated value must differ from the initial weight: {name}",
                 )
                 tensor = self.model.get_parameter(name)
-                params_batch.append((name, torch.full_like(tensor, value).cuda()))
+                params_batch.append(
+                    (name, torch.full_like(tensor, value).to(get_device()))
+                )
 
             await self.engine.begin_weight_update()
             try:
