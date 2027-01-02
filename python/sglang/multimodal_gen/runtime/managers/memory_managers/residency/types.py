@@ -9,6 +9,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
+    SNAPSHOT_OFFLOAD,
 )
 
 GIB_BYTES = 1024**3
@@ -41,6 +42,16 @@ ESTIMATED_PINNED_H2D_BYTES_PER_SECOND = 24 * GIB_BYTES
 # overlap layer compute like the explicit pinned path. H200 measurements put
 # their effective layer-streaming cost near 3x the pinned path.
 PAGEABLE_H2D_COST_MULTIPLIER = 3
+# Mapped layer streamed from an overflowing page cache falls back to drive
+# reads (~1 GiB/s vs 24 GiB/s assumed for pinned H2D).
+DISK_MISS_COST_MULTIPLIER = 24
+# Shared-pool stage-resident sets re-arm from their mapping on every request;
+# offer them only for small, heavily reused components.
+SHARED_POOL_STAGE_RESIDENT_MAX_BYTES = 16 * GIB_BYTES
+SHARED_POOL_STAGE_RESIDENT_MIN_USES = 4
+# Minimum exposed share of a pinned streamed layer's H2D time even when layer
+# compute exceeds H2D, accounting for PCIe/HBM contention, event sync, and hooks.
+OVERLAPPED_LAYER_RESIDUAL_FRACTION = 0.20
 AUTO_PLACEMENT_LATENCY_TOLERANCE_NS = 0
 # Allow normal measurement noise, but undo a round whose same-shape probe wall
 # time is materially slower than the original layout.
@@ -57,6 +68,8 @@ MAX_LAYERWISE_POLICY_TARGETS = 64
 MAX_LAYERWISE_PIN_TARGETS = 64
 MAX_LAYERWISE_COMPONENT_TARGETS = 4096
 
+PLACEMENT_STATUS_CACHE_HIT = "cache_hit"
+PLACEMENT_STATUS_CACHE_MISS = "cache_miss"
 PLACEMENT_STATUS_SKIPPED = "skipped"
 PLACEMENT_STATUS_ADJUSTED = "adjusted"
 PLACEMENT_STATUS_VALIDATED = "validated"
@@ -113,7 +126,6 @@ class WarmupMemoryRecord(msgspec.Struct, frozen=True):
     baseline_allocated_bytes: int
     peak_allocated_bytes: int
     succeeded: bool
-    baseline_reserved_bytes: int = 0
     peak_reserved_bytes: int = 0
     phase_peak_allocated_bytes: dict[str, int] = {}
     phase_active_components: dict[str, tuple[str, ...]] = {}
@@ -127,7 +139,6 @@ class WarmupMemoryRecord(msgspec.Struct, frozen=True):
     stage_duration_ms: dict[str, float] = {}
     step_duration_ms: tuple[float, ...] = ()
     step_duration_ms_by_stage: dict[str, tuple[float, ...]] = {}
-    stage_iterations: dict[str, tuple[int, int]] = {}
 
     def workload_units(self) -> int:
         return max(1, self.width) * max(1, self.height) * max(1, self.num_frames)
@@ -163,10 +174,6 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
     # Delta when the component is already present because of async prefetch,
     # but is not the semantic owner of this phase.
     present_device_delta_bytes: int = 0
-    # Delta for a prefetched component while another component owns the phase.
-    # The ordinary strategies use their active footprint during prefetch, so
-    # None reuses active_device_delta_bytes.
-    concurrent_prefetch_device_delta_bytes: int | None = None
     inactive_device_delta_bytes: int = 0
     # None preserves the historical derived target for hand-built callers:
     # partial layerwise targets remain layerwise, every other option is
@@ -175,6 +182,15 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
     current_placement: bool = False
     target_device_weight_bytes: int = 0
     target_pinned_host_bytes: int = 0
+    # Page cache returned to a shared host/device pool when this target stops
+    # streaming its layers from the checkpoint mapping.
+    released_cache_bytes: int = 0
+    # Overlappable pinned streamed-layer traffic (prefetch_size >= 1, uses > 1),
+    # excluding the cold first-layer load, plus total managed layer calls.
+    overlappable_streamed_bytes: int = 0
+    overlappable_streamed_transfers: int = 0
+    total_managed_layer_calls: int = 0
+    unclamped_h2d_bytes_per_request: int | None = None
 
     def target_mode(self) -> str:
         if self.target_residency_mode is not None:
@@ -186,15 +202,12 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
             return LAYERWISE_OFFLOAD
         return RESIDENT
 
-    def concurrent_prefetch_delta(self) -> int:
-        if self.concurrent_prefetch_device_delta_bytes is not None:
-            return self.concurrent_prefetch_device_delta_bytes
-        return self.active_device_delta_bytes
-
     def option_key(self) -> str:
         target_mode = self.target_mode()
         if target_mode == COMPONENT_OFFLOAD:
             return f"{self.component_name}:component-offload"
+        if target_mode == SNAPSHOT_OFFLOAD:
+            return f"{self.component_name}:snapshot-offload"
         if self.target_layerwise_resident_layers is None:
             return f"{self.component_name}:resident"
         layer_counts = ",".join(
@@ -245,10 +258,6 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # future growth: the current placement was measured against the physical
     # budget and must not become retroactively infeasible after a rollback.
     planning_headroom_correction_bytes: int = 0
-    # Allocation ceilings fixed by the first successful calibration, kept
-    # apart from the card budget so a later probe cannot raise them.
-    peak_allocation_limit_bytes: int | None = None
-    phase_allocation_limit_bytes: dict[str, int] = {}
     target_workload_measured: bool = False
     observed_reserved_bytes: int = 0
     estimated_peak_bytes_by_phase: dict[str, int] = {}
@@ -259,6 +268,9 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     current_device_weight_bytes_by_component: dict[str, int] = {}
     current_active_weight_bytes_by_component: dict[str, int] = {}
     node_rank: int = 0
+    # Host and device share one physical pool (GB10, Jetson): pinned host
+    # bytes reduce the pool available to every device phase.
+    host_shares_device_pool: bool = False
     pinned_host_bytes: int = 0
     host_pin_capacity_bytes: int = 0
     host_transition_headroom_bytes: int = 0
@@ -277,7 +289,6 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # must select a lower-memory complete target state instead of treating the
     # measured zero-delta placement as feasible.
     warmup_oom: bool = False
-    require_feasible_placement: bool = False
     # Free VRAM shrank after startup: enforce the live budget on measured
     # phases without adding synthetic full-weight phases for observed components.
     enforce_measured_budget: bool = False
@@ -315,6 +326,8 @@ class AppliedResidencyChange(msgspec.Struct, frozen=True):
     previous_host_pin_budget_state: tuple[int, int] | None = None
     pinned_host_changed: bool = False
     applied_device_delta_bytes: int = 0
+    previous_snapshot_pinned: bool = False
+    target_residency_mode: str | None = None
 
 
 def residency_device_growth_bytes(candidate: ResidencyTarget) -> int:

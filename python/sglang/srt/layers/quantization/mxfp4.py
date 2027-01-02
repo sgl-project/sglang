@@ -62,6 +62,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_flashinfer_available,
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_sail,
     is_xpu,
@@ -1522,6 +1523,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 layer.moe_runner_config, "gate_up_interleaved", True
             )
 
+            if is_gfx1250_supported():
+                # The Triton runner's rule: only GPT-OSS experts keep a checkpoint's
+                # interleaved rows. The others load w1 and w3 into halves, whatever
+                # the flag says; for SiTU gemm1_alpha is its beta.
+                config = layer.moe_runner_config
+                gpt_oss = config.activation == "silu" and config.gemm1_alpha is not None
+                self._shuffle_aiter_gfx1250_weights(
+                    layer, gate_up_interleaved and gpt_oss
+                )
+                return
+
             if gate_up_interleaved:
                 layer.w13_weight.view(torch.uint8).copy_(
                     layer.w13_weight.data.view(torch.uint8)
@@ -2075,9 +2087,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # MXFP4 hard-codes Swiglu in the AITER kernel path, so the
             # checkpoint's "silu" has to be translated. K3's SiTU and Ergo's
             # non-gated ReLU² are the activations the kernel selects on its
-            # own -- leave them alone.
+            # own -- leave them alone. AITER's Swiglu is GPT-OSS's, and the
+            # gfx1250 kernel also has SiLU, so only gemm1_alpha asks for it there.
             aiter_config = moe_runner_config
-            if aiter_config.activation not in ("situ", "relu2"):
+            if aiter_config.activation not in ("situ", "relu2") and not (
+                is_gfx1250_supported() and aiter_config.gemm1_alpha is None
+            ):
                 aiter_config = replace(aiter_config, activation="swiglu")
             self.runner = MoeRunner(moe_runner_backend, aiter_config)
         elif (
@@ -2557,6 +2572,39 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
         layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
 
+    @staticmethod
+    def _shuffle_aiter_gfx1250_weights(
+        layer: torch.nn.Module, gate_up_interleaved: bool
+    ) -> None:
+        # AITER's gfx1250 fused_moe reads w13 weights, scales and bias with gate and up
+        # rows alternating, and block scales in its own n32k4 layout.
+        from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+        num_local_experts, n, _ = layer.w13_weight.shape
+        w13_order = {}
+        if not gate_up_interleaved:
+            w13_order = {"is_guinterleave": True, "gate_up": True}
+            w13_bias = getattr(layer, "w13_weight_bias", None)
+            if w13_bias is not None:
+                w13_bias.data = (
+                    w13_bias.data.view(-1, 2, n // 2).transpose(1, 2).reshape(-1, n)
+                )
+
+        layer.w13_weight.data = moe_shuffle_weight(
+            layer.w13_weight.data, num_local_experts, **w13_order
+        )
+        layer.w2_weight.data = moe_shuffle_weight(
+            layer.w2_weight.data, num_local_experts
+        )
+        layer.w13_weight.is_shuffled = True
+        layer.w2_weight.is_shuffled = True
+        w13_scale = moe_shuffle_scale(
+            layer.w13_weight_scale.data, num_local_experts, **w13_order
+        )
+        w2_scale = moe_shuffle_scale(layer.w2_weight_scale.data, num_local_experts)
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
+
     def _apply_aiter(self, layer, dispatch_output) -> CombineInput:
         """MXFP4 MoE via the AITER runner.
 
@@ -2595,7 +2643,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 x, (0, self.hidden_pad), mode="constant", value=0.0
             )
         fused_moe_kwargs = None
-        if getattr(layer, "situ_gate_up_interleaved", False):
+        if getattr(layer, "situ_gate_up_interleaved", False) or (
+            is_gfx1250_supported() and self.moe_runner_config.is_gated
+        ):
             from aiter.ops.flydsl.moe_common import GateMode
 
             fused_moe_kwargs = {"gate_mode": GateMode.INTERLEAVE.value}

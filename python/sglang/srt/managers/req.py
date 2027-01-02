@@ -516,6 +516,7 @@ class Req(ReqDllmMixin):
         # Full-KV-derived boundary whose SWA window should be inserted after
         # the current prefill pass.
         self.swa_branching_seqlen: Optional[int] = None
+        self.swa_checkpoint_hint: Optional[int] = None
 
         # for cross-encoder model
         self.token_type_ids = token_type_ids

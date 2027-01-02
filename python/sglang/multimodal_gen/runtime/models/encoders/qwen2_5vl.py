@@ -1050,6 +1050,11 @@ class Qwen2_5_VLForConditionalGeneration(TextEncoder):
         self.generation_config = generation_config
 
         self.config = config
+        self.caption_decoder = None
+
+    def release_cuda_graphs(self) -> None:
+        # The caption graph holds addresses of resident encoder weights.
+        self.caption_decoder = None
 
     @torch.no_grad()
     def forward(

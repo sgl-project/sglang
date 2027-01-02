@@ -64,6 +64,11 @@ def make_server(monkeypatch, tmp_path):
         platform = platform_cls(memory_gib, shared_memory=shared_memory)
         monkeypatch.setattr(args_module, "current_platform", platform)
         monkeypatch.setattr(auto_tune_module, "current_platform", platform)
+        monkeypatch.setattr(
+            auto_tune_module,
+            "physical_host_memory_available_bytes",
+            lambda: int(memory_gib * 1024**3),
+        )
         monkeypatch.setattr(image_config, "current_platform", platform)
         monkeypatch.setattr(video_config, "current_platform", platform)
         monkeypatch.setattr(
