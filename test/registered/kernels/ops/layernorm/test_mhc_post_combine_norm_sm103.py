@@ -41,7 +41,9 @@ def _post_inputs(m: int, seed: int = 0):
     return x, residual, post, comb, pre, weight
 
 
-@pytest.mark.parametrize("m", [0, 16, 32, 33, 128, 129, 152, 153, 256, 640, 641])
+@pytest.mark.parametrize(
+    "m", [0, 16, 32, 33, 128, 129, 152, 153, 256, 304, 305, 640, 645, 800, 1024, 2048]
+)
 @pytest.mark.parametrize("quant", [False, True])
 def test_post_combine_sm103_matches_fallback_across_boundaries(
     m: int, quant: bool, monkeypatch: pytest.MonkeyPatch
@@ -89,7 +91,22 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
                 assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
 
 
-@pytest.mark.parametrize("m", [16, 48, 256, 641])
+@pytest.mark.parametrize("m", [640, 800, 1024, 2048, 2049])
+def test_post_combine_sm103_dispatch_matches_fallback(m, monkeypatch):
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        mhc_post_combine_norm_decode,
+    )
+
+    inputs = _post_inputs(m)
+    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "0")
+    ref_upd, ref_y, _, _ = mhc_post_combine_norm_decode(*inputs, EPS)
+    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "1")
+    upd, y, _, _ = mhc_post_combine_norm_decode(*inputs, EPS)
+    assert torch.equal(upd, ref_upd)
+    torch.testing.assert_close(y.float(), ref_y.float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("m", [16, 48, 256, 641, 645, 800, 1024])
 @pytest.mark.parametrize("block_m", [64, 128])
 def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
     m: int, block_m: int
@@ -230,6 +247,43 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
     assert torch.equal(g_y, ref_y)
     assert torch.equal(g_q.view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(g_sf, ref_sf)
+
+
+@pytest.mark.parametrize("m", [0, 16, 48, 128, 304, 768, 960, 1344])
+def test_post_combine_sm103_skip_output_matches_full_quant(m: int):
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
+    )
+
+    x, residual, post, comb, pre, weight = _post_inputs(m, seed=41)
+    ref_upd, _, ref_q, ref_sf = mhc_post_combine_norm_decode_sm103(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+        skip_output=False,
+    )
+    skip_upd, skip_y, skip_q, skip_sf = mhc_post_combine_norm_decode_sm103(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+        skip_output=True,
+    )
+    assert skip_y.shape == (m, HIDDEN) and skip_y.dtype == torch.bfloat16
+    assert torch.equal(skip_upd, ref_upd)
+    assert torch.equal(skip_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(skip_sf, ref_sf)
 
 
 if __name__ == "__main__":

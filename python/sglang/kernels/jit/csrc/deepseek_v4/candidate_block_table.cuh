@@ -26,16 +26,16 @@ namespace sglang {
 /// Counting sort over a per-row bitmap (one bit per block, 16 KiB for a 1M-token
 /// row): single-bit words are emitted by their owner, denser words go to a
 /// block-wide queue the warps drain one lane per bit.
-template <uint32_t kWords = 4>
+template <uint32_t kBlockThreads = 1024, uint32_t kWords = 4>
 struct CandidateBlockTableConfig {
-  static constexpr uint32_t kBlockSize = 1024;
-  static constexpr uint32_t kOccupancy = 2;
+  static constexpr uint32_t kBlockSize = kBlockThreads;
+  static constexpr uint32_t kOccupancy = kBlockThreads <= 256 ? 6 : (kBlockThreads <= 512 ? 4 : 2);
   static constexpr uint32_t kNumWarps = kBlockSize / device::kWarpThreads;
   static constexpr uint32_t kBlockTokens = 8;
   static constexpr uint32_t kMaxSeqLen = kWords * 32 * kBlockSize;  // blocks
   static constexpr uint32_t kMaxTopK = 2048;
   static constexpr uint32_t kWordsPerThread = kMaxSeqLen / 32 / kBlockSize;
-  static_assert((kWords == 4 || kWords == 8) && kNumWarps == device::kWarpThreads);
+  static_assert((kWords == 4 || kWords == 8) && kNumWarps <= device::kWarpThreads);
   static constexpr int32_t kPad = std::numeric_limits<int32_t>::max();
   using word_vec_t = device::AlignedVector<uint32_t, kWordsPerThread>;
   struct WriteItem {
@@ -44,7 +44,7 @@ struct CandidateBlockTableConfig {
   };
   struct Smem {
     uint32_t queue_size;
-    uint32_t warp_sum[kNumWarps];
+    uint32_t warp_sum[device::kWarpThreads];
     union {
       alignas(16) uint32_t bitmap[kMaxSeqLen / 32];
       WriteItem write_queue[kMaxTopK];  // a queued word holds >= 2 of the topk bits
@@ -65,12 +65,13 @@ struct CandidateBlockTableParams {
 };
 
 /// One CTA per row.
-template <bool kUsePDL, uint32_t kWords>
-__global__
-__launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockTableConfig<kWords>::kOccupancy)  //
+template <bool kUsePDL, uint32_t kBlockThreads, uint32_t kWords>
+__global__ __launch_bounds__(
+    CandidateBlockTableConfig<kBlockThreads, kWords>::kBlockSize,
+    CandidateBlockTableConfig<kBlockThreads, kWords>::kOccupancy)  //
     void sort_blocks_transform(const __grid_constant__ CandidateBlockTableParams params) {
   using namespace device;
-  using C = CandidateBlockTableConfig<kWords>;
+  using C = CandidateBlockTableConfig<kBlockThreads, kWords>;
   __shared__ typename C::Smem smem;
   const auto bx = blockIdx.x;
   const auto tx = threadIdx.x;
@@ -129,7 +130,7 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
   const auto warp_inc = warp::inclusive_sum(local, lane_id);
   if (lane_id == kWarpThreads - 1) smem.warp_sum[warp_id] = warp_inc;
   __syncthreads();  // also: every thread holds its words, the bitmap may become the queue
-  const auto peer_sum = smem.warp_sum[lane_id];
+  uint32_t const peer_sum = lane_id < C::kNumWarps ? smem.warp_sum[lane_id] : 0u;
   const auto warp_prefix = warp::reduce_sum(lane_id < warp_id ? peer_sum : 0u);
   const auto total = warp::reduce_sum(peer_sum);
   uint32_t base = warp_prefix + warp_inc - local;
@@ -177,15 +178,19 @@ struct CandidateBlockTableKernel {
     host::RuntimeCheck(page_table.ndim() == 2, "page_table must be two-dimensional");
     const auto capacity = static_cast<uint64_t>(page_table.size(1)) * page_size;
     host::RuntimeCheck(capacity <= 2 * 1024 * 1024, "candidate block table supports at most 2M tokens");
-    if (capacity <= 1024 * 1024) {
-      launch<4>(indices, seq_lens, page_table, out_pages, page_size);
+    if (capacity <= 256 * 1024) {
+      launch<256, 4>(indices, seq_lens, page_table, out_pages, page_size);
+    } else if (capacity <= 512 * 1024) {
+      launch<512, 4>(indices, seq_lens, page_table, out_pages, page_size);
+    } else if (capacity <= 1024 * 1024) {
+      launch<1024, 4>(indices, seq_lens, page_table, out_pages, page_size);
     } else {
-      launch<8>(indices, seq_lens, page_table, out_pages, page_size);
+      launch<1024, 8>(indices, seq_lens, page_table, out_pages, page_size);
     }
   }
 
  private:
-  template <uint32_t kWords>
+  template <uint32_t kBlockThreads, uint32_t kWords>
   static void launch(
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView seq_lens,
@@ -193,7 +198,7 @@ struct CandidateBlockTableKernel {
       const tvm::ffi::TensorView out_pages,
       const uint32_t page_size) {
     using namespace host;
-    using C = CandidateBlockTableConfig<kWords>;
+    using C = CandidateBlockTableConfig<kBlockThreads, kWords>;
     auto B = SymbolicSize{"batch_size"};
     auto K = SymbolicSize{"topk_blocks"};
     auto Si = SymbolicSize{"indices_stride"};
@@ -222,7 +227,7 @@ struct CandidateBlockTableKernel {
     };
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
-        .launch(sort_blocks_transform<kPDL, kWords>, params);
+        .launch(sort_blocks_transform<kPDL, kBlockThreads, kWords>, params);
   }
 };
 

@@ -1565,6 +1565,14 @@ class LogitsProcessor(nn.Module):
                 )
             local_logits = self._compute_lm_head(hidden_states, lm_head, embedding_bias)
             apply_logit_scale(local_logits, self.logit_scale)
+            if (
+                self.defer_verify_gather
+                and not self.vp_sharded_verify
+                and logits_metadata.forward_mode.is_target_verify()
+                and local_logits.is_cuda
+                and local_logits.is_contiguous()
+            ):
+                return local_logits
             gather = vocab_gather_for(
                 group, local_width=local_logits.shape[1], dtype=local_logits.dtype
             )
@@ -1593,6 +1601,14 @@ class LogitsProcessor(nn.Module):
             embedding_bias,
         )
         apply_logit_scale(local_logits, self.logit_scale)
+        if (
+            self.defer_verify_gather
+            and not self.vp_sharded_verify
+            and logits_metadata.forward_mode.is_target_verify()
+            and local_logits.is_cuda
+            and local_logits.is_contiguous()
+        ):
+            return local_logits
         out = logits_metadata.next_token_logits_buffer if use_logits_buffer else None
         if out is not None and tuple(out.shape) != (local_rows, self.vocab_size):
             out = None
@@ -1861,15 +1877,43 @@ class LogitsProcessor(nn.Module):
         )
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+        return (self.defer_verify_gather or self.vp_sharded_verify) and logits.shape[
+            -1
+        ] < self.vocab_size
 
     def finish_deferred_gather(
-        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+        self,
+        logits: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        *,
+        local_rows: Optional[int] = None,
     ) -> torch.Tensor:
-        """The TP all-gather a deferred target verify left to the caller. ``out`` (FP32 [rows, vocab]) is
-        where the whole-vocab logits go when it fits: storage the caller already holds, such as the graph's
-        logits buffer, which a deferred verify leaves unwritten. The one-shot gather allocates a rows x vocab
-        tensor plus a rank-major staging of the same size, neither of which the KV pool sizing counts."""
+        if self._lm_head_vp_group is not None:
+            group = self._lm_head_vp_group
+            if self._lm_head_vp_spans_replicas:
+                rows = (
+                    logits.shape[0] // group.world_size
+                    if local_rows is None
+                    else int(local_rows)
+                )
+                return self._mask_invalid_vocab_columns(
+                    row_all_to_all(
+                        group,
+                        logits,
+                        local_rows=rows,
+                        vocab_size=self.vocab_size,
+                        softcap=self.final_logit_softcapping,
+                    )
+                )
+            gather = vocab_gather_for(
+                group, local_width=logits.shape[1], dtype=logits.dtype
+            )
+            full = gather(logits)[:, : self.vocab_size].float()
+            if self.final_logit_softcapping:
+                full = self.final_logit_softcapping * torch.tanh(
+                    full / self.final_logit_softcapping
+                )
+            return self._mask_invalid_vocab_columns(full)
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         if out is not None and self._fits_gather_out(logits, out):

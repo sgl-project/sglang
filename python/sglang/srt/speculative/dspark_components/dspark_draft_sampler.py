@@ -386,12 +386,19 @@ def _alloc_step_logits(
 
 
 def make_draft_sampler_buffers(
-    *, model, gamma: int, max_bs: int, device, greedy_draft: bool, sharded_accept: bool
+    *,
+    model,
+    gamma: int,
+    max_bs: int,
+    device,
+    greedy_draft: bool,
+    sharded_accept: bool,
+    vp_size: int = 1,
 ) -> DraftSamplerBuffers:
     step_logits = (
         None
         if greedy_draft
-        else _alloc_step_logits(model, max_bs, gamma, sharded_accept, device)
+        else _alloc_step_logits(model, vp_size * max_bs, gamma, sharded_accept, device)
     )
     return DraftSamplerBuffers(
         params=_make_draft_params(max_bs, device),

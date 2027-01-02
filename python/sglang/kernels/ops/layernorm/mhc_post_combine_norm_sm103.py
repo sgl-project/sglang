@@ -42,7 +42,7 @@ def _mhc_post_combine_norm_decode_sm103(
     pre: torch.Tensor,
     weight: torch.Tensor,
     updated: torch.Tensor,
-    normalized: torch.Tensor,
+    normalized: Optional[torch.Tensor],
     q: Optional[torch.Tensor],
     sf: Optional[torch.Tensor],
     eps: float,
@@ -88,6 +88,7 @@ def mhc_post_combine_norm_decode_sm103(
     quant: bool = False,
     moe_input: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = None,
     residual_ready_before_pdl: bool = False,
+    skip_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """SM103a fused mHC post + combine + RMSNorm (+ optional MXFP8 / MegaMoE quant)."""
     m = x.shape[0]
@@ -106,6 +107,7 @@ def mhc_post_combine_norm_decode_sm103(
         q = None
         sf = None
 
+    omit_bf16 = skip_output and quant and moe_input is None
     _mhc_post_combine_norm_decode_sm103(
         x,
         residual,
@@ -114,7 +116,7 @@ def mhc_post_combine_norm_decode_sm103(
         pre,
         weight,
         updated,
-        normalized,
+        None if omit_bf16 else normalized,
         q,
         sf,
         eps,

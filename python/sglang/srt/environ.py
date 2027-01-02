@@ -718,6 +718,19 @@ class Envs:
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_nv_mega_default)
+    # DSpark V4.1 draft MXFP8 dense GEMM optimization: unlock FlashInfer autotuning
+    # for draft projections (incl. main_proj and CommitKvProj), fuse draft wq_a+wkv,
+    # and consume pre-quantized Mxfp8SwizzledInput from fused mHC+RMSNorm.
+    SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE = EnvBool(True)
+    # SM103 selective cuDNN dispatch for dense MXFP8 GEMMs where cuDNN beats CuTe-DSL.
+    SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH = EnvBool(True)
+    # SM103a CUDA fast path for DSpark Markov draft step sampling.
+    SGLANG_OPT_DSPARK_BF16_STEP_BIAS = EnvBool(True)
+    # Skip dead BF16 normalized output write in mhc_post_combine_norm_sm103 when quant=True
+    # and the downstream attention layer consumes only the MXFP8 swizzled pair.
+    SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16 = EnvBool(True)
+    # SM103a fused Engram gate + mHC combine + RMSNorm (+ MXFP8 quant) kernel.
+    SGLANG_OPT_SM103_ENGRAM_GATE_FUSED = EnvBool(True)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
@@ -1986,12 +1999,23 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
+    # On disaggregated decode workers with an explicit --max-running-requests
+    # cap, shrink the default MegaMoE symmetric buffer token cap down to the
+    # decode requirement aligned to DeepGEMM's token alignment (1920). Explicit
+    # SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK always wins.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_AUTO_SIZE_DECODE_BUFFER = EnvBool(True)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a baseline
     # residency margin (on top of SMs reserved for concurrent HiCache/HiSparse
     # kernel IO) so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    # SM103a (GB300) fast JIT MegaGate for decode batches (M<=192, N=384, K=5120, top_k in {6,8}).
+    SGLANG_OPT_SM103_FAST_MEGA_GATE = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # SM103 (GB300) FP8xFP4 MegaMoE tuning: expected_m-based BLOCK_M=96 tier
+    # ([24.0, 56.5]) and SIMT dispatch pull for BLOCK_M<=128 (respects explicit
+    # DG_MEGA_MOE_* overrides).
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING = EnvBool(True)
 
     # ===================================================================
     # Top-k kernels

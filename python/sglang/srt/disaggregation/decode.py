@@ -607,16 +607,21 @@ class _PendingReceive(msgspec.Struct, frozen=True):
     refresh: Callable[[], Tuple[Any, Optional[List]]]
 
 
-def _stage_payload_to_host(payload):
+def _stage_payload_to_host(payload, record_stream=None):
     if isinstance(payload, torch.Tensor):
         if payload.numel() == 0:
             return torch.empty(payload.shape, dtype=payload.dtype).numpy()
         src = payload if payload.is_contiguous() else payload.contiguous()
+        if record_stream is not None and src.is_cuda:
+            src.record_stream(record_stream)
         host = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
         host.copy_(src, non_blocking=True)
         return host.numpy()
     if isinstance(payload, (list, tuple)):
-        return type(payload)(_stage_payload_to_host(item) for item in payload)
+        return type(payload)(
+            _stage_payload_to_host(item, record_stream=record_stream)
+            for item in payload
+        )
     return payload
 
 
@@ -689,6 +694,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+    _publish_stream: Optional[torch.cuda.Stream] = None
 
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
@@ -756,7 +762,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # and XPU), so this cannot alias a stream that waits on the forward; on ROCm,
         # high-priority NCCL streams share the pool, a slot repeating every 32 draws.
         self._publish_stream = (
-            self._device_module.Stream(priority=-1) if self._defer_publish else None
+            self._device_module.Stream(priority=-1)
+            if self._defer_publish
+            or (torch.cuda.is_available() and get_schedule().launches_before_result)
+            else None
         )
         self.tp_rank = parallel.tp_rank
         self.gpu_id = gpu_id
@@ -2152,6 +2161,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self.scheduler.enable_hisparse
             and torch.cuda.is_available()
             and not _is_fake_transfer(decode_req.req)
+            and not (
+                _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
+            )
         )
 
         state_indices: Optional[List] = self.state_transfer_payloads(
@@ -2324,16 +2336,47 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_pages = self._transfer_page_indices_on_device(
                 decode_req, kv_indices, page_size
             )
-            page_indices = _stage_payload_to_host(device_pages)
-            state_indices = _stage_payload_to_host(state_indices)
-            # Fence both the D2H and the prior forward before exposing reused pages.
-            device_module = self.scheduler.device_module
-            if wait_for_forward:
-                forward_done = device_module.Event()
-                forward_done.record(stream=self.scheduler.forward_stream)
-                device_module.current_stream().wait_event(forward_done)
-            readback_ready = device_module.Event()
-            readback_ready.record()
+            caller_stream = self._device_module.current_stream()
+            publish_stream = self._publish_stream
+            if (
+                wait_for_forward
+                and publish_stream is None
+                and torch.cuda.is_available()
+            ):
+                publish_stream = self._device_module.Stream(priority=-1)
+                self._publish_stream = publish_stream
+            use_publish_stream = (
+                wait_for_forward
+                and publish_stream is not None
+                and publish_stream != caller_stream
+            )
+            if use_publish_stream:
+                alloc_done = self.scheduler.device_module.Event()
+                alloc_done.record(stream=caller_stream)
+                publish_stream.wait_event(alloc_done)
+                stream_ctx = self._device_module.stream(publish_stream)
+                event_stream = publish_stream
+                stage_stream = publish_stream
+            else:
+                stream_ctx = contextlib.nullcontext()
+                event_stream = caller_stream
+                stage_stream = None
+
+            with stream_ctx:
+                page_indices = _stage_payload_to_host(
+                    device_pages, record_stream=stage_stream
+                )
+                state_indices = _stage_payload_to_host(
+                    state_indices, record_stream=stage_stream
+                )
+                # Fence both the D2H and the prior forward off caller_stream
+                # so the schedule stream is never stalled behind forward_stream.
+                if wait_for_forward:
+                    forward_done = self.scheduler.device_module.Event()
+                    forward_done.record(stream=self.scheduler.forward_stream)
+                    event_stream.wait_event(forward_done)
+                readback_ready = self._device_module.Event()
+                readback_ready.record(stream=event_stream)
         else:
             page_indices = self._transfer_page_indices(
                 decode_req, kv_indices, page_size
@@ -2384,6 +2427,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         args = (page_indices, decode_req.metadata_buffer_index, state_indices)
         if ready is not None:
             decode_req.pending_metadata = (ready, args, metadata_kwargs)
+        elif isinstance(self.transfer_queue, DecodeTransferQueue):
+            self.transfer_queue.dispatch_send_metadata(
+                decode_req, args, metadata_kwargs
+            )
         else:
             self.transfer_queue.dispatch_send_metadata(
                 decode_req, args, metadata_kwargs

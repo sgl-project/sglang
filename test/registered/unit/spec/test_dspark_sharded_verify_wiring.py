@@ -322,6 +322,7 @@ def _gate_worker(
     shard = VocabShard(start=GATE_RANK * width, width=width, gather=None)
     worker = SimpleNamespace(
         _sharded_accept=True,
+        _vp_verify=None,
         _vp_shard=None,
         _hosts_draft=True,
         _verify_epilogue=None,

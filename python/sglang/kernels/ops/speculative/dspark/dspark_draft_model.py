@@ -335,12 +335,23 @@ def commit_kv_proj_fused(
                 ),
             )
         else:
+            extra_kwargs = {}
+            min_tokens = quant_method.mxfp8_prefill_autotune_min_tokens
+            if min_tokens is not None:
+                num_tokens = main_x.numel() // main_x.shape[-1]
+                if num_tokens >= min_tokens:
+                    from sglang.srt.layers.quantization.mxfp8_input import (
+                        batch_invariant_or_deterministic,
+                    )
+
+                    extra_kwargs["pin_tactic"] = batch_invariant_or_deterministic()
             kv_all = quant_method.w8a8_mxfp8_linear(
                 input=main_x,
                 weight=stacked.weight,
                 weight_scale=stacked.mxfp8_scale,
                 input_scale=None,
                 bias=None,
+                **extra_kwargs,
             )
     elif stacked.fp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
@@ -373,12 +384,24 @@ class _StackedWkvWeight(msgspec.Struct):
 
 
 def _stacked_wkv_weight(*, wkv_linears: list[torch.nn.Module]) -> _StackedWkvWeight:
-    key = id(wkv_linears[0])
+    key = tuple(id(m) for m in wkv_linears)
     cached = _STACKED_WEIGHT_CACHE.get(key)
     if cached is None:
         cached = _build_stacked_wkv_weight(wkv_linears=wkv_linears)
         _STACKED_WEIGHT_CACHE[key] = cached
     return cached
+
+
+def stacked_wkv_mxfp8_weight_and_scale(
+    *, wkv_linears: list[torch.nn.Module]
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Return stacked (weight, swizzled_mxfp8_scale) for CommitKvProj if supported."""
+    if not wkv_linears or not _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
+        return None
+    stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
+    if stacked.mxfp8_scale is None:
+        return None
+    return stacked.weight, stacked.mxfp8_scale
 
 
 def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:

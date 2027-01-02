@@ -259,7 +259,7 @@ def accept_sampling_sharded(
     Returns (correct_len int32, bonus int64, cap_trim_lens int32), each [bs].
 
     candidates     [bs, slots]
-    target_logits  [bs * slots, vocab], or [bs * slots, >= width] for a vocab shard
+    target_logits  [bs * slots, vocab] (or [bs * slots, shard_width] if sharded)
     draft_logits   [bs, gamma, padded]
     temperatures   [bs]
     key, offset    the draft's Philox key and its block counter

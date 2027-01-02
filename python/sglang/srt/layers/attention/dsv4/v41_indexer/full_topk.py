@@ -194,6 +194,7 @@ class FullTopKIndexer:
                     plan,
                     metadata.max_compressed_seq_len,
                     indices=indices,
+                    use_bq6=metadata.use_bq6_mqa,
                 )
                 # TODO(dark): add bf16 topk
                 self.selector.paged_from_metadata(
@@ -214,6 +215,7 @@ class FullTopKIndexer:
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
             indices=indices,
+            use_bq6=metadata.use_bq6_mqa,
         )
         # TODO(dark): add bf16 topk
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
