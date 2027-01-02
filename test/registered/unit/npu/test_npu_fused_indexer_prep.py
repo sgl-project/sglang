@@ -510,6 +510,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
                         extend_prefix_lens_cpu=list(prefix_lens),
                         extend_seq_lens_cpu=list(extend_lens),
                         extend_seq_lens=ext_t,
+                        input_ids=torch.zeros(padded, dtype=torch.int64),
                         seq_lens=seq_lens,
                         attn_cp_metadata=None,
                         out_cache_loc=torch.arange(padded, dtype=torch.int64),
