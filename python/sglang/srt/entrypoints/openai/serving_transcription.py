@@ -739,7 +739,12 @@ class OpenAIServingTranscription(OpenAIServingBase):
         last_char = ""
 
         try:
-            chunks = split_audio_chunks(request.audio_data, state.chunk_size_sec)
+            chunks = await asyncio.to_thread(
+                split_audio_chunks,
+                audio_data=request.audio_data,
+                chunk_size_sec=state.chunk_size_sec,
+                model_sample_rate=self._adapter.model_sample_rate,
+            )
 
             for i, chunk_audio in enumerate(chunks):
                 if await raw_request.is_disconnected():

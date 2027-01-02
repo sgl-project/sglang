@@ -13,6 +13,8 @@ from sglang.srt.entrypoints.openai.transcription_adapters.base import (
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.multimodal.audio_from_video import is_audio_container
+from sglang.srt.multimodal.media_io import load_audio
 
 logger = logging.getLogger(__name__)
 
@@ -96,18 +98,23 @@ class StreamingASRState:
         return self._record_emit(" ".join(all_words[common_count:]))
 
 
-def split_audio_chunks(audio_data: bytes, chunk_size_sec: float) -> List[bytes]:
+def split_audio_chunks(
+    audio_data: bytes, chunk_size_sec: float, *, model_sample_rate: int = 16000
+) -> List[bytes]:
     if not audio_data:
         raise ValueError("audio_data is empty")
     if chunk_size_sec <= 0:
         raise ValueError(f"chunk_size_sec must be positive, got {chunk_size_sec}")
-    audio_file = io.BytesIO(audio_data)
-    try:
-        data, sample_rate = sf.read(audio_file, dtype="float32")
-    except sf.LibsndfileError as e:
-        raise ValueError(f"failed to decode audio: {e}") from e
-    if len(data.shape) > 1:
-        data = data.mean(axis=1)
+    if is_audio_container(audio_data[:16]):
+        sample_rate = model_sample_rate
+        data = load_audio(audio_data, sr=sample_rate, mono=True)
+    else:
+        try:
+            data, sample_rate = sf.read(io.BytesIO(audio_data), dtype="float32")
+        except sf.LibsndfileError as e:
+            raise ValueError(f"failed to decode audio: {e}") from e
+        if data.ndim > 1:
+            data = data.mean(axis=1)
     chunk_size_samples = int(chunk_size_sec * sample_rate)
     total_samples = len(data)
     chunks = []
