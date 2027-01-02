@@ -370,12 +370,18 @@ def _evict_until_allocatable(
 
 def retraction_needs_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+    *,
+    has_unbacked_draft_state: bool = False,
 ) -> bool:
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    if isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
+    # Models with unbacked draft state (e.g. Inkling2 MTP's draft SWA KV + f_rnn)
+    # and HiSparse allocators cannot take a host copy and require prefill recomputation.
+    if has_unbacked_draft_state or isinstance(
+        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
+    ):
         return True
     pool = token_to_kv_pool_allocator.get_kvcache()
     # Ascend split KV stores main KV at the indexer's physical token IDs.
@@ -415,13 +421,18 @@ def register_cpu_retraction_draft_pools(
 
 
 def decode_retraction_strategy(
-    allocator: BaseTokenToKVPoolAllocator, backend: str
+    allocator: BaseTokenToKVPoolAllocator,
+    backend: str,
+    *,
+    has_unbacked_draft_state: bool = False,
 ) -> Literal["abort", "rebootstrap", "snapshot"]:
     """Select the pool's backup path before checking individual requests."""
     state = allocator.state
     if backend == "none" or (state is not None and not state.backs_up_state):
         return "abort"
-    if retraction_needs_rebootstrap(allocator):
+    if retraction_needs_rebootstrap(
+        allocator, has_unbacked_draft_state=has_unbacked_draft_state
+    ):
         return "rebootstrap"
     if backend not in ("cpu_tensor", "host_pool"):
         raise ValueError(f"Unknown retraction backup backend: {backend}")
@@ -507,11 +518,15 @@ def backup_kv_cache(
     req_to_token_pool: ReqToTokenPool,
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
     backend: str,
+    *,
+    has_unbacked_draft_state: bool = False,
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
     strategy = decode_retraction_strategy(
-        allocator=token_to_kv_pool_allocator, backend=backend
+        allocator=token_to_kv_pool_allocator,
+        backend=backend,
+        has_unbacked_draft_state=has_unbacked_draft_state,
     )
     if strategy == "abort":
         return False
