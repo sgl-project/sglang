@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -10,6 +11,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.speculative import multi_layer_eagle_worker_v2 as worker_module
 from sglang.srt.speculative.multi_layer_eagle_draft_extend_cuda_graph_runner import (
     MultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
     OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
@@ -77,6 +79,44 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
                     ),
                     front,
                 )
+
+    def test_parallel_mtp_boundary_kv_repair_requires_private_kv(self):
+        """Widen parallel MTP draft extend only when history can be rewritten."""
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["MiMoV2MTP"]),
+            ),
+            draft_attention_backend="fa4",
+            runner_ids=SimpleNamespace(is_fused_draft=False),
+        )
+        memory = SimpleNamespace(disable_radix_cache=True)
+        with patch.multiple(
+            worker_module,
+            get_memory=lambda: memory,
+            get_schedule=lambda: SimpleNamespace(chunked_prefill_size=-1),
+            get_serving=lambda: SimpleNamespace(enable_streaming_session=False),
+            get_disagg=lambda: SimpleNamespace(disaggregation_mode="null"),
+            attention_backends=lambda: ("fa4", "fa4"),
+        ):
+            for disable_radix_cache, front in ((True, 2), (False, 0)):
+                with self.subTest(disable_radix_cache=disable_radix_cache):
+                    memory.disable_radix_cache = disable_radix_cache
+                    self.assertEqual(
+                        compute_boundary_kv_front_tokens(
+                            topk=1,
+                            num_steps=3,
+                            holds_state_slots=False,
+                            target_hidden_size=8,
+                            draft_hidden_size=8,
+                            conv_kernel_size=0,
+                            parallel_mtp_repair=(
+                                worker_module._supports_parallel_mtp_boundary_repair(
+                                    runner
+                                )
+                            ),
+                        ),
+                        front,
+                    )
 
     def test_last_chain_depth_captures_nothing(self):
         modes = [
