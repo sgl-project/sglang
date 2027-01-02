@@ -70,6 +70,9 @@ pub struct EventConfig {
     /// Base port of the publisher's replay ROUTER (rank r = base + r), used to
     /// re-fetch batches lost in a sequence gap. `None` when not advertised.
     pub replay_port_base: Option<u16>,
+    /// Base port of the publisher's snapshot ROUTER (rank r = base + r).
+    /// `None` when not advertised.
+    pub snapshot_port_base: Option<u16>,
     /// Worker-reported `page_size`. Callers MUST compare against their
     /// own configured `block_size`; a mismatch produces silent
     /// miscompute since [`super::hash::compute_block_hashes`] is keyed
@@ -154,6 +157,12 @@ impl EventConfig {
     /// Concrete ZMQ replay ROUTER endpoint for `dp_rank`, if advertised.
     pub fn replay_endpoint(&self, dp_rank: u32) -> Option<String> {
         self.resolve_endpoint(dp_rank, self.replay_port_base, |r| &r.replay_endpoint)
+    }
+
+    /// Concrete ZMQ snapshot ROUTER endpoint for `dp_rank`, if advertised.
+    /// `rank_endpoints` rows carry none.
+    pub fn snapshot_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.resolve_endpoint(dp_rank, self.snapshot_port_base, |_| &None)
     }
 
     /// Dialable KV ranks in ascending order.
@@ -428,6 +437,7 @@ mod tests {
                 load_port_base: Some(5559),
                 load_topic: Some("load".to_string()),
                 replay_port_base: None,
+                snapshot_port_base: None,
                 block_size: 64,
                 dp_size: 2,
                 is_bigram: false,

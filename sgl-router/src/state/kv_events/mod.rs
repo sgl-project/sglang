@@ -14,6 +14,7 @@
 //! - [`tally`] — per-(kind, medium) counters of the events the pump applied.
 //! - [`subscriber`] — per-worker ZMQ SUB tasks.
 //! - [`discovery`] — `/server_info` parse → publisher endpoint.
+//! - `engine_snapshot`: client for the engine's own cache state, for a late start.
 //! - [`index`] — public façade bundling the tree + subscribers + pump.
 //! - [`bootstrap`] — peer-snapshot wire format, fetch client and per-rank
 //!   tracker, so a booting replica can prewarm its tree from a warm sibling
@@ -22,6 +23,7 @@
 pub mod block_size_oracle;
 pub mod bootstrap;
 pub mod discovery;
+mod engine_snapshot;
 pub mod hash;
 pub mod index;
 pub mod pending;

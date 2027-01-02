@@ -27,6 +27,14 @@
 //! replay ROUTER when `/server_info` advertises one; live frames wait in the
 //! SUB socket meanwhile, so the pump always sees this rank in order.
 //!
+//! # Engine snapshot
+//!
+//! When `/server_info` advertises a snapshot ROUTER,
+//! [`SnapshotSync`] asks it for the engine's cache after the first subscribe,
+//! again every 30 s if there is none to have.
+//! Live batches are applied meanwhile, and those after the snapshot once more on top of it;
+//! those it already includes are dropped, by publisher id and sequence.
+//!
 //! # Endpoint construction
 //!
 //! Each call to [`KvEventSubscriberRegistry::add_worker`] takes an
@@ -73,6 +81,7 @@ use tracing::{debug, error, info, trace, warn};
 use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage};
 
 use super::discovery::EventConfig;
+use super::engine_snapshot::{report_slow_connect, SnapshotSync};
 use super::index::STREAM_ORIGIN_SEQ;
 use super::tally::{EventTally, ReplayOutcome};
 use super::tree::KvWorkerId;
@@ -110,8 +119,8 @@ pub enum SubKind {
 
 /// Message forwarded from a per-worker subscriber task to the pump.
 ///
-/// The variants partition by subscriber [`SubKind`]: `Batch` and
-/// `PublisherReset` come only from a `SubKind::Kv` subscriber and carry the
+/// The variants partition by subscriber [`SubKind`]: `Batch`, `EngineSnapshot`
+/// and `PublisherReset` come only from a `SubKind::Kv` subscriber and carry the
 /// cache stream's sequence/replay semantics; `Load` comes only from a
 /// `SubKind::Load` subscriber and is a seqless gauge. A given subscriber
 /// never emits both families.
@@ -126,6 +135,11 @@ pub enum WorkerEvent {
         seq: i64,
         /// Decoded batch payload.
         batch: KvEventBatch,
+    },
+    /// One step of loading the engine's snapshot; live batches can come in between.
+    EngineSnapshot {
+        worker: KvWorkerId,
+        state: SnapshotStep,
     },
     /// A runtime load snapshot from the load topic. Carries no sequence
     /// number: load is a gauge, applied last-value-wins with no dedup.
@@ -142,11 +156,24 @@ pub enum WorkerEvent {
     PublisherReset { worker: KvWorkerId },
 }
 
+/// How the engine's snapshot reaches the pump.
+#[derive(Debug)]
+pub enum SnapshotStep {
+    /// Its first chunk follows; forget what an earlier one left.
+    Start,
+    /// A chunk of it, or a live batch after it.
+    Batch(KvEventBatch),
+    /// It is complete up to this live batch: make it the rank's state.
+    Swap(i64),
+    /// There is none, which can also mean not reachable yet.
+    None,
+}
+
 impl WorkerEvent {
     /// The worker that produced this event, regardless of variant.
     pub fn worker(&self) -> &KvWorkerId {
         match self {
-            Self::Batch { worker, .. } => worker,
+            Self::Batch { worker, .. } | Self::EngineSnapshot { worker, .. } => worker,
             Self::Load { worker, .. } => worker,
             Self::PublisherReset { worker } => worker,
         }
@@ -284,12 +311,16 @@ impl KvEventSubscriberRegistry {
             let replay = cfg
                 .replay_endpoint(dp_rank)
                 .filter(|_| self.kind == SubKind::Kv);
+            let snapshot = cfg
+                .snapshot_endpoint(dp_rank)
+                .filter(|_| self.kind == SubKind::Kv);
             let cancel = CancellationToken::new();
             let join = spawn_subscriber_task(
                 id.clone(),
                 Endpoints {
                     live: endpoint,
                     replay,
+                    snapshot,
                 },
                 topic.clone(),
                 self.kind,
@@ -368,10 +399,11 @@ impl KvEventSubscriberRegistry {
     }
 }
 
-/// The live SUB endpoint and, if advertised, the replay ROUTER behind it.
+/// The live SUB endpoint and, if advertised, the replay and snapshot ROUTERs.
 struct Endpoints {
     live: String,
     replay: Option<String>,
+    snapshot: Option<String>,
 }
 
 /// Spawn the background task that owns one SUB socket and forwards
@@ -404,6 +436,7 @@ async fn run_subscriber(
     let Endpoints {
         live: endpoint,
         replay,
+        snapshot,
     } = endpoints;
     debug!(
         worker_url = %id.url,
@@ -414,12 +447,18 @@ async fn run_subscriber(
         "starting kv-event subscriber"
     );
 
-    let Some(mut sub) = connect_with_backoff(&id, &endpoint, &topic, &cancel).await else {
+    let connect = connect_with_backoff(&id, &endpoint, &topic, &cancel);
+    let connected = match &snapshot {
+        Some(_) => report_slow_connect(&id, connect, &tx).await,
+        None => connect.await,
+    };
+    let Some(mut sub) = connected else {
         return;
     };
 
     let mut errors_in_a_row = 0u32;
-    // Last seq forwarded from this socket's own stream, never a graft cursor.
+    let mut sync = SnapshotSync::new(snapshot);
+    // Last seq this rank's own engine sent, live or as a snapshot cursor; never a peer's cursor.
     let mut last_seq: Option<i64> = None;
     loop {
         tokio::select! {
@@ -436,6 +475,10 @@ async fn run_subscriber(
                 match res {
                     Ok(msg) => {
                         errors_in_a_row = 0;
+                        if sync.includes(&msg) {
+                            continue;
+                        }
+                        let live = msg.clone();
                         let events = match decode_message(&id, msg, kind) {
                             // A gap replay can take REPLAY_TIMEOUT; don't let
                             // it hold up remove_worker / shutdown.
@@ -452,6 +495,7 @@ async fn run_subscriber(
                             },
                             None => Vec::new(),
                         };
+                        sync.keep(live, &events);
                         for event in events {
                             if tx.send(event).await.is_err() {
                                 // The pump (or the entire index) is gone.
@@ -498,6 +542,11 @@ async fn run_subscriber(
                         tokio::task::yield_now().await;
                     }
                 }
+            }
+            // Below `recv`, so that live batches are not held up.
+            loaded = sync.loaded(&id, &tx) => {
+                let Some(last) = sync.install(&id, loaded, &tx).await else { return };
+                last_seq = Some(last);
             }
         }
     }
@@ -615,7 +664,7 @@ async fn sequence(
             *last_seq = Some(*seq);
         }
         WorkerEvent::PublisherReset { .. } => *last_seq = None,
-        WorkerEvent::Load { .. } => {}
+        WorkerEvent::EngineSnapshot { .. } | WorkerEvent::Load { .. } => {}
     }
     out.push(event);
     out
@@ -889,6 +938,7 @@ mod tests {
                 load_port_base: None,
                 load_topic: None,
                 replay_port_base: None,
+                snapshot_port_base: None,
                 block_size: 64,
                 dp_size,
                 is_bigram: false,
@@ -966,6 +1016,9 @@ mod tests {
         pub fn expect_batch(ev: WorkerEvent) -> (KvWorkerId, i64, KvEventBatch) {
             match ev {
                 WorkerEvent::Batch { worker, seq, batch } => (worker, seq, batch),
+                WorkerEvent::EngineSnapshot { worker, .. } => {
+                    panic!("expected Batch, got EngineSnapshot for {worker:?}")
+                }
                 WorkerEvent::Load { worker, .. } => {
                     panic!("expected Batch, got Load for {worker:?}")
                 }
