@@ -6,6 +6,7 @@ import base64
 import importlib
 import importlib.abc
 import importlib.machinery
+import json
 import struct
 import sys
 import types
@@ -14,6 +15,7 @@ import uuid
 from unittest.mock import MagicMock, Mock
 
 import jinja2
+import numpy as np
 
 
 # Stub out sgl_kernel (and all submodules) before any sglang import so
@@ -56,6 +58,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_embedding import OpenAIServingEmbedding
 from sglang.srt.managers.io_struct import EmbeddingReqInput
+from sglang.srt.utils.json_response import model_json_response
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -338,6 +341,29 @@ class ServingEmbeddingTestCase(unittest.TestCase):
             struct.unpack("<2f", base64.b64decode(encoded_embedding)), (0.25, -1.5)
         )
         self.assertEqual(response.usage.prompt_tokens, 2)
+
+    def test_array_embeddings_give_the_same_response_as_lists(self):
+        array = np.array([0.1, -1e-7, 1 / 3, 1e30], dtype=np.float32)
+        meta_info = {"prompt_tokens": 2}
+
+        for encoding_format in ("float", "base64"):
+            bodies = []
+            for rows in ([array, -array], [array.tolist(), (-array).tolist()]):
+                response = self.serving_embedding._build_embedding_response(
+                    [{"embedding": row, "meta_info": meta_info} for row in rows],
+                    encoding_format=encoding_format,
+                )
+                bodies.append(json.loads(model_json_response(response).body))
+            with self.subTest(encoding_format=encoding_format):
+                self.assertEqual(bodies[0], bodies[1])
+                self.assertEqual(list(bodies[0]), list(bodies[1]))
+
+    def test_requests_embeddings_as_arrays(self):
+        adapted_request, _ = self.serving_embedding._convert_to_internal_request(
+            self.basic_req
+        )
+
+        self.assertEqual(adapted_request.encoding_format, "numpy")
 
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(

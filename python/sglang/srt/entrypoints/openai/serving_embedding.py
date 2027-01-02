@@ -5,6 +5,7 @@ import struct
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import jinja2
+import numpy as np
 from fastapi import Request
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -20,7 +21,7 @@ from sglang.srt.entrypoints.openai.utils import convert_embeds_to_tensors
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.parser.conversation import generate_embedding_convs
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
-from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse, orjson_response
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -176,6 +177,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
             dimensions=request.dimensions,
+            encoding_format="numpy",
             lora_path=lora_path,
             embed_override_token_id=request.embed_override_token_id,
             embed_overrides=embed_overrides,
@@ -267,38 +269,44 @@ class OpenAIServingEmbedding(OpenAIServingBase):
 
     @staticmethod
     def _serialize_embedding(
-        embedding: List[float], encoding_format: str
-    ) -> Union[List[float], str]:
+        embedding: Union[np.ndarray, List[float]], encoding_format: str
+    ) -> Union[np.ndarray, List[float], str]:
+        if isinstance(embedding, np.ndarray) and embedding.ndim != 1:
+            embedding = embedding.tolist()
         if encoding_format == "float":
             return embedding
 
         # OpenAI-compatible base64 embeddings contain contiguous little-endian
         # float32 values. Explicit packing prevents the wire format from
         # depending on the host's native byte order or Python float width.
-        encoded = struct.pack(f"<{len(embedding)}f", *embedding)
+        if isinstance(embedding, np.ndarray):
+            encoded = embedding.astype("<f4", copy=False).tobytes()
+        else:
+            encoded = struct.pack(f"<{len(embedding)}f", *embedding)
         return base64.b64encode(encoded).decode("ascii")
 
     def _build_embedding_response(
         self, ret: List[Dict[str, Any]], encoding_format: str = "float"
-    ) -> EmbeddingResponse:
+    ) -> Union[EmbeddingResponse, ORJSONResponse]:
         """Build the embedding response"""
         embedding_objects = []
+        float_rows = []
         prompt_tokens = 0
 
         for idx, ret_item in enumerate(ret):
-            embedding_objects.append(
-                EmbeddingObject(
-                    embedding=self._serialize_embedding(
-                        ret_item["embedding"], encoding_format
-                    ),
-                    index=idx,
-                )
+            embedding = self._serialize_embedding(
+                ret_item["embedding"], encoding_format
             )
+            if isinstance(embedding, np.ndarray):
+                # Filled in below: pydantic would check and copy every float.
+                float_rows.append((idx, embedding))
+                embedding = []
+            embedding_objects.append(EmbeddingObject(embedding=embedding, index=idx))
             # Handle missing prompt_tokens gracefully
             meta_info = ret_item.get("meta_info", {})
             prompt_tokens += meta_info.get("prompt_tokens", 0)
 
-        return EmbeddingResponse(
+        response = EmbeddingResponse(
             data=embedding_objects,
             model=self.tokenizer_manager.model_path,
             usage=UsageInfo(
@@ -306,3 +314,10 @@ class OpenAIServingEmbedding(OpenAIServingBase):
                 total_tokens=prompt_tokens,
             ),
         )
+        if not float_rows:
+            return response
+        content = response.model_dump()
+        for idx, row in float_rows:
+            # float64 prints the same digits as the list of Python floats.
+            content["data"][idx]["embedding"] = row.astype(np.float64)
+        return orjson_response(content)

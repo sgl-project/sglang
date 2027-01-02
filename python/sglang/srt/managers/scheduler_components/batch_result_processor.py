@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     List,
     Optional,
     Tuple,
@@ -103,6 +104,16 @@ if TYPE_CHECKING:
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 
 logger = logging.getLogger(__name__)
+
+# Every value of these converts to float32 unchanged.
+_FLOAT32_EXACT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def _wants_tensor(encoding_format: Optional[str]) -> bool:
+    return encoding_format is not None and encoding_format.lower() not in (
+        "float",
+        "numpy",
+    )
 
 
 def _top_logprobs_to_lists(val, idx):
@@ -852,27 +863,27 @@ class SchedulerBatchResultProcessor:
                 embeddings[batch_ids[i].item()][token_ids[i].item()] = values[i].item()
         else:
             keep_tensors = any(
-                row_still_in_batch
-                and req.encoding_format is not None
-                and req.encoding_format.lower() != "float"
+                row_still_in_batch and _wants_tensor(req.encoding_format)
                 for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows)
             )
-            if keep_tensors:
-                embeddings = [tensor.detach().cpu() for tensor in embeddings]
-            elif isinstance(embeddings, torch.Tensor):
-                embeddings = embeddings.tolist()
+            if isinstance(embeddings, torch.Tensor) and not keep_tensors:
+                embeddings = list(embeddings.detach().cpu().unbind(0))
             else:
-                embeddings = [tensor.tolist() for tensor in embeddings]
+                embeddings = [tensor.detach().cpu() for tensor in embeddings]
         return embeddings
 
     @staticmethod
     def _convert_embedding_for_response(
-        embedding: Union[torch.Tensor, List[float]],
+        embedding: Union[torch.Tensor, Dict[int, float]],
         encoding_format: Optional[str],
-    ) -> Union[torch.Tensor, List[float]]:
-        if encoding_format is not None and encoding_format.lower() != "float":
+    ) -> Union[torch.Tensor, np.ndarray, Dict[int, float], List[float], float]:
+        if _wants_tensor(encoding_format) or not isinstance(embedding, torch.Tensor):
             return embedding
-        return embedding.tolist() if isinstance(embedding, torch.Tensor) else embedding
+        if embedding.dim() > 0 and embedding.dtype in _FLOAT32_EXACT_DTYPES:
+            # An array crosses the two process hops as one buffer. The tokenizer
+            # manager builds the list for callers that want one.
+            return embedding.to(torch.float32).numpy()
+        return embedding.tolist()
 
     def move_logprobs_to_cpu(
         self,

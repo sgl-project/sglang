@@ -1527,7 +1527,8 @@ class EmbeddingReqInput:
     # The number of dimensions the resulting output embeddings should have. It is applicable for Matryoshka Embeddings.
     dimensions: Optional[int] = None
     # "float" (default / None) returns list[float]; "tensor" returns the raw
-    # torch.Tensor at the engine's native compute dtype.
+    # torch.Tensor at the engine's native compute dtype; "numpy" returns a
+    # float32 np.ndarray.
     encoding_format: Optional[str] = None
     # Request-scoped embedding input budget. None preserves legacy/native behavior.
     # Applied after multimodal processing, before the request reaches the scheduler.
@@ -2191,6 +2192,9 @@ class BatchEmbeddingOutput(BaseBatchReq, kw_only=True):
     # Tensor-format embeddings use a separate typed field because msgspec does not
     # allow a custom type such as torch.Tensor in a union with other value types.
     tensor_embeddings: Optional[List[Optional[torch.Tensor]]] = None
+    # Dense float embeddings as float32 rows, in their own typed field like
+    # tensor_embeddings. A row's entry in embeddings is then empty.
+    array_embeddings: Optional[List[Optional[np.ndarray]]] = None
     # Each request is output once, so every row carries its stats.
     request_stats: List[RequestOutputStats]
     # Placeholder token info
