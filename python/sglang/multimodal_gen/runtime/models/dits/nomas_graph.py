@@ -9,7 +9,9 @@ from torch import nn
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     BaseBreakableCudaGraphRunner,
 )
-from sglang.multimodal_gen.runtime.models.dits.nomas import NomasSegmentContext
+from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
+    NomasSegmentContext,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
@@ -30,9 +32,13 @@ class _SegmentPrediction(nn.Module):
         return self._attend(q, k, v, self.layer_indices[id(layer_cache)])
 
     @eager_on_graph(
-        output_factory=lambda self, q, k, v, *_: torch.empty_like(
-            q.transpose(1, 2), memory_format=torch.contiguous_format
-        ).transpose(1, 2)
+        output_factory=lambda self, q, k, v, *_: (
+            torch.empty_like(q, memory_format=torch.contiguous_format)
+            if self.model.attention_backend == "fa3"
+            else torch.empty_like(
+                q.transpose(1, 2), memory_format=torch.contiguous_format
+            ).transpose(1, 2)
+        )
     )
     def _attend(self, q, k, v, layer_index):
         attention, cache = self.attention.get()
@@ -83,12 +89,7 @@ class NomasGraphRunner(BaseBreakableCudaGraphRunner):
         )
         if cache is None:
             cache = self.transformer.empty_cache
-        if (
-            context.shape != tuple(hidden_states.shape[2:])
-            or context.history_length != cache.valid_length
-            or context.frame_offset != cache.frame_offset
-        ):
-            raise ValueError("stale Nomas segment context; rebuild after cache changes")
+        context.validate(tuple(hidden_states.shape[2:]), cache)
         token = self.transformer.attention.set((context.attention, cache))
         try:
             if warmup:

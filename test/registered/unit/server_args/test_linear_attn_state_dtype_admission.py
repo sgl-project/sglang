@@ -1,6 +1,4 @@
-"""SM100 FlashInfer admission follows effective SSM dtype without enabling
-unsupported ReplaySSM defaults.
-"""
+"""Linear-attention SSM state dtype admission on SM100 FlashInfer."""
 
 import unittest
 from contextlib import ExitStack
@@ -10,7 +8,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.arg_groups import attention_hook
-from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+from sglang.srt.arg_groups.attention_hook import (
+    handle_linear_attn_backend,
+)
 from sglang.srt.arg_groups.kimi_k3_hook import apply_kimi_k3_linear_attn_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
@@ -221,6 +221,55 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             mamba_ssm_dtype="float32",
             linear_attn_prefill_backend="cutedsl",
         )
+
+    def test_kda_replayssm_spec_handles_flashinfer_verify(self):
+        """Inherited FlashInfer verify falls back to Triton on KDA ReplaySSM
+        spec while keeping FlashInfer decode; explicit FlashInfer verify fails
+        fast. GDN ReplaySSM spec is unaffected."""
+        bailing_cfg = BailingHybridConfig(short_conv_kernel_size=4, layer_group_size=4)
+        for name, hf_config, extra in (
+            (
+                "kimi explicit decode",
+                KimiLinearConfig(),
+                {"linear_attn_decode_backend": "flashinfer"},
+            ),
+            ("bailing auto decode", bailing_cfg, {}),
+        ):
+            with self.subTest(case="inherited", model=name):
+                server_args = self._handle(
+                    hf_config=hf_config,
+                    enable_linear_replayssm_spec=True,
+                    mamba_ssm_dtype="bfloat16",
+                    **extra,
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "linear_attn_decode_backend"),
+                    "flashinfer",
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "linear_attn_verify_backend"),
+                    "triton",
+                )
+            with (
+                self.subTest(case="explicit", model=name),
+                self.assertRaisesRegex(
+                    ValueError, "--linear-attn-verify-backend flashinfer"
+                ),
+            ):
+                self._handle(
+                    hf_config=hf_config,
+                    enable_linear_replayssm_spec=True,
+                    mamba_ssm_dtype="bfloat16",
+                    linear_attn_verify_backend="flashinfer",
+                )
+
+        gdn = self._handle(
+            hf_config=Qwen3NextConfig(),
+            enable_linear_replayssm_spec=True,
+            mamba_ssm_dtype="bfloat16",
+            linear_attn_decode_backend="flashinfer",
+        )
+        self.assertIsNone(resolution_result(gdn, "linear_attn_verify_backend"))
 
 
 if __name__ == "__main__":

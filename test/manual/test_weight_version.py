@@ -42,7 +42,7 @@ class TestWeightVersion(CustomTestCase):
     def test_weight_version_comprehensive(self):
         """Comprehensive test for all weight_version functionality."""
 
-        response = requests.get(f"{self.base_url}/get_model_info")
+        response = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertIn("weight_version", data)
@@ -138,8 +138,8 @@ class TestWeightVersion(CustomTestCase):
         self.assertTrue(data["success"])
         self.assertEqual(data["new_version"], "final_version_3.0")
 
-        # Check /get_model_info
-        response = requests.get(f"{self.base_url}/get_model_info")
+        # Check /model_info
+        response = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["weight_version"], "final_version_3.0")
 
@@ -178,7 +178,7 @@ class TestWeightVersion(CustomTestCase):
         print("Testing weight_version update with real weight operations...")
 
         # Get current model info for reference
-        model_info_response = requests.get(f"{self.base_url}/get_model_info")
+        model_info_response = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(model_info_response.status_code, 200)
         current_model_path = model_info_response.json()["model_path"]
 

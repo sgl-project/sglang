@@ -296,18 +296,59 @@ def test_qwen21_high_upsample_view_and_weight_lifetime():
 
 @torch.inference_mode()
 def test_flux2_high_vae_softmax_workspace():
-    from sglang.kernels.ops.diffusion.attention.flux2_vae import _scaled_softmax_bf16
+    from sglang.kernels.ops.diffusion.attention.flux2_vae import (
+        _tile_online_softmax_bf16,
+    )
 
-    cols = 65536
-    scores = torch.randn(3, cols, device="cuda", dtype=torch.float32)
-    original = scores.clone()
-    probs = scores.view(torch.bfloat16)[:, :cols]
+    cols = 4096
+    rows = 3
+    logits_0 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
+    logits_1 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
+    probs_0 = torch.empty((rows, cols), device="cuda", dtype=torch.bfloat16)
+    probs_1 = torch.empty((rows, cols), device="cuda", dtype=torch.bfloat16)
+    m_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
+    l_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
+    alpha_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
     scale = 512**-0.5
-    _scaled_softmax_bf16[(len(scores),)](scores, probs, cols, scale, num_warps=8)
-    expected = (original * scale).softmax(-1).to(torch.bfloat16)
-    torch.testing.assert_close(probs, expected, rtol=0.008, atol=0)
-    # Each row retains the unused half, including the final row in a short tile.
-    assert torch.equal(scores[:, cols // 2 :], original[:, cols // 2 :])
+
+    _tile_online_softmax_bf16[(rows,)](
+        logits_0,
+        probs_0,
+        m_buf,
+        l_buf,
+        alpha_buf,
+        cols,
+        logits_0.stride(0),
+        probs_0.stride(0),
+        scale=scale,
+        BLOCK_N=cols,
+        FIRST_TILE=True,
+        num_warps=8,
+    )
+    _tile_online_softmax_bf16[(rows,)](
+        logits_1,
+        probs_1,
+        m_buf,
+        l_buf,
+        alpha_buf,
+        cols,
+        logits_1.stride(0),
+        probs_1.stride(0),
+        scale=scale,
+        BLOCK_N=cols,
+        FIRST_TILE=False,
+        num_warps=8,
+    )
+    combined = torch.cat([logits_0, logits_1], dim=-1)
+    expected = (combined * scale).softmax(-1)
+    actual = (
+        torch.cat(
+            [probs_0.float() * alpha_buf[:, None], probs_1.float()],
+            dim=-1,
+        )
+        / l_buf[:, None]
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-4)
 
 
 @torch.inference_mode()
@@ -330,7 +371,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     gate = VaeFastPathGate()
     attention._sgl_gate = gate
     register_weight_fold(attention)
-    attention._sgl_wide_attention = True
+    attention._sgl_wide_attention = False
     register_vae_fast_path_gate(attention, gate)
     kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
     monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
@@ -338,8 +379,11 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     x = x.contiguous(memory_format=torch.channels_last)
     with use_vae_fast_path(attention, True):
         reference = _attn_fast_forward(attention, x)
+    kernel.assert_not_called()
+    attention._sgl_wide_attention = True
     with use_vae_fast_path(attention, True, high=True):
-        _attn_fast_forward(attention, x[:, :, :128, :128])
+        # 32x32 = 1024 tokens is below _MIN_TOKENS=4096 and stays on SDPA.
+        _attn_fast_forward(attention, x[:, :, :32, :32])
         kernel.assert_not_called()
         actual = _attn_fast_forward(attention, x)
         kernel.assert_called_once()
@@ -350,7 +394,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
         empty = torch.empty
 
         def limited_empty(shape, *args, **kwargs):
-            if shape == (768, 65536) and kwargs.get("dtype") == torch.float32:
+            if shape == (4096, 4096) and kwargs.get("dtype") == torch.float32:
                 raise torch.OutOfMemoryError("insufficient score workspace")
             return empty(shape, *args, **kwargs)
 
@@ -427,6 +471,107 @@ def test_anima_modulation_reuse_respects_weight_epoch_and_budget():
             assert lookup(owner, owner.norms, embedded, temb) is None
         with ConditioningCache(max_bytes=size - 1).scope():
             assert lookup(owner, owner.norms, embedded, temb) is None
+
+
+@torch.inference_mode()
+def test_sana_text_residual_replays_and_preserves_strides():
+    from sglang.kernels.ops.diffusion import add_transposed_residual
+
+    x = torch.randn(1, 2240, 8199, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    y = torch.randn(x.shape, device=x.device, dtype=x.dtype)
+
+    def check(actual, a, b):
+        expected = a + b
+        assert expected.stride() == actual.stride()
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    check(add_transposed_residual(x, y), x, y)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = add_transposed_residual(x, y)
+    x.normal_()
+    y.normal_()
+    x[:, 0] = y[:, 0] = -0.0
+    x[:, 1], y[:, 1] = float("inf"), -float("inf")
+    graph.replay()
+    check(out, x, y)
+    for update in (y[..., :1], torch._neg_view(y)):
+        check(add_transposed_residual(x, update), x, update)
+
+
+@torch.no_grad()
+def test_sana_packed_value_cast_replay():
+    from sglang.kernels.ops.diffusion import try_unpack_sana_value
+    from sglang.multimodal_gen.runtime.models.dits.sana_video import _value_fp32
+
+    n = 8199
+    qkv = torch.randn(1, n, 3, 20, 112, device="cuda", dtype=torch.bfloat16)
+    value = qkv[:, :, 2].permute(0, 2, 3, 1)
+
+    def check(actual):
+        ref = value.float()
+        assert actual.dtype == torch.float32 and actual.stride() == ref.stride()
+        assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
+
+    check(try_unpack_sana_value(value))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = try_unpack_sana_value(value)
+    qkv.normal_()
+    # Every BF16 bit pattern, including negative zero, subnormals and NaNs.
+    codes = torch.arange(32 * 2240, device="cuda", dtype=torch.int32).to(torch.int16)
+    qkv[:, :32, 2].view(torch.int16).copy_(codes.view(1, 32, 20, 112))
+    graph.replay()
+    check(result)
+
+    assert try_unpack_sana_value(value.contiguous()) is None
+    assert try_unpack_sana_value(torch._neg_view(value)) is None
+    with torch.enable_grad():
+        assert try_unpack_sana_value(value) is None
+        check(_value_fp32(value))
+
+
+@torch.inference_mode()
+def test_sana_context_scale_replay():
+    from sglang.kernels.ops.diffusion import try_sana_context_scale
+    from sglang.multimodal_gen.runtime.models.dits import sana_video
+
+    n = 8199
+    ctx = torch.randn(1, 20, 112, n, device="cuda", dtype=torch.float32)
+    scale = torch.randn(1, 20, 1, n, device="cuda", dtype=torch.bfloat16)
+
+    def check(out):
+        ref = torch.mul(ctx, scale, out=torch.empty_like(ctx, dtype=torch.bfloat16))
+        assert out.stride() == ref.stride()
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+    check(try_sana_context_scale(ctx, scale))
+    assert try_sana_context_scale(ctx[..., :-1], scale[..., :-1]) is None
+    assert try_sana_context_scale(ctx, scale[..., ::2]) is None
+    assert try_sana_context_scale(ctx, torch._neg_view(scale)) is None
+    # Include a signed zero, subnormal, rounding ties and non-finite values.
+    edge = torch.tensor(
+        [
+            -2147483648,
+            0x00010000,
+            0x3F808000,
+            0x3F818000,
+            0x7F7FFFFF,
+            0x7F800000,
+            0x7FA12345,
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    ).view(torch.float32)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = sana_video._normalize_attention_output(ctx, scale, torch.bfloat16)
+    ctx.normal_()
+    scale.normal_()
+    ctx[..., : edge.numel()] = edge
+    scale[..., : edge.numel()] = 1
+    g.replay()
+    check(out)
 
 
 if __name__ == "__main__":

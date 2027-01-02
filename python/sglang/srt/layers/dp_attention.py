@@ -47,6 +47,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_gfx1250_supported,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.common import ceil_align
@@ -168,6 +169,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 _is_hip = is_hip()
 _is_gfx1250 = is_gfx1250_supported()
+_is_npu = is_npu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -700,7 +702,7 @@ from sglang.srt.distributed.utils import all_gather_single
 
 
 # TODO: write c++ kernel for cpu
-def memcpy_cpu(dst, src, dim, offset, sz, offset_src):
+def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False):
     assert dim == 0, "Only dim=0 supported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
 
@@ -718,19 +720,22 @@ def memcpy_cpu(dst, src, dim, offset, sz, offset_src):
 
     dst_end = min(dst_start + sz, total_rows_dst)
     src_end = min(src_start + sz, total_rows_src)
-    actual_sz = min(dst_end - dst_start, src_end - src_start)
+    actual_sz = max(0, int(min(dst_end - dst_start, src_end - src_start)))
 
-    if actual_sz <= 0:
-        return
-
-    dst[dst_start : dst_start + actual_sz].copy_(src[src_start : src_start + actual_sz])
+    if actual_sz > 0:
+        dst[dst_start : dst_start + actual_sz].copy_(
+            src[src_start : src_start + actual_sz]
+        )
+    if zero_rest:
+        dst[:dst_start].zero_()
+        dst[dst_start + actual_sz :].zero_()
 
 
 memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
 
 
-def memcpy(dst, src, dim, offset, sz, offset_src):
-    memcpy_func(dst, src, dim, offset, sz, offset_src)
+def memcpy(dst, src, dim, offset, sz, offset_src, zero_rest=False):
+    memcpy_func(dst, src, dim, offset, sz, offset_src, zero_rest=zero_rest)
 
 
 def _cp_shard_rows(
@@ -752,7 +757,6 @@ def _dp_gather_via_all_reduce(
 ):
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
-    global_tokens.fill_(0)
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()
 
@@ -769,11 +773,20 @@ def _dp_gather_via_all_reduce(
 
         if cp_shard_counts is None:
             memcpy(
-                global_tokens, local_tokens, 0, local_start_pos, local_num_tokens, False
+                global_tokens,
+                local_tokens,
+                0,
+                local_start_pos,
+                local_num_tokens,
+                False,
+                zero_rest=True,
             )
         else:
+            global_tokens.fill_(0)
             start, length = _cp_shard_rows(forward_batch, cp_shard_counts)
             global_tokens[start : start + length].copy_(local_tokens[:length])
+    else:
+        global_tokens.fill_(0)
 
     if world_dp_gather_enabled():
         torch.distributed.all_reduce(
@@ -796,10 +809,30 @@ def _dp_gather_via_all_reduce(
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
     is_partial: bool,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     use_world = world_dp_gather_enabled()
+    # Only fixed-layout, already replicated rows may use independent lanes.
+    # The partial, CP, elastic and variable-length paths are unchanged.
+    if (
+        attn_tp_replicated
+        and not is_partial
+        and not use_world
+        and get_flags().dp.scoped_gather_slot is None
+        and get_parallel().attn_cp_size == 1
+        and global_tokens.dtype == torch.bfloat16
+        and global_tokens.ndim == 2
+        and global_tokens.shape[0] > 0
+        and (lane := get_parallel().dp_lane_group) is not None
+        and get_parallel().attn_dp_size == lane.world_size
+        and get_parallel().attn_tp_size * lane.world_size == get_parallel().tp_size
+    ):
+        assert local_tokens.shape[0] * lane.world_size == global_tokens.shape[0]
+        assert local_tokens.shape[1:] == global_tokens.shape[1:]
+        lane.all_gather_into_tensor(global_tokens, local_tokens.contiguous())
+        return
 
     if get_parallel().attn_tp_size == 1:
         if use_world:
@@ -1073,8 +1106,6 @@ def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
 def _dp_gather_via_all_gatherv(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
-    is_partial: bool,
     sizes: List[int],
 ):
     # attn_tp_size == 1: each DP rank contributes exactly `sizes[rank]` rows.
@@ -1141,6 +1172,8 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     """Gather each DP group's rows into its slot of the global buffer.
 
@@ -1173,16 +1206,17 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
-            _dp_gather_via_all_gatherv(
-                global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
-            )
+            _dp_gather_via_all_gatherv(global_tokens, local_tokens, _gatherv_sizes)
             return
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
         _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial
+            global_tokens,
+            local_tokens,
+            is_partial,
+            attn_tp_replicated=attn_tp_replicated,
         )
     else:
         _dp_gather_via_all_reduce(
@@ -1269,6 +1303,8 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     _dp_gather(
         global_tokens,
@@ -1276,6 +1312,7 @@ def dp_gather_replicate(
         forward_batch,
         is_partial=False,
         cp_shard_counts=cp_shard_counts,
+        attn_tp_replicated=attn_tp_replicated,
     )
 
 
@@ -1293,7 +1330,6 @@ def dp_scatter(
     # since local_tokens may be padded for cuda graph
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
-    local_tokens.fill_(0)
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()
     if local_tokens.shape[0] > 0:
@@ -1303,9 +1339,16 @@ def dp_scatter(
 
         if cp_shard_counts is None:
             memcpy(
-                local_tokens, global_tokens, 0, local_start_pos, local_num_tokens, True
+                local_tokens,
+                global_tokens,
+                0,
+                local_start_pos,
+                local_num_tokens,
+                True,
+                zero_rest=True,
             )
         else:
+            local_tokens.fill_(0)
             start, length = _cp_shard_rows(forward_batch, cp_shard_counts)
             local_tokens[:length].copy_(global_tokens[start : start + length])
 
@@ -1354,9 +1397,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 cp_local_tokens = output.new_empty(
                     (output.shape[0] // parallel.attn_cp_size, *output.shape[1:])
                 )
-                parallel.attn_tp_group.all_gather_into_tensor(
-                    cp_local_tokens, scattered_local_tokens
-                )
+                attn_tp_all_gather_into_tensor(cp_local_tokens, scattered_local_tokens)
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
@@ -1538,8 +1579,14 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
+
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.collectives import attn_tp_all_gather
+
+        return attn_tp_all_gather(output, input)
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 
@@ -1598,8 +1645,22 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
     elif not isinstance(moe_a2a_backend, MoeA2ABackend):
         moe_a2a_backend = MoeA2ABackend(moe_a2a_backend)
 
+    if (
+        get_parallel().attn_dp_enabled
+        and get_exec().moe.elastic_ep_backend is not None
+        and get_exec().moe.elastic_ep_reuse_cuda_graph
+    ):
+        return True
+
     # elastic-EP scale-up widens num_dp_ranks on the published config
     if get_parallel().attn_dp_enabled:
+        if (
+            get_parallel().num_dp_ranks == 1
+            and get_exec().moe.is_ep_scale_joiner
+            and get_exec().moe.elastic_ep_backend is not None
+        ):
+            # Singleton joiners allocate graph buffers before admission.
+            return False
         assert get_parallel().num_dp_ranks > 1, (
             "attention DP needs more than one DP rank"
         )

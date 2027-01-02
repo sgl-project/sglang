@@ -43,6 +43,56 @@ def _png_chunk(tag: bytes, data) -> bytes:
     return b"".join((struct.pack(">I", len(data)), tag, data, struct.pack(">I", crc)))
 
 
+# Cache only the last frame size and its stored block headers. A concurrent
+# size change just causes a miss. No frame data is kept between requests.
+_stored_layout: tuple[int, tuple[tuple[bytes, int], ...]] = (0, ())
+
+
+def _stored_blocks(payload: bytes, size: int) -> tuple[tuple[bytes, int], ...]:
+    """Learn this zlib's level-zero block boundaries from an ordinary encode."""
+    if payload[:2] != b"\x78\x01":
+        return ()
+    offset = 2
+    end = 0
+    blocks = []
+    while offset + 5 <= len(payload) - 4:
+        tag, length, inverse = struct.unpack_from("<BHH", payload, offset)
+        if tag > 1 or length + inverse != 65535:
+            return ()
+        end += length
+        blocks.append((payload[offset : offset + 5], end))
+        offset += 5 + length
+        if tag:
+            if end == size and offset == len(payload) - 4:
+                return tuple(blocks)
+            break
+    return ()
+
+
+def _parallel_stored_payload(frame: np.ndarray, rows: np.ndarray, blocks, count: int):
+    height = len(rows)
+
+    def pack(index):
+        start, stop = index * height // count, (index + 1) * height // count
+        strip = rows[start:stop]
+        strip[:, 0] = 0
+        strip[:, 1:] = frame[start:stop].reshape(len(strip), -1)
+        return zlib.adler32(strip), strip.nbytes
+
+    adler = 1
+    for checksum, length in png_encoder_executor().map(pack, range(count)):
+        adler = _adler32_combine(adler1=adler, adler2=checksum, len2=length)
+
+    raw = memoryview(rows).cast("B")
+    parts = [b"\x78\x01"]
+    start = 0
+    for header, end in blocks:
+        parts.extend((header, raw[start:end]))
+        start = end
+    parts.append(struct.pack(">I", adler))
+    return b"".join(parts)
+
+
 def _encode_png_stored(frame: np.ndarray) -> bytes:
     """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
 
@@ -51,8 +101,24 @@ def _encode_png_stored(frame: np.ndarray) -> bytes:
     """
     height, width = frame.shape[:2]
     channels = 1 if frame.ndim == 2 else frame.shape[2]
-    rows = np.zeros((height, 1 + width * channels), np.uint8)
-    rows[:, 1:] = frame.reshape(height, width * channels)
+    global _stored_layout
+    rows = np.empty((height, 1 + width * channels), np.uint8)
+    workers = 1
+    if (
+        16 << 20 <= frame.nbytes <= 64 << 20
+        and not envs.SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG
+    ):
+        workers = min(8, parallel_png_strip_count(frame))
+    size, blocks = _stored_layout
+    if workers > 1 and size == rows.nbytes and blocks:
+        payload = _parallel_stored_payload(frame, rows, blocks, workers)
+    else:
+        rows[:, 0] = 0
+        rows[:, 1:] = frame.reshape(height, width * channels)
+        payload = zlib.compress(rows, 0)
+        if workers > 1 and size != rows.nbytes:
+            _stored_layout = (rows.nbytes, _stored_blocks(payload, rows.nbytes))
+    crc = zlib.crc32(payload, zlib.crc32(b"IDAT"))
     header = struct.pack(
         ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
     )
@@ -60,7 +126,9 @@ def _encode_png_stored(frame: np.ndarray) -> bytes:
         (
             b"\x89PNG\r\n\x1a\n",
             _png_chunk(b"IHDR", header),
-            _png_chunk(b"IDAT", zlib.compress(rows, 0)),
+            struct.pack(">I4s", len(payload), b"IDAT"),
+            payload,
+            struct.pack(">I", crc),
             _png_chunk(b"IEND", b""),
         )
     )
