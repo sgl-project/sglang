@@ -1052,8 +1052,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "dynamo-protocols"
 version = "12.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f18456d1047387742d53fadf82127b70e69d35c5b59573964141eae48441f1c2"
+source = "git+https://github.com/dengyx21/frontend-crates?rev=a3225e4ff8a08c558e2ae4575d5c7515c8351542#a3225e4ff8a08c558e2ae4575d5c7515c8351542"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -1069,9 +1068,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "12.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c4a98da9649c26da43c3b63be2e6dd0afc6fb09334a6b214b90d116caf1f633"
+version = "12.0.5"
+source = "git+https://github.com/dengyx21/frontend-crates?rev=a3225e4ff8a08c558e2ae4575d5c7515c8351542#a3225e4ff8a08c558e2ae4575d5c7515c8351542"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1090,9 +1088,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "5.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "820f6002c63698e91c4d51dafa968e0e047155a4809a79bf6f6b68d0405c2c79"
+version = "5.1.2"
+source = "git+https://github.com/dengyx21/frontend-crates?rev=a3225e4ff8a08c558e2ae4575d5c7515c8351542#a3225e4ff8a08c558e2ae4575d5c7515c8351542"
 dependencies = [
  "aho-corasick",
  "anyhow",

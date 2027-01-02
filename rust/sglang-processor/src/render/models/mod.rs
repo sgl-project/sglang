@@ -24,8 +24,7 @@ pub(crate) use self::deepseek_v4::{
     special_tokens as deepseek_v4_special_tokens, task as deepseek_v4_task,
 };
 pub(super) use self::glm53::{
-    IMAGE_PLACEHOLDER as GLM53_IMAGE_TOKEN, is_glm53, normalize_tool_content,
-    render as render_glm53,
+    IMAGE_PLACEHOLDER as GLM53_IMAGE_TOKEN, is_glm53, render as render_glm53,
 };
 pub(super) use self::hunyuan::matches_template as is_hunyuan_template;
 #[cfg(feature = "tokenizer")]
@@ -51,8 +50,8 @@ pub(super) use self::qwen38::{
 pub(super) use self::schema_types::normalize_json_schema_types;
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
 pub(super) use self::template_context::{
-    BorrowedTemplateRequest, TokenizationKwargMode, preserve_jinja_context, preserve_messages,
-    prints_unlike_python, request_chat_template_error, template_tools, validate_jinja_kwargs,
+    RawJinja, TokenizationKwargMode, prints_unlike_python, request_chat_template_error,
+    template_tools, validate_jinja_kwargs,
 };
 
 /// Model-specific effort and request-normalization hooks invoked by generic

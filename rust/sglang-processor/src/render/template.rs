@@ -6,17 +6,17 @@
 use std::collections::HashMap;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
-use dynamo_renderer::{PromptFormatter, RenderedPrompt};
+use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
 use super::models::{
-    BorrowedTemplateRequest, ModelReasoningHooks, TokenizationKwargMode, continues_final_message,
-    engine_message, normalize_tools, parse_tool_arguments, prints_unlike_python,
-    split_jinja_continuation, template_tools, validate_jinja_kwargs,
+    ModelReasoningHooks, RawJinja, TokenizationKwargMode, continues_final_message, engine_message,
+    normalize_tools, parse_tool_arguments, prints_unlike_python, split_jinja_continuation,
+    template_tools, validate_jinja_kwargs,
 };
 use super::{
     ChatFormatter, PreparedChat, RenderError, TemplateArgsRequest, TemplateError,
-    reject_input_ids_for_render, render_oai, requested_thinking, validate_parser_continuation,
+    reject_input_ids_for_render, requested_thinking, validate_parser_continuation,
 };
 use crate::chat_protocol::thinking_part_text;
 use crate::reasoning::normalized_request_effort;
@@ -169,34 +169,15 @@ pub(in crate::render) fn template_reasoning_args(
 /// SGLang's content format and prepared message context for actual HF templates.
 #[derive(Clone)]
 pub struct JinjaTemplate {
-    context: String,
-    special_tokens: HashMap<String, Value>,
+    raw_jinja: RawJinja,
     content_parts: Option<bool>,
     reads_response_format: bool,
 }
 
 impl JinjaTemplate {
-    pub(super) fn new(config: &Value, context: String, content_parts: Option<bool>) -> Self {
+    pub(super) fn new(raw_jinja: RawJinja, config: &Value, content_parts: Option<bool>) -> Self {
         Self {
-            context,
-            special_tokens: [
-                "bos_token",
-                "eos_token",
-                "unk_token",
-                "pad_token",
-                "cls_token",
-                "sep_token",
-                "mask_token",
-                "additional_special_tokens",
-            ]
-            .into_iter()
-            .filter_map(|key| {
-                config
-                    .get(key)
-                    .filter(|v| !v.is_null())
-                    .map(|value| (key.into(), value.clone()))
-            })
-            .collect(),
+            raw_jinja,
             content_parts,
             reads_response_format: config["chat_template"]
                 .as_str()
@@ -206,7 +187,6 @@ impl JinjaTemplate {
 
     pub(super) fn render(
         &self,
-        formatter: &PromptFormatter,
         hooks: ModelReasoningHooks,
         body: &Value,
         defaults: &HashMap<String, Value>,
@@ -238,7 +218,6 @@ impl JinjaTemplate {
             &mut kwargs,
             add_generation_prompt,
             TokenizationKwargMode::Decline,
-            false,
         )?;
         let Some(messages) = body["messages"].as_array() else {
             return Err(error("no messages to render"));
@@ -278,45 +257,27 @@ impl JinjaTemplate {
                 message: "numbers serde_json prints unlike Python".into(),
             });
         }
-        for (key, value) in &self.special_tokens {
-            kwargs.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        let mut context = serde_json::Map::from_iter([("messages".into(), Value::Array(messages))]);
-        for key in ["bos_token", "eos_token", "unk_token"] {
-            if let Some(value) = kwargs.remove(key) {
-                context.insert(key.into(), value);
-            }
-        }
-        kwargs.insert(self.context.clone(), Value::Object(context));
-        let request = BorrowedTemplateRequest {
-            messages: &[],
-            tools: tools.as_deref(),
-            args: &kwargs,
-            add_generation_prompt,
-        };
-        let prompt = match render_oai(formatter, &request) {
-            Ok(rendered) => rendered.into_text(),
+        let mut context =
+            self.raw_jinja
+                .build_context(messages, tools, kwargs, add_generation_prompt);
+        let prompt = match self.raw_jinja.render_context(&context) {
+            Ok(prompt) => prompt,
             Err(first_err) => {
                 // Mirror `serving_chat.py`: retry once with flat function-only tools
                 // for Mistral-style templates that expect `tool.name` directly.
-                if let Some(tool_list) = tools {
-                    let flat_tools: Vec<Value> = tool_list
+                if let Some(tool_list) = context.get_mut("tools").and_then(Value::as_array_mut) {
+                    let flat_tools: Vec<Value> = std::mem::take(tool_list)
                         .into_iter()
                         .map(|mut t| {
                             t.as_object_mut()
-                                .and_then(|obj| obj.remove("function"))
+                                .and_then(|obj| obj.shift_remove("function"))
                                 .unwrap_or(t)
                         })
                         .collect();
-                    let flat_request = BorrowedTemplateRequest {
-                        messages: &[],
-                        tools: Some(&flat_tools),
-                        args: &kwargs,
-                        add_generation_prompt,
-                    };
-                    render_oai(formatter, &flat_request)?.into_text()
+                    *tool_list = flat_tools;
+                    self.raw_jinja.render_context(&context)?
                 } else {
-                    return Err(first_err);
+                    return Err(first_err.into());
                 }
             }
         };
@@ -532,7 +493,6 @@ impl ChatFormatter {
                 &mut kwargs,
                 input.format().unwrap_or(true),
                 tokenization_mode,
-                false,
             )?;
         }
         let continuing =

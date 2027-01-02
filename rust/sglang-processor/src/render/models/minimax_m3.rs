@@ -1,17 +1,15 @@
 //! MiniMax-M3 and M3.1 prompts as SGLang's `serving_chat.py` renders them with
-//! the checkpoint's Jinja template, on Dynamo's template formatter.
+//! the checkpoint's Jinja template, on Dynamo's `HfJinjaRenderer`.
 
 use std::collections::HashMap;
 
-use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::ModelReasoningHooks;
-use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
 use super::template_context::{
-    decline_unrepresentable_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
+    ImagePlaceholderCheck, RawJinja, prepare_model_jinja_args, split_non_empty_continuation,
+    template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::python_json_compact;
@@ -36,9 +34,8 @@ pub(crate) fn is_minimax_m3(template: &str) -> bool {
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
-    formatter: &PromptFormatter,
+    raw_jinja: &RawJinja,
     content_parts: Option<bool>,
-    message_context: &str,
     request: &Value,
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
@@ -61,7 +58,6 @@ pub(crate) fn render(
             minimax_m3: true,
             ..Default::default()
         },
-        false,
     )?;
     let tools = template_tools(request, input)?;
     for message in &mut messages {
@@ -74,16 +70,7 @@ pub(crate) fn render(
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
     let continuing = continues_final_message(request)?;
-    let prefix = split_jinja_continuation(&mut messages, continuing, format);
-    if rendered_images > 0 && !prefix.is_empty() {
-        return Err(RenderError::Declined(
-            "images with continue_final_message".into(),
-        ));
-    }
-    // `apply_chat_template` fails on an empty conversation.
-    if messages.is_empty() {
-        return Err("no messages to render".into());
-    }
+    let prefix = split_non_empty_continuation(&mut messages, continuing, format, rendered_images)?;
     // Keep the existing fallback for non-empty lists containing only empty
     // text. In particular, the system/root fixtures still differ on whether
     // such a turn renders the default prompt or an empty block.
@@ -99,31 +86,12 @@ pub(crate) fn render(
     }) {
         return Err(RenderError::Declined("content parts with no text".into()));
     }
-    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
-    if media.is_some()
-        && (messages.iter().any(spells_image_placeholder)
-            || tools.iter().flatten().any(spells_image_placeholder)
-            || args.iter().any(|(key, value)| {
-                key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)
-            }))
-    {
-        return Err(RenderError::Declined(
-            "text that spells the image placeholder".into(),
-        ));
-    }
-    let prompt = render_model_jinja(
-        formatter,
-        Some(message_context),
-        messages,
-        tools,
-        args,
-        format,
-    )?;
-    if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
-        return Err(RenderError::Declined(
-            "image placeholders that do not match the images".into(),
-        ));
-    }
+    let image_check = media.is_some().then_some(ImagePlaceholderCheck {
+        placeholder: IMAGE_PLACEHOLDER,
+        expected: rendered_images,
+    });
+    let prompt =
+        raw_jinja.render_checked(messages, tools, args, format.unwrap_or(true), image_check)?;
     Ok((prompt, prefix))
 }
 
@@ -311,17 +279,6 @@ pub(super) fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
         canonical.extend(run);
     }
     canonical
-}
-
-fn spells_image_placeholder(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains(IMAGE_PLACEHOLDER),
-        Value::Array(items) => items.iter().any(spells_image_placeholder),
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, value)| key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)),
-        _ => false,
-    }
 }
 
 fn template_message(

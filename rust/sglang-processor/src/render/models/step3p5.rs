@@ -1,17 +1,14 @@
 //! StepFun's Step-3.5-Flash, Step-3.7-Flash and Step-5-Preview prompts as
 //! SGLang's `serving_chat.py` renders them with the checkpoint's Jinja template,
-//! on Dynamo's template formatter.
+//! on Dynamo's `HfJinjaRenderer`.
 
 use std::collections::HashMap;
 
-use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
 use super::template_context::{
-    decline_unrepresentable_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
+    RawJinja, prepare_model_jinja_args, split_non_empty_continuation, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
@@ -34,9 +31,8 @@ pub(crate) fn is_step3p5(template: &str) -> bool {
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
-    formatter: &PromptFormatter,
+    raw_jinja: &RawJinja,
     content_parts: Option<bool>,
-    message_context: &str,
     request: &Value,
     defaults: &HashMap<String, Value>,
     input: ChatInput,
@@ -49,7 +45,7 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default())?;
     let tools = template_tools(request, input)?;
     let mut messages: Vec<Value> = messages
         .iter()
@@ -63,20 +59,8 @@ pub(crate) fn render(
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
     let continuing = continues_final_message(request)?;
-    let prefix = split_jinja_continuation(&mut messages, continuing, format);
-    // `apply_chat_template` fails on an empty conversation.
-    if messages.is_empty() {
-        return Err("no messages to render".into());
-    }
-    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
-    let prompt = render_model_jinja(
-        formatter,
-        Some(message_context),
-        messages,
-        tools,
-        args,
-        format,
-    )?;
+    let prefix = split_non_empty_continuation(&mut messages, continuing, format, 0)?;
+    let prompt = raw_jinja.render_checked(messages, tools, args, format.unwrap_or(true), None)?;
     Ok((prompt, prefix))
 }
 
@@ -207,7 +191,7 @@ mod tests {
     }
 
     /// A template whose content format cannot be told leaves parts lists to the
-    /// engine; Dynamo's special tokens would win over kwargs, so those decline too.
+    /// engine; media and deeply nested tool arguments decline as well.
     #[test]
     fn declines_what_it_cannot_render_as_sglang() {
         let assert_declined = |result: Result<String, TemplateError>, expected: &str| {
@@ -238,15 +222,7 @@ mod tests {
             render(&unknown_format, parts),
             "cannot determine the template's content format",
         );
-        let checkpoint = formatter(&format!("{MARKERS}{{{{ bos_token }}}}"));
-        let kwargs = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"bos_token": "X"},
-        });
-        assert_declined(
-            render(&checkpoint, kwargs),
-            "chat_template_kwargs.bos_token",
-        );
+        let checkpoint = formatter(MARKERS);
         let media = json!({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]}]});
@@ -318,16 +294,8 @@ mod tests {
             .unwrap(),
             render(&checkpoint, request(json!({}))).unwrap(),
         );
-        // A failing reserved kwarg must still surface as 400 even when paired
-        // with an earlier declining kwarg (`bos_token`) or server-default `chat_template`.
-        assert!(matches!(
-            render(
-                &checkpoint,
-                request(json!({"bos_token": "<s>", "tokenize": false}))
-            ),
-            Err(TemplateError::Renderer { ref message })
-                if message == "chat_template_kwargs.tokenize"
-        ));
+        // A failing reserved kwarg must still surface as 400 alongside a
+        // declining server-default `chat_template`.
         assert!(matches!(
             checkpoint.render_request(request(json!({"tokenize": false})), &defaults),
             Err(TemplateError::Renderer { ref message })
