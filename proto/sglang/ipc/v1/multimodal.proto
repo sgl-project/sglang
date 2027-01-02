@@ -1,0 +1,56 @@
+// Schema for the named MessagePack map in the Rust worker's mm.meta buffer.
+// Tensor storage stays in mm.feature.*, mm.aux.* and mm.mrope. This contract
+// uses field names on the wire. Field numbers are reserved for schema evolution.
+// mm.meta requires plain scalars and accepts absent or nil optional scalars
+syntax = "proto3";
+
+package sglang.ipc.v1;
+
+enum MmModality {
+  IMAGE = 0;
+  VIDEO = 1;
+  AUDIO = 2;
+}
+
+message MmTokenIds {
+  optional int64 im_token_id = 1;
+  optional int64 im_start_id = 2;
+  optional int64 im_end_id = 3;
+  optional int64 video_token_id = 4;
+  optional int64 audio_token_id = 5;
+  optional int64 audio_start_id = 6;
+  optional int64 audio_end_id = 7;
+}
+
+// Inclusive [start, end] pairs and untagged scalar or vector attributes.
+message MmSpan {
+  uint32 start = 1;
+  uint32 end = 2;
+}
+
+message MmInts {
+  repeated int64 values = 1;
+}
+
+message MmMetaValue {
+  oneof value {
+    int64 int = 1;
+    MmInts ints = 2;
+  }
+}
+
+message MmItemMeta {
+  MmModality modality = 1;
+  uint64 hash = 2;
+  // The existing digest is a MessagePack array of 32 octets.
+  bytes identity = 3;
+  repeated MmSpan offsets = 4;
+  map<string, MmMetaValue> model_specific_data = 5;
+  repeated string auxiliary_tensor_names = 6;
+}
+
+message MmMeta {
+  repeated MmItemMeta items = 1;
+  MmTokenIds token_ids = 2;
+  optional int64 mrope_delta = 3;
+}

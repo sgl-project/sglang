@@ -3,7 +3,9 @@ wrapping contracts — tensors are zero-copy views over the Rust-owned buffers, 
 pad values come from worker-precomputed hashes, since the scheduler loop must
 never hash features. Synthetic buffers, so this needs no Rust extension."""
 
+import base64
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +17,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
@@ -31,6 +34,59 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The input ids each drained request carries.
 INPUT_LEN = 7
+
+
+class TestMetadataContract(CustomTestCase):
+    @staticmethod
+    def rust_metadata():
+        # the Rust encoder checks this same frame byte for byte
+        fixture = (
+            Path(__file__).resolve().parents[6]
+            / "rust/sglang-api-types/testdata/mm_meta.b64"
+        )
+        return base64.b64decode(fixture.read_bytes())
+
+    def test_worker_to_scheduler(self):
+        features = np.arange(4, dtype=np.float32).reshape(2, 2)
+        with envs.SGLANG_MM_PRECOMPUTE_HASH.override(False):
+            result = RustMmProcessor.wrap_encoded(
+                None, {"mm.meta": self.rust_metadata(), "mm.feature.0": features}
+            )
+        self.assertEqual(result.im_token_id, 42)
+        (item,) = result.mm_items
+        self.assertEqual(item.hash, (1 << 64) - 1)
+        self.assertEqual(item.identity, bytes([7] * 32))
+        self.assertEqual(item.offsets, [(1, 4)])
+        self.assertEqual(item.feature.data_ptr(), features.ctypes.data)
+
+    def test_optional_scalars_preserve_zero_and_absence(self):
+        meta = {"items": [], "token_ids": {"im_token_id": 0}}
+        result = RustMmProcessor.wrap_encoded(
+            None, {"mm.meta": msgspec.msgpack.encode(meta)}
+        )
+        self.assertEqual(result.im_token_id, 0)
+        self.assertIsNone(result.video_token_id)
+        self.assertIsNone(result.mrope_position_delta)
+
+    def test_invalid_metadata_fails_before_buffer_access(self):
+        for update in (
+            {"identity": [1]},
+            {"identity": [256] * 32},
+            {"hash": -1},
+            {"offsets": [[1, -1]]},
+            {"modality": "unknown"},
+            {"model_specific_data": {"image_grid_thw": "grid"}},
+            {"unknown": 1},
+        ):
+            meta = msgspec.msgpack.decode(self.rust_metadata())
+            meta["items"][0].update(update)
+            with (
+                self.subTest(update=update),
+                self.assertRaises(msgspec.ValidationError),
+            ):
+                RustMmProcessor.wrap_encoded(
+                    None, {"mm.meta": msgspec.msgpack.encode(meta)}
+                )
 
 
 class TestWrapEncoded(CustomTestCase):
@@ -106,7 +162,8 @@ class TestWrapEncoded(CustomTestCase):
         self.assertEqual(mm.vit_patch_tokens(8, 9), 1)
 
     def test_wraps_and_slices_native_buffers(self):
-        output, features = self.build()
+        with envs.SGLANG_MM_PRECOMPUTE_HASH.override(False):
+            output, features = self.build()
         self.assertEqual(
             [tuple(item.feature.shape) for item in output.mm_items], [(4, 6), (1, 6)]
         )
