@@ -906,7 +906,10 @@ class SchedulerPPMixin:
                     if not cur_batch.forward_mode.is_prebuilt():
                         pp_proxy_tensors = self._pp_recv_proxy_tensors()
 
-                if get_parallel().pp_async_batch_depth > 0:
+                exchange_outputs_before_forward = (
+                    self._pp_should_exchange_outputs_before_forward(cur_batch)
+                )
+                if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -924,7 +927,7 @@ class SchedulerPPMixin:
                         self.last_rank_comm_queue,
                     )
 
-                if get_parallel().pp_async_batch_depth == 0:
+                if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -992,8 +995,12 @@ class SchedulerPPMixin:
                 if self.mbs[next_mb_id] is not None:
                     if not self.mbs[next_mb_id].forward_mode.is_prebuilt():
                         d2h_event.synchronize()
+                        process_target = self.mbs[next_mb_id]
+                        next_md = self.mb_metadata[next_mb_id]
+                        if next_md is not None and next_md.fwd_batch is not None:
+                            process_target = next_md.fwd_batch
                         self._pp_process_batch_result(
-                            self.mbs[next_mb_id],
+                            process_target,
                             next_batch_result,
                         )
                     else:
@@ -1649,21 +1656,25 @@ class SchedulerPPMixin:
                 )
 
         # Draft extend runs only on the last stage, but every rank needs its relayed
-        # output to fill PD auxiliary buffers.
-        draft_input = result.next_draft_input
-        if (
-            draft_input is not None
-            and not batch.spec_algorithm.is_dspark()
-            and draft_input.topk_p is not None
-        ):
-            tensor_dict["draft_topk_p"] = draft_input.topk_p.contiguous()
-            tensor_dict["draft_topk_index"] = draft_input.topk_index.contiguous()
-            tensor_dict["draft_hidden_states"] = draft_input.hidden_states.contiguous()
-            # Preserve the DSA IndexShare seed when rebuilding spec_info on each rank.
-            if draft_input.dsa_topk_indices is not None:
-                tensor_dict["draft_dsa_topk_indices"] = (
-                    draft_input.dsa_topk_indices.contiguous()
+        # output to fill PD auxiliary buffers (not used when _pp_spec_relay carries
+        # verify trees via PPSpecRelayTable).
+        elif not self._pp_spec_relay:
+            draft_input = result.next_draft_input
+            if (
+                draft_input is not None
+                and not batch.spec_algorithm.is_dspark()
+                and draft_input.topk_p is not None
+            ):
+                tensor_dict["draft_topk_p"] = draft_input.topk_p.contiguous()
+                tensor_dict["draft_topk_index"] = draft_input.topk_index.contiguous()
+                tensor_dict["draft_hidden_states"] = (
+                    draft_input.hidden_states.contiguous()
                 )
+                # Preserve the DSA IndexShare seed when rebuilding spec_info on each rank.
+                if draft_input.dsa_topk_indices is not None:
+                    tensor_dict["draft_dsa_topk_indices"] = (
+                        draft_input.dsa_topk_indices.contiguous()
+                    )
 
         has_sampling_mask_output = (
             result.logits_output is not None
@@ -2715,16 +2726,33 @@ class SchedulerPPMixin:
             )
 
     def get_rids(
-        self: Scheduler, req_queue: List[Req], is_send: bool, *poll_statuses_group
+        self: Scheduler,
+        req_queue: List[Req],
+        is_send: bool,
+        *poll_statuses_group,
     ):
         """
         Used by PP, get the required rids with the given poll statuses.
         """
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender if is_send else req.kv_receiver for req in req_queue],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
+        pollers = [
+            req.disagg_kv_sender if is_send else req.kv_receiver for req in req_queue
+        ]
+        if not is_send and any(
+            KVPoll.Success in group for group in poll_statuses_group
+        ):
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                pollers,
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+                decode_reqs=req_queue,
+                metadata_buffers=self.disagg_decode_transfer_queue.metadata_buffers,
+            )
+        else:
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                pollers,
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
         rids: List = []
         for poll_statuses in poll_statuses_group:
             rids.append(
