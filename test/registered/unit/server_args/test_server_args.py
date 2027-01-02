@@ -1507,6 +1507,36 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
 
 
+class TestEncoderRegisterArgs(CustomTestCase):
+    def test_requires_admin_api_key(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            encoder_only=True,
+            encoder_register_urls=["http://127.0.0.1:8997"],
+        )
+        with self.assertRaisesRegex(ValueError, "admin-api-key"):
+            pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+    def test_accepts_admin_api_key_from_flag_or_env(self):
+        for flag_key, env_key in (("sk-flag", ""), (None, "sk-env")):
+            with self.subTest(flag_key=flag_key, env_key=env_key):
+                server_args = ServerArgs(
+                    model_path="dummy",
+                    encoder_only=True,
+                    encoder_register_urls=["http://127.0.0.1:8997"],
+                    encoder_transfer_backend="zmq_to_scheduler",
+                    admin_api_key=flag_key,
+                )
+                server_args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["Qwen2_5_VLForConditionalGeneration"]
+                    )
+                )
+                with envs.SGLANG_ADMIN_API_KEY.override(env_key):
+                    handle_admin_api_key_env(server_args)
+                    pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+
 class TestLanguageModelOnlyArchitectures(CustomTestCase):
     @staticmethod
     def _handle(architecture):

@@ -54,7 +54,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import configure_logger
-from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.auth import add_api_key_middleware, bearer_auth_headers
 from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
@@ -117,6 +117,7 @@ def _register_encoder_url_with_bootstrap():
     if not bootstrap_urls:
         return
 
+    headers = bearer_auth_headers(get_serving().admin_api_key)
     max_retries = 30
     retry_interval = 5.0
     request_timeout = 5.0
@@ -126,12 +127,21 @@ def _register_encoder_url_with_bootstrap():
             resp = http_requests.post(
                 f"{bootstrap_url}/register_encoder_url",
                 json=payload,
+                headers=headers,
                 timeout=request_timeout,
             )
             if resp.status_code == 200:
                 logger.info(
                     f"Registered encoder URL '{encoder_url}' with bootstrap "
                     f"at {bootstrap_url}"
+                )
+                return True
+            if resp.status_code in (401, 403):
+                logger.error(
+                    f"Bootstrap {bootstrap_url} rejected encoder registration "
+                    f"with HTTP {resp.status_code}: {resp.text}. Configure the "
+                    f"same --admin-api-key (or SGLANG_ADMIN_API_KEY) on both "
+                    f"servers; not retrying."
                 )
                 return True
             logger.warning(
@@ -180,6 +190,7 @@ def _unregister_encoder_url_from_bootstrap():
             resp = http_requests.delete(
                 f"{bootstrap_url}/unregister_encoder_url",
                 json=payload,
+                headers=bearer_auth_headers(get_serving().admin_api_key),
                 timeout=2.0,
             )
             if resp.status_code == 200:

@@ -993,6 +993,11 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::RemoteInstanceTransferEngineInfoRequest>,
     ) -> Result<Response<api::RemoteInstanceTransferEngineInfoResponse>, Status> {
+        if self.server_args.api_keys.admin_api_key.is_none() {
+            return Err(Status::failed_precondition(
+                TRANSFER_ENGINE_INFO_GRPC_UNAVAILABLE,
+            ));
+        }
         let info = self
             .core
             .remote_instance_transfer_engine_info(request.into_inner().rank)
@@ -1330,6 +1335,9 @@ impl SglangService for GrpcService {
 /// says to restart with one, would point gRPC callers at a refused flag.
 const HICACHE_GRPC_UNAVAILABLE: &str =
     "HiCache attach/detach is not available over gRPC; use the HTTP endpoint with --admin-api-key.";
+
+const TRANSFER_ENGINE_INFO_GRPC_UNAVAILABLE: &str =
+    "Transfer engine info is not available over gRPC; use the HTTP endpoint with --admin-api-key.";
 
 fn hicache_status(error: HiCacheError) -> Status {
     match error {
@@ -2180,6 +2188,20 @@ mod tests {
             assert_eq!(error.code(), Code::FailedPrecondition);
             assert_eq!(error.message(), super::HICACHE_GRPC_UNAVAILABLE);
         }
+        let transfer_info = GrpcService {
+            server_args: Arc::new(ServerArgs::default()),
+            ..refusing
+        }
+        .get_remote_instance_transfer_engine_info(Request::new(
+            api::RemoteInstanceTransferEngineInfoRequest { rank: 0 },
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(transfer_info.code(), Code::FailedPrecondition);
+        assert_eq!(
+            transfer_info.message(),
+            super::TRANSFER_ENGINE_INFO_GRPC_UNAVAILABLE
+        );
         assert!(h.intake_rx.is_empty());
 
         let error = service

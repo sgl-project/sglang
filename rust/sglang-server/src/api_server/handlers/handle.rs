@@ -95,6 +95,7 @@ pub(crate) struct CoreMetadata {
     pub(super) skip_tokenizer_init: bool,
     pub(super) external_encoder_handoff: bool,
     pub(super) deployment_info: crate::message::config::DeploymentInfo,
+    pub(super) api_keys: crate::message::config::ApiKeys,
     pub(super) launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     pub(super) launch_model_info: Arc<serde_json::Map<String, serde_json::Value>>,
     /// Priority for a generation that sets none (see
@@ -144,6 +145,7 @@ impl From<&ServerArgs> for CoreMetadata {
             skip_tokenizer_init: args.skip_tokenizer_init,
             external_encoder_handoff: args.external_encoder_handoff,
             deployment_info: args.deployment_info.clone(),
+            api_keys: args.api_keys.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             launch_model_info: args.launch_model_info.0.clone(),
             default_priority: args.default_priority_value,
