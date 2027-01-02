@@ -152,7 +152,9 @@ def test_cpu_rejection_and_registry_capabilities():
 
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
 @pytest.mark.parametrize("c", [128, 2048, 3072, 4096])
-@pytest.mark.parametrize("selector_kind", [None, "bool", "int32", "int64"])
+@pytest.mark.parametrize(
+    "selector_kind", [None, "bool", "int32", "int64", "int32_neg", "int64_neg"]
+)
 def test_vidu_refiner_residual_and_norm_npu_parity(c: int, selector_kind):
     dev = torch.device("npu:0")
     torch.manual_seed(42)
@@ -163,6 +165,12 @@ def test_vidu_refiner_residual_and_norm_npu_parity(c: int, selector_kind):
         gate = torch.randn(c, device=dev, dtype=torch.float32)
         nscale = torch.randn(c, device=dev, dtype=torch.float32)
         sel = None
+    elif selector_kind in ("int32_neg", "int64_neg"):
+        gate = torch.randn(2, c, device=dev, dtype=torch.float32)
+        nscale = torch.randn(3, c, device=dev, dtype=torch.float32)
+        sel_vals = [(-2 if i % 3 == 0 else -1 if i % 3 == 1 else 0) for i in range(t)]
+        sel_dtype = torch.int32 if selector_kind == "int32_neg" else torch.int64
+        sel = torch.tensor(sel_vals, device=dev, dtype=sel_dtype)
     else:
         gate = torch.randn(2, c, device=dev, dtype=torch.float32)
         nscale = torch.randn(2, c, device=dev, dtype=torch.float32)

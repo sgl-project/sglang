@@ -200,7 +200,7 @@ def can_use_vidu_dense_residual_and_norm_npu(
 
 if triton is not None:
 
-    @triton.jit(do_not_specialize=["M", "T", "num_programs"])
+    @triton.jit(do_not_specialize=["M", "T", "gate_rows", "next_rows", "num_programs"])
     def _vidu_refiner_residual_and_norm_npu_kernel(
         UPD_ptr,
         GATE_ptr,
@@ -211,6 +211,8 @@ if triton is not None:
         OUT_NORM_ptr,
         M,
         T,
+        gate_rows,
+        next_rows,
         C: tl.constexpr,
         BLOCK_C: tl.constexpr,
         HAS_SELECTOR: tl.constexpr,
@@ -220,6 +222,8 @@ if triton is not None:
         pid = tl.program_id(0).to(tl.int64)
         m64 = M.to(tl.int64)
         t64 = T.to(tl.int64)
+        gate_rows64 = gate_rows.to(tl.int64)
+        next_rows64 = next_rows.to(tl.int64)
         offs = tl.arange(0, BLOCK_C)
 
         row = pid
@@ -228,9 +232,13 @@ if triton is not None:
             if HAS_SELECTOR:
                 tok = row % t64
                 sel_idx = tl.load(SEL_ptr + tok).to(tl.int64)
-                s_base = sel_idx * C
+                gate_sel = tl.where(sel_idx < 0, sel_idx + gate_rows64, sel_idx)
+                next_sel = tl.where(sel_idx < 0, sel_idx + next_rows64, sel_idx)
+                g_base = gate_sel * C
+                n_base = next_sel * C
             else:
-                s_base = 0
+                g_base = 0
+                n_base = 0
 
             # Pass 1: variance of update
             ss1 = 0.0
@@ -247,7 +255,7 @@ if triton is not None:
                 cols = c0 + offs
                 m = cols < C
                 u = tl.load(UPD_ptr + base + cols, mask=m, other=0.0).to(tl.float32)
-                g = tl.load(GATE_ptr + s_base + cols, mask=m, other=0.0).to(tl.float32)
+                g = tl.load(GATE_ptr + g_base + cols, mask=m, other=0.0).to(tl.float32)
                 r = tl.load(RES_ptr + base + cols, mask=m, other=0.0).to(tl.float32)
                 delta_bf16 = ((u * inv1) * g).to(tl.bfloat16)
                 nr_bf16 = (r + delta_bf16.to(tl.float32)).to(tl.bfloat16)
@@ -263,7 +271,7 @@ if triton is not None:
                 nr = tl.load(OUT_RES_ptr + base + cols, mask=m, other=0.0).to(
                     tl.float32
                 )
-                ns = tl.load(NEXT_SCALE_ptr + s_base + cols, mask=m, other=0.0).to(
+                ns = tl.load(NEXT_SCALE_ptr + n_base + cols, mask=m, other=0.0).to(
                     tl.float32
                 )
                 next_in_bf16 = ((nr * inv2) * ns).to(tl.bfloat16)
@@ -412,9 +420,13 @@ def vidu_refiner_residual_and_norm_npu(
             selector.to(torch.int32) if selector.dtype == torch.bool else selector
         ).contiguous()
         t = sel_c.numel()
+        gate_rows = gate_c.shape[0]
+        next_rows = next_c.shape[0]
     else:
         sel_c = upd_c
         t = 1
+        gate_rows = 1
+        next_rows = 1
     block_c = min(_MAX_BLOCK_C, max(64, triton.next_power_of_2(c)))
     num_cores = _npu_vector_core_count(_npu_device_index(upd_c.device))
     grid = min(num_cores, m)
@@ -429,6 +441,8 @@ def vidu_refiner_residual_and_norm_npu(
             out_norm,
             m,
             t,
+            gate_rows,
+            next_rows,
             C=c,
             BLOCK_C=block_c,
             HAS_SELECTOR=has_sel,
