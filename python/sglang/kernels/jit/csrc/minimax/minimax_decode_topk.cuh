@@ -3,6 +3,11 @@
 
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+#include <sgl_kernel/runtime.cuh>
+
+#include <cooperative_groups.h>
+#endif
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -801,6 +806,529 @@ __global__ void minimax_decode_topk_page_table_kernel(
 }
 
 // -------------------------------------------------------------------------
+// Blackwell (SM100/SM103) 1024-thread 11-bit radix + warp-bitonic + Cluster DSMEM
+// -------------------------------------------------------------------------
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+
+namespace msa_blackwell {
+
+inline constexpr uint32_t kThreads = 1024;
+inline constexpr uint32_t kWarps = kThreads / 32;
+inline constexpr uint32_t kBits = 11;
+inline constexpr uint32_t kBins = 1u << kBits;  // 2048 bins -> 2 bins/thread
+inline constexpr uint32_t kCap = 64;            // 2 elements/lane in warp-0 bitonic sort
+
+SGL_DEVICE uint32_t score_to_key(float x) {
+  if (x != x) x = -std::numeric_limits<float>::infinity();
+  const uint32_t b = __float_as_uint(x);
+  return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+SGL_DEVICE void find_threshold_2048(
+    const uint32_t* hist,
+    const uint32_t topk_remain,
+    uint32_t* s_warp_sums,
+    uint32_t* out_thr,
+    uint32_t* out_above,
+    uint32_t* out_equal) {
+  constexpr uint32_t kPer = kBins / kThreads;  // 2
+  const uint32_t tx = threadIdx.x;
+  const uint32_t wid = tx >> 5;
+  const uint32_t lane = tx & 31;
+
+  uint32_t loc[kPer];
+  uint32_t lsum = 0;
+#pragma unroll
+  for (uint32_t j = 0; j < kPer; ++j) {
+    loc[j] = hist[tx * kPer + j];
+    lsum += loc[j];
+  }
+  const uint32_t w_inc = device::warp::inclusive_sum(lsum, lane);
+  if (lane == 31) s_warp_sums[wid] = w_inc;
+  __syncthreads();
+  if (wid == 0) {
+    static_assert(kWarps == 32);
+    uint32_t wv = s_warp_sums[lane];
+    wv = device::warp::inclusive_sum(wv, lane);
+    s_warp_sums[lane] = wv;
+  }
+  __syncthreads();
+  const uint32_t total = s_warp_sums[kWarps - 1];
+  const uint32_t w_base = (wid > 0) ? s_warp_sums[wid - 1] : 0u;
+  uint32_t prefix = w_base + w_inc - lsum;
+#pragma unroll
+  for (uint32_t j = 0; j < kPer; ++j) {
+    const uint32_t above = total - (prefix + loc[j]);
+    if (above < topk_remain && above + loc[j] >= topk_remain) {
+      *out_thr = tx * kPer + j;
+      *out_above = above;
+      *out_equal = loc[j];
+    }
+    prefix += loc[j];
+  }
+  __syncthreads();
+}
+
+SGL_DEVICE uint32_t block_exclusive_sum_1024(uint32_t val, uint32_t* s_warp_sums, uint32_t* out_total) {
+  const uint32_t tx = threadIdx.x;
+  const uint32_t wid = tx >> 5;
+  const uint32_t lane = tx & 31;
+  const uint32_t w_inc = device::warp::inclusive_sum(val, lane);
+  if (lane == 31) s_warp_sums[wid] = w_inc;
+  __syncthreads();
+  if (wid == 0) {
+    uint32_t wv = s_warp_sums[lane];
+    wv = device::warp::inclusive_sum(wv, lane);
+    s_warp_sums[lane] = wv;
+  }
+  __syncthreads();
+  const uint32_t w_base = (wid > 0) ? s_warp_sums[wid - 1] : 0u;
+  if (out_total != nullptr) *out_total = s_warp_sums[kWarps - 1];
+  const uint32_t res = w_base + w_inc - val;
+  __syncthreads();
+  return res;
+}
+
+struct ClusterSmem {
+  uint32_t hist[kBins];
+  uint32_t warp_sums[kWarps];
+  uint32_t thr;
+  uint32_t above;
+  uint32_t equal;
+  uint32_t emit;
+  uint32_t stage_cnt;
+  uint32_t rank_ties;
+  uint64_t stage[kCap];
+  int32_t topk[TopKTrait::kMaxTopK];
+};
+
+// Cluster-cooperative 11-bit radix select + early 64-element warp-0 bitonic finish
+// + exact lowest-id tie-break fallback. Writes the `topk` selected block ids
+// (unspecified order) into Rank 0's `smem.topk[0..topk)`.
+template <uint32_t kMaxBlocksPerCta, uint32_t kClusterSize>
+SGL_DEVICE void
+cluster_select_topk(const float* __restrict__ row, const uint32_t num_blocks, const uint32_t topk, ClusterSmem& smem) {
+  namespace cg = cooperative_groups;
+  auto cluster = cg::this_cluster();
+  const uint32_t rank = (kClusterSize == 1) ? 0u : static_cast<uint32_t>(cluster.block_rank());
+  const uint32_t tx = threadIdx.x;
+  const uint32_t wid = tx >> 5;
+  const uint32_t lane = tx & 31;
+
+  constexpr uint32_t kIters = kMaxBlocksPerCta / kThreads;
+  static_assert(kMaxBlocksPerCta % kThreads == 0 && kIters <= 32);
+
+  uint32_t key[kIters];
+  uint32_t active = 0;
+
+  const uint32_t chunk = (((num_blocks + kClusterSize - 1) / kClusterSize) + 3u) & ~3u;
+  const uint32_t r_start = min(rank * chunk, num_blocks);
+  const uint32_t r_end = min(r_start + chunk, num_blocks);
+  const uint32_t r_len = r_end - r_start;
+
+#pragma unroll
+  for (uint32_t j = 0; j < kBins / kThreads; ++j)
+    smem.hist[j * kThreads + tx] = 0u;
+  if (tx == 0) {
+    smem.emit = 0u;
+    smem.stage_cnt = 0u;
+  }
+  __syncthreads();
+
+  const bool vec4_ok = ((reinterpret_cast<uintptr_t>(row + r_start) & 15u) == 0u) && ((kIters % 4) == 0);
+  if (vec4_ok) {
+    constexpr uint32_t kVecIters = kIters / 4;
+    const float4* row4 = reinterpret_cast<const float4*>(row + r_start);
+    const uint32_t r_len4 = r_len >> 2;
+#pragma unroll
+    for (uint32_t vi = 0; vi < kVecIters; ++vi) {
+      const uint32_t off4 = vi * kThreads + tx;
+      if (off4 < r_len4) {
+        const float4 fv = row4[off4];
+        const uint32_t k0 = score_to_key(fv.x);
+        const uint32_t k1 = score_to_key(fv.y);
+        const uint32_t k2 = score_to_key(fv.z);
+        const uint32_t k3 = score_to_key(fv.w);
+        key[4 * vi + 0] = k0;
+        key[4 * vi + 1] = k1;
+        key[4 * vi + 2] = k2;
+        key[4 * vi + 3] = k3;
+        active |= (0xFu << (4 * vi));
+        atomicAdd(&smem.hist[k0 >> 21], 1u);
+        atomicAdd(&smem.hist[k1 >> 21], 1u);
+        atomicAdd(&smem.hist[k2 >> 21], 1u);
+        atomicAdd(&smem.hist[k3 >> 21], 1u);
+      } else if (off4 * 4u < r_len) {
+#pragma unroll
+        for (uint32_t u = 0; u < 4; ++u) {
+          const uint32_t off = off4 * 4u + u;
+          if (off < r_len) {
+            const uint32_t k = score_to_key(row[r_start + off]);
+            key[4 * vi + u] = k;
+            active |= (1u << (4 * vi + u));
+            atomicAdd(&smem.hist[k >> 21], 1u);
+          }
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (uint32_t i = 0; i < kIters; ++i) {
+      const uint32_t off = i * kThreads + tx;
+      if (off < r_len) {
+        const uint32_t k = score_to_key(row[r_start + off]);
+        key[i] = k;
+        active |= (1u << i);
+        atomicAdd(&smem.hist[k >> 21], 1u);
+      }
+    }
+  }
+
+  const auto idx_of = [&](uint32_t i) -> uint32_t {
+    if (vec4_ok) {
+      return r_start + ((i >> 2) * kThreads + tx) * 4u + (i & 3u);
+    }
+    return r_start + i * kThreads + tx;
+  };
+  const auto cbarrier = [&]() {
+    if constexpr (kClusterSize > 1) {
+      cluster.sync();
+    } else {
+      __syncthreads();
+    }
+  };
+
+  uint32_t* r0_emit = (kClusterSize == 1) ? &smem.emit : cluster.map_shared_rank(&smem.emit, 0);
+  int32_t* r0_topk = (kClusterSize == 1) ? smem.topk : cluster.map_shared_rank(smem.topk, 0);
+  uint32_t* r0_stage_cnt = (kClusterSize == 1) ? &smem.stage_cnt : cluster.map_shared_rank(&smem.stage_cnt, 0);
+  uint64_t* r0_stage = (kClusterSize == 1) ? smem.stage : cluster.map_shared_rank(smem.stage, 0);
+
+  uint32_t topk_rem = topk;
+  uint32_t cand_cnt = num_blocks;
+  constexpr int kShifts[3] = {21, 10, 0};
+  constexpr uint32_t kMasks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+
+  for (int round = 0; round < 3 && topk_rem > 0; ++round) {
+    if (round > 0) {
+#pragma unroll
+      for (uint32_t j = 0; j < kBins / kThreads; ++j)
+        smem.hist[j * kThreads + tx] = 0u;
+      __syncthreads();
+      uint32_t m = active;
+      while (m) {
+        const int i = __ffs(m) - 1;
+        m &= m - 1u;
+        atomicAdd(&smem.hist[(key[i] >> kShifts[round]) & kMasks[round]], 1u);
+      }
+    }
+    cbarrier();
+
+    if (rank == 0) {
+      if constexpr (kClusterSize > 1) {
+#pragma unroll
+        for (uint32_t j = 0; j < kBins / kThreads; ++j) {
+          const uint32_t bidx = j * kThreads + tx;
+          uint32_t sum = smem.hist[bidx];
+#pragma unroll
+          for (uint32_t c = 1; c < kClusterSize; ++c) {
+            sum += cluster.map_shared_rank(smem.hist, c)[bidx];
+          }
+          smem.hist[bidx] = sum;
+        }
+        __syncthreads();
+      }
+      find_threshold_2048(smem.hist, topk_rem, smem.warp_sums, &smem.thr, &smem.above, &smem.equal);
+      if constexpr (kClusterSize > 1) {
+        if (tx == 0) {
+          const uint32_t t = smem.thr, ab = smem.above, eq = smem.equal;
+#pragma unroll
+          for (uint32_t c = 1; c < kClusterSize; ++c) {
+            *cluster.map_shared_rank(&smem.thr, c) = t;
+            *cluster.map_shared_rank(&smem.above, c) = ab;
+            *cluster.map_shared_rank(&smem.equal, c) = eq;
+          }
+        }
+      }
+    }
+    cbarrier();
+
+    const uint32_t thr = smem.thr, above = smem.above, equal = smem.equal;
+    const int sh = kShifts[round];
+    const uint32_t msk = kMasks[round];
+    uint32_t m = active;
+    while (m) {
+      const int i = __ffs(m) - 1;
+      m &= m - 1u;
+      const uint32_t bin = (key[i] >> sh) & msk;
+      if (bin > thr) {
+        r0_topk[atomicAdd(r0_emit, 1u)] = static_cast<int32_t>(idx_of(i));
+        active &= ~(1u << i);
+      } else if (bin < thr) {
+        active &= ~(1u << i);
+      }
+    }
+    topk_rem -= above;
+    cand_cnt = equal;
+    if (cand_cnt <= kCap || topk_rem == 0) break;
+    cbarrier();
+  }
+
+  if (topk_rem > 0) {
+    if (cand_cnt <= kCap) {
+      // Fast path: <= 64 survivors -> stage (key, ~idx) to Rank 0 DSMEM and warp-0 bitonic sort.
+      uint32_t m = active;
+      while (m) {
+        const int i = __ffs(m) - 1;
+        m &= m - 1u;
+        const uint32_t idx = idx_of(i);
+        const uint32_t p = atomicAdd(r0_stage_cnt, 1u);
+        if (p < kCap) r0_stage[p] = (static_cast<uint64_t>(key[i]) << 32) | (0xFFFFFFFFu - idx);
+      }
+      cbarrier();
+      if (rank == 0 && wid == 0) {
+        const uint32_t nc = min(smem.stage_cnt, kCap);
+        uint64_t v0 = (lane < nc) ? smem.stage[lane] : 0ull;
+        uint64_t v1 = (lane + 32u < nc) ? smem.stage[lane + 32u] : 0ull;
+#pragma unroll
+        for (uint32_t kk = 2; kk <= 64; kk <<= 1) {
+#pragma unroll
+          for (uint32_t j = 32; j >= 1; j >>= 1) {
+            if (j >= kk) continue;
+            if (j == 32) {
+              const bool desc = ((lane & kk) == 0) || (kk == 64);
+              const uint64_t hi = (v0 > v1) ? v0 : v1;
+              const uint64_t lo = (v0 > v1) ? v1 : v0;
+              v0 = desc ? hi : lo;
+              v1 = desc ? lo : hi;
+            } else {
+              const uint64_t o0 = __shfl_xor_sync(kWarpSyncMask, v0, j);
+              const uint64_t o1 = __shfl_xor_sync(kWarpSyncMask, v1, j);
+              const bool lower = (lane & j) == 0;
+              const bool desc0 = ((lane & kk) == 0) || (kk == 64);
+              const bool desc1 = (((lane + 32u) & kk) == 0) || (kk == 64);
+              v0 = ((lower == desc0) == (o0 > v0)) ? o0 : v0;
+              v1 = ((lower == desc1) == (o1 > v1)) ? o1 : v1;
+            }
+          }
+        }
+        const uint32_t base = topk - topk_rem;
+        if (lane < topk_rem) smem.topk[base + lane] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v0));
+        if (lane + 32u < topk_rem)
+          smem.topk[base + lane + 32u] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v1));
+      }
+      if (rank == 0) __syncthreads();
+    } else {
+      // Exact tie-break path (> 64 elements share identical 32-bit score):
+      // lowest block id wins, deterministic across ranks because rank slices are ordered.
+      uint32_t local_total = 0;
+      (void)block_exclusive_sum_1024(static_cast<uint32_t>(__popc(active)), smem.warp_sums, &local_total);
+      if (tx == 0) smem.rank_ties = local_total;
+      cbarrier();
+
+      uint32_t rank_base = 0;
+      if constexpr (kClusterSize > 1) {
+#pragma unroll
+        for (uint32_t c = 0; c < kClusterSize; ++c) {
+          if (c < rank) rank_base += *cluster.map_shared_rank(&smem.rank_ties, c);
+        }
+      }
+      if (rank_base < topk_rem) {
+        const uint32_t need = topk_rem - rank_base;
+        const uint32_t out_base = (topk - topk_rem) + rank_base;
+        uint32_t taken = 0;
+        if (vec4_ok) {
+          constexpr uint32_t kVecIters = kIters / 4;
+          for (uint32_t vi = 0; vi < kVecIters && taken < need; ++vi) {
+            const uint32_t sub = (active >> (4 * vi)) & 0xFu;
+            const uint32_t cnt = static_cast<uint32_t>(__popc(sub));
+            uint32_t iter_total = 0;
+            uint32_t pos = taken + block_exclusive_sum_1024(cnt, smem.warp_sums, &iter_total);
+            if (cnt > 0 && pos < need) {
+#pragma unroll
+              for (uint32_t u = 0; u < 4; ++u) {
+                if (((sub >> u) & 1u) && pos < need) {
+                  r0_topk[out_base + pos] = static_cast<int32_t>(r_start + (vi * kThreads + tx) * 4u + u);
+                  ++pos;
+                }
+              }
+            }
+            taken += iter_total;
+          }
+        } else {
+          for (uint32_t i = 0; i < kIters && taken < need; ++i) {
+            const uint32_t tie = (active >> i) & 1u;
+            uint32_t iter_total = 0;
+            const uint32_t pos = taken + block_exclusive_sum_1024(tie, smem.warp_sums, &iter_total);
+            if (tie && pos < need) {
+              r0_topk[out_base + pos] = static_cast<int32_t>(r_start + i * kThreads + tx);
+            }
+            taken += iter_total;
+          }
+        }
+      }
+      cbarrier();
+    }
+  } else {
+    cbarrier();
+  }
+}
+
+SGL_DEVICE void warp_ballot_sort_ascending(const int32_t* s_topk, int32_t* dst, const uint32_t topk) {
+  const uint32_t tx = threadIdx.x;
+  const uint32_t wid = tx >> 5;
+  const uint32_t lane = tx & 31;
+  const auto count_lt = [](int32_t x, int32_t v) { return __popc(__ballot_sync(kWarpSyncMask, x < v)); };
+  if (topk <= 32u) {
+    const int32_t tie = (lane < topk) ? s_topk[lane] : INT32_MAX;
+    for (uint32_t t = wid; t < topk; t += kWarps) {
+      const int32_t target = s_topk[t];
+      const uint32_t r = count_lt(tie, target);
+      if (lane == 0) dst[r] = target;
+    }
+  } else {
+    const int32_t tie0 = s_topk[lane];
+    const int32_t tie1 = (lane + 32u < topk) ? s_topk[lane + 32u] : INT32_MAX;
+    for (uint32_t t = wid; t < topk; t += kWarps) {
+      const int32_t target = s_topk[t];
+      const uint32_t r = count_lt(tie0, target) + count_lt(tie1, target);
+      if (lane == 0) dst[r] = target;
+    }
+  }
+}
+
+template <typename SeqLenT, bool kUsePDL, uint32_t kMaxBlocksPerCta, uint32_t kClusterSize, bool kEarlyRelease = false>
+__global__ __cluster_dims__(1, 1, kClusterSize) __launch_bounds__(kThreads) void minimax_decode_topk_cluster_kernel(
+    const float* __restrict__ score,
+    const SeqLenT* __restrict__ seq_lens,
+    int32_t* __restrict__ topk_idx,
+    int batch,
+    int num_heads,
+    int max_seqblock,
+    int block_size,
+    int topk) {
+  const int b = blockIdx.x;
+  const int h = blockIdx.y;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t rank =
+      (kClusterSize == 1) ? 0u : static_cast<uint32_t>(cooperative_groups::this_cluster().block_rank());
+
+  const int64_t seq_len = static_cast<int64_t>(seq_lens[b]);
+  const int num_blocks_raw = static_cast<int>((seq_len + block_size - 1) / block_size);
+  const int num_blocks = num_blocks_raw < max_seqblock ? num_blocks_raw : max_seqblock;
+  int32_t* __restrict__ out = topk_idx + (static_cast<int64_t>(h) * batch + b) * topk;
+  if constexpr (!kEarlyRelease) device::PDLWaitPrimary<kUsePDL>();
+
+  if (num_blocks <= topk) {
+    if (rank == 0) {
+      for (int i = static_cast<int>(tx); i < topk; i += static_cast<int>(kThreads))
+        out[i] = (i < num_blocks) ? i : -1;
+    }
+    return;
+  }
+  if constexpr (kEarlyRelease) {
+    device::PDLWaitPrimary<kUsePDL>();
+    device::PDLTriggerSecondary<kUsePDL>();
+  }
+
+  const float* __restrict__ row = score + (static_cast<int64_t>(h) * batch + b) * max_seqblock;
+  __shared__ ClusterSmem smem;
+  cluster_select_topk<kMaxBlocksPerCta, kClusterSize>(
+      row, static_cast<uint32_t>(num_blocks), static_cast<uint32_t>(topk), smem);
+
+  if (rank == 0) {
+    warp_ballot_sort_ascending(smem.topk, out, static_cast<uint32_t>(topk));
+  }
+}
+
+template <typename SeqLenT, bool kUsePDL, uint32_t kMaxBlocksPerCta, uint32_t kClusterSize>
+__global__ __cluster_dims__(1, 1, kClusterSize)
+    __launch_bounds__(kThreads) void minimax_decode_topk_page_table_cluster_kernel(
+        const float* __restrict__ score,
+        const SeqLenT* __restrict__ seq_lens,
+        const int32_t* __restrict__ req_to_token,
+        const int64_t* __restrict__ slot_ids,
+        int32_t* __restrict__ page_table,
+        int32_t* __restrict__ seq_lens_out,
+        int batch,
+        int num_heads,
+        int max_seqblock,
+        int block_size,
+        int topk,
+        int page_size,
+        int r2t_stride,
+        int max_kv_len,
+        int max_sparse_pages) {
+  const int b = blockIdx.x;
+  const int h = blockIdx.y;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t rank =
+      (kClusterSize == 1) ? 0u : static_cast<uint32_t>(cooperative_groups::this_cluster().block_rank());
+
+  const int64_t seq_len = static_cast<int64_t>(seq_lens[b]);
+  const int num_blocks_raw = static_cast<int>((seq_len + block_size - 1) / block_size);
+  const int num_blocks = num_blocks_raw < max_seqblock ? num_blocks_raw : max_seqblock;
+  const int ppb = block_size / page_size;
+  const int64_t out_row = static_cast<int64_t>(b) * num_heads + h;
+  int32_t* __restrict__ pt_row = page_table + out_row * max_sparse_pages;
+  const int64_t r2t_base = static_cast<int64_t>(slot_ids[b]) * r2t_stride;
+  device::PDLWaitPrimary<kUsePDL>();
+
+  if (num_blocks <= topk) {
+    if (rank == 0) {
+      if (tx == 0) seq_lens_out[out_row] = static_cast<int>(seq_len);
+      const int total = num_blocks * ppb;
+      for (int e = static_cast<int>(tx); e < total; e += static_cast<int>(kThreads)) {
+        const int slot = e / ppb;
+        const int pp = e % ppb;
+        int tok = slot * block_size + pp * page_size;
+        if (tok >= max_kv_len) tok = max_kv_len - 1;
+        pt_row[e] = req_to_token[r2t_base + tok] / page_size * num_heads + h;
+      }
+    }
+    return;
+  }
+
+  const float* __restrict__ row = score + (static_cast<int64_t>(h) * batch + b) * max_seqblock;
+  __shared__ ClusterSmem smem;
+  __shared__ int32_t s_sorted[TopKTrait::kMaxTopK];
+  cluster_select_topk<kMaxBlocksPerCta, kClusterSize>(
+      row, static_cast<uint32_t>(num_blocks), static_cast<uint32_t>(topk), smem);
+
+  if (rank == 0) {
+    warp_ballot_sort_ascending(smem.topk, s_sorted, static_cast<uint32_t>(topk));
+    __syncthreads();
+
+    // Warp-reduced effective KV length (replaces O(K^2) loop + atomicAdd).
+    if (tx < 64u) {
+      int contrib = 0;
+      if (tx < static_cast<uint32_t>(topk)) {
+        const int rem = static_cast<int>(seq_len - static_cast<int64_t>(s_sorted[tx]) * block_size);
+        contrib = rem < block_size ? rem : block_size;
+      }
+      const int wsum = device::warp::reduce_sum(contrib);
+      if ((tx & 31u) == 0u) smem.warp_sums[tx >> 5] = static_cast<uint32_t>(wsum);
+    }
+    __syncthreads();
+    if (tx == 0) {
+      seq_lens_out[out_row] = static_cast<int>(smem.warp_sums[0] + smem.warp_sums[1]);
+    }
+
+    const int total = topk * ppb;
+    for (int e = static_cast<int>(tx); e < total; e += static_cast<int>(kThreads)) {
+      const int slot = e / ppb;
+      const int pp = e % ppb;
+      int tok = s_sorted[slot] * block_size + pp * page_size;
+      if (tok >= max_kv_len) tok = max_kv_len - 1;
+      pt_row[e] = req_to_token[r2t_base + tok] / page_size * num_heads + h;
+    }
+  }
+}
+
+}  // namespace msa_blackwell
+
+#endif  // SGL_ARCH_BLACKWELL_OR_GREATER
+
+// -------------------------------------------------------------------------
 // Launchers
 // -------------------------------------------------------------------------
 template <typename SeqLenT, bool kUsePDL, bool kEarlyRelease = false>
@@ -887,6 +1415,41 @@ void minimax_decode_topk(
 #ifdef USE_ROCM
   launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks, kEarlyRelease>);
 #else
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  if (max_seqblock > static_cast<int>(TopKTrait::kMinNumBlocksBucket)) {
+    const uint64_t rows = static_cast<uint64_t>(batch) * static_cast<uint64_t>(num_heads);
+    const uint32_t sm_count = runtime::get_sm_count(device.device_id);
+    auto launch_bw = [&]<uint32_t kMaxPerCta, uint32_t kCluster>() {
+      LaunchKernel(
+          dim3(static_cast<unsigned>(batch), static_cast<unsigned>(num_heads), kCluster),
+          msa_blackwell::kThreads,
+          device,
+          0)
+          .enable_pdl(kUsePDL)(
+              msa_blackwell::minimax_decode_topk_cluster_kernel<SeqLenT, kUsePDL, kMaxPerCta, kCluster, kEarlyRelease>,
+              static_cast<const float*>(score.data_ptr()),
+              static_cast<const SeqLenT*>(seq_lens.data_ptr()),
+              static_cast<int32_t*>(topk_idx.data_ptr()),
+              batch,
+              num_heads,
+              max_seqblock,
+              static_cast<int>(block_size),
+              topk_i);
+    };
+    if (max_seqblock > static_cast<int>(2 * TopKTrait::kMinNumBlocksBucket)) {
+      if (rows * 4 <= sm_count) {
+        launch_bw.template operator()<4096, 4>();
+      } else if (rows * 2 <= sm_count) {
+        launch_bw.template operator()<8192, 2>();
+      } else {
+        launch_bw.template operator()<16384, 1>();
+      }
+    } else {
+      launch_bw.template operator()<8192, 1>();
+    }
+    return;
+  }
+#endif
   switch (topk_bucket_for(max_seqblock)) {
     case TopKTrait::kMinNumBlocksBucket:
       launch(
@@ -1023,6 +1586,48 @@ void minimax_decode_topk_page_table(
 #ifdef USE_ROCM
   launch(minimax_decode_topk_page_table_kernel<SeqLenT, kUsePDL, TopKTrait>);
 #else
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  if (max_seqblock > static_cast<int>(TopKTrait::kMinNumBlocksBucket)) {
+    const uint64_t rows = static_cast<uint64_t>(batch) * static_cast<uint64_t>(num_heads);
+    const uint32_t sm_count = runtime::get_sm_count(device.device_id);
+    auto launch_bw = [&]<uint32_t kMaxPerCta, uint32_t kCluster>() {
+      LaunchKernel(
+          dim3(static_cast<unsigned>(batch), static_cast<unsigned>(num_heads), kCluster),
+          msa_blackwell::kThreads,
+          device,
+          0)
+          .enable_pdl(kUsePDL)(
+              msa_blackwell::minimax_decode_topk_page_table_cluster_kernel<SeqLenT, kUsePDL, kMaxPerCta, kCluster>,
+              static_cast<const float*>(score.data_ptr()),
+              static_cast<const SeqLenT*>(seq_lens.data_ptr()),
+              static_cast<const int32_t*>(req_to_token.data_ptr()),
+              static_cast<const int64_t*>(slot_ids.data_ptr()),
+              static_cast<int32_t*>(page_table.data_ptr()),
+              static_cast<int32_t*>(seq_lens_out.data_ptr()),
+              batch,
+              num_heads,
+              max_seqblock,
+              static_cast<int>(block_size),
+              static_cast<int>(topk),
+              static_cast<int>(page_size),
+              r2t_stride,
+              max_kv_len,
+              max_sparse_pages);
+    };
+    if (max_seqblock > static_cast<int>(2 * TopKTrait::kMinNumBlocksBucket)) {
+      if (rows * 4 <= sm_count) {
+        launch_bw.template operator()<4096, 4>();
+      } else if (rows * 2 <= sm_count) {
+        launch_bw.template operator()<8192, 2>();
+      } else {
+        launch_bw.template operator()<16384, 1>();
+      }
+    } else {
+      launch_bw.template operator()<8192, 1>();
+    }
+    return;
+  }
+#endif
   switch (topk_bucket_for(max_seqblock)) {
     case TopKTrait::kMinNumBlocksBucket:
       launch(minimax_decode_topk_page_table_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMinNumBlocksBucket>);
