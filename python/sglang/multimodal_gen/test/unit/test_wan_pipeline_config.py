@@ -30,6 +30,14 @@ def test_wan_prompt_embed_accessors_return_transformer_tensor():
     assert config.get_neg_prompt_embeds(batch) is negative_prompt_embeds
 
 
+@pytest.mark.parametrize(
+    "config_cls,decoded", [(Wan2_2_T2V_A14B_Config, 93), (WanI2V480PConfig, 97)]
+)
+def test_wan_num_frames_matches_the_decoded_video(config_cls, decoded):
+    """The VAE can't decode 96 frames, so a request must not report 96."""
+    assert config_cls().adjust_num_frames(96) == decoded
+
+
 def test_wan_text_padding_is_off_by_default(monkeypatch):
     monkeypatch.delenv("SGLANG_DIFFUSION_WAN_TEXT_PADDING", raising=False)
     assert WanT2V480PConfig().text_encoder_extra_args == [{}]
