@@ -55,6 +55,15 @@ class AscendRunnerContract(CombiningContract):
     drops_outside = False
     repacks = True
 
+    def device_executor_cls(self) -> type | None:
+        if envs.SGLANG_ENABLE_NPU_PAGED_EXPERTS_OVERLAP.get():
+            from sglang.srt.hardware_backend.npu.moe.paged_overlap import (
+                AscendOverlapExecutor,
+            )
+
+            return AscendOverlapExecutor
+        return None
+
     def runner_config(self, moe_runner_config, num_slots: int):
         config = self.combining_config(moe_runner_config, num_slots)
         return replace(config, num_experts=num_slots)

@@ -10,6 +10,7 @@ import torch
 from test_paged_experts_kernels import _Reference
 
 from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.expert_pool import ExpertPool
 from sglang.srt.hardware_backend.npu.moe.expert_store import (
     MemFabricPageIn,
@@ -20,11 +21,13 @@ from sglang.srt.hardware_backend.npu.moe.paged_experts import (
     AscendRunnerContract,
     NpuMoEFormat,
 )
+from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.paged_experts import PagedExpertsMoEMethod
 from sglang.srt.layers.moe.paged_experts.formats import UnquantizedFormat, format_for
 from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -308,6 +311,102 @@ class TestAscendPageIn(CustomTestCase):
 
     def test_replay_across_eager_waves_after_acl_fallback(self):
         self._check_replay(memfabric=False)
+
+    def test_bf16_replay_matches_unpaged(self):
+        """Replaying with new routes must refresh both BF16 projections together."""
+        with envs.SGLANG_ENABLE_NPU_PAGED_EXPERTS_OVERLAP.override(False):
+            self._check_bf16_replay(K)
+
+    def test_bf16_overlap_replay_matches_unpaged(self):
+        """Page-ins must not overwrite weights used by concurrent resident routes."""
+        with envs.SGLANG_ENABLE_NPU_PAGED_EXPERTS_OVERLAP.override(True):
+            self._check_bf16_replay(K + 1)
+            # No spare slot at T == K. The normal one-wave path must still work.
+            self._check_bf16_replay(K)
+
+    def _check_bf16_replay(self, capacity):
+        width = 128
+        rows = {
+            "w13_weight": ((2 * width, width), torch.bfloat16),
+            "w2_weight": ((width, width), torch.bfloat16),
+        }
+        if capacity > K:
+            rows = dict(reversed(rows.items()))
+        store = self._store(rows, memfabric=True)
+        rng = torch.Generator().manual_seed(42)
+        for table in store.host.values():
+            table.normal_(std=width**-0.5, generator=rng)
+
+        def build(num_experts):
+            layer = SimpleNamespace(
+                **{
+                    name: host[:num_experts].to("npu")
+                    for name, host in store.host.items()
+                }
+            )
+            base = UnquantizedFusedMoEMethod()
+            config = MoeRunnerConfig(
+                num_experts=num_experts,
+                num_local_experts=num_experts,
+                hidden_size=width,
+                intermediate_size_per_partition=width,
+                top_k=2,
+                params_dtype=torch.bfloat16,
+                inplace=False,
+            )
+            base.create_moe_runner(layer, config)
+            return layer, base
+
+        full, reference = build(E)
+        layer, base = build(capacity)
+        method = PagedExpertsMoEMethod(
+            base, UnquantizedFormat(), E, capacity, graphs=True
+        )
+        method.contract = AscendRunnerContract()
+        method.store = store
+        method._build(layer)
+
+        decode = _dispatch([0, 1, 2, 3], width)
+        decode = decode._replace(hidden_states=decode.hidden_states.bfloat16())
+        method.apply(layer, decode)
+        graph = torch.npu.NPUGraph()
+        backend = store.backend
+        with patch.object(
+            backend, "decide_and_gather", wraps=backend.decide_and_gather
+        ) as serial:
+            overlap = capacity > decode.topk_output.topk_ids.numel()
+            # Exercise an executor whose pooled compute stream is the capture stream.
+            stream = method.device_executor.compute if overlap else None
+            with torch.npu.graph(graph, stream=stream):
+                output = method.apply(layer, decode).hidden_states
+            if overlap:
+                serial.assert_not_called()
+            else:
+                serial.assert_called_once()
+
+        miss = capacity
+        for ids in (
+            [0, 1, 2, 3],
+            [miss, 1, 2, 3],
+            [3, miss, miss, 1],
+            [7, 6, miss, 1],
+            [1, 6, miss, 7],
+            [0, 6, miss, 7],
+        ):
+            with self.subTest(ids=ids):
+                inputs = _dispatch(ids, width)
+                hidden = torch.randn(2, width, generator=rng, dtype=torch.bfloat16)
+                inputs = inputs._replace(hidden_states=hidden.to("npu"))
+                weights = torch.rand(2, 2, generator=rng).softmax(-1)
+                inputs.topk_output.topk_weights.copy_(weights)
+                decode.hidden_states.copy_(inputs.hidden_states)
+                decode.topk_output.topk_ids.copy_(inputs.topk_output.topk_ids)
+                decode.topk_output.topk_weights.copy_(inputs.topk_output.topk_weights)
+                expected = reference.apply(full, inputs).hidden_states
+                graph.replay()
+                self.assertTrue(
+                    torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+                )
 
     def test_memfabric_replay_across_eager_waves(self):
         self._check_replay(memfabric=True)
