@@ -88,7 +88,7 @@ def deepep_permute_triton_kernel(
 ):
     OutDtype = gateup_input_ptr.dtype.element_ty
 
-    src_idx = tl.program_id(0)
+    src_idx = tl.program_id(0).to(tl.int64)
     src2dst_ptr = src2dst_ptr + src_idx * topk
     topk_ids_ptr = topk_ids_ptr + src_idx * topk
 
@@ -120,7 +120,7 @@ def deepep_post_reorder_triton_kernel(
 ):
     InDtype = down_output_ptr.dtype.element_ty
 
-    src_idx = tl.program_id(0)
+    src_idx = tl.program_id(0).to(tl.int64)
     src2dst_ptr = src2dst_ptr + src_idx * topk
     topk_ids_ptr = topk_ids_ptr + src_idx * topk
     topk_weights_ptr = topk_weights_ptr + src_idx * topk
@@ -407,6 +407,9 @@ def _silu_and_mul_post_quant_kernel(
     stride_output_0 = tl.cast(stride_output_0, dtype=tl.int64)
     stride_input_1 = tl.cast(stride_input_1, dtype=tl.int64)
     stride_output_1 = tl.cast(stride_output_1, dtype=tl.int64)
+    stride_output_scale_0 = tl.cast(stride_output_scale_0, dtype=tl.int64)
+    stride_output_scale_1 = tl.cast(stride_output_scale_1, dtype=tl.int64)
+    stride_output_scale_2 = tl.cast(stride_output_scale_2, dtype=tl.int64)
 
     N_GROUPS: tl.constexpr = BLOCK_N // QUANT_GROUP_SIZE
 
@@ -511,6 +514,9 @@ def _silu_and_mul_post_quant_kernel_sail(
     stride_output_0 = tl.cast(stride_output_0, dtype=tl.int64)
     stride_input_1 = tl.cast(stride_input_1, dtype=tl.int64)
     stride_output_1 = tl.cast(stride_output_1, dtype=tl.int64)
+    stride_output_scale_0 = tl.cast(stride_output_scale_0, dtype=tl.int64)
+    stride_output_scale_1 = tl.cast(stride_output_scale_1, dtype=tl.int64)
+    stride_output_scale_2 = tl.cast(stride_output_scale_2, dtype=tl.int64)
 
     N_GROUPS: tl.constexpr = BLOCK_N // QUANT_GROUP_SIZE
 
@@ -1083,6 +1089,9 @@ def _silu_and_mul_post_quant_packed_kernel(
     stride_input_1 = tl.cast(stride_input_1, tl.int64)
     stride_output_0 = tl.cast(stride_output_0, tl.int64)
     stride_output_1 = tl.cast(stride_output_1, tl.int64)
+    stride_scale_e = tl.cast(stride_scale_e, tl.int64)
+    stride_scale_g4 = tl.cast(stride_scale_g4, tl.int64)
+    stride_scale_m = tl.cast(stride_scale_m, tl.int64)
 
     N_GROUPS: tl.constexpr = BLOCK_N // QUANT_GROUP_SIZE
 
@@ -1772,17 +1781,18 @@ def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
     SWIGLU_LIMIT: tl.constexpr = 0.0,
     HAS_SWIGLU_LIMIT: tl.constexpr = False,
 ):
-    num_tokens = tl.load(num_tokens_tensor_ptr)
+    num_tokens = tl.load(num_tokens_tensor_ptr).to(tl.int64)
+    intermediate_size = tl.cast(intermediate_size, tl.int64)
     numel = num_tokens * intermediate_size
     gate_ptr = input_ptr
     up_ptr = input_ptr + intermediate_size
 
-    start_idx = tl.program_id(0) * BLOCK_SIZE
-    step = tl.num_programs(0) * BLOCK_SIZE
+    start_idx = tl.program_id(0).to(tl.int64) * BLOCK_SIZE
+    step = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
     absmax = 0.0
 
     for id in tl.range(start_idx, numel, step, num_stages=NUM_STAGES):
-        ids = id + tl.arange(0, BLOCK_SIZE)
+        ids = id + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         token_ids = ids // intermediate_size
         mask = ids < numel
 
@@ -1852,17 +1862,18 @@ def silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe(
 ):
     OutDtype = output_ptr.dtype.element_ty
 
-    num_tokens = tl.load(num_tokens_tensor_ptr)
+    num_tokens = tl.load(num_tokens_tensor_ptr).to(tl.int64)
+    intermediate_size = tl.cast(intermediate_size, tl.int64)
     numel = num_tokens * intermediate_size
     gate_ptr = input_ptr
     up_ptr = input_ptr + intermediate_size
     scale = 1.0 / tl.load(scale_ptr)
 
-    start_idx = tl.program_id(0) * BLOCK_SIZE
-    step = tl.num_programs(0) * BLOCK_SIZE
+    start_idx = tl.program_id(0).to(tl.int64) * BLOCK_SIZE
+    step = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
 
     for id in tl.range(start_idx, numel, step, num_stages=NUM_STAGES):
-        ids = id + tl.arange(0, BLOCK_SIZE)
+        ids = id + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         token_ids = ids // intermediate_size
         mask = ids < numel
 
@@ -2903,6 +2914,10 @@ def _tma_align_input_scale_kernel(
     pid_m = tl.program_id(axis=0)
     grid_m = tl.num_programs(0)
     k_offsets = tl.arange(0, BLOCK_SIZE_K)
+    input_scale_stride_m = tl.cast(input_scale_stride_m, tl.int64)
+    input_scale_stride_k = tl.cast(input_scale_stride_k, tl.int64)
+    output_stride_m = tl.cast(output_stride_m, tl.int64)
+    output_stride_k = tl.cast(output_stride_k, tl.int64)
 
     for m_base in range(pid_m, m, grid_m):
         input_offset = (
@@ -3773,13 +3788,23 @@ def _fwd_kernel_expand_to_masked_slab(
             # Graph capture omits this host-visible overflow flag.
             ovf = tl.arange(0, 1)
             tl.store(overflow_ptr + ovf, 1, mask=raw_count > MAX_M)
+    e64 = e.to(tl.int64)
+    start64 = start.to(tl.int64)
+    dst_base = e64 * MAX_M
     off = tl.arange(0, HIDDEN_PAD)
     mask = off < HIDDEN
     off_s = tl.arange(0, SCALE_HIDDEN_PAD)
     mask_s = off_s < SCALE_HIDDEN
+    if IS_FP8:
+        recv_x_scale_stride1 = tl.cast(recv_x_scale_stride1, tl.int64)
+        scale_dst_base = (
+            output_tensor_scale_ptr
+            + e64 * SCALE_HIDDEN * MAX_M
+            + off_s.to(tl.int64) * MAX_M
+        )
     for j in tl.range(worker, count, NUM_WORKERS):
-        src = (start + j).to(tl.int64)
-        dst = (e * MAX_M + j).to(tl.int64)
+        src = start64 + j
+        dst = dst_base + j
         v = tl.load(recv_x_ptr + src * recv_x_stride0 + off, mask=mask)
         tl.store(output_tensor_ptr + dst * output_tensor_stride0 + off, v, mask=mask)
         if IS_FP8:
@@ -3791,7 +3816,7 @@ def _fwd_kernel_expand_to_masked_slab(
             )
             # Write physical [E, SCALE_HIDDEN, MAX_M] for an mn-major view.
             tl.store(
-                output_tensor_scale_ptr + e * SCALE_HIDDEN * MAX_M + off_s * MAX_M + j,
+                scale_dst_base + j,
                 vs,
                 mask=mask_s,
             )
@@ -3901,11 +3926,14 @@ def _fwd_kernel_masked_slab_to_expand(
     end = tl.load(psum_ptr + e)
     count = end - start
     count = tl.minimum(count, MAX_M)
+    e64 = e.to(tl.int64)
+    src_base = e64 * MAX_M
+    dst_base = start.to(tl.int64)
     off = tl.arange(0, HIDDEN_PAD)
     mask = off < HIDDEN
     for j in tl.range(worker, count, NUM_WORKERS):
-        src = (e * MAX_M + j).to(tl.int64)
-        dst = (start + j).to(tl.int64)
+        src = src_base + j
+        dst = dst_base + j
         v = tl.load(input_tensor_ptr + src * input_tensor_stride0 + off, mask=mask)
         if HAS_W:
             w = tl.load(weight_ptr + dst)
