@@ -336,6 +336,7 @@ class ConfigManager:
                 config=sched_config,
                 base_ms=predictor_config.get("base_ms", 10.0),
                 per_token_ms=predictor_config.get("per_token_ms", 0.0),
+                **pp_kwargs,
             )
         else:
             name = predictor_config.get("name")
