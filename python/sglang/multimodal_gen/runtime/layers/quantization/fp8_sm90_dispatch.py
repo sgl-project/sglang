@@ -46,27 +46,21 @@ def _run_backend(
     weight: torch.Tensor,
     x_scale: torch.Tensor,
     weight_scale: torch.Tensor,
-    output_dtype: torch.dtype,
-    bias: Optional[torch.Tensor],
 ) -> torch.Tensor:
     if backend == "cutlass":
         fp8_scaled_mm = _get_sgl_fp8_scaled_mm()
-        return fp8_scaled_mm(qinput, weight, x_scale, weight_scale, output_dtype, bias)
+        return fp8_scaled_mm(qinput, weight, x_scale, weight_scale, torch.bfloat16)
     if backend == "torch_rc":
         m = qinput.shape[0]
         n = weight.shape[1]
-        if x_scale.numel() == 1:
-            sa = x_scale.reshape(1, 1).expand(m, 1).contiguous()
-        else:
-            sa = x_scale.reshape(m, 1).contiguous()
+        sa = x_scale.reshape(1, 1).expand(m, 1).contiguous()
         sb = weight_scale.reshape(1, n).contiguous()
         return torch._scaled_mm(
             qinput,
             weight,
             scale_a=sa,
             scale_b=sb,
-            bias=bias,
-            out_dtype=output_dtype,
+            out_dtype=torch.bfloat16,
             use_fast_accum=True,
         )
     raise ValueError(f"Unknown SM90 FP8 GEMM backend: {backend}")
@@ -95,17 +89,13 @@ def maybe_apply_sm90_fp8_linear(
     output_dtype: torch.dtype,
     bias: Optional[torch.Tensor],
 ) -> Optional[torch.Tensor]:
-    """Use rowwise scaling only after a faster, bit-identical comparison with CUTLASS.
-
-    Returns ``None`` when the call is ineligible so the caller falls through
-    to the standard ``apply_fp8_linear`` path untouched.
-    """
+    """Select a backend for static FP8 with BF16 output, or return None for fallback."""
     if (
         bias is not None
+        or output_dtype is not torch.bfloat16
         or not qinput.is_cuda
-        or x_scale is None
+        or x_scale.numel() != 1
         or weight.dtype is not torch.float8_e4m3fn
-        or output_dtype not in (torch.bfloat16, torch.float16)
         or is_batch_invariant_mode_enabled()
     ):
         return None
@@ -119,18 +109,16 @@ def maybe_apply_sm90_fp8_linear(
     if qinput.shape[-1] != k or k % 16 or n % 16 or weight_scale.numel() != n:
         return None
     m = qinput.numel() // k
-    if m < _MIN_M or x_scale.numel() not in (1, m):
+    if m < _MIN_M:
         return None
 
     output_shape = (*qinput.shape[:-1], n)
     qinput = qinput.reshape(m, k)
     if qinput.dtype is not torch.float8_e4m3fn:
-        if x_scale.numel() != 1:
-            return None
         qinput, x_scale = static_quant_fp8(qinput, x_scale, repeat_scale=False)
 
-    key = (dev_idx, m, k, n, x_scale.numel(), output_dtype)
-    args = (qinput, weight, x_scale, weight_scale, output_dtype, bias)
+    key = (dev_idx, m, k, n)
+    args = (qinput, weight, x_scale, weight_scale)
     backend = _BACKEND_CACHE.get(key)
     if backend is not None:
         return _run_backend(backend, *args).view(output_shape)

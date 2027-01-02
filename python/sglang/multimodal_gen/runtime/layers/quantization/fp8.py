@@ -596,17 +596,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
             if not qinput.is_contiguous():
                 qinput = qinput.contiguous()
-            if self.cutlass_fp8_supported:
-                out = maybe_apply_sm90_fp8_linear(
-                    qinput=qinput,
-                    weight=layer.weight,
-                    x_scale=x_scale,
-                    weight_scale=layer.weight_scale,
-                    output_dtype=pre_quant_output_dtype,
-                    bias=bias,
-                )
-                if out is not None:
-                    return out
             return apply_fp8_linear(
                 input=qinput,
                 weight=layer.weight,
@@ -697,7 +686,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 weight=layer.weight,
                 x_scale=layer.input_scale,
                 weight_scale=layer.weight_scale,
-                output_dtype=torch.bfloat16
+                output_dtype=layer.orig_dtype
                 if x.dtype is torch.float8_e4m3fn
                 else x.dtype,
                 bias=bias,

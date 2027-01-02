@@ -23,9 +23,7 @@ from typing import Any, Dict, List, Optional
 import torch
 from torch.distributed.tensor import DTensor, distribute_tensor
 
-from sglang.kernels.ops.quantization.fp8_kernel import (
-    scaled_fp8_quant,
-)
+from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
@@ -328,13 +326,14 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         if layer.use_flashinfer_bmm and request_allows_lossless():
             return _apply_pertensor_fp8_bmm(layer, x, bias)
 
+        pre_quant_output_dtype = getattr(layer, "params_dtype", None)
         if self.cutlass_fp8_supported and layer.input_scale is not None:
             out = maybe_apply_sm90_fp8_linear(
                 qinput=x,
                 weight=layer.weight,
                 x_scale=layer.input_scale,
                 weight_scale=layer.weight_scale,
-                output_dtype=torch.bfloat16
+                output_dtype=(pre_quant_output_dtype or torch.bfloat16)
                 if x.dtype is torch.float8_e4m3fn
                 else x.dtype,
                 bias=bias,
@@ -348,5 +347,5 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             input_scale=layer.input_scale,
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
-            pre_quant_output_dtype=getattr(layer, "params_dtype", None),
+            pre_quant_output_dtype=pre_quant_output_dtype,
         )
