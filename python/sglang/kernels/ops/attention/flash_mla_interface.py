@@ -205,22 +205,44 @@ def flash_mla_mega_prefill(
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, ...]:
-    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
-    return _mega.prefill(
-        token_positions=positions,
-        cos_sin_cache=cos_sin_cache,
-        n_wv_group=q.shape[1] // 8,
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=softmax_scale,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-        enable_q_norm=enable_q_norm,
-        rms_norm_eps=rms_norm_eps,
-        use_legacy=use_legacy,
-        **_MEGA_FIXED_PARAMS,
-    )
+    """MegaAttention prefill: (out_fp8, out_sf, max_logits, lse).
+
+    Unit-scale e4m3 KV selects the non-legacy, 64-head FP8 kernel without Q norm.
+    """
+    if kv.dtype == torch.float8_e4m3fn and (
+        use_legacy or enable_q_norm or q.shape[1] != 64
+    ):
+        raise ValueError(
+            "FP8 MegaAttention prefill requires 64 heads, use_legacy=False "
+            "and enable_q_norm=False"
+        )
+    try:
+        return _mega.prefill(
+            token_positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            n_wv_group=q.shape[1] // 8,
+            q=q,
+            kv=kv,
+            indices=indices,
+            sm_scale=softmax_scale,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            enable_q_norm=enable_q_norm,
+            rms_norm_eps=rms_norm_eps,
+            use_legacy=use_legacy,
+            **_MEGA_FIXED_PARAMS,
+        )
+    except RuntimeError as exc:
+        # The original PyPI wheel and the newer cu134 build both report 1.0.5.
+        if (
+            kv.dtype == torch.float8_e4m3fn
+            and "kv must have dtype ScalarType::BFloat16" in str(exc)
+        ):
+            raise RuntimeError(
+                "This sgl-flash-mla build rejected FP8 KV. Install a build with "
+                "sgl-project/FlashMLA#29 or unset SGLANG_DSV41_FP8_PREFILL_WORKSPACE."
+            ) from exc
+        raise
 
 
 def flash_mla_mega_decode(
