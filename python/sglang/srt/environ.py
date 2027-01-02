@@ -3320,6 +3320,9 @@ def third_party_cache_defaults() -> Dict[str, str]:
         # default the burst is invisible to anyone warming, mounting or baking
         # SGLANG_CACHE_DIR, and gets paid again on every cold container.
         "TILELANG_CACHE_DIR": os.path.join(base, "tilelang"),
+        # TVM-FFI caches compiled C++ JIT extensions and its PyTorch DLPack
+        # addon under ~/.cache/tvm-ffi unless TVM_FFI_CACHE_DIR is set.
+        "TVM_FFI_CACHE_DIR": os.path.join(base, "tvm-ffi"),
         "HUMMING_CACHE_DIR": os.path.join(base, "humming", "cache"),
         "HUMMING_TMP_DIR": os.path.join(base, "humming", "tmp"),
         # FlashInfer appends ".cache/flashinfer" to this base itself, so this
