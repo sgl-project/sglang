@@ -19,7 +19,7 @@ properties carry the whole transfer path:
 import ctypes
 import random
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -638,7 +638,8 @@ class TestMembindToGpuNode(CustomTestCase):
         del layer
         self.assertEqual(events, ["bind", "allocate", "restore", backing.data_ptr()])
 
-    def test_binds_gpu_node_and_restores(self):
+    @contextmanager
+    def _gpu_numa(self):
         lib = _fake_libnuma()
         with (
             patch.object(numa.torch.cuda, "is_available", return_value=True),
@@ -647,14 +648,63 @@ class TestMembindToGpuNode(CustomTestCase):
             patch.object(numa, "_query_numa_node_for_gpu", return_value=[1]),
             numa.envs.SGLANG_AUTO_NUMA_BIND.override(True),
         ):
-            with numa.membind_to_gpu_node() as node:
-                self.assertEqual(node, 1)
+            yield lib
+
+    def test_binds_gpu_node_and_restores(self):
+        """Restore the caller's interleave policy even if allocation fails."""
+
+        def get_policy(mode, mask, *_):
+            ctypes.cast(mode, ctypes.POINTER(ctypes.c_int))[0] = 3  # MPOL_INTERLEAVE
+            mask[0] = 0b11
+            return 0
+
+        for fail in (False, True):
+            with self.subTest(allocation_fails=fail), self._gpu_numa() as lib:
+                lib.get_mempolicy.side_effect = get_policy
+                outcome = (
+                    self.assertRaisesRegex(MemoryError, "allocation")
+                    if fail
+                    else nullcontext()
+                )
+                with outcome, numa.membind_to_gpu_node() as node:
+                    self.assertEqual(node, 1)
+                    mode, mask, maxnode = lib.set_mempolicy.call_args.args
+                    self.assertEqual(mode.value, numa._MPOL_BIND)
+                    self.assertEqual(int(mask[0]), 1 << 1)
+                    self.assertEqual(maxnode.value, 64)
+                    if fail:
+                        raise MemoryError("allocation")
+                self.assertEqual(lib.set_mempolicy.call_count, 2)
                 mode, mask, maxnode = lib.set_mempolicy.call_args.args
-                self.assertEqual(mode.value, numa._MPOL_BIND)
-                self.assertEqual(int(mask[0]), 1 << 1)
-                self.assertEqual(maxnode.value, 64)
-        # the saved policy is restored on exit
-        self.assertEqual(lib.set_mempolicy.call_count, 2)
+                self.assertEqual(
+                    (mode.value, tuple(mask), maxnode.value), (3, (3,), 64)
+                )
+
+    def test_failed_save_or_bind_keeps_caller_policy(self):
+        """An unsaved policy must never be replaced, even temporarily."""
+        with self._gpu_numa() as lib:
+            lib.get_mempolicy.return_value = -1
+            with numa.membind_to_gpu_node() as node:
+                self.assertIsNone(node)
+            lib.set_mempolicy.assert_not_called()
+
+        with self._gpu_numa() as lib:
+            lib.set_mempolicy.return_value = -1
+            with numa.membind_to_gpu_node() as node:
+                self.assertIsNone(node)
+            self.assertEqual(lib.set_mempolicy.call_count, 1)
+
+    def test_restore_failure_preserves_allocation_error(self):
+        """Report a failed restore without replacing the allocation exception."""
+        with self._gpu_numa() as lib:
+            lib.set_mempolicy.side_effect = [0, -1]
+            with (
+                self.assertLogs(numa.logger, level="WARNING") as logs,
+                self.assertRaisesRegex(MemoryError, "allocation"),
+                numa.membind_to_gpu_node(),
+            ):
+                raise MemoryError("allocation")
+            self.assertIn("restore", logs.output[0])
 
     def test_noop_without_libnuma_or_node(self):
         with (

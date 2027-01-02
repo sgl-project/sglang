@@ -38,16 +38,15 @@ def _nodemask(lib, node: int):
     words = (int(lib.numa_max_node()) + 1 + 63) // 64
     mask = (ctypes.c_ulong * words)()
     mask[node // 64] |= 1 << (node % 64)
-    return mask, words * 64
+    return mask, ctypes.c_ulong(words * 64)
 
 
 @contextmanager
 def membind_to_gpu_node(device_index: Optional[int] = None) -> Iterator[Optional[int]]:
     """Bind this thread's memory policy to the GPU's NUMA node for the block.
 
-    Yields the node, or None when nothing was bound (no CUDA device, libnuma
-    missing, node unknown, or automatic NUMA binding disabled). The previous
-    policy is restored on exit so only the allocations inside the block move.
+    Yields the node or None if unbound. Only bind after saving the caller's
+    policy, then restore it on exit even if allocation fails.
     """
     if not envs.SGLANG_AUTO_NUMA_BIND.get() or not torch.cuda.is_available():
         yield None
@@ -63,20 +62,21 @@ def membind_to_gpu_node(device_index: Optional[int] = None) -> Iterator[Optional
         return
     mask, maxnode = _nodemask(lib, node)
     old_mode = ctypes.c_int()
-    old_mask = (ctypes.c_ulong * (maxnode // 64))()
-    saved = (
+    old_mask = type(mask)()
+    if (
         lib.get_mempolicy(
-            ctypes.byref(old_mode),
-            old_mask,
-            ctypes.c_ulong(maxnode),
-            None,
-            ctypes.c_ulong(0),
+            ctypes.byref(old_mode), old_mask, maxnode, None, ctypes.c_ulong(0)
         )
-        == 0
-    )
-    if lib.set_mempolicy(ctypes.c_int(_MPOL_BIND), mask, ctypes.c_ulong(maxnode)) != 0:
+        != 0
+    ):
         logger.warning(
-            "SCALA: set_mempolicy to NUMA node %d failed; canonical rows stay on the default policy",
+            "SCALA could not read the current NUMA policy. Skipping binding."
+        )
+        yield None
+        return
+    if lib.set_mempolicy(ctypes.c_int(_MPOL_BIND), mask, maxnode) != 0:
+        logger.warning(
+            "SCALA could not bind canonical rows to NUMA node %d. Keeping the current policy.",
             node,
         )
         yield None
@@ -84,7 +84,8 @@ def membind_to_gpu_node(device_index: Optional[int] = None) -> Iterator[Optional
     try:
         yield node
     finally:
-        if saved:
-            lib.set_mempolicy(old_mode, old_mask, ctypes.c_ulong(maxnode))
-        else:
-            lib.set_mempolicy(ctypes.c_int(0), None, ctypes.c_ulong(0))
+        if lib.set_mempolicy(old_mode, old_mask, maxnode) != 0:
+            logger.error(
+                "SCALA failed to restore the thread's NUMA policy after binding to node %d",
+                node,
+            )
