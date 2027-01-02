@@ -111,6 +111,7 @@ class AttentionBackend(ABC):
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
 
+    tbo_supports_cuda_graph: bool = True
     supports_ragged_verify_graph: bool = False
     supports_retained_recurrent_state: bool = False
     # Whether decode runs faster when the scheduler orders rows longest KV first.

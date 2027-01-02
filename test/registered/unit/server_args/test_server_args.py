@@ -5650,21 +5650,15 @@ class TestGrpcServerArgs(CustomTestCase):
 
 
 class TestTwoBatchOverlapBackend(CustomTestCase):
-    """Non-EP DP two-batch-overlap backend requirement.
+    """Check TBO eligibility for plain TP, attention DP and EP dispatch."""
 
-    With no EP a2a backend (moe_a2a_backend='none'), --enable-two-batch-overlap
-    is only valid on the DeepSeek-V4 non-EP DP TP-MoE path (overlapping the DP
-    all_gatherv / reduce_scatterv with the other ubatch's compute), which
-    requires attention DP (--attn-dp-size). This replaced the removed opt-in
-    SGLANG_ENABLE_DP_TBO env: enabling DP TBO now needs no extra flag.
-
-    dummy-model short-circuits __post_init__, so the guard handler is invoked
-    directly (same pattern as TestWaterfillArgs)."""
-
-    def _args(self, **overrides):
+    def _args(self, architecture="DeepseekV4ForCausalLM", **overrides):
         args = ServerArgs(model_path="dummy")
         args.enable_two_batch_overlap = True
         args.moe_a2a_backend = "none"
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        )
         for key, value in overrides.items():
             setattr(args, key, value)
         return args
@@ -5673,6 +5667,27 @@ class TestTwoBatchOverlapBackend(CustomTestCase):
         args = self._args()
         with self.assertRaisesRegex(ValueError, "attn-dp-size"):
             check_two_batch_overlap(args)
+
+    def test_no_a2a_plain_tp_allowed_only_for_qwen3_moe_without_pp(self):
+        check_two_batch_overlap(self._args("Qwen3MoeForCausalLM"))
+        with self.assertRaisesRegex(ValueError, "attn-dp-size"):
+            check_two_batch_overlap(self._args("Qwen3MoeForCausalLM", pp_size=2))
+
+    def test_plain_tp_rejects_unsupported_prefill_modes(self):
+        for options, flag in (
+            (
+                dict(enable_return_aux_hidden_states=True),
+                "--enable-return-aux-hidden-states",
+            ),
+            (dict(attn_cp_size=2, enable_prefill_cp=True), "--attn-cp-size"),
+            (dict(tp_size=2, moe_dense_tp_size=1), "--moe-dense-tp-size"),
+            (dict(enable_lora=True), "--enable-lora"),
+        ):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(ValueError, flag),
+            ):
+                check_two_batch_overlap(self._args("Qwen3MoeForCausalLM", **options))
 
     def test_no_a2a_with_dp_attention_ok(self):
         # DP TBO path is valid: --attn-dp-size + --enable-two-batch-overlap
