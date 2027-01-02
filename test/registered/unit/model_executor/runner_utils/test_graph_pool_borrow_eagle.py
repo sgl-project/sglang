@@ -63,6 +63,7 @@ class TestGraphPoolBorrow(CustomTestCase):
         )
         spec_config = SimpleNamespace(
             speculative_use_rejection_sampling=False,
+            speculative_dice=False,
             speculative_accept_threshold_single=1.0,
             speculative_accept_threshold_acc=1.0,
         )

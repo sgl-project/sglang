@@ -72,11 +72,13 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 
 if _is_cuda:
     from sglang.kernels.ops.sampling.argmax_jit import can_argmax
+    from sglang.kernels.ops.speculative.dice import dice_draft_scores
     from sglang.kernels.ops.speculative.row_argmax import div_argmax
     from sglang.kernels.ops.speculative.simulated_accept import simulated_accept
 
@@ -234,6 +236,31 @@ def renorm_draft_probs(
     if not use_rejection_sampling or not next_token_logits.size(0):
         return sampling_softmax(next_token_logits)
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
+
+
+def draft_child_probs(
+    next_token_logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    positions: torch.Tensor,
+    rows_per_req: int,
+    hot_token_id: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Tree scores of the children of nodes at target ``positions``, one row each."""
+    spec = get_spec()
+    if not spec.speculative_dice or sampling_info.sampling_seeds is None:
+        return renorm_draft_probs(next_token_logits, sampling_info, False)
+    return dice_draft_scores(
+        next_token_logits,
+        seeds=sampling_info.sampling_seeds,
+        positions=positions,
+        temperatures=sampling_info.temperatures,
+        top_ks=sampling_info.top_ks,
+        token_ids=hot_token_id,
+        rows_per_req=rows_per_req,
+        alpha=spec.speculative_dice_alpha,
+        sigma=spec.speculative_dice_sigma,
+    )
 
 
 # Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
