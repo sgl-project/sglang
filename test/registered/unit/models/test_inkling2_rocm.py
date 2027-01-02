@@ -266,7 +266,10 @@ def _model_around(monkeypatch, experts, quant):
         patch.setattr(
             inkling2,
             "get_exec",
-            lambda: SimpleNamespace(comm=SimpleNamespace(enable_scattered_sconv=False)),
+            lambda: SimpleNamespace(
+                comm=SimpleNamespace(enable_scattered_sconv=False),
+                moe=SimpleNamespace(eplb_by_model=False),
+            ),
         )
         patch.setattr(
             inkling2, "get_mm", lambda: SimpleNamespace(enable_multimodal=False)
@@ -275,6 +278,7 @@ def _model_around(monkeypatch, experts, quant):
         target = inkling2.Inkling2ForConditionalGeneration(config, quant)
     assert target.llm is llm and target.visual is None
     assert target.quant_config is quant
+    assert target.eplb_by_model is False and target.expert_placement is None
     return target
 
 
@@ -781,6 +785,7 @@ def test_fused_front_forward_matches_unfused(fmt, tokens):
         _one=one,
         route_scale=2.5,
         topk=8,
+        eplb_slot_map=None,
     )
     x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
     fused = inkling2_moe_aiter.forward_fused_front(experts, gate, x, combine=True)
@@ -1009,6 +1014,68 @@ def test_intree_table_keeps_block_m_32_for_inkling2_small_decode(
     assert configs.keys() == _ALL_32.keys()
     for bucket, config in configs.items():
         assert inkling2_moe_aiter._front_fits(config, 32), (bucket, config)
+
+
+@_needs_gfx950
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_eplb_swaps_keep_the_layer_function(monkeypatch, fmt):
+    """Applying an expert placement plan (expert tensors moved through the staging pool, gate rows, counts and
+    expert_slots renumbered) leaves the layer's output unchanged up to stage 2's atomic order."""
+    pytest.importorskip("aiter")
+    from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.srt.models.inkling_common import (
+        inkling2_eplb,
+        inkling2_moe_aiter,
+    )
+
+    experts_n = 16  # all on this rank: the moves are staging copies, no point-to-point transfers
+    ck = _nvfp4_experts(seed=4) if fmt == "nvfp4" else _mxfp8_experts(seed=4)[0]
+    ck = {
+        k: torch.cat([v, v.flip(0)]) if v.dim() and v.shape[0] == LOCAL_EXPERTS else v
+        for k, v in ck.items()
+    }
+    experts = _stand_in(ck, num_global=experts_n)
+    experts.expert_slots = None
+    g = torch.Generator(device="cuda").manual_seed(4)
+    gate = SimpleNamespace(
+        weight=torch.nn.Parameter((torch.randn(experts_n, HIDDEN, device="cuda", generator=g) * 0.02).bfloat16()),
+        bias=torch.nn.Parameter(torch.randn(experts_n, device="cuda", generator=g) * 0.01),
+        eplb_counts=torch.arange(experts_n, dtype=torch.int32, device="cuda"), expert_slots=None,
+    )  # fmt: skip
+    moe = SimpleNamespace(gate=gate, experts=experts)
+    one = torch.ones((), device="cuda")
+    x = torch.randn(64, HIDDEN, device="cuda", generator=g).bfloat16()
+
+    def layer():
+        _, ids, weights = route_topk(
+            linear_k_group_partials(x, gate.weight), gate.bias, 8, 2.5, one
+        )
+        return inkling2_moe_aiter.forward(experts, x, weights, ids, combine=True)
+
+    before = layer()
+    # One rank, no process group: no communicator, and no warm-up (its collective and P2P need one).
+    monkeypatch.setattr(
+        inkling2_eplb.InklingExpertPlacement, "_p2p_group", lambda self: None
+    )
+    monkeypatch.setattr(
+        inkling2_eplb.InklingExpertPlacement, "_warm", lambda self: None
+    )
+    placement = inkling2_eplb.InklingExpertPlacement(
+        moes=[moe], group=SimpleNamespace(rank_in_group=0, ranks=[0], world_size=1)
+    )
+    assert placement.num_local == placement.num_experts == experts_n
+    # The constructor starts the counts at zero; distinct counts show the renumbering.
+    gate.eplb_counts.copy_(torch.arange(experts_n, dtype=torch.int32))
+    from sglang.srt.eplb.swap_planner import source_slots
+
+    src = source_slots(swaps=[(0, 5), (3, 9), (12, 1)], num_experts=experts_n)
+    placement._launch_layer(moe, src)
+    placement._finish_layer()
+    after = layer()
+    assert torch.equal(experts.expert_slots, torch.tensor(src))
+    assert torch.equal(gate.eplb_counts.cpu(), torch.tensor(src, dtype=torch.int32))
+    assert _rel(after, before) < FRONT_BOUND, _rel(after, before)
 
 
 if __name__ == "__main__":

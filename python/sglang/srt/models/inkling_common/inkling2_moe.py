@@ -74,6 +74,16 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
+from sglang.srt.models.inkling_common.inkling2_eplb import (
+    COUNT_MIN_TOKENS as EPLB_COUNT_MIN_TOKENS,
+)
+from sglang.srt.models.inkling_common.inkling2_expert_placement import (
+    expert_slots_for_layer,
+)
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -114,8 +124,17 @@ class RoutedOutput(NamedTuple):
     top_k: int
 
 
+def _real_rows():
+    """The step's real row count as a device scalar: the forward's num_token_non_padded, which a captured prefill
+    graph reads from a static buffer that every replay refreshes. None where the forward has none (every row is real)."""
+    if not has_forward_context():
+        return None
+    bound = get_forward_context().moe_num_token_non_padded
+    return None if bound is None else bound()
+
+
 class Inkling2Gate(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, expert_slots: torch.Tensor | None = None):
         super().__init__()
         self.topk = config.num_experts_per_tok
         self.route_scale = config.route_scale
@@ -134,6 +153,28 @@ class Inkling2Gate(nn.Module):
         self.register_buffer(
             "_one", torch.ones((), dtype=torch.float32), persistent=False
         )
+        # Row s scores the logical expert in physical slot s, so routed ids are slot ids.
+        self.expert_slots = expert_slots
+        # Routed rows per physical slot for the dynamic expert placement (inkling2_eplb); None when it is off.
+        self.eplb_counts = None
+        self.eplb_counting = False
+        # With it, route_topk's slot_map: ties keep going to the lowest logical expert as experts move.
+        self.eplb_slot_map = None
+        # Always placed: the expert placement renumbers expert_slots at runtime, and a reload must follow it.
+        for param in (self.weight, self.bias):
+            if param is not None:
+                set_weight_attrs(param, {"weight_loader": self._load_placed_rows})
+
+    def _load_placed_rows(self, param, loaded):
+        # Keeps default_weight_loader's size check: index_select would silently
+        # take a subset of a wrong-sized checkpoint tensor.
+        if loaded.shape != param.shape:
+            raise ValueError(
+                f"Gate tensor shape mismatch: {tuple(loaded.shape)} != {tuple(param.shape)}"
+            )
+        if self.expert_slots is not None:
+            loaded = loaded.index_select(0, self.expert_slots.to(loaded.device))
+        param.data.copy_(loaded)
 
     def partials(self, x):
         """FP32 router split-K partials, [groups, tokens, experts]."""
@@ -141,14 +182,45 @@ class Inkling2Gate(nn.Module):
             return linear_k_group_partials(x.contiguous(), self.weight)
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
-    def forward(self, x):
+    def forward(self, x, sp_tokens=None):
+        """sp_tokens: the step's token count when x is this rank's block of a sequence-parallel prefill step;
+        None when x holds every row of the step."""
         partials = self.partials(x)
+        # The expert placement counts prefill steps of at least EPLB_COUNT_MIN_TOKENS tokens. Without SP every rank
+        # routes every row and group rank 0 alone counts (eplb_counting); under SP each rank routes only its block,
+        # so every rank counts it, whatever the block's size. The refit sums the ranks' counts. A captured graph's x
+        # has its bucket's rows, fixed per graph, so a smaller bucket never counts. In a larger one, the rows past the
+        # step's real ones are padding: the router counts only the real rows, and only when they reach the minimum,
+        # as on_forward_end adds the step's tokens (the count is read on device, since a replay has its own).
+        real_rows = None
+        if sp_tokens is None:
+            count = self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
+            real_rows = _real_rows() if count else None
+        else:
+            count = self.eplb_counts is not None and sp_tokens >= EPLB_COUNT_MIN_TOKENS
+        counts = self.eplb_counts if count else None
         if self.topk == 8:
             _, ids, weights = route_topk(
-                partials, self.bias, self.topk, self.route_scale, self._one
+                partials,
+                self.bias,
+                self.topk,
+                self.route_scale,
+                self._one,
+                counts,
+                count_rows=real_rows,
+                count_min_rows=EPLB_COUNT_MIN_TOKENS,
+                slot_map=self.eplb_slot_map,
             )
             return weights, ids
-        logits, ids = route_topk(partials, self.bias, self.topk)
+        logits, ids = route_topk(
+            partials,
+            self.bias,
+            self.topk,
+            counts=counts,
+            count_rows=real_rows,
+            count_min_rows=EPLB_COUNT_MIN_TOKENS,
+            slot_map=self.eplb_slot_map,
+        )
         weights, _ = renorm_topk_logits_scaled(
             logits, ids, 0, self.route_scale, self._one
         )
@@ -156,7 +228,14 @@ class Inkling2Gate(nn.Module):
 
 
 class Inkling2Experts(nn.Module):
-    def __init__(self, config, num_experts, checkpoint_prefix, quant_config):
+    def __init__(
+        self,
+        config,
+        num_experts,
+        checkpoint_prefix,
+        quant_config,
+        expert_slots: torch.Tensor | None = None,
+    ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
         parallel = get_parallel()
@@ -164,6 +243,8 @@ class Inkling2Experts(nn.Module):
         self.ep_rank = parallel.moe_ep_rank
         self.ep_size = parallel.moe_ep_size
         self.num_global_experts = num_experts
+        # Logical expert per physical slot (see inkling2_expert_placement); None is contiguous.
+        self.expert_slots = expert_slots
         if num_experts % self.ep_size:
             raise ValueError("The expert count must be divisible by expert parallelism")
         num_experts //= self.ep_size
@@ -449,7 +530,7 @@ class Inkling2Experts(nn.Module):
                 f"Expert tensor dtype mismatch: {loaded.dtype} != {target.dtype}"
             )
         if expert_axis:
-            loaded = loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+            loaded = self._local_expert_rows(loaded)
         target.copy_(
             loaded if dim is None else loaded.chunk(self.tp_size, dim=dim)[self.tp_rank]
         )
@@ -460,6 +541,16 @@ class Inkling2Experts(nn.Module):
         order = getattr(weight, "mfma_order", False)
         assert order == getattr(scale, "mfma_order", False), name
         return order
+
+    # loaded is a [num_global_experts, ...] checkpoint tensor; returns this rank's experts.
+    def _local_expert_rows(self, loaded):
+        if self.expert_slots is None:
+            return loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+        num_local = self.num_global_experts // self.ep_size
+        slots = self.expert_slots[
+            self.ep_rank * num_local : (self.ep_rank + 1) * num_local
+        ]
+        return loaded.index_select(0, slots.to(loaded.device))
 
     def _mega_covers(self, low, high):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
@@ -1690,10 +1781,20 @@ class Inkling2MoE(nn.Module):
             parallel.moe_ep_size > 1 and parallel.moe_tp_size > 1
         ):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
-        self.gate = Inkling2Gate(config)
+        # Gate rows and expert shards must use the same placement, so resolve it once.
+        expert_slots = expert_slots_for_layer(
+            layer_id=layer_id,
+            num_experts=config.n_routed_experts,
+            ep_size=parallel.moe_ep_size,
+        )
+        self.gate = Inkling2Gate(config, expert_slots=expert_slots)
         checkpoint_prefix = "model." + prefix + ".experts."
         self.experts = Inkling2Experts(
-            config, config.n_routed_experts, checkpoint_prefix, quant_config
+            config,
+            config.n_routed_experts,
+            checkpoint_prefix,
+            quant_config,
+            expert_slots=expert_slots,
         )
 
     def local_input_rows(self, tokens, combine):

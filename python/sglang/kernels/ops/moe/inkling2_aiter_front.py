@@ -114,13 +114,14 @@ def _front_kernel(
     E: tl.constexpr, E_POW2: tl.constexpr, GROUPS: tl.constexpr, TOPK: tl.constexpr,
     NUM_LOCAL: tl.constexpr, LOCAL_POW2: tl.constexpr, H: tl.constexpr, NPAD: tl.constexpr,
     SCALE_COLS: tl.constexpr, SCALE_POW2: tl.constexpr, CHUNK: tl.constexpr, FP8: tl.constexpr,
+    SlotMap=None, MAPPED: tl.constexpr = False,
 ):  # fmt: skip
     token = tl.program_id(0)
     if token >= T:
         _quantize_chunk(X, Q, MoeBuf, token - T, H, CHUNK, FP8)
         return
     _topk_row(P, Bias, Logits, Ids, Weights, GlobalScale, route_scale, T, token,
-              E, GROUPS, True, TOPK, TOPK, E_POW2, True)  # fmt: skip
+              E, GROUPS, True, TOPK, TOPK, E_POW2, True, SlotMap, MAPPED)  # fmt: skip
     tl.debug_barrier()
     slots = tl.arange(0, TOPK)
     ids = tl.load(Ids + token * TOPK + slots)
@@ -203,10 +204,12 @@ def fused_front(
     num_experts,
     topk=8,
     fp8=False,
+    slot_map=None,
 ):
     """Router partials (GROUPS, T, E) + bf16 x (T, H) -> (weights, ids, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, q, sorted_scales, moe_buf) in AITER's layouts for block_m 32. q is packed
-    MXFP4 (T, H / 2), or with fp8 MXFP8 e4m3 bytes (T, H); experts [start, start + state.num_local) are local."""
+    MXFP4 (T, H / 2), or with fp8 MXFP8 e4m3 bytes (T, H); experts [start, start + state.num_local) are local.
+    slot_map is route_topk's."""
     groups, t, e = partials.shape
     h = x.shape[1]
     assert (
@@ -236,6 +239,8 @@ def fused_front(
         e, triton.next_power_of_2(e), groups, topk,
         state.num_local, triton.next_power_of_2(state.num_local), h, npad,
         h // 32, triton.next_power_of_2(h // 32), QUANT_CHUNK, fp8,
+        SlotMap=slot_map,
+        MAPPED=slot_map is not None,
         num_warps=4,
         enable_fp_fusion=False,  # as route_topk, for bitwise routing
     )  # fmt: skip
