@@ -3,12 +3,16 @@ from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.linear_attn_model_registry import (
+    LinearAttnModelSpec,
+    register_linear_attn_model,
+)
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateShape,
     mamba2_state_dtype,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 
 @dataclass
@@ -78,3 +82,16 @@ class JetNemotronConfig(PretrainedConfig):
         return Mamba2CacheParams(
             shape=shape, layers=self.linear_layer_ids, dtype=mamba2_state_dtype(self)
         )
+
+
+register_linear_attn_model(
+    LinearAttnModelSpec(
+        config_class=JetNemotronConfig,
+        backend_class_name=(
+            "sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend."
+            "AscendJetBlockAttnBackend"
+        ),
+        support_mamba_cache_extra_buffer=True,
+        config_predicate=lambda config: get_platform().is_npu,
+    )
+)
