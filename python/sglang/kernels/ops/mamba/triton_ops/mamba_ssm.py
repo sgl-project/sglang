@@ -387,8 +387,8 @@ def selective_state_update(
             for example: cache_indices = [pad_slot_id, 1, 20, pad_slot_id]
             in this case, the kernel will not process entries at
             indices 0 and 3
-        out: Preallocated ssm output tensor. Assume same shape as x.
-             In-place updated.
+        out: If provided, update this output tensor in place and return None.
+             Otherwise, allocate and return an output with the original shape of x.
         disable_state_update: If True, don't write back to state (for speculative verify)
         intermediate_states_buffer: Buffer to cache intermediate states
         cache_steps: Active verify steps. The buffer can have capacity for more steps.
@@ -406,6 +406,7 @@ def selective_state_update(
             f"torch.float16, got {state.dtype}."
         )
 
+    original_x_shape = x.shape
     if state.dim() == 3:
         state = state.unsqueeze(1)
     if x.dim() == 2:
@@ -435,10 +436,14 @@ def selective_state_update(
             z = z.unsqueeze(1)
     if dt_bias is not None and dt_bias.dim() == 1:
         dt_bias = dt_bias.unsqueeze(0)
-    if out.dim() == 2:
-        out = out.unsqueeze(1)
-    if out.dim() == 3:
-        out = out.unsqueeze(1)
+    allocate_out = out is None
+    if allocate_out:
+        out = torch.empty_like(x)
+    else:
+        if out.dim() == 2:
+            out = out.unsqueeze(1)
+        if out.dim() == 3:
+            out = out.unsqueeze(1)
 
     _, nheads, dim, dstate = state.shape
     batch, T, _, _ = x.shape
@@ -481,7 +486,7 @@ def selective_state_update(
         A.stride(-1) == 0
         and A.stride(-2) == 0
         and dt.stride(-1) == 0
-        and dt_bias.stride(-1) == 0
+        and (dt_bias is None or dt_bias.stride(-1) == 0)
     )
 
     retrieve_parent_token_strides = (
@@ -536,7 +541,11 @@ def selective_state_update(
             dt.stride(1),
             dt.stride(2),
             dt.stride(3),
-            *(dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else 0,
+            *(
+                (dt_bias.stride(0), dt_bias.stride(1))
+                if dt_bias is not None
+                else (0, 0)
+            ),
             A.stride(0),
             A.stride(1),
             A.stride(2),
@@ -548,7 +557,7 @@ def selective_state_update(
             C.stride(1),
             C.stride(2),
             C.stride(3),
-            *(D.stride(0), D.stride(1)) if D is not None else 0,
+            *((D.stride(0), D.stride(1)) if D is not None else (0, 0)),
             z_strides[0],
             z_strides[1],
             z_strides[2],
@@ -568,3 +577,5 @@ def selective_state_update(
             num_warps=num_warps,
             **pdl_kwargs,
         )
+    if allocate_out:
+        return out.reshape(original_x_shape)
