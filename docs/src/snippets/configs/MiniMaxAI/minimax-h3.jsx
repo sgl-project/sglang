@@ -115,6 +115,8 @@ function effectiveRingOf(s) {
     : config.commandBuilder.resource.autoTopology(s).ring_degree;
 }
 
+const PINNED_V1_0_1_HW = ["b200", "b300", "h200", "h100", "a100"];
+
 function multiGpuOffloadFlags(s) {
   if (UNIFIED_128G.includes(s.hw)) return unified128Flags();
   // Preserve the exact verified 2x RTX 5090 and Intel Arc Pro B70 recipes.
@@ -127,19 +129,25 @@ function multiGpuOffloadFlags(s) {
   }
   const tp = Math.max(1, effectiveTpOf(s));
   const vram = CONSUMER_VRAM_GB[s.hw] || 80;
+  // Multi-GPU TP shards become anonymous CPU tensors that stay pageable if they
+  // overflow the per-worker pin budget, so enable background copy on discrete
+  // NVIDIA/AMD GPUs whose commands target nightly/main (no-op when every
+  // streamed layer fits in pinned memory). Omit it on Xeon CPU (rejected by
+  // ServerArgs) and on datacenter GPUs pinned to lmsysorg/sglang:v1.0.1.
+  const backgroundCopyFlags =
+    s.hw === "xeon" || PINNED_V1_0_1_HW.includes(s.hw)
+      ? []
+      : ["--layerwise-background-copy"];
   // When the TP-sharded DiT (with auto online AdaLN: 37.53 / TP + 2.3 GiB)
   // fits cleanly on GPU with activation headroom, keep the DiT out of layerwise
   // offload and stream only text_encoder + fp16-pinned video_vae=36.
-  // Multi-GPU TP shards become anonymous CPU tensors that stay pageable if they
-  // overflow the per-worker pin budget, so enable background copy on discrete
-  // NVIDIA/AMD GPUs (no-op when every streamed layer fits in pinned memory).
   const shardedDitGb = 37.53 / tp + 2.3;
   if (shardedDitGb <= vram - 8) {
     return [
       "--performance-mode memory",
       "--layerwise-offload-components text_encoder,vae",
       "--layerwise-resident-layers video_vae=36",
-      "--layerwise-background-copy",
+      ...backgroundCopyFlags,
     ];
   }
   // Otherwise stream DiT layers too, keeping video_vae=36 armed for fast decode
@@ -148,7 +156,7 @@ function multiGpuOffloadFlags(s) {
     "--performance-mode memory",
     "--layerwise-offload-components dit,text_encoder,vae",
     "--layerwise-resident-layers video_vae=36",
-    "--layerwise-background-copy",
+    ...backgroundCopyFlags,
   ];
   let residentLayers = 0;
   if (vram >= 24 && tp >= 2) residentLayers = 10;

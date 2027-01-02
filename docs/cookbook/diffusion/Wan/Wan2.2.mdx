@@ -114,7 +114,7 @@ The command builder also exposes single- and multi-GPU recipes for **RTX PRO 600
 | RTX 4090 (24 GB) | 1 / 2 / 4 | `1×1×1` / `1×2×1` / `1×4×1` | 1–2 GPUs: `--performance-mode memory --layerwise-offload-components dit,text_encoder`; 4 GPUs: `--performance-mode memory --layerwise-offload-components text_encoder` | At 4 GPUs (`TP=4`), one active 7 GiB expert stays whole on GPU while UMT5 streams; **Resident** is also selectable for 480p or Online FP8 (720p/81f activations are tight on 24 GB). Default attention: `FlashAttention`. |
 | RTX 4090 (24 GB) | 8 | `1×8×1` | `--performance-mode speed` | `TP=8` shards A14B + UMT5 to ~8.9 GiB/GPU, leaving ~15 GiB per card for 720p activations. |
 
-Discrete NVIDIA and AMD layerwise-offload commands in the builder also include `--layerwise-background-copy` so any overflow layers that stay in pageable host memory overlap compute on a background copy stream (a no-op when all streamed layers fit in pinned host memory; omitted on DGX Spark unified memory, Ascend NPUs, and Xeon CPUs).
+Discrete Local AI NVIDIA and AMD layerwise-offload commands in the builder also include `--layerwise-background-copy` so any overflow layers that stay in pageable host memory overlap compute on a background copy stream (a no-op when all streamed layers fit in pinned host memory; omitted on pinned `v1.0.1` datacenter Docker recipes, DGX Spark unified memory, Ascend NPUs, and Xeon CPUs).
 
 ### 3.4 Fixed-tile BF16 projections on one RTX 5090
 

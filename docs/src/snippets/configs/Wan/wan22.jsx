@@ -129,7 +129,9 @@ export const config = (() => {
         else if (s.hw === "h100" && gpus === 4) flags.push("--cfg-parallel-size 1");
         if (sp > 1) flags.push("--ulysses-degree " + sp);
         if (placement === "offload") {
-          flags.push("--dit-layerwise-offload true", "--layerwise-background-copy");
+          // NVIDIA datacenter Docker commands stay pinned to lmsysorg/sglang:v1.0.1,
+          // which pre-dates --layerwise-background-copy.
+          flags.push("--dit-layerwise-offload true");
         } else {
           flags.push("--performance-mode speed");
         }
