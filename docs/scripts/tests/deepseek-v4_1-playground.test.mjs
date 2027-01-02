@@ -117,7 +117,7 @@ test("A5 Playground Python mode uses the configured setup and launch hooks", () 
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
   assert.ok(command.includes("source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh"));
   assert.ok(command.includes("source /usr/local/Ascend/nnal/atb/set_env.sh"));
-  assert.ok(command.includes("python3 -m sglang.launch_server"));
+  assert.ok(command.includes("sglang serve"));
   assert.ok(command.includes("HCCL_OP_EXPANSION_MODE=AIV"));
   assert.ok(command.includes("--attn-dp-size 8"));
   assert.doesNotMatch(command, /--enable-dp-attention|--dp-size 8/);

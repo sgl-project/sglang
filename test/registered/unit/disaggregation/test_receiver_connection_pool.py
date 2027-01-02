@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
+    PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -35,7 +36,9 @@ from sglang.srt.disaggregation.nixl.conn import (
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.runtime_context import get_context
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.mori_stub import mori_stub
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -79,7 +82,13 @@ class _FetchingReceiver(_ConcreteReceiver):
         self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank
     ):
         self.fetch_count += 1
-        return {"rank_ip": "10.0.0.1", "rank_port": 2001, "pp_rank": target_pp_rank}
+        # the real fetch stamps each row with its reply's generation
+        return {
+            "rank_ip": "10.0.0.1",
+            "rank_port": 2001,
+            "pp_rank": target_pp_rank,
+            "generation": 0,
+        }
 
     def _register_kv_args(self):
         return True
@@ -101,6 +110,18 @@ def _fetching_receiver(connection_pool):
     receiver.target_pp_ranks = [0]
     receiver._connection_pool_entries = {}
     receiver.fetch_count = 0
+    # init() sets it first; a real PrefillServerInfo so fields main's code
+    # reads but this test does not set keep their dataclass defaults.
+    receiver.prefill_info = PrefillServerInfo(
+        attn_tp_size=1,
+        attn_cp_size=1,
+        dp_size=1,
+        pp_size=1,
+        page_size=None,
+        kv_cache_dtype=None,
+        follow_bootstrap_room=False,
+        generation=0,
+    )
     return receiver
 
 
@@ -146,6 +167,7 @@ class TestReceiverConnectionPool(CustomTestCase):
         receiver.bootstrap_addr = "prefill:8998"
         receiver.prefill_info = prefill_info
         receiver.kv_mgr.prefill_info_table = prefill_info_table
+        receiver.kv_mgr._note_prefill_generation = Mock()
         receiver.invalidate_cached_bootstrap_infos()
         self.assertIs(prefill_info_table["prefill:8998"], prefill_info)
 
@@ -160,7 +182,9 @@ class TestReceiverConnectionPool(CustomTestCase):
             payload = {"rank_ip": "10.0.0.2", "rank_port": 2002}
             if remote_policy is not None:
                 payload["watermark_policy"] = remote_policy
-            resp = SimpleNamespace(status_code=200, json=lambda p=payload: dict(p))
+            resp = SimpleNamespace(
+                status_code=200, headers={}, json=lambda p=payload: dict(p)
+            )
             session = SimpleNamespace(get=lambda *args, **kwargs: resp)
             with patch(
                 "sglang.srt.disaggregation.common.conn._get_bootstrap_session",
@@ -233,6 +257,33 @@ class TestReceiverControlMessages(CustomTestCase):
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
+        if backend == "mooncake":
+            attach_mooncake_transport(
+                manager,
+                SimpleNamespace(
+                    batch_register=lambda ptrs, lengths: 0,
+                    get_session_id=lambda: "mooncake-peer",
+                ),
+                kv=manager.kv_args.kv_data_ptrs,
+                aux=manager.kv_args.aux_data_ptrs,
+                state=manager.kv_args.state_data_ptrs,
+                sessions=(),
+            )
+        elif backend == "nixl":
+            manager.enable_unified_memory = False
+            attach_nixl_transport(
+                manager,
+                SimpleNamespace(
+                    name="nixl-peer",
+                    get_agent_metadata=lambda: b"agent-desc",
+                    register_memory=lambda descs, kind: descs,
+                ),
+                gpu_id=manager.kv_args.gpu_id,
+                kv=manager.kv_args.kv_data_ptrs,
+                aux=manager.kv_args.aux_data_ptrs,
+                state=manager.kv_args.state_data_ptrs,
+                peers=(),
+            )
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [
@@ -486,25 +537,30 @@ class TestReceiverControlMessages(CustomTestCase):
                     self.assertEqual(info.dst_kv_layer_ids, [7])
                     continue
                 if backend == "nixl":
-                    frames = frames[1:]
-                    parse_register = nixl_legacy.parse_register
+                    info = nixl_legacy.parse_register(frames[1:]).layout
                 else:
-                    parse_register = mooncake_legacy.parse_register
-                info = parse_register(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
-                self.assertEqual(info.dst_kv_item_lens, [16])
-                self.assertEqual(info.dst_state_item_lens, [[32]])
-                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                    info = mooncake_legacy.parse_register(frames).layout
+                reported = (
+                    info.aux_item_lens,
+                    info.kv_item_lens,
+                    info.state_item_lens,
+                    info.draft_rows_dcp_collapsed,
+                )
+                self.assertEqual(
+                    reported, ([64] if exchange else None, [16], [[32]], True)
+                )
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy_info = parse_register(frames[:-2])
+                    legacy_info = mooncake_legacy.parse_register(frames[:-2]).layout
                     self.assertIsNone(legacy_info.num_draft_entries)
-                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
-                    with_draft = parse_register(frames[:-2] + [b"1"])
+                    self.assertEqual(legacy_info.kv_item_lens, [16])
+                    with_draft = mooncake_legacy.parse_register(
+                        frames[:-2] + [b"1"]
+                    ).layout
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
-                    self.assertEqual(info.dst_state_data_lens, [[512]])
+                    self.assertEqual(info.state_data_lens, [[512]])
 
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:

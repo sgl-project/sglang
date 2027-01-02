@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
@@ -15,9 +16,11 @@ from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
@@ -585,6 +588,276 @@ class PerImageRequestInfo:
     ] = field(default_factory=list)
 
 
+# Per-rank vision patch ceiling for per-image ViT batches when
+# SGLANG_MM_VIT_MAX_PATCHES_PER_CALL is unset. Five 1080p Qwen-VL images
+# (~40,800 patches) keep normal 8192-token chunked-prefill batches (up to 4
+# full images plus 1 boundary-overlapping image) in a single ViT call while
+# splitting larger multi-turn bursts that otherwise cause multi-GiB
+# caching-allocator fragmentation.
+_DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL = 40960
+
+
+def _image_vit_max_patches_per_rank() -> Optional[int]:
+    """Per-rank patch ceiling for per-image ViT batches, or None when disabled."""
+    configured = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
+    if configured is None:
+        return _DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
+    if configured <= 0:
+        return None
+    return configured
+
+
+def _image_vit_dp_shards(data_embedding_func: DataEmbeddingFunc) -> int:
+    """Return active DP encoder shard count for encoders that shard image items."""
+    owner = getattr(data_embedding_func, "__self__", None)
+    if (
+        owner is None
+        or getattr(data_embedding_func, "__name__", None) != "get_image_feature"
+        or not bool(getattr(owner, "use_data_parallel", False))
+    ):
+        return 1
+    return max(1, get_parallel().attn_tp_size)
+
+
+def _grid_patch_count(grid: Any) -> Optional[int]:
+    """Sum patch products across rows of a tensor, NumPy array, or sequence grid."""
+    if isinstance(grid, torch.Tensor):
+        if grid.ndim >= 1 and grid.numel() > 0:
+            return max(1, int(grid.prod(dim=-1).sum().item()))
+        return None
+    if isinstance(grid, np.ndarray):
+        if grid.ndim >= 1 and grid.size > 0:
+            return max(1, int(np.prod(grid, axis=-1).sum()))
+        return None
+    if not isinstance(grid, (list, tuple)) or not grid:
+        return None
+    # Match mm_utils.get_new_expanded_mm_items row-product handling for nested
+    # sequences of lists, tuples, NumPy arrays, or tensors, plus flat 1D grids.
+    first = grid[0]
+    if isinstance(first, (int, np.integer)):
+        return max(1, int(np.prod(grid)))
+    total = 0
+    for row in grid:
+        if isinstance(row, torch.Tensor):
+            if row.numel() > 0:
+                total += int(row.prod().item())
+        else:
+            total += int(np.prod(row))
+    return total if total > 0 else None
+
+
+def _item_vision_patches(
+    item: MultimodalDataItem, expected_token_count: int
+) -> Optional[int]:
+    """Estimate vision patches from replicated host metadata only.
+
+    Never reads ``item.feature`` so every TP/DP-encoder rank computes identical
+    chunk boundaries even when features are deferred on some ranks.
+    """
+    if not item.is_image():
+        return None
+    data = item.model_specific_data
+    if data:
+        for key in ("image_grid_thw", "grid_thws", "image_grid_hws"):
+            grid = data.get(key)
+            if grid is None:
+                continue
+            count = _grid_patch_count(grid)
+            if count is not None:
+                return count
+    # Non-grid vision models (e.g. InternVL, Gemma, DeepSeek-V4.1, MuseSpark):
+    # assume standard 2x2 spatial merge when only placeholder count is known.
+    return max(1, expected_token_count * 4)
+
+
+def _dp_chunk_peak_rank_load(
+    costs: List[int],
+    pinned_ranks: Optional[List[Optional[int]]],
+    dp_shards: int,
+) -> int:
+    _, _, loads_per_gpu = get_dp_encoder_lb_assignment(
+        costs, dp_shards, pinned_ranks=pinned_ranks
+    )
+    return max(loads_per_gpu)
+
+
+def _dp_unpinned_fits_without_lb(
+    total: int, max_cost: int, max_patches_per_rank: int, dp_shards: int
+) -> bool:
+    """Upper bound on greedy least-loaded rank load when no item is pinned.
+
+    Before placing any item ``c``, the least-loaded rank holds at most
+    ``(total - c) // dp_shards``, so after placing ``c <= max_cost`` every rank
+    stays within ``(total + (dp_shards - 1) * max_cost) // dp_shards``.
+    """
+    return (total + (dp_shards - 1) * max_cost) // dp_shards <= max_patches_per_rank
+
+
+def _partition_dp_image_miss_chunks(
+    patches: List[int],
+    pinned: Optional[List[Optional[int]]],
+    total_patches: int,
+    max_patches_per_rank: int,
+    dp_shards: int,
+) -> List[Tuple[int, int]]:
+    """Partition image patches across DP encoder shards with per-rank load checks."""
+    n = len(patches)
+    max_aggregate = max_patches_per_rank * dp_shards
+    chunks: List[Tuple[int, int]] = []
+    start = 0
+    remaining_patches = total_patches
+
+    def _slice_fits(end_idx: int, slice_sum: int, slice_max: int) -> bool:
+        if slice_sum <= max_patches_per_rank:
+            return True
+        if slice_sum > max_aggregate:
+            return False
+        if pinned is None and _dp_unpinned_fits_without_lb(
+            slice_sum, slice_max, max_patches_per_rank, dp_shards
+        ):
+            return True
+        cand_pinned = pinned[start:end_idx] if pinned is not None else None
+        return (
+            _dp_chunk_peak_rank_load(patches[start:end_idx], cand_pinned, dp_shards)
+            <= max_patches_per_rank
+        )
+
+    while start < n:
+        if start == n - 1 or remaining_patches <= max_patches_per_rank:
+            chunks.append((start, n))
+            break
+        if remaining_patches <= max_aggregate and _slice_fits(
+            n, remaining_patches, max(patches[start:n]) if pinned is None else 0
+        ):
+            chunks.append((start, n))
+            break
+
+        # Full remaining suffix exceeds the per-rank cap: advance to the longest
+        # prefix [start:end] (end < n) whose peak rank load stays within cap.
+        end = start + 1
+        prefix_sum = patches[start]
+        prefix_max = patches[start]
+        while end < n - 1:
+            next_end = end + 1
+            cost = patches[end]
+            next_sum = prefix_sum + cost
+            next_max = cost if cost > prefix_max else prefix_max
+            if _slice_fits(next_end, next_sum, next_max):
+                end = next_end
+                prefix_sum = next_sum
+                prefix_max = next_max
+            else:
+                break
+        chunks.append((start, end))
+        remaining_patches -= prefix_sum
+        start = end
+    return chunks
+
+
+def _partition_image_miss_chunks(
+    miss_items: List[MultimodalDataItem],
+    token_counts: List[int],
+    max_patches_per_rank: Optional[int],
+    *,
+    dp_shards: int = 1,
+) -> List[Tuple[int, int]]:
+    """Return contiguous (start, end) slices whose per-rank image patches stay within cap."""
+    n = len(miss_items)
+    if n <= 1 or max_patches_per_rank is None:
+        return [(0, n)] if n > 0 else []
+
+    patches = [
+        _item_vision_patches(item, tok_count) or 0
+        for item, tok_count in zip(miss_items, token_counts)
+    ]
+    total_patches = sum(patches)
+    if total_patches <= max_patches_per_rank:
+        return [(0, n)]
+
+    if dp_shards > 1:
+        pinned = [
+            item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in miss_items
+        ]
+        return _partition_dp_image_miss_chunks(
+            patches,
+            pinned if any(rank is not None for rank in pinned) else None,
+            total_patches,
+            max_patches_per_rank,
+            dp_shards,
+        )
+
+    chunks: List[Tuple[int, int]] = []
+    start = 0
+    acc = 0
+    for idx, cost in enumerate(patches):
+        if idx > start and acc + cost > max_patches_per_rank:
+            chunks.append((start, idx))
+            start = idx
+            acc = cost
+        else:
+            acc += cost
+    chunks.append((start, n))
+    return chunks
+
+
+def _encode_miss_chunk(
+    data_embedding_func: DataEmbeddingFunc,
+    chunk_items: List[MultimodalDataItem],
+    chunk_token_counts: List[int],
+    device: torch.device,
+) -> List[torch.Tensor]:
+    """Encode one bounded miss chunk and return one [tokens, hidden] tensor per item."""
+    _move_items_to_device(chunk_items, device, data_embedding_func)
+    chunk_embedding = data_embedding_func(chunk_items)
+
+    if isinstance(chunk_embedding, list):
+        # Per-item embeddings: no split needed, and each cache entry owns
+        # its storage (a torch.split view would pin the whole concatenated
+        # buffer for as long as any single item stays cached).
+        assert len(chunk_embedding) == len(chunk_items), (
+            f"per-item embedding count {len(chunk_embedding)} != "
+            f"cache-miss item count {len(chunk_items)}"
+        )
+        return [emb.reshape(-1, emb.shape[-1]) for emb in chunk_embedding]
+
+    chunk_embedding = chunk_embedding.reshape(-1, chunk_embedding.shape[-1])
+    return list(torch.split(chunk_embedding, chunk_token_counts, dim=0))
+
+
+def _encode_image_misses_in_chunks(
+    data_embedding_func: DataEmbeddingFunc,
+    miss_items: List[MultimodalDataItem],
+    token_counts: List[int],
+    device: torch.device,
+) -> List[torch.Tensor]:
+    """Encode image misses in patch-bounded ViT chunks, preserving item order."""
+    # Skip the planner up front for single misses and non-image modalities.
+    # Callers group misses by modality, so inspecting miss_items[0] suffices.
+    if len(miss_items) <= 1 or not miss_items[0].is_image():
+        return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
+
+    chunks = _partition_image_miss_chunks(
+        miss_items,
+        token_counts,
+        _image_vit_max_patches_per_rank(),
+        dp_shards=_image_vit_dp_shards(data_embedding_func),
+    )
+    if len(chunks) == 1:
+        return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
+
+    split_embeddings: List[torch.Tensor] = []
+    for start, end in chunks:
+        split_embeddings.extend(
+            _encode_miss_chunk(
+                data_embedding_func,
+                miss_items[start:end],
+                token_counts[start:end],
+                device,
+            )
+        )
+    return split_embeddings
+
+
 def _batch_encode_per_image_misses(
     data_embedding_func: DataEmbeddingFunc,
     per_image_requests: List[PerImageRequestInfo],
@@ -592,7 +865,7 @@ def _batch_encode_per_image_misses(
 ) -> Dict[Tuple[bytes, int], torch.Tensor]:
     """
     Collect cache misses across ALL per-image requests, deduplicate by hash and
-    expected token count, encode in a single ViT call, and populate the cache.
+    expected token count, encode in patch-bounded ViT calls, and populate the cache.
 
     Returns:
         hash_to_embedding: mapping from (item.cache_key, token_count) to its full
@@ -655,32 +928,15 @@ def _batch_encode_per_image_misses(
                     item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY] = True
                 unique_misses[cache_key] = (item, expected_token_count)
 
-    # Phase 1b: single ViT call for all unique cache misses
+    # Phase 1b: encode unique cache misses in patch-bounded ViT call(s)
     if unique_misses:
         ordered_cache_keys = list(unique_misses.keys())
         miss_items = [unique_misses[key][0] for key in ordered_cache_keys]
         token_counts = [unique_misses[key][1] for key in ordered_cache_keys]
 
-        _move_items_to_device(miss_items, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_items)
-
-        if isinstance(all_miss_embedding, list):
-            # Per-item embeddings: no split needed, and each cache entry owns
-            # its storage (a torch.split view would pin the whole concatenated
-            # buffer for as long as any single item stays cached). Mirrors
-            # _get_chunked_embedding_by_item.
-            assert len(all_miss_embedding) == len(miss_items), (
-                f"per-item embedding count {len(all_miss_embedding)} != "
-                f"cache-miss item count {len(miss_items)}"
-            )
-            split_embeddings = [
-                emb.reshape(-1, emb.shape[-1]) for emb in all_miss_embedding
-            ]
-        else:
-            all_miss_embedding = all_miss_embedding.reshape(
-                -1, all_miss_embedding.shape[-1]
-            )
-            split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
+        split_embeddings = _encode_image_misses_in_chunks(
+            data_embedding_func, miss_items, token_counts, device
+        )
         for cache_key, emb in zip(ordered_cache_keys, split_embeddings):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
                 cached = embedding_cache.get_single(cache_key[0])
@@ -759,27 +1015,10 @@ def _get_chunked_embedding_by_item(
 
     if miss_items:
         miss_item_list = [item for _, item, _ in miss_items]
-        _move_items_to_device(miss_item_list, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_item_list)
-
-        if isinstance(all_miss_embedding, list):
-            # Per-item embeddings: no split needed, and each cache entry owns
-            # its storage (a torch.split view would pin the whole concatenated
-            # buffer for as long as any single item stays cached).
-            assert len(all_miss_embedding) == len(miss_items), (
-                f"per-item embedding count {len(all_miss_embedding)} != "
-                f"cache-miss item count {len(miss_items)}"
-            )
-            split_embeddings = [
-                emb.reshape(-1, emb.shape[-1]) for emb in all_miss_embedding
-            ]
-        else:
-            all_miss_embedding = all_miss_embedding.reshape(
-                -1, all_miss_embedding.shape[-1]
-            )
-            # Split output by per-item token count
-            token_counts = [n for _, _, n in miss_items]
-            split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
+        token_counts = [n for _, _, n in miss_items]
+        split_embeddings = _encode_image_misses_in_chunks(
+            data_embedding_func, miss_item_list, token_counts, device
+        )
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
             if cache_fresh_rows and embedding_cache.set(

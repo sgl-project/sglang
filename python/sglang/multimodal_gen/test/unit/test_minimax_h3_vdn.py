@@ -246,6 +246,33 @@ def test_vdn_h3_pipeline_config_rejections() -> None:
     assert args.attention_backend == "hybrid_window_attn_h3"
 
 
+def test_rocm_vdn_h3_backend_path_resolves(monkeypatch) -> None:
+    """ROCm hybrid_window_attn_h3 resolution must point to the relocated h3 module."""
+    import pkgutil
+    import sys
+    import types
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
+        HybridWindowAttentionH3Backend,
+    )
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    fake_aiter = types.ModuleType("aiter")
+    fake_aiter.flash_attn_varlen_func = object()
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+
+    backend_path = RocmPlatform.get_attn_backend_cls_str(
+        AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert (
+        backend_path
+        == "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window.HybridWindowAttentionH3Backend"
+    )
+    assert pkgutil.resolve_name(backend_path) is HybridWindowAttentionH3Backend
+
+
 @requires_cuda_backend
 def test_vdn_h3_quantization_defaults_to_mxfp8_on_blackwell(monkeypatch) -> None:
     """Online MXFP8 is the default on SM100+ (SM120 included) and what `fp8`

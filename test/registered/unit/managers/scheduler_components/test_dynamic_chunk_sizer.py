@@ -47,7 +47,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 kv=SimpleNamespace(holds_kv=False),
             )
 
-        def make_batch(reqs, *_args):
+        def make_batch(reqs, *_args, **_kwargs):
             req = reqs[0]
 
             def prepare():

@@ -94,6 +94,12 @@ class MatchPrefixParams:
     req: Optional[Req] = None
     # Whether a match with a req also probes the external KV store (linker).
     probe_external: bool = True
+    # Ranking and prefetch probes must leave a parked row available for admission.
+    is_probe: bool = False
+    # The scan owns a provisional loan. Direct decode preallocation has no scan.
+    match_scope: MatchScope | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclasses.dataclass
@@ -112,8 +118,20 @@ class InsertParams:
     # waits until the insert key is known, so a leaf that already has mamba
     # never pays the D2H.
     mamba_host_src: Optional[torch.Tensor] = None
+    # The request frees mamba_host_src right after the insert (finished), so
+    # the host waits for the copy; otherwise later forwards and loads wait on it.
+    mamba_host_src_freed: bool = False
+    # Finished request's tracking-slot index for mamba_host_src: the slot is parked
+    # (kept out of the free list) until its copy lands, instead of a host wait.
+    mamba_host_src_keep_idx: Optional[int] = None
+    mamba_host_parked: bool = False
+    # The D2H copy into mamba_host_value; freeing an unused host value waits on it.
+    mamba_host_copy_done: Optional[torch.cuda.Event] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    mamba_reuse_value: Optional[torch.Tensor] = dataclasses.field(
+        default=None, kw_only=True
+    )
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
     # Prepare held the running request's state back from the tree; the request
@@ -580,7 +598,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if group is not None:
             group.alloc_group_begin(num_candidates)
         try:
-            yield PrefillScan(cache=self, mode=mode, track_state=slots is not None)
+            yield PrefillScan(
+                cache=self, mode=mode, track_state=slots is not None, budget=budget
+            )
         finally:
             if group is not None:
                 group.alloc_group_end()
@@ -590,7 +610,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         kv = req.kv
         if kv is not scope.previous_kv:
             return
-        # A retry can already hold the session's record at entry.
+        # A borrowed record and its state belong to the session.
         if self.is_session_owned(req):
             return
         kv.mamba_cow_src_index = None
@@ -1004,6 +1024,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     def release_session(self, session_id: str) -> None:
         pass
+
+    def streaming_session_reusable_prefix_len(self, session_id: str) -> Optional[int]:
+        """Reusable prefix length parked for a streaming session, or None if
+        this cache does not track streaming slots."""
+        return None
 
     def release_radix_session(self, session_id: str) -> None:
         pass

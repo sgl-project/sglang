@@ -4,10 +4,10 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import FUSED_LINEAR_GELU
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    layerwise_offload as layerwise_offload_mod,
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    manager as layerwise_offload_mod,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadManager,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (

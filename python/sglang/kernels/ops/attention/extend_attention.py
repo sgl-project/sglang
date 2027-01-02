@@ -38,23 +38,6 @@ _is_gfx1250 = _is_hip and is_gfx1250_supported()
 logger = logging.getLogger(__name__)
 
 
-# DFlash draft blocks (Muse Spark DFlash2 at TP8) on gfx950 take the split-KV kernel.
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-_use_dflash_block_splitkv = (
-    _is_gfx95 or _gfx1250_try_gfx95()
-) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
 _dflash_block_splitkv_logged: set = set()
 
 try:
@@ -764,8 +747,7 @@ def _fwd_kernel(
     extend_end = 0 if SKIP_EXTEND else cur_block_m_end
     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
     # so no tile under this floor holds an unmasked element -- tight for any
-    # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-    # their cross-wave tl.max.
+    # BLOCK_M/BLOCK_N.
     extend_start = 0
     if SLIDING_WINDOW_SIZE > 0:
         extend_start = (
@@ -827,7 +809,13 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0:
+        # In causal SWA every visited tile intersects the visible range
+        # [max(0, first_q - window), last_q]. No tile-wide reduction is needed.
+        if (
+            USE_CUSTOM_MASK
+            or USE_BLOCK_MASK
+            or (SLIDING_WINDOW_SIZE > 0 and not IS_CAUSAL)
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -1031,7 +1019,7 @@ def extend_attention_fwd(
     # 2048-token window at 2 KV heads (TP4): 15.5 / 24.3 / 27.1 / 49.2 us at 8 / 12 / 16 / 32
     # requests with 8 splits vs 87 / 97 / 91 / 192 us generic (16 splits: 17.9 / 24.4 / 30.7 / 55.9).
     if (
-        _use_dflash_block_splitkv
+        (_is_gfx95 or _is_gfx1250)
         and 1 <= batch_size <= 64
         and Lq == Lk == Lv == 128
         and k_extend.shape[1] in (1, 2)
@@ -1176,13 +1164,8 @@ def extend_attention_fwd(
     stride_lse_bs = lse_extend.stride(0) if STORE_LSE else 0
     stride_lse_h = lse_extend.stride(1) if STORE_LSE else 0
 
-    # Compact grid: HIP only (parity with flash-attn's ragged-aware launch);
-    # SGLANG_TRITON_COMPACT_EXTEND_ATTENTION=0 turns it off.
-    use_compact_tile_grid = (
-        _is_hip and envs.SGLANG_TRITON_COMPACT_EXTEND_ATTENTION.get()
-    )
     compact_q_tiles = None
-    if use_compact_tile_grid:
+    if _is_hip:
         compact_q_tiles = _compact_extend_q_tiles_per_head(
             batch_size=batch_size,
             max_len_extend=max_len_extend,

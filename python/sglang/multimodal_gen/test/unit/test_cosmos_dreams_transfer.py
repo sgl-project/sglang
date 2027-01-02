@@ -1261,7 +1261,7 @@ class TestTransferDirectResize(unittest.TestCase):
                         cosmos3, "streamed_video_output_path", return_value="/tmp/t.mp4"
                     ),
                     mock.patch(
-                        "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+                        "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open",
                         side_effect=opener,
                     ),
                 ):

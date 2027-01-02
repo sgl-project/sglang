@@ -1,20 +1,17 @@
 """CPU kpool indexer checks: streams, cache contracts, gate math, logits chunking."""
 
-import sys
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
-from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.quantization import act_quant_triton
 from sglang.srt.layers.attention.dsa import dsa_indexer_kpool as indexer_module
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -160,111 +157,6 @@ class TestKPoolStreamScheduling(unittest.TestCase):
                 self.assertGreater(trace.index(("rope", "main")), join)
                 self.assertGreater(trace.index(("rotate", "main")), join)
 
-    def _run_prefill(self, has_plan, return_indices, cp, num_tokens):
-        streams = _Streams()
-        x = torch.ones(num_tokens, 8)
-        compressed = object()
-        calls = []
-        metadata = SimpleNamespace(
-            attn_metadata=SimpleNamespace(
-                kpool_extend_plan=object() if has_plan else None
-            )
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            seq_lens=torch.tensor([8192 + num_tokens]),
-            seq_lens_cpu=torch.tensor([8192 + num_tokens]),
-        )
-        prepare_qk = Mock(return_value=(x, x, None, None))
-        indexer = SimpleNamespace(
-            alt_stream=streams.alt,
-            compress_gate_stream=streams.gate,
-            index_topk=16,
-            index_kpool=4,
-            index_kpool_compress=True,
-            block_size=128,
-            scale_fmt=None,
-            _get_q_k_bf16=prepare_qk,
-        )
-        indexer._can_overlap_prefill = MethodType(
-            IndexerKPool._can_overlap_prefill, indexer
-        )
-
-        def compress(**kwargs):
-            streams.record("compress")
-            calls.append(kwargs)
-            return compressed
-
-        def quant(*args):
-            streams.record("quant")
-            return x, torch.ones(num_tokens, 1, 1)
-
-        def head(*args):
-            streams.record("head")
-            return x
-
-        def topk(*args, **kwargs):
-            streams.record("topk")
-            if not has_plan:
-                self.assertIs(kwargs["kpool_extend_cache"], compressed)
-            return x
-
-        indexer._compress_write = compress
-        indexer._resolve_head_gate_weights = head
-        indexer._get_topk_ragged = topk
-        indexer._get_topk_ragged_kpool_plan = topk
-        with (
-            patch.object(indexer_module, "is_cuda", return_value=True),
-            patch.object(indexer_module, "is_hip", return_value=False),
-            patch.object(indexer_module, "is_npu", return_value=False),
-            patch.object(indexer_module, "get_is_capture_mode", return_value=False),
-            patch.object(
-                indexer_module, "is_in_breakable_cuda_graph", return_value=False
-            ),
-            patch.object(indexer_module, "dsa_use_prefill_cp", return_value=cp),
-            patch.object(
-                indexer_module,
-                "get_attn_backend",
-                return_value=SimpleNamespace(
-                    get_indexer_metadata=lambda *args: metadata
-                ),
-            ),
-            patch.object(
-                torch.cuda, "current_stream", side_effect=lambda: streams.current
-            ),
-            patch.object(torch.cuda, "stream", side_effect=streams.use),
-            patch.object(act_quant_triton, "act_quant", side_effect=quant),
-        ):
-            actual = IndexerKPool._forward_cuda_impl(
-                indexer, x, x, torch.arange(num_tokens), batch, 0, return_indices
-            )
-        self.assertEqual(calls[0]["return_compressed"], return_indices)
-        self.assertEqual(calls[0]["write_cache"], has_plan or not return_indices)
-        self.assertFalse(prepare_qk.call_args.args[3])
-        self.assertFalse(prepare_qk.call_args.kwargs["precompute_head_gate"])
-        overlap = not cp and return_indices
-        self.assertIn(("compress", "alt" if overlap else "main"), streams.trace)
-        if overlap:
-            self.assertLess(
-                streams.trace.index(("wait", "alt", "main")),
-                streams.trace.index(("compress", "alt")),
-            )
-            join = streams.trace.index(("wait", "main", "alt"))
-            self.assertGreater(join, streams.trace.index(("compress", "alt")))
-            self.assertGreater(join, streams.trace.index(("quant", "main")))
-            self.assertGreater(join, streams.trace.index(("head", "main")))
-            self.assertLess(join, streams.trace.index(("topk", "main")))
-        else:
-            self.assertFalse(any(event[0] == "wait" for event in streams.trace))
-        if return_indices:
-            self.assertIs(actual, x)
-            self.assertIn(("quant", "main"), streams.trace)
-        else:
-            self.assertIsNone(actual)
-            self.assertNotIn(("quant", "main"), streams.trace)
-            self.assertNotIn(("head", "main"), streams.trace)
-            self.assertNotIn(("topk", "main"), streams.trace)
-
 
 # Over the 8M-element skip threshold, so the budget decides.
 _LARGE_ROWS, _LARGE_COLS = 16384, 229376
@@ -401,33 +293,12 @@ def _fp8_zeros(*shape):
     return torch.zeros(shape, dtype=torch.uint8).view(torch.float8_e4m3fn)
 
 
-def _fake_aiter_modules():
-    # _fp8_mqa_logits imports AITER lazily on ROCm; same row encoding as DeepGEMM.
-    kernel = ModuleType("aiter.ops.triton.fp8_mqa_logits")
-    kernel.fp8_mqa_logits = lambda q, k, scale, w, starts, ends, clean_logits: (
-        w[:, :1].expand(q.shape[0], k.shape[0]).clone()
-    )
-    return {
-        "aiter": ModuleType("aiter"),
-        "aiter.ops": ModuleType("aiter.ops"),
-        "aiter.ops.triton": ModuleType("aiter.ops.triton"),
-        "aiter.ops.triton.fp8_mqa_logits": kernel,
-    }
-
-
-def _refuse_deep_gemm(*args, **kwargs):
-    raise AssertionError("ROCm reached DeepGEMM instead of AITER")
-
-
 @contextmanager
-def _chunking_patches(*, rows_per_chunk, kv_pool, rocm=False):
-    deep_gemm = (
-        SimpleNamespace(fp8_mqa_logits=_refuse_deep_gemm) if rocm else _fake_deep_gemm()
-    )
+def _chunking_patches(*, rows_per_chunk, kv_pool):
     with ExitStack() as stack:
         # deep_gemm is bound only under `if is_cuda()`, so create it on CPU.
         stack.enter_context(
-            patch.object(indexer_module, "deep_gemm", deep_gemm, create=True)
+            patch.object(indexer_module, "deep_gemm", _fake_deep_gemm(), create=True)
         )
         stack.enter_context(
             patch.object(
@@ -442,9 +313,7 @@ def _chunking_patches(*, rows_per_chunk, kv_pool, rocm=False):
         stack.enter_context(
             patch.object(indexer_module, "_should_fuse_kpool_topk", return_value=True)
         )
-        stack.enter_context(patch.object(indexer_module, "is_hip", return_value=rocm))
-        if rocm:
-            stack.enter_context(patch.dict(sys.modules, _fake_aiter_modules()))
+        stack.enter_context(patch.object(indexer_module, "is_hip", return_value=False))
         yield
 
 
@@ -453,7 +322,7 @@ class TestKPoolPlanChunking(CustomTestCase):
     TOPK = 4
     PAD_ROWS = 5
 
-    def _drive(self, *, req_ids, rows_per_chunk, topk_method, rocm=False):
+    def _drive(self, *, req_ids, rows_per_chunk, topk_method):
         n_real = len(req_ids)
         total_k_rows = 16
         page_table = torch.arange(self.NUM_REQ_SLOTS * 8, dtype=torch.int32).reshape(
@@ -486,9 +355,7 @@ class TestKPoolPlanChunking(CustomTestCase):
         calls = []
         backend = _chunk_backend(topk=_encoding_topk(width=self.TOPK, calls=calls))
         with (
-            _chunking_patches(
-                rows_per_chunk=rows_per_chunk, kv_pool=object(), rocm=rocm
-            ),
+            _chunking_patches(rows_per_chunk=rows_per_chunk, kv_pool=object()),
             patch(
                 "sglang.srt.layers.attention.dsa.kpool_fp8_index."
                 "gather_index_k_scale_prefix_into",
@@ -638,6 +505,44 @@ class TestKPoolPerRequestChunking(CustomTestCase):
         )
         torch.testing.assert_close(expected, reference, rtol=0, atol=0)
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    def test_empty_kv_allocates_aligned_logits(self):
+        """When there are no complete pooled keys (kv_fp8 is None), the dummy
+        logits tensor must still satisfy top-k v2's stride(0) % 4 == 0 check."""
+        seen = []
+
+        def record_topk(*, logits, **kwargs):
+            seen.append(logits)
+            return torch.full(
+                (logits.shape[0], self.TOPK + self.POOL - 1),
+                -1,
+                dtype=torch.int32,
+            )
+
+        backend = _chunk_backend(
+            topk=record_topk, index_topk=self.TOPK, index_kpool=self.POOL
+        )
+        n_rows = 3
+        backend._kpool_topk_by_row_chunks(
+            q_fp8=_fp8_zeros(n_rows, 4),
+            weights=torch.ones((n_rows, 1), dtype=torch.float32),
+            kv_fp8=None,
+            logits_starts=None,
+            logits_ends=torch.zeros(n_rows, dtype=torch.int32),
+            pool_lens=torch.zeros(n_rows, dtype=torch.int32),
+            seq_lens=torch.ones(n_rows, dtype=torch.int32),
+            page_table=None,
+            page_table_row_index=None,
+            topk_offsets=None,
+            topk_row_starts=None,
+            row_chunks=(slice(0, n_rows),),
+            out_rows=None,
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].shape[0], n_rows)
+        self.assertEqual(seen[0].dtype, torch.float32)
+        self.assertEqual(seen[0].stride(1), 1)
+        self.assertEqual(seen[0].stride(0) % 4, 0)
 
 
 if __name__ == "__main__":

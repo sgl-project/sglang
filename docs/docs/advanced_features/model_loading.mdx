@@ -10,7 +10,7 @@ description: "Control how SGLang loads model weights: load formats, model loader
 SGLang picks a loader from `--load-format`, falling back to auto-detection from the checkpoint or model path. The default `auto` loader reads `safetensors` and falls back to PyTorch `.bin`.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3.6-35B-A3B \
   --load-format auto
 ```
@@ -110,7 +110,7 @@ Set with `--load-format`:
 `--model-loader-extra-config` takes a JSON string passed to the loader selected by `--load-format`.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3.6-35B-A3B \
   --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 16}'
 ```

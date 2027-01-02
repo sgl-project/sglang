@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from json.decoder import WHITESPACE
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -13,6 +14,41 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import safe_literal_eval
 
 logger = logging.getLogger(__name__)
+
+_SIMPLE_PARAMETER_SCHEMA_KEYS = {
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "maxProperties",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "$schema",
+}
+
+
+def _is_parameterless_tool(name: str, tools: List[Tool]) -> bool:
+    for tool in tools:
+        if tool.function.name == name:
+            schema = tool.function.parameters
+            if not isinstance(schema, dict):
+                return schema is None
+
+            max_properties = schema.get("maxProperties", 0)
+            # Other schema keywords can introduce inputs even with empty properties.
+            return (
+                schema.keys() <= _SIMPLE_PARAMETER_SCHEMA_KEYS
+                and schema.get("type", "object") == "object"
+                and schema.get("properties", {}) == {}
+                and schema.get("required", []) == []
+                and schema.get("additionalProperties", False) is False
+                # Distinguish JSON numeric zero (0 or 0.0) from False.
+                and type(max_properties) in (int, float)
+                and max_properties == 0
+            )
+    return False
 
 
 class Llama32Detector(BaseFormatDetector):
@@ -66,17 +102,25 @@ class Llama32Detector(BaseFormatDetector):
 
         decoder = json.JSONDecoder()
         idx = 0
-        safe_idx = idx  # the index of the last valid JSON object
+        last_call_end = None
+        after_invalid_name = False
+        safe_idx = idx  # End of the last tool call and its optional separator.
         all_actions = []
         action_text_len = len(action_text)
         while idx < action_text_len:
+            unseparated = idx == last_call_end
+            idx = WHITESPACE.match(action_text, idx).end()
+            if action_text.startswith(self.bot_token, idx):
+                idx += len(self.bot_token)
+                continue
+            # Python literals can include leading comments. Never parse past prose.
+            if idx == action_text_len or action_text[idx] != "{":
+                break
             try:
-                obj, end = decoder.raw_decode(action_text[idx:])
-                all_actions.append(obj)
-                idx += end + len(self.tool_call_separator)
-                safe_idx = idx
+                obj, end = decoder.raw_decode(action_text, idx)
             except json.JSONDecodeError:
                 # Try Python dict conversion as fallback
+                obj = None
                 try:
                     dict_end = idx
                     brace_count = 0
@@ -94,17 +138,51 @@ class Llama32Detector(BaseFormatDetector):
                         json_version = self._convert_python_dict_to_json(potential_dict)
                         if json_version != potential_dict:
                             obj, _ = decoder.raw_decode(json_version)
-                            all_actions.append(obj)
-                            idx = dict_end + len(self.tool_call_separator)
-                            safe_idx = idx
-                            continue
-                except:
+                            end = dict_end
+                except json.JSONDecodeError:
                     pass
 
-                next_obj_start = action_text.find('{"name":', idx + 1)
-                if next_obj_start == -1:
+                if obj is None:
+                    # Only scan ahead to recover a malformed first call.
+                    if all_actions or after_invalid_name:
+                        break
+                    idx = action_text.find('{"name":', idx + 1)
+                    if idx == -1:
+                        break
+                    continue
+
+            name = obj.get("name")
+            if not isinstance(name, str) or not name:
+                if unseparated:
                     break
-                idx = next_obj_start
+                after_invalid_name = True
+                idx = WHITESPACE.match(action_text, end).end()
+                if action_text.startswith(self.tool_call_separator, idx):
+                    idx += len(self.tool_call_separator)
+                elif action_text.startswith(self.bot_token, idx):
+                    idx += len(self.bot_token)
+                elif idx > end:
+                    last_call_end = idx
+                else:
+                    break
+                continue
+
+            if unseparated:
+                # Match parse_base_json's precedence when both keys are present.
+                args = obj.get("parameters")
+                if not args and "arguments" in obj:
+                    args = obj["arguments"]
+                if not isinstance(args, dict) and not (
+                    obj.keys() == {"name"} and _is_parameterless_tool(name, tools)
+                ):
+                    break
+
+            all_actions.append(obj)
+            after_invalid_name = False
+            idx = last_call_end = WHITESPACE.match(action_text, end).end()
+            if action_text.startswith(self.tool_call_separator, idx):
+                idx += len(self.tool_call_separator)
+            safe_idx = idx
 
         # Only process if we found valid JSON objects
         calls = self.parse_base_json(all_actions, tools) if all_actions else []

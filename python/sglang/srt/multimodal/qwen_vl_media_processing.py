@@ -1,5 +1,4 @@
 import logging
-import math
 import os
 import time
 
@@ -8,6 +7,12 @@ import torch
 import torchvision
 from torchvision.transforms import InterpolationMode
 
+from sglang.media_input.vision_geometry import (
+    ceil_by_factor,
+    floor_by_factor,
+    resize_to_pixel_budget,
+    round_by_factor,
+)
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.serving_preprocessing import (
     is_cuda_out_of_memory,
@@ -104,32 +109,7 @@ def smart_resize(
         raise ValueError(
             f"absolute aspect ratio must be smaller than {MAX_RATIO}, got {max(height, width) / min(height, width)}"
         )
-    h_bar = max(factor, round_by_factor(height, factor))
-    w_bar = max(factor, round_by_factor(width, factor))
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((height * width) / max_pixels)
-        h_bar = floor_by_factor(height / beta, factor)
-        w_bar = floor_by_factor(width / beta, factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
-        h_bar = ceil_by_factor(height * beta, factor)
-        w_bar = ceil_by_factor(width * beta, factor)
-    return h_bar, w_bar
-
-
-def round_by_factor(number: int, factor: int) -> int:
-    """Returns the closest integer to 'number' that is divisible by 'factor'."""
-    return round(number / factor) * factor
-
-
-def ceil_by_factor(number: int, factor: int) -> int:
-    """Returns the smallest integer greater than or equal to 'number' that is divisible by 'factor'."""
-    return math.ceil(number / factor) * factor
-
-
-def floor_by_factor(number: int, factor: int) -> int:
-    """Returns the largest integer less than or equal to 'number' that is divisible by 'factor'."""
-    return math.floor(number / factor) * factor
+    return resize_to_pixel_budget(height, width, factor, min_pixels, max_pixels)
 
 
 def smart_nframes(

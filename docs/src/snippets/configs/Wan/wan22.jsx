@@ -158,7 +158,6 @@ export const config = (() => {
       { id: "a3", label: "Ascend A3", vram: "2 NPUs / card", vendor: "npu" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {
@@ -343,7 +342,7 @@ export const config = (() => {
           ) +
           "'",
       ].join(" \\\n  "),
-    runModes: (s) => (NVIDIA_DATACENTER.includes(s.hw) ? ["docker", "python"] : ["python"]),
+    runModes: (s) => (["b200", "b300", "h200", "h100"].includes(s.hw) ? ["docker", "python"] : ["python"]),
     dockerImages: {
       b200: "lmsysorg/sglang:v1.0.1",
       b300: "lmsysorg/sglang:v1.0.1",

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import meteorjson
 import msgspec
+import numpy as np
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -44,6 +45,7 @@ from sglang.srt.observability.request_dump import (
     crash_dump_hostname,
     dumping,
     write_crash_dump,
+    write_rust_request_dump,
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.runtime_context import (
@@ -83,6 +85,7 @@ from sglang.srt.utils.flatten import (
     NestedRowColumns,
     OptionalArrayColumn,
     RaggedPairColumns,
+    is_prompt_column_name,
 )
 from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
@@ -106,6 +109,57 @@ _EXTRAS_HEADER_COLS = 12
 DRAIN_DRAINING = 1
 DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
+
+
+# Preserve the precision of selector-produced values; narrower NumPy types
+# use the next lossless wire type. All scheduler buffers are little-endian.
+_PROMPT_COLUMN_TYPES = {
+    "b": {1: ("bool", "?")},
+    "f": {2: ("f32", "<f4"), 4: ("f32", "<f4"), 8: ("f64", "<f8")},
+    "i": {1: ("i32", "<i4"), 2: ("i32", "<i4"), 4: ("i32", "<i4"), 8: ("i64", "<i8")},
+    "u": {1: ("i32", "<i4"), 2: ("i32", "<i4"), 4: ("i64", "<i8"), 8: ("u64", "<u8")},
+}
+
+
+def _pack_input_logprob_columns(columns, batch_size: int, buffers: list) -> list:
+    """Header per request: (name, dtype, scored rows, width), zero width for a scalar."""
+    if columns is None:
+        return []
+    if len(columns) != batch_size:
+        raise ValueError("input_logprob_columns must have one entry per request")
+    layouts = []
+    for request in columns:
+        fields = []
+        rows = None
+        if request and len(request) > 32:
+            raise ValueError("at most 32 prompt columns per request")
+        for name, values in (request or {}).items():
+            if not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 128:
+                raise ValueError("prompt column names must be 1 to 128 UTF-8 bytes")
+            if not is_prompt_column_name(name):
+                continue
+            array = np.asarray(values)
+            wire_type = _PROMPT_COLUMN_TYPES.get(array.dtype.kind, {}).get(
+                array.dtype.itemsize
+            )
+            if wire_type is None:
+                raise ValueError(f"unsupported prompt column dtype {array.dtype}")
+            if array.ndim not in (1, 2) or (
+                array.ndim == 2 and not 1 <= array.shape[1] <= 1024
+            ):
+                raise ValueError(
+                    "a prompt column must have shape [rows] or [rows, width] (width 1 to 1024)"
+                )
+            if rows is not None and len(array) != rows:
+                raise ValueError(
+                    "prompt columns for a request must score the same positions"
+                )
+            rows = len(array)
+            tag, dtype = wire_type
+            fields.append((name, tag, rows, 0 if array.ndim == 1 else array.shape[1]))
+            buffers.append(array.astype(dtype, copy=False).tobytes())
+        layouts.append(fields)
+    return layouts if any(layouts) else []
 
 
 class AdmissionAbortError(Exception):
@@ -491,6 +545,12 @@ class RustServer:
                 "endpoint": address.to_url(),
                 "peer_token": secrets.token_urlsafe(32),
             }
+            ssl_port = get_serving().ssl_port
+            if ssl_port is not None:
+                # The listener's --ssl-port twin, at the same offset.
+                config["tls_endpoint"] = NetworkAddress(
+                    host, ssl_port + cls._port_offset()
+                ).to_url("https")
             if bind_host == "0.0.0.0" and address.is_ipv6:
                 config["address_error"] = (
                     f"DP rank {config['dp_rank']} listens on IPv4 at {bind_host} "
@@ -659,6 +719,7 @@ class RustServer:
         )
 
         instance._watch_fatal_failure()
+        instance._write_request_dumps()
         # The base server handle: a package's extension handle may wrap it, and
         # only the base server owns the custom-warmup readiness gate.
         instance.warmup_thread = start_rust_server_warmups(
@@ -710,6 +771,38 @@ class RustServer:
         thread = threading.Thread(
             target=watch, name="rust-server-failure-watch", daemon=True
         )
+        thread.start()
+        return thread
+
+    def _write_request_dumps(self) -> threading.Thread:
+        """Write the request dumps ``/configure_logging`` turns on
+        (``dump_requests_folder``), each as it falls due, until the server shuts
+        down. The thread stays out of the scheduler loop's way: it waits and
+        writes without the GIL, on the server's cores."""
+
+        def write() -> None:
+            if self.server_cores is not None:
+                try:
+                    os.sched_setaffinity(0, self.server_cores)
+                except OSError as e:
+                    logger.warning(
+                        "rust server: cannot confine the request dump thread to "
+                        "server cores: %s",
+                        e,
+                    )
+            while (dump := self.server.wait_request_dump()) is not None:
+                num_requests = dump.num_requests
+                try:
+                    filename = write_rust_request_dump(
+                        dump, self.server_args, self._resolved_config()
+                    )
+                    logger.info(f"Dumped {num_requests} requests to {filename}")
+                except Exception:
+                    logger.exception(
+                        f"rust server: failed to dump {num_requests} requests"
+                    )
+
+        thread = threading.Thread(target=write, name="request-dump", daemon=True)
         thread.start()
         return thread
 
@@ -893,19 +986,12 @@ class RustServer:
         unfinished = [rebuilt.record(r, finished=False) for r in snapshot["unfinished"]]
         if not finished and not unfinished:
             return
-        try:
-            resolved_config = get_context().resolved_server_args_dict(
-                self.server_args.resolved_dict()
-            )
-        except Exception as e:
-            logger.error(f"Failed to snapshot the resolved config for the dump: {e!r}")
-            resolved_config = None
         filename = write_crash_dump(
             folder,
             crash_dump_hostname(),
             finished + unfinished,
             server_args=self.server_args,
-            resolved_config=resolved_config,
+            resolved_config=self._resolved_config(),
             watermark_config=self.server_args.watermark_config,
             # Every process that hosts a listener dumps its own requests.
             filename_suffix=f"_{os.getpid()}",
@@ -914,6 +1000,17 @@ class RustServer:
             f"Dumped {len(finished)} finished and {len(unfinished)} unfinished "
             f"requests before crash to {filename}"
         )
+
+    def _resolved_config(self) -> Optional[Dict[str, Any]]:
+        """The config in effect for a dump, or None when it cannot be
+        serialized: a dump is worth having even without it."""
+        try:
+            return get_context().resolved_server_args_dict(
+                self.server_args.resolved_dict()
+            )
+        except Exception as e:
+            logger.error(f"Failed to snapshot the resolved config for the dump: {e!r}")
+            return None
 
     def mm_transport_stats(self) -> Dict[str, int]:
         """Snapshot of the zero-copy accounting at the multimodal hand-off
@@ -1437,6 +1534,9 @@ class RustServer:
             stats,
             weights_lens,
             payload.spec_verify_ct or [],
+            _pack_input_logprob_columns(
+                payload.input_logprob_columns, len(rids), data_cols
+            ),
         ]
         while trailing and not trailing[-1]:
             trailing.pop()

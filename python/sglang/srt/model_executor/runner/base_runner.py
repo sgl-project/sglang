@@ -69,6 +69,7 @@ from sglang.srt.speculative.spec_info import create_dummy_verify_input
 from sglang.srt.utils import empty_context, log_info_on_rank0
 
 if TYPE_CHECKING:
+    from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,8 @@ def _allocate_decode_buffers(
 
 
 class BaseRunner(ABC):
+    capture_usage: Optional[GraphCaptureUsage] = None
+
     def __init__(self, model_runner: ModelRunner) -> None:
         self.model_runner = model_runner
         self.device = model_runner.device

@@ -17,6 +17,7 @@ import zmq
 import zmq.asyncio
 
 import sglang.multimodal_gen.runtime.disaggregation.deployment.launch as deployment_launch
+import sglang.multimodal_gen.runtime.disaggregation.deployment.worker as deployment_worker
 import sglang.multimodal_gen.runtime.entrypoints.launch_server as launch_module
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.wan import WanT2V_1_3B_SamplingParams
@@ -42,6 +43,7 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import rp
 from sglang.multimodal_gen.runtime.disaggregation.deployment.worker import (
     DeploymentWorker,
     run_partition,
+    run_stage_worker,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     SlotHandle,
@@ -301,13 +303,23 @@ def test_invalid_stage_indices_rejected(selectors):
         )
 
 
-def test_worker_retains_reusable_model_outputs(monkeypatch):
-    for method in ("set_device", "reset_peak_memory_stats"):
-        monkeypatch.setattr(torch.cuda, method, lambda *args: None)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 1024**2)
-    monkeypatch.setattr(
-        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None)
-    )
+def test_request_context_remaps_the_sender_device_to_the_receiver():
+    # torch.device needs no card, so the remap is checked for every device type.
+    for sender, receiver in (("cuda", "cuda:1"), ("xpu", "xpu:1")):
+        req = Req(prompt="original")
+        req.extra["devices"] = (torch.device(sender, 0), torch.device("cpu"))
+        context = capture_request(req)
+        tensors, scalar = pack_fields({REQUEST_CONTEXT: context})
+        received = unpack_fields(tensors, scalar)[REQUEST_CONTEXT]
+        restored = Req(prompt="receiver")
+        restore_request(restored, received, receiver)
+        assert restored.extra["devices"] == (
+            torch.device(receiver),
+            torch.device("cpu"),
+        )
+
+
+def test_worker_retains_reusable_model_outputs():
     buffer = torch.zeros(2)
 
     def forward(req):
@@ -317,6 +329,12 @@ def test_worker_retains_reusable_model_outputs(monkeypatch):
 
     worker = object.__new__(DeploymentWorker)
     worker.device = "cpu"
+    worker.device_module = SimpleNamespace(
+        set_device=lambda *args: None,
+        reset_peak_memory_stats=lambda: None,
+        max_memory_reserved=lambda: 1024**2,
+        Event=lambda: SimpleNamespace(record=lambda: None),
+    )
     worker.role = SimpleNamespace(outputs=("latents",))
     worker.scheduler = SimpleNamespace(
         server_args=None,
@@ -565,9 +583,10 @@ def test_coordinator_parallel_join_and_cleanup():
     asyncio.run(run())
 
 
-def test_empty_partition_error_is_not_success(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 0)
+def test_empty_partition_error_is_not_success():
+    device_module = SimpleNamespace(
+        reset_peak_memory_stats=lambda: None, max_memory_reserved=lambda: 0
+    )
 
     def fail(*args):
         raise RuntimeError("")
@@ -577,7 +596,33 @@ def test_empty_partition_error_is_not_success(monkeypatch):
         server_args=None,
         _is_multi_rank=lambda: False,
     )
-    assert run_partition(scheduler, SimpleNamespace(extra={})) == "RuntimeError"
+    assert (
+        run_partition(scheduler, SimpleNamespace(extra={}), device_module)
+        == "RuntimeError"
+    )
+
+
+def test_non_root_stage_rank_runs_partition_on_its_device(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        deployment_worker.current_platform, "get_device", lambda local_rank: "cpu"
+    )
+    monkeypatch.setattr(
+        deployment_worker, "broadcast_request", lambda scheduler, req: "req"
+    )
+    monkeypatch.setattr(
+        deployment_worker,
+        "run_partition",
+        lambda scheduler, req, device_module: calls.append((req, device_module)),
+    )
+    pending = iter([object(), None])
+    scheduler = SimpleNamespace(
+        gpu_id=1,
+        worker=SimpleNamespace(local_rank=1),
+        _broadcast_to_all_ranks=lambda _: next(pending),
+    )
+    run_stage_worker(scheduler)
+    assert calls == [("req", torch.cpu)]
 
 
 @pytest.mark.parametrize("error", ["invalid encoder input", ""])

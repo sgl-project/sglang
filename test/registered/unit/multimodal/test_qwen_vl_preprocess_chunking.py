@@ -481,5 +481,109 @@ class TestImagePromptTokenization(CustomTestCase):
         self.assertEqual(composed_prompts, [[7, 8, 9]])
 
 
+class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
+    def test_mixed_hit_and_miss_uses_cpu_for_hit_and_cuda_ipc_for_miss(self):
+        """With cuda_ipc and the preprocess cache on, a cached hit stays on CPU
+        (via cache_value) while a fresh GPU miss is wrapped into a deferred
+        CUDA IPC proxy."""
+        from sglang.srt.multimodal.processors.qwen_vl import (
+            QwenVLImagePreprocessArtifact,
+        )
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+            CudaIpcTensorTransportProxy,
+        )
+        from sglang.srt.multimodal.transport.feature_transport import (
+            MultimodalFeatureTransport,
+        )
+
+        class _FakeCudaFeature(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        class _FakeProxy(CudaIpcTensorTransportProxy):
+            def __init__(self, source):
+                self.source = source
+
+        processor = TestImagePromptTokenization._make(lambda text: [1, 2])
+        processor.model_type = "qwen3_vl"
+        processor.vision_start_token_id = 10
+        processor.vision_end_token_id = 11
+        processor.mm_tokens = SimpleNamespace(
+            image_token_id=99, video_token_id=98, audio_token_id=97
+        )
+        processor._build_image_prompt_template = lambda prompt_ids, grid_key: (
+            [99, 99, 99, 99],
+            [(0, 1), (2, 3)],
+            None,
+            None,
+        )
+        transport = MultimodalFeatureTransport(
+            "cuda_ipc", base_gpu_id=0, skip_mm_pool=True
+        )
+        wrapped_sources = []
+
+        def fake_wrap(tensor, *, use_pool_handle_cache):
+            wrapped_sources.append(tensor)
+            return _FakeProxy(tensor)
+
+        transport.cudaipc_mmfeature_pool = SimpleNamespace(wrap_tensor=fake_wrap)
+        processor._feature_transport = transport
+
+        hit_cpu_feature = torch.ones((4, 8), dtype=torch.bfloat16)
+        hit_artifact = QwenVLImagePreprocessArtifact(
+            content_digest="sha256:" + "1" * 64,
+            artifact_key="k-hit",
+            feature_hash=101,
+            feature=hit_cpu_feature,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+        ).cache_value()
+        miss_gpu_feature = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(
+            _FakeCudaFeature
+        )
+        miss_artifact = QwenVLImagePreprocessArtifact(
+            content_digest="sha256:" + "2" * 64,
+            artifact_key="k-miss",
+            feature_hash=202,
+            feature=miss_gpu_feature,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+            cache_feature=torch.zeros((4, 8), dtype=torch.bfloat16),
+        )
+        try:
+            with (
+                patch(
+                    "sglang.srt.multimodal.processors.qwen_vl.get_mm",
+                    return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+                ),
+                patch(
+                    "sglang.srt.multimodal.processors.qwen_vl.get_parallel",
+                    return_value=SimpleNamespace(tp_size=1),
+                ),
+            ):
+                output = processor.compose_image_artifacts(
+                    [99, 99], [hit_artifact, miss_artifact]
+                )
+
+            self.assertEqual(len(wrapped_sources), 1)
+            self.assertIs(wrapped_sources[0], miss_gpu_feature)
+            # Hit remains a plain CPU tensor; fresh miss becomes a deferred IPC proxy.
+            self.assertIs(output.mm_items[0].feature, hit_cpu_feature)
+            self.assertIsInstance(output.mm_items[1].feature, _FakeProxy)
+            self.assertTrue(
+                output.mm_items[1].model_specific_data[
+                    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
+                ]
+            )
+            self.assertTrue(
+                output.mm_items[1].can_defer_cuda_ipc_feature_reconstruction()
+            )
+            self.assertFalse(
+                output.mm_items[0].can_defer_cuda_ipc_feature_reconstruction()
+            )
+        finally:
+            processor.io_executor.shutdown(wait=True)
+
+
 if __name__ == "__main__":
     unittest.main()

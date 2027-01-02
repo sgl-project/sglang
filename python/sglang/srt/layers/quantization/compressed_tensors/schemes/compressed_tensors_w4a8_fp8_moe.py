@@ -2,7 +2,7 @@
 
 Loads INT4 weights from compressed-tensors pack-quantized format,
 converts to CUTLASS W4A8 layout, and runs CUTLASS grouped GEMM
-with dynamic 8-bit (FP8 or INT8) activation quantization.
+with dynamic FP8 activation quantization.
 """
 
 from __future__ import annotations
@@ -13,12 +13,18 @@ from typing import TYPE_CHECKING
 import torch
 from compressed_tensors import CompressionFormat
 
-from sglang.srt.layers.moe import MoeRunnerConfig
+from sglang.srt.layers.moe import (
+    MoeRunner,
+    MoeRunnerBackend,
+    MoeRunnerConfig,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.layers.quantization.w4afp8 import interleave_scales
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -74,14 +80,20 @@ def _unpack_repack_int32_to_cutlass_int8(
 
 
 class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
-    """W4AFP8 MoE: INT4 weights (pack-quantized) + dynamic per-token 8-bit activations,
-    using CUTLASS W4A8 grouped GEMM kernel."""
+    """W4AFP8 MoE: INT4 weights (pack-quantized) + dynamic per-token 8-bit activations.
+
+    Uses CUTLASS W4A8 grouped GEMM on Hopper (SM90), and falls back to the
+    Triton W4A16 MoE runner on non-SM90 devices (e.g. Blackwell SM100/SM103
+    where Hopper WGMMA is unavailable) or when ``--moe-runner-backend triton``
+    is requested.
+    """
 
     def __init__(
         self,
         quant_config: CompressedTensorsConfig,
         weight_quant,
         input_quant,
+        scheme_format: str | None = None,
     ):
         self.quant_config = quant_config
         self.num_bits = weight_quant.num_bits
@@ -94,12 +106,25 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
         self.weight_quant = weight_quant
         self.input_quant = input_quant
 
-        assert weight_quant.symmetric, "Only symmetric quantization is supported"
-        assert (
-            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
-        ), (
-            f"W4AFP8MoE requires pack-quantized format, got {self.quant_config.quant_format}"
+        if not weight_quant.symmetric:
+            raise ValueError("W4AFP8MoE only supports symmetric weight quantization")
+        if weight_quant.actorder in ("group", "dynamic"):
+            raise ValueError("W4AFP8MoE does not support weight_g_idx")
+
+        effective_format = scheme_format or self.quant_config.quant_format
+        allowed_formats = (
+            (CompressionFormat.pack_quantized.value,)
+            if scheme_format is not None
+            else (CompressionFormat.pack_quantized.value, "mixed-precision")
         )
+        if effective_format not in allowed_formats:
+            raise ValueError(
+                f"W4AFP8MoE requires pack-quantized format, got {effective_format!r}"
+            )
+
+    @staticmethod
+    def _use_cutlass_w4a8() -> bool:
+        return get_platform().is_sm90 and not get_moe_runner_backend().is_triton()
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -116,6 +141,21 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
     ):
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+        if (
+            hidden_size % self.group_size != 0
+            or intermediate_size_per_partition % self.group_size != 0
+        ):
+            raise ValueError(
+                f"W4AFP8MoE requires hidden_size ({hidden_size}) and "
+                f"intermediate_size_per_partition ({intermediate_size_per_partition}) "
+                f"to be divisible by group_size ({self.group_size}). "
+                f"For TP8 when moe_intermediate_size / tp_size is unaligned, "
+                f"set --ep-size 2 (or higher aligned EP) so intermediate_size_per_partition "
+                f"is a multiple of {self.group_size}."
+            )
+
+        layer.params_dtype = params_dtype
 
         # Weights in checkpoint (non-transposed) layout: [E, N, K // pack_factor]
         # This matches the pack-quantized checkpoint format directly.
@@ -205,6 +245,23 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
         if getattr(layer, "is_w4afp8_converted", False):
             return
 
+        if not self._use_cutlass_w4a8():
+            scale_dtype = getattr(layer, "params_dtype", torch.bfloat16)
+            w13 = layer.w13_weight_packed.data.contiguous().view(torch.uint8)
+            w2 = layer.w2_weight_packed.data.contiguous().view(torch.uint8)
+            layer.w13_weight_packed = torch.nn.Parameter(w13, requires_grad=False)
+            layer.w2_weight_packed = torch.nn.Parameter(w2, requires_grad=False)
+            layer.w13_weight_scale = torch.nn.Parameter(
+                layer.w13_weight_scale.data.to(scale_dtype).contiguous(),
+                requires_grad=False,
+            )
+            layer.w2_weight_scale = torch.nn.Parameter(
+                layer.w2_weight_scale.data.to(scale_dtype).contiguous(),
+                requires_grad=False,
+            )
+            layer.is_w4afp8_converted = True
+            return
+
         dtype = torch.bfloat16
 
         # TODO: currently only support per tensor quant.
@@ -237,6 +294,24 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if not self._use_cutlass_w4a8():
+            logger.info_once(
+                "Serving compressed-tensors W4AFP8 MoE via Triton W4A16 MoE "
+                "(CUTLASS W4A8 grouped GEMM is SM90 Hopper-only)."
+            )
+            self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
+
+    def get_triton_quant_info(self, layer: torch.nn.Module):
+        from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+
+        return TritonMoeQuantInfo(
+            w13_weight=layer.w13_weight_packed,
+            w2_weight=layer.w2_weight_packed,
+            use_int4_w4a16=True,
+            w13_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            block_shape=[0, self.group_size],
+        )
 
     def _init_cutlass_buffers(
         self,
@@ -289,12 +364,17 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if self.runner is not None:
+            return self.runner.run(dispatch_output, self.get_triton_quant_info(layer))
+
         from sglang.srt.layers.moe.cutlass_w4a8_moe import cutlass_w4a8_moe
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
-        assert self.moe_runner_config.activation == "silu", (
-            "Only SiLU activation is supported."
-        )
+        if self.moe_runner_config.activation != "silu":
+            raise ValueError(
+                "CUTLASS W4AFP8 MoE only supports SiLU activation, got "
+                f"{self.moe_runner_config.activation!r}."
+            )
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
@@ -323,5 +403,6 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
             layer.a13_scale,
             layer.a2_scale,
             routed_scaling_factor=self.moe_runner_config.routed_scaling_factor or 1.0,
+            swiglu_limit=self.moe_runner_config.swiglu_limit,
         )
         return StandardCombineInput(hidden_states=output)

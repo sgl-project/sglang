@@ -170,13 +170,61 @@ fn every_abort_source_deregisters_and_stops_the_scheduler() {
     }
 }
 
+#[test]
+fn disconnect_aborts_queued_generation() {
+    for cap in [2, 1] {
+        let (mut intake, detok_rx, _, _, _) = make_intake();
+        let (tx, scheduler) = to_scheduler(cap);
+        intake.to_scheduler_tx = tx;
+        intake.drive(generate_req(42, SamplingParams::default()));
+        intake.on_abort(AbortSource::Guard("42".into()));
+
+        assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+        assert!(matches!(
+            detok_rx.try_recv(),
+            Ok(DetokMsg::Deregister { .. })
+        ));
+        let mut tags = Vec::new();
+        for msg in scheduler.drain(3) {
+            let header = rmpv::decode::read_value(&mut &msg.header[..]).expect("scheduler header");
+            assert_eq!(header[1].as_str(), Some("42"));
+            tags.push(header[0].as_str().expect("request tag").to_owned());
+        }
+        assert_eq!(tags, ["TokenizedGenerateReqInput", "AbortReq"], "cap {cap}");
+    }
+}
+
+#[test]
+fn disconnect_after_ring_refusal_leaves_the_next_request_alone() {
+    let (mut intake, _detok_rx, _, _, _) = make_intake();
+    let (tx, scheduler) = to_scheduler(1);
+    intake.to_scheduler_tx = tx;
+    let generate = |id| generate_req(id, SamplingParams::default());
+    intake.drive(generate(1));
+    assert_eq!(
+        queue_refusal(&mut intake, generate(2)),
+        Some(QueueStage::Scheduler)
+    );
+    assert_eq!(scheduler.drain(1).len(), 1);
+
+    intake.on_abort(AbortSource::Guard("2".into()));
+    assert_eq!(queue_refusal(&mut intake, generate(3)), None);
+    let received = scheduler.drain(3);
+    assert_eq!(received.len(), 2);
+    let abort = rmpv::decode::read_value(&mut &received[0].header[..]).expect("abort header");
+    assert_eq!(abort[0].as_str(), Some("AbortReq"));
+    assert_eq!(abort[1].as_str(), Some("2"));
+    let request = rmpv::decode::read_value(&mut &received[1].header[..]).expect("request header");
+    assert_eq!(request[0].as_str(), Some("TokenizedGenerateReqInput"));
+    assert_eq!(request[1].as_str(), Some("3"));
+}
+
 /// An `/abort_request` for a request the scheduler has keeps its detok entry,
 /// so the scheduler's terminal output still reaches the client, and queues
-/// behind the request on the request ring. On a full ring it falls back to
-/// the reserved lane and drops the entry, like any other abort.
+/// behind the request even when the ring is full.
 #[test]
 fn request_abort_keeps_the_sink_and_queues_behind_the_request() {
-    for (cap, keeps_sink) in [(2, true), (1, false)] {
+    for cap in [2, 1] {
         let (detok_tx, detok_rx) = flume::unbounded::<DetokMsg>();
         let (to_scheduler_tx, consumer) = to_scheduler(cap);
         let request_ring = to_scheduler_tx.clone();
@@ -205,12 +253,48 @@ fn request_abort_keeps_the_sink_and_queues_behind_the_request() {
 
         let headers: Vec<_> = consumer.drain(8).into_iter().map(|m| m.header).collect();
         assert_eq!(headers.len(), 2, "cap {cap}");
+        assert_eq!(headers[0], b"request"[..], "cap {cap}");
+        assert!(detok_rx.try_recv().is_err(), "cap {cap}");
+    }
+}
+
+#[test]
+fn api_abort_stays_ordered_when_a_disconnect_fills_the_ring() {
+    for max in [1, 3] {
+        let (mut intake, detok_rx, _, _, _) = make_intake();
+        let (tx, scheduler) = to_scheduler(2);
+        intake.to_scheduler_tx = tx;
+        intake.drive(generate_req(2, SamplingParams::default()));
+        assert_eq!(scheduler.drain(1).len(), 1);
+        intake.drive(generate_req(1, SamplingParams::default()));
+        intake.on_abort(AbortSource::Guard("2".into()));
+        intake.on_abort(AbortSource::Request("1".into()));
+
+        let headers: Vec<_> = (0..3)
+            .flat_map(|_| scheduler.drain(max))
+            .map(|msg| rmpv::decode::read_value(&mut &msg.header[..]).expect("scheduler header"))
+            .collect();
+        let order: Vec<_> = headers
+            .iter()
+            .map(|h| (h[0].as_str().expect("tag"), h[1].as_str().expect("rid")))
+            .collect();
         assert_eq!(
-            headers[usize::from(!keeps_sink)],
-            b"request"[..],
-            "cap {cap}: the abort queues behind the request only on the request ring"
+            order,
+            [
+                ("TokenizedGenerateReqInput", "1"),
+                ("AbortReq", "2"),
+                ("AbortReq", "1")
+            ],
+            "drain({max})"
         );
-        assert_eq!(detok_rx.try_recv().is_err(), keeps_sink, "cap {cap}");
+        let deregistered: Vec<_> = detok_rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                DetokMsg::Deregister { rid } => Some(rid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deregistered, [Rid::from("2")], "drain({max})");
     }
 }
 

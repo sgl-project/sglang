@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.distributed.group_coordinator import GroupCoo
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     use_tensor_parallel_group,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum

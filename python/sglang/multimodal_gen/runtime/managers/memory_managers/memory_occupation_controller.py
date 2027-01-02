@@ -7,7 +7,7 @@ import torch
 from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
     clear_flashinfer_cute_dsl_cache,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (

@@ -102,7 +102,7 @@ For image tags, see [Docker image versions](/docs/hardware-platforms/ascend-npus
 #   MODEL_DIR: model weights directory on the host
 # ============================================================
 
-IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060"
+IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091"
 NAME=sglang-glm53-flash-a3
 MODEL_DIR=/path/to/GLM-5.3-Flash-w8a8
 
@@ -136,7 +136,7 @@ docker exec -it "$NAME" bash
 #   MODEL_DIR: model weights directory on the host
 # ============================================================
 
-IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060"
+IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091"
 NAME=sglang-glm53-flash-950
 MODEL_DIR=/path/to/GLM-5.3-Flash-w8a8-mxfp8
 
@@ -197,7 +197,7 @@ export TORCHINDUCTOR_NPU_BACKEND=ascendc
 export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
 export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --quantization modelslim \
     --attention-backend ascend \
@@ -248,7 +248,7 @@ export TORCHINDUCTOR_NPU_BACKEND=ascendc
 export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
 export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --quantization modelslim \
     --attention-backend ascend \
@@ -341,7 +341,7 @@ if [[ "$LOCAL_IPS" == *" $PREFILL_IP "* ]]; then
     export TASK_QUEUE_ENABLE=2
     export HCCL_IF_BASE_PORT=61000
 
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path "$MODEL_PATH" \
         --quantization modelslim \
         --device npu \
@@ -376,7 +376,7 @@ elif [[ "$LOCAL_IPS" == *" $DECODE_IP "* ]]; then
     export TASK_QUEUE_ENABLE=0
     export HCCL_IF_BASE_PORT=61010
 
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path "$MODEL_PATH" \
         --quantization modelslim \
         --device npu \
@@ -439,7 +439,7 @@ LOCAL_IPS=" $(hostname -I) "
 
 if [[ "$LOCAL_IPS" == *" $PREFILL_IP "* ]]; then
     export SGLANG_HOST_IP="$PREFILL_IP"
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path "$MODEL_PATH" \
         --quantization modelslim --load-format auto \
         --device npu --attention-backend ascend --trust-remote-code \
@@ -458,7 +458,7 @@ if [[ "$LOCAL_IPS" == *" $PREFILL_IP "* ]]; then
         --host "$PREFILL_IP" --port 8810
 elif [[ "$LOCAL_IPS" == *" $DECODE_IP "* ]]; then
     export SGLANG_HOST_IP="$DECODE_IP"
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path "$MODEL_PATH" \
         --quantization modelslim --load-format auto \
         --device npu --attention-backend ascend --trust-remote-code \
@@ -596,7 +596,7 @@ When serving multimodal input, the benchmark uses the multimodal image dataset:
 
 MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8
 
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name image \
     --backend sglang-oai-chat \
     --model "${MODEL_PATH}" \

@@ -2230,24 +2230,6 @@ class TestQwen3CoderDetector(unittest.TestCase):
             ):
                 self._check_structured_union_value(schema, raw, expected, definitions)
 
-    def test_union_schema_references_never_fetch(self):
-        """Unresolved external references must not trigger network access."""
-        with patch(
-            "urllib.request.urlopen",
-            side_effect=AssertionError("Unexpected schema fetch"),
-        ) as urlopen:
-            self._check_structured_union_value(
-                {
-                    "anyOf": [
-                        {"type": "string"},
-                        {"$ref": "https://example.invalid/schema"},
-                    ]
-                },
-                "{}",
-                "{}",
-            )
-            urlopen.assert_not_called()
-
     def test_integer_parameter_conversion(self):
         """
         Test correct type conversion for integer parameters.

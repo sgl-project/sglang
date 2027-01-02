@@ -8,6 +8,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.utils.device import (
+    is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -15,6 +16,7 @@ from sglang.srt.utils.device import (
 )
 
 _is_npu = is_npu()
+_align_logits = is_cuda() or is_hip()
 
 try:
     import flashinfer.comm  # noqa: F401
@@ -42,6 +44,11 @@ def _qsa_decode_padded_heads(query_heads: int, *, grouped: bool = False) -> int:
     )
 
 
+def qsa_logits_width(width: int) -> int:
+    """Ragged top-k v2 loads four fp32 scores at a time. Pad the storage only."""
+    return (width + 3) // 4 * 4 if _align_logits else width
+
+
 def _validate_q(q: torch.Tensor) -> None:
     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
         raise ValueError(f"QSA requires q [tokens, heads, head_dim], got {q.shape}")
@@ -65,13 +72,18 @@ def torch_qsa_mqa_prefill(
     _validate_k(k)
     if q.shape[-1] != k.shape[-1]:
         raise ValueError("QSA query and key head dimensions must match")
+    keys = k.shape[0]
+    width = qsa_logits_width(keys)
+    # Pad the small key operand in the torch fallback, never the full logits.
+    if width != keys:
+        k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, width - keys))
     scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
     logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
     valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
         columns < row_ends.to(q.device).reshape(-1, 1)
     )
-    return logits.masked_fill(~valid, -float("inf"))
+    return logits.masked_fill_(~valid, -float("inf"))[:, :keys]
 
 
 def _validate_decode_inputs(
@@ -118,12 +130,15 @@ def torch_qsa_mqa_decode(
         positions >= context_lens.to(q.device).reshape(-1, 1), -float("inf")
     )
     logits = torch.full(
-        (batch, max_model_len), -float("inf"), dtype=torch.float32, device=q.device
+        (batch, qsa_logits_width(max_model_len)),
+        -float("inf"),
+        dtype=torch.float32,
+        device=q.device,
     )
     copy_len = min(total, max_model_len)
     if copy_len:
         logits[:, :copy_len] = scores[:, :copy_len]
-    return logits
+    return logits[:, :max_model_len]
 
 
 # TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
@@ -172,12 +187,13 @@ if HAS_TILELANG:
     ):
         rows = T.dynamic("rows")
         keys = T.dynamic("keys")
+        width = T.dynamic("width")
 
         @T.prim_func
         def kernel(
             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
-            Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
+            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
             Starts: T.Tensor([rows], T.int32),  # type: ignore
             Ends: T.Tensor([rows], T.int32),  # type: ignore
         ):
@@ -554,18 +570,18 @@ def tilelang_qsa_mqa_prefill(
     _validate_q(q)
     _validate_k(k)
     rows, keys = q.shape[0], k.shape[0]
+    width = qsa_logits_width(keys)
     if not rows or not keys:
-        logits = torch.zeros((rows, keys), dtype=torch.float32, device=q.device)
-        return logits.masked_fill_(
-            torch.ones_like(logits, dtype=torch.bool), -float("inf")
-        )
+        return torch.empty((rows, width), dtype=torch.float32, device=q.device)[
+            :, :keys
+        ]
     heads, head_dim = q.shape[1:]
     block_q = max(1, 128 // heads)
     padding = (-rows) % block_q
     padded_rows = rows + padding
     # A torch.cat of the padding rows would copy the whole [rows, keys] fp32 matrix,
     # doubling the dominant prefill buffer; allocate pre-padded instead.
-    logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
+    logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
     scoring_dtype = _scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
@@ -588,12 +604,11 @@ def tilelang_qsa_mqa_prefill(
         starts,
         ends,
     )
-    # A leading-dimension slice that retains every column is already
-    # contiguous, so do not copy this large matrix again when removing padding.
+    # Keep the physical width for the contiguous TileLang mask kernel.
     logits = logits[:rows]
     logits.div_(score_scale or math.sqrt(head_dim))
     _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
-    return logits
+    return logits[:, :keys]
 
 
 # Key-split levels for the relative prefill kernel; few levels bound the
@@ -624,11 +639,11 @@ def torch_qsa_mqa_prefill_relative(
     and -inf elsewhere."""
     full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     columns = row_starts.to(q.device).long().reshape(-1, 1) + torch.arange(
-        width, device=q.device
+        qsa_logits_width(width), device=q.device
     )
     valid = columns < row_ends.to(q.device).long().reshape(-1, 1)
     gathered = full.gather(1, columns.clamp(max=max(k.shape[0] - 1, 0)))
-    return gathered.masked_fill(~valid, -float("inf"))
+    return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
 
 
 def tilelang_qsa_mqa_prefill_relative(
@@ -654,16 +669,19 @@ def tilelang_qsa_mqa_prefill_relative(
     _validate_k(k)
     rows, keys = q.shape[0], k.shape[0]
     width = max(int(width), 1)
+    padded_width = qsa_logits_width(width)
     if not rows or not keys:
         return torch.full(
-            (rows, width), -float("inf"), dtype=torch.float32, device=q.device
-        )
+            (rows, padded_width), -float("inf"), dtype=torch.float32, device=q.device
+        )[:, :width]
     heads, head_dim = q.shape[1:]
     block_q = max(1, 128 // heads)
     block_n = 64
     padding = (-rows) % block_q
     padded_rows = rows + padding
-    logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
+    logits = torch.empty(
+        (padded_rows, padded_width), dtype=torch.float32, device=q.device
+    )
     scoring_dtype = _scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
@@ -692,7 +710,7 @@ def tilelang_qsa_mqa_prefill_relative(
     )
     logits = logits[:rows]
     logits.div_(score_scale or math.sqrt(head_dim))
-    return logits
+    return logits[:, :width]
 
 
 # CTAs per decode row: few enough levels to bound the TileLang specializations, and
@@ -741,17 +759,13 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
-    if min_scored_len > 0:
-        logits = torch.empty(
-            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
-        )
-    else:
-        logits = torch.full(
-            (q.shape[0], max_model_len),
-            -float("inf"),
-            dtype=torch.float32,
-            device=q.device,
-        )
+    logits = torch.empty(
+        (q.shape[0], qsa_logits_width(max_model_len)),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    if min_scored_len <= 0:
+        logits.fill_(-float("inf"))
     # MI355X: four wavefronts per CTA (about 1.5x) and consecutive groups per CTA over
     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
     # groups per CTA up to 48 rows, four above: measured fastest at each row count
@@ -768,7 +782,7 @@ def tilelang_qsa_mqa_decode(
         or not max_model_len
         or (gfx95_launch and not page_table.shape[1])
     ):
-        return logits
+        return logits[:, :max_model_len]
     query_heads, head_dim = q.shape[1:]
     use_grouped = (
         rows_per_request == 4
@@ -835,7 +849,7 @@ def tilelang_qsa_mqa_decode(
         logits,
         float(score_scale or math.sqrt(head_dim)),
     )
-    return logits
+    return logits[:, :max_model_len]
 
 
 def qsa_mqa_prefill(

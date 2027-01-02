@@ -19,7 +19,8 @@ from sglang.srt.disaggregation.common.messages import (
     WireRegister,
     WireTransfer,
 )
-from sglang.srt.disaggregation.common.staging_handler import StagingRegisterInfo
+from sglang.srt.disaggregation.common.peer import PeerLayout
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -67,42 +68,48 @@ def decode_export(buf: bytes) -> MooncakeExport:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    registration: KVArgsRegisterInfo,
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
-    has_staging = info.staging_total_size > 0
-    bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
-    for ptrs in info.dst_state_data_ptrs:
-        bases.extend(ptrs)
-    if has_staging:
-        bases.append(info.staging_base_ptr)
-    export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
+    layout = registration.layout
+    if layout.staging_total_size < 0:
+        raise ValueError(
+            f"REGISTER has a negative staging size: {layout.staging_total_size}"
+        )
+    if len(registration.desc.bases) != len(registration.export_keys):
+        raise ValueError(
+            f"REGISTER exports {len(registration.desc.bases)} buffers, "
+            f"its keys say {len(registration.export_keys)}"
+        )
     register = WireRegister(
-        host=info.endpoint,
-        port=info.dst_port,
+        host=registration.endpoint,
+        port=registration.dst_port,
         export=0,
-        tp_rank=info.dst_tp_rank,
-        attn_tp_size=info.dst_attn_tp_size,
-        kv_item_len=info.dst_kv_item_len,
-        num_kv_buffers=len(info.dst_kv_ptrs),
-        num_aux_buffers=len(info.dst_aux_ptrs),
-        num_state_buffers=[len(ptrs) for ptrs in info.dst_state_data_ptrs],
-        kv_item_lens=list(info.dst_kv_item_lens),
+        tp_rank=layout.tp_rank,
+        attn_tp_size=layout.attn_tp_size,
+        kv_item_len=layout.kv_item_len,
+        num_kv_buffers=len(registration.keys.kv),
+        num_aux_buffers=len(registration.keys.aux),
+        num_state_buffers=[len(keys) for keys in registration.keys.state],
+        kv_item_lens=list(layout.kv_item_lens),
         aux_item_lens=(
-            None if info.dst_aux_item_lens is None else list(info.dst_aux_item_lens)
+            None if layout.aux_item_lens is None else list(layout.aux_item_lens)
         ),
-        state_item_lens=[list(lens) for lens in info.dst_state_item_lens],
-        state_dim_per_tensor=[list(dims) for dims in info.dst_state_dim_per_tensor],
-        kv_layer_ids=list(info.dst_kv_layer_ids),
-        state_layer_ids=[list(ids) for ids in info.dst_state_layer_ids],
-        dcp_size=info.dst_dcp_size,
-        dcp_rank=info.dst_dcp_rank,
-        draft_rows_dcp_collapsed=info.dst_draft_rows_dcp_collapsed,
-        num_draft_entries=info.num_draft_entries,
-        needs_full_draft_kv=info.dst_needs_full_draft_kv,
-        staging_total_size=info.staging_total_size,
-        staging_slot_layer_ids=(
-            list(info.staging.slot_layer_ids) if info.staging is not None else []
-        ),
+        state_item_lens=[list(lens) for lens in layout.state_item_lens],
+        state_dim_per_tensor=[list(dims) for dims in layout.state_dim_per_tensor],
+        kv_layer_ids=list(layout.kv_layer_ids),
+        state_layer_ids=[list(ids) for ids in layout.state_layer_ids],
+        dcp_size=layout.dcp_size,
+        dcp_rank=layout.dcp_rank,
+        draft_rows_dcp_collapsed=layout.draft_rows_dcp_collapsed,
+        num_draft_entries=layout.num_draft_entries,
+        needs_full_draft_kv=layout.needs_full_draft_kv,
+        staging_total_size=layout.staging_total_size,
+        staging_slot_layer_ids=layout.staging_slot_layer_ids,
+    )
+    export = MooncakeExport(
+        session_id=registration.desc.session_id, bases=registration.desc.bases
     )
     return register, [encode_export(export)]
 
@@ -113,39 +120,31 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     register: WireRegister = inbound.body
     export = decode_export(inbound.blob(register.export))
     bases = common_v1.split_register_bases(register, export.bases)
-    staging = None
-    if register.staging_total_size > 0:
-        staging = StagingRegisterInfo(
-            base_ptr=bases.staging,
-            total_size=register.staging_total_size,
-            slot_layer_ids=list(register.staging_slot_layer_ids),
-        )
     return KVArgsRegisterInfo(
         endpoint=register.host,
         dst_port=register.port,
-        mooncake_session_id=export.session_id,
-        dst_kv_ptrs=bases.kv,
-        dst_aux_ptrs=bases.aux,
-        dst_aux_item_lens=(
-            None if register.aux_item_lens is None else list(register.aux_item_lens)
+        keys=BufferKeys.for_buffers(bases.kv, bases.aux, bases.state),
+        desc=MooncakeBufferDesc(session_id=export.session_id, bases=export.bases),
+        layout=PeerLayout(
+            aux_item_lens=(
+                None if register.aux_item_lens is None else list(register.aux_item_lens)
+            ),
+            tp_rank=register.tp_rank,
+            attn_tp_size=register.attn_tp_size,
+            kv_item_len=register.kv_item_len,
+            state_item_lens=[list(lens) for lens in register.state_item_lens],
+            state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
+            kv_layer_ids=list(register.kv_layer_ids),
+            state_layer_ids=[list(ids) for ids in register.state_layer_ids],
+            staging_total_size=register.staging_total_size,
+            dcp_size=register.dcp_size,
+            dcp_rank=register.dcp_rank,
+            kv_item_lens=list(register.kv_item_lens),
+            draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
+            num_draft_entries=register.num_draft_entries,
+            needs_full_draft_kv=register.needs_full_draft_kv,
+            staging_slot_layer_ids=register.staging_slot_layer_ids,
         ),
-        dst_state_data_ptrs=bases.state,
-        dst_tp_rank=register.tp_rank,
-        dst_attn_tp_size=register.attn_tp_size,
-        dst_kv_item_len=register.kv_item_len,
-        dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
-        dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
-        dst_kv_layer_ids=list(register.kv_layer_ids),
-        dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-        staging_base_ptr=bases.staging,
-        staging_total_size=register.staging_total_size,
-        dst_dcp_size=register.dcp_size,
-        dst_dcp_rank=register.dcp_rank,
-        dst_kv_item_lens=list(register.kv_item_lens),
-        dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
-        num_draft_entries=register.num_draft_entries,
-        dst_needs_full_draft_kv=register.needs_full_draft_kv,
-        staging=staging,
     )
 
 

@@ -191,6 +191,7 @@ class TestRolesWithModels(CustomTestCase):
             ("NGRAM", False),
             ("UNO", False),
             ("DFLY", False),
+            ("CLOVER", False),
             ("EAGLE", True),
             ("EAGLE3", True),
             ("STANDALONE", True),

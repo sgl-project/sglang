@@ -4,9 +4,9 @@ Covers the activation added for MiniMax-M3 / gpt-oss MXFP4 MoE on the W4A16 path
 Fails on base (the helper does not exist there).
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 import pytest
 import torch

@@ -86,7 +86,7 @@ class TestPdNgramDraftInput(CustomTestCase):
         spec = SimpleNamespace(speculative_num_draft_tokens=DRAFT_TOKEN_NUM)
         with (
             patch.object(ngram_disaggregation, "get_spec", return_value=spec),
-            patch.object(decode_schedule_batch_mixin, "checkpoint_kv_cache"),
+            patch.object(decode_schedule_batch_mixin, "checkpoint_prebuilt_kv_cache"),
         ):
             ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(batch, future_map)
 
@@ -153,13 +153,13 @@ class TestPdNgramPromptSeeding(CustomTestCase):
         return worker
 
     @staticmethod
-    def admit(spec_algorithm, draft_worker, req):
+    def admit(spec_algorithm, spec_worker, req):
         batch = SimpleNamespace(
             reqs=[req], chunked_req=None, process_prebuilt=MagicMock()
         )
         scheduler = SimpleNamespace(
             spec_algorithm=spec_algorithm,
-            draft_worker=draft_worker,
+            spec_worker=spec_worker,
             chunked_req=None,
             future_map=None,
             ngram_embedding_manager=MagicMock(),

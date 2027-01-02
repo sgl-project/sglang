@@ -1328,7 +1328,6 @@ class OutputItemsTestCase(CustomTestCase):
                 output_items = serving._make_response_output_items(
                     request,
                     "work</ifm|think_faster>\nanswer",
-                    tokenizer=tokenizer,
                     require_reasoning=True,
                 )
                 self.assertEqual(output_items[0].content[0].text, "work")
@@ -1384,25 +1383,13 @@ class OutputItemsTestCase(CustomTestCase):
         h = [m["content"] for m in srv._construct_input_messages(fup)]
         q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
         req._inline_reasoning_open = True
-        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ns = srv._make_response_output_items(req, q, require_reasoning=False)[0]
         ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
         st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
         t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
         got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
         self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
         self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
-
-
-STORE_DISABLED_MESSAGE = (
-    "Response store is disabled. Stateful Responses require "
-    "--enable-response-store on a standalone server; response storage "
-    "is unavailable in PD mode."
-)
-STORE_PD_MESSAGE = (
-    "--enable-response-store is not supported with "
-    "--disaggregation-mode=prefill or decode; response storage must "
-    "remain disabled in PD mode."
-)
 
 
 @pytest.fixture(autouse=True)
@@ -1463,18 +1450,6 @@ async def create_response_result(serving, request):
         assert payloads[-1]["type"] == "response.completed"
         return ResponsesResponse.model_validate(payloads[-1]["response"])
     return result
-
-
-def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
-    assert response.status_code == status
-    assert meteorjson.loads(response.body) == {
-        "error": {
-            "message": message,
-            "type": "invalid_request_error",
-            "param": param,
-            "code": status,
-        }
-    }
 
 
 @pytest.mark.parametrize("stream", [False, True])

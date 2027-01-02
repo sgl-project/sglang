@@ -43,6 +43,8 @@ def _select_recurrent_launch_config(
     *,
     cache_steps: int = 0,
     dense_verify: bool = False,
+    has_tree_mask: bool = False,
+    bf16_io_fp32_state: bool = True,
 ) -> tuple[int, int]:
     """Select the value tile and warp count for recurrent GDN/KDA."""
     if (
@@ -126,6 +128,25 @@ def _select_recurrent_launch_config(
         if dense_verify:
             return (8, 1) if n * hv <= 64 else (32, 1)
         return (8 if n <= 16 else 16), 1
+    if (
+        target_verify
+        and not _is_hip
+        and not is_kda
+        and _is_sm103
+        and bf16_io_fp32_state
+        and not has_tree_mask
+        and k == 128
+        and v == 128
+    ):
+        # Measured on SM103 (B300, 148 SMs): unlike SM120, BV=8/16 drift by
+        # 1 ULP from BV=32 on BF16 inputs + FP32 state, whereas BV=4 stays
+        # bit-identical to BV=32 for non-tree verify while widening the CTA
+        # grid 8x. Lossless tuple verify wins through n <= 8 (BV=32 wins from
+        # n >= 16); dense intermediate-state verify wins through n <= 64.
+        if dense_verify and 0 < n <= 64:
+            return 4, 1
+        if not dense_verify and 0 < n <= 8:
+            return 4, 1
     if (
         _is_sm103
         and is_kda
@@ -780,6 +801,18 @@ def fused_sigmoid_gating_delta_rule_update(
         target_verify=(target_verify or u_states_buffer is not None),
         cache_steps=cache_steps,
         dense_verify=intermediate_states_buffer is not None,
+        has_tree_mask=retrieve_parent_token is not None,
+        bf16_io_fp32_state=(
+            q.dtype == torch.bfloat16
+            and (
+                initial_state_source is None
+                or initial_state_source.dtype == torch.float32
+            )
+            and (
+                intermediate_states_buffer is None
+                or intermediate_states_buffer.dtype == torch.float32
+            )
+        ),
     )
     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
         BV = _select_bv(V, N * HV, v.device)

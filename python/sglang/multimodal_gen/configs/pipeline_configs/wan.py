@@ -505,14 +505,6 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 "the flag; the text encoder still takes "
                 "--component-attention-backends text_encoder=<backend>."
             )
-        # The parent block applies the offline Q/K rotation inside its own attention
-        # path; forward_ref / forward_gen never do, so a rotated checkpoint would load
-        # and produce wrong output without a message.
-        if envs.SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION:
-            raise ValueError(
-                "Wan-Animate-2 does not support SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION "
-                "(offline Q/K rotation); unset it for this model."
-            )
         super().validate_server_args(server_args)
 
 

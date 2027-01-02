@@ -38,6 +38,7 @@ from sglang.srt.multimodal.cache.identity import (
     should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    ExactGpuQwen2VLImageProcessor,
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.media_artifacts.base import (
@@ -47,6 +48,11 @@ from sglang.srt.multimodal.media_artifacts.base import (
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
+from sglang.srt.multimodal.packed_pixels import (
+    PACKED_PIXEL_PATCHES_KEY,
+    build_channel_lut_from_processor,
+    pack_affine_pixel_patches,
+)
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -93,6 +99,9 @@ class QwenVLImagePreprocessArtifact:
     feature_hash: int
     feature: Optional[torch.Tensor]
     model_specific_data: dict[str, Any]
+    # Host copy of a CUDA feature, made by the preprocessing worker for a
+    # retained input; the request itself keeps the CUDA feature.
+    cache_feature: Optional[torch.Tensor] = None
 
     @property
     def has_feature(self) -> bool:
@@ -102,7 +111,7 @@ class QwenVLImagePreprocessArtifact:
         """Keep CPU processor outputs but never retain a CUDA tensor."""
         if self.feature is None or self.feature.device.type == "cpu":
             return self
-        return replace(self, feature=None)
+        return replace(self, feature=self.cache_feature, cache_feature=None)
 
     def cache_size_items(self) -> tuple:
         return (
@@ -240,9 +249,63 @@ def preprocess_videos_sync(
     ]
 
 
+@dataclass(frozen=True)
+class _PackedImagePlan:
+    direct_uint8: bool
+    lut_fp32: torch.Tensor
+    lut_target: torch.Tensor
+    spec: dict[str, Any]
+    patch_elems: int
+    temporal_patch_size: int
+
+
+def _direct_uint8_qwen2_vl_classes() -> tuple[type, ...]:
+    """Exact HF Qwen2-VL image processor classes safe for direct uint8 patchify."""
+    classes: list[type] = [ExactGpuQwen2VLImageProcessor]
+    candidates = (
+        (
+            "transformers.models.qwen2_vl.image_processing_qwen2_vl",
+            "Qwen2VLImageProcessor",
+        ),
+        (
+            "transformers.models.qwen2_vl.image_processing_pil_qwen2_vl",
+            "Qwen2VLImageProcessorPil",
+        ),
+        (
+            "transformers.models.qwen2_vl.image_processing_qwen2_vl_fast",
+            "Qwen2VLImageProcessorFast",
+        ),
+    )
+    for module_name, attr_name in candidates:
+        try:
+            mod = __import__(module_name, fromlist=[attr_name])
+            cls = getattr(mod, attr_name, None)
+            if isinstance(cls, type) and cls not in classes:
+                classes.append(cls)
+        except Exception:
+            pass
+    return tuple(classes)
+
+
+_DIRECT_UINT8_QWEN2_VL_CLASSES = _direct_uint8_qwen2_vl_classes()
+
+
+def _is_uint8_rgb_media(media: Any) -> bool:
+    if isinstance(media, Image.Image):
+        return media.mode == "RGB"
+    if isinstance(media, torch.Tensor):
+        return (
+            media.dtype == torch.uint8
+            and media.ndim == 3
+            and (media.shape[0] == 3 or media.shape[-1] == 3)
+        )
+    return False
+
+
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
+    supports_packed_image_artifacts = True
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
@@ -672,6 +735,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def _run_image_processor(self, processor, entries, image_kwargs, device):
         kwargs = dict(image_kwargs)
+        skip_cast = bool(kwargs.pop("_sglang_skip_pixel_cast", False))
         if device is not None:
             kwargs["device"] = device
         else:
@@ -681,9 +745,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return_tensors="pt",
             **kwargs,
         )
-        features = self._cast_pixel_values(
-            self._get_processor_output_value(result, "pixel_values")
-        )
+        raw_features = self._get_processor_output_value(result, "pixel_values")
+        features = raw_features if skip_cast else self._cast_pixel_values(raw_features)
         image_grid_thw = self._get_processor_output_value(result, "image_grid_thw")
         return features, image_grid_thw
 
@@ -825,8 +888,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def _chunk_output_offload(self):
         if (
-            self.mm_preprocess_cache.enabled
-            or not self.keep_mm_features_on_device
+            not self.keep_mm_features_on_device
             or self.precompute_hash_before_cpu_transfer
         ):
             return _each_to_cpu
@@ -854,13 +916,166 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     def _maybe_offload_features(self, features):
         if (
             isinstance(features, torch.Tensor)
-            and (
-                self.mm_preprocess_cache.enabled or not self.keep_mm_features_on_device
-            )
+            and not self.keep_mm_features_on_device
             and not self.precompute_hash_before_cpu_transfer
         ):
             return copy_to_host(features)
         return features
+
+    def _resolve_packed_image_plan(self, processor, entries, image_kwargs):
+        """Return lossless uint8 packing parameters for single-frame images, or None."""
+        if not (
+            self.mm_preprocess_cache.enabled and self.supports_packed_image_artifacts
+        ):
+            return None
+        ip = getattr(processor, "image_processor", None)
+        if ip is None:
+            return None
+        patch_size = image_kwargs.get("patch_size", getattr(ip, "patch_size", None))
+        temporal_patch_size = image_kwargs.get(
+            "temporal_patch_size", getattr(ip, "temporal_patch_size", None)
+        )
+        if (
+            isinstance(patch_size, bool)
+            or not isinstance(patch_size, int)
+            or patch_size <= 0
+            or isinstance(temporal_patch_size, bool)
+            or not isinstance(temporal_patch_size, int)
+            or temporal_patch_size <= 0
+        ):
+            return None
+        do_rescale = bool(
+            image_kwargs.get("do_rescale", getattr(ip, "do_rescale", True))
+        )
+        rescale_factor = image_kwargs.get(
+            "rescale_factor", getattr(ip, "rescale_factor", 1 / 255)
+        )
+        do_normalize = bool(
+            image_kwargs.get("do_normalize", getattr(ip, "do_normalize", True))
+        )
+        image_mean = image_kwargs.get("image_mean", getattr(ip, "image_mean", None))
+        image_std = image_kwargs.get("image_std", getattr(ip, "image_std", None))
+        if do_normalize and (image_mean is None or image_std is None):
+            return None
+        if temporal_patch_size == 1 and not do_rescale and not do_normalize:
+            return None
+
+        patch_elems = patch_size * patch_size
+        try:
+            lut_fp32, lut_target, spec = build_channel_lut_from_processor(
+                ip,
+                do_rescale=do_rescale,
+                rescale_factor=rescale_factor,
+                do_normalize=do_normalize,
+                image_mean=image_mean,
+                image_std=image_std,
+                channels=3,
+                temporal_repeat=temporal_patch_size,
+                patch_elems=patch_elems,
+                target_dtype=self._pixel_values_dtype,
+            )
+        except Exception:
+            logger.debug(
+                "Skipping lossless uint8 image packing; could not build LUT",
+                exc_info=True,
+            )
+            return None
+
+        preprocess_fn = getattr(type(ip), "_preprocess", None)
+        direct_uint8 = (
+            type(ip) in _DIRECT_UINT8_QWEN2_VL_CLASSES
+            and getattr(preprocess_fn, "__name__", None) != "fast_preprocess_cpu"
+            and all(_is_uint8_rgb_media(entry.media) for entry in entries)
+        )
+        return _PackedImagePlan(
+            direct_uint8=direct_uint8,
+            lut_fp32=lut_fp32,
+            lut_target=lut_target,
+            spec=spec,
+            patch_elems=patch_elems,
+            temporal_patch_size=temporal_patch_size,
+        )
+
+    @staticmethod
+    def _coerce_direct_uint8_features(
+        features: list[torch.Tensor],
+        image_grid_thw: torch.Tensor,
+        *,
+        expected_width: int,
+    ) -> Optional[list[torch.Tensor]]:
+        coerced: list[torch.Tensor] = []
+        for feature, grid in zip(features, image_grid_thw):
+            if (
+                not isinstance(feature, torch.Tensor)
+                or feature.ndim != 2
+                or feature.shape[1] != expected_width
+                or int(grid[0]) != 1
+            ):
+                return None
+            if feature.dtype == torch.uint8:
+                coerced.append(feature)
+            elif feature.dtype.is_floating_point and bool(
+                ((feature >= 0) & (feature <= 255) & (feature == feature.trunc())).all()
+            ):
+                coerced.append(feature.to(torch.uint8))
+            else:
+                return None
+        return coerced
+
+    def _preprocess_image_features(
+        self,
+        processor,
+        entries: list[MediaArtifactInput],
+        image_kwargs: dict[str, Any],
+        processor_device: Optional[str],
+    ) -> tuple[list[torch.Tensor], torch.Tensor, list[Optional[dict[str, Any]]]]:
+        """Run image preprocessing and losslessly pack single-frame uint8 patches when enabled."""
+        plan = self._resolve_packed_image_plan(processor, entries, image_kwargs)
+        if plan is not None and plan.direct_uint8:
+            direct_kwargs = {
+                **image_kwargs,
+                "do_rescale": False,
+                "do_normalize": False,
+                "temporal_patch_size": 1,
+                "_sglang_skip_pixel_cast": True,
+            }
+            raw_features, raw_grid = self._run_image_processor_chunked(
+                processor, entries, direct_kwargs, processor_device
+            )
+            coerced = self._coerce_direct_uint8_features(
+                raw_features, raw_grid, expected_width=3 * plan.patch_elems
+            )
+            if coerced is not None:
+                return coerced, raw_grid, [plan.spec] * len(entries)
+
+        features, image_grid_thw = self._run_image_processor_chunked(
+            processor, entries, image_kwargs, processor_device
+        )
+        if plan is None:
+            return features, image_grid_thw, [None] * len(entries)
+
+        packed_features: list[torch.Tensor] = []
+        packed_specs: list[Optional[dict[str, Any]]] = []
+        for feature, grid in zip(features, image_grid_thw):
+            packed = (
+                pack_affine_pixel_patches(
+                    feature,
+                    lut_target=plan.lut_target,
+                    lut_fp32=plan.lut_fp32,
+                    channels=3,
+                    temporal_repeat=plan.temporal_patch_size,
+                    patch_elems=plan.patch_elems,
+                )
+                if int(grid[0]) == 1
+                else None
+            )
+            if packed is not None:
+                packed_features.append(packed)
+                packed_specs.append(plan.spec)
+            else:
+                packed_features.append(feature)
+                packed_specs.append(None)
+        return packed_features, image_grid_thw, packed_specs
 
     def prepare_artifact_batch(
         self,
@@ -883,7 +1098,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
 
-        features, image_grid_thw = self._run_image_processor_chunked(
+        features, image_grid_thw, packed_specs = self._preprocess_image_features(
             processor, entries, image_kwargs, processor_device
         )
 
@@ -944,10 +1159,22 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 artifact_key=entry.artifact_key,
                 feature_hash=feature_hash,
                 feature=feature,
-                model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                model_specific_data=(
+                    {
+                        "image_grid_thw": grid.unsqueeze(0),
+                        PACKED_PIXEL_PATCHES_KEY: packed_spec,
+                    }
+                    if packed_spec is not None
+                    else {"image_grid_thw": grid.unsqueeze(0)}
+                ),
+                cache_feature=(
+                    copy_to_host(feature)
+                    if entry.retain and feature.device.type == "cuda"
+                    else None
+                ),
             )
-            for entry, feature, grid, feature_hash in zip(
-                entries, features, image_grid_thw, feature_hashes
+            for entry, feature, grid, feature_hash, packed_spec in zip(
+                entries, features, image_grid_thw, feature_hashes, packed_specs
             )
         ]
         return artifacts

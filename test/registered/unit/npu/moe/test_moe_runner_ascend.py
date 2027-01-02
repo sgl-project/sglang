@@ -31,6 +31,46 @@ def _ns(**attrs: Any) -> Any:
     return SimpleNamespace(**attrs)
 
 
+class TestGroupedSitu(CustomTestCase):
+    def test_mxfp8_fusion_requires_the_installed_operator(self):
+        config = _ns(
+            activation="situ",
+            layer=_ns(
+                w13_kernel=None, w2_kernel=ma.NPUW4A8MXFP4MoEMethod(weight_prefix="w2")
+            ),
+            swiglu_limit=None,
+            gemm1_alpha=3.0,
+            gemm1_clamp_limit=20.0,
+        )
+        ops = _ns(situ=MagicMock())
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "sgl_kernel_npu.operators": _ns(activation=ops),
+                    "sgl_kernel_npu.operators.activation": ops,
+                },
+            ),
+            patch.object(
+                ma, "get_moe_a2a_backend", return_value=_ns(is_deepep=lambda: True)
+            ),
+        ):
+            separate = ma.AscendRunnerCore(config).activation
+            self.assertIsInstance(separate, ma.NPUSitu)
+            self.assertFalse(separate.need_quant)
+
+            ops.situ_mxfp8_quant = MagicMock()
+            fused = ma.AscendRunnerCore(config).activation
+            self.assertIsInstance(fused, ma.NPUSituMXFP8Quant)
+            self.assertEqual(
+                (fused.beta, fused.linear_beta), (separate.beta, separate.linear_beta)
+            )
+
+            config.gemm1_clamp_limit = None
+            with self.assertRaisesRegex(ValueError, "gemm1_clamp_limit"):
+                ma.AscendRunnerCore(config)
+
+
 class TestReshapeReceivedScale(CustomTestCase):
     def test_3d_passthrough(self):
         scale = torch.zeros(2, 3, 2)

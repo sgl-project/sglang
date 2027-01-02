@@ -626,20 +626,26 @@ class BaseBreakableCudaGraphRunner:
         self._capture_stream.synchronize()
         self.device_module.synchronize()
 
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             capture_layerwise_offload,
+        )
+        from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+            request_gc,
         )
 
         graph = BreakableCUDAGraph()
-        with capture_layerwise_offload(
-            self.transformer, self._capture_stream
-        ) as offload_keepalive:
-            with self._tp_graph_capture():
-                with enable_breakable_cuda_graph():
-                    with BreakableCUDAGraphCapture(
-                        cuda_graph=graph, pool=self._pool, stream=self._capture_stream
-                    ):
-                        output = self.transformer(**static_kwargs)
+        with request_gc.defer():
+            with capture_layerwise_offload(
+                self.transformer, self._capture_stream
+            ) as offload_keepalive:
+                with self._tp_graph_capture():
+                    with enable_breakable_cuda_graph():
+                        with BreakableCUDAGraphCapture(
+                            cuda_graph=graph,
+                            pool=self._pool,
+                            stream=self._capture_stream,
+                        ):
+                            output = self.transformer(**static_kwargs)
         self.device_module.synchronize()
 
         logger.info(

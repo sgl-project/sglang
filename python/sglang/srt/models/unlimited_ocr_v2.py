@@ -6,6 +6,7 @@ import logging
 from typing import Iterable, List, Optional, Set, Tuple
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -29,9 +30,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.mm_utils import general_mm_embed_routine
 from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekMLP, DeepseekMoE
 from sglang.srt.models.deepseek_ocr import clear_sam_rel_pos_cache
 from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
@@ -39,8 +40,13 @@ from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
     UnlimitedOcrCropTransfer,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
+from sglang.srt.models.unlimited_ocr_v2_support.packed_projections import (
+    pack_projections,
+)
+from sglang.srt.models.unlimited_ocr_v2_support.vision_graph import VisionGraphs
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +133,10 @@ class UnlimitedOCRV2Attention(nn.Module):
         # training starts from; the checkpoint always carries it in head_cls mode.
         self.head_cls = nn.Parameter(torch.zeros(self.idx_head_dim))
 
+        # Set by fuse_projections() once weights are loaded.
+        self.qkv_index_weight: Optional[torch.Tensor] = None
+        self._qkv_index_sizes: Tuple[int, ...] = ()
+
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -137,6 +147,23 @@ class UnlimitedOCRV2Attention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
+    def fuse_projections(self) -> None:
+        """Run q/k/v and both router projections as one GEMM when they allow it."""
+        if self.qkv_index_weight is not None:
+            # Later loads write through the views; captured graphs keep the address.
+            return
+        packed = pack_projections(
+            [
+                self.q_proj,
+                self.k_proj,
+                self.v_proj,
+                self.index_q_proj,
+                self.index_k_proj,
+            ]
+        )
+        if packed is not None:
+            self.qkv_index_weight, self._qkv_index_sizes = packed
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -146,17 +173,24 @@ class UnlimitedOCRV2Attention(nn.Module):
         """Project q/k/v and index branches, apply page2d RoPE, then attend."""
         backend = get_attn_backend()
         num_tokens = hidden_states.shape[0]
-        q, _ = self.q_proj(hidden_states)
-        k, _ = self.k_proj(hidden_states)
-        v, _ = self.v_proj(hidden_states)
-        idx_q, _ = self.index_q_proj(hidden_states)
-        idx_k, _ = self.index_k_proj(hidden_states)
-        idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
-            num_tokens, self.idx_head_dim
-        )
-        idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
-            num_tokens, self.idx_head_dim
-        )
+        if self.qkv_index_weight is not None:
+            # One GEMM for q/k/v and both router projections instead of five.
+            qkvi = F.linear(hidden_states, self.qkv_index_weight)
+            q, k, v, idx_q, idx_k = qkvi.split(self._qkv_index_sizes, dim=-1)
+            idx_q = self.index_q_norm(idx_q)
+            idx_k = self.index_k_norm(idx_k)
+        else:
+            q, _ = self.q_proj(hidden_states)
+            k, _ = self.k_proj(hidden_states)
+            v, _ = self.v_proj(hidden_states)
+            idx_q, _ = self.index_q_proj(hidden_states)
+            idx_k, _ = self.index_k_proj(hidden_states)
+            idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
+                num_tokens, self.idx_head_dim
+            )
+            idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
+                num_tokens, self.idx_head_dim
+            )
 
         # page2d: one cos/sin table per branch per step, shared by all layers.
         # No 1D-rope fallback; a step with no coordinates is the dummy run.
@@ -337,6 +371,9 @@ class UnlimitedOCRV2LanguageModel(nn.Module):
 class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     """Use the v1 multimodal stack with the v2 DASH language tower."""
 
+    # None runs the vision encoder eagerly.
+    _vision_graphs: Optional[VisionGraphs] = None
+
     def __init__(
         self,
         *,
@@ -350,6 +387,19 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         )
         # The image encoder; split-document prefetch fills it ahead of prefill.
         self.early_embeddings = EarlyEmbeddings(encode=self.get_image_feature)
+
+    def precompile_kernels_after_loading(self) -> None:
+        """Capture the vision graphs. The loader calls this before the KV cache is
+        sized, so mem_fraction_static covers their memory."""
+        param = next(self.sam_model.parameters())
+        if is_cuda() and param.is_cuda and not cuda_graph_fully_disabled():
+            self._vision_graphs = VisionGraphs(
+                self._encode_ocr1_features,
+                max_batch=self._VIT_MAX_BATCH,
+                device=param.device,
+                dtype=self.vision_model.dtype,
+            )
+            self._vision_graphs.capture()
 
     def _build_language_model(self, config, quant_config, prefix):
         # construct the DASH tower directly, without allocating a discarded v1 tower
@@ -402,6 +452,12 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     # vision batches at eight to bound memory.
     _VIT_MAX_BATCH = 8
 
+    def _encode_vision_batch(self, images: torch.Tensor) -> torch.Tensor:
+        """One vision batch, from a CUDA graph when one fits its shape."""
+        if self._vision_graphs is None:
+            return self._encode_ocr1_features(images)
+        return self._vision_graphs(images)
+
     def _encode_ocr1_features_grouped(
         self, tiles: List[torch.Tensor]
     ) -> List[torch.Tensor]:
@@ -417,7 +473,7 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         for _shape, idxs in groups.items():
             batch = torch.cat([tiles[i] for i in idxs], dim=0)
             feat_chunks = [
-                self._encode_ocr1_features(batch[s : s + self._VIT_MAX_BATCH])
+                self._encode_vision_batch(batch[s : s + self._VIT_MAX_BATCH])
                 for s in range(0, batch.shape[0], self._VIT_MAX_BATCH)
             ]
             feats = (
@@ -504,14 +560,18 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             positions=positions,
         )
 
+    # DASH attention keeps separate Q/K/V; only the MLP is fused.
+    _stacked_params_mapping = (
+        (".gate_up_proj", ".gate_proj", 0),
+        (".gate_up_proj", ".up_proj", 1),
+    )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Remap checkpoint keys (see ``_rewrite_v2_names``) and load all params."""
         clear_sam_rel_pos_cache()
-        # Only the MLP is fused; attention keeps separate q/k/v (see __init__).
-        stacked_params_mapping = [
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
+        if self._vision_graphs is not None:
+            # They read the tables dropped above.
+            self._vision_graphs.graphs = {}
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         shadowed = 0
@@ -521,30 +581,9 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             if name == "__shadowed__":
                 shadowed += 1
                 continue
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if (
-                    "mlp.experts." in name or "mlp.shared_experts." in name
-                ) and name not in params_dict:
-                    continue
-                param = params_dict[name]
-                param.weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if (
-                    "mlp.experts." in name or "mlp.shared_experts." in name
-                ) and name not in params_dict:
-                    continue
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+            loaded_name = self._load_weight(params_dict, name, loaded_weight)
+            if loaded_name is not None:
+                loaded_params.add(loaded_name)
 
         unloaded = params_dict.keys() - loaded_params
         if unloaded:
@@ -558,9 +597,22 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             shadowed,
         )
         self.post_load_weights()
+        if self._vision_graphs is not None:
+            self._vision_graphs.capture()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        # A direct update writes the parameters without load_weights.
+        clear_sam_rel_pos_cache()
+        if self._vision_graphs is not None:
+            self._vision_graphs.capture()
 
     def post_load_weights(self):
-        """CPU-AMX repacking for the MoE experts; no-op on GPU."""
+        """Pack the attention projections on GPU, the MoE experts on CPU-AMX."""
+        # Loaders that skip load_weights (dummy) call this too, so the projections
+        # are packed before any decode graph captures their addresses.
+        for module in self.modules():
+            if isinstance(module, UnlimitedOCRV2Attention):
+                module.fuse_projections()
         from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
         if not (is_cpu() and cpu_has_amx_support()):
@@ -619,20 +671,11 @@ def _rewrite_v2_names(
         yield _lm_prefix(name), weight
 
 
-_VISION_KEYS = (
-    "image_newline",
-    ".projector",
-    "vision_model",
-    "sam_model",
-    "view_seperator",
-)
-
-
 def _lm_prefix(name: str) -> str:
     """Add the extra `model.` level the LM tower needs; vision keys lose theirs."""
     if not name.startswith("model."):
         return name
-    if any(key in name for key in _VISION_KEYS):
+    if any(key in name for key in UnlimitedOCRV2ForCausalLM._vision_keys):
         return name[len("model.") :]
     return name.replace("model.", "model.model.", 1)
 

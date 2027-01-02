@@ -209,6 +209,13 @@ register_op(
 )
 
 
+register_op(
+    "activation.silu_mul_nvfp4",
+    KernelBackend.TRITON,
+    spec.CUDA_SM100_OR_SM103,
+    module="swiglu_nvfp4",
+)
+
 # MXFP8-quantizing SwiGLU producers; registered for inventory.
 register_op(
     "activation.silu_mul_mxfp8",

@@ -7,7 +7,6 @@ import torch
 import sglang.srt.layers.moe.topk as topk_module
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatcher,
 )
@@ -91,6 +90,10 @@ class TestStandardDispatcherPrebuild(CustomTestCase):
 
 class TestLayerRunnerDispatch(CustomTestCase):
     def setUp(self):
+        self.enterContext(patch.object(topk_module, "_is_xpu", False))
+        self.enterContext(
+            patch.object(topk_module, "grouped_topk", topk_module.grouped_topk_gpu)
+        )
         self.enterContext(
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.standard.get_device",
@@ -122,17 +125,6 @@ class TestLayerRunnerDispatch(CustomTestCase):
                 moe_tp_size=1,
                 moe_tp_rank=0,
             )
-        )
-
-    @staticmethod
-    def _config():
-        return MoeRunnerConfig(
-            num_experts=4,
-            num_local_experts=2,
-            num_fused_shared_experts=0,
-            hidden_size=4,
-            intermediate_size_per_partition=96,
-            top_k=2,
         )
 
     def _build_layer(self, method, *, scheme=None, routing_method_type=None):

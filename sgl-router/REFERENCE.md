@@ -255,6 +255,19 @@ by different signals. The decode request names the prefill rank in
 `disagg_prefill_dp_rank`, and the bootstrap room satisfies
 `room % prefill_dp_size == prefill_rank`.
 
+For PD decode, `least_in_flight` uses the engine's load feed when every rank
+has reported within 1.5 seconds. The router scans every rank and picks the
+fewest running plus queued requests, charging each rank the requests this
+router dispatched to it since its report -- scaled by the replica count to
+stand in for the other routers' unseen dispatches -- and crediting local
+completions since that report. Ties break by scan order, which starts at the
+reported request total modulo the rank count, shifted by this replica's
+stagger (`--replica-index`/`--replica-count`, or peer-discovered; random
+without coordinates), so replicas rotate in phase but land on different
+ranks. Missing or stale reports restore local in-flight ranking. Each
+worker's round-robin sequence starts at a random offset so independent
+routers need not start on the same rank.
+
 A decode rank picked on arrival only starts decoding once prefill has queued,
 computed and sent the KV, so when prefill queues are long, even ranks with
 equal requests in flight run unequal batches. `--decode-dispatch-limit N` still
@@ -1027,9 +1040,9 @@ change for a launch that passed no `--chat-routing`:
   the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
   `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
   `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
-  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
-  other than 2; the pressure-guard flags; `--worker-queue-limit`,
-  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--stable-pair`; the `global-*` session affinity modes; the pressure-guard
+  flags; `--worker-queue-limit`, `--saturation-queue-floor` and
+  `--cache-switch-margin-tokens`;
   `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
 
 `--chat-routing legacy` restores the previous path with all of the above, and

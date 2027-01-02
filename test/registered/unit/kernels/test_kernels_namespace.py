@@ -100,6 +100,7 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.mamba.mamba_state_scatter_triton', "
         "'sglang.srt.hardware_backend.sail.kernels.kda', 'pla', "
         "'sglang.srt.platforms', "
+        "'sglang.kernels.ops.attention.ling.csa_mqa', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
@@ -176,6 +177,17 @@ def test_backend_directories_register_their_backend():
             assert spec.backend is expected, spec
 
 
+def test_ling_csa_kernel_inventory():
+    impls = {
+        "prepare_verify_members": KernelBackend.TRITON,
+        "commit_verify_pending_cuda": KernelBackend.TRITON,
+    }
+    for name, backend in impls.items():
+        op = K.registry.get_backend(f"attention.ling_csa_{name}", backend)
+        assert op.is_available(_SM90) and op.is_available(_SM100)
+        assert not op.is_available(_CPU) and not op.is_available(_HIP)
+
+
 def test_tlx_kernels_register_the_tlx_backend():
     """TLX kernels need facebookexperimental/triton or uTLX, so they must not take an op's ``TRITON`` slot."""
     for spec in K.registry.all_specs():
@@ -249,7 +261,6 @@ def test_reclassified_public_entry_points_are_inventoried():
         "attention.dllm_kv_pack",
         "attention.gemma_qkv_norm_rope",
         "attention.minicpm_sala.get_block_table",
-        "attention.fast_topk",
         "attention.dsa.kpool_topk_transform",
         "attention.dsa.indexer_k",
         "attention.dsv4.wo_a",
@@ -281,6 +292,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "activation.kimi_k3_situ_and_mul",
         "quantization.sail_mxfp4",
         "moe.gemma4_routing",
+        "moe.w4a16_expert_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",

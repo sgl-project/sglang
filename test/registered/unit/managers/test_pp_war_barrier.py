@@ -13,10 +13,9 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 register_cuda_ci(est_time=8, stage="base-b", runner_config="1-gpu-small")
 
 # Ids of the aborted request (A) and of the request that reuses its row (B).
@@ -54,9 +53,10 @@ class _PPStage:
         s.token_to_kv_pool_allocator = None  # not unified memory
         s.schedule_stream = schedule_stream
         s.forward_stream = forward_stream
-        s.model_worker = SimpleNamespace(
+        s.tp_worker = SimpleNamespace(
             last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
         )
+        s.spec_worker = None
         s.spec_algorithm = SpeculativeAlgorithm.NONE
         s.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         s.pause_state = PauseState()
@@ -102,7 +102,7 @@ class _PPStage:
     def _launch(self, mb_id, batch, *args):
         self.log.append(("forward", "launch", batch))
         read_done, self.done[batch] = self._launch_forward(batch)
-        runner = self.scheduler.model_worker.last_shared_read_runner
+        runner = self.scheduler.tp_worker.last_shared_read_runner
         runner.shared_read_done_event = read_done if self.reads_end_early else None
         return SimpleNamespace(), None
 

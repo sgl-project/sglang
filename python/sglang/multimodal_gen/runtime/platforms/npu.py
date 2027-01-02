@@ -113,13 +113,19 @@ class NPUPlatformBase(Platform):
             return "sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa.AscendFABackend"
 
         elif selected_backend == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_sparse_attn import (  # noqa: F401
-                AscendSparseAttentionBackend,
-            )
+            try:
+                from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_sparse_attn import (  # noqa: F401
+                    AscendSparseAttentionBackend,
+                )
 
-            logger.info("Using Ascend sparse attention backend")
-            return "sglang.multimodal_gen.runtime.layers.attention.backends.ascend_sparse_attn.AscendSparseAttentionBackend"
-
+                logger.info("Using Ascend sparse attention backend")
+                return "sglang.multimodal_gen.runtime.layers.attention.backends.ascend_sparse_attn.AscendSparseAttentionBackend"
+            except ImportError as e:
+                logger.error(f"Failed to import Ascend sparse attention backend: {e}")
+                raise ImportError(
+                    "Ascend Sparse Attention requires a compatible MindIE-SD build. "
+                    "Install it with 'pip install mindiesd>=3.3.4'."
+                ) from e
         elif selected_backend == AttentionBackendEnum.LASER_ATTN:
             try:
                 from sglang.multimodal_gen.runtime.layers.attention.backends.laser_attn import (  # noqa: F401
@@ -132,44 +138,8 @@ class NPUPlatformBase(Platform):
             except ImportError as e:
                 logger.error(f"Failed to import Laser Attention backend: {e}")
                 raise ImportError(
-                    "Laser Attention backend is not installed. "
-                    "It requires the `sgl_kernel_npu` package with the attention.laser_attention operator. "
-                    "Manual installation from source is required. See https://github.com/sgl-project/sgl-kernel-npu."
-                ) from e
-
-        elif selected_backend == AttentionBackendEnum.BLOCK_SPARSE_ATTN:
-            try:
-                from sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn import (  # noqa: F401
-                    BlockSparseAttentionBackend,
-                )
-
-                logger.info("Using Block Sparse Attention backend")
-
-                return "sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn.BlockSparseAttentionBackend"
-            except ImportError as e:
-                logger.error(f"Failed to import Block Sparse Attention backend: {e}")
-                raise ImportError(
-                    "Block Sparse Attention backend is not installed. "
-                    "It requires `attentions` for sparse block estimation and `sgl_kernel_npu` "
-                    "for block-sparse attention. "
-                    "Manual installation from source is required. See https://github.com/sgl-project/sgl-kernel-npu."
-                ) from e
-
-        elif selected_backend == AttentionBackendEnum.RAIN_FUSION_ATTN:
-            try:
-                from sglang.multimodal_gen.runtime.layers.attention.backends.rain_fusion_attn import (  # noqa: F401
-                    RainFusionAttentionBackend,
-                )
-
-                logger.info("Using Rain Fusion Attention backend")
-
-                return "sglang.multimodal_gen.runtime.layers.attention.backends.rain_fusion_attn.RainFusionAttentionBackend"
-            except ImportError as e:
-                logger.error(f"Failed to import Rain Fusion Attention backend: {e}")
-                raise ImportError(
-                    "Rain Fusion Attention backend is not installed. "
-                    "It requires the `attentions` module which can be installed along with sgl_kernel_npu. "
-                    "Manual installation from source is required. See https://github.com/sgl-project/sgl-kernel-npu."
+                    "Laser Attention requires a compatible MindIE-SD build. "
+                    "Install it with 'pip install mindiesd>=3.3.4'."
                 ) from e
 
         logger.info("Using Torch SDPA backend.")
