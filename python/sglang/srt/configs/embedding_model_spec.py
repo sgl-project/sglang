@@ -260,6 +260,30 @@ def _beam_token_classification_spec() -> EmbeddingModelSpec:
     )
 
 
+def _jina_ranking_spec() -> EmbeddingModelSpec:
+    # Listwise reranker: scores are read at marker tokens inside one prompt,
+    # so each prompt must run in one uncached prefill.
+    return EmbeddingModelSpec(
+        family="jina_ranking",
+        task=EmbeddingTask.CLASSIFY,
+        execution=EmbeddingExecution.CLASSIFICATION,
+        attention=AttentionPattern.CAUSAL,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=False,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=True,
+        bidirectional_attention=False,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
+    )
+
+
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
@@ -399,6 +423,8 @@ def resolve_embedding_model_spec(
 
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
+    if "JinaForRanking" in architecture_set:
+        return _jina_ranking_spec()
 
     if architecture_set == {"BeamForTokenClassification"}:
         return _beam_token_classification_spec()
@@ -462,3 +488,23 @@ def resolve_embedding_model_spec(
         bidirectional_attention=False,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
     )
+
+
+# Ids of <|embed_token|> and <|rerank_token|> in the Jina reranker tokenizer.
+JINA_DOC_EMBED_TOKEN_ID = 151670
+JINA_QUERY_EMBED_TOKEN_ID = 151671
+
+
+def is_jina_ranking(spec: EmbeddingModelSpec | None) -> bool:
+    return spec is not None and spec.family == "jina_ranking"
+
+
+def validate_jina_rerank_markers(input_ids: Sequence[int]) -> None:
+    """Marker-free input (e.g. warmup) passes; otherwise one query and >= 1 document marker."""
+    num_query = input_ids.count(JINA_QUERY_EMBED_TOKEN_ID)
+    num_docs = input_ids.count(JINA_DOC_EMBED_TOKEN_ID)
+    if (num_query or num_docs) and (num_query != 1 or num_docs == 0):
+        raise ValueError(
+            "JinaForRanking needs one <|rerank_token|> and at least one "
+            f"<|embed_token|>, got {num_query} and {num_docs}; use /v1/rerank."
+        )
