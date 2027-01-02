@@ -89,18 +89,14 @@ SUPPORTED_CUDA_ARCHS = ((9, 0), (10, 0), (10, 3), (10, 7))
 # (max rows, cluster size), widest first: the most rows each cluster size runs in one wave
 @cache_once
 def _cluster_tiers() -> Tuple[Tuple[int, int], ...]:
-    from sglang.kernels.jit.utils.occupancy import (
-        NoSchedulableClustersError,
-        get_max_active_clusters,
-    )
+    from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
 
     tiers = []
     # NOTE: only try these cluster sizes; add more variants if we need
     for cluster_size in (16, 8, 4, 3, 2):
-        try:
-            # The cluster kernel runs one CTA per SM
-            max_rows = get_max_active_clusters(cluster_size, occupancy=1)
-        except NoSchedulableClustersError:
+        # The cluster kernel runs one CTA per SM
+        max_rows = get_max_active_clusters(cluster_size, occupancy=1, allow_zero=True)
+        if max_rows == 0:
             continue
         # A narrower cluster earns a tier only by fitting more rows in one wave
         if not tiers or max_rows > tiers[-1][0]:

@@ -18,6 +18,8 @@ from sglang.srt.utils import is_xpu
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
 
+_TOPK_BLOCK_SIZE = 1024
+
 
 @cache_once
 def _jit_topk_v2_module(
@@ -25,11 +27,6 @@ def _jit_topk_v2_module(
     bf16_scores: bool = False,
     trigger_at_entry: bool = False,
 ):
-    from sglang.kernels.jit.utils.occupancy import (
-        NoSchedulableClustersError,
-        get_max_active_clusters,
-    )
-
     # The DSA decode context-parallel merge needs index-ordered ties on its own
     # calls, whatever the process-wide mode.
     mode = 2 if deterministic else envs.SGLANG_TOPK_V2_MODE.get()
@@ -40,23 +37,24 @@ def _jit_topk_v2_module(
     if trigger_at_entry:
         extra_cuda_cflags.append("-DSGL_TOPK_TRIGGER_AT_ENTRY")
     arch = current_arch()
-    # on CUDA, ptxas schedules kernels in parallel to speed up compilation
+    max_c8, max_c16 = 0, 0
     if arch.cuda is not None:
-        extra_cuda_cflags.append("-Xptxas=--split-compile=0")
-    # Enable each cluster path only when its occupancy probe reports capacity.
-    if arch.cuda is not None and arch.cuda.supports_cluster:
-        for cluster_size, occupancy in ((8, 2), (16, 1)):
-            try:
-                max_active_clusters = get_max_active_clusters(
-                    cluster_size=cluster_size,
-                    occupancy=occupancy,
-                )
-            except NoSchedulableClustersError:
-                max_active_clusters = 0
-            extra_cuda_cflags.append(
-                f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
-            )
-    args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
+        max_occ = max(1, min(2, arch.max_threads_per_sm // _TOPK_BLOCK_SIZE))
+        extra_cuda_cflags.extend(
+            ["-Xptxas=--split-compile=0", f"-DSGL_TOPK_MAX_OCCUPANCY={max_occ}"]
+        )
+        if arch.cuda.supports_cluster:
+            from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
+
+            max_c8 = get_max_active_clusters(8, max_occ, allow_zero=True)
+            # SM12x DSMEM all-gather makes C16 slower than C8 through 131K columns (RTX 5090).
+            if not arch.is_sm(12):
+                max_c16 = get_max_active_clusters(16, 1, allow_zero=True)
+    args = make_cpp_args(
+        arch.cuda is not None and arch.supports_pdl,
+        max_c8,
+        max_c16,
+    )
     kernel = f"TopKKernel<{args}>"
     wrappers = [
         ("topk_transform_paged", f"{kernel}::transform_paged"),
@@ -223,21 +221,14 @@ _CANDIDATES_CLUSTER_FLOOR = 16384
 
 
 def _candidates_cluster_size(rows: int) -> int:
-    # SM90 / SM100 only, as SUPPORT_CLUSTER in topk_impl.cuh builds the cluster path.
     arch = current_arch()
-    if rows <= 0 or not (arch.is_sm(9) or arch.is_sm(10)):
+    if rows <= 0 or arch.cuda is None or not arch.cuda.supports_cluster:
         return 0
-    from sglang.kernels.jit.utils.occupancy import (
-        NoSchedulableClustersError,
-        get_max_active_clusters,
-    )
+    from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
 
     for size in (4, 2):
-        try:
-            if rows <= get_max_active_clusters(size, occupancy=1):
-                return size
-        except NoSchedulableClustersError:
-            continue
+        if rows <= get_max_active_clusters(size, 1, allow_zero=True):
+            return size
     return 0
 
 

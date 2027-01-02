@@ -134,15 +134,9 @@ def _cluster_capacity(cluster_size: int, blocks_per_sm: int) -> int:
     """Clusters resident at once with `blocks_per_sm` CTAs per SM; GPC placement included."""
     if cluster_size == 1:
         return current_arch().num_sms * blocks_per_sm
-    from sglang.kernels.jit.utils.occupancy import (
-        NoSchedulableClustersError,
-        get_max_active_clusters,
-    )
+    from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
 
-    try:
-        return get_max_active_clusters(cluster_size, blocks_per_sm)
-    except NoSchedulableClustersError:
-        return 0
+    return get_max_active_clusters(cluster_size, blocks_per_sm, allow_zero=True)
 
 
 def can_softmax_sample(vocab_size: int) -> bool:
