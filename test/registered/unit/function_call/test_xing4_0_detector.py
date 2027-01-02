@@ -109,6 +109,78 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get_time")
         self.assertEqual(json.loads(result.calls[0].parameters), {"timezone": "UTC"})
 
+    def test_json_payloads_preserve_literal_param_key_tag(self):
+        """JSON and name-prefixed JSON payloads do not split on literal <param_key> in values."""
+        arg_value = "find <param_key> in file"
+        cases = (
+            (
+                "pure_json",
+                _json_call("get_weather", {"city": arg_value}),
+                self.tools,
+                False,
+                "get_weather",
+                "city",
+            ),
+            (
+                "name_json",
+                _raw_call(f"get_weather{json.dumps({'city': arg_value})}"),
+                self.tools,
+                False,
+                "get_weather",
+                "city",
+            ),
+            (
+                "unknown_name_json",
+                _raw_call(f"get_time{json.dumps({'timezone': arg_value})}"),
+                _tools_without_time(),
+                True,
+                "get_time",
+                "timezone",
+            ),
+        )
+        for label, text, tools, forward_unknown, expected_name, expected_key in cases:
+            with (
+                self.subTest(case=label),
+                envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward_unknown),
+            ):
+                result = Xing4_0Detector().detect_and_parse(text, tools)
+                self.assertEqual([call.name for call in result.calls], [expected_name])
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {expected_key: arg_value}
+                )
+
+    def test_tag_payload_with_json_object_value_still_parses(self):
+        """Tag-based calls whose argument values contain braces remain parsed as tag format."""
+        cases = (
+            (
+                False,
+                self.tools,
+                "get_weather",
+                "city",
+                '{"city": "Paris"}',
+                '{"city": "Paris"}',
+            ),
+            (
+                True,
+                _tools_without_time(),
+                "get_time",
+                "timezone",
+                '{"tz": "UTC"}',
+                {"tz": "UTC"},
+            ),
+        )
+        for forward_unknown, tools, name, key, raw_val, expected_val in cases:
+            with (
+                self.subTest(name=name, forward_unknown=forward_unknown),
+                envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward_unknown),
+            ):
+                text = _tag_call(name, [(key, raw_val)])
+                result = Xing4_0Detector().detect_and_parse(text, tools)
+                self.assertEqual([call.name for call in result.calls], [name])
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {key: expected_val}
+                )
+
     def test_text_without_tool_call_is_returned_unchanged(self):
         result = Xing4_0Detector().detect_and_parse("hello", self.tools)
 
@@ -264,6 +336,20 @@ class TestXing4_0DetectorStreaming(CustomTestCase):
             self.tools,
         )
         self.assertEqual([call.name for call in second.calls], ["get_weather"])
+
+    def test_json_payloads_with_literal_param_key_stream_chunked(self):
+        """Character-chunked streaming preserves JSON calls whose arguments contain <param_key>."""
+        arg_value = "find <param_key> in file"
+        cases = (
+            ("pure_json", _json_call("get_weather", {"city": arg_value})),
+            ("name_json", _raw_call(f"get_weather{json.dumps({'city': arg_value})}")),
+        )
+        for label, text in cases:
+            with self.subTest(case=label):
+                content, calls = _stream(text, self.tools, chunked=True)
+                self.assertEqual(content, "")
+                self.assertEqual([call.name for call in calls], ["get_weather"])
+                self.assertEqual(json.loads(calls[0].parameters), {"city": arg_value})
 
 
 if __name__ == "__main__":
