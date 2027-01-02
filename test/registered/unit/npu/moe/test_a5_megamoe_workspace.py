@@ -32,6 +32,7 @@ class TestArch35Workspace(CustomTestCase):
             attn_dp_enabled=False,
             moe_tp_size=1,
         )
+        self.parallel = parallel
         config = MoeRunnerConfig(
             num_experts=256,
             num_local_experts=32,
@@ -113,6 +114,94 @@ class TestArch35Workspace(CustomTestCase):
                     self.assertEqual(operator.call_args.kwargs.get(key), weight)
             with self.assertRaisesRegex(ValueError, "identical symmetric"):
                 mega_moe._get_symm_buffer("cpu", config, self.group, 32769, 4, 4, 296)
+
+    def test_interleave_prefill_capacity(self):
+        """Size the shared buffer for padded CP shards and unsplit verify rows."""
+        from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+        from sglang.srt.layers.layer_boundary.layout import CpTransportPolicy, TokenAxis
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        parallel = self.parallel
+        parallel.attn_tp_size = parallel.pp_size = 1
+        parallel.attn_cp_size = 8
+        parallel.attn_cp_group = parallel.moe_ep_group
+        parallel.enable_prefill_cp = True
+        parallel.enable_cp_tp_group_sharing = True
+        schedule = SimpleNamespace(
+            chunked_prefill_size=32769, enable_mixed_chunk=False, max_running_requests=8
+        )
+        for attr, value in (
+            ("runtime_context.get_schedule", schedule),
+            ("runtime_context.max_speculative_num_draft_tokens", 5),
+            ("layers.cp.base.is_interleave", True),
+            ("layers.cp.padding.get_cp_padding_align_size", 8),
+            (
+                "layers.layer_boundary.layout.resolve_cp_transport_policy",
+                CpTransportPolicy.ATTN_CP_EQUAL,
+            ),
+        ):
+            self.enterContext(patch("sglang.srt." + attr, return_value=value))
+
+        def attach(model, experts):
+            layer = Mock()
+            layer.mlp.experts = experts
+            path = Mock()
+            path.entry.input_rows.sharded = {TokenAxis.ATTN_CP}
+            layer.ffn_boundary.plan.paths = {
+                BatchVariant.ORDINARY: Mock(),
+                BatchVariant.CONTEXT_PARALLEL: path,
+            }
+            model.modules.return_value = [layer, experts]
+            return path
+
+        attach(self.model, self.experts)
+        draft = Mock()
+        with envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(8192):
+            other = type(self.dispatcher)(
+                self.experts.moe_runner_config, self.dispatcher.moe_ascend_ops_config
+            )
+        path = attach(draft.model, SimpleNamespace(dispatcher=other))
+        kwargs = dict(
+            model_type="glm5_next_text",
+            eager_prefill=True,
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+            draft_parallel_layout=SimpleNamespace(disable_cp=False, local_dp=False),
+            draft_runners=(draft,),
+        )
+        # One unsharded draft vetoes shrinking the entire EP group.
+        path.entry.input_rows.sharded = set()
+        mega_moe.configure_arch35_prefill_capacity(self.model, **kwargs)
+        self.assertEqual(self.dispatcher._fused_buffer_capacity, 32769)
+        path.entry.input_rows.sharded = {TokenAxis.ATTN_CP}
+        for requests, bound in ((1025, 5125), (8, 4104)):
+            schedule.max_running_requests = requests
+            mega_moe.configure_arch35_prefill_capacity(self.model, **kwargs)
+            for dispatcher in (self.dispatcher, other):
+                dispatch = dispatcher._dispatch_fused_op
+                state = dispatch(torch.empty(bound, 1), None, None, True).forward_state
+                self.assertEqual(state.buffer_capacity, 8192)  # Preserve decode.
+                with self.assertRaisesRegex(ValueError, f"capacity of {bound}"):
+                    dispatch(torch.empty(bound + 1, 1), None, None, True)
+
+        # With no draft and a smaller decode phase, use the exact CP shard.
+        schedule.chunked_prefill_size = 40960
+        with (
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.ascend_ops.max_prefill_buffer_tokens",
+                return_value=40960,
+            ),
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(256),
+        ):
+            self.experts.dispatcher = type(self.dispatcher)(
+                self.experts.moe_runner_config, self.dispatcher.moe_ascend_ops_config
+            )
+        mega_moe.configure_arch35_prefill_capacity(
+            self.model, model_type="glm5_next_text", eager_prefill=True
+        )
+        state = self.experts.dispatcher._dispatch_fused_op(
+            torch.empty(5120, 1), None, None, True
+        ).forward_state
+        self.assertEqual(state.buffer_capacity, 5120)
 
     def test_prefill_bound_requires_all_paths_sharded(self):
         from sglang.srt.layers.layer_boundary.layout import TokenAxis
