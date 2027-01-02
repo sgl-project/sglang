@@ -45,23 +45,38 @@ MIMO_V2_MTP_OTHER_ARGS = MIMO_V2_OTHER_ARGS + [
 
 
 class TestMiMoV2Processor(CustomTestCase):
-    def test_one_second_video_audio_split_at_25fps(self):
-        """The last video segment must include the final partial audio token group."""
+    def test_video_audio_split_preserves_token_count(self):
+        """Video segments must cover every token produced from the full audio track."""
         from sglang.srt.multimodal.processors.mimo_v2 import MiMoProcessor, VideoInput
+        from sglang.srt.multimodal.qwen_vl_media_processing import smart_nframes
 
         processor = MiMoProcessor.from_hf_config(
             SimpleNamespace(vision_config={}), use_video_timestamps=True
         )
-        timestamps = torch.linspace(0, 24, 8, dtype=torch.long) / 25
-        video = VideoInput(video=(torch.zeros(8, 3, 56, 56), timestamps))
-        _, grid, timestamps, meta = processor.process_video(video)
-        mel, token_len = processor.audio_pipeline.preprocess_audio(
-            (torch.zeros(24000), 24000)
-        )
-        units = processor._build_video_audio_units(
-            grid, timestamps, meta, mel, is_tokenized=False, audio_token_len=token_len
-        )
-        self.assertEqual([u["segment_audio_token_len"] for u in units], [1, 2, 2, 2])
+        audio = processor.audio_pipeline
+        sample_rate = audio.audio_sampling_rate
+        # Cover the 1 s repro, an exact token boundary, and a 10 s clip.
+        for num_frames, fps in ((25, 25), (8, 10), (30, 3)):
+            with self.subTest(num_frames=num_frames, fps=fps):
+                nframes = smart_nframes(
+                    processor.default_video_processor_kwargs, num_frames, fps
+                )
+                frames = torch.zeros(nframes, 3, 56, 56)
+                indices = torch.linspace(0, num_frames - 1, nframes, dtype=torch.long)
+                video = VideoInput(video=(frames, indices / fps))
+                _, grid, timestamps, meta = processor.process_video(video)
+                waveform = torch.zeros(num_frames * sample_rate // fps)
+                mel, token_len = audio.preprocess_audio((waveform, sample_rate))
+                units = processor._build_video_audio_units(
+                    grid,
+                    timestamps,
+                    meta,
+                    mel,
+                    is_tokenized=False,
+                    audio_token_len=token_len,
+                )
+                split_len = sum(u["segment_audio_token_len"] for u in units)
+                self.assertEqual(split_len, token_len)
 
 
 class TestMiMoV2(GSM8KMixin, MMMUServerBase):
