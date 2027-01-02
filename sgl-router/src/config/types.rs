@@ -1,3 +1,5 @@
+pub const DEFAULT_SESSION_END_HEADER: &str = "x-session-end";
+pub const DEFAULT_SESSION_ADMISSION_WAIT_MS: u64 = 30_000;
 use crate::config::sampling::SamplingOverrides;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
@@ -870,6 +872,15 @@ pub struct AffinityConfig {
     /// request without one uses every prefill worker whose bucket admits its
     /// context.
     pub route_by_uncached_tokens: bool,
+    /// Optional per-worker cap on active bound sessions (including tool-wait
+    /// sessions) for `--policy session_aware`. `None` disables the cap.
+    pub max_active_sessions_per_worker: Option<usize>,
+    /// Maximum time (ms) a new session waits for a per-worker session slot
+    /// before failing admission when `max_active_sessions_per_worker` is set.
+    pub session_admission_wait_ms: u64,
+    /// Request header signalling that the session ends after this request,
+    /// reclaiming its active-session slot immediately.
+    pub session_end_header: String,
     /// This replica's 0-based position among `replica_count` identically
     /// configured router replicas. With both set, cold prefill dispatch reads
     /// only Router-local in-flight load and breaks ties with a rotating cursor
@@ -909,6 +920,9 @@ impl Default for AffinityConfig {
             saturation_queue_floor: None,
             min_load_choices: DEFAULT_MIN_LOAD_CHOICES,
             route_by_uncached_tokens: false,
+            max_active_sessions_per_worker: None,
+            session_admission_wait_ms: DEFAULT_SESSION_ADMISSION_WAIT_MS,
+            session_end_header: DEFAULT_SESSION_END_HEADER.to_string(),
             replica_index: None,
             replica_count: None,
         }

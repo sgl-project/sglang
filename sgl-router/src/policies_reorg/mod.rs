@@ -117,6 +117,18 @@ pub trait Policy: Send + Sync + Debug {
         None
     }
 
+    /// Explicitly end a session binding for this policy, reclaiming any
+    /// per-worker active-session slot. Policies without session state return `false`.
+    fn release_session(
+        &self,
+        _model: &ModelId,
+        _bucket: &str,
+        _stage: Stage,
+        _session_key: &str,
+    ) -> bool {
+        false
+    }
+
     /// Delegate within the same candidates; the fallback reads its own state.
     fn pick_fallback<'a>(
         &'a self,

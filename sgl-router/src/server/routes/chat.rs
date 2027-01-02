@@ -11,7 +11,7 @@ pub(super) use preparation::enforce_minimax_m31_thinking;
 pub use preparation::Preprocessor;
 
 use crate::buckets_reorg::BucketResolver;
-use crate::config::{SessionAffinityMode, DEFAULT_MIN_LOAD_CHOICES};
+use crate::config::{AffinityConfig, SessionAffinityMode, DEFAULT_MIN_LOAD_CHOICES};
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::off_worker;
 use crate::policies::registry::{PdPoolResolver, PdResolveError};
@@ -457,6 +457,35 @@ fn has_untried_worker(ctx: &AppContext, model: &ModelId, excluded: &[WorkerId]) 
     untried(WorkerMode::Plain) || (untried(WorkerMode::Prefill) && untried(WorkerMode::Decode))
 }
 
+struct EndSession {
+    ctx: Arc<AppContext>,
+    model: ModelId,
+    key: String,
+}
+
+impl Drop for EndSession {
+    fn drop(&mut self) {
+        if let ChatRouting::Reorg(resolvers) = &self.ctx.chat_routing {
+            if let Some(resolver) = resolvers.get(&self.model) {
+                resolver.release_session(&self.model, &self.key);
+            }
+        }
+    }
+}
+
+fn final_session_key<'a>(
+    affinity: Option<&AffinityConfig>,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    let affinity = affinity?;
+    affinity.max_active_sessions_per_worker?;
+    let end = nonempty_header(headers, &affinity.session_end_header)?.trim();
+    if end != "1" && !end.eq_ignore_ascii_case("true") && !end.eq_ignore_ascii_case("yes") {
+        return None;
+    }
+    nonempty_header(headers, &affinity.session_id_header)
+}
+
 /// A model's routing state, resolved before the request is prepared.
 enum ModelRouting<'a> {
     Legacy(Arc<dyn Policy>),
@@ -488,7 +517,7 @@ impl<'a> ModelRouting<'a> {
     /// backoff, on workers it has not tried, up to `--retry-max-attempts`.
     async fn dispatch(
         &self,
-        ctx: &AppContext,
+        ctx: &Arc<AppContext>,
         mut request: PreparedRequest,
         headers: HeaderMap,
         start: Instant,
@@ -530,6 +559,23 @@ impl<'a> ModelRouting<'a> {
                 forward_request(ctx, &mut request, workers, headers.clone(), start, duration)
                     .await?;
             if attempt.retry_excluding.is_empty() {
+                if let Self::Reorg(resolver) = self {
+                    if let Some(key) =
+                        final_session_key(ctx.config.model.affinity.as_ref(), &headers)
+                    {
+                        if request.streaming {
+                            let guard = EndSession {
+                                ctx: Arc::clone(ctx),
+                                model: request.model,
+                                key: key.to_owned(),
+                            };
+                            return Ok(attempt
+                                .response
+                                .map(|body| crate::server::inflight::track_body(body, guard)));
+                        }
+                        resolver.release_session(&request.model, key);
+                    }
+                }
                 return Ok(attempt.response);
             }
             excluded.extend(attempt.retry_excluding);
@@ -1031,6 +1077,20 @@ mod tests {
             ..crate::workers::WireProtocol::Http1.into()
         };
         Arc::new(Worker::with_cb_config(spec, None, profile))
+    }
+
+    #[test]
+    fn session_end_only_releases_capped_bindings() {
+        let mut affinity = AffinityConfig::default();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "agent".parse().unwrap());
+        headers.insert("x-session-end", "true".parse().unwrap());
+        assert_eq!(final_session_key(Some(&affinity), &headers), None);
+
+        affinity.max_active_sessions_per_worker = Some(1);
+        assert_eq!(final_session_key(Some(&affinity), &headers), Some("agent"));
+        headers.remove("x-session-end");
+        assert_eq!(final_session_key(Some(&affinity), &headers), None);
     }
 
     #[test]

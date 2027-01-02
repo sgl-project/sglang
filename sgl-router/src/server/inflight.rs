@@ -62,21 +62,21 @@ impl Drop for InflightGuard {
 
 /// A response body that holds `guard` until the last frame is yielded or the
 /// body is dropped.
-struct TrackedBody {
+struct TrackedBody<G> {
     inner: Body,
-    _guard: InflightGuard,
+    _guard: G,
 }
 
 /// Wrap `body` so the exchange stays counted for as long as the client is
 /// still being written to.
-pub fn track_body(body: Body, guard: InflightGuard) -> Body {
+pub fn track_body<G: Send + Unpin + 'static>(body: Body, guard: G) -> Body {
     Body::new(TrackedBody {
         inner: body,
         _guard: guard,
     })
 }
 
-impl HttpBody for TrackedBody {
+impl<G: Unpin> HttpBody for TrackedBody<G> {
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -84,8 +84,6 @@ impl HttpBody for TrackedBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        // `Body` and `InflightGuard` are both `Unpin`, so the projection is a
-        // plain field borrow rather than anything `pin-project` is needed for.
         Pin::new(&mut self.get_mut().inner).poll_frame(cx)
     }
 
