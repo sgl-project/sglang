@@ -101,16 +101,37 @@ def beam_trie_logits(
     lm_head: VocabParallelEmbedding,
     logits_metadata: LogitsMetadata,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Logits and full-vocabulary normalizer of a processor with a trie head.
-    Dense rows keep LM-head rounding like the compact head, so they bypass the
-    logits buffer."""
+    """Logits and full-vocabulary normalizer of a processor with a trie head."""
     head_output = compute_beam_trie_logits(
         processor, hidden_states, lm_head, logits_metadata
     )
     if head_output is None:
-        logits = processor._get_logits(
-            hidden_states, lm_head, logits_metadata, use_logits_buffer=False
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
         )
+
+        # Ordinary decode graphs share one full-vocabulary output across buckets.
+        # Prefill, eager and dense beam fallback still own their outputs.
+        share_output = (
+            logits_metadata.beam_trie_levels is None
+            and logits_metadata.forward_mode.is_decode()
+            and get_is_capture_mode()
+        )
+        # With explicit FP32 output, out= selects mm.dtype_out and bypasses
+        # the batch-invariant mm.dtype kernel. Project without out= to preserve
+        # bitwise results, then copy into the shared buffer so buckets don't
+        # retain separate full-vocabulary tensors.
+        copy_after_projection = share_output and (
+            processor.use_fp32_lm_head or processor.use_fp32_lm_head_output
+        )
+        logits = processor._get_logits(
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            use_logits_buffer=share_output and not copy_after_projection,
+        )
+        if copy_after_projection:
+            logits = processor._copy_logits_to_buffer(logits, logits_metadata)
         return logits, None
     return head_output.logits, head_output.normalizer
 
