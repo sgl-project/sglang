@@ -1938,12 +1938,16 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def precompile_prefill_kernels(self, attn, indexer, q_dtype) -> None:
         """Compile the variants that start-up batches miss: they reach only some
-        key-split levels of the scorer and, without a prefix, no paged prefill."""
+        key-split levels of the scorer and, without a prefix, no paged prefill. With
+        small or no captured prefill sizes they miss the fused top-k of gfx95 too."""
         precompile_qsa_mqa_prefill_relative(
             indexer.index_n_heads,
             indexer.index_head_dim,
             self.token_to_kv_pool.qsa_compressed_dtype,
             self.device,
+        )
+        indexer.precompile_fused_prefill_topk(
+            self.token_to_kv_pool.qsa_compressed_dtype
         )
         if self._fp4_kv(attn.layer_id) is None:
             kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)

@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -41,6 +42,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
@@ -58,6 +60,92 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+# The fused prefill top-k runs one CTA per 32 rows over their whole key range, so fewer
+# rows than this (256 CTAs) leave compute units of an MI355X idle.
+_FUSED_TOPK_MIN_ROWS = 8192
+# It stores a row's columns in 16 bits.
+_FUSED_TOPK_MAX_ROW_KEYS = 1 << 16
+
+
+def _use_fused_prefill_topk(
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    max_row_keys: int,
+    block_topk: int,
+    compress_ratio: int,
+    defer_expansion: bool,
+) -> bool:
+    """Whether a gfx95 relative prefill selection takes qsa_prefill_fused_topk: 4 bf16
+    heads of 128 dims, top-512 blocks of 4 tokens expanded here, outside batch-invariant
+    mode. Its tie rule fits every SGLANG_TOPK_V2_MODE: 2 asks for it, 0 and 1 for none.
+    """
+    return (
+        envs.SGLANG_ROCM_QSA_FUSED_PREFILL_TOPK.get()
+        and not defer_expansion
+        and q.dtype == compressed_keys.dtype == torch.bfloat16
+        and q.shape[0] >= _FUSED_TOPK_MIN_ROWS
+        and max_row_keys <= _FUSED_TOPK_MAX_ROW_KEYS
+        and block_topk == 512
+        and compress_ratio == 4
+        and tuple(q.shape[1:]) == (4, 128)
+        and tuple(compressed_keys.shape[1:]) == (1, 128)
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
+def _select_prefill_tokens_fused(
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths_for_rows: torch.Tensor,
+    output: torch.Tensor,
+    block_topk: int,
+    compress_ratio: int,
+    token_topk: int,
+) -> torch.Tensor:
+    """select_prefill_tokens' relative path without the fp32 logits. It ranks the undivided
+    scores (dividing by sqrt(head_dim) never reorders two), gives ties at the k-th score
+    to the smallest block indices (topk_v2's mode 2) and writes blocks in ascending order."""
+    from sglang.kernels.ops.attention.qsa_prefill_fused_topk_hip import (
+        qsa_prefill_fused_topk,
+        qsa_prefill_fused_topk_row_bytes,
+    )
+
+    q = q.contiguous()
+    keys = compressed_keys[:, 0].contiguous()
+    starts = row_starts.to(torch.int32).contiguous()
+    ends = row_ends.to(torch.int32).contiguous()
+    positions = query_positions.to(torch.int64)
+    sequence_lengths = sequence_lengths_for_rows.to(torch.int32)
+    # The candidate workspace stays within the logits budget, in row chunks of equal
+    # size, so that none is left with too few rows to fill the GPU.
+    rows = q.shape[0]
+    max_chunk_rows = max(
+        1,
+        _QSA_PREFILL_LOGITS_BUDGET_BYTES
+        // qsa_prefill_fused_topk_row_bytes(block_topk),
+    )
+    num_chunks = -(-rows // max_chunk_rows)
+    row_chunk_size = -(-rows // num_chunks)
+    for row_start in range(0, rows, row_chunk_size):
+        chunk_slice = slice(row_start, row_start + row_chunk_size)
+        qsa_prefill_fused_topk(
+            q[chunk_slice],
+            keys,
+            starts[chunk_slice],
+            ends[chunk_slice],
+            positions[chunk_slice],
+            sequence_lengths[chunk_slice],
+            output[chunk_slice],
+            topk=block_topk,
+            compress_ratio=compress_ratio,
+            token_topk=token_topk,
+        )
+    return output
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -533,6 +621,28 @@ class QSAIndexer(MultiPlatformOp):
         )
         return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
 
+    def precompile_fused_prefill_topk(self, dtype: torch.dtype) -> None:
+        """Build the fused prefill top-k if this indexer's selections can take it."""
+        q = torch.empty(
+            (_FUSED_TOPK_MIN_ROWS, self.index_n_heads, self.index_head_dim),
+            dtype=dtype,
+            device="meta",
+        )
+        if (
+            HAS_TILELANG
+            and is_gfx95_supported()
+            and _use_fused_prefill_topk(
+                q, q[:, :1], 1, self.block_topk, self.compress_ratio, False
+            )
+        ):
+            from sglang.kernels.ops.attention.qsa_prefill_fused_topk_hip import (
+                precompile_qsa_prefill_fused_topk,
+            )
+
+            precompile_qsa_prefill_fused_topk(
+                self.block_topk, self.compress_ratio, self.token_topk
+            )
+
     def select_prefill_tokens(
         self,
         q: torch.Tensor,
@@ -575,6 +685,30 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and HAS_TILELANG
         )
+        if (
+            relative
+            and is_gfx95_supported()
+            and _use_fused_prefill_topk(
+                q,
+                compressed_keys,
+                max_row_keys,
+                self.block_topk,
+                self.compress_ratio,
+                defer_expansion,
+            )
+        ):
+            return _select_prefill_tokens_fused(
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                query_positions,
+                sequence_lengths_for_rows,
+                output,
+                self.block_topk,
+                self.compress_ratio,
+                self.token_topk,
+            )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
             max_row_keys if relative else compressed_keys.shape[0],
