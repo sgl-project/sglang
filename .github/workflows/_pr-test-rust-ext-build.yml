@@ -214,7 +214,7 @@ jobs:
           key: ${{ steps.target-key.outputs.key }}
           restore-keys: ${{ steps.target-key.outputs.restore-prefix }}
 
-      - name: Build extension modules
+      - name: "Build: Rust extension modules"
         env:
           # Empty when the target cache steps were skipped.
           CACHED_TARGET_DIR: ${{ steps.target-key.outputs.dir }}

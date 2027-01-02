@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.vlm_utils import IMAGE_MAN_IRONING_URL
+from sglang.test.vlm_utils import IMAGE_MAN_IRONING_URL, get_or_download_file
 
 register_cuda_ci(est_time=100, stage="extra-a", runner_config="1-gpu-large")
 
@@ -22,14 +22,11 @@ class TestNemotron35Rerank(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
-        response = requests.get(IMAGE_MAN_IRONING_URL, timeout=30)
-        response.raise_for_status()
+        with open(get_or_download_file(IMAGE_MAN_IRONING_URL), "rb") as image_file:
+            encoded_image = base64.b64encode(image_file.read()).decode()
         image = {
             "type": "image_url",
-            "image_url": {
-                "url": "data:image/png;base64,"
-                + base64.b64encode(response.content).decode()
-            },
+            "image_url": {"url": f"data:image/png;base64,{encoded_image}"},
         }
         cls.query = "What is the man doing?"
         cls.image = image

@@ -21,14 +21,15 @@ Usage:
     )
 """
 
+import contextlib
 import contextvars
 import functools
 import logging
 import pkgutil
 import sys
 import types
-from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Iterator
 from enum import Enum
 from typing import ClassVar, NamedTuple
 
@@ -42,7 +43,8 @@ class HookSource(NamedTuple):
     dist_name: str | None  # distribution name, e.g. "sglang_xpu_platform"
 
 
-# Set by load_plugins() around each plugin's func() call, read by register().
+# Set by load_plugins() around each plugin's func() call and by registering_as(),
+# read by register().
 _current_plugin_source: contextvars.ContextVar[HookSource | None] = (
     contextvars.ContextVar("_current_plugin_source", default=None)
 )
@@ -70,9 +72,10 @@ class HookRegistry:
     """
     Global registry for function/method/class hooks.
 
-    Thread safety: All registration should happen during load_plugins()
-    phase (single-threaded). apply_hooks() should be called once before the
-    engine starts serving requests.
+    Thread safety: registration is single-threaded and happens before any
+    worker or model is built: during load_plugins(), or at the start of a model
+    process for hooks that depend on the server arguments. apply_hooks() runs
+    after each phase and skips targets it has already patched.
     """
 
     _hooks: ClassVar[dict[str, list[tuple[HookType, Callable, HookSource | None]]]] = (
@@ -133,8 +136,8 @@ class HookRegistry:
                 - REPLACE: fn(*args, **kwargs) -> result   (function replacement)
                            MyClass                         (class replacement)
             hook_type: Type of hook (default: AFTER).
-            source: Optional source info. If None, auto-read from context var
-                set by ``load_plugins()``.
+            source: Optional source info. If None, the source of the enclosing
+                ``registering_as()`` block, or the one ``load_plugins()`` sets.
             required: If True (default), ``load_plugins()`` raises when this
                 hook is not applied even if its plugin is not in
                 ``SGLANG_REQUIRED_PLUGINS``. When False, a failure is only
@@ -184,14 +187,15 @@ class HookRegistry:
         """
         Apply all registered hooks to their target functions/classes.
 
-        This performs the actual monkey-patching. Should be called once after
-        all plugins have been loaded and before the engine starts.
+        This performs the actual monkey-patching. Called after each registration
+        phase and before the engine starts; targets already patched are skipped.
 
         Targets with class REPLACE hooks are applied first, so that
         subsequent method-level hooks (AROUND, BEFORE, AFTER) on child
         attributes resolve against the *replaced* class rather than the
         original.
         """
+        applied = Counter()
         sorted_items = sorted(cls._hooks.items(), key=cls._target_sort_key)
         for target, hooks in sorted_items:
             if target in cls._patched:
@@ -208,9 +212,15 @@ class HookRegistry:
                 cls._patched.add(target)
                 cls._applied_count[target] = len(hooks)
                 cls._failed_targets.pop(target, None)
+                applied.update(_format_source(source) for _, _, source in hooks)
             except Exception as e:
                 cls._failed_targets[target] = e
                 logger.exception("Failed to apply hooks to %s", target)
+        if applied:
+            logger.info(
+                "Applied plugin hooks: %s",
+                "; ".join(f"{n} ({source})" for source, n in sorted(applied.items())),
+            )
 
     @staticmethod
     def _target_sort_key(item):
@@ -350,12 +360,28 @@ class HookRegistry:
                 )
 
         sources = sorted({_format_source(src) for _, _, src in hooks})
-        logger.info(
+        logger.log(
+            logging.INFO if has_replace else logging.DEBUG,
             "Applied %d hook(s) to %s (from: %s)",
             len(hooks),
             target,
             ", ".join(sources),
         )
+
+    @classmethod
+    @contextlib.contextmanager
+    def registering_as(cls, source: HookSource) -> Iterator[None]:
+        """Attribute the hooks registered inside the block to ``source``."""
+        token = _current_plugin_source.set(source)
+        try:
+            yield
+        finally:
+            _current_plugin_source.reset(token)
+
+    @classmethod
+    def hook_counts(cls) -> dict[str, int]:
+        """The number of hooks registered on each target."""
+        return {target: len(hooks) for target, hooks in cls._hooks.items()}
 
     @classmethod
     def reset(cls):

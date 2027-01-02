@@ -1637,7 +1637,7 @@ def run_bench_server_batch(
     try:
         return run_benchmark(server_args=server_args, bench_args=bench_args)
     finally:
-        kill_process_tree(process.pid)
+        terminate_and_kill_process_tree(process)
 
 
 def lcs(X, Y):
@@ -3061,3 +3061,17 @@ def _repo_relative_path(filepath: str) -> str:
 
     except Exception:
         return Path(filepath).name
+
+
+def cuda_sync_error(fn):
+    """The RuntimeError torch raises if `fn` synchronizes, or None."""
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        fn()
+    except RuntimeError as exc:
+        return exc
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
+    return None

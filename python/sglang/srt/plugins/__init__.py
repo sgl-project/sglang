@@ -68,9 +68,9 @@ def load_plugins_by_group(
         logger.debug("No plugins found for group %s.", group)
         return {}
 
-    logger.info("Available plugins for group %s:", group)
+    logger.debug("Available plugins for group %s:", group)
     for ep in discovered:
-        logger.info("  - %s -> %s", ep.name, ep.value)
+        logger.debug("  - %s -> %s", ep.name, ep.value)
 
     plugins: dict[str, tuple[Callable[[], Any], str | None]] = {}
     for ep in discovered:
@@ -98,7 +98,7 @@ def load_plugins_by_group(
         try:
             func = ep.load()
             plugins[ep.name] = (func, dist_name)
-            logger.info("Loaded plugin %s from group %s", ep.name, group)
+            logger.debug("Loaded plugin %s from group %s", ep.name, group)
         except Exception as e:
             if ep.name in required_plugins:
                 raise RuntimeError(f"Required plugin {ep.name!r} failed to load") from e

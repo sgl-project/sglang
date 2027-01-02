@@ -4,8 +4,10 @@ import pytest
 import torch
 import torch.nn as nn
 
-from sglang.multimodal_gen.runtime.managers.memory_managers import host_memory_budget
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     GIB_BYTES,
     HOST_COPY_RESERVE_BYTES,
     HostPinBudget,

@@ -1,6 +1,7 @@
 """Unit tests for PD prefill async draft D2H and DSA/Mamba state indices."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -50,7 +51,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         self.assertEqual(pp_no_draft.next_token_ids.device.type, "cpu")
         self.assertIsNone(pp_no_draft.prefill_draft_host)
 
-        with envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
+        with envs.SGLANG_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
             self.assertEqual(metadata_buffer_device(), "cuda")
             self.assertEqual(metadata_buffer_device(custom_mem_pool=object()), "cpu")
 
@@ -85,13 +86,14 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             w = Mock(
                 speculative_algorithm=SA.EAGLE,
                 _async_copy_disagg_draft_to_cpu=enabled,
+                draft_runner=object(),
+                draft_parallel_layout=None,
             )
-            w._draft_worker = w.draft_worker
             w.target_worker.forward_batch_generation.return_value = (
                 GenerationBatchResult(logits_output=Mock())
             )
-            w.draft_worker._draft_extend_for_prefill.return_value = d
-            with patch(f"{ew}.draft_tp_context"), patch(f"{ew}.spec_stage_span"):
+            w._draft_extend_for_prefill.return_value = d
+            with patch(f"{ew}.draft_scope"), patch(f"{ew}.spec_stage_span"):
                 out = EAGLEWorkerV2._forward_prefill_batch(
                     w, NS(seq_lens=None, reqs=reqs, chunked_req=ch)
                 )
@@ -195,8 +197,12 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             s.req_to_token_pool.req_index_to_mamba_index_mapping = torch.tensor(
                 [7], dtype=torch.int32, device=_DEV
             )
-            kv_args = s.disagg_prefill_bootstrap_queue.kv_manager.kv_args
-            kv_args.state_types, kv_args.state_sub_pools = [stype], [None]
+            s.disagg_prefill_bootstrap_queue.kv_manager.kv_args = NS(
+                state_types=[stype],
+                state_sub_pools=[None],
+                state_page_scopes=[None],
+                state_page_sub_pools=[None],
+            )
             sender = Mock(supports_host_tensor_indices=host)
             sender.kv_mgr = NS(kv_shard_size=1, enable_all_cp_ranks_for_transfer=False)
             r = Mock(
@@ -218,6 +224,37 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 self.assertEqual(seen[0].shape, (1,))
                 self.assertEqual(args[1][0].shape, (1,))
             assert_array_equal(args[1][0], [3, 4] if stype == st.DSA else [107])
+
+    def test_pp_local_result_async_draft_copy(self):
+        t = torch.ones((1, 4), device=_DEV)
+        draft = EagleDraftInput(
+            hidden_states=t, topk_p=t, topk_index=t.long(), dsa_topk_indices=t.int()
+        )
+        r1, r2 = object(), object()
+        for enabled, reqs, ch, want in (
+            (True, [r1], None, True),
+            (True, [r1], r1, False),
+            (True, [r1, r2], r2, True),
+            (False, [r1], None, False),
+        ):
+            s = SchedulerPPMixin()
+            s.pp_group = NS(is_last_rank=True)
+            s._pp_prefill_draft_async_d2h = enabled
+            s.copy_stream_ctx, s.copy_stream, s.schedule_stream = (
+                nullcontext(),
+                Mock(),
+                object(),
+            )
+            s._pp_local_outputs = {0: (object(), object())}
+            s._pp_prep_batch_result = lambda *_a: GenerationBatchResult(
+                next_token_ids=torch.tensor([7], device=_DEV), next_draft_input=draft
+            )
+            s._pp_result_done_event = lambda _m: "done"
+            _, res, ev = s._pp_make_local_result(NS(reqs=reqs, chunked_req=ch), None, 0)
+            if _DEV.type == "cuda":
+                torch.cuda.synchronize()
+            self.assertEqual((ev, res.next_token_ids.tolist()), ("done", [7]))
+            self.assertEqual(res.prefill_draft_host is not None, want)
 
 
 if __name__ == "__main__":
