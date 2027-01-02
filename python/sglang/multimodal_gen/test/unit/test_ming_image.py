@@ -414,7 +414,7 @@ def test_encoder_loader_resolves_parallel_policy(
         MingImageEncoderConfig,
     )
     from sglang.multimodal_gen.runtime.loader.component_loaders import ming_image
-    from sglang.multimodal_gen.runtime.models.encoders import base
+    from sglang.multimodal_gen.runtime.models.encoders import base, folding
 
     config = MingImageEncoderConfig(parallel_folding_mode="world")
     config.arch_config.hidden_size = hidden
@@ -429,7 +429,7 @@ def test_encoder_loader_resolves_parallel_policy(
         lambda *, component_path: components[component_path.rsplit("/", 1)[-1]],
     )
     monkeypatch.setattr(base, "get_world_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(base, "group_has_measured_topology", lambda group: measured)
+    monkeypatch.setattr(folding, "group_has_measured_topology", lambda group: measured)
     args = SimpleNamespace(
         pipeline_config=SimpleNamespace(
             text_encoder_configs=(config,), text_encoder_precisions=("bf16",)

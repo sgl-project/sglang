@@ -3,7 +3,6 @@ from dataclasses import dataclass, field
 from typing import Callable, Tuple
 
 import torch
-import torchvision.transforms.functional as TF
 from einops import rearrange
 from PIL import Image
 
@@ -233,6 +232,8 @@ class JoyImageEditPipelineConfig(ImagePipelineConfig):
 
         scale = max(bh / h, bw / w)
         resize_h, resize_w = math.ceil(h * scale), math.ceil(w * scale)
+
+        import torchvision.transforms.functional as TF
 
         img = TF.resize(
             img,

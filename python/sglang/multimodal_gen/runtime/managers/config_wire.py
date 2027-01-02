@@ -5,6 +5,7 @@ Only the launching process supplies bindings. Never use this codec on a socket.
 """
 
 import importlib
+import sys
 from dataclasses import is_dataclass
 from enum import Enum
 from pathlib import Path
@@ -13,7 +14,6 @@ from types import FunctionType, SimpleNamespace
 import addict
 import msgspec
 import torch
-from diffusers.image_processor import VaeImageProcessor
 
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder
 
@@ -35,7 +35,10 @@ class ConfigEncoder(MediaEncoder):
             return ["attention_options", self.pack(dict(obj))]
         if type(obj).__qualname__ == "_DefaultTokenizerName":
             return ["default_tokenizer"]
-        if type(obj) is VaeImageProcessor:
+        # An instance exists only once its module is imported, so this check does
+        # not import diffusers in a launcher that has none.
+        diffusers_images = sys.modules.get("diffusers.image_processor")
+        if type(obj) is getattr(diffusers_images, "VaeImageProcessor", None):
             return ["vae_processor", self.pack(dict(obj.config))]
         if isinstance(obj, Enum):
             self.register(type(obj))
@@ -95,6 +98,8 @@ class ConfigDecoder(MediaDecoder):
 
             return _DEFAULT_TOKENIZER_NAME
         if tag == "vae_processor":
+            from diffusers.image_processor import VaeImageProcessor
+
             return VaeImageProcessor.from_config(self.unpack(args[0]))
         if tag == "binding":
             return self.bindings[args[0]]

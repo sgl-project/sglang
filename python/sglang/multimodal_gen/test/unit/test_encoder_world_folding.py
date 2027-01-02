@@ -16,12 +16,13 @@ from sglang.multimodal_gen.configs.models.encoders import (
 from sglang.multimodal_gen.configs.models.encoders.t5 import T5Config
 from sglang.multimodal_gen.configs.pipeline_configs import PipelineConfig
 from sglang.multimodal_gen.runtime.models.encoders import base as _base_mod
-from sglang.multimodal_gen.runtime.models.encoders.base import (
+from sglang.multimodal_gen.runtime.models.encoders import folding as _folding_mod
+from sglang.multimodal_gen.runtime.models.encoders.base import finalize_encoder_folding
+from sglang.multimodal_gen.runtime.models.encoders.folding import (
     FOLD_MIN_HIDDEN_SIZE,
     _encoder_dims_divide,
     encoder_dp_worthwhile,
     encoder_folding_worthwhile,
-    finalize_encoder_folding,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -274,7 +275,7 @@ def _finalize(
         lambda config: SimpleNamespace(world_size=group_size),
     )
     monkeypatch.setattr(
-        _base_mod, "group_has_measured_topology", lambda group: measured
+        _folding_mod, "group_has_measured_topology", lambda group: measured
     )
     enc = _enc(hidden, heads, inter)
     enc.parallel_folding_mode = mode

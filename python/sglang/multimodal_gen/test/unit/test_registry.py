@@ -1127,15 +1127,23 @@ def test_the_launcher_resolves_h3_without_the_pipeline_stack():
     import the pipeline, which brings every loader and the quantization
     registry. The same holds for the stage constants that MAGI-2 checks, for the
     --quantization-overrides rules and, when the checkpoint is sized, for the
-    ranks that share an encoder and the weights that H3 rebuilds."""
+    ranks that share an encoder and the weights that H3 rebuilds. H3 needs none
+    of the large libraries listed below for this or to pack its config. Its
+    ServerArgs validation, which does not run here, imports some of them."""
     code = """
 import sys
 from types import SimpleNamespace
+
+import torch
+
+# A device backend that torch loads by itself can bring some of the libraries.
+with_torch = set(sys.modules)
 from sglang.multimodal_gen import registry
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
+from sglang.multimodal_gen.runtime.managers.worker_bootstrap import ServerArgsPayload
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
 
@@ -1178,6 +1186,9 @@ tuner._checkpoint_configs["text_encoder"] = {
 }
 assert tuner._resolved_encoder_ranks("text_encoder") == 2
 assert args.pipeline_config.auto_resident_weight_savings_gb(args) == 0.0
+ServerArgsPayload.capture(args.pipeline_config)
+libraries = sys.modules.keys() - with_torch
+# The text config of MAGI-2 comes from transformers, which brings torch._dynamo.
 Magi2PipelineConfig().check_stage_invariants()
 ServerArgs._normalize_quantization_overrides(
     SimpleNamespace(quantization="fp8", quantization_overrides=["blocks.0=mxfp4"])
@@ -1196,6 +1207,14 @@ heavy = [
     )
     if name in sys.modules
 ]
+heavy += libraries & {
+    "diffusers",
+    "torch._dynamo",
+    "torch.distributed.fsdp",
+    "torch.distributed.tensor",
+    "torchcodec",
+    "torchvision",
+}
 assert not heavy, heavy
 """
     result = subprocess.run(

@@ -73,7 +73,7 @@ def test_ordinary_pcm_has_a_decoded_sample_budget(monkeypatch, backend):
     stream = io.BytesIO()
     sf.write(stream, np.zeros((64, 2), dtype="float32"), 16000, format="WAV")
     payload = stream.getvalue()
-    monkeypatch.setattr(media_io, "_BACKEND", backend)
+    monkeypatch.setattr("sglang.srt.utils.video_decoder._BACKEND", backend)
 
     def limit(n):
         monkeypatch.setattr(media_io, "MAX_DECODED_BYTES", n)

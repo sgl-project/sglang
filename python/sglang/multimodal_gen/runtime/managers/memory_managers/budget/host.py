@@ -20,7 +20,6 @@ from collections.abc import Iterable
 
 import psutil
 import torch
-from torch.distributed.tensor import DTensor
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -399,6 +398,8 @@ def pin_benefit_bytes(*, weight_bytes: int, uses_per_request: int) -> int:
 
 def tensor_storage_bytes(tensors: Iterable[torch.Tensor]) -> int:
     """Physical bytes backing tensors, deduplicated across aliases and views."""
+    from torch.distributed.tensor import DTensor
+
     seen: set[tuple[torch.device, int]] = set()
     total = 0
     for tensor in tensors:

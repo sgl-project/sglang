@@ -1171,7 +1171,7 @@ class ServerArgsAutoTuner:
         encoder_config = self._encoder_config_for_component(component_name)
         if encoder_config is None:
             return tp_size
-        from sglang.multimodal_gen.runtime.models.encoders.base import (
+        from sglang.multimodal_gen.runtime.models.encoders.folding import (
             resolve_encoder_dims_config,
             should_keep_encoder_folding,
         )

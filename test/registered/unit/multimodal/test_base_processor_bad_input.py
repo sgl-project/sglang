@@ -137,7 +137,7 @@ class TestBadInputIsClientError(CustomTestCase):
     def test_undecodable_video_bytes(self):
         # Decoder is patched so no codec backend needs to be installed.
         with patch(
-            "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
+            "sglang.srt.utils.video_decoder.VideoDecoderWrapper",
             side_effect=RuntimeError("invalid data found when processing input"),
         ):
             self._assert_client_error(b"definitely not a video", Modality.VIDEO)

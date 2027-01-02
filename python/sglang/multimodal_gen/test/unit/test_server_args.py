@@ -2772,7 +2772,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     _P2P_TOPOLOGY_TARGET = (
-        "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"
+        "sglang.multimodal_gen.runtime.models.encoders.folding."
+        "group_has_measured_topology"
     )
 
     @staticmethod
@@ -3249,7 +3250,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         # without it each rank would hold the whole 62 GiB TE, so speed places
         # like auto
         target = (
-            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "sglang.multimodal_gen.runtime.models.encoders.folding."
             "group_has_measured_topology"
         )
         for p2p, mode in ((True, RESIDENT), (False, LAYERWISE_OFFLOAD)):
@@ -3300,7 +3301,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         # fit a 96 GB card whatever another process holds; free memory is never
         # read (reading it would leave a CUDA context on every GPU)
         target = (
-            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "sglang.multimodal_gen.runtime.models.encoders.folding."
             "group_has_measured_topology"
         )
         with patch(target, return_value=True):
