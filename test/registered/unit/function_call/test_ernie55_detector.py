@@ -32,6 +32,7 @@ class TestErnie5_5ToolCallParser(CustomTestCase):
             ("string", "null", "null"),
             ("string", "none", "none"),
             ("string", "nil", "nil"),
+            ("integer", "\nnull\n", None),
         ):
             with self.subTest(ptype=ptype, raw=raw):
                 tools = [
@@ -143,6 +144,15 @@ class TestErnie5_5ToolCallStreaming(CustomTestCase):
             for size in (1, 3, len(text)):
                 with self.subTest(case=name, chunk=size):
                     self.assertEqual(_stream(text, size), expected)
+
+    def test_string_keeps_boundary_newlines(self):
+        for value in ("\npath\n", "\n\n"):
+            text = _block(_invoke("f", _param("path", value)))
+            result = Ernie5_5Detector().detect_and_parse(text, _STREAM_TOOLS)
+            self.assertEqual(json.loads(result.calls[0].parameters), {"path": value})
+            for size in (1, len(text)):
+                with self.subTest(value=value, size=size):
+                    self.assertEqual(_stream(text, size)[1], [{"path": value}])
 
     def test_string_value_streams_before_its_end_tag(self):
         detector = Ernie5_5Detector()

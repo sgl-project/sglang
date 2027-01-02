@@ -573,7 +573,7 @@ class InvokeFormatDetector(BaseFormatDetector):
             r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
         )
         self.tool_call_parameter_regex = re.compile(
-            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)$", re.DOTALL
+            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)\Z", re.DOTALL
         )
 
     @abstractmethod
@@ -597,7 +597,7 @@ class InvokeFormatDetector(BaseFormatDetector):
                     continue
                 pidx = ptxt.index('">')
                 pname = ptxt[:pidx].strip()
-                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
+                pval = ptxt[pidx + 2 :]
                 params[pname] = self._parse_parameter(fname, pname, pval, tools)
             raw = {"name": fname, "arguments": params}
             try:

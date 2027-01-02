@@ -400,6 +400,8 @@ class MinimaxM2Detector(InvokeFormatDetector):
                     break
 
         param_types = extract_types_from_schema(param_config.get(pname))
+        if not any(t.lower() in ("string", "str", "text") for t in param_types):
+            pval = pval.strip("\n")
         return self._convert_param_value_with_types(pval, param_types)
 
     def supports_structural_tag(self) -> bool:
