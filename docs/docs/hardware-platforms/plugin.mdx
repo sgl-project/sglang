@@ -158,9 +158,19 @@ The loader is called at these SRT entry points:
       <td>Before <code>server_args.check_server_args()</code></td>
     </tr>
     <tr>
+      <td><code>engine.py</code> <code>attach_tokenizer_worker()</code></td>
+      <td>Subprocess</td>
+      <td>Before reading the parent engine's configuration</td>
+    </tr>
+    <tr>
       <td><code>scheduler.py</code> <code>run_scheduler_process()</code></td>
       <td>Subprocess</td>
       <td>Before <code>Scheduler()</code> construction</td>
+    </tr>
+    <tr>
+      <td><code>disaggregation/encoder</code> <code>launch_encoder()</code>, <code>launch_dp_worker()</code></td>
+      <td>Subprocess</td>
+      <td>Before <code>MMEncoder()</code> construction</td>
     </tr>
   </tbody>
 </table>
@@ -1255,6 +1265,57 @@ Target paths use fully-qualified dotted notation. Both formats are supported:
   </tbody>
 </table>
 
+### Video decoder backends
+
+`--video-decoder-backend` selects the library that `VideoDecoderWrapper` decodes video inputs with. `auto`, the default, takes torchcodec when it is importable and decord otherwise; it never selects a plugin backend. To add a library, subclass `VideoDecoderBackend` and register a factory for it from your general plugin entry point (`sglang.srt.plugins`):
+
+```python
+from sglang.srt.utils.video_decoder import (
+    VideoDecoderBackend,
+    register_video_decoder_backend,
+)
+
+
+class MyHardwareDecoder(VideoDecoderBackend):
+    def __init__(self, source, *, device, num_decode_threads):
+        import my_decoder_library  # imported only when this backend is selected
+
+        self._video = my_decoder_library.open(source, device=device)
+
+    def __len__(self):
+        return self._video.num_frames
+
+    @property
+    def avg_fps(self):
+        return self._video.average_fps
+
+    @property
+    def device(self):
+        return str(self._video.device)
+
+    @property
+    def frame_shape(self):
+        return self._video.height, self._video.width
+
+    def get_frames_at(self, indices):
+        return self._video.read(indices)
+
+
+def register():
+    register_video_decoder_backend("my_hardware_decoder", MyHardwareDecoder)
+```
+
+Select it with `--video-decoder-backend my_hardware_decoder`.
+
+- SGLang opens each video as `factory(source, *, device, num_decode_threads)`. `source` is a local path or the encoded bytes. `load_video` requests the platform's device type (for example, `"cuda"` or `"xpu"`) or `"cpu"` when hardware decoding is disabled. `num_decode_threads` is a hint (0 = auto).
+- Return NHWC uint8 RGB frames that stay valid after later reads. Use a NumPy array on the host or a torch tensor on a device. SGLang copies NumPy views with negative strides or a non-contiguous layout.
+- Open the video without decoding more than one frame. By default, `frame_shape` reads the first frame to get its height and width. Override it when metadata provides those dimensions, as in the example. SGLang uses the dimensions to check the decoded byte budget before each batch read.
+- Override the `device` property (default `"cpu"`) to report the actual decoding device, such as `"cuda:0"`. Callers can read it from `VideoDecoderWrapper.device`. SGLang may reopen a video with `device="cpu"` after a CUDA out-of-memory error, so serve that request on the CPU or decline it.
+- Let `MemoryError` and `torch.OutOfMemoryError` propagate so `load_video` can distinguish allocation failures from invalid video data.
+- Raise `ImportError` when the library is missing. `close()` does not follow a failed open, so release what `__init__` acquired before it raises. To decline a request, such as `device="cpu"` on a hardware-only decoder, register a function instead of the class and return `get_video_decoder_backend("auto")(source, device=device, num_decode_threads=num_decode_threads)` from it.
+- After [loading plugins](#plugin-loading-flow), workers validate the backend name when they configure media processing. Codec libraries load on demand.
+- In standalone code, call `load_plugins()` or `register_video_decoder_backend()` before `select_video_decoder_backend(name)`. Select once at startup and keep the selection fixed while videos are open. CPU retries use the process's current selection. If you build a multimodal processor, set `video_decoder_backend` in its `MultimodalProcessorConfig`.
+
 ---
 
 ## File Reference
@@ -1306,6 +1367,10 @@ Target paths use fully-qualified dotted notation. Both formats are supported:
     <tr>
       <td><code>sglang/srt/plugins/hook_registry.py</code></td>
       <td><code>HookRegistry</code>, <code>HookType</code>, <code>plugin_hook</code> decorator</td>
+    </tr>
+    <tr>
+      <td><code>sglang/srt/utils/video_decoder.py</code></td>
+      <td><code>VideoDecoderBackend</code>, <code>register_video_decoder_backend()</code>, <code>select_video_decoder_backend()</code>, <code>get_video_decoder_backend()</code></td>
     </tr>
   </tbody>
 </table>

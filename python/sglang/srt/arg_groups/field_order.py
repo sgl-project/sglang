@@ -648,5 +648,6 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_live_scale",
     "model_forward_backend",
     "hicache_mamba_size",
+    "video_decoder_backend",
 )
 # fmt: on
