@@ -444,30 +444,57 @@ class TestPLAKDADispatch(CustomTestCase):
         signature = inspect.signature(parent._run_dspark_cutedsl_mtp)
         self.assertEqual(signature, inspect.signature(override, eval_str=True))
         kwargs = {name: getattr(sentinel, name) for name in signature.parameters}
-        for enabled in (False, True):
-            for ring in (None, sentinel.ring):
-                with self.subTest(enabled=enabled, ring=ring):
-                    kwargs["replayssm_ring_indices"] = ring
-                    with (
-                        envs.SGLANG_SAIL_PLA.override(enabled),
-                        patch.object(parent, "_run_dspark_cutedsl_mtp") as native,
-                        patch.object(sail_kda, "decode_mtp") as pla,
-                    ):
-                        actual = override(**kwargs)
-                    if not enabled or ring is not None:
-                        self.assertIs(actual, native.return_value)
-                        native.assert_called_once_with(**kwargs)
-                        pla.assert_not_called()
-                    else:
-                        self.assertIs(actual, pla.return_value)
-                        pla.assert_called_once_with(
-                            **{
-                                k: v
-                                for k, v in kwargs.items()
-                                if k != "replayssm_ring_indices"
-                            }
-                        )
-                        native.assert_not_called()
+        native_only = ("replayssm_ring_indices", "draft_token_num", "is_ragged")
+        # Reachable override inputs: ragged batches with PLA enabled are rejected
+        # earlier by SailKDAAttnBackend._can_run_dspark_cutedsl_mtp.
+        reachable_cases = (
+            (False, False, None),
+            (False, False, sentinel.ring),
+            (False, True, None),
+            (False, True, sentinel.ring),
+            (True, False, None),
+            (True, False, sentinel.ring),
+        )
+        for enabled, is_ragged, ring in reachable_cases:
+            with self.subTest(enabled=enabled, is_ragged=is_ragged, ring=ring):
+                kwargs["is_ragged"] = is_ragged
+                kwargs["replayssm_ring_indices"] = ring
+                with (
+                    envs.SGLANG_SAIL_PLA.override(enabled),
+                    patch.object(parent, "_run_dspark_cutedsl_mtp") as native,
+                    patch.object(sail_kda, "decode_mtp") as pla,
+                ):
+                    actual = override(**kwargs)
+                if not enabled or ring is not None:
+                    self.assertIs(actual, native.return_value)
+                    native.assert_called_once_with(**kwargs)
+                    pla.assert_not_called()
+                else:
+                    self.assertIs(actual, pla.return_value)
+                    pla.assert_called_once_with(
+                        **{k: v for k, v in kwargs.items() if k not in native_only}
+                    )
+                    native.assert_not_called()
+
+    def test_sail_mtp_predicate_rejects_ragged_when_pla_enabled(self):
+        backend = self._build_kda_backend(sail_kda_backend.SailKDAAttnBackend, Mock())
+        backend.state_pool.replayssm_request_ring = False
+        pred_kwargs = dict(
+            layer=sentinel.layer,
+            mixed_qkv=sentinel.mixed_qkv,
+            a=sentinel.a,
+            b=sentinel.b,
+            draft_token_num=4,
+            ragged_layout=sentinel.ragged_layout,
+            conv_states=sentinel.conv_states,
+            ssm_states=sentinel.ssm_states,
+            intermediate_state_cache=None,
+            intermediate_conv_window_cache=sentinel.inter_conv,
+            retrieve_parent_token=None,
+            replayssm_rawv=sentinel.rawv,
+        )
+        with envs.SGLANG_SAIL_PLA.override(True):
+            self.assertFalse(backend._can_run_dspark_cutedsl_mtp(**pred_kwargs))
 
     def test_tracking_schedule_is_platform_specific(self):
         from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
