@@ -587,6 +587,39 @@ class ServingCompletionTestCase(unittest.TestCase):
             },
         )
 
+    def test_streaming_text_delta_flag_with_echo(self):
+        req = CompletionRequest(model="x", prompt="Prompt: ", stream=True, echo=True)
+        adapted_request, _ = self.sc._convert_to_internal_request(req)
+        seen_flag = []
+
+        async def _mock_generate(obj, raw_req):
+            seen_flag.append(getattr(obj, "_stream_text_delta", False))
+            for i, (delta, fr) in enumerate(
+                [("Hello", None), (" world", {"type": "stop", "matched": "<END>"})]
+            ):
+                yield {
+                    "text": delta,
+                    "_text_is_delta": True,
+                    "output_ids": list(range(1, i + 2)),
+                    "meta_info": {
+                        "id": "rid_delta_echo",
+                        "prompt_tokens": 2,
+                        "completion_tokens": i + 1,
+                        "finish_reason": fr,
+                    },
+                }
+
+        self.sc.tokenizer_manager.generate_request = _mock_generate
+        raw_chunks = self._collect_stream(adapted_request, req)
+        texts = [
+            c["text"]
+            for raw in raw_chunks
+            if raw.startswith("data: ") and raw.strip() != "data: [DONE]"
+            for c in json.loads(raw[len("data: ") :]).get("choices", [])
+        ]
+        self.assertEqual(seen_flag, [True])
+        self.assertEqual("".join(texts), "Prompt: Hello world")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

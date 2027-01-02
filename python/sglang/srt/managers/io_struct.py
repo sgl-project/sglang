@@ -1297,6 +1297,8 @@ class GenerateReqInput:
                 else None
             ),
         )
+        if getattr(self, "_stream_text_delta", False):
+            sub._stream_text_delta = True
         cache[i] = sub
         return sub
 

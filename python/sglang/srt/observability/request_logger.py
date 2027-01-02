@@ -175,6 +175,10 @@ class RequestLogger:
         _, skip_names, _ = self.metadata
         return self.log_requests and name not in (skip_names or ())
 
+    def logs_output_field_on_finish(self, name: str) -> bool:
+        _, _, out_skip_names = self.metadata
+        return self.log_requests and name not in (out_skip_names or ())
+
     def log_received_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
