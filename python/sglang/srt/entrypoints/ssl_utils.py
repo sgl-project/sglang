@@ -3,11 +3,35 @@
 import asyncio
 import logging
 import ssl
-from typing import Optional
+from pathlib import Path
+from typing import AsyncIterator, Optional
 
 from watchfiles import awatch
 
 logger = logging.getLogger(__name__)
+
+
+def _fingerprint(path: Path) -> Optional[tuple[int, ...]]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+
+
+async def _watch_files(*paths: str) -> AsyncIterator[None]:
+    # Watch directories as well as file inodes to catch atomic replacements.
+    files = [Path(path).absolute() for path in paths]
+    watch_paths = set(files) | {path.parent for path in files}
+    previous = [_fingerprint(path) for path in files]
+    # Periodic snapshots also cover writes to newly retargeted symlinks.
+    async for _ in awatch(
+        *watch_paths, recursive=False, rust_timeout=1000, yield_on_timeout=True
+    ):
+        current = [_fingerprint(path) for path in files]
+        if current != previous:
+            previous = current
+            yield
 
 
 class SSLCertRefresher:
@@ -44,7 +68,7 @@ class SSLCertRefresher:
     async def _watch_cert_key(self) -> None:
         """Watch cert and key files and reload on change."""
         try:
-            async for _changes in awatch(self._cert_path, self._key_path):
+            async for _ in _watch_files(self._cert_path, self._key_path):
                 logger.info(
                     "SSL cert/key file change detected, reloading: cert=%s key=%s",
                     self._cert_path,
@@ -65,7 +89,7 @@ class SSLCertRefresher:
         """Watch CA file and reload on change."""
         assert self._ca_path is not None
         try:
-            async for _changes in awatch(self._ca_path):
+            async for _ in _watch_files(self._ca_path):
                 logger.info(
                     "SSL CA file change detected, reloading: ca=%s",
                     self._ca_path,
