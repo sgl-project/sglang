@@ -5019,6 +5019,22 @@ class Scheduler(
         retries = self.tree_cache.storage_prefetch_retries
         if retries is None:
             return
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        if cc is not None and retries.has_rate_limited():
+            attempted: set[str] = set()
+            while True:
+                item = retries.pop_next_rate_limited(
+                    self.waiting_queue,
+                    lambda need: not cc.prefetch_rate_limited(need),
+                    attempted=attempted,
+                )
+                if item is None:
+                    break
+                req, storage_hit_end = item
+                attempted.add(req.rid)
+                # Rate-limited requests never issued an L3 lookup yet; do not
+                # consume storage_prefetch_retry_attempts on quota wait.
+                self._prefetch_kvcache(req, storage_hit_end)
         memory = get_memory()
         for req, storage_hit_end in retries.pop_ready(
             self.waiting_queue,

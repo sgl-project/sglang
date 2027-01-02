@@ -656,6 +656,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        self._prefetched_host_pins: dict[
+            CacheRequestHandle, tuple[NodeId, DecLockRefParams, int]
+        ] = {}
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -3914,10 +3917,18 @@ class UnifiedRadixCache(BasePrefixCache):
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
             return
-        if not buffer_mode and self.cache_controller.prefetch_rate_limited():
+        if not buffer_mode and self.cache_controller.prefetch_rate_limited(
+            prefetch_length
+        ):
             stats["declined_rate_limited"] += 1
-            # Paced: the limiter clears as transfers finish, not on the next pass.
-            self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+            # Keep request gated behind prefetch quota until active prefetches
+            # finish admission, preventing unprefetched leapfrogging.
+            self.storage_prefetch_retries.poll_rate_limited(
+                req_id,
+                storage_hit_end,
+                requested_tokens=prefetch_length,
+                handle=request,
+            )
             return
 
         # Buffer mode holds no tree state during the fetch: buffers are
@@ -4107,6 +4118,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.buffer_pipeline is not None:
             for request in self.buffer_pipeline.active_stream_requests():
                 candidates.setdefault(request, None)
+        for request in self.storage_prefetch_retries.rate_limited_handles():
+            candidates.setdefault(request, None)
         return candidates
 
     def _vote_prefetch_deadlines(self) -> None:
@@ -4139,8 +4152,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 continue
             if operation is None:
                 self._record_storage_prefetch_deadline(request)
-                assert self.buffer_pipeline is not None
-                self.buffer_pipeline.cancel_stream(request, reason="deadline")
+                if self.buffer_pipeline is not None:
+                    self.buffer_pipeline.cancel_stream(request, reason="deadline")
             else:
                 self._mark_prefetch_deadline_expired(operation)
                 self.cache_controller.terminate_prefetch(operation)
@@ -4159,9 +4172,13 @@ class UnifiedRadixCache(BasePrefixCache):
         return digest
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
-        return handle in self.ongoing_prefetch or (
-            self.buffer_pipeline is not None
-            and self.buffer_pipeline.has_active_stream(handle)
+        return (
+            handle in self.ongoing_prefetch
+            or self.storage_prefetch_retries.is_rate_limited(handle.rid)
+            or (
+                self.buffer_pipeline is not None
+                and self.buffer_pipeline.has_active_stream(handle)
+            )
         )
 
     def bind_prefetch_ticket(self, req_id: str, decision: bool = True) -> None:
@@ -4292,6 +4309,23 @@ class UnifiedRadixCache(BasePrefixCache):
             return self._check_pp_prefetch_progress(request)
 
         if request not in self.ongoing_prefetch:
+            if self.storage_prefetch_retries.is_rate_limited(request.rid):
+                if self.prefetch_stop_policy == "wait_complete":
+                    return False
+                if self.prefetch_stop_policy == "timeout":
+                    req_tokens = (
+                        self.storage_prefetch_retries.rate_limited_requested_tokens(
+                            request.rid
+                        )
+                    )
+                    self._start_storage_prefetch_wait(request, req_tokens)
+                    wait = self._storage_prefetch_wait.get(request)
+                    if wait is not None and wait.expired:
+                        self.storage_prefetch_retries.cancel(request.rid)
+                        return True
+                    return False
+                self.storage_prefetch_retries.cancel(request.rid)
+                return True
             if (
                 self.buffer_pipeline is not None
                 and self.buffer_pipeline.has_active_stream(request)
@@ -4444,7 +4478,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[request]
-        self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
+        reserved_tokens = len(prefetch_key)
+        pinned_node = (
+            insert_result.inserted_host_node
+            if (not insert_result.host_insert_dropped and completed_tokens > 0)
+            else None
+        )
+        if pinned_node is not None:
+            self._release_prefetched_host_pin(request)
+            pin_params = self.inc_host_lock_ref(pinned_node).to_dec_params()
+            if not hasattr(self, "_prefetched_host_pins"):
+                self._prefetched_host_pins = {}
+            self._prefetched_host_pins[request] = (
+                pinned_node,
+                pin_params,
+                reserved_tokens,
+            )
+        else:
+            self.cache_controller.prefetch_tokens_occupied = max(
+                0, self.cache_controller.prefetch_tokens_occupied - reserved_tokens
+            )
 
         self.prefetch_loaded_tokens_by_reqid[request] = loaded_from_storage
         if loaded_from_storage > 0:
@@ -4654,6 +4707,20 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, remaining - credited_tokens, reason="device_covered"
             )
 
+    def _release_prefetched_host_pin(self, request: CacheRequestHandle) -> None:
+        pins = getattr(self, "_prefetched_host_pins", None)
+        if not pins:
+            return
+        pin = pins.pop(request, None)
+        if pin is None:
+            return
+        node_id, lock_params, reserved_tokens = pin
+        self.dec_host_lock_ref(node_id, lock_params)
+        if self.cache_controller is not None and reserved_tokens > 0:
+            self.cache_controller.prefetch_tokens_occupied = max(
+                0, self.cache_controller.prefetch_tokens_occupied - reserved_tokens
+            )
+
     def finish_storage_prefetch_admission(
         self, request: CacheRequestHandle, fulfilled_tokens: int, reason: Optional[str]
     ) -> None:
@@ -4663,12 +4730,14 @@ class UnifiedRadixCache(BasePrefixCache):
         host allocation is transport staging rather than a resident L2 hit.
         """
         self._storage_prefetch_wait.pop(request, None)
+        self._release_prefetched_host_pin(request)
         if self.host_memory_mode == "cache":
             self._finish_storage_prefetch(request, fulfilled_tokens, reason)
 
     def discard_storage_prefetch_accounting(self, request: CacheRequestHandle) -> None:
         """Drop lifecycle state for cases intentionally excluded from metrics."""
         self._storage_prefetch_hit_remaining_by_reqid.pop(request, None)
+        self._release_prefetched_host_pin(request)
 
     def _handle_storage_prefetch_anchor_loss(self, request: CacheRequestHandle) -> None:
         operation = self.ongoing_prefetch[request].operation
@@ -6291,6 +6360,8 @@ class UnifiedRadixCache(BasePrefixCache):
             or self.ongoing_load_back
             or self.ongoing_backup
             or self.ongoing_prefetch
+            or getattr(self, "_prefetched_host_pins", None)
+            or self.storage_prefetch_retries.has_rate_limited()
             or (self.buffer_pipeline is not None and not self.buffer_pipeline.is_idle())
         )
 

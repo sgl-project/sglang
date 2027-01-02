@@ -97,6 +97,16 @@ class _FailingBatchBackend(HiCacheStorageFailureInjector):
             return False
         return self._backend.batch_set(keys, values, target_locations, target_sizes)
 
+    def batch_set_v1(self, keys, host_indices, extra_info=None):
+        if any(key in self._fail_keys for key in keys) and (
+            self._budget is None or self._budget > 0
+        ):
+            if self._budget is not None:
+                self._budget -= 1
+            self.failed_batches += 1
+            return [False] * len(keys)
+        return self._backend.batch_set_v1(keys, host_indices, extra_info)
+
 
 def _build_cache(
     cleanup: contextlib.ExitStack,

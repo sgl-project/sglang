@@ -955,6 +955,7 @@ class HiCacheController:
                     "tensorcast",
                     "seaweedfs",
                     "fast_file",
+                    "file",
                 ]
             ) or (
                 self.storage_backend_type == "dynamic"
@@ -1794,7 +1795,7 @@ class HiCacheController:
                     )
                 )
 
-    def prefetch_rate_limited(self) -> bool:
+    def prefetch_rate_limited(self, need_tokens: int = 0) -> bool:
         """
         Rate limit the prefetching operations to avoid overwhelming the storage backend.
         """
@@ -1807,12 +1808,21 @@ class HiCacheController:
             used = self.mem_pool_host.size - self.mem_pool_host.available_size()
             if self.host_write_staged_tokens_fn is not None:
                 used -= self.host_write_staged_tokens_fn()
-            return max(0, used) >= self.prefetch_capacity_limit
-        # cancel prefetch if too much memory is occupied
-        if self.prefetch_tokens_occupied >= self.prefetch_capacity_limit:
-            return True
-        # todo: more sophisticated rate limiting based on storage backend performance
-        return False
+            used = max(0, used)
+            if need_tokens > 0 and used > 0:
+                return (used + need_tokens) > self.prefetch_capacity_limit
+            return used >= self.prefetch_capacity_limit
+        # Always allow at least one in-flight prefetch when occupied == 0 so a
+        # request longer than prefetch_capacity_limit never starves; otherwise
+        # prevent overshooting prefetch_capacity_limit so write_back retains
+        # guaranteed host headroom.
+        if self.prefetch_tokens_occupied <= 0:
+            return False
+        if need_tokens > 0:
+            return (
+                self.prefetch_tokens_occupied + need_tokens
+            ) > self.prefetch_capacity_limit
+        return self.prefetch_tokens_occupied >= self.prefetch_capacity_limit
 
     def alloc_prefetch_host_buffers(
         self,
