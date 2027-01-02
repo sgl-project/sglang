@@ -1337,4 +1337,241 @@ mod tests {
             "timer task waited {ticked_after:?} while prepare took {took:?}"
         );
     }
+
+    /// Served model names containing colons (e.g. `s3://bucket/model`) must
+    /// stay in the base-model KV namespace instead of splitting at the first
+    /// colon, and only a suffix after `{served}:` selects a LoRA adapter.
+    #[tokio::test]
+    async fn colon_served_model_name_matches_base_and_adapter_blocks() {
+        use crate::config::{AffinityConfig, CacheAwareConfig, CachePrefixProvider, PolicyKind};
+        use crate::policies::factory::build_registry;
+        use crate::server::app::build_router;
+        use crate::state::kv_events::{
+            compute_block_hashes, BlockSizeOracle, BlockStored, HashTree, KvWorkerId,
+            RadixTreePrefixProvider,
+        };
+        use crate::tokenizer::prompt::request_tokens_for;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::post;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        const COLON_MODEL: &str = "s3://bucket/deepseek-v4-tiny";
+
+        async fn spawn_worker() -> (String, Arc<Mutex<usize>>) {
+            let hits = Arc::new(Mutex::new(0usize));
+            let route_hits = |hits: Arc<Mutex<usize>>| {
+                post(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        axum::Json(json!({
+                            "id": "ok",
+                            "object": "chat.completion",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                            "data": [{"object": "embedding", "embedding": [0.0], "index": 0}],
+                        }))
+                    }
+                })
+            };
+            let app = axum::Router::new()
+                .route("/v1/chat/completions", route_hits(Arc::clone(&hits)))
+                .route("/v1/completions", route_hits(Arc::clone(&hits)))
+                .route("/v1/embeddings", route_hits(Arc::clone(&hits)));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let (base_url, base_hits) = spawn_worker().await;
+        let (lora_url, lora_hits) = spawn_worker().await;
+
+        let mut ctx = AppContext::stub();
+        ctx.config.model.id = COLON_MODEL.into();
+        ctx.config.model.aliases = vec!["short".into()];
+        ctx.config.model.tokenizer_path =
+            Some("tests/fixtures/deepseek_v41_mini/tokenizer.json".into());
+        ctx.config.model.policy = PolicyKind::CacheAware;
+        ctx.config.model.cache_aware = Some(CacheAwareConfig {
+            prefix_provider: CachePrefixProvider::RadixTree,
+            ..Default::default()
+        });
+        ctx.config.model.affinity = Some(AffinityConfig {
+            cache_affinity_min_matched_tokens: Some(0),
+            cache_candidate_min_workers: 1,
+            cache_candidate_ratio: 1.0,
+            cache_candidate_max_workers: 1,
+            ..Default::default()
+        });
+
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        ctx.preprocessor = Preprocessor::new(
+            &ctx.config.model,
+            Arc::clone(&tokenizers),
+            Arc::clone(&ctx.metrics),
+        );
+
+        let model_id = ModelId(COLON_MODEL.into());
+        let messages = json!([{"role": "user", "content": "same prompt, two adapters"}]);
+        let chat_ids = request_tokens_for(
+            &tokenizers,
+            &model_id,
+            &json!({"model": COLON_MODEL, "messages": messages}),
+        )
+        .expect("chat prompt tokenizes")
+        .ids;
+        let comp_prompt = "same completion prompt, two adapters";
+        let comp_ids = request_tokens_for(
+            &tokenizers,
+            &model_id,
+            &json!({"model": COLON_MODEL, "prompt": comp_prompt}),
+        )
+        .expect("completion prompt tokenizes")
+        .ids;
+
+        let tree = Arc::new(HashTree::new());
+        for (offset, ids) in [(1000i64, &chat_ids), (2000i64, &comp_ids)] {
+            tree.insert(
+                &KvWorkerId::new(base_url.clone(), 0),
+                None,
+                &compute_block_hashes(ids, 1),
+            );
+            tree.store_event(
+                &KvWorkerId::new(lora_url.clone(), 0),
+                &BlockStored {
+                    block_hashes: (0..ids.len()).map(|i| offset + i as i64).collect(),
+                    parent_block_hash: None,
+                    token_ids: ids.clone(),
+                    block_size: 1,
+                    lora_id: None,
+                    lora_name: Some("adapter-a".into()),
+                    cache_salt: None,
+                    is_bigram: false,
+                    medium: Some("GPU".into()),
+                },
+            );
+        }
+
+        let passthrough_profile = || crate::workers::EngineProfile {
+            openai: Some(Arc::new(OpenAiSettings {
+                return_output_ids: true,
+                completion_template: Some("raw".into()),
+                ..Default::default()
+            })),
+            ..crate::workers::WireProtocol::default().into()
+        };
+        for url in [&base_url, &lora_url] {
+            ctx.registry
+                .add_with_cb(
+                    crate::discovery::WorkerSpec {
+                        id: WorkerId(url.clone()),
+                        url: url.clone(),
+                        mode: WorkerMode::Plain,
+                        model_ids: vec![model_id.clone()],
+                        ..Default::default()
+                    },
+                    None,
+                    passthrough_profile(),
+                )
+                .unwrap();
+        }
+        let oracle = BlockSizeOracle::new();
+        oracle.try_set(1).unwrap();
+        ctx.policies =
+            Arc::new(build_registry(&ctx.config, Arc::clone(&tree), Arc::clone(&oracle)).unwrap());
+        ctx.radix_tree_prefix_provider =
+            Some(RadixTreePrefixProvider::new(tree, Arc::clone(&oracle)));
+        ctx.block_size_oracle = oracle;
+
+        let base_reg = ctx.registry.get(&WorkerId(base_url.clone())).unwrap();
+        let lora_reg = ctx.registry.get(&WorkerId(lora_url.clone())).unwrap();
+        let router = build_router(Arc::new(ctx));
+
+        let set_load = |active: &AtomicUsize, value: usize| active.store(value, Ordering::Relaxed);
+        for (uri, body, expected_is_lora) in [
+            (
+                CHAT_PATH,
+                json!({"model": COLON_MODEL, "messages": messages}),
+                false,
+            ),
+            (
+                CHAT_PATH,
+                json!({"model": "short", "messages": messages}),
+                false,
+            ),
+            (
+                CHAT_PATH,
+                json!({"model": format!("{COLON_MODEL}:adapter-a"), "messages": messages}),
+                true,
+            ),
+            (
+                CHAT_PATH,
+                json!({"model": COLON_MODEL, "messages": messages, "lora_path": ["adapter-a"]}),
+                true,
+            ),
+            (
+                CHAT_PATH,
+                json!({"model": format!("{COLON_MODEL}:"), "messages": messages, "lora_path": "adapter-a"}),
+                true,
+            ),
+            (
+                COMPLETIONS_PATH,
+                json!({"model": COLON_MODEL, "prompt": comp_prompt}),
+                false,
+            ),
+            (
+                COMPLETIONS_PATH,
+                json!({"model": format!("{COLON_MODEL}:adapter-a"), "prompt": comp_prompt}),
+                true,
+            ),
+            (
+                EMBEDDINGS_PATH,
+                json!({"model": COLON_MODEL, "input": chat_ids}),
+                false,
+            ),
+            (
+                EMBEDDINGS_PATH,
+                json!({"model": format!("{COLON_MODEL}:adapter-a"), "input": chat_ids}),
+                true,
+            ),
+        ] {
+            *base_hits.lock().unwrap() = 0;
+            *lora_hits.lock().unwrap() = 0;
+            // Bias PowerOfTwo's miss fallback toward the wrong worker so a
+            // cache miss deterministically fails rather than passing by luck.
+            set_load(&base_reg.active_requests, usize::from(!expected_is_lora));
+            set_load(&lora_reg.active_requests, usize::from(expected_is_lora));
+
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri} {body}");
+            let (expected_hits, other_hits) = if expected_is_lora {
+                (*lora_hits.lock().unwrap(), *base_hits.lock().unwrap())
+            } else {
+                (*base_hits.lock().unwrap(), *lora_hits.lock().unwrap())
+            };
+            assert_eq!(
+                (expected_hits, other_hits),
+                (1, 0),
+                "expected cache hit on {} for {uri} {body}",
+                if expected_is_lora { "lora" } else { "base" }
+            );
+        }
+    }
 }
