@@ -16,6 +16,7 @@ import unittest
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import List, Tuple
+from unittest.mock import patch
 
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
@@ -23,6 +24,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     Tool,
 )
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.function_call import base_format_detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -662,6 +664,65 @@ for _name in SAMPLES:
     for _mode in MODES:
         _test_name = "test_{}_{}".format(re.sub(r"\W", "_", _name), _mode)
         setattr(TestStreamingChunkBoundaries, _test_name, _make_test(_name, _mode))
+
+
+class TestLongJsonStringArguments(CustomTestCase):
+    """Parsers on the base JSON loop, streaming a string argument in small chunks."""
+
+    PARSERS = ("hermes", "llama3", "mistral", "qwen", "trinity")
+
+    def _stream(self, parser: str, body: str, chunk_size: int) -> str:
+        detector = FunctionCallParser.ToolCallParserEnum[parser]()
+        text = detector.bot_token + body + detector.eot_token
+        calls = []
+        for i in range(0, len(text), chunk_size):
+            for result in detector.parse_streaming_segments(
+                text[i : i + chunk_size], TOOLS
+            ):
+                calls.extend(result.calls)
+        self.assertEqual([call.name for call in calls if call.name], ["get_weather"])
+        return "".join(call.parameters for call in calls)
+
+    def test_parsing_work_is_linear_in_the_argument_length(self):
+        """A chunk inside a string value must not parse the whole call again."""
+        parse = base_format_detector._partial_json_loads
+        for parser in self.PARSERS:
+            for ensure_ascii in (False, True):
+                parsed_chars = []
+
+                def counting_parse(text, flags):
+                    parsed_chars[-1] += len(text)
+                    return parse(text, flags)
+
+                with (
+                    self.subTest(parser=parser, ensure_ascii=ensure_ascii),
+                    patch.object(
+                        base_format_detector, "_partial_json_loads", counting_parse
+                    ),
+                ):
+                    for repeat in (50, 200):
+                        args = {"city": ["Paris", {"x": 'f("你好")\n\t' * repeat}]}
+                        body = json.dumps(
+                            {"name": "get_weather", "arguments": args},
+                            ensure_ascii=ensure_ascii,
+                        )
+                        parsed_chars.append(0)
+                        streamed = self._stream(parser, body, chunk_size=4)
+                        self.assertEqual(json.loads(streamed), args)
+                    # Quadratic work grows 16x here.
+                    self.assertLess(parsed_chars[1], 5 * parsed_chars[0])
+
+    def test_string_content_survives_every_chunk_size(self):
+        """Escapes and surrogate pairs can be split, and only arguments are streamed."""
+        args = {"city": 'a "b" \\ \\u12 \n  é😀😀 ]}', "unit": ["", " x ", {"k": "😀"}]}
+        body = json.dumps({"name": "get_weather", "arguments": args})
+        # Ends in the same string as the arguments, but is not part of them.
+        body = body[:-1] + ', "note": {"k": "\\ud83d\\ude00 more"}}'
+        for parser in self.PARSERS:
+            for chunk_size in range(1, 9):
+                with self.subTest(parser=parser, chunk_size=chunk_size):
+                    streamed = self._stream(parser, body, chunk_size)
+                    self.assertEqual(json.loads(streamed), args)
 
 
 if __name__ == "__main__":
