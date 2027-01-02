@@ -69,6 +69,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_server_args,
     get_spec,
+    is_multimodal_disabled,
     is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
@@ -454,7 +455,9 @@ def _skipped_vision_weight_prefixes(
         prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
     if (
         not prefixes
-        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or not (
+            model_config.is_lm_only or is_multimodal_disabled() or is_pure_pd_decode()
+        )
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()
