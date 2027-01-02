@@ -16,7 +16,10 @@ from sglang.srt.utils import (
 
 _is_hip = is_hip()
 if _is_hip:
-    from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
+    from sglang.kernels.ops.attention.linear import (
+        kda_decode_gfx942,
+        kda_gfx950_prefill,
+    )
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
@@ -160,6 +163,22 @@ class TritonKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if _is_hip:
+            out = kda_decode_gfx942.decode(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                lower_bound=lower_bound,
+            )
+            if out is not None:
+                return out
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
