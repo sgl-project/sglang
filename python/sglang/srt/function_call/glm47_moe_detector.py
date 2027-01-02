@@ -290,6 +290,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         r"<tool_call>(.*?)(?:(<arg_key.*?))?(?:(</tool_call>)|$)", re.DOTALL
     )
     _TOOL_CALL_END_PATTERN = re.compile(r"</tool_call>|$")
+    _FUNC_NAME_END_PATTERN = re.compile(r"<arg_key|</tool_call>|$")
 
     def __init__(self):
         super().__init__()
@@ -333,6 +334,18 @@ class Glm47MoeDetector(BaseFormatDetector):
         """Check if the text contains a glm-4.5 / glm-4.6 format tool call."""
         return self.bot_token in text
 
+    def _find_call_start(self, text: str) -> int:
+        """Index of the `<tool_call>` that opens the first call in text, or -1.
+
+        A function name never contains the tag, so of several tags before the end of
+        the name only the last one opens the call and the others are quoted text.
+        """
+        start = text.find(self.bot_token)
+        if start == -1:
+            return -1
+        name_end = self._FUNC_NAME_END_PATTERN.search(text, start).start()
+        return text.rfind(self.bot_token, start, name_end)
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses tool calls in the provided text.
@@ -346,16 +359,19 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         # Extract all normal text (before, between, and after tool calls)
         normal_text_parts = []
+        call_texts = []
         last_end = 0
 
         # Find all tool call matches
         for match in re.finditer(self.func_call_regex, text, re.DOTALL):
             if match.group(1) is None:
                 continue
+            call_start = match.start() + self._find_call_start(match.group(1))
             # Add text before this tool call
-            if match.start() > last_end:
-                normal_text_parts.append(text[last_end : match.start()])
+            if call_start > last_end:
+                normal_text_parts.append(text[last_end:call_start])
             last_end = match.end()
+            call_texts.append(text[call_start:last_end])
 
         # Add any remaining text after the last tool call
         if last_end < len(text):
@@ -365,10 +381,9 @@ class Glm47MoeDetector(BaseFormatDetector):
         normal_text = "".join(normal_text_parts).strip()
 
         # Parse tool calls
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
         calls = []
         try:
-            for match_result in match_result_list:
+            for match_result in call_texts:
                 # Get function name
                 func_detail = self.func_detail_regex.search(match_result)
                 if func_detail is None:
@@ -764,12 +779,12 @@ class Glm47MoeDetector(BaseFormatDetector):
                 # Could be start of tool call, keep buffering
                 return StreamingParseResult(normal_text="", calls=[])
 
-        # Extract any text before the first bot_token and return it as normal_text
+        # Extract any text before the call and return it as normal_text
         normal_text = ""
-        first_bot_token_idx = current_text.find(self.bot_token)
-        if first_bot_token_idx > 0:
-            normal_text = current_text[:first_bot_token_idx]
-            current_text = current_text[first_bot_token_idx:]
+        call_start = self._find_call_start(current_text)
+        if call_start > 0:
+            normal_text = current_text[:call_start]
+            current_text = current_text[call_start:]
             # Update buffer to only include from the bot token onwards
             self._buffer = current_text
 

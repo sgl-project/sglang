@@ -3236,6 +3236,38 @@ class TestGlm47MoeDetector(unittest.TestCase):
             tool_calls[1]["parameters"], '{"city": "Shanghai", "date": "2024-06-28"}'
         )
 
+    def test_call_after_quoted_tool_call_tag(self):
+        """An answer that quotes <tool_call> before a real call used to turn the
+        text between them into the function name, so the call was dropped as
+        undefined together with that text."""
+        lead = "The `<tool_call>` tag opens a call.\nSo does <tool_call>: "
+        arguments = {"city": "a <tool_call> b", "date": "2024-06-27"}
+        text = (
+            f"{lead}<tool_call>get_weather"
+            f"<arg_key>city</arg_key><arg_value>{arguments['city']}</arg_value>"
+            f"<arg_key>date</arg_key><arg_value>{arguments['date']}</arg_value>"
+            "</tool_call>"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual([call.name for call in result.calls], ["get_weather"])
+        self.assertEqual(json.loads(result.calls[0].parameters), arguments)
+        self.assertEqual(result.normal_text, lead.strip())
+
+        for size in (1, 7, len(text)):
+            with self.subTest(chunk_size=size):
+                detector = Glm47MoeDetector()
+                normal_text, name, parameters = "", "", ""
+                for i in range(0, len(text), size):
+                    result = detector.parse_streaming_increment(
+                        text[i : i + size], self.tools
+                    )
+                    normal_text += result.normal_text
+                    name += "".join(call.name or "" for call in result.calls)
+                    parameters += "".join(call.parameters for call in result.calls)
+                self.assertEqual(name, "get_weather")
+                self.assertEqual(json.loads(parameters), arguments)
+                self.assertEqual(normal_text, lead)
+
     def test_streaming_long_argument_is_not_rescanned(self):
         from unittest.mock import patch
 
