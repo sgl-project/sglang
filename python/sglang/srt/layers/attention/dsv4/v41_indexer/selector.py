@@ -286,8 +286,6 @@ def _sgl_kernel_ragged(
             idx_oob_fill_value=-1,
         )
         return
-    if offsets is None:
-        offsets = torch.zeros_like(lens)
     topk_transform_ragged_v2(scores, lens, out_offsets=offsets, out_indices=out)
 
 
