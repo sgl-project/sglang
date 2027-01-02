@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
@@ -1218,6 +1219,22 @@ def validate_sampling_mask_max_tokens(server_args: Any):
         raise ValueError(
             "--sampling-mask-max-tokens must be positive "
             f"(got {cfg.sampling_mask_max_tokens})."
+        )
+
+
+def validate_mem_fraction_static(server_args: Any):
+    cfg = resolving_view(server_args)
+    if cfg.mem_fraction_static is None:
+        return
+    # A fraction > 1 makes the KV sizer's slack negative and budgets more than
+    # the free GPU memory; <= 0 only fails after the model weights are loaded.
+    if (
+        not math.isfinite(cfg.mem_fraction_static)
+        or not 0 < cfg.mem_fraction_static <= 1
+    ):
+        raise ValueError(
+            "--mem-fraction-static must be a fraction in (0, 1] "
+            f"(got {cfg.mem_fraction_static})."
         )
 
 
