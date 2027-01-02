@@ -1,5 +1,6 @@
 """Fixed-shape state I/O for kernels without a masked pool-index interface."""
 
+import functools
 import math
 
 import msgspec
@@ -110,6 +111,67 @@ class ArenaVerifyIndices(msgspec.Struct, frozen=True):
         )
 
 
+@functools.lru_cache(maxsize=1)
+def _get_arena_verify_indices_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _arena_verify_indices_kernel(
+        state_slots_ptr,
+        scratch_rows_ptr,
+        committed_out_ptr,
+        scratch_out_ptr,
+        ss_stride,
+        sr_stride,
+        t_base,
+        t_layer_stride,
+        t_pitch,
+        s_base,
+        s_layer_stride,
+        s_pitch,
+        s_step,
+        B,
+        T,
+        c_stride,
+        s_out_stride,
+        BLOCK_B: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        pid_l = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        b_offs = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
+        b_mask = b_offs < B
+
+        slot = tl.load(state_slots_ptr + b_offs * ss_stride, mask=b_mask, other=-1).to(
+            tl.int64
+        )
+        c_val = t_base + pid_l * t_layer_stride + slot * t_pitch
+        c_out = tl.where(slot >= 0, c_val, -1).to(tl.int32)
+        tl.store(
+            committed_out_ptr + pid_l * c_stride + b_offs,
+            c_out,
+            mask=b_mask,
+        )
+
+        row = tl.load(scratch_rows_ptr + b_offs * sr_stride, mask=b_mask, other=0).to(
+            tl.int64
+        )
+        s_row_base = s_base + pid_l * s_layer_stride + row * s_pitch
+        for t0 in tl.range(0, T, BLOCK_T):
+            t_offs = t0 + tl.arange(0, BLOCK_T)
+            t_mask = b_mask[:, None] & (t_offs[None, :] < T)
+            s_val = (s_row_base[:, None] + t_offs[None, :].to(tl.int64) * s_step).to(
+                tl.int32
+            )
+            out_offs = b_offs[:, None] * T + t_offs[None, :]
+            tl.store(
+                scratch_out_ptr + pid_l * s_out_stride + out_offs, s_val, mask=t_mask
+            )
+
+    return triton, _arena_verify_indices_kernel
+
+
 def arena_verify_indices(
     temporal: torch.Tensor,
     scratch: torch.Tensor,
@@ -131,16 +193,72 @@ def arena_verify_indices(
             f"are not laid out as committed states "
             f"{tuple(temporal.shape[2:])}/{temporal.stride()[2:]}"
         )
+    if state_slots.ndim != 1 or scratch_rows.shape != state_slots.shape:
+        raise ValueError(
+            f"state_slots {tuple(state_slots.shape)} and scratch_rows "
+            f"{tuple(scratch_rows.shape)} must be matching 1D index tensors"
+        )
     num_layers, batch_size = temporal.shape[0], state_slots.shape[0]
+    t_base, t_layer_stride, t_pitch = _granules(temporal, (0, 1), granule)
+    s_base, s_layer_stride, s_pitch, s_step = _granules(scratch, (0, 1, 2), granule)
+    if (
+        temporal.is_cuda
+        and state_slots.device == temporal.device
+        and scratch_rows.device == temporal.device
+        and num_layers > 0
+        and batch_size > 0
+        and num_steps > 0
+    ):
+        triton, kernel = _get_arena_verify_indices_kernel()
+        c_stride = -(-batch_size // 8) * 8
+        bt = batch_size * num_steps
+        s_out_stride = -(-bt // 8) * 8
+        with torch.cuda.device(temporal.device):
+            committed_buf = torch.empty(
+                num_layers, c_stride, dtype=torch.int32, device=temporal.device
+            )
+            scratch_buf = torch.empty(
+                num_layers, s_out_stride, dtype=torch.int32, device=temporal.device
+            )
+            block_b = min(64, max(8, triton.next_power_of_2(batch_size)))
+            block_t = min(8, triton.next_power_of_2(num_steps))
+            kernel[(num_layers, triton.cdiv(batch_size, block_b))](
+                state_slots,
+                scratch_rows,
+                committed_buf,
+                scratch_buf,
+                state_slots.stride(0),
+                scratch_rows.stride(0),
+                t_base,
+                t_layer_stride,
+                t_pitch,
+                s_base,
+                s_layer_stride,
+                s_pitch,
+                s_step,
+                batch_size,
+                num_steps,
+                c_stride,
+                s_out_stride,
+                BLOCK_B=block_b,
+                BLOCK_T=block_t,
+                num_warps=4 if block_b * block_t >= 256 else 2,
+            )
+        return ArenaVerifyIndices(
+            committed_buf[:, :batch_size],
+            scratch_buf[:, :bt].unflatten(1, (batch_size, num_steps)),
+            granule,
+        )
+
     layers = torch.arange(num_layers, device=temporal.device, dtype=torch.int32)
-    base, layer_stride, pitch = _granules(temporal, (0, 1), granule)
     committed = flat_scratch_indices(
-        state_slots, pitch, num_layers, step=layer_stride, base=base
+        state_slots, t_pitch, num_layers, step=t_layer_stride, base=t_base
     ).T
     committed = torch.where(state_slots[None, :] >= 0, committed, -1)
-    base, layer_stride, pitch, step = _granules(scratch, (0, 1, 2), granule)
-    steps = flat_scratch_indices(scratch_rows, pitch, num_steps, step=step, base=base)
-    steps = steps[None] + (layers * layer_stride)[:, None, None]
+    steps = flat_scratch_indices(
+        scratch_rows, s_pitch, num_steps, step=s_step, base=s_base
+    )
+    steps = steps[None] + (layers * s_layer_stride)[:, None, None]
     return ArenaVerifyIndices(
         _aligned_layer_rows(committed),
         _aligned_layer_rows(steps.flatten(1)).unflatten(1, (batch_size, num_steps)),
