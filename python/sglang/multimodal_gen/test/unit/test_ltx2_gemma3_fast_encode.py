@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sglang.kernels.ops.diffusion.norm.gemma3_rmsnorm_rope_jit import (
+    can_use_gemma3_post_norm_add_pre_norm_bitexact,
+    can_use_gemma3_qk_rmsnorm_rope_256_bitexact,
+    can_use_gemma3_rmsnorm_bitexact,
+    gemma3_post_norm_add_pre_norm_bitexact,
+    gemma3_qk_rmsnorm_rope_256_bitexact,
+    gemma3_rmsnorm_bitexact,
+)
+from sglang.multimodal_gen.configs.models.encoders.base import (
+    BaseEncoderOutput,
+    _compute_shared_left_pad_len,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
+    _gemma_postprocess_func,
+    pack_text_embeds,
+    pack_text_embeds_v2,
+)
+from sglang.multimodal_gen.runtime.models.encoders.gemma_3 import (
+    Gemma3RMSNorm,
+)
+
+_CUDA_NVIDIA = torch.cuda.is_available() and torch.version.hip is None
+requires_cuda = pytest.mark.skipif(not _CUDA_NVIDIA, reason="Requires NVIDIA CUDA GPU")
+
+
+def _ref_gemma3_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    xf = x.float()
+    out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    out = out * (1.0 + weight.float())
+    return out.type_as(x)
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "shape",
+    [(1024, 3840), (1, 1024, 3840), (2, 50, 3840), (16, 256), (16384, 256)],
+)
+def test_gemma3_rmsnorm_bitexact(shape: tuple[int, ...]) -> None:
+    torch.manual_seed(123)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 2.5
+    w = torch.randn(shape[-1], device="cuda", dtype=torch.bfloat16) * 0.5
+    with torch.no_grad():
+        assert can_use_gemma3_rmsnorm_bitexact(x, w)
+        ref = _ref_gemma3_rmsnorm(x, w, 1e-6)
+        got = gemma3_rmsnorm_bitexact(x, w, 1e-6)
+        assert torch.equal(ref, got)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "rows,dim,dtype",
+    [(15, 3840, torch.bfloat16), (32, 300, torch.bfloat16), (32, 256, torch.float16)],
+)
+@torch.no_grad()
+def test_gemma3_rmsnorm_rejects_unsupported_inputs(rows, dim, dtype):
+    x = torch.empty(rows, dim, device="cuda", dtype=dtype)
+    weight = torch.empty(dim, device="cuda", dtype=dtype)
+    assert not can_use_gemma3_rmsnorm_bitexact(x, weight)
+
+
+@requires_cuda
+def test_gemma3_rmsnorm_requires_no_grad():
+    x = torch.empty(32, 256, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones(256, device="cuda", dtype=x.dtype)
+    with torch.no_grad():
+        assert can_use_gemma3_rmsnorm_bitexact(x, weight)
+    with torch.enable_grad():
+        assert not can_use_gemma3_rmsnorm_bitexact(x, weight)
+
+
+@requires_cuda
+@pytest.mark.parametrize("shape", [(1, 1024, 3840), (2, 50, 3840), (1, 17, 3840)])
+def test_gemma3_post_norm_add_pre_norm_bitexact(shape: tuple[int, ...]) -> None:
+    torch.manual_seed(456)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 2.0
+    res = torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 2.0
+    w_post = torch.randn(shape[-1], device="cuda", dtype=torch.bfloat16) * 0.5
+    w_pre = torch.randn(shape[-1], device="cuda", dtype=torch.bfloat16) * 0.5
+    with torch.no_grad():
+        assert can_use_gemma3_post_norm_add_pre_norm_bitexact(x, res, w_post, w_pre)
+        ref_res = res + _ref_gemma3_rmsnorm(x, w_post, 1e-6)
+        ref_norm = _ref_gemma3_rmsnorm(ref_res, w_pre, 1e-6)
+        got_res, got_norm = gemma3_post_norm_add_pre_norm_bitexact(
+            x, res, w_post, w_pre, 1e-6
+        )
+        assert torch.equal(ref_res, got_res)
+        assert torch.equal(ref_norm, got_norm)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "bsz,seq_len,cos_b",
+    [(1, 1024, 1), (2, 1024, 1), (2, 64, 2), (1, 19, 1)],
+)
+def test_gemma3_qk_rmsnorm_rope_256_bitexact(
+    bsz: int, seq_len: int, cos_b: int
+) -> None:
+    torch.manual_seed(789)
+    hq, hk, dim = 16, 8, 256
+    qkv = (
+        torch.randn(
+            (bsz, seq_len, (hq + 2 * hk) * dim), device="cuda", dtype=torch.bfloat16
+        )
+        * 2.0
+    )
+    qw = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    kw = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    cos = torch.randn((cos_b, seq_len, 1, dim), device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn((cos_b, seq_len, 1, dim), device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        assert can_use_gemma3_qk_rmsnorm_rope_256_bitexact(
+            qkv, qw, kw, cos, sin, hq, hk
+        )
+        q_lin, k_lin, _ = qkv.split([hq * dim, hk * dim, hk * dim], dim=-1)
+        q_ref = _ref_gemma3_rmsnorm(q_lin.view(bsz, seq_len, hq, dim), qw, 1e-6)
+        k_ref = _ref_gemma3_rmsnorm(k_lin.view(bsz, seq_len, hk, dim), kw, 1e-6)
+        q_ref = q_ref * cos + _rotate_half(q_ref) * sin
+        k_ref = k_ref * cos + _rotate_half(k_ref) * sin
+
+        q_got, k_got = gemma3_qk_rmsnorm_rope_256_bitexact(
+            qkv, qw, kw, cos, sin, hq, hk, 1e-6
+        )
+        assert torch.equal(q_ref, q_got)
+        assert torch.equal(k_ref, k_got)
+
+
+@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("pre_compacted", [False, True])
+def test_gemma_postprocess_compact_packing_bitexact(
+    use_v2: bool, pre_compacted: bool
+) -> None:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(321)
+    bsz, seq_len, hidden_dim, num_layers = 2, 128, 64, 5
+    hs_full = tuple(
+        torch.randn((bsz, seq_len, hidden_dim), device=device, dtype=torch.bfloat16)
+        for _ in range(num_layers)
+    )
+    mask = torch.zeros((bsz, seq_len), device=device, dtype=torch.long)
+    mask[0, -25:] = 1
+    mask[1, -13:] = 1
+    pad_len = _compute_shared_left_pad_len(mask)
+    assert pad_len == seq_len - 25
+
+    stacked_full = torch.stack(hs_full, dim=-1)
+    if use_v2:
+        ref = pack_text_embeds_v2(stacked_full, mask)
+    else:
+        ref = pack_text_embeds(stacked_full, mask.sum(dim=-1), padding_side="left")
+
+    cfg = SimpleNamespace(
+        dit_config=SimpleNamespace(
+            arch_config=SimpleNamespace(caption_proj_before_connector=use_v2)
+        )
+    )
+    states = tuple(h[:, pad_len:] for h in hs_full) if pre_compacted else hs_full
+    outputs = BaseEncoderOutput(
+        last_hidden_state=states[-1],
+        hidden_states=states,
+        left_pad_len=pad_len if pre_compacted else 0,
+    )
+    got = _gemma_postprocess_func(outputs, {"attention_mask": mask}, cfg)
+    assert torch.equal(ref, got)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+@torch.no_grad()
+def test_gemma3_rmsnorm_module_bitexact(device):
+    torch.manual_seed(99)
+    mod = Gemma3RMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16)
+    mod.weight.normal_(0.0, 0.3)
+    x = torch.randn(2, 32, 256, device=device, dtype=torch.bfloat16) * 2.0
+    assert torch.equal(mod(x), _ref_gemma3_rmsnorm(x, mod.weight, 1e-6))

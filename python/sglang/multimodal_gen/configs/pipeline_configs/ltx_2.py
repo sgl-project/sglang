@@ -9,6 +9,9 @@ from sglang.multimodal_gen.configs.models.encoders import (
     BaseEncoderOutput,
     EncoderConfig,
 )
+from sglang.multimodal_gen.configs.models.encoders.base import (
+    _compute_shared_left_pad_len,
+)
 from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.configs.models.vaes.ltx_audio import LTXAudioVAEConfig
 from sglang.multimodal_gen.configs.models.vaes.ltx_video import (
@@ -155,20 +158,40 @@ def _gemma_postprocess_func(
 ) -> torch.Tensor:
     # LTX-2 requires all hidden states concatenated for the connector
     if hasattr(outputs, "hidden_states") and outputs.hidden_states is not None:
-        hidden_states = torch.stack(outputs.hidden_states, dim=-1)
+        hidden_states_tuple = outputs.hidden_states
         attention_mask = text_inputs["attention_mask"]
-        if (
+        full_seq_len = attention_mask.shape[1]
+        use_v2 = (
             pipeline_config is not None
             and pipeline_config.dit_config.arch_config.caption_proj_before_connector
-        ):
-            return pack_text_embeds_v2(hidden_states, attention_mask)
+        )
+        pad_len = getattr(outputs, "left_pad_len", 0)
+        if not pad_len and hidden_states_tuple[0].shape[1] == full_seq_len:
+            # Slice before stacking all layers. The encoder may have done this already.
+            pad_len = _compute_shared_left_pad_len(attention_mask)
+            if pad_len:
+                hidden_states_tuple = [h[:, pad_len:] for h in hidden_states_tuple]
 
-        sequence_lengths = attention_mask.sum(dim=-1)
-        return pack_text_embeds(hidden_states, sequence_lengths, padding_side="left")
+        hidden_states = torch.stack(hidden_states_tuple, dim=-1)
+        mask = attention_mask[:, pad_len:]
+        if use_v2:
+            packed = pack_text_embeds_v2(hidden_states, mask)
+        else:
+            packed = pack_text_embeds(
+                hidden_states, mask.sum(dim=-1), padding_side="left"
+            )
+        if not pad_len:
+            return packed
+        full = packed.new_zeros((packed.shape[0], full_seq_len, packed.shape[2]))
+        full[:, pad_len:, :] = packed
+        return full
     else:
         raise AttributeError(
             "Unsupported text encoder output: expected `hidden_states`."
         )
+
+
+_gemma_postprocess_func._supports_compact_left_padding = True
 
 
 @dataclasses.dataclass
@@ -177,6 +200,7 @@ class LTX2PipelineConfig(PipelineConfig):
 
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
+    supports_batched_cfg_tokenization: bool = True
     generator_device: str = "cpu"
     light_decoder_arch: str | None = "taeltx2"
     dit_config: LTX2Config = field(default_factory=LTX2Config)

@@ -80,6 +80,7 @@ class BaseEncoderOutput:
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
     attentions: tuple[torch.FloatTensor, ...] | None = None
     attention_mask: torch.Tensor | None = None
+    left_pad_len: int = 0
 
 
 @dataclass
@@ -111,3 +112,16 @@ class ImageEncoderConfig(EncoderConfig):
 @dataclass
 class AudioEncoderConfig(EncoderConfig):
     arch_config: ArchConfig = field(default_factory=AudioEncoderArchConfig)
+
+
+def _compute_shared_left_pad_len(attention_mask: torch.Tensor | None) -> int:
+    """Return leading all-zero left-padding column count shared across batch."""
+    if (
+        attention_mask is None
+        or attention_mask.dim() != 2
+        or attention_mask.shape[1] <= 1
+    ):
+        return 0
+    valid_any = attention_mask.bool().any(dim=0)
+    # argmax also returns zero for an all-padding mask.
+    return int(valid_any.to(torch.int32).argmax().item())
