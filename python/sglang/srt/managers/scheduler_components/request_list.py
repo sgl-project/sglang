@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import operator
 from abc import ABC, abstractmethod
 from typing import (
     TYPE_CHECKING,
@@ -139,6 +140,10 @@ class KeyedReqList(ReqList):
         return req in self._reqs
 
 
+def _identity(req: Req) -> Req:
+    return req
+
+
 class IndexedReqList(ReqList):
     """The default list: items in an order the owner sets, held in a list, for a
     queue scanned in order and dropped from in batches. An owner that wraps each
@@ -149,7 +154,7 @@ class IndexedReqList(ReqList):
         kind: ListKind,
         *,
         abort: Optional[Callable[[AbortReq], None]] = None,
-        req_of: Callable[[Any], Req] = lambda x: x,
+        req_of: Callable[[Any], Req] = _identity,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
@@ -172,11 +177,27 @@ class IndexedReqList(ReqList):
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
 
+    def _retained_items(self) -> List[Any]:
+        n = self._num_left
+        items = self._items
+        req_of = self._req_of
+        # FCFS usually drains a prefix. The departure count lets us prove
+        # that split by checking just the shorter side.
+        if n <= len(items) - n:
+            left_from_head = all(
+                req_of(items[i]).owner_list is not self for i in range(n)
+            )
+        else:
+            left_from_head = all(
+                req_of(items[i]).owner_list is self for i in range(n, len(items))
+            )
+        if left_from_head:
+            return items[n:]
+        return [item for item in items if req_of(item).owner_list is self]
+
     def _compact(self) -> None:
         if self._num_left:
-            self._items = [
-                item for item in self._items if self._req_of(item).owner_list is self
-            ]
+            self._items = self._retained_items()
             self._num_left = 0
 
     def _join(self, items: Iterable, *, at: Optional[int] = None) -> None:
@@ -199,11 +220,23 @@ class IndexedReqList(ReqList):
         """Hold the same items in the order given."""
         items = list(items)
         self._compact()
-        if len(items) != len(self._items) or {
-            id(self._req_of(item)) for item in items
-        } != {id(self._req_of(item)) for item in self._items}:
+        if len(items) != len(self._items) or not self._same_requests(items):
             raise RuntimeError(f"A reorder of {self.kind.name} changed its requests")
         self._items = items
+
+    def _same_requests(self, items: List[Any]) -> bool:
+        # FCFS often returns the same objects in the same order.
+        if all(map(operator.is_, items, self._items)):
+            return True
+        # At equal lengths, a permutation must contain distinct requests
+        # that all belong to this list.
+        seen = set()
+        for item in items:
+            req = self._req_of(item)
+            if req.owner_list is not self:
+                return False
+            seen.add(id(req))
+        return len(seen) == len(items)
 
     def _leave(self, reqs: Iterable[Req]) -> None:
         """Drop the items of the given requests; ones not in are ignored."""
@@ -229,8 +262,10 @@ class IndexedReqList(ReqList):
         return iter(self._items)
 
     def __iter__(self) -> Iterator[Req]:
-        self._compact()
-        return map(self._req_of, self._items)
+        items = self.items()
+        if self._req_of is _identity:
+            return items
+        return map(self._req_of, items)
 
     def __len__(self) -> int:
         return len(self._items) - self._num_left
