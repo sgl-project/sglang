@@ -97,6 +97,7 @@ def make_full_topk_indexer(
     index_heads: int,
     index_topk: int,
     selector: TopKSelector,
+    use_sm90_fused_prefill: bool = False,
 ) -> FullTopKIndexer:
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
     # reproduces and beats the DeepGEMM + DeepSelect path: bf16 head weights, 32 index heads, a supported top-k.
@@ -118,6 +119,7 @@ def make_full_topk_indexer(
         use_deep_gemm_decode=is_sm100_or_newer(),
         selector=selector,
         use_prefill_lite_topk=use_prefill_lite_topk,
+        use_sm90_fused_prefill=use_sm90_fused_prefill,
     )
 
 
@@ -129,6 +131,7 @@ def make_candidate_indexer(
     candidate_topk_blocks: int,
     candidate_block_size: int,
     selector: TopKSelector,
+    use_sm90_fused_prefill: bool = False,
 ) -> Tuple[PrefillCandidates, DecodeCandidates]:
     from sglang.srt.runtime_context import get_parallel
 
@@ -148,6 +151,7 @@ def make_candidate_indexer(
             and candidate_block_size == CANDIDATE_BLOCK_SIZE
             and envs.SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL.get()
         ),
+        use_sm90_fused_prefill=use_sm90_fused_prefill,
         selector=selector,
     )
     # Without candidate blocks no layer is a candidate source or consumer.
