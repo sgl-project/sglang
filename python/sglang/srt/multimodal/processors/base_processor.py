@@ -299,6 +299,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Modality -> placeholder text inserted where a 'string'-format chat template
     # would drop media parts; None keeps the text-only flattening.
     string_content_media_placeholders: Optional[Dict[str, str]] = None
+    # Media control tokens that the chat API must escape where the caller quotes them:
+    # this processor finds its media by these tokens in the rendered prompt.
+    chat_text_media_tokens: Tuple[str, ...] = ()
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None

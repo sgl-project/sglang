@@ -41,6 +41,10 @@ class TokenSpaceServingSpec:
         """
         return None
 
+    def chat_text_media_tokens(self, processor) -> tuple[str, ...]:
+        """Media control tokens the chat API escapes where the caller quotes them."""
+        return ()
+
     def split_mm_items(
         self, mm_items: list["MultimodalDataItem"]
     ) -> list["MultimodalDataItem"]:

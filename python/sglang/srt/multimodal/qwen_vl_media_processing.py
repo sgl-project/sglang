@@ -57,6 +57,16 @@ QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
     }
 )
 
+_MEDIA_CONTROL_TOKEN_ID_FIELDS = (
+    "image_token_id",
+    "video_token_id",
+    "audio_token_id",
+    "vision_start_token_id",
+    "vision_end_token_id",
+    "audio_start_token_id",
+    "audio_end_token_id",
+)
+
 
 def qwen_video_frame_timestamps(*, frame_indices, fps, temporal_patch_size):
     """seconds per temporal patch: mean of its first and last frame"""
@@ -71,6 +81,17 @@ def qwen_video_frame_timestamps(*, frame_indices, fps, temporal_patch_size):
 
 def is_qwen4_vl_processor(processor) -> bool:
     return type(processor).__name__ == "Qwen4VLProcessor"
+
+
+def qwen_media_control_tokens(tokenizer, hf_config) -> tuple[str, ...]:
+    """The spellings of the media control tokens a Qwen-VL config declares."""
+    hf_config = getattr(hf_config, "thinker_config", hf_config)
+    token_ids = [
+        token_id
+        for name in _MEDIA_CONTROL_TOKEN_ID_FIELDS
+        if (token_id := getattr(hf_config, name, None)) is not None
+    ]
+    return tuple(dict.fromkeys(tokenizer.convert_ids_to_tokens(token_ids)))
 
 
 def normalize_qwen_chat_messages(processor, messages, template_kwargs):
