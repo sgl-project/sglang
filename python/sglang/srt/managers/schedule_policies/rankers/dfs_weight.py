@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class DfsWeightRanker(BaseRanker):
-    match_plan = QueueMatch()
+    match_plan = QueueMatch(deduplicate=False)
 
     def __init__(
         self, tree_cache: BasePrefixCache, priority_sign: Optional[int] = None
