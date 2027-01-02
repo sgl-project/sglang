@@ -83,6 +83,7 @@ def _apply_prod_fill_padding(
     if batch.seq_lens_cpu is not None:
         batch.seq_lens_cpu[pad_lo:pad_hi] = seq_len_fill_value
         batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+    batch.num_padding = capture_bs - real_bs
 
     if getattr(batch, "extend_seq_lens", None) is not None:
         batch.extend_seq_lens[pad_lo:pad_hi] = num_tokens_per_req

@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import flashinfer_backend as fb
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -151,6 +153,38 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
         torch.testing.assert_close(
             actual, actual.new_full((7, 4, 128), 8), atol=0.04, rtol=0
         )
+
+    def test_dflash_cuda_graph_plan_matches_device_indices(self):
+        plan = fb.fast_prefill_plan
+
+        def check_plan(wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs):
+            qo = qo_indptr.cpu()
+            kv = paged_kv_indptr.cpu()
+            torch.testing.assert_close(kwargs["qo_indptr_host"], qo)
+            torch.testing.assert_close(kwargs["kv_indptr_host"], kv)
+            torch.testing.assert_close(kwargs["kv_lens_host"], kv.diff())
+            return plan(wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs)
+
+        for case, topk, kind in self.SPEC_VERIFY_CUDA_GRAPH_CASES:
+            if kind != "dflash":
+                continue
+            for pad_style in ("small_real", "prod_fill"):
+                with (
+                    self.subTest(case=case.name, pad_style=pad_style),
+                    patch.object(
+                        fb, "fast_prefill_plan", side_effect=check_plan
+                    ) as checked,
+                ):
+                    run_dense_spec_verify_cuda_graph_case(
+                        self,
+                        case,
+                        topk=topk,
+                        spec_kind=kind,
+                        head_dim=self.HEAD_DIM,
+                        hidden_size=self.HIDDEN_SIZE,
+                        pad_style=pad_style,
+                    )
+                    checked.assert_called()
 
     # Layout-robustness. See dense/test_triton.py for the full rationale.
     # The default `shuffled_pages` is already exercised by
