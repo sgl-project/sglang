@@ -55,6 +55,7 @@ PIPELINES_BY_MODULE = {
     "sana_wm_realtime_pipeline": ["SanaWMRealtimePipeline"],
     "sensenova_u1": ["SenseNovaU1Pipeline"],
     "stable_diffusion_3": ["StableDiffusion3Pipeline"],
+    "unifolm_wma": ["UnifoLMWMAPipeline"],
     "vidu_s3": ["ViduS3Pipeline"],
     "wan_animate_2_pipeline": ["WanAnimate2Pipeline"],
     "wan_causal_dmd_pipeline": ["WanCausalDMDPipeline"],

@@ -1870,6 +1870,13 @@
                     ]
                   },
                   {
+                    "group": "Unitree",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Unitree/UnifoLM-WMA-0"
+                    ]
+                  },
+                  {
                     "group": "Wan",
                     "pages": [
                       "cookbook/diffusion/Wan/Wan2.1",

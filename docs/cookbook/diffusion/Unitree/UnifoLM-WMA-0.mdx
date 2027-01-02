@@ -1,0 +1,264 @@
+---
+title: UnifoLM-WMA-0
+description: "Serve Unitree's UnifoLM-WMA-0 world-model-action policy and simulation modes on a single GPU."
+metatags:
+    description: "Deploy Unitree UnifoLM-WMA-0, a video diffusion world model that predicts robot actions, states and camera frames, with SGLang Diffusion."
+tag: WAM
+modalities: [action]
+use_cases: [robotics]
+capabilities: [world-model]
+highlights: ["policy and simulation", "action + state + video"]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a><a href="/cookbook/browse/by-modality?tag=world-model">World Model</a><span>policy and simulation</span><span>action + state + video</span></div>
+
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/unitreerobotics/unifolm-wma-0.jsx';
+
+<Warning>
+Unitree publishes the UnifoLM-WMA-0 weights under CC BY-NC-SA 4.0, which does not
+allow commercial use. SGLang does not include or redistribute them. You are
+responsible for complying with the license of the weights.
+</Warning>
+
+## 1. Quick start
+
+Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation),
+then start the server and send a request with blank camera frames. Never execute
+the actions of a synthetic request on a robot.
+
+<Deployment config={config} />
+
+On the first start the server downloads the `.ckpt` file (16.7 GB) from Unitree's
+repository. That repository has no tokenizer, so the tokenizer files come from
+[laion/CLIP-ViT-H-14-laion2B-s32B-b79K](https://huggingface.co/laion/CLIP-ViT-H-14-laion2B-s32B-b79K).
+With local copies, pass the checkpoint folder as `--model-path` and add
+`--component-paths.tokenizer /models/CLIP-ViT-H-14-laion2B-s32B-b79K`.
+
+## 2. Model capabilities
+
+[UnifoLM-WMA-0-Dual](https://huggingface.co/unitreerobotics/UnifoLM-WMA-0-Dual) is a
+world-model-action model. One video diffusion UNet predicts the next 16 camera
+frames, and two small heads read its hidden states at every denoising step to
+predict the 16 robot actions and 16 robot states that go with them.
+
+Policy mode decides what the robot does next. Simulation mode predicts what given
+actions lead to. Used in turns, they let the policy act in the model's own
+predictions, without a robot ([closed loop](#4-3-closed-loop)). The main tradeoff is
+response time: the video is denoised for every action chunk, so a request takes much
+longer than with an action-only policy such as
+[Pi0.5](/cookbook/diffusion/OpenPI/Pi0.5).
+
+| Mode | `action_mode` | You send | You get |
+| --- | --- | --- | --- |
+| Policy | `policy` (default) | 2 camera frames, 2 robot states, an instruction | 16 actions and 16 predicted states; the video on request |
+| Simulation | `forward_dynamics` | 2 camera frames, 2 robot states, 16 actions | The predicted video (16 frames) and 16 predicted states |
+
+`UnifoLM-WMA-0-Base`, which predicts no actions, is not supported.
+
+## 3. Deployment details
+
+### 3.1 Robot statistics
+
+The model works with states and actions scaled to [-1, 1] by each robot's minimum
+and maximum. The checkpoint does not carry these numbers, so you give the server a
+folder with one sub-folder per robot, the layout Unitree uses for its own robots:
+
+```text Layout
+/data/transitions/
+  unitree_g1_pack_camera/meta_data/stats.safetensors
+  my_robot/meta_data/stats.safetensors
+```
+
+The name of a sub-folder is the `embodiment_tag` of the requests. Each file holds
+the vectors `observation.state/min`, `observation.state/max`, `action/min` and
+`action/max`; their lengths, at most 16, are the robot's state and action widths.
+Use the statistics of the training data: other numbers rescale the actions without
+an error.
+
+Name the folder in a JSON file and pass it with `--pipeline-config-path wma.json`:
+
+```json wma.json
+{
+  "action_stats_dir": "/data/transitions",
+  "default_embodiment_tag": "unitree_g1_pack_camera"
+}
+```
+
+Without the folder the server starts with a warning and serves a single robot named
+`normalized`: 16 states and 16 actions in the model's own [-1, 1] units. Each request
+must then name `"embodiment_tag": "normalized"`, so a client that expects robot units
+never receives normalized actions by accident.
+
+### 3.2 Server settings
+
+These settings go in the same JSON file. The precision also has a flag.
+
+| Name | Default | Description |
+| --- | --- | --- |
+| `action_stats_dir` | none | Folder with the robot statistics. |
+| `default_embodiment_tag` | none | Robot of requests that name none. |
+| `dit_precision` (`--dit-precision`) | `"fp32"` | `"fp32"` or `"bf16"`, for the UNet and the two heads. |
+| `default_num_inference_steps` | `16` | Denoising steps of policy requests that give none. |
+| `default_simulation_steps` | `50` | Denoising steps of simulation requests that give none. |
+| `default_fps` | `15` | `fps` of requests that give none. |
+| `policy_action_tokens` | `"zero"` | `"omit"` is for a checkpoint fine-tuned for policy mode only. Such a server refuses simulation requests. |
+
+- **Hardware.** Both modes were validated in fp32 and bf16 on one NVIDIA A100 (40 GB)
+  and on one Intel GPU (XPU).
+- **Precision.** fp32 is the precision of the checkpoint. bf16 lowers the memory of
+  the weights from 14.6 GB to 9.6 GB and changes the actions a little, in most runs
+  less than another seed does. Single actions, and a simulation with an unlucky seed,
+  can change more. Validate it on your robot. The VAE, both CLIP encoders and the
+  sampler always run in fp32.
+- **Warmup.** `--warmup-mode server` runs one synthetic policy request at startup, so
+  the first robot request does not pay one-time device setup.
+- **Several GPUs.** There is no tensor or sequence parallelism. Serve one replica per
+  GPU with `--num-gpus N --dp-size N`. Each replica serves one request at a time.
+
+### 3.3 Fine-tuned checkpoints
+
+Pass a local folder that holds exactly one checkpoint: a `.ckpt` file directly in it,
+with the weights under `state_dict`, or one `mp_rank_00_model_states.pt` from
+DeepSpeed at any depth. The server recognizes the model by `unifolm-wma-0` or
+`unifolm_wma` in the path; for other paths add
+`--pipeline-class-name UnifoLMWMAPipeline --backend sglang`.
+
+Training files often hold other Python objects next to the weights. The server
+refuses these, because reading such objects can run code stored in the file. If you
+trust the file, load it in the training environment and save the weights alone:
+
+```python Example
+import torch
+
+source = torch.load("my_training_file.ckpt", map_location="cpu", weights_only=False)
+# DeepSpeed writes "module", PyTorch Lightning "state_dict".
+weights = source["module"] if "module" in source else source["state_dict"]
+weights = {name.removeprefix("_forward_module."): w for name, w in weights.items()}
+torch.save({"state_dict": weights}, "/models/unifolm-wma-0-my-robot/model.ckpt")
+```
+
+## 4. Request examples
+
+The examples need a server with the statistics of `unitree_g1_pack_camera`, started as
+in [section 3.1](#3-1-robot-statistics). For the server of the quick start, use
+`"normalized"` as the `embodiment_tag`.
+
+### 4.1 Policy request
+
+```python Example
+import base64
+import io
+
+import numpy as np
+import requests
+from PIL import Image
+
+URL = "http://127.0.0.1:30000/v1/actions/generations"
+
+
+def png(frame: np.ndarray) -> dict:
+    buffer = io.BytesIO()
+    Image.fromarray(frame).save(buffer, format="PNG")
+    return {"b64_json": base64.b64encode(buffer.getvalue()).decode()}
+
+
+def generate(observation: dict, **parameters) -> dict:
+    payload = {
+        "input": {"task": "Pack black camera into box.", "observation": observation},
+        "parameters": {"embodiment_tag": "unitree_g1_pack_camera", **parameters},
+    }
+    response = requests.post(URL, json=payload, timeout=600)
+    response.raise_for_status()
+    return response.json()
+
+
+# Oldest first: the previous and the current frame, and the state at both moments.
+frame = png(np.zeros((480, 640, 3), dtype=np.uint8))
+observation = {"video": {"top": [frame, frame]}, "state": [[0.0] * 16] * 2}
+
+policy = generate(observation, seed=0)
+actions = policy["data"][0]["action"]["values"]
+print(np.shape(actions), np.shape(policy["extras"]["states"]))  # (16, 16) (16, 16)
+```
+
+### 4.2 Simulation request
+
+The same observation plus the actions, here the ones the policy returned:
+
+```python Example
+simulation = generate(
+    {**observation, "action": actions}, action_mode="forward_dynamics", seed=1
+)
+video = [
+    Image.open(io.BytesIO(base64.b64decode(image["b64_json"])))
+    for image in simulation["extras"]["video"]
+]
+print(len(video), video[0].size)  # 16 (512, 320)
+```
+
+### 4.3 Closed loop
+
+The last two frames and states of a simulation are the next observation, as they are:
+
+```python Example
+frames = []
+for turn in range(3):
+    actions = generate(observation, seed=2 * turn)["data"][0]["action"]["values"]
+    extras = generate(
+        {**observation, "action": actions},
+        action_mode="forward_dynamics",
+        seed=2 * turn + 1,
+    )["extras"]
+    observation = {"video": {"top": extras["video"][-2:]}, "state": extras["states"][-2:]}
+    frames += extras["video"]
+print(len(frames))  # 48
+```
+
+The server keeps nothing between the requests. The video is the model's guess:
+nothing in it enforces contact, forces or joint limits, and errors add up over the
+turns.
+
+## 5. Feature details
+
+### 5.1 Request fields
+
+| Field | Description |
+| --- | --- |
+| `input.task` | The instruction, required in policy mode and ignored in simulation mode. |
+| `input.observation.video.top` | Two frames, oldest first: `[H, W, 3]` uint8 arrays, or `{"b64_json": ...}` with a JPEG, PNG or WebP image. |
+| `input.observation.state` | `[2, state_dim]` floats in the robot's units, oldest first. |
+| `input.observation.action` | `[16, action_dim]` floats in the robot's units. Simulation mode only, and required there. |
+| `parameters.action_mode` | `policy` (default) or `forward_dynamics`. |
+| `parameters.embodiment_tag` | Robot of this request. |
+| `parameters.num_inference_steps` | 1 to 1000. |
+| `parameters.fps` | Rate at which the robot executes the actions, and the frame rate of the video. |
+| `parameters.return_video` | Defaults to `false` in policy mode and `true` in simulation mode. |
+| `parameters.seed` | Defaults to `42`. The noise is drawn on the CPU. |
+
+A name the model does not know is an HTTP 400 (except in `runtime`), so a typo never
+selects a default. A frame can have up to 10 million pixels, with the longer side at
+most 8 times the shorter one. State and action values can go up to 1,000,000 in either
+direction. The server scales the shorter side of each frame to 320 pixels and crops it
+around the center to 320x512; narrower frames get black bars on both sides.
+
+`extras.video` holds 16 PNG images of 320x512, or one uint8 array with
+`runtime.output_format: "numpy"`, the default for
+[msgpack requests](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
+In simulation mode the returned actions are the ones you sent.
+`GET /v1/actions/metadata` lists the robots, their widths and the defaults.
+
+### 5.2 Frame spacing and fps
+
+The model was trained on two consecutive frames of a 30 Hz camera, 1/30 s apart,
+whatever the spacing of the actions. At the start of an episode, send the only frame
+twice. `fps` is an input of the model and must match how the robot executes the
+actions: with 15, one action every 1/15 s. In a closed loop the predicted frames are
+`1 / fps` apart, which differs from the training data.
+
+### 5.3 Limitations
+
+- One camera (`top`), one observation and one action chunk per request.
+- No quantization, dynamic batching, disaggregated serving or OpenPI websocket.
+- DeepSpeed loading was checked with the published weights rewritten in that layout,
+  not with a file from a training run.

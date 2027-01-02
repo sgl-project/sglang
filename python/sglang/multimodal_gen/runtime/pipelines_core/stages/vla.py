@@ -93,8 +93,12 @@ def materialize_vla_action_batch(
 
 
 def synchronize_vla_action_tensor(actions: torch.Tensor | None) -> None:
-    if actions is not None and actions.device.type == "cuda":
+    if actions is None:
+        return
+    if actions.device.type == "cuda":
         torch.cuda.synchronize(actions.device)
+    elif actions.device.type == "xpu":
+        torch.xpu.synchronize(actions.device)
 
 
 def _effective_prefix_cache_enabled(
