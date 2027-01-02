@@ -218,7 +218,9 @@ def serve(args, extra_argv):
     )
     request = ServeRequest(
         argv=tuple(dispatch_argv),
-        model_path=try_get_model_path(dispatch_argv),
+        model_path=try_get_model_path(
+            dispatch_argv, allow_llm_config=backend_name in ("auto", "llm")
+        ),
         model_path_is_positional=positional_model_path,
     )
     registry = _create_backend_registry()
@@ -257,7 +259,15 @@ def serve(args, extra_argv):
                 run_guide(model=extra_argv[0], recipes=recipes, dry_run=dry_run)
                 return
 
-        if registered.backend.requires_model_path and request.model_path is None:
+        # Diffusion's config loader only accepts model_path, even in YAML.
+        check_diffusion_config = (
+            backend_name == "auto"
+            and registered.name == "diffusion"
+            and "--config" in request.argv
+        )
+        if registered.backend.requires_model_path and (
+            request.model_path is None or check_diffusion_config
+        ):
             get_model_path(request.argv)  # Raise the existing actionable CLI error.
 
         if dry_run:
