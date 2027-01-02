@@ -62,6 +62,7 @@ from sglang.srt.model_executor.model_runner_components.capture_state import (
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     attach_flashinfer_managed_autotune_cache,
     autotune_dummy_run_ctx,
+    is_flashinfer_autotune_replay_only,
     is_solo_elastic_ep_joiner_warmup,
     maybe_flashinfer_autotune_extend,
     maybe_load_flashinfer_autotune_cache,
@@ -322,15 +323,22 @@ class BaseRunner(ABC):
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
         if should_run_flashinfer_tuning_pass(self.model_runner):
-            buffers, batch_size = self._autotune_buffers()
-            assert buffers is not None, (
-                "_autotune_buffers() must return a reusable buffer set for autotune"
-            )
-            self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
-            del buffers
-            maybe_flashinfer_autotune_extend(
-                self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
-            )
+            if is_flashinfer_autotune_replay_only():
+                log_info_on_rank0(
+                    logger,
+                    "Skipping FlashInfer startup autotune pass "
+                    "(--flashinfer-autotune-mode replay).",
+                )
+            else:
+                buffers, batch_size = self._autotune_buffers()
+                assert buffers is not None, (
+                    "_autotune_buffers() must return a reusable buffer set for autotune"
+                )
+                self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
+                del buffers
+                maybe_flashinfer_autotune_extend(
+                    self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
+                )
         elif is_solo_elastic_ep_joiner_warmup(self.model_runner):
             maybe_load_flashinfer_autotune_cache(self.model_runner)
 
