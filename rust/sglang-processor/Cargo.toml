@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["detokenize", "mm", "parser", "render", "tokenizer"]
-detokenize = ["dep:dynamo-tokenizers"]
+detokenize = ["dep:dynamo-tokenizers", "dynamo-tokenizers?/hf"]
 mm = ["dep:dynamo-multimodal"]
 parser = ["dep:dynamo-parsers", "dep:dynamo-parsers-v2", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
 render = [
@@ -22,7 +22,7 @@ render = [
     "dep:deepseek-recipe-encoding",
     "dep:tokenizers",
 ]
-tokenizer = ["dep:dynamo-tokenizers", "dep:fastokens"]
+tokenizer = ["dep:dynamo-tokenizers", "dynamo-tokenizers?/hf", "dynamo-tokenizers?/fastokens", "dynamo-tokenizers?/baseten", "dep:fastokens"]
 # OpenAI endpoints served through `/generate`.
 openai = ["dep:regex", "dep:uuid", "dep:sglang-api-types"]
 
@@ -57,7 +57,7 @@ minijinja = { version = "2.24.0", features = ["unstable_machinery"], optional = 
 jsonschema = { version = "0.58.6", default-features = false, optional = true }
 
 # Keep this paired with the server until Dynamo exposes a smaller tokenizer API.
-dynamo-tokenizers = { version = "5.1.1", default-features = false, features = ["fastokens", "baseten"], optional = true }
+dynamo-tokenizers = { version = "5.1.1", default-features = false, optional = true }
 fastokens = { version = "0.3.6", optional = true }
 
 [dev-dependencies]

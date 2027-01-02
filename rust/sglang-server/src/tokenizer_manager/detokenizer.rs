@@ -57,7 +57,7 @@ struct DetokState {
     /// (no cumulative buffer here) — the api-server's drain loop reassembles the
     /// cumulative view where a consumer needs it (every unary response and the
     /// cumulative SGLang `/generate` stream); OpenAI streaming forwards deltas.
-    decoder: Option<Box<dyn StreamDecoder>>,
+    decoder: Option<StreamDecoder>,
     /// Response half of the lifecycle FSM. Lives here because the `Request` (and
     /// its FSM) was handed to the scheduler when queued; the shard is the sole
     /// owner of the response state, so no lock.

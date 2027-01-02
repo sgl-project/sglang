@@ -15,29 +15,64 @@ use dynamo_tokenizers::{DecodeStream, Tokenizer};
 use crate::ProcessorError;
 use byte_tables::{ByteTables, Utf8Tail};
 
-/// Per-request incremental decoder. `step` feeds the new token ids for one chunk
-/// and returns the newly decoded text delta (empty if the ids only produced a
-/// partial/incomplete multi-byte sequence that needs more tokens). `finish` marks
-/// the request's last chunk, which also flushes any text held back.
-pub trait StreamDecoder: Send {
-    fn step(&mut self, token_ids: &[i64], finish: bool) -> Result<String, ProcessorError>;
+enum InnerDecoder {
+    ByteLevel(ByteDecoder),
+    Dynamo(DynamoDecoder),
 }
+
+/// Per-request incremental decoder.
+///
+/// [`StreamDecoder::step`] feeds the new token ids for one chunk and returns
+/// the newly decoded text delta (empty if the ids only produced a
+/// partial/incomplete multi-byte sequence that needs more tokens). `finish`
+/// marks the request's last chunk, which also flushes any text held back.
+pub struct StreamDecoder(InnerDecoder);
+
+impl StreamDecoder {
+    #[inline]
+    pub fn step<T: Copy + TryInto<u32>>(
+        &mut self,
+        token_ids: &[T],
+        finish: bool,
+    ) -> Result<String, ProcessorError> {
+        match &mut self.0 {
+            InnerDecoder::ByteLevel(decoder) => decoder.step(token_ids, finish),
+            InnerDecoder::Dynamo(decoder) => decoder.step(token_ids, finish),
+        }
+    }
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<StreamDecoder>();
+};
 
 /// Incremental decoder wrapping a `dynamo-tokenizers` `DecodeStream`.
 struct DynamoDecoder {
     stream: DecodeStream,
 }
 
-impl StreamDecoder for DynamoDecoder {
-    fn step(&mut self, token_ids: &[i64], finish: bool) -> Result<String, ProcessorError> {
+impl DynamoDecoder {
+    fn step<T: Copy + TryInto<u32>>(
+        &mut self,
+        token_ids: &[T],
+        finish: bool,
+    ) -> Result<String, ProcessorError> {
         let mut out = String::new();
         for &id in token_ids {
+            let Ok(id) = id.try_into() else {
+                continue;
+            };
             if let Some(chunk) = self
                 .stream
-                .step(id as u32)
+                .step(id)
                 .map_err(|e| ProcessorError::Detokenize(e.to_string()))?
             {
-                out.push_str(&chunk);
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.push_str(&chunk);
+                }
             }
         }
         if finish
@@ -46,7 +81,11 @@ impl StreamDecoder for DynamoDecoder {
                 .finish()
                 .map_err(|e| ProcessorError::Detokenize(e.to_string()))?
         {
-            out.push_str(&chunk);
+            if out.is_empty() {
+                out = chunk;
+            } else {
+                out.push_str(&chunk);
+            }
         }
         Ok(out)
     }
@@ -67,8 +106,6 @@ struct ByteDecoder {
     /// Decoded text not sent yet: held while the latest chunk ends inside a
     /// character, with `hold_cut_chars`.
     unsent: String,
-    /// One chunk's bytes, reused across chunks.
-    bytes: Vec<u8>,
 }
 
 impl ByteDecoder {
@@ -79,19 +116,45 @@ impl ByteDecoder {
             hold_cut_chars,
             utf8: Utf8Tail::default(),
             unsent: String::new(),
-            bytes: Vec::new(),
         }
     }
-}
 
-impl StreamDecoder for ByteDecoder {
-    fn step(&mut self, token_ids: &[i64], finish: bool) -> Result<String, ProcessorError> {
-        self.bytes.clear();
-        for &id in token_ids {
-            self.bytes
-                .extend_from_slice(self.tables.bytes(self.skip_special_tokens, id));
+    fn step<T: Copy + TryInto<u32>>(
+        &mut self,
+        token_ids: &[T],
+        finish: bool,
+    ) -> Result<String, ProcessorError> {
+        let skip = self.skip_special_tokens;
+        match token_ids {
+            [] => {}
+            [id] => {
+                if let Ok(id) = (*id).try_into() {
+                    let bytes = self.tables.bytes(skip, id);
+                    if !bytes.is_empty() {
+                        self.unsent.reserve(bytes.len());
+                        self.utf8.push(bytes, &mut self.unsent);
+                    }
+                }
+            }
+            ids => {
+                let total_bytes: usize = ids
+                    .iter()
+                    .map(|&id| {
+                        id.try_into()
+                            .map_or(0, |id| self.tables.bytes(skip, id).len())
+                    })
+                    .sum();
+                if total_bytes > 0 {
+                    self.unsent.reserve(total_bytes);
+                    for &id in ids {
+                        if let Ok(id) = id.try_into() {
+                            self.utf8
+                                .push(self.tables.bytes(skip, id), &mut self.unsent);
+                        }
+                    }
+                }
+            }
         }
-        self.utf8.push(&self.bytes, &mut self.unsent);
         if finish {
             self.utf8.finish(&mut self.unsent);
         } else if self.hold_cut_chars && self.utf8.is_inside_char() {
@@ -110,8 +173,8 @@ impl StreamDecoder for ByteDecoder {
 #[derive(Clone)]
 enum Backend {
     Dynamo(Tokenizer),
-    /// `Dynamo`, except that streams decode with `ByteDecoder`.
-    ByteLevel(Tokenizer, Arc<ByteTables>),
+    /// Verified byte tables for streaming, one-shot, and logprob decodes.
+    ByteLevel(Arc<ByteTables>),
     /// No decoding at all: callers pass raw output token ids through untouched
     /// (used for `skip_tokenizer_init` or when no tokenizer is configured).
     Skip,
@@ -134,10 +197,7 @@ impl DetokenizerBackend {
         byte_tables_on: bool,
     ) -> Self {
         if !byte_tables_on {
-            tracing::info!(
-                "Detokenizer: rows re-decode windows ({} is off)",
-                byte_tables::ENV
-            );
+            tracing::info!("Detokenizer: rows re-decode windows (byte tables disabled by caller)");
             return Self(Backend::Dynamo(tokenizer));
         }
         let start = std::time::Instant::now();
@@ -151,7 +211,7 @@ impl DetokenizerBackend {
                     elapsed_ms = start.elapsed().as_millis(),
                     "Detokenizer: rows decode their own ids ({summary})"
                 );
-                Self(Backend::ByteLevel(tokenizer, Arc::new(tables)))
+                Self(Backend::ByteLevel(Arc::new(tables)))
             }
             Err(reason) => {
                 tracing::info!("Detokenizer: rows re-decode windows ({reason})");
@@ -166,13 +226,6 @@ impl DetokenizerBackend {
         Self(Backend::Skip)
     }
 
-    fn tokenizer(&self) -> Option<&Tokenizer> {
-        match &self.0 {
-            Backend::Dynamo(tokenizer) | Backend::ByteLevel(tokenizer, _) => Some(tokenizer),
-            Backend::Skip => None,
-        }
-    }
-
     /// Mint a per-request decoder, or `None` in skip mode. `has_stop_strs`:
     /// the request has stop strings or regexes (when true, byte-table decoding
     /// holds chunks that end mid-character until a whole character completes so
@@ -181,15 +234,13 @@ impl DetokenizerBackend {
         &self,
         skip_special_tokens: bool,
         has_stop_strs: bool,
-    ) -> Option<Box<dyn StreamDecoder>> {
+    ) -> Option<StreamDecoder> {
         match &self.0 {
-            Backend::Dynamo(t) => Some(Box::new(DynamoDecoder {
+            Backend::Dynamo(t) => Some(StreamDecoder(InnerDecoder::Dynamo(DynamoDecoder {
                 stream: t.decode_stream(&[], skip_special_tokens),
-            })),
-            Backend::ByteLevel(_, tables) => Some(Box::new(ByteDecoder::new(
-                tables.clone(),
-                skip_special_tokens,
-                has_stop_strs,
+            }))),
+            Backend::ByteLevel(tables) => Some(StreamDecoder(InnerDecoder::ByteLevel(
+                ByteDecoder::new(tables.clone(), skip_special_tokens, has_stop_strs),
             ))),
             Backend::Skip => None,
         }
@@ -202,12 +253,25 @@ impl DetokenizerBackend {
         token_ids: &[u32],
         skip_special_tokens: bool,
     ) -> Result<String, ProcessorError> {
-        match self.tokenizer() {
-            Some(tokenizer) => tokenizer
+        match &self.0 {
+            Backend::ByteLevel(tables) => {
+                let total_bytes: usize = token_ids
+                    .iter()
+                    .map(|&id| tables.bytes(skip_special_tokens, id).len())
+                    .sum();
+                let mut out = String::with_capacity(total_bytes);
+                let mut utf8 = Utf8Tail::default();
+                for &id in token_ids {
+                    utf8.push(tables.bytes(skip_special_tokens, id), &mut out);
+                }
+                utf8.finish(&mut out);
+                Ok(out)
+            }
+            Backend::Dynamo(tokenizer) => tokenizer
                 .decode(token_ids, skip_special_tokens)
                 .map(String::from)
                 .map_err(|error| ProcessorError::Detokenize(error.to_string())),
-            None => Err(ProcessorError::InvalidRequest(
+            Backend::Skip => Err(ProcessorError::InvalidRequest(
                 "detokenization is unavailable when skip_tokenizer_init=True".into(),
             )),
         }
@@ -217,16 +281,26 @@ impl DetokenizerBackend {
     /// Python's `batch_decode([[id] for id in ids])` with
     /// `skip_special_tokens=False`). Skip mode yields an empty vector.
     pub fn decode_logprob_texts(&self, idxs: impl IntoIterator<Item = i32>) -> Vec<String> {
-        match self.tokenizer() {
-            Some(t) => idxs
+        match &self.0 {
+            Backend::ByteLevel(tables) => idxs
                 .into_iter()
                 .map(|id| {
-                    t.decode(&[id as u32], false)
-                        .map(String::from)
-                        .unwrap_or_default()
+                    u32::try_from(id).map_or_else(
+                        |_| String::new(),
+                        |id| String::from_utf8_lossy(tables.bytes(false, id)).into_owned(),
+                    )
                 })
                 .collect(),
-            None => Vec::new(),
+            Backend::Dynamo(t) => idxs
+                .into_iter()
+                .map(|id| {
+                    u32::try_from(id).map_or_else(
+                        |_| String::new(),
+                        |id| t.decode(&[id], false).map(String::from).unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            Backend::Skip => Vec::new(),
         }
     }
 }
@@ -296,7 +370,7 @@ mod tests {
         let (tables, _) = byte_tables::build(&path, None, &tokenizer).expect("byte tables");
         let tables = Arc::new(tables);
         (
-            DetokenizerBackend(Backend::ByteLevel(tokenizer.clone(), tables.clone())),
+            DetokenizerBackend(Backend::ByteLevel(tables.clone())),
             ByteTablesFixture { tokenizer, tables },
         )
     }
@@ -485,7 +559,7 @@ mod tests {
             decoder.step(&[i64::from(byte_id(0xE4))], false).unwrap(),
             ""
         );
-        assert_eq!(decoder.step(&[], true).unwrap(), "\u{FFFD}");
+        assert_eq!(decoder.step::<i64>(&[], true).unwrap(), "\u{FFFD}");
     }
 
     /// Text that never completes goes out with each chunk: a lone invalid byte
@@ -505,7 +579,7 @@ mod tests {
         for _ in 0..1000 {
             assert_eq!(decoder.step(&[eot; 16], false).unwrap(), "");
         }
-        assert_eq!(decoder.step(&[], true).unwrap(), "");
+        assert_eq!(decoder.step::<i64>(&[], true).unwrap(), "");
     }
 
     /// Without stop strings, a chunk's complete text goes out with it, as
@@ -533,7 +607,7 @@ mod tests {
         let (path, tokenizer) = byte_level_tokenizer("select");
         assert!(matches!(
             DetokenizerBackend::for_tokenizer(tokenizer.clone(), &path, None, true).0,
-            Backend::ByteLevel(..)
+            Backend::ByteLevel(_)
         ));
         assert!(matches!(
             DetokenizerBackend::for_tokenizer(tokenizer, &path, None, false).0,
@@ -549,5 +623,65 @@ mod tests {
             DetokenizerBackend::for_tokenizer(empty, &path, None, true).0,
             Backend::Dynamo(_)
         ));
+    }
+
+    /// `decode_once` and `decode_logprob_texts` on `ByteLevel` match `Dynamo`
+    /// across special, partial-UTF-8, out-of-range, and negative ids.
+    #[test]
+    fn byte_level_decode_once_and_logprob_texts_match_dynamo() {
+        let (byte_backend, fixture) = byte_level_backend("fast-paths");
+        let dynamo_backend = DetokenizerBackend(Backend::Dynamo(fixture.tokenizer));
+        let seq = [
+            byte_id(b'a'),
+            multi_byte_id(2),
+            multi_byte_id(3),
+            added_id(0),
+            added_id(2),
+            byte_id(0xC0),
+            vocab_size(),
+            byte_id(0xC3),
+        ];
+        for skip in [false, true] {
+            assert_eq!(
+                byte_backend.decode_once(&seq, skip).unwrap(),
+                dynamo_backend.decode_once(&seq, skip).unwrap(),
+            );
+        }
+        let lp = [
+            byte_id(b'a') as i32,
+            multi_byte_id(1) as i32,
+            added_id(0) as i32,
+            added_id(2) as i32,
+            vocab_size() as i32,
+            -1,
+            i32::MIN,
+        ];
+        let expected_lp = ["a", "\u{FFFD}\u{FFFD}", "<eot>", "<tool>", "", "", ""];
+        assert_eq!(byte_backend.decode_logprob_texts(lp), expected_lp);
+        assert_eq!(dynamo_backend.decode_logprob_texts(lp), expected_lp);
+        assert!(
+            DetokenizerBackend::skip()
+                .decode_logprob_texts(lp)
+                .is_empty()
+        );
+    }
+
+    /// `StreamDecoder::step` accepts `&[u32]`, `&[i32]`, and `&[i64]`, skipping
+    /// negative and `> u32::MAX` ids consistently on both backends.
+    #[test]
+    fn stream_decoder_accepts_generic_ids_without_wrapping() {
+        let (byte_backend, fixture) = byte_level_backend("generic-ids");
+        let dynamo_backend = DetokenizerBackend(Backend::Dynamo(fixture.tokenizer));
+        let mut b = byte_backend.new_decoder(false, false).unwrap();
+        let mut d = dynamo_backend.new_decoder(false, false).unwrap();
+        let u32_ids = [byte_id(b'x')];
+        let i32_ids = [-1i32, byte_id(b'y') as i32];
+        let i64_ids = [-5i64, 1i64 << 32, i64::from(byte_id(b'z'))];
+        assert_eq!(b.step(&u32_ids, false).unwrap(), "x");
+        assert_eq!(d.step(&u32_ids, false).unwrap(), "x");
+        assert_eq!(b.step(&i32_ids, false).unwrap(), "y");
+        assert_eq!(d.step(&i32_ids, false).unwrap(), "y");
+        assert_eq!(b.step(&i64_ids, true).unwrap(), "z");
+        assert_eq!(d.step(&i64_ids, true).unwrap(), "z");
     }
 }

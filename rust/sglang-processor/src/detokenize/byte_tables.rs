@@ -17,10 +17,7 @@
 use std::collections::HashMap;
 
 use dynamo_tokenizers::Tokenizer;
-
-/// Environment variable name to disable byte-table decoding and fall back to
-/// `DecodeStream` for every tokenizer (default: enabled).
-pub(super) const ENV: &str = "SGLANG_DETOKENIZER_BYTE_TABLES";
+use serde::Deserialize;
 
 /// Random id sequences checked at startup, on top of every single id.
 const CHECK_SEQUENCES: usize = 512;
@@ -30,50 +27,37 @@ const CHECK_SEQUENCES: usize = 512;
 /// vocabulary.
 const MAX_ID_GAP: usize = 65_536;
 
-/// Every id's bytes for one `skip_special_tokens` value, stored flat: id `i`'s
-/// bytes are `data[ends[i - 1]..ends[i]]`.
-struct Table {
-    data: Vec<u8>,
-    ends: Vec<usize>,
-}
+/// Length of the inverse GPT-2 byte-to-unicode table: 188 printable bytes map
+/// to themselves and the remaining 68 bytes map to code points `256..324`.
+const BYTE_LEVEL_TABLE_LEN: usize = 324;
 
-impl Table {
-    fn new(per_id: &[Vec<u8>]) -> Self {
-        let mut data = Vec::with_capacity(per_id.iter().map(Vec::len).sum());
-        let mut ends = Vec::with_capacity(per_id.len());
-        for bytes in per_id {
-            data.extend_from_slice(bytes);
-            ends.push(data.len());
-        }
-        Self { data, ends }
-    }
-
-    /// An id past the table has no bytes: the tokenizer's decode drops it.
-    fn bytes(&self, id: i64) -> &[u8] {
-        let Ok(id) = usize::try_from(id) else {
-            return &[];
-        };
-        match self.ends.get(id) {
-            Some(&end) => &self.data[if id == 0 { 0 } else { self.ends[id - 1] }..end],
-            None => &[],
-        }
-    }
-}
-
-/// Every id's bytes, with special tokens kept and skipped.
+/// Every id's bytes stored once in CSR form (`data[offsets[id]..offsets[id + 1]]`),
+/// plus a 1-bit-per-id mask for tokens omitted when `skip_special_tokens` is set.
 pub(super) struct ByteTables {
-    keep: Table,
-    skip: Table,
+    data: Vec<u8>,
+    /// Length `vocab_len + 1`, with `offsets[0] == 0`.
+    offsets: Vec<u32>,
+    /// Bit `id` is set iff `decode(&[id], true)` is empty while `decode(&[id], false)` is not.
+    special_bits: Vec<u64>,
 }
 
 impl ByteTables {
-    /// The bytes `id` decodes to.
-    pub(super) fn bytes(&self, skip_special_tokens: bool, id: i64) -> &[u8] {
-        if skip_special_tokens {
-            self.skip.bytes(id)
-        } else {
-            self.keep.bytes(id)
+    #[inline]
+    fn is_special(&self, id: usize) -> bool {
+        (self.special_bits[id >> 6] & (1u64 << (id & 63))) != 0
+    }
+
+    /// The bytes `id` decodes to; ids past the table have no bytes.
+    #[inline]
+    pub(super) fn bytes(&self, skip_special_tokens: bool, id: u32) -> &[u8] {
+        let id = id as usize;
+        let vocab_len = self.offsets.len().saturating_sub(1);
+        if id >= vocab_len || (skip_special_tokens && self.is_special(id)) {
+            return &[];
         }
+        let start = self.offsets[id] as usize;
+        let end = self.offsets[id + 1] as usize;
+        &self.data[start..end]
     }
 }
 
@@ -91,9 +75,11 @@ pub(super) fn build(
         return Err(format!("{file} is not a Hugging Face tokenizer.json"));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("reading {file}: {e}"))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("parsing {file}: {e}"))?;
-    let tokens = ByteLevelTokens::parse(&json)?;
+    let tokens = ByteLevelTokens::parse_str(&text).map_err(|e| match e {
+        ParseError::Json(err) => format!("parsing {file}: {err}"),
+        ParseError::Unsupported(reason) => reason,
+    })?;
+    drop(text);
     let vocab_size = tokenizer
         .vocab_size()
         .ok_or_else(|| "the tokenizer reports no vocab size".to_string())?;
@@ -105,6 +91,96 @@ pub(super) fn build(
     })
 }
 
+#[derive(Debug)]
+enum ParseError {
+    Json(serde_json::Error),
+    Unsupported(String),
+}
+
+/// Deserializes only the fields needed for byte tables, skipping `merges` and
+/// other large sections without building a `serde_json::Value` DOM.
+#[derive(Deserialize)]
+struct TokenizerJson {
+    #[serde(default)]
+    decoder: Option<DecoderJson>,
+    #[serde(default)]
+    model: Option<ModelJson>,
+    #[serde(default)]
+    added_tokens: Option<Vec<AddedTokenJson>>,
+}
+
+#[derive(Deserialize)]
+struct DecoderJson {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    decoders: Option<Vec<DecoderJson>>,
+}
+
+#[derive(Deserialize)]
+struct ModelJson {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    vocab: VocabById,
+}
+
+#[derive(Deserialize)]
+struct AddedTokenJson {
+    #[serde(default)]
+    id: Option<u32>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Parses a `model.vocab` JSON object directly into `id -> token`, while
+/// ignoring non-object shapes (such as Unigram's `[token, score]` array).
+#[derive(Default)]
+struct VocabById(Option<HashMap<u32, String>>);
+
+impl<'de> Deserialize<'de> for VocabById {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = VocabById;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a model vocab JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut by_id = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((token, id)) = map.next_entry::<String, u32>()? {
+                    by_id.insert(id, token);
+                }
+                Ok(VocabById(Some(by_id)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(VocabById(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VocabById(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn is_byte_level_decoder(mut decoder: &DecoderJson) -> bool {
+    while decoder.kind.as_deref() == Some("Sequence") {
+        match decoder.decoders.as_deref() {
+            Some([step]) => decoder = step,
+            _ => return false,
+        }
+    }
+    decoder.kind.as_deref() == Some("ByteLevel")
+}
+
 /// A byte-level BPE `tokenizer.json`'s token strings by id, and the ids of its
 /// added tokens.
 struct ByteLevelTokens {
@@ -113,26 +189,30 @@ struct ByteLevelTokens {
 }
 
 impl ByteLevelTokens {
-    fn parse(json: &serde_json::Value) -> Result<Self, String> {
-        if json["decoder"]["type"] != "ByteLevel" {
-            return Err("the tokenizer decoder is not ByteLevel".into());
+    fn parse_str(text: &str) -> Result<Self, ParseError> {
+        let json: TokenizerJson = serde_json::from_str(text).map_err(ParseError::Json)?;
+        if !json.decoder.as_ref().is_some_and(is_byte_level_decoder) {
+            return Err(ParseError::Unsupported(
+                "the tokenizer decoder is not ByteLevel".into(),
+            ));
         }
-        let model = &json["model"];
-        let vocab = match (model["type"].as_str(), model["vocab"].as_object()) {
-            (Some("BPE"), Some(vocab)) => vocab,
-            _ => return Err("the tokenizer model is not BPE".into()),
+        let mut by_id = match json.model {
+            Some(ModelJson {
+                kind: Some(kind),
+                vocab: VocabById(Some(by_id)),
+            }) if kind == "BPE" => by_id,
+            _ => {
+                return Err(ParseError::Unsupported(
+                    "the tokenizer model is not BPE".into(),
+                ));
+            }
         };
-        let id = |value: &serde_json::Value| value.as_u64().and_then(|id| u32::try_from(id).ok());
-        let mut by_id: HashMap<u32, String> = vocab
-            .iter()
-            .filter_map(|(token, value)| Some((id(value)?, token.clone())))
-            .collect();
         let mut added = Vec::new();
         // An added token wins over the model's token with its id, as in the
         // tokenizer's own id-to-token lookup.
-        for token in json["added_tokens"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(content)) = (id(&token["id"]), token["content"].as_str()) {
-                by_id.insert(id, content.to_owned());
+        for token in json.added_tokens.into_iter().flatten() {
+            if let (Some(id), Some(content)) = (token.id, token.content) {
+                by_id.insert(id, content);
                 added.push(id);
             }
         }
@@ -164,15 +244,34 @@ fn checked_tables(
     }
     let end = u32::try_from(size).map_err(|_| format!("{size} ids do not fit u32"))?;
     let char_bytes = byte_level_char_bytes();
-    // An id with no token string in the file (a special token that only
-    // tokenizer_config.json declares) has only its decoded text to go by. That
-    // text is its bytes unless it holds U+FFFD, which may stand for bytes the
-    // lossy decode replaced (e.g. bytes 0x58 0xC3 decode to "X" + U+FFFD): then
-    // the bytes are unknown and there are no tables.
+
+    // Build the single CSR table + special bitset in one pass, verifying every
+    // id against `decode` for both `skip_special_tokens` modes without keeping
+    // per-id `Vec<Vec<u8>>` copies in memory.
+    let estimated_bytes: usize = tokens.by_id.values().map(String::len).sum();
+    let mut data = Vec::with_capacity(estimated_bytes);
+    let mut offsets = Vec::with_capacity(size + 1);
+    offsets.push(0);
+    let mut special_bits = vec![0u64; size.div_ceil(64)];
     let mut unfiled = Vec::new();
-    let keep = (0..end)
-        .map(|id| match tokens.by_id.get(&id) {
-            Some(token) => Ok(token_bytes(token, &char_bytes)),
+    let mut partial = Vec::new();
+    let mut scratch = Vec::new();
+
+    for id in 0..end {
+        // An id with no token string in the file (a special token that only
+        // tokenizer_config.json declares) has only its decoded text to go by.
+        // That text is its bytes unless it holds U+FFFD, which may stand for
+        // bytes the lossy decode replaced: then the bytes are unknown.
+        match tokens.by_id.get(&id) {
+            Some(token) => {
+                token_bytes_into(token, &char_bytes, &mut scratch);
+                let text = decode(&[id], false)?;
+                if String::from_utf8_lossy(&scratch) != text {
+                    return Err(format!(
+                        "id {id} decodes to {text:?} (skip_special_tokens=false)"
+                    ));
+                }
+            }
             None => {
                 let text = decode(&[id], false)?;
                 if text.contains(char::REPLACEMENT_CHARACTER) {
@@ -183,27 +282,39 @@ fn checked_tables(
                 if !text.is_empty() {
                     unfiled.push(id);
                 }
-                Ok(text.into_bytes())
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let mut tables = Vec::with_capacity(2);
-    for skip in [false, true] {
-        let mut table = keep.clone();
-        for (id, bytes) in (0..end).zip(table.iter_mut()) {
-            let text = decode(&[id], skip)?;
-            if skip && text.is_empty() {
-                bytes.clear();
-            }
-            if String::from_utf8_lossy(bytes) != text {
-                return Err(format!(
-                    "id {id} decodes to {text:?} (skip_special_tokens={skip})"
-                ));
+                scratch.clear();
+                scratch.extend_from_slice(text.as_bytes());
             }
         }
-        tables.push(table);
+
+        let skip_text = decode(&[id], true)?;
+        if skip_text.is_empty() {
+            if !scratch.is_empty() {
+                let idx = id as usize;
+                special_bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        } else if String::from_utf8_lossy(&scratch) != skip_text {
+            return Err(format!(
+                "id {id} decodes to {skip_text:?} (skip_special_tokens=true)"
+            ));
+        }
+
+        if std::str::from_utf8(&scratch).is_err() {
+            partial.push(id);
+        }
+        data.extend_from_slice(&scratch);
+        let end_offset = u32::try_from(data.len())
+            .map_err(|_| format!("byte tables exceed u32 offsets ({} bytes)", data.len()))?;
+        offsets.push(end_offset);
     }
+
+    data.shrink_to_fit();
+    let tables = ByteTables {
+        data,
+        offsets,
+        special_bits,
+    };
+
     for id in [end, end.saturating_add(1), u32::MAX] {
         for skip in [false, true] {
             let text = decode(&[id], skip)?;
@@ -222,33 +333,32 @@ fn checked_tables(
         .chain(unfiled)
         .filter(|&id| id < end)
         .collect();
-    let partial: Vec<u32> = (0..end)
-        .filter(|&id| std::str::from_utf8(&keep[id as usize]).is_err())
-        .collect();
     let pools: Vec<&[u32]> = [added.as_slice(), partial.as_slice()]
         .into_iter()
         .filter(|pool| !pool.is_empty())
         .collect();
     let mut rng = SplitMix64(0);
+    let mut ids = Vec::with_capacity(24);
+    let mut seq_bytes = Vec::new();
     for _ in 0..CHECK_SEQUENCES {
         let len = 2 + rng.below(23);
-        let ids: Vec<u32> = (0..len)
-            .map(|_| {
-                if !pools.is_empty() && rng.below(2) == 0 {
-                    let pool = pools[rng.below(pools.len())];
-                    pool[rng.below(pool.len())]
-                } else {
-                    rng.below_u32(end)
-                }
-            })
-            .collect();
-        for (skip, table) in [false, true].into_iter().zip(&tables) {
-            let bytes: Vec<u8> = ids
-                .iter()
-                .flat_map(|&id| table[id as usize].iter().copied())
-                .collect();
+        ids.clear();
+        for _ in 0..len {
+            let id = if !pools.is_empty() && rng.below(2) == 0 {
+                let pool = pools[rng.below(pools.len())];
+                pool[rng.below(pool.len())]
+            } else {
+                rng.below_u32(end)
+            };
+            ids.push(id);
+        }
+        for skip in [false, true] {
+            seq_bytes.clear();
+            for &id in &ids {
+                seq_bytes.extend_from_slice(tables.bytes(skip, id));
+            }
             let text = decode(&ids, skip)?;
-            if String::from_utf8_lossy(&bytes) != text {
+            if String::from_utf8_lossy(&seq_bytes) != text {
                 return Err(format!(
                     "ids {ids:?} decode to {text:?} (skip_special_tokens={skip})"
                 ));
@@ -256,10 +366,6 @@ fn checked_tables(
         }
     }
 
-    let tables = ByteTables {
-        keep: Table::new(&tables[0]),
-        skip: Table::new(&tables[1]),
-    };
     Ok((
         tables,
         format!("checked {size} ids and {CHECK_SEQUENCES} sequences"),
@@ -268,36 +374,40 @@ fn checked_tables(
 
 /// The byte each character of a byte-level token stands for: the inverse of
 /// GPT-2's byte-to-unicode map, which the `ByteLevel` decoder applies.
-fn byte_level_char_bytes() -> HashMap<char, u8> {
-    let mut bytes: Vec<u8> = (b'!'..=b'~')
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .collect();
-    let mut chars: Vec<u32> = bytes.iter().map(|&b| u32::from(b)).collect();
-    let mut next = 256;
+fn byte_level_char_bytes() -> [Option<u8>; BYTE_LEVEL_TABLE_LEN] {
+    let mut table = [None; BYTE_LEVEL_TABLE_LEN];
+    let mut next = 256usize;
     for b in 0..=u8::MAX {
-        if !bytes.contains(&b) {
-            bytes.push(b);
-            chars.push(next);
+        if matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+            table[usize::from(b)] = Some(b);
+        } else {
+            table[next] = Some(b);
             next += 1;
         }
     }
-    chars
-        .into_iter()
-        .filter_map(char::from_u32)
-        .zip(bytes)
-        .collect()
+    debug_assert_eq!(next, BYTE_LEVEL_TABLE_LEN);
+    table
 }
 
 /// A token's bytes as the `ByteLevel` decoder maps them: each character to its
 /// byte or, when a character is outside the map (as in an added token's
 /// content), the token's own UTF-8.
-fn token_bytes(token: &str, char_bytes: &HashMap<char, u8>) -> Vec<u8> {
-    token
-        .chars()
-        .map(|c| char_bytes.get(&c).copied())
-        .collect::<Option<Vec<u8>>>()
-        .unwrap_or_else(|| token.as_bytes().to_vec())
+fn token_bytes_into(
+    token: &str,
+    char_bytes: &[Option<u8>; BYTE_LEVEL_TABLE_LEN],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    for c in token.chars() {
+        match char_bytes.get(c as usize).copied().flatten() {
+            Some(byte) => out.push(byte),
+            None => {
+                out.clear();
+                out.extend_from_slice(token.as_bytes());
+                return;
+            }
+        }
+    }
 }
 
 /// Deterministic, so that a failing startup check reproduces.
@@ -321,25 +431,61 @@ impl SplitMix64 {
     }
 }
 
+#[inline]
+fn is_incomplete_utf8(invalid: &[u8]) -> bool {
+    matches!(std::str::from_utf8(invalid), Err(e) if e.error_len().is_none())
+}
+
 /// Incremental `String::from_utf8_lossy`: bytes pushed piece by piece decode to
 /// the text of the whole, while only the bytes of an incomplete trailing
-/// character (at most 3) wait for the next piece.
+/// character (at most 3) wait inline for the next piece with zero heap allocs.
 #[derive(Default)]
 pub(super) struct Utf8Tail {
-    pending: Vec<u8>,
+    buf: [u8; 3],
+    len: u8,
 }
 
 impl Utf8Tail {
     /// Append the text of `bytes`, after any pending bytes, to `out`.
-    pub(super) fn push(&mut self, bytes: &[u8], out: &mut String) {
-        let joined;
-        let bytes = if self.pending.is_empty() {
-            bytes
-        } else {
-            self.pending.extend_from_slice(bytes);
-            joined = std::mem::take(&mut self.pending);
-            joined.as_slice()
-        };
+    pub(super) fn push(&mut self, mut bytes: &[u8], out: &mut String) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.len > 0 {
+            let prefix_len = usize::from(self.len);
+            let take = bytes.len().min(4);
+            let mut scratch = [0u8; 7];
+            scratch[..prefix_len].copy_from_slice(&self.buf[..prefix_len]);
+            scratch[prefix_len..prefix_len + take].copy_from_slice(&bytes[..take]);
+            self.len = 0;
+
+            let mut next_offset = take;
+            let mut chunks = scratch[..prefix_len + take].utf8_chunks().peekable();
+            while let Some(chunk) = chunks.next() {
+                out.push_str(chunk.valid());
+                let invalid = chunk.invalid();
+                if invalid.is_empty() {
+                    continue;
+                }
+                if chunks.peek().is_none() && is_incomplete_utf8(invalid) {
+                    if take < bytes.len() {
+                        // `take == 4` and an incomplete UTF-8 prefix is at most
+                        // 3 bytes, so `invalid` lies strictly inside `bytes[..take]`.
+                        next_offset = take - invalid.len();
+                    } else {
+                        self.store_pending(invalid);
+                        return;
+                    }
+                } else {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            bytes = &bytes[next_offset..];
+            if bytes.is_empty() {
+                return;
+            }
+        }
+
         let mut chunks = bytes.utf8_chunks().peekable();
         while let Some(chunk) = chunks.next() {
             out.push_str(chunk.valid());
@@ -347,25 +493,32 @@ impl Utf8Tail {
             if invalid.is_empty() {
                 continue;
             }
-            let incomplete =
-                matches!(std::str::from_utf8(invalid), Err(e) if e.error_len().is_none());
-            if incomplete && chunks.peek().is_none() {
-                self.pending.extend_from_slice(invalid);
+            if chunks.peek().is_none() && is_incomplete_utf8(invalid) {
+                self.store_pending(invalid);
             } else {
                 out.push(char::REPLACEMENT_CHARACTER);
             }
         }
     }
 
+    #[inline]
+    fn store_pending(&mut self, invalid: &[u8]) {
+        debug_assert!(invalid.len() <= self.buf.len());
+        self.buf[..invalid.len()].copy_from_slice(invalid);
+        self.len = invalid.len() as u8;
+    }
+
     /// Whether the bytes pushed so far end inside a character.
+    #[inline]
     pub(super) fn is_inside_char(&self) -> bool {
-        !self.pending.is_empty()
+        self.len > 0
     }
 
     /// End the stream: an incomplete trailing character becomes U+FFFD.
+    #[inline]
     pub(super) fn finish(&mut self, out: &mut String) {
-        if !self.pending.is_empty() {
-            self.pending.clear();
+        if self.len > 0 {
+            self.len = 0;
             out.push(char::REPLACEMENT_CHARACTER);
         }
     }
@@ -415,11 +568,18 @@ pub(super) mod test_support {
     /// Write a byte-level BPE `tokenizer.json` into a fresh directory named
     /// after `name` and load it; returns the file path and the tokenizer.
     pub(in crate::detokenize) fn byte_level_tokenizer(name: &str) -> (String, Tokenizer) {
-        let to_char: HashMap<u8, char> = byte_level_char_bytes()
-            .into_iter()
-            .map(|(c, b)| (b, c))
-            .collect();
-        let token = |bytes: &[u8]| bytes.iter().map(|b| to_char[b]).collect::<String>();
+        let mut to_char = ['\0'; 256];
+        for (cp, byte) in byte_level_char_bytes().into_iter().enumerate() {
+            if let Some(b) = byte {
+                to_char[usize::from(b)] = char::from_u32(cp as u32).expect("valid scalar");
+            }
+        }
+        let token = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|&b| to_char[usize::from(b)])
+                .collect::<String>()
+        };
         let mut vocab = serde_json::Map::new();
         for byte in 0..=u8::MAX {
             vocab.insert(token(&[byte]), byte_id(byte).into());
@@ -482,17 +642,14 @@ mod tests {
                 vocab_size()
             )
         );
-        let eot = i64::from(added_id(0));
+        let eot = added_id(0);
         assert_eq!(tables.bytes(false, eot), b"<eot>");
         assert_eq!(tables.bytes(true, eot), b"");
-        let tool = i64::from(added_id(2));
+        let tool = added_id(2);
         assert_eq!(tables.bytes(true, tool), b"<tool>", "not special");
-        assert_eq!(
-            tables.bytes(false, i64::from(multi_byte_id(1))),
-            [0xA9, 0xC3]
-        );
-        assert_eq!(tables.bytes(false, i64::from(vocab_size())), b"");
-        assert_eq!(tables.bytes(false, -1), b"");
+        assert_eq!(tables.bytes(false, multi_byte_id(1)), [0xA9, 0xC3]);
+        assert_eq!(tables.bytes(false, vocab_size()), b"");
+        assert_eq!(tables.bytes(false, u32::MAX), b"");
     }
 
     #[test]
@@ -523,29 +680,67 @@ mod tests {
         assert_eq!(reason, "the tokenizer decoder is not ByteLevel");
     }
 
-    /// A decode the tables disagree with, for one id, rejects them.
+    /// A single-element `Sequence([ByteLevel])` wrapper (as in LFM2) is
+    /// accepted after full verification, while a multi-step sequence is not.
+    #[test]
+    fn sequence_wrapped_byte_level_decoder_follows_single_step_rule() {
+        let (path, tokenizer) = edited_tokenizer(
+            "seq-byte-level",
+            |json| {
+                let inner = json["decoder"].clone();
+                json["decoder"] = serde_json::json!({
+                    "type": "Sequence",
+                    "decoders": [inner],
+                });
+            },
+            None,
+        );
+        let (tables, _) = build(&path, None, &tokenizer).expect("single-step Sequence");
+        assert_eq!(tables.bytes(false, added_id(0)), b"<eot>");
+        assert_eq!(tables.bytes(true, added_id(0)), b"");
+
+        let (multi_path, multi_tok) = edited_tokenizer(
+            "seq-multi-step",
+            |json| {
+                let inner = json["decoder"].clone();
+                json["decoder"] = serde_json::json!({
+                    "type": "Sequence",
+                    "decoders": [{"type": "Fuse"}, inner],
+                });
+            },
+            None,
+        );
+        assert_eq!(
+            build(&multi_path, None, &multi_tok).err().as_deref(),
+            Some("the tokenizer decoder is not ByteLevel")
+        );
+    }
+
+    /// A decode the tables disagree with, for one id (under either `keep` or
+    /// `skip` where `skip` is non-empty and differs from `keep`), rejects them.
     #[test]
     fn a_difference_from_the_tokenizer_decode_rejects_the_tables() {
         let (path, tokenizer) = byte_level_tokenizer("reject");
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
-        let tokens = ByteLevelTokens::parse(&json).expect("tokens");
+        let text = std::fs::read_to_string(path).expect("file");
+        let tokens = ByteLevelTokens::parse_str(&text).expect("tokens");
         let differ = byte_id(b'x');
-        let result = checked_tables(&tokens, vocab_size() as usize, |ids, skip| {
-            let text = String::from(tokenizer.decode(ids, skip).map_err(|e| e.to_string())?);
-            Ok(if ids == [differ] {
-                format!("{text} ")
-            } else {
-                text
-            })
-        });
-        let Err(reason) = result else {
-            panic!("a differing decode must reject the tables");
-        };
-        assert_eq!(
-            reason,
-            "id 120 decodes to \"x \" (skip_special_tokens=false)"
-        );
+        for target_skip in [false, true] {
+            let result = checked_tables(&tokens, vocab_size() as usize, |ids, skip| {
+                let text = String::from(tokenizer.decode(ids, skip).map_err(|e| e.to_string())?);
+                Ok(if ids == [differ] && skip == target_skip {
+                    format!("{text} ")
+                } else {
+                    text
+                })
+            });
+            let Err(reason) = result else {
+                panic!("a differing decode must reject the tables (skip={target_skip})");
+            };
+            assert_eq!(
+                reason,
+                format!("id 120 decodes to \"x \" (skip_special_tokens={target_skip})")
+            );
+        }
     }
 
     /// `byte_level_tokenizer(name)` with `edit` applied to its `tokenizer.json`,
@@ -659,32 +854,44 @@ mod tests {
     }
 
     /// Pushing a byte stream in pieces gives the text of decoding it whole, for
-    /// every split of streams with invalid, truncated and split characters.
+    /// every split (including scratch-window rewind on >4-byte follow-up chunks,
+    /// invalid/truncated sequences, and empty pushes).
     #[test]
     fn utf8_tail_matches_a_whole_lossy_decode() {
         let streams: &[&[u8]] = &[
             "a\u{00E9}\u{4E2D}\u{1F600}".as_bytes(),
-            &[0xC0, 0x41, 0xFF, 0xC3],
+            "\u{1F600}\u{1F600}".as_bytes(),
+            &[0xC3, 0x41, 0xF0, 0x9F, 0x98, 0x80],
+            &[0xC3, 0x41, 0x42, 0xE4, 0xB8, 0xAD],
+            &[0xF0, 0x9F, 0x98, 0x41, 0x42, 0x43, 0xC3, 0xA9],
+            &[0xE4, 0xB8, 0x41, 0xE4, 0xB8, 0xAD, 0x42],
+            &[0xC0, 0x41, 0x80, 0xFF, 0xC3],
             &[0xA9, 0xC3, 0xA9, 0xC3, 0xA9],
             &[0xF0, 0x9F, 0x98, 0x41, 0xE4, 0xB8],
             &[0xED, 0xA0, 0x80, 0xF4, 0x90, 0x80, 0x80],
         ];
         for stream in streams {
+            let expected = String::from_utf8_lossy(stream);
             for split in 0..=stream.len() {
                 for second in split..=stream.len() {
                     let mut tail = Utf8Tail::default();
                     let mut out = String::new();
                     tail.push(&stream[..split], &mut out);
+                    tail.push(&[], &mut out);
                     tail.push(&stream[split..second], &mut out);
                     tail.push(&stream[second..], &mut out);
                     tail.finish(&mut out);
-                    assert_eq!(
-                        out,
-                        String::from_utf8_lossy(stream),
-                        "{stream:x?} at {split}, {second}"
-                    );
+                    assert_eq!(out, expected, "{stream:x?} at {split}, {second}");
                 }
             }
+            // Byte-by-byte streaming exercises every 1/2/3-byte pending state.
+            let mut tail = Utf8Tail::default();
+            let mut out = String::new();
+            for byte in *stream {
+                tail.push(std::slice::from_ref(byte), &mut out);
+            }
+            tail.finish(&mut out);
+            assert_eq!(out, expected, "{stream:x?} byte-by-byte");
         }
     }
 }
