@@ -101,6 +101,12 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_rocm = current_platform.is_rocm()
+
+
+@lru_cache(maxsize=4)
+def _is_mi355_device(device_index: int) -> bool:
+    return _is_rocm and "MI355" in torch.cuda.get_device_name(device_index)
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -1018,7 +1024,12 @@ class WanTransformerBlock(nn.Module):
         # at some shapes (cuBLAS split-K at small token counts)
         if request_allows_lossless():
             fused = self._fused_qkv(norm_hidden_states.device)
-            if fused is not None:
+            if fused is not None and not (
+                _is_rocm
+                and not _is_mi355_device(norm_hidden_states.device.index or 0)
+                and self.to_q.weight.shape[0] == 5120
+                and norm_hidden_states.numel() // norm_hidden_states.shape[-1] <= 24576
+            ):
                 qkv = try_sm120_quack_linear_weights(norm_hidden_states, *fused)
                 if qkv is None:
                     qkv = apply_unquantized_linear(norm_hidden_states, *fused)
@@ -1373,12 +1384,23 @@ class WanTransformerBlock(nn.Module):
 
     @property
     def chains_ffn_residual(self) -> bool:
-        """Whether the FFN residual (MulAdd) and the next norm1 run as one kernel with
-        the same bits: both sides on their CUDA kernels"""
-        return all(
+        """Whether the FFN residual (MulAdd) and the next norm1 run as one kernel."""
+        if all(
             op._forward_method == op.forward_cuda
             for op in (self.mlp_residual, self.norm1, self.ffn_residual_norm1)
-        )
+        ):
+            return True
+        if _is_rocm and request_allows_lossless():
+            from sglang.multimodal_gen.runtime.layers.layernorm import (
+                _use_rocm_triton_norm,
+            )
+
+            return (
+                _use_rocm_triton_norm
+                and self.ffn_residual_norm1._forward_method
+                == self.ffn_residual_norm1.forward_hip
+            )
+        return False
 
     def forward(
         self,

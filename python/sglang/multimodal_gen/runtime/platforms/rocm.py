@@ -308,7 +308,12 @@ class RocmPlatform(Platform):
                     count,
                 )
 
-        if is_gfx1250_supported():
+        if is_gfx95_supported():
+            # Enable native NDHWC/NHWC MIOpen kernels for channels_last_3d VAE Conv3d
+            # without incurring cudnn.benchmark autotuning latency (1.7-1.85x faster FP32 Conv3d).
+            os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "1")
+
+        if is_gfx95_supported() or is_gfx1250_supported():
             try:
                 from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
                     maybe_optimize_qwen_image_vae,

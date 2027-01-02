@@ -112,6 +112,8 @@ class EncodeWhileDecoding:
     ``audio`` may be a zero-argument callable (``CudaVideoEncoder.open``).
     """
 
+    discard_returned_frames: bool = True
+
     def __init__(
         self,
         save_file_path: str,
