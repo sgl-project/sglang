@@ -5,11 +5,15 @@ The tower encodes a whole (possibly cross-request) batch as one packed
 straightforward per-image reference so the packing stays a pure optimization.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
 from einops import rearrange
 
+from sglang.srt.layers.attention import vision
+from sglang.srt.models import paddleocr_vl
 from sglang.srt.models.paddleocr_vl import (
     Projector,
     SiglipVisionEmbeddings,
@@ -218,6 +222,55 @@ def test_packed_2d_position_ids_match_per_image_reference():
     assert torch.equal(pids, expected)
     # Must match the device-side `pids.max() + 1` it replaces.
     assert max_grid_size == int(expected.max()) + 1
+
+
+@pytest.mark.parametrize(
+    "cuda, capability, dtype, expected",
+    [
+        (True, (8, 0), torch.bfloat16, "fa2"),
+        (True, (8, 6), torch.bfloat16, "fa2"),
+        (True, (8, 9), torch.float16, "fa2"),
+        # PyTorch's FA2 kernels take half precision only.
+        (True, (8, 6), torch.float32, None),
+        # None keeps the platform default: fa3 on SM90, fa4 on SM100/SM120.
+        (True, (9, 0), torch.bfloat16, None),
+        (True, (10, 0), torch.bfloat16, None),
+        (True, (12, 0), torch.bfloat16, None),
+        (True, (7, 5), torch.bfloat16, None),
+        (False, (None, None), torch.bfloat16, None),
+    ],
+)
+def test_vision_attention_backend_prefers_fa2_on_sm8x(
+    monkeypatch, cuda, capability, dtype, expected
+):
+    monkeypatch.setattr(paddleocr_vl, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(paddleocr_vl, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: dtype)
+    assert paddleocr_vl._vision_attention_backend() == expected
+
+
+def test_encoder_backend_on_ampere(monkeypatch):
+    """Half precision on SM86 should use FA2 unless the server overrides it."""
+
+    class Attention(vision.VisionAttention):
+        def __init__(self, **kwargs):
+            nn.Module.__init__(self)
+            self.backend = self._determine_attention_backend(kwargs.get("qkv_backend"))
+
+    mm = SimpleNamespace(mm_attention_backend=None)
+    monkeypatch.setattr(vision, "get_mm", lambda: mm)
+    for module in (vision, paddleocr_vl):
+        monkeypatch.setattr(module, "is_cuda", lambda: True, raising=False)
+        monkeypatch.setattr(
+            module, "get_device_capability", lambda: (8, 6), raising=False
+        )
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: torch.bfloat16)
+    monkeypatch.setattr(paddleocr_vl, "VisionAttention", Attention)
+    monkeypatch.setattr(paddleocr_vl, "SiglipMLP", lambda *a, **k: nn.Identity())
+    config = SimpleNamespace(hidden_size=32, num_attention_heads=4, layer_norm_eps=1e-6)
+    assert paddleocr_vl.SiglipEncoderLayer(config).self_attn.backend == "fa2"
+    mm.mm_attention_backend = "sdpa"
+    assert paddleocr_vl.SiglipEncoderLayer(config).self_attn.backend == "sdpa"
 
 
 if __name__ == "__main__":
