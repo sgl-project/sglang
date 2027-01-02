@@ -2641,7 +2641,14 @@ class DeepseekSparseAttnBackend(
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
+            and (
+                self.dsa_topk_backend.should_use_topk_v2()
+                or (
+                    self.dsa_topk_backend.is_flashinfer()
+                    and not self.dsa_shards_index_k
+                    and (self.physical_page_size & (self.physical_page_size - 1)) == 0
+                )
+            )
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
         )
