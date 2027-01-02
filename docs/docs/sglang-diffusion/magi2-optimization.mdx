@@ -103,7 +103,7 @@ See the [Reference, Balanced and Fast profiles](/cookbook/diffusion/SandAI/MAGI-
 
 Paths below are relative to `python/sglang/multimodal_gen/`:
 
-- Checkpoint recognition — `registry.py` (`_is_magi2_base_model`).
+- Checkpoint recognition — `runtime/loader/checkpoints/magi2_base.py` (`is_magi2_base_model`), wired from `registry.py`.
 - Quality gates — `configs/sample/sampling_params.py` (`QUALITY_LEVELS`, `quality_allows`) and `runtime/managers/forward_context.py` (`request_allows`).
 - Tiers, validation, StepPlan & BCG — `runtime/models/dits/magi2_base.py` (`Magi2BaseTierSpec.validate`, `_MAGI2_BASE_TIERS`, `apply_tier_to_block`, `prepare_step_plan`, `bcg_step_phase`).
 - Fast streaming loader & Triton FP8 quant — `runtime/loader/component_loaders/magi2_loader.py` and `runtime/models/dits/magi2_layers.py` (`quantize_rowwise_fp8`).

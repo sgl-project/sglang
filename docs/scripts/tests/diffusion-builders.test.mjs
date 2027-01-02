@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { findRedundantDiffusionFlags } from "../diffusion_default_flags.mjs";
 
 const docs = fileURLToPath(new URL("../..", import.meta.url));
 const walk = (dir) =>
@@ -770,7 +771,8 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46nf4" })), true);
-  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), true);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "nf4" })), true);
   for (const checkpoint of ["dev46", "dev46fp8"]) {
     for (const mode of ["t2i", "edit"]) {
       const tp2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint, mode });
@@ -783,11 +785,41 @@ test("structured prompts and realtime protocols remain model-specific", () => {
     }
   }
   assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
-  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
+  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "nf4" }).builder.errors.length);
+  // Ideogram 4.6 dev unlocks unverified 4/8-GPU 2D Ulysses x K/V-Gather & TP x K/V-Gather layouts (18 heads).
+  const h200u2k2 = resolve(ideogram, { hw: "h200", gpus_per_node: 4, checkpoint: "dev46", mode: "edit" });
+  assert.deepEqual(h200u2k2.builder.errors, []);
+  assert.equal(h200u2k2.verified, false);
+  assert.deepEqual(h200u2k2.builder.topology, { tp_size: 1, ulysses_degree: 2, ring_degree: 1, kv_gather_degree: 2 });
+  assert.ok(h200u2k2.flags.includes("--ulysses-degree 2") && h200u2k2.flags.includes("--kv-gather-degree 2"));
+  const h200u2k4 = resolve(ideogram, { hw: "h200", gpus_per_node: 8, checkpoint: "dev46fp8", mode: "t2i" });
+  assert.deepEqual(h200u2k4.builder.errors, []);
+  assert.equal(h200u2k4.verified, false);
+  assert.deepEqual(h200u2k4.builder.topology, { tp_size: 1, ulysses_degree: 2, ring_degree: 1, kv_gather_degree: 4 });
+  const rtx5090t2k2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 4, checkpoint: "dev46", mode: "edit" });
+  assert.deepEqual(rtx5090t2k2.builder.errors, []);
+  assert.equal(rtx5090t2k2.verified, false);
+  assert.deepEqual(rtx5090t2k2.builder.topology, { tp_size: 2, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 2 });
+  assert.ok(rtx5090t2k2.flags.includes("--component-residency all=resident"));
+  // Explicit padded Ulysses (18 -> 20 heads) is allowed with a warning; non-dividing TP and Ring SP are rejected.
+  const paddedU4 = resolve(ideogram, {
+    hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+    topology_mode: "manual", tp_size: 1, ulysses_degree: 4, ring_degree: 1, kv_gather_degree: 1,
+  });
+  assert.deepEqual(paddedU4.builder.errors, []);
+  assert.equal(paddedU4.verified, false);
+  assert.ok(paddedU4.flags.includes("--ulysses-degree 4"));
+  assert.ok(paddedU4.builder.warnings.some((w) => w.includes("pads 18 TP-local attention heads to 20")));
   assert.ok(
     resolve(ideogram, {
-      hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",
-      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 1,
+      hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 4, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 1,
+    }).builder.errors.length,
+  );
+  assert.ok(
+    resolve(ideogram, {
+      hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 2, kv_gather_degree: 1,
     }).builder.errors.length,
   );
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
@@ -941,10 +973,14 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "gptq_int4",
   });
   assert.equal(h200Gptq2.builder.errors.length, 0);
+  assert.ok(h200Gptq2.flags.includes("--model-path RadixArk/MAGI-2-INT4"));
   assert.ok(h200Gptq2.env.includes("SGLANG_MAGI2_BASE_TIER=gptq_int4"));
   assert.ok(!h200Gptq2.flags.some((f) => f.startsWith("--component-residency")));
+  for (const redundant of ["--use-fsdp-inference", "--attention-backend", "--host", "--port"]) {
+    assert.ok(!h200Gptq2.flags.some((f) => f.startsWith(redundant)), `unexpected ${redundant}`);
+  }
 
-  // RTX PRO 6000 keeps dense layers resident; RTX 5090 streams 0/40 layers.
+  // RTX PRO 6000 keeps dense layers resident; single-GPU omits --num-gpus 1 and --ulysses-degree 1.
   const pro6000Gptq = resolve(magi, {
     hw: "rtxpro6000",
     gpus_per_node: 1,
@@ -952,7 +988,9 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "gptq_int4",
   });
   assert.equal(pro6000Gptq.builder.errors.length, 0);
+  assert.ok(pro6000Gptq.flags.includes("--model-path RadixArk/MAGI-2-INT4"));
   assert.ok(pro6000Gptq.flags.some((f) => f.includes("dit=resident")));
+  assert.ok(!pro6000Gptq.flags.some((f) => f.startsWith("--num-gpus") || f.startsWith("--ulysses-degree")));
 
   const rtx5090Nvfp4 = resolve(magi, {
     hw: "rtx5090",
@@ -962,8 +1000,21 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   });
   assert.equal(rtx5090Nvfp4.builder.errors.length, 0);
   assert.equal(rtx5090Nvfp4.builder.verification.serve, "offline");
+  assert.ok(rtx5090Nvfp4.flags.includes("--model-path mesmertech/MAGI-2-NVFP4"));
   assert.ok(rtx5090Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4"));
   assert.ok(rtx5090Nvfp4.flags.includes("--dit-layerwise-resident-layers 0"));
+
+  // Dual RTX PRO 6000 NVFP4 mixed resolves BF16 dense projections directly from HF.
+  const dualProNvfp4 = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 2,
+    checkpoint: "nvfp4_prequant",
+    profile: "rtx_sol",
+  });
+  assert.equal(dualProNvfp4.builder.errors.length, 0);
+  assert.ok(dualProNvfp4.flags.includes("--model-path mesmertech/MAGI-2-NVFP4"));
+  assert.ok(dualProNvfp4.flags.includes("--component-paths.dense RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base"));
+  assert.ok(dualProNvfp4.flags.includes("--attention-backend sol_attn"));
 
   // B300 EP4 supports load-time NVFP4 from official checkpoint without SM103 FP8 overlap flag.
   const b300Nvfp4 = resolve(magi, {
@@ -974,8 +1025,19 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   });
   assert.equal(b300Nvfp4.builder.errors.length, 0);
   assert.equal(b300Nvfp4.builder.verification.serve, "offline");
+  assert.ok(b300Nvfp4.flags.includes("--model-path sand-ai/MAGI-2"));
   assert.ok(b300Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_cost"));
   assert.ok(!b300Nvfp4.env.includes("SGLANG_MAGI2_SM103_EP_OVERLAP=1"));
+  assert.ok(!b300Nvfp4.flags.some((f) => f.startsWith("--attention-backend")));
+
+  // Non-Ring ROCm omits default --attention-backend aiter; Ascend keeps non-default ascend_sparse_attn.
+  const mi355xDense = resolve(magi, { hw: "mi355x", gpus_per_node: 8, checkpoint: "official", profile: "dense" });
+  assert.equal(mi355xDense.builder.errors.length, 0);
+  assert.ok(mi355xDense.flags.includes("--model-path sand-ai/MAGI-2"));
+  assert.ok(!mi355xDense.flags.some((f) => f.startsWith("--attention-backend")));
+  const ascendMxfp8 = resolve(magi, { hw: "ascend950", gpus_per_node: 8, checkpoint: "official", profile: "mxfp8" });
+  assert.equal(ascendMxfp8.builder.errors.length, 0);
+  assert.ok(ascendMxfp8.flags.includes("--attention-backend ascend_sparse_attn"));
 
   // Illegal combos must error cleanly.
   const badB300Gptq = resolve(magi, {
@@ -1006,6 +1068,127 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "dense",
   });
   assert.ok(badPro6000Official.builder.errors.length > 0);
+});
+
+test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime constraints", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+
+  // Single-node Ring must reject EP < 4 so residency tables (30/18 BF16 layers) never land on EP1/EP2 ranks.
+  for (const bad of [
+    { hw: "b300", nodes: 1, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 1, ring_degree: 4 },
+    { hw: "b300", nodes: 1, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 2 },
+    { hw: "mi355x", nodes: 1, gpus_per_node: 8, topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 4 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 8, ring_degree: 1 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, topology_mode: "manual", tp_size: 2, ulysses_degree: 2, ring_degree: 2 },
+    { hw: "b300", nodes: 4, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 8, ring_degree: 2 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, profile: "fp8_sol" },
+    { hw: "mi355x", nodes: 2, gpus_per_node: 8, profile: "dense", quality: "exact" },
+    { hw: "ascend950", nodes: 2, gpus_per_node: 8, profile: "mxfp8" },
+  ]) {
+    const res = resolve(magi, { checkpoint: "official", profile: "dense", ...bad });
+    assert.ok(res.builder.errors.length > 0, `expected error for ${JSON.stringify(bad)}`);
+  }
+
+  // Single-node 8-GPU manual U4xR2 keeps EP=4 and maps to EP4 residency (30/40 BF16, 40/40 FP8).
+  const mi355xU4R2 = resolve(magi, {
+    hw: "mi355x",
+    nodes: 1,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "dense",
+    clip: "full",
+    cache: "off",
+    topology_mode: "manual",
+    tp_size: 1,
+    ulysses_degree: 4,
+    ring_degree: 2,
+  });
+  assert.deepEqual(mi355xU4R2.builder.errors, []);
+  assert.equal(mi355xU4R2.nnodes, 1);
+  assert.ok(mi355xU4R2.flags.includes("--ring-degree 2"));
+  assert.ok(mi355xU4R2.flags.includes("--attention-backend aiter"));
+  assert.ok(mi355xU4R2.flags.includes("--dit-layerwise-resident-layers 30"));
+  assert.equal(mi355xU4R2.builder.verification.serve, "offline");
+  assert.equal(mi355xU4R2.builder.verification.request, "offline");
+
+  // Multi-node 2x8 MI355X (U8xR2) emits multi-node flags, --encoder-parallel fold, and exact HTTP-verified coverage across BF16 / FP8 / A8W4.
+  const mi355x16 = resolve(magi, {
+    hw: "mi355x",
+    nodes: 2,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "dense",
+    clip: "full",
+    cache: "off",
+  });
+  assert.deepEqual(mi355x16.builder.errors, []);
+  assert.equal(mi355x16.nnodes, 2);
+  assert.ok(mi355x16.flags.includes("--num-gpus 16"));
+  assert.ok(mi355x16.flags.includes("--ulysses-degree 8"));
+  assert.ok(mi355x16.flags.includes("--ring-degree 2"));
+  assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
+  assert.ok(mi355x16.flags.includes("--attention-backend aiter"));
+  assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
+  assert.equal(mi355x16.builder.verification.serve, "verified");
+  assert.equal(mi355x16.builder.verification.request, "verified");
+
+  for (const [profile, verifiedPairs, unverifiedPairs] of [
+    [
+      "dense",
+      [["smoke", "off"], ["low", "off"], ["full", "off"], ["long", "off"]],
+      [["full", "s5"], ["low", "s5"]],
+    ],
+    [
+      "fp8_dense",
+      [["smoke", "off"], ["low", "off"], ["low", "s5"], ["full", "off"], ["full", "s5"]],
+      [["smoke", "s5"], ["long", "off"], ["long", "s5"]],
+    ],
+    [
+      "a8w4",
+      [["smoke", "off"], ["low", "s5"], ["full", "off"], ["full", "s5"], ["long", "off"]],
+      [["low", "off"], ["smoke", "s5"], ["long", "s5"]],
+    ],
+  ]) {
+    for (const [clip, cache] of verifiedPairs) {
+      const res = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, clip, cache });
+      assert.deepEqual(res.builder.errors, [], `${profile} ${clip} ${cache}`);
+      assert.equal(res.builder.verification.serve, "verified", `${profile} ${clip} ${cache} serve`);
+      assert.equal(res.builder.verification.request, "verified", `${profile} ${clip} ${cache} request`);
+      assert.ok(!res.builder.warnings.some((w) => w.includes("development weights")), `${profile} no dev-weight warning`);
+    }
+    for (const [clip, cache] of unverifiedPairs) {
+      const res = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, clip, cache });
+      assert.deepEqual(res.builder.errors, [], `${profile} ${clip} ${cache}`);
+      assert.equal(res.builder.verification.serve, "verified", `${profile} ${clip} ${cache} serve`);
+      assert.equal(res.builder.verification.request, "unverified", `${profile} ${clip} ${cache} unverified request`);
+    }
+    // Reference-input mode remains unverified on 2x8 MI355X.
+    const refsRes = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, mode: "refs", clip: "full", cache: "off" });
+    assert.equal(refsRes.builder.verification.request, "unverified", `${profile} refs unverified`);
+  }
+
+  // Ring > 1 + Cache-DiT s5 request payload must NOT emit audio_never_skip: true (runtime rejects it).
+  const ringS5Payload = body(magi, {
+    hw: "mi355x",
+    nodes: 2,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "fp8_dense",
+    clip: "full",
+    cache: "s5",
+  });
+  assert.deepEqual(ringS5Payload.cache_dit_params, { scm_preset: "magi2_s5" });
+  assert.equal("audio_never_skip" in ringS5Payload.cache_dit_params, false);
+
+  // Multi-node 2x4 B300 / B200 BF16 dense emit 30 / 18 strided offload layers and remain unverified.
+  for (const [hw, layers] of [["b300", "30"], ["b200", "18"]]) {
+    const res = resolve(magi, { hw, nodes: 2, gpus_per_node: 4, checkpoint: "official", profile: "dense", cache: "s5" });
+    assert.deepEqual(res.builder.errors, []);
+    assert.equal(res.nnodes, 2);
+    assert.ok(res.flags.includes(`--dit-layerwise-resident-layers ${layers}`));
+    assert.equal(res.builder.verification.serve, "unverified");
+    assert.ok(res.builder.warnings.some((w) => w.includes("modality-split TaylorSeer")));
+  }
 });
 
 test("diffusion benchmark & quality card stays config-driven and validates MAGI-2 entries and playback invariants", async () => {
@@ -1060,11 +1243,25 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
     assert.ok(entry.match.checkpoint, `${entry.label} must declare checkpoint`);
   }
 
-  // Exact quality, TP > 1, and derivative checkpoints must NOT falsely match lossless TP=1 official rows.
-  const b300Base = { hw: "b300", gpus_per_node: 4, checkpoint: "official", tp_size: 1, profile: "dense", mode: "text", clip: "full", cache: "off", quality: "lossless" };
+  // Exact quality, TP > 1, multi-node / Ring > 1, and derivative checkpoints must NOT falsely match single-node lossless TP=1 official rows.
+  const b300Base = {
+    hw: "b300",
+    nodes: 1,
+    gpus_per_node: 4,
+    checkpoint: "official",
+    tp_size: 1,
+    ring_degree: 1,
+    profile: "dense",
+    mode: "text",
+    clip: "full",
+    cache: "off",
+    quality: "lossless",
+  };
   assert.ok(findEntry(b300Base));
   assert.equal(findEntry({ ...b300Base, quality: "exact" }), null);
   assert.equal(findEntry({ ...b300Base, tp_size: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, nodes: 2, ring_degree: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, ring_degree: 2 }), null);
   assert.equal(findEntry({ ...b300Base, checkpoint: "gptq_int4" }), null);
 
   for (const qs of benchmarks.qualitySamples) {
@@ -1224,4 +1421,285 @@ test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", (
     // Single-GPU verified offload remains intact.
     assert.equal(resolve(qwen21, { hw, gpus_per_node: 1, placement: "offload" }).verified, true);
   }
+});
+
+const createCommandEngine = (() => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const start = shared.indexOf("// ==== COMMAND ENGINE ====");
+  const end = shared.indexOf("// ==== end COMMAND ENGINE ====");
+  assert.ok(start >= 0 && end > start);
+  return new Function(
+    "config",
+    `${shared.slice(start, end)}\nreturn { renderCommand, applyBuilderTopologyEdit, supportsKvGather, builderTopologyKeys, commandHeaderModeDisplay };`,
+  );
+})();
+
+test("shared deployment builder supports opt-in kv_gather_degree without changing non-opt-in pickers", () => {
+  // Opt-in picker (Ideogram 4.6 dev, 4x H200 auto U2xK2): switching Ring -> K/V-gather
+  // from auto mode preserves the active ulysses_degree, enforces mutual exclusion, and
+  // renders the expected serve command.
+  const ideogram = get("Ideogram/Ideogram4.mdx");
+  const ideogramEngine = createCommandEngine(ideogram);
+  assert.equal(ideogramEngine.supportsKvGather, true);
+  assert.deepEqual(ideogramEngine.builderTopologyKeys, [
+    "tp_size",
+    "ulysses_degree",
+    "ring_degree",
+    "kv_gather_degree",
+  ]);
+  const autoSel = selection(ideogram, { hw: "h200", checkpoint: "dev46", gpus_per_node: 4 });
+  assert.equal(autoSel.topology_mode, "auto");
+  assert.equal(autoSel.ulysses_degree, 1);
+
+  const ringSel = ideogramEngine.applyBuilderTopologyEdit(autoSel, "ring_degree", 2);
+  assert.equal(ringSel.topology_mode, "manual");
+  assert.equal(ringSel.tp_size, 1);
+  assert.equal(ringSel.ulysses_degree, 2);
+  assert.equal(ringSel.ring_degree, 2);
+  assert.equal(ringSel.kv_gather_degree, 1);
+  const ringRes = ideogram.commandBuilder.resolveDeployment(ringSel);
+  assert.equal(ringRes.builder.errors.length, 1);
+  assert.match(ringRes.builder.errors[0], /Ring SP is not supported/);
+
+  const kvSel = ideogramEngine.applyBuilderTopologyEdit(ringSel, "kv_gather_degree", 2);
+  assert.equal(kvSel.topology_mode, "manual");
+  assert.equal(kvSel.tp_size, 1);
+  assert.equal(kvSel.ulysses_degree, 2);
+  assert.equal(kvSel.ring_degree, 1);
+  assert.equal(kvSel.kv_gather_degree, 2);
+  const kvRes = ideogram.commandBuilder.resolveDeployment(kvSel);
+  assert.deepEqual(kvRes.builder.errors, []);
+  assert.equal(kvRes.verified, false);
+  assert.deepEqual(kvRes.builder.topology, {
+    tp_size: 1,
+    ulysses_degree: 2,
+    ring_degree: 1,
+    kv_gather_degree: 2,
+  });
+  const kvCmd = ideogramEngine.renderCommand(kvRes, kvSel, { PORT: "30010" }, "python");
+  assert.match(kvCmd, /--num-gpus 4/);
+  assert.match(kvCmd, /--ulysses-degree 2/);
+  assert.match(kvCmd, /--kv-gather-degree 2/);
+  assert.doesNotMatch(kvCmd, /--ring-degree/);
+
+  // Non-opt-in picker stays free of kv_gather_degree while still preserving active auto topology.
+  const h3 = get("MiniMax/MiniMax-H3.mdx");
+  const h3Engine = createCommandEngine(h3);
+  assert.equal(h3Engine.supportsKvGather, false);
+  assert.deepEqual(h3Engine.builderTopologyKeys, ["tp_size", "ulysses_degree", "ring_degree"]);
+  const h3AutoSel = selection(h3, { hw: "h200", nodes: 2, gpus_per_node: 8, placement: "resident" });
+  const h3ManualSel = h3Engine.applyBuilderTopologyEdit(h3AutoSel, "ring_degree", 2);
+  assert.equal("kv_gather_degree" in h3ManualSel, false);
+  assert.equal(h3ManualSel.ulysses_degree, 8);
+  assert.equal(h3ManualSel.ring_degree, 2);
+  const h3Res = h3.commandBuilder.resolveDeployment(h3ManualSel);
+  assert.deepEqual(h3Res.builder.errors, []);
+  const h3Cmd = h3Engine.renderCommand(
+    h3Res,
+    h3ManualSel,
+    { PORT: "30000", NODE_RANK: "0", NODE0_IP: "10.0.0.1" },
+    "python",
+  );
+  assert.match(h3Cmd, /--ulysses-degree 8/);
+  assert.match(h3Cmd, /--ring-degree 2/);
+  assert.doesNotMatch(h3Cmd, /--kv-gather-degree/);
+
+  // COMMAND ENGINE anchors multi-node flags right after --kv-gather-degree.
+  const engine = createCommandEngine({
+    modelName: "TestModel",
+    supportedHardware: ["h200"],
+    matchDims: [],
+    overlayDims: [],
+    cells: [],
+  });
+  const cmd = engine.renderCommand(
+    {
+      nnodes: 2,
+      flags: [
+        "--model-path org/test-model",
+        "--num-gpus 16",
+        "--ulysses-degree 4",
+        "--kv-gather-degree 4",
+        "--port 30000",
+      ],
+    },
+    { hw: "h200", nodes: 2 },
+    { NODE_RANK: "0", NODE0_IP: "10.0.0.1" },
+    "python",
+  );
+  assert.match(
+    cmd,
+    /--kv-gather-degree 4[\s\\\n]+--nnodes 2[\s\\\n]+--node-rank 0[\s\\\n]+--dist-init-addr 10\.0\.0\.1:20000[\s\\\n]+--port 30000/,
+  );
+});
+
+test("commandBuilder header mode display omits Python badge and labels multi-mode shell tab as Shell", () => {
+  const { commandHeaderModeDisplay } = createCommandEngine({
+    modelName: "TestModel",
+    commandBuilder: { defaultSelection: { hw: "h200", nodes: 1, gpus_per_node: 1 } },
+  });
+
+  // Single-mode shell-only card renders neither tabs nor a "Python" badge.
+  assert.deepEqual(commandHeaderModeDisplay(["python"], "python", true, false), {
+    kind: "none",
+    label: null,
+  });
+  // Multi-mode shell+docker card renders tabs labeled "Shell" and "Docker".
+  assert.deepEqual(commandHeaderModeDisplay(["python", "docker"], "python", true, false), {
+    kind: "tabs",
+    tabs: [
+      { mode: "python", label: "Shell" },
+      { mode: "docker", label: "Docker" },
+    ],
+  });
+  // Single-mode Docker card keeps the "Docker" badge.
+  assert.deepEqual(commandHeaderModeDisplay(["docker"], "docker", true, false), {
+    kind: "label",
+    label: "Docker",
+  });
+  // Legacy non-builder cards preserve existing Python / Shell / Docker labels.
+  assert.deepEqual(commandHeaderModeDisplay(["python"], "python", false, false), {
+    kind: "label",
+    label: "Python",
+  });
+  assert.deepEqual(commandHeaderModeDisplay(["python"], "python", false, true), {
+    kind: "label",
+    label: "Shell",
+  });
+
+  // Verify the commandBuilder card header delegates directly to commandHeaderModeDisplay.
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const builderStart = shared.indexOf("\n  if (commandBuilder) {\n");
+  const builderSrc = shared.slice(builderStart, shared.indexOf("\n  const selectedHwDesc =", builderStart));
+  assert.match(builderSrc, /commandHeaderModeDisplay\(runModes, activeRunMode, true, false\)/);
+});
+
+test("commandBuilder renderCommand omits default host/port on shell, restores on Env override, and binds 0.0.0.0 in bridge Docker", () => {
+  const mockConfig = {
+    modelName: "TestModel",
+    modelNames: { default: "org/test-model" },
+    commandBuilder: { defaultSelection: { hw: "h200", nodes: 1, gpus_per_node: 1 } },
+    placeholders: {
+      HOST_IP: { target: "command", label: "Bind host", default: "127.0.0.1" },
+      PORT: { target: "command", label: "Bind port", default: "30000" },
+    },
+    dockerImages: { h200: "lmsysorg/sglang:latest" },
+  };
+  const engine = createCommandEngine(mockConfig);
+  const cell = {
+    match: { hw: "h200" },
+    nnodes: 1,
+    flags: ["--model-path {{MODEL_NAME}}", "--host {{HOST_IP}}", "--port {{PORT}}"],
+  };
+  const sel = { hw: "h200", nodes: 1, gpus_per_node: 1 };
+
+  // Default host (127.0.0.1) and port (30000) are omitted from rendered shell command.
+  const defaultCmd = engine.renderCommand(cell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "python");
+  assert.doesNotMatch(defaultCmd, /--host\b/);
+  assert.doesNotMatch(defaultCmd, /--port\b/);
+  assert.match(defaultCmd, /--model-path org\/test-model/);
+
+  // Non-default overrides in Env immediately re-emit --host and --port.
+  const customCmd = engine.renderCommand(cell, sel, { HOST_IP: "0.0.0.0", PORT: "30010" }, "python");
+  assert.match(customCmd, /--host 0\.0\.0\.0/);
+  assert.match(customCmd, /--port 30010/);
+
+  // Equals-syntax defaults are also omitted on shell.
+  const eqCell = { ...cell, flags: ["--model-path {{MODEL_NAME}}", "--host={{HOST_IP}}", "--port={{PORT}}"] };
+  const eqCmd = engine.renderCommand(eqCell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "python");
+  assert.doesNotMatch(eqCmd, /--host\b/);
+  assert.doesNotMatch(eqCmd, /--port\b/);
+
+  // Bridge-networked Docker (-p 30000:30000) preserves --host 0.0.0.0 and omits redundant --port 30000.
+  const dockerCmd = engine.renderCommand(cell, sel, { HOST_IP: "0.0.0.0", PORT: "30000" }, "docker");
+  assert.match(dockerCmd, /-p 30000:30000/);
+  assert.match(dockerCmd, /--host 0\.0\.0\.0/);
+  assert.doesNotMatch(dockerCmd, /--port 30000/);
+
+  // Bridge-networked Docker rewrites loopback 127.0.0.1 (or missing --host) to 0.0.0.0 so host curl works.
+  const dockerLoopbackCmd = engine.renderCommand(cell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "docker");
+  assert.match(dockerLoopbackCmd, /-p 30000:30000/);
+  assert.match(dockerLoopbackCmd, /--host 0\.0\.0\.0/);
+  assert.doesNotMatch(dockerLoopbackCmd, /--host 127\.0\.0\.1/);
+  const dockerNoHostCmd = engine.renderCommand(
+    { ...cell, flags: ["--model-path {{MODEL_NAME}}", "--port {{PORT}}"] },
+    sel,
+    { PORT: "30000" },
+    "docker",
+  );
+  assert.match(dockerNoHostCmd, /--host 0\.0\.0\.0/);
+});
+
+test("default-flag policy enforces contextual exemptions for ROCm Ring AITER, Ascend SP=1, and Xeon Anima fallback", () => {
+  // Trivial CLI defaults are flagged by the single-source-of-truth validator.
+  assert.deepEqual(
+    findRedundantDiffusionFlags([
+      "--model-path org/model",
+      "--num-gpus 1",
+      "--tp-size 1",
+      "--performance-mode auto",
+      "--warmup-mode server",
+    ]),
+    ["--num-gpus 1", "--tp-size 1", "--performance-mode auto", "--warmup-mode server"],
+  );
+
+  // AMD ROCm: --attention-backend aiter is redundant on non-Ring, required on Ring > 1.
+  assert.deepEqual(
+    findRedundantDiffusionFlags(
+      ["--model-path org/model", "--num-gpus 8", "--ulysses-degree 8", "--attention-backend aiter"],
+      { hw: "mi355x" },
+    ),
+    ["--attention-backend aiter"],
+  );
+  assert.deepEqual(
+    findRedundantDiffusionFlags(
+      ["--model-path org/model", "--num-gpus 16", "--ulysses-degree 8", "--ring-degree 2", "--attention-backend aiter"],
+      { hw: "mi355x" },
+    ),
+    [],
+  );
+
+  // MiniMax-H3 ROCm: 2x8 MI355X (Ring 2) emits --attention-backend aiter; 1x8 omits it.
+  const h3 = get("MiniMax/MiniMax-H3.mdx");
+  const h3Engine = createCommandEngine(h3);
+  const h3RingSel = selection(h3, { hw: "mi355x", nodes: 2, gpus_per_node: 8, placement: "resident" });
+  const h3RingRes = h3.commandBuilder.resolveDeployment(h3RingSel);
+  const h3RingCmd = h3Engine.renderCommand(h3RingRes, h3RingSel, { HOST_IP: "0.0.0.0", PORT: "30010", NODE_RANK: "0", NODE0_IP: "10.0.0.1" }, "python");
+  assert.match(h3RingCmd, /--ring-degree 2/);
+  assert.match(h3RingCmd, /--attention-backend aiter/);
+  assert.equal(h3RingRes.builder.resolvedSettings.attention, "AITER");
+
+  const h3SingleSel = selection(h3, { hw: "mi355x", nodes: 1, gpus_per_node: 8, placement: "resident" });
+  const h3SingleRes = h3.commandBuilder.resolveDeployment(h3SingleSel);
+  const h3SingleCmd = h3Engine.renderCommand(h3SingleRes, h3SingleSel, { HOST_IP: "0.0.0.0", PORT: "30010" }, "python");
+  assert.doesNotMatch(h3SingleCmd, /--attention-backend aiter/);
+  assert.equal(h3SingleRes.builder.resolvedSettings.attention, "AITER (auto)");
+
+  // --sp-degree 1: allowed when num_gpus > tp_size suppresses auto-CFG, forbidden otherwise.
+  assert.deepEqual(
+    findRedundantDiffusionFlags(["--model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers", "--tp-size 2", "--sp-degree 1", "--num-gpus 4"]),
+    [],
+  );
+  assert.deepEqual(
+    findRedundantDiffusionFlags(["--model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers", "--tp-size 2", "--sp-degree 1", "--num-gpus 2"]),
+    ["--sp-degree 1"],
+  );
+  assert.deepEqual(
+    findRedundantDiffusionFlags(["--model-path org/model", "--sp-degree 1"]),
+    ["--sp-degree 1"],
+  );
+
+  // Ascend Wan2.2 / Wan2.1: 4-chip A2 keeps --sp-degree 1; 2-chip A3 (num_gpus === tp_size) omits it.
+  for (const page of ["/Wan/Wan2.1.mdx", "/Wan/Wan2.2.mdx"]) {
+    const wan = get(page);
+    const a2Four = resolve(wan, { hw: "a2", variant: "t2v-14b", gpus_per_node: 4 });
+    assert.ok(a2Four.flags.includes("--tp-size 2") && a2Four.flags.includes("--sp-degree 1") && a2Four.flags.includes("--num-gpus 4"), page);
+    const a3Two = resolve(wan, { hw: "a3", variant: "t2v-14b", gpus_per_node: 2 });
+    assert.ok(a3Two.flags.includes("--tp-size 2") && a3Two.flags.includes("--num-gpus 2") && !a3Two.flags.includes("--sp-degree 1"), page);
+  }
+
+  // Anima Xeon automatic attention honestly reports the AMX / Torch SDPA fallback.
+  const anima = get("/CircleStone/Anima.mdx");
+  const animaXeon = resolve(anima, { hw: "xeon", execution: "eager" });
+  assert.equal(animaXeon.builder.resolvedSettings.attention, "Auto (AMX / Torch SDPA)");
 });

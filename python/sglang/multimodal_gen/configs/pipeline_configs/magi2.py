@@ -222,6 +222,16 @@ class Magi2PipelineConfig(PipelineConfig):
                 f"--ring-degree ({server_args.ring_degree}) must be 1. Put the "
                 "whole degree in --ulysses-degree."
             )
+        if server_args.sp_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise ValueError(
+                "MAGI-2 shards its packed sequence over the full SP group but "
+                "exchanges attention heads over the Ulysses group only; "
+                f"--ulysses-degree ({server_args.ulysses_degree}) must equal "
+                f"--sp-degree ({server_args.sp_degree}) (got --kv-gather-degree "
+                f"{server_args.kv_gather_degree})."
+            )
 
         num_gpus = server_args.num_gpus
         ep_size = self.ep_size or num_gpus
@@ -257,7 +267,7 @@ class Magi2PipelineConfig(PipelineConfig):
 
 @dataclass
 class Magi2BasePipelineConfig(PipelineConfig):
-    """Single-stage MAGI-2 joint audio-video generation with optional media conditioning."""
+    """MAGI-2 Base with optional media conditioning and a video-only refiner."""
 
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
@@ -266,11 +276,15 @@ class Magi2BasePipelineConfig(PipelineConfig):
         "text_encoder",
         "tokenizer",
         "transformer",
+        "transformer_2",
         "vae",
         "turbo_vae",
         "audio_vae",
     )
     dit_config: Magi2BaseConfig = field(default_factory=Magi2BaseConfig)
+    refiner_dit_config: Magi2RefinerConfig = field(default_factory=Magi2RefinerConfig)
+    refiner_flow_shift: float = Magi2PipelineConfig.refiner_flow_shift
+    refiner_renoise_index: int = Magi2PipelineConfig.refiner_renoise_index
     npu_shard_text: bool = True
     dit_precision: str = "bf16"
     vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
@@ -363,6 +377,10 @@ class Magi2BasePipelineConfig(PipelineConfig):
         tp_size = server_args.tp_size
         ring_size = server_args.ring_degree or 1
         nnodes = server_args.nnodes
+        if server_args.component_paths.get("transformer_2") and (
+            current_platform.is_npu() or tp_size != 1 or ring_size != 1
+        ):
+            raise ValueError("MAGI-2 Preview Refiner requires a GPU, TP=1 and Ring=1")
         if nnodes < 1 or size % nnodes:
             raise ValueError(
                 f"MAGI-2 num_gpus ({size}) must be divisible by nnodes ({nnodes})"
@@ -436,9 +454,13 @@ def register():
         ],
     )
 
+    from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+        MAGI2_BASE_HF_REPOS,
+    )
+
     register_configs(
         sampling_param_cls=Magi2BaseSamplingParams,
         pipeline_config_cls=Magi2BasePipelineConfig,
-        hf_model_paths=["sand-ai/MAGI-2"],
+        hf_model_paths=list(MAGI2_BASE_HF_REPOS),
         model_detectors=[lambda name: name.lower() == "magi2basepipeline"],
     )
