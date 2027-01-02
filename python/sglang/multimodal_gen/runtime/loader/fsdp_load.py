@@ -52,6 +52,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
+    pack_rows_into_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     attach_bitsandbytes_4bit_quant_states,
@@ -103,6 +104,7 @@ from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors im
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
@@ -320,6 +322,42 @@ def _cast_device_tensor_as_read(
         return tensor.to(target.dtype)
 
     return cast
+
+
+def _pack_device_tensors_as_read(
+    meta_sd: dict[str, torch.Tensor],
+) -> Callable[[str, torch.Tensor], torch.Tensor]:
+    # Casts each tensor, and packs those that share a buffer in meta_sd once the last
+    # of them is read. The weights read next take the memory that this frees. After
+    # the load nothing takes it, and the gaps are too small for the next buffer.
+    cast = _cast_device_tensor_as_read(meta_sd)
+    read: dict[tuple, dict[int, torch.Tensor]] = defaultdict(dict)
+
+    def cast_and_pack(target_param_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        tensor = cast(target_param_name, tensor)
+        target = meta_sd.get(target_param_name)
+        if (
+            target is None
+            or tensor.device.type == "cpu"
+            or tensor.dtype != target.dtype
+            or tensor.shape != target.shape
+            or not target.shape
+            or target.nbytes >= target.untyped_storage().nbytes()
+        ):
+            return tensor
+        # The reader yields views, and the base of a view keeps the old memory.
+        tensor = tensor.detach()
+        buffer = target.untyped_storage()
+        parts = read[buffer._cdata, target.dtype, target.shape[1:]]
+        parts[target.storage_offset()] = tensor
+        if sum(part.nbytes for part in parts.values()) == buffer.nbytes():
+            # A rank that failed here would leave the others waiting for it in the
+            # reader. post_load_weights packs what is still apart.
+            with contextlib.suppress(torch.OutOfMemoryError):
+                pack_rows_into_one_buffer([parts[offset] for offset in sorted(parts)])
+        return tensor
+
+    return cast_and_pack
 
 
 def _move_to_device_preserving_meta(model: nn.Module, device: torch.device) -> None:
@@ -808,6 +846,8 @@ def maybe_load_fsdp_model(
             weight_iterator = weights_iterator
         elif weight_load_plan.load_full_state_dict_on_device:
             if reads_in_parallel:
+                if isinstance(model, BaseDiT) and not init_params.get("quant_config"):
+                    model.pack_weights()
                 _reserve_device_memory(model, weight_load_plan.checkpoint_load_device)
             read = partial(
                 safetensors_weights_iterator,
@@ -1135,7 +1175,7 @@ def load_model_from_full_model_state_dict(
             param_names_mapping,
             valid_target_names=set(meta_sd.keys()),
             fused_tensor_factory=(None if host_spill is None else host_spill.tensor),
-            cast=_cast_device_tensor_as_read(meta_sd),
+            cast=_pack_device_tensors_as_read(meta_sd),
         )  # type: ignore
         if host_spill is not None:
             for name, tensor in custom_param_sd.items():

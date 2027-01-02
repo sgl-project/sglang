@@ -96,9 +96,16 @@ class BaseDiT(nn.Module, ABC):
                     f"Subclasses of BaseDiT must define '{attr}' instance variable"
                 )
 
+    def pack_weights(self) -> None:
+        """Move weights that one GEMM reads together into one buffer.
+
+        The loader may also call this before the load, when no weight is quantized and
+        all are on the meta device. It then packs them while it reads the checkpoint.
+        """
+
     def post_load_weights(self) -> None:
         """Run model-specific post-load weight fixups after all parameters are materialized."""
-        return None
+        self.pack_weights()
 
     def prepare_lora_adapter(
         self, adapter: dict[str, torch.Tensor]

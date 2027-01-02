@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
+    pack_rows_into_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     BitsAndBytesConfig,
@@ -274,6 +275,8 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                 fsdp_load.envs, "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", parallel_reader
             ),
             patch.object(fsdp_load, "_reserve_device_memory") as reserve,
+            patch.object(fsdp_load, "BaseDiT", torch.nn.Module),
+            patch.object(model_cls, "pack_weights", create=True) as pack_weights,
             patch.object(fsdp_load, "init_device_mesh"),
             patch.object(fsdp_load, "shard_model"),
             patch.object(fsdp_load, "load_model_from_full_model_state_dict"),
@@ -294,6 +297,7 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
 
         rank_local_load.assert_not_called()
         self.assertEqual(reserve.called, reserved)
+        self.assertEqual(pack_weights.called, reserved)
         weight_iterator.assert_called_once_with(
             ["model.safetensors"],
             key_filter=ANY if reserved else None,
@@ -563,6 +567,47 @@ class TestDeviceTensorCastAsRead(unittest.TestCase):
         self.assertEqual(
             {tensor.dtype for tensor in state_dict.values()}, {torch.bfloat16}
         )
+
+    def test_weights_of_one_buffer_are_packed_before_the_next_is_read(self):
+        with torch.device("meta"):
+            model = nn.ModuleDict(
+                {name: ReplicatedLinear(4, 4, bias=False) for name in "koqv"}
+            )
+        pack_rows_into_one_buffer([model[name].weight for name in "qkv"])
+        held: list[bool] = []
+
+        def read():
+            memory = []
+            for name in model:
+                # a view of untyped memory, as the parallel reader yields it
+                data = torch.empty(64, dtype=torch.uint8, device="meta")
+                memory.append(weakref.ref(data.untyped_storage()))
+                yield f"{name}.weight", data.view(torch.float32).view(4, 4)
+                del data
+            held.extend(ref() is not None for ref in memory)
+
+        def load():
+            fsdp_load.load_model_from_full_model_state_dict(
+                model,
+                read(),
+                checkpoint_load_device=torch.device("meta"),
+                param_dtype=torch.float32,
+                strict=True,
+                param_names_mapping=fsdp_load.get_param_names_mapping({}),
+                allow_device_tensor_assignment=True,
+            )
+            return [
+                (weight.storage_offset(), weight.untyped_storage().nbytes())
+                for weight in model.parameters()
+            ]
+
+        self.assertEqual(load(), [(16, 192), (0, 64), (0, 192), (32, 192)])
+        self.assertEqual(held, [False, True, False, False])
+        # A rank that lacks the memory reads on, as its load group waits for it.
+        with patch.object(
+            fsdp_load, "pack_rows_into_one_buffer", side_effect=torch.OutOfMemoryError
+        ):
+            self.assertEqual(load(), [(0, 64)] * 4)
 
     def test_a_copied_source_is_released_before_the_next_copy(self):
         sources: list[weakref.ref] = []

@@ -1934,11 +1934,13 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and all(block.chains_ffn_residual for block in self.blocks)
         )
 
-    def post_load_weights(self) -> None:
-        super().post_load_weights()
+    def pack_weights(self) -> None:
         for block in self.blocks:
             if isinstance(block, WanTransformerBlock):
                 block.fuse_qkv_weights()
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
         # A quantized to_q may hold no ``weight`` (GGUF registers ``qweight``).
         fused = sum(
             isinstance(block, WanTransformerBlock)

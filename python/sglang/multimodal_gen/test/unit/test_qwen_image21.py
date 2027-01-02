@@ -41,7 +41,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.image_api import (
     _resolve_image_output_format,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
-from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
+from sglang.multimodal_gen.runtime.layers.linear import (
+    ColumnParallelLinear,
+    UnquantizedLinearMethod,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ResidencyState,
 )
@@ -52,6 +55,7 @@ from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
     PrefixPad,
     QwenImage21Attention,
+    QwenImage21Transformer2DModel,
     QwenImage21TransformerBlock,
     build_layout,
 )
@@ -1084,6 +1088,30 @@ def test_packed_qkv_weight_skips_offloaded_placeholders():
     )
     attention = SimpleNamespace(to_q=projection, to_k=projection, to_v=projection)
     assert QwenImage21Attention.packed_qkv_weight(attention) is None
+
+
+def test_weights_of_one_gemm_share_a_buffer_before_the_load():
+    # The loader reads the checkpoint into these buffers, which the meta weights declare.
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    attention = object.__new__(QwenImage21Attention)
+    torch.nn.Module.__init__(attention)
+    with torch.device("meta"):
+        for name in ("to_q", "to_k", "to_v"):
+            layer = ColumnParallelLinear(
+                4,
+                4,
+                bias=False,
+                gather_output=False,
+                params_dtype=torch.bfloat16,
+                tp_group=group,
+            )
+            setattr(attention, name, layer)
+    block = SimpleNamespace(attn=attention, img_mlp=Mock())
+    QwenImage21Transformer2DModel.pack_weights(
+        SimpleNamespace(transformer_blocks=[block])
+    )
+    weights = [attention.to_q.weight, attention.to_k.weight, attention.to_v.weight]
+    assert [weight.storage_offset() for weight in weights] == [0, 16, 32]
 
 
 def test_packed_qkv_projection_is_skipped_under_compile():

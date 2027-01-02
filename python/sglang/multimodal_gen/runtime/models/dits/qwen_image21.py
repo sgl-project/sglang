@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
+    pack_rows_into_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
@@ -537,18 +538,16 @@ class QwenImage21FeedForward(nn.Module):
                 and layer.bias is None
                 and not layer.gather_output
                 and layer.tp_size == 1
-                and layer.weight.is_cuda
+                and (layer.weight.is_cuda or layer.weight.is_meta)
                 and layer.weight.dtype is torch.bfloat16
                 and layer.weight.shape == (12288, 4096)
                 and layer.weight.is_contiguous()
                 for layer in (gate, up)
             )
             and _is_cuda
-            and torch.cuda.get_device_capability(gate.weight.device) == (12, 0)
+            and torch.cuda.get_device_capability() == (12, 0)
         ):
-            if _stacked_rows(gate.weight, up.weight) is None:
-                weight = torch.cat([gate.weight.data, up.weight.data], dim=0)
-                gate.weight.data, up.weight.data = weight.chunk(2, dim=0)
+            pack_rows_into_one_buffer([gate.weight, up.weight])
             return
         if self.packed_gate_up() is not None:
             return
@@ -709,7 +708,7 @@ class QwenImage21Attention(nn.Module):
             and isinstance(layer.quant_method, UnquantizedLinearMethod)
             and layer.bias is None
             and not layer.gather_output
-            and layer.weight.is_cuda
+            and (layer.weight.is_cuda or layer.weight.is_meta)
             and layer.weight.dtype is torch.bfloat16
             and layer.weight.dim() == 2
             and layer.weight.is_contiguous()
@@ -717,10 +716,7 @@ class QwenImage21Attention(nn.Module):
             for layer in layers
         ):
             return
-        packed = torch.cat([layer.weight.data for layer in layers], dim=0)
-        rows = self.to_q.weight.shape[0]
-        for index, layer in enumerate(layers):
-            layer.weight.data = packed[index * rows : (index + 1) * rows]
+        pack_rows_into_one_buffer([layer.weight for layer in layers])
 
     def packed_qkv_weight(self):
         """The [3C, C] view over to_q/to_k/to_v when they are consecutive slices of one storage, else None."""
@@ -1367,8 +1363,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         self.norm_out = QwenImage21OutputNorm(ac.hidden_size, ac.eps)
         self.proj_out = nn.Linear(ac.hidden_size, ac.out_channels, bias=False)
 
-    def post_load_weights(self):
-        super().post_load_weights()
+    def pack_weights(self):
         for block in self.transformer_blocks:
             block.attn.pack_qkv_weights()
             block.img_mlp.pack_gate_up_weights()
