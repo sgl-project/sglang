@@ -41,7 +41,8 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import RoutingMethodType
 from sglang.srt.layers.qk_norm import apply_qk_norm
@@ -109,7 +110,24 @@ class Llama4MoE(nn.Module):
             custom_routing_function=Llama4MoE.custom_routing_function,
         )
 
-        self.experts = FusedMoE(
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "llama4",
+                layer_id=layer_id,
+                num_experts=config.num_local_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=intermediate_size_moe,
+                top_k=self.top_k,
+                reduce_results=False,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                apply_router_weight_on_input=True,
+            ),
+            allow_deepep=False,
+        )
+        self.experts = experts_type(
             num_experts=config.num_local_experts,
             top_k=self.top_k,
             hidden_size=config.hidden_size,
@@ -119,11 +137,13 @@ class Llama4MoE(nn.Module):
             quant_config=quant_config,
             apply_router_weight_on_input=True,
             routing_method_type=RoutingMethodType.Llama4,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", RoutingMethodType.Llama4
+            ),
         )
 
         self.shared_expert = LlamaMLP(

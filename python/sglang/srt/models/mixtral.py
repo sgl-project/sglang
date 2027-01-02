@@ -39,6 +39,8 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -98,7 +100,22 @@ class MixtralMoE(nn.Module):
             renormalize=True,
         )
 
-        self.experts = FusedMoE(
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family="mixtral",
+                layer_id=layer_id,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                top_k=top_k,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+            ),
+            allow_deepep=False,
+        )
+        self.experts = experts_type(
             num_experts=num_experts,
             top_k=top_k,
             layer_id=layer_id,
@@ -106,7 +123,7 @@ class MixtralMoE(nn.Module):
             intermediate_size=intermediate_size,
             params_dtype=params_dtype,
             quant_config=quant_config,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
         )
         self.topk.bind_runner_backend(self.experts.runner_backend)
 

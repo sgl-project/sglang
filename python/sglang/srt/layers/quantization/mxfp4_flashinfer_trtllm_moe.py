@@ -629,7 +629,7 @@ def maybe_fuse_routed_scale_and_shared_add(
     )
 
     fused = isinstance(
-        experts.quant_method,
+        getattr(experts, "quant_method", None),
         (
             Mxfp4FlashinferTrtllmMoEMethod,
             Mxfp4FlashinferCutlassMoEMethod,
