@@ -13,6 +13,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_channel_rmsnorm_modulated_silu,
+    channel_rmsnorm_modulated_silu,
+)
 from sglang.multimodal_gen.configs.models.upsamplers.kandinsky6_sr import (
     Kandinsky6SRLatentUpscalerEntryConfig,
 )
@@ -22,6 +27,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+_MODULATED_NORM_SILU = BitExactFusionGate(
+    "Kandinsky 6 SR latent upscaler modulated norm + SiLU", per_signature=True
+)
 
 
 class ReplicateTimeConv3d(nn.Conv3d):
@@ -62,10 +71,26 @@ class ModulatedRMSNorm(nn.Module):
         self.conv_y = nn.Conv3d(zq_dim, dim, kernel_size=1)
         self.conv_b = nn.Conv3d(zq_dim, dim, kernel_size=1)
 
-    def forward(self, x: Tensor, zq: Tensor) -> Tensor:
+    def forward(self, x: Tensor, zq: Tensor, *, apply_silu: bool = False) -> Tensor:
         if zq.shape[2:] != x.shape[2:]:
             zq = F.interpolate(zq, size=x.shape[2:], mode="nearest")
-        return self.norm(x) * self.conv_y(zq) + self.conv_b(zq)
+        y = self.conv_y(zq)
+        b = self.conv_b(zq)
+        if apply_silu:
+            if can_use_channel_rmsnorm_modulated_silu(x, self.norm.gamma, y, b):
+                return _MODULATED_NORM_SILU.run(
+                    lambda: channel_rmsnorm_modulated_silu(
+                        x, self.norm.gamma, self.norm.scale, y, b
+                    ),
+                    lambda: F.silu(self.norm(x) * y + b),
+                    sig=(x.device, x.dtype, tuple(x.shape)),
+                    equal=lambda fused, eager: torch.equal(
+                        fused.view(torch.int16), eager.view(torch.int16)
+                    ),
+                    logger=logger,
+                )
+            return F.silu(self.norm(x) * y + b)
+        return self.norm(x) * y + b
 
 
 class ResidualBlock(nn.Module):
@@ -87,9 +112,9 @@ class ResidualBlock(nn.Module):
         )
 
     def forward(self, x: Tensor, zq: Tensor) -> Tensor:
-        h = F.silu(self.norm1(x, zq))
+        h = self.norm1(x, zq, apply_silu=True)
         h = self.conv1(h)
-        h = F.silu(self.norm2(h, zq))
+        h = self.norm2(h, zq, apply_silu=True)
         h = self.conv2(h)
         return self.shortcut(x) + h
 
@@ -133,6 +158,8 @@ class Kandinsky6SRLatentUpscalerOutputHead(nn.Module):
         self.conv = ReplicateTimeConv3d(channels, out_channels, kernel_size=3)
 
     def forward(self, x: Tensor, zq: Tensor) -> Tensor:
+        if isinstance(self.activation, nn.SiLU):
+            return self.conv(self.norm(x, zq, apply_silu=True))
         return self.conv(self.activation(self.norm(x, zq)))
 
 
