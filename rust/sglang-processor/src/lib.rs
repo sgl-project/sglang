@@ -36,10 +36,10 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
-#[cfg(any(feature = "parser", feature = "openai"))]
-pub use beam_format::apply_continuation_opener;
 #[cfg(all(feature = "tokenizer", any(feature = "parser", feature = "openai")))]
 pub use beam_format::preserved_stop_token_ids;
+#[cfg(any(feature = "parser", feature = "openai"))]
+pub use beam_format::{BeamGrammarStart, apply_continuation_opener, beam_json_param_keys};
 #[cfg(any(feature = "render", feature = "openai"))]
 pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
 #[cfg(feature = "render")]
@@ -75,7 +75,9 @@ pub use render::{
     select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};
+pub use think::{
+    BeamReasoningOptions, ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning,
+};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]
