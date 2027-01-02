@@ -221,6 +221,9 @@ class EncoderPreprocessor:
     # ------------------------------------------------------------------
 
     def _build_vision_config(self, mm_process_config):
+        self._mm_process_config = (
+            mm_process_config if isinstance(mm_process_config, dict) else {}
+        )
         self.vision_config = (
             mm_process_config.get("vision_config", {})
             if mm_process_config is not None
@@ -260,6 +263,48 @@ class EncoderPreprocessor:
                             "Qwen3OmniMoeProcessor",
                         }:
                             self.vision_config["audio"]["truncation"] = False
+
+    @staticmethod
+    def _is_cpu_device_spec(device: object) -> bool:
+        if device is None:
+            return True
+        if isinstance(device, torch.device):
+            return device.type == "cpu"
+        if isinstance(device, str):
+            normalized = device.strip().lower()
+            return (
+                normalized == "" or normalized == "cpu" or normalized.startswith("cpu:")
+            )
+        # Non-None integers (including device=0) and other handles target an accelerator.
+        return False
+
+    def supports_async_cpu_pipeline(self) -> bool:
+        """Whether all configured multimodal preprocessors stay on CPU."""
+        if getattr(self, "use_image_processor_gpu", False):
+            return False
+        mm_cfg = getattr(self, "_mm_process_config", None)
+        if mm_cfg is None:
+            try:
+                mm_cfg = get_mm().mm_process_config
+            except RuntimeError:
+                mm_cfg = None
+        nested_vision_cfg = (
+            mm_cfg.get("vision_config") if isinstance(mm_cfg, dict) else None
+        )
+        for cfg_root in (
+            getattr(self, "vision_config", None),
+            mm_cfg,
+            nested_vision_cfg,
+        ):
+            if not isinstance(cfg_root, dict):
+                continue
+            for modality_str in ("image", "video", "audio"):
+                mod_cfg = cfg_root.get(modality_str)
+                if isinstance(mod_cfg, dict) and not self._is_cpu_device_spec(
+                    mod_cfg.get("device")
+                ):
+                    return False
+        return True
 
     def _resolve_audio_sr(self) -> int:
         def _read(obj, attr):
