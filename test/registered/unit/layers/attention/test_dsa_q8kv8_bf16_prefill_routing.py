@@ -11,8 +11,12 @@ from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
+    _build_cp_local_kv_indices,
+    _build_cp_local_kv_spans,
+    _prepare_cp_cold_ragged_kv_bf16,
     _validate_flashmla_sparse_q8_backend,
 )
+from sglang.srt.layers.cp.interleave import interleave_rows_per_request
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -191,6 +195,93 @@ def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():
         DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend(
             backend, indices, "flashmla_sparse_q8", "prefill"
         )
+
+
+def test_cp_cold_ragged_kv_spans_match_interleave_rank_ownership():
+    """Cold interleave CP ranks with a proper bs_idx subset must map their
+    compacted RAGGED KV indices to the exact global fresh-KV row spans owned by
+    that rank, merging adjacent requests into a single zero-copy span."""
+    # Full batch on every rank -> None (no compaction needed).
+    assert _build_cp_local_kv_spans([2, 2], [0, 1]) is None
+
+    for cp_size, extend_lens in (
+        (2, [1, 1, 3]),
+        (8, [1, 9]),
+        (8, [1, 2, 3, 4]),
+    ):
+        starts = [sum(extend_lens[:i]) for i in range(len(extend_lens))]
+        for rank in range(cp_size):
+            counts = interleave_rows_per_request(extend_lens, rank, cp_size)
+            bs_idx = [i for i, c in enumerate(counts) if c > 0]
+            spans = _build_cp_local_kv_spans(extend_lens, bs_idx)
+            expected_rows = [
+                r for i in bs_idx for r in range(starts[i], starts[i] + extend_lens[i])
+            ]
+            if len(bs_idx) == len(extend_lens):
+                assert spans is None
+            else:
+                assert spans is not None
+                actual_rows = [r for s, e in spans for r in range(s, e)]
+                assert actual_rows == expected_rows
+                # Adjacent owned requests must be merged into one span.
+                assert all(spans[j][1] < spans[j + 1][0] for j in range(len(spans) - 1))
+
+
+@pytest.mark.parametrize("rope_dim", [4, 0])
+@pytest.mark.parametrize(
+    "bs_idx,expected_rows,expect_single_span",
+    [
+        ([0, 2], [0, 2, 3, 4], False),  # gapped subset (rank 0 on CP=2 [1,1,3])
+        ([1, 2], [1, 2, 3, 4], True),  # contiguous subset (rank 1 on CP=2 [1,1,3])
+    ],
+)
+def test_prepare_cp_cold_ragged_kv_bf16_handles_strided_latent_and_bcg_pad(
+    rope_dim, bs_idx, expected_rows, expect_single_span
+):
+    """Matches interleave.py's strided full_latent[..., :nope]/[..., nope:]
+    views (with trailing BCG bucket pad rows) for both RoPE and NoPE."""
+    nope = 8
+    # 5 live tokens ([1, 1, 3]) + 3 trailing BCG bucket pad rows.
+    full_latent = torch.arange(8 * (nope + rope_dim), dtype=torch.bfloat16).view(
+        8, nope + rope_dim
+    )
+    k = full_latent[..., :nope].unsqueeze(1)
+    k_rope = full_latent[..., nope:].unsqueeze(1)
+
+    spans = _build_cp_local_kv_spans([1, 1, 3], bs_idx)
+    assert spans is not None and (len(spans) == 1) is expect_single_span
+
+    if expect_single_span:
+        s, e = spans[0]
+        # Verify the zero-copy single-span slice satisfies concat_cast_kv_fp8_pad's
+        # view(num_tokens, dim) + stride(-1) == 1 contract on strided views.
+        k_view = k[s:e].view(e - s, nope)
+        kr_view = k_rope[s:e].view(e - s, rope_dim)
+        assert k_view.stride(-1) == 1 and (rope_dim == 0 or kr_view.stride(-1) == 1)
+        assert k[s:e].data_ptr() == k.data_ptr() + s * k.stride(0) * k.element_size()
+
+    indices = _build_cp_local_kv_indices(spans, k.device) if len(spans) > 1 else None
+    packed = _prepare_cp_cold_ragged_kv_bf16(k, k_rope, spans, indices)
+    assert packed.shape == (len(expected_rows), 1, nope + rope_dim)
+    assert torch.equal(packed, full_latent[expected_rows].unsqueeze(1))
+
+    # Also verify many discrete spans (256 single-token cold requests on CP=2 -> 128 spans).
+    if rope_dim == 4 and not expect_single_span:
+        many_lens = [1] * 256
+        many_bs_idx = list(range(0, 256, 2))
+        many_spans = _build_cp_local_kv_spans(many_lens, many_bs_idx)
+        assert many_spans is not None and len(many_spans) == 128
+        many_latent = torch.arange(256 * (nope + rope_dim), dtype=torch.bfloat16).view(
+            256, nope + rope_dim
+        )
+        many_idx = _build_cp_local_kv_indices(many_spans, many_latent.device)
+        many_packed = _prepare_cp_cold_ragged_kv_bf16(
+            many_latent[..., :nope].unsqueeze(1),
+            many_latent[..., nope:].unsqueeze(1),
+            many_spans,
+            many_idx,
+        )
+        assert torch.equal(many_packed, many_latent[many_bs_idx].unsqueeze(1))
 
 
 if __name__ == "__main__":
