@@ -653,18 +653,31 @@ def handle_other_validations(server_args: Any):
                 "_handle_other_validations",
                 preferred_sampling_params=preferred_sampling_params,
             )
-        if "watermark" in preferred_sampling_params:
-            raise ValueError(
-                "watermark is not supported in --preferred-sampling-params"
-            )
+        if preferred_sampling_params is not None:
+            if not isinstance(preferred_sampling_params, dict):
+                raise ValueError(
+                    "--preferred-sampling-params must be a JSON object, "
+                    f"got {type(preferred_sampling_params).__name__}"
+                )
+            if "watermark" in preferred_sampling_params:
+                raise ValueError(
+                    "watermark is not supported in --preferred-sampling-params"
+                )
 
-        # Validate preferred_sampling_params doesn't use tokenizer-dependent features
-        if cfg.skip_tokenizer_init:
             from sglang.srt.sampling.sampling_params import SamplingParams
 
-            test_params = SamplingParams(**preferred_sampling_params)
-            # raises if tokenizer-dependent features used
-            test_params.normalize(None)
+            validation_kwargs = dict(preferred_sampling_params)
+            if validation_kwargs.pop("use_remaining_context", None):
+                validation_kwargs.setdefault("max_new_tokens", None)
+            try:
+                test_params = SamplingParams(**validation_kwargs)
+            except TypeError as e:
+                raise ValueError(f"Invalid --preferred-sampling-params: {e}") from e
+
+            # Validate preferred_sampling_params doesn't use tokenizer-dependent features
+            if cfg.skip_tokenizer_init:
+                # raises if tokenizer-dependent features used
+                test_params.normalize(None)
 
 
 def handle_missing_default_values(server_args: Any):
