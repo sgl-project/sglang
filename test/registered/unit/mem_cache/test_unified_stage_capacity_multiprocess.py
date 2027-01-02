@@ -316,6 +316,7 @@ def _loop_worker(rank, path, level, drift_round):
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
             self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
+            self.engine_breakdown = None
             self.invariant_checker = NS(run=lambda *args: None)
             self.chunked_req = None
             self.forward_ct = 0

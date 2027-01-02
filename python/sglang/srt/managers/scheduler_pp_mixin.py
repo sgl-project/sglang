@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
+from sglang.srt.observability.engine_breakdown import EngineBreakdownClock
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -254,6 +255,9 @@ class SchedulerPPMixin:
     # Class-level default for SchedulerPPMixin stand-ins that skip Scheduler.__init__.
     gracefully_exit: bool = False
 
+    # The engine breakdown clock on the rank that reports it; None elsewhere.
+    engine_breakdown: Optional[EngineBreakdownClock] = None
+
     def _pp_may_launch(self: Scheduler) -> bool:
         if not self.pause_state.may_launch():
             return False
@@ -406,12 +410,18 @@ class SchedulerPPMixin:
                             next_batch_result,
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                    if self.engine_breakdown is not None:
+                        # The processed microbatch is no longer in flight.
+                        self._mark_engine_breakdown()
                 if not self.pp_group.is_last_rank:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
+                if self.engine_breakdown is not None:
+                    # The slot ends in the category its state implies.
+                    self._mark_engine_breakdown()
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
