@@ -28,7 +28,6 @@ from typing import (
 
 import msgspec
 import torch
-from torch.profiler import record_function
 
 from sglang.kernels.ops.memory.allocator import (
     alloc_decode_kernel,
@@ -86,6 +85,7 @@ from sglang.srt.mem_cache.kv.memory.arena import KVArena
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.invariants import expect, resolve_level
+from sglang.srt.utils.nvtx_utils import profile_range
 
 # Rows an unreleased network transfer touches, fixed for one relief.
 _NETWORK_ROWS = "network-rows"
@@ -1594,7 +1594,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
 
     def set_latest_forward_done_event(self, event: Optional[torch.cuda.Event]) -> None:
         """Forward the per-batch `forward_done` event to every member."""
-        with record_function("ChainAllocator.set_latest_forward_done_event"):
+        with profile_range("ChainAllocator.set_latest_forward_done_event"):
             for member in self.members:
                 member.set_latest_forward_done_event(event)
 
@@ -1618,7 +1618,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         forward's write ids before it ends. ``state_slots_owned``: the caller
         hands ``state_slots_virtual`` over, so the state band keeps it as its
         ledger's copy. Bands that record the same ids share one copy."""
-        with record_function("ChainAllocator.set_inflight_forward"):
+        with profile_range("ChainAllocator.set_inflight_forward"):
             requests = self._request_bands
             tokens, copy_tokens = _shared_copy(
                 None if token_writes_unknown else out_cache_loc_virtual,
@@ -1660,7 +1660,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
 
     def flush_opportunistic(self) -> int:
         """Non-urgent flush of every member, ends before floats; sync-free."""
-        with record_function("ChainAllocator.flush_opportunistic"):
+        with profile_range("ChainAllocator.flush_opportunistic"):
             if all(
                 m._free_phys_pages.numel() == 0 and not m.usage.has_pending()
                 for m in self.members
@@ -2098,7 +2098,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     ) -> Optional[torch.Tensor]:
         """``need_size`` owner token ids; ``consumer`` writes their pages
         first (`Band.acquire`)."""
-        with record_function("ChainAllocator.alloc"):
+        with profile_range("ChainAllocator.alloc"):
             return self._allocate(
                 full_tokens=need_size,
                 num_owner_pages=need_size // self.page_size,
@@ -2124,7 +2124,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             # The kernel computes `page_id * page_size + offset`, so the free
             # virtual pages yield virtual token ids.
-            with record_function("ChainAllocator.alloc_extend.kernel"):
+            with profile_range("ChainAllocator.alloc_extend.kernel"):
                 alloc_extend_kernel[(bs,)](
                     prefix_lens,
                     seq_lens,
@@ -2158,7 +2158,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         """Paged extend; returns virtual TOKEN ids. A window binds exactly the
         virtual pages the owner consumed. ``consumer`` writes the new pages
         first (`Band.acquire`)."""
-        with record_function("ChainAllocator.alloc_extend"):
+        with profile_range("ChainAllocator.alloc_extend"):
             num_new_pages = get_num_new_pages(
                 seq_lens=seq_lens_cpu,
                 page_size=self.page_size,
@@ -2212,7 +2212,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             .window_tokens
         )
         assert all(0 <= tail <= extend_num_tokens for tail in tails.values())
-        with record_function("ChainAllocator.alloc_extend_swa_tail"):
+        with profile_range("ChainAllocator.alloc_extend_swa_tail"):
             prefix_len = int(prefix_lens_cpu[0])
             seq_len = int(seq_lens_cpu[0])
             first_new_page = (prefix_len + self.page_size - 1) // self.page_size
@@ -2260,7 +2260,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     ) -> Optional[torch.Tensor]:
         """Paged decode: one new token per request, consuming a page only when the
         decode wraps."""
-        with record_function("ChainAllocator.alloc_decode"):
+        with profile_range("ChainAllocator.alloc_decode"):
             num_new_pages = get_num_new_pages(
                 seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
             )
@@ -2268,7 +2268,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             def decode_tokens(free_pages: torch.Tensor) -> torch.Tensor:
                 bs = len(seq_lens)
                 out_indices = torch.empty((bs,), dtype=torch.int64, device=self.device)
-                with record_function("ChainAllocator.alloc_decode.kernel"):
+                with profile_range("ChainAllocator.alloc_decode.kernel"):
                     alloc_decode_kernel[(bs,)](
                         seq_lens,
                         last_loc,
@@ -2373,7 +2373,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             member.clear_inverse_history()
 
     def free(self, free_index: torch.Tensor) -> None:
-        with record_function("ChainAllocator.free"):
+        with profile_range("ChainAllocator.free"):
             if free_index is None or free_index.numel() == 0:
                 return
             if self.free_group is not None:
