@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
-from torch.nn.functional import scaled_dot_product_attention
+from torch.nn.functional import pad, scaled_dot_product_attention
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
@@ -14,6 +14,44 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+def _sdpa(query, key, value, *, attn_mask, scale, is_causal, enable_gqa, sinks):
+    if sinks is None:
+        return scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            scale=scale,
+            is_causal=is_causal,
+            enable_gqa=enable_gqa,
+        )
+
+    # A zero K/V row with a per-query-head logit contributes only to the
+    # softmax denominator. It stays visible outside the causal/window mask.
+    key = pad(key, (0, 0, 0, 1))
+    value = pad(value, (0, 0, 0, 1))
+    heads, length = query.size(-3), key.size(-2)
+    # Limit the FP32 bias to 16 MiB (or one row) instead of materializing
+    # a full per-head square mask for long prompts.
+    block = max(1, (4 * 1024 * 1024) // (heads * length))
+    chunks = []
+    for i, q in enumerate(query.split(block, dim=-2)):
+        start = i * block
+        bias = query.new_zeros((1, heads, q.size(-2), length), dtype=torch.float32)
+        if is_causal:
+            bias.fill_(-torch.inf).triu_(diagonal=start + 1)
+        elif attn_mask is not None:
+            mask = attn_mask[start : start + block]
+            bias[..., :-1].masked_fill_(~mask, -torch.inf)
+        bias[..., -1] = sinks.view(-1, 1)
+        chunks.append(
+            scaled_dot_product_attention(
+                q, key, value, attn_mask=bias, scale=scale, enable_gqa=enable_gqa
+            )
+        )
+    return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
 
 
 class TorchNativeAttnBackend(AttentionBackend):
@@ -78,6 +116,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        sinks: Optional[torch.Tensor] = None,
     ):
         """Run the extend forward by using torch native sdpa op.
 
@@ -160,10 +199,11 @@ class TorchNativeAttnBackend(AttentionBackend):
                 is_causal = False
 
             per_req_out_redudant = (
-                scaled_dot_product_attention(
+                _sdpa(
                     per_req_query_redudant.unsqueeze(0),
                     per_req_key.unsqueeze(0),
                     per_req_value.unsqueeze(0),
+                    sinks=sinks,
                     attn_mask=attn_mask,
                     enable_gqa=enable_gqa,
                     scale=scaling,
@@ -191,6 +231,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        sinks: Optional[torch.Tensor] = None,
     ):
         """Run the decode forward by using torch native sdpa op.
 
@@ -262,10 +303,11 @@ class TorchNativeAttnBackend(AttentionBackend):
                 is_causal = False
 
             per_req_out = (
-                scaled_dot_product_attention(
+                _sdpa(
                     per_req_query.unsqueeze(0),
                     per_req_key.unsqueeze(0),
                     per_req_value.unsqueeze(0),
+                    sinks=sinks,
                     attn_mask=attn_mask,
                     enable_gqa=enable_gqa,
                     scale=scaling,
@@ -287,6 +329,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         layer: RadixAttention,
         forward_batch: ForwardBatch,
         save_kv_cache=True,
+        sinks: Optional[torch.Tensor] = None,
     ):
         if layer.qk_head_dim != layer.v_head_dim:
             o = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
@@ -331,6 +374,7 @@ class TorchNativeAttnBackend(AttentionBackend):
             forward_batch.extend_prefix_lens,
             forward_batch.extend_seq_lens,
             forward_batch.encoder_lens,
+            sinks=sinks,
             scaling=layer.scaling,
             enable_gqa=use_gqa,
             causal=causal,
@@ -354,6 +398,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         layer: RadixAttention,
         forward_batch: ForwardBatch,
         save_kv_cache=True,
+        sinks: Optional[torch.Tensor] = None,
     ):
         # During torch.compile, there is a bug in rotary_emb that causes the
         # output value to have a 3D tensor shape. This reshapes the output correctly.
@@ -401,6 +446,7 @@ class TorchNativeAttnBackend(AttentionBackend):
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
             forward_batch.encoder_lens,
+            sinks=sinks,
             scaling=layer.scaling,
             enable_gqa=use_gqa,
             causal=False,
