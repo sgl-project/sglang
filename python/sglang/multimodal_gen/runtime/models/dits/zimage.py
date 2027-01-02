@@ -4,6 +4,11 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_SWIGLU,
+    can_use_linear_swiglu,
+    fused_linear_swiglu,
+)
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
     contiguous_strided_rows,
@@ -297,8 +302,24 @@ class FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
         self.act = SiluAndMul()
+        FUSED_LINEAR_SWIGLU.mark(self, "w13")
 
     def hidden(self, x):
+        if (
+            type(self.act) is SiluAndMul
+            and FUSED_LINEAR_SWIGLU.is_enabled(self)
+            and can_use_linear_swiglu(self.w13, x, activation=self.act)
+        ):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base = (
+                self.w13.base_layer
+                if isinstance(self.w13, BaseLayerWithLoRA)
+                else self.w13
+            )
+            return fused_linear_swiglu(x, base.weight)
         x13, _ = self.w13(x)
         return self.act(x13)
 
