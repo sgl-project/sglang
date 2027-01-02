@@ -28,7 +28,7 @@ from sglang.srt.layers.muse_spark.muse_spark_navit import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
 )
@@ -41,7 +41,7 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_disagg, get_forward, get_mm, get_parallel
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +197,8 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 has_weight=False,
             )
         else:
+            if get_parallel().pp_size > 1 and not is_hip():
+                raise NotImplementedError("Muse Spark pipeline stages require ROCm")
             super().__init__(config.text_config, quant_config, prefix)
         self._normalized_embedding = None
         if not self.encoder_only and self.model.language_model.embed_norm is not None:
@@ -204,7 +206,12 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 self.model.language_model.embed_tokens,
                 self.model.language_model.embed_norm,
             )
-        if self.language_only:
+        # Only the first pipeline stage embeds media.
+        self.has_towers = not (
+            self.language_only
+            or (not self.encoder_only and get_parallel().pp_rank != 0)
+        )
+        if not self.has_towers:
             return
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.model.vision_tower = NaViT(
@@ -266,7 +273,12 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
+        if pp_proxy_tensors is not None and not self.pp_group.is_first_rank:
+            return super().forward(
+                input_ids, positions, forward_batch, pp_proxy_tensors=pp_proxy_tensors
+            )
         if input_ids is None:
             if input_embeds is None:
                 raise ValueError("input_embeds is required for multimodal forwarding")
@@ -470,7 +482,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                     if not self.encoder_only:
                         yield name, weight
                     continue
-                if self.language_only and name.startswith(
+                if not self.has_towers and name.startswith(
                     (
                         "model.vision_tower.",
                         "model.vision_adapter.",
