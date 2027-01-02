@@ -210,6 +210,78 @@ class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
         ).abs().mean() / x.float().abs().mean()
         self.assertLess(rel_error, 0.5)
 
+    def test_fp16_zero_and_subnormal_blocks_stay_finite(self):
+        """FP16 zero and subnormal blocks must produce finite scales and accurate values."""
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        x = torch.stack(
+            [
+                torch.zeros(16, dtype=torch.float16),
+                torch.full((16,), 2.0**-24, dtype=torch.float16),
+                torch.full((16,), -3.0 * (2.0**-24), dtype=torch.float16),
+                torch.full((16,), 1.5, dtype=torch.float16),
+            ]
+        ).unsqueeze(0)
+
+        packed, scales = FP4MXBlock16KVQuantizeUtil.batched_quantize(x)
+        reconstructed = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+            packed, scales, dtype=torch.float16
+        )
+
+        self.assertEqual(scales.tolist(), [[94, 101, 102, 125]])
+        self.assertTrue(torch.isfinite(reconstructed).all())
+        self.assertTrue(torch.equal(reconstructed, x))
+
+    def test_bf16_and_fp16_scales_match_fp32_and_clamp_overflow(self):
+        """Low-precision scale exponents must match FP32 and clamp overflow to finite E8M0."""
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        x_bf16 = torch.stack(
+            [
+                torch.full((16,), 0.000371933, dtype=torch.bfloat16),
+                torch.full((16,), 0.00148773, dtype=torch.bfloat16),
+                torch.full((16,), 0.00297546, dtype=torch.bfloat16),
+            ]
+        ).unsqueeze(0)
+        packed_bf16, scales_bf16 = FP4MXBlock16KVQuantizeUtil.batched_quantize(x_bf16)
+        packed_fp32, scales_fp32 = FP4MXBlock16KVQuantizeUtil.batched_quantize(
+            x_bf16.float()
+        )
+        self.assertTrue(torch.equal(scales_bf16, scales_fp32))
+        self.assertTrue(torch.equal(packed_bf16, packed_fp32))
+
+        for dtype in (torch.bfloat16, torch.float16):
+            x_inf = torch.zeros(1, 1, 16, dtype=dtype)
+            x_inf[0, 0, 0] = float("inf")
+            packed_inf, scales_inf = FP4MXBlock16KVQuantizeUtil.batched_quantize(x_inf)
+            self.assertEqual(scales_inf.item(), 254)
+            dequant_inf = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                packed_inf, scales_inf, dtype=dtype
+            )
+            self.assertTrue(
+                torch.equal(dequant_inf[0, 0, 1:], torch.zeros(15, dtype=dtype))
+            )
+
+    def test_non_contiguous_input_matches_contiguous(self):
+        """Non-contiguous KV tensors must quantize identically to contiguous copies."""
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(4, 2, 32, dtype=dtype).transpose(0, 1)
+            self.assertFalse(x.is_contiguous())
+            packed, scales = FP4MXBlock16KVQuantizeUtil.batched_quantize(x)
+            expected_packed, expected_scales = (
+                FP4MXBlock16KVQuantizeUtil.batched_quantize(x.contiguous())
+            )
+            self.assertTrue(torch.equal(packed, expected_packed))
+            self.assertTrue(torch.equal(scales, expected_scales))
+
 
 class TestNVFP4KVQuantizeUtilSM90Dequantize(CustomTestCase):
     """The SM90 dequantize fallback is pure PyTorch, so it runs on CPU."""
