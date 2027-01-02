@@ -116,8 +116,32 @@ def acquire_rows(
     forward resets its request-scoped state. If the slots run out after the
     rows were bound, the rows and slots taken go back before
     `StateSlotsExhausted` surfaces."""
+    fn = table.alloc
+    base = getattr(type(table), "_base_req_alloc", None)
+    if (
+        base is not None
+        and getattr(fn, "__func__", None) is base
+        and getattr(fn, "__self__", None) is table
+    ):
+        if not reqs:
+            return []
+        fresh_reqs = [req for req in reqs if req.kv.req_pool_idx is None]
+        rows, fresh_indices = table._alloc_with_fresh(reqs, fresh_reqs)
+        if rows is None:
+            return None
+        if state is not None:
+            try:
+                state.acquire(table, reqs, rows)
+            except StateSlotsExhausted:
+                for req in fresh_reqs:
+                    table.free(req)
+                raise
+        if row_resets is not None and fresh_indices:
+            row_resets.mark(fresh_indices)
+        return rows
+
     fresh_rows = [req.kv.req_pool_idx is None for req in reqs]
-    rows = table.alloc(reqs)
+    rows = fn(reqs)
     if rows is None:
         return None
     if state is not None:

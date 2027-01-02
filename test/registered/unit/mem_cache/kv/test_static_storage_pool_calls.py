@@ -122,5 +122,168 @@ class TestRetractionBackup(CustomTestCase):
         self.assertIsNone(KVCache.prepare_backup(object(), [_req("any")]))
 
 
+class TestStaticStorageBatchAcquire(CustomTestCase):
+    """Verify fast-path batch acquire preserves ordering, rollback, and aliasing safety."""
+
+    def test_sizes_fresh_reuse_and_mixed_batches(self):
+        for size in (0, 1, 128, 512):
+            pool = _Pool()
+            table = ReqToTokenPool(
+                size=max(16, size * 2),
+                row_width=4,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+            allocator = SimpleNamespace(
+                storage=None, state=None, get_kvcache=lambda: pool
+            )
+            storage = StaticKVStorage(table, allocator)
+            reqs = [_req(f"r{i}") for i in range(size)]
+            rows = storage.acquire(reqs)
+            expected = (
+                list(range(table.size - size + 1, table.size + 1)) if size else []
+            )
+            self.assertEqual(rows, expected)
+            storage.reset_new_rows()
+            if size:
+                self.assertEqual(pool.told, [sorted(rows)])
+            else:
+                self.assertEqual(pool.told, [])
+            for req in reqs:
+                req.kv.kv_allocated_len = 4
+            reused = storage.acquire(reqs)
+            self.assertEqual(reused, rows)
+            storage.reset_new_rows()
+            self.assertEqual(len(pool.told), 1 if size else 0)
+            if size >= 2:
+                fresh = [_req("f0")]
+                mixed = [reqs[0], fresh[0], reqs[-1]]
+                gen_before = table.req_generation[reqs[0].kv.req_pool_idx].item()
+                m_rows = storage.acquire(mixed)
+                self.assertEqual(m_rows[0], reqs[0].kv.req_pool_idx)
+                self.assertEqual(m_rows[2], reqs[-1].kv.req_pool_idx)
+                self.assertEqual(
+                    table.req_generation[reqs[0].kv.req_pool_idx].item(), gen_before
+                )
+                storage.reset_new_rows()
+                self.assertEqual(pool.told[-1], [m_rows[1]])
+
+    def test_oom_rollback_callback_alias_invalid_reuse_and_subclass_override(self):
+        from sglang.srt.mem_cache.kv.state_storage import (
+            StateSlotsExhausted,
+            StateStorage,
+        )
+
+        seen = []
+        pool = _Pool()
+        table = ReqToTokenPool(
+            size=4, row_width=4, device="cpu", enable_memory_saver=False
+        )
+        table._on_alloc_rows = seen.append
+        table.enable_mamba_extra_buffer = False
+        allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+        storage = StaticKVStorage(table, allocator)
+
+        # Single-request _on_alloc_rows callback aliasing guard.
+        r_single = _req("single")
+        rows1 = storage.acquire([r_single])
+        snap1 = list(seen[-1])
+        rows1[0] = -888
+        self.assertEqual(seen[-1], snap1)
+        storage.reset_new_rows()
+
+        r0, r1 = _req("r0"), _req("r1")
+        rows = storage.acquire([r0, r1])
+        snapshot = list(seen[-1])
+        rows[0] = -999
+        self.assertEqual(seen[-1], snapshot)
+        storage.reset_new_rows()
+
+        # Real StateStorage exhaustion: rollback fresh row, keep reused row, no mark.
+        r0.kv.kv_allocated_len = 4
+        r2 = _req("r2")
+        free_before = list(table.free_slots)
+        told_before = len(pool.told)
+        real_state = StateStorage.empty("mamba")
+        real_state.pool = SimpleNamespace(size=0, replayssm_write_pos=None)
+        real_state.slots = SimpleNamespace(
+            alloc=lambda n: None, available_size=lambda: 0
+        )
+        storage._allocator.state = real_state
+        with self.assertRaises(StateSlotsExhausted):
+            storage.acquire([r0, r2])
+        storage._allocator.state = None
+        storage.reset_new_rows()
+        self.assertIsNotNone(r0.kv.req_pool_idx)
+        self.assertIsNone(r2.kv.req_pool_idx)
+        self.assertEqual(sorted(table.free_slots), sorted(free_before))
+        self.assertEqual(len(pool.told), told_before)
+
+        # Single and mixed invalid reuse assertions.
+        bad = _req("bad")
+        bad.kv.req_pool_idx = 1
+        with self.assertRaisesRegex(AssertionError, "reused row"):
+            table.alloc([bad])
+        bad_mix = _req("bad_mix")
+        bad_mix.kv.req_pool_idx = 2
+        with self.assertRaisesRegex(AssertionError, "reused row"):
+            storage.acquire([r0, bad_mix])
+
+        # Mixed capacity shortage returns None without partial bindings.
+        small = ReqToTokenPool(
+            size=2, row_width=4, device="cpu", enable_memory_saver=False
+        )
+        small_st = StaticKVStorage(
+            small,
+            SimpleNamespace(storage=None, state=None, get_kvcache=lambda: _Pool()),
+        )
+        held = _req("h")
+        small_st.acquire([held])
+        held.kv.kv_allocated_len = 4
+        f1, f2 = _req("f1"), _req("f2")
+        self.assertIsNone(small_st.acquire([held, f1, f2]))
+        self.assertIsNone(f1.kv.req_pool_idx)
+        self.assertIsNone(f2.kv.req_pool_idx)
+
+        # Subclass override takes fallback path.
+        called = []
+
+        class _SubTable(ReqToTokenPool):
+            def alloc(self, reqs):
+                called.append(len(reqs))
+                return super().alloc(reqs)
+
+        sub = _SubTable(size=4, row_width=4, device="cpu", enable_memory_saver=False)
+        sub_storage = StaticKVStorage(
+            sub, SimpleNamespace(storage=None, state=None, get_kvcache=lambda: _Pool())
+        )
+        sub_storage.acquire([_req("s0")])
+        self.assertEqual(called, [1])
+
+        # Instance override rejecting allocation takes fallback path.
+        table.alloc = lambda reqs: None
+        f_rej = _req("rej")
+        self.assertIsNone(storage.acquire([f_rej]))
+        self.assertIsNone(f_rej.kv.req_pool_idx)
+
+        # Instance-only / mock alloc returning row IDs without mutating req.kv.
+        mock_calls = []
+        mock_pool = _Pool()
+        duck = SimpleNamespace(
+            alloc=lambda reqs: (mock_calls.append(len(reqs)), [1] if reqs else [])[1]
+        )
+        duck_st = StaticKVStorage(
+            duck,
+            SimpleNamespace(storage=None, state=None, get_kvcache=lambda: mock_pool),
+        )
+        self.assertEqual(duck_st.acquire([]), [])
+        mr = _req("mr")
+        self.assertEqual(duck_st.acquire([mr]), [1])
+        self.assertIsNone(mr.kv.req_pool_idx)
+        duck_st.reset_new_rows()
+        self.assertEqual(mock_calls, [0, 1])
+        self.assertEqual(mock_pool.told, [[1]])
+
+
 if __name__ == "__main__":
     unittest.main()
