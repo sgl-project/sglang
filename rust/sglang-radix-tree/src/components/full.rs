@@ -59,8 +59,11 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         value_chunks: &[Tensor],
         best_value_len: usize,
     ) -> MatchResult {
-        // Compute Full KV host hit length: walk from last_host_node up to
-        // last_device_node, summing host_value lengths of evicted nodes.
+        // Compute Full KV span between last_device_node and best_match_node.
+        // Under write_back, nodes ahead of a host-only auxiliary checkpoint
+        // (e.g. Mamba state) can still hold Full KV only on device with no
+        // host copy; fall back to device_value_len so device_prefix_len +
+        // host_hit_length matches the full prefix depth of best_match_node.
         let mut kv_host_hit = 0;
         let mut node_idx = best_match_node_idx;
         while node_idx != last_device_node_idx {
@@ -72,7 +75,12 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                     result.best_match_node_id, node.id, result.last_device_node_id
                 )
             });
-            kv_host_hit += node.host_value_len(FULL);
+            let full_len = node.host_value_len(FULL);
+            kv_host_hit += if full_len > 0 {
+                full_len
+            } else {
+                node.device_value_len(FULL)
+            };
             node_idx = parent;
         }
         if kv_host_hit > 0 {
