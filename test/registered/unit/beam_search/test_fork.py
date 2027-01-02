@@ -122,6 +122,7 @@ class TestFreeMemberRows(CustomTestCase):
         )
         return SimpleNamespace(
             leader=leader,
+            gr_paged_kv=None,
             prompt_len=5,
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
@@ -207,6 +208,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
             leader=SimpleNamespace(
                 kv=ReqKvInfo(kv_allocated_len=8, kv_committed_len=8),
             ),
+            gr_paged_kv=None,
             prompt_len=5,
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),

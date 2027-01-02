@@ -279,6 +279,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     ebnf_full_assistant: bool = False
 
     def __post_init__(self):
+        if (
+            self.beam_width is not None
+            and isinstance(self.custom_params, dict)
+            and self.custom_params.get("gr_catalog") is not None
+        ):
+            raise ValueError("Beam search does not support custom_params.gr_catalog.")
+
         # For non-optional params, treat None as "use default" so that callers
         # (e.g. /generate) can pass null without crashing verify().
 
@@ -352,6 +359,18 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             # Whole vocabulary. Any top_k above the vocab size means the same
             # thing, and the sampling table stores top_k as int32.
             self.top_k = TOP_K_ALL
+
+    def apply_gr_policy(self) -> None:
+        """Enforce fixed-length generative-recommendation requests."""
+        if type(self.max_new_tokens) is not int or self.max_new_tokens <= 0:
+            raise ValueError("--enable-gr requires a positive integer max_new_tokens.")
+        if self.stop_token_ids or self.stop_strs or self.stop_regex_strs:
+            raise ValueError(
+                "--enable-gr does not support stop_token_ids, stop, or stop_regex; "
+                "set max_new_tokens to the desired SID length."
+            )
+        # EOS remains a vocabulary token; only its termination behavior changes.
+        self.ignore_eos = True
 
     def verify(self, vocab_size):
         validate_n(self.n)
