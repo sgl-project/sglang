@@ -1440,7 +1440,9 @@ class IndexerKPool(MultiPlatformOp):
                     weights=weights[rows].contiguous(),
                     starts=logits_starts[rows],
                     ends=logits_ends[rows],
-                    clean_logits=True,
+                    # Top-k reads only each row's window, so CUDA skips the -inf fill;
+                    # ROCm must match the variant built by kpool_flydsl_logits_inputs.
+                    clean_logits=is_hip(),
                     flydsl_inputs=self._flydsl_logits_inputs,
                 )
             topk_chunk = self._topk_from_kpool_logits(
