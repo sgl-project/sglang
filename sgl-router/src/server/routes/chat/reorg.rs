@@ -109,7 +109,8 @@ pub(super) async fn select_workers(
                     cold_reservation,
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
-                    track_dispatch_timestamps: false,
+                    // Cache-aware ranking counts dispatches since each engine's snapshot.
+                    track_dispatch_timestamps: true,
                 });
             }
             Err((stage, error)) => {
