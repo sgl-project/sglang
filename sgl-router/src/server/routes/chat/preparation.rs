@@ -25,6 +25,7 @@ use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
+use sglang_api_types::api::v1::{string_or_list, token_ids_or_list, TokenIds, TokenIdsOrList};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
@@ -320,6 +321,9 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
+    /// The request itself, when it goes over the engines' gRPC `Generate`
+    /// and so has no `body`.
+    pub(super) rpc: Option<Arc<GenerateRequest>>,
     pub(super) prefill_metadata: PrefillMetadata,
 }
 
@@ -342,6 +346,7 @@ impl Preprocessor {
         mut body: Bytes,
         needs_request_tokens: bool,
         strict_lowering: bool,
+        over_grpc: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -381,10 +386,18 @@ impl Preprocessor {
         };
         let lowered = self
             .lower_openai(settings, scope, path, render, headers, &with_defaults)
-            .and_then(|(generate, responder)| {
-                let generate =
-                    serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
-                Ok((generate, responder))
+            .and_then(|(mut lowered, responder)| {
+                // Over gRPC the typed request is sent as is, and takes one prompt.
+                let generate = if over_grpc {
+                    unbatch_single_prompt(&mut lowered);
+                    if RoutingView::try_from(&lowered).is_err() {
+                        return Err("batch_over_grpc");
+                    }
+                    None
+                } else {
+                    Some(serde_json::to_value(&lowered).map_err(|_| "generate_serialization")?)
+                };
+                Ok((generate, lowered, responder))
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
@@ -392,15 +405,18 @@ impl Preprocessor {
             return Err(ApiError::OpenAiLowering(reason));
         }
         let render_declined = path == CHAT_PATH && matches!(lowered, Err("render"));
-        if let Ok((mut generate, responder)) = lowered {
+        if let Ok((generate, lowered, responder)) = lowered {
+            if path == CHAT_PATH {
+                self.metrics
+                    .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
+            }
+            let Some(mut generate) = generate else {
+                return self.typed_lowered(model, lowered, responder);
+            };
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
             if let Value::Object(fields) = &mut generate {
                 fields.retain(|_, value| !value.is_null());
-            }
-            if path == CHAT_PATH {
-                self.metrics
-                    .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
             }
             return Ok(PreparedRequest {
                 responder: Some(responder),
@@ -478,6 +494,7 @@ impl Preprocessor {
             parsed_body,
             sampling_defaults,
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
@@ -488,6 +505,33 @@ impl Preprocessor {
                 },
                 ..PrefillMetadata::default()
             },
+        })
+    }
+
+    /// A lowered request for the engines' gRPC `Generate`, prepared as a
+    /// native one is. Its sampling contract was applied before lowering, and
+    /// its text goes as the router's token ids, as in the HTTP body.
+    fn typed_lowered(
+        &self,
+        model: ModelId,
+        mut lowered: GenerateRequest,
+        responder: Responder,
+    ) -> Result<PreparedRequest, ApiError> {
+        let prepared = self.typed_with(model, &RoutingView::try_from(&lowered)?, true)?;
+        let ids = prepared.tokens.as_ref().map(|tokens| &tokens.ids);
+        let forwards_ids = lowered.text.is_some() && !self.disable_input_ids_forwarding;
+        if let (Some(ids), true) = (ids, forwards_ids) {
+            lowered.input_ids = Some(TokenIdsOrList {
+                value: Some(token_ids_or_list::Value::One(TokenIds {
+                    ids: ids.iter().copied().map(i64::from).collect(),
+                })),
+            });
+            lowered.text = None;
+        }
+        Ok(PreparedRequest {
+            responder: Some(responder),
+            rpc: Some(Arc::new(lowered)),
+            ..prepared
         })
     }
 
@@ -595,6 +639,7 @@ impl Preprocessor {
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata::default(),
         })
     }
@@ -679,6 +724,17 @@ impl Preprocessor {
         model: ModelId,
         view: &RoutingView,
     ) -> Result<PreparedRequest, ApiError> {
+        self.typed_with(model, view, false)
+    }
+
+    /// [`Self::typed`]; `contract_applied` when the request already carries
+    /// the sampling contract's defaults.
+    fn typed_with(
+        &self,
+        model: ModelId,
+        view: &RoutingView,
+        contract_applied: bool,
+    ) -> Result<PreparedRequest, ApiError> {
         let tokens = match (view.input_ids, view.text) {
             (Some(ids), _) => Some(
                 ids.iter()
@@ -705,8 +761,10 @@ impl Preprocessor {
         });
         let caller_set_rid = view.rid.is_some();
         let fields = RoutingFields::typed(view);
-        let sampling_defaults =
-            resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
+        let sampling_defaults = match contract_applied {
+            true => Vec::new(),
+            false => resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?,
+        };
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults);
         let samples = sample_count(&fields, &sampling_defaults);
         let output = view
@@ -731,6 +789,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
@@ -789,6 +848,7 @@ impl PreparedRequest {
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata::default(),
         }
     }
@@ -899,6 +959,36 @@ impl PreparedRequest {
             }
         }
         Ok(body)
+    }
+}
+
+/// A batch of one prompt as the single prompt it is.
+fn unbatch_single_prompt(request: &mut GenerateRequest) {
+    for field in [&mut request.text, &mut request.rid] {
+        let Some(value) = field.as_mut().and_then(|field| field.value.as_mut()) else {
+            continue;
+        };
+        let one = match value {
+            string_or_list::Value::Many(batch) if batch.items.len() == 1 => batch.items.pop(),
+            _ => None,
+        };
+        if let Some(one) = one {
+            *value = string_or_list::Value::One(one);
+        }
+    }
+    let Some(value) = request
+        .input_ids
+        .as_mut()
+        .and_then(|ids| ids.value.as_mut())
+    else {
+        return;
+    };
+    let one = match value {
+        token_ids_or_list::Value::Many(batch) if batch.items.len() == 1 => batch.items.pop(),
+        _ => None,
+    };
+    if let Some(one) = one {
+        *value = token_ids_or_list::Value::One(one);
     }
 }
 
@@ -3491,6 +3581,7 @@ mod tests {
                 &HeaderMap::new(),
                 Bytes::from(raw),
                 true,
+                false,
                 false,
             )
             .unwrap();

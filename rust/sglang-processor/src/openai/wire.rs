@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1::{
-    FinishReason, GenerateMetaInfo, GenerateResponse, GenerateStreamError, finish_reason,
+    ErrorBody, FinishReason, GenerateMetaInfo, GenerateResponse, GenerateStreamError, finish_reason,
 };
 
 use crate::py::python_json;
@@ -297,6 +297,22 @@ fn abort_status(reason: Option<&FinishReason>) -> Option<(u16, &str)> {
         u16::try_from(abort.status_code?).ok()?,
         abort.message.as_deref().unwrap_or("Generation aborted."),
     ))
+}
+
+/// The error the engine answers a request with when `frame` is an abort that
+/// carries a status.
+pub(super) fn abort_error(frame: &GenerateResponse) -> Option<GenerateStreamError> {
+    let reason = frame.meta_info.as_ref()?.finish_reason.as_ref();
+    let (code, message) = abort_status(reason)?;
+    let error = ErrorBody {
+        message: message.to_owned(),
+        code: code.into(),
+        ..Default::default()
+    };
+    Some(GenerateStreamError {
+        error: Some(error),
+        index: frame.index,
+    })
 }
 
 pub(super) fn client_abort_reply(reason: Option<&FinishReason>) -> Option<Reply> {
