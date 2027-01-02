@@ -43,7 +43,10 @@ class DecodeTokenEstimator(msgspec.Struct, kw_only=True):
             init_ratio * envs.SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR.get(),
             1.0,
         )
-        decay = (init_ratio - min_ratio) / envs.SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS.get()
+        decay_steps = envs.SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS.get()
+        if decay_steps <= 0:
+            raise ValueError("SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS must be positive")
+        decay = (init_ratio - min_ratio) / decay_steps
         return cls(
             init_ratio=init_ratio,
             min_ratio=min_ratio,
