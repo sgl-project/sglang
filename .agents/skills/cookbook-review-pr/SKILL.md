@@ -44,6 +44,7 @@ Run `/cookbook-review-pr <PR number>`:
 - Every `match` has exact 5 keys (`hw`, `variant`, `quant`, `strategy`, `nodes`); `env`/`flags` are flat literals (no shared `commonFlags`).
 - No literal `--nnodes`/`--node-rank`/`--dist-init-addr`, no literal `--host`/`--port` (use `{{HOST_IP}}`/`{{PORT}}`), and no `--reasoning-parser`/`--tool-call-parser` in cells (Playground-only).
 - Flag **accuracy-degrading flags** in cells (runtime quant below checkpoint, lossy `--kv-cache-dtype`) unless explicit maintainer sign-off is recorded (see `authoring-reference.md`).
+- **Diffusion `commandBuilder` minimalism**: flag redundant CLI/platform/model default-equal flags (`--num-gpus 1`, `--tp-size 1`, `--ulysses-degree 1`, `--ring-degree 1`, `--sp-degree 1`, `--kv-gather-degree 1`, `--performance-mode auto`, `--warmup-mode server`, `--encoder-parallel auto`, `--backend sglang`, literal `--host 127.0.0.1` / `--port 30000`, default `--attention-backend` such as `aiter` on ROCm, redundant `--use-fsdp-inference false` / `--enable-torch-compile false`) and non-runnable `--model-path "$MODEL_PATH"` placeholders (require direct `--model-path <hf-org>/<repo>` per `diffusion-authoring.md`).
 - Flag order: `--model-path` first (optional `--trust-remote-code` before it), then parallelism, MoE, tuning, `--host`/`--port` last.
 - Verify **TP/memory** and **quantization** sanity (NVFP4 Blackwell-only; AMD FP4 only with verified MXFP4 checkpoint) per `authoring-reference.md`.
 
@@ -61,6 +62,7 @@ Verify every benchmark rule in `authoring-reference.md`:
 
 ### 6. Commands and ports
 - Launch uses `sglang serve` (flag `python -m sglang.launch_server` / `python3 -m sglang.launch_server`).
+- Diffusion `commandBuilder` commands must be directly runnable with `--model-path <hf-org>/<repo>` (flag `"$MODEL_PATH"` placeholders) and must not emit CLI-default flags (`--num-gpus 1`, `--tp-size 1`, `--ulysses-degree 1`, `--ring-degree 1`, `--sp-degree 1`, `--kv-gather-degree 1`, `--performance-mode auto`, `--warmup-mode server`, `--encoder-parallel auto`, literal `--host 127.0.0.1` / `--port 30000`).
 - Port `30000` consistently across launch, curl, client `base_url`, and bench (flag `8000` or mismatches).
 
 ### 7. Frontmatter and widget wiring

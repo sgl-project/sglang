@@ -2267,7 +2267,7 @@ class ServerArgs(DisaggServerArgsMixin):
         return self.__dict__.get("_auto_residency_modes", {}).get(component_name)
 
     def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
-        if mode not in (RESIDENT, COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD):
+        if mode not in COMPONENT_RESIDENCY_MODES:
             raise ValueError(f"invalid auto residency mode {mode!r}")
         owner = self._required_resident_components.get(component_name)
         if owner is not None and mode != RESIDENT:
@@ -3208,9 +3208,10 @@ class ServerArgs(DisaggServerArgsMixin):
             action=StoreBoolean,
             default=ServerArgs.direct_gpu_weight_loading,
             help="Load the full unquantized DiT checkpoint state dict directly "
-            "onto GPU before assigning model parameters. This may reduce startup "
-            "time depending on the model, but temporarily requires checkpoint "
-            "weights and model weights to coexist on GPU. Disabled by default.",
+            "onto GPU before assigning model parameters. Compatible tensors become "
+            "the parameters, and the others are freed one by one as they are "
+            "converted. The effect on startup time depends on the model. Disabled "
+            "by default.",
         )
         parser.add_argument(
             "--cpu-offload-components",

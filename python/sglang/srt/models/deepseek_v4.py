@@ -667,19 +667,20 @@ def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
 
 
 def make_hc_mixing_params(
-    hc_mult: int, hidden_size: int
+    hc_mult: int, hidden_size: int, *, identity: bool = False
 ) -> Tuple[
     nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter
 ]:
-    mix_hc = (2 + hc_mult) * hc_mult
+    mix_hc = 2 * hc_mult if identity else (2 + hc_mult) * hc_mult
+    scales = 2 if identity else 3
     hc_dim = hc_mult * hidden_size
     return (
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scales, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scales, dtype=torch.float32)),
     )
 
 
@@ -3498,6 +3499,10 @@ class MQALayer(MqaAttentionBase):
 
 
 class DeepseekV4DecoderLayerBase(nn.Module):
+    # The stage declarations of this layer class; DeepseekV4Model reads the
+    # config-only form from the class it builds.
+    stage_builder = staticmethod(hc_boundary.stages)
+
     def __init__(
         self,
         config: DeepSeekV4Config,
@@ -3548,23 +3553,15 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             else None
         )
-        self.mlp = deepseek_v2.DeepseekV2MoE(
+        self.mlp = self._build_mlp(
             config=config,
-            quant_config=moe_quant_config_override or quant_config,
+            quant_config=quant_config,
+            moe_quant_config_override=moe_quant_config_override,
             prefix=add_prefix("mlp", prefix),
-            layer_id=self.layer_id,
-            alt_stream=moe_alt_stream,
-            routed_quant_stream=moe_routed_quant_stream,
+            moe_alt_stream=moe_alt_stream,
+            moe_routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
-            is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False),
         )
-
-        if _use_aiter:
-            # V4.1 runs its FP4 routed experts on MXFP8 activations
-            self.mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -3581,7 +3578,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.hc_ffn_base,
             self.hc_attn_scale,
             self.hc_ffn_scale,
-        ) = make_hc_mixing_params(hc_mult, config.hidden_size)
+        ) = self._make_hc_mixing_params(hc_mult=hc_mult, hidden_size=config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
@@ -3637,6 +3634,37 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             alt_streams=alt_streams,
             compress_ratio_override=compress_ratio_override,
         )
+
+    def _build_mlp(
+        self,
+        *,
+        config: DeepSeekV4Config,
+        quant_config: Optional[QuantizationConfig],
+        moe_quant_config_override: Optional[QuantizationConfig],
+        prefix: str,
+        moe_alt_stream: Optional[torch.cuda.Stream],
+        moe_routed_quant_stream: Optional[torch.cuda.Stream],
+        is_nextn: bool,
+    ) -> nn.Module:
+        mlp = deepseek_v2.DeepseekV2MoE(
+            config=config,
+            quant_config=moe_quant_config_override or quant_config,
+            prefix=prefix,
+            layer_id=self.layer_id,
+            alt_stream=moe_alt_stream,
+            routed_quant_stream=moe_routed_quant_stream,
+            is_nextn=is_nextn,
+            is_deepseek_v4=True,
+            vl_correction_bias=config.model_type == "deepseek_v41"
+            and config.vision_n_layers > 0
+            and not getattr(config, "language_model_only", False),
+        )
+        if _use_aiter:
+            # V4.1 runs its FP4 routed experts on MXFP8 activations
+            mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
+        return mlp
+
+    _make_hc_mixing_params = staticmethod(make_hc_mixing_params)
 
     def _init_hyper_connections(self) -> None:
         """(Re)bind the two hyper-connections to the current mixing weights."""
@@ -4024,7 +4052,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         super().__init__(*args, **kwargs)
         self.self_attn.wo_b.reduce_results = False
         self.mlp.reduce_results = False
-        declarations = hc_boundary.stages(self.config, self.layer_id, layer=self)
+        declarations = self.stage_builder(self.config, self.layer_id, layer=self)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (declarations[0], self.input_layernorm),
             (declarations[1], self.post_attention_layernorm),
@@ -4039,6 +4067,18 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
             forward_batch=forward_batch,
             x_quant=quantized,
             defer_all_reduce=True,
+        )
+
+    def _run_boundary_ffn(self, hidden_states, forward_batch):
+        transport = self.ffn_boundary.transport_context(forward_batch)
+        return self.mlp(
+            hidden_states,
+            forward_batch,
+            input_ids=transport.input_ids,
+            input_ids_global=transport.input_ids_global,
+            skip_shared_experts=transport.do_shared_local,
+            return_moe_output=transport.return_moe_output,
+            leave_output_sum=True,
         )
 
     def _bind_attention_transport(
@@ -4082,17 +4122,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         hidden_states = self.ffn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
-        transport = self.ffn_boundary.transport_context(forward_batch)
         with self.ffn_boundary.exit(forward_batch) as output:
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                input_ids=transport.input_ids,
-                input_ids_global=transport.input_ids_global,
-                skip_shared_experts=transport.do_shared_local,
-                return_moe_output=transport.return_moe_output,
-                leave_output_sum=True,
-            )
+            hidden_states = self._run_boundary_ffn(hidden_states, forward_batch)
             return output.finish(hidden_states)
 
     @functools.cached_property
@@ -4219,6 +4250,7 @@ class DeepseekV4Model(nn.Module):
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     lora_bounded_replay = False
     engram_kv_stream = None
+    decoder_layer_cls = DeepseekV4DecoderLayer
 
     def __init__(
         self,
@@ -4287,7 +4319,7 @@ class DeepseekV4Model(nn.Module):
         self.engram_layout = EngramLayout.from_config(config)
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: DeepseekV4DecoderLayer(
+            lambda idx, prefix: self.decoder_layer_cls(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
@@ -4299,7 +4331,7 @@ class DeepseekV4Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             final_read=hc_boundary.FinalRead() if _is_cuda else None,
-            stage_facts=functools.partial(hc_boundary.stages, config)
+            stage_facts=functools.partial(self.decoder_layer_cls.stage_builder, config)
             if _is_cuda
             else None,
         )
@@ -5434,6 +5466,7 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    model_cls = DeepseekV4Model
     vision_weight_prefixes = (
         "vision.",
         "aligner.",
@@ -5511,7 +5544,7 @@ class DeepseekV4ForCausalLM(
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
-        self.model = DeepseekV4Model(
+        self.model = self.model_cls(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
         self.pp_group = get_parallel().pp_group

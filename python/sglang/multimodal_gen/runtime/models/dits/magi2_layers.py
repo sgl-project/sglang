@@ -125,12 +125,58 @@ def _fourier_rope(*, coords: torch.Tensor, bands: torch.Tensor) -> torch.Tensor:
 
 
 def apply_partial_rope(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """fp32 cos/sin in, ``x`` dtype out. Channels past the rotary span pass through."""
+    """fp32 cos/sin in, ``out_dtype`` (default ``x.dtype``) out. Channels past the rotary span pass through."""
     rotary_dim = cos.shape[-1] * 2
     if rotary_dim > x.shape[-1]:
         raise ValueError(f"rotary_dim {rotary_dim} exceeds head_dim {x.shape[-1]}")
+    target_dtype = out_dtype or x.dtype
+    if (
+        _TRITON_AVAILABLE
+        and x.is_cuda
+        and x.ndim == 3
+        and x.numel() > 0
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("lossless")
+        and cos.is_cuda
+        and sin.is_cuda
+        and x.stride(-1) == 1
+        and cos.stride(-1) == 1
+        and sin.stride(-1) == 1
+    ):
+        tokens, heads, head_dim = x.shape
+        out = torch.empty(
+            (tokens, heads, head_dim), dtype=target_dtype, device=x.device
+        )
+        block_d = triton.next_power_of_2(head_dim)
+        block_h = min(triton.next_power_of_2(heads), 8)
+        grid = (tokens, triton.cdiv(heads, block_h))
+        _apply_partial_rope_kernel[grid](
+            x,
+            cos,
+            sin,
+            out,
+            x.stride(0),
+            x.stride(1),
+            cos.stride(0),
+            sin.stride(0),
+            out.stride(0),
+            out.stride(1),
+            H=heads,
+            D=head_dim,
+            ROTARY_DIM=rotary_dim,
+            BLOCK_H=block_h,
+            BLOCK_D=block_d,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return out
 
     rotated, passthrough = x[..., :rotary_dim], x[..., rotary_dim:]
     # Tile, not interleave: the rotation pairs channel i with i + rotary_dim // 2.
@@ -147,12 +193,16 @@ def apply_partial_rope(
             cos.unsqueeze(0).to(rotated.dtype),
             sin.unsqueeze(0).to(rotated.dtype),
         ).squeeze(0)
-        out = out.to(x.dtype)
-        return torch.cat((out, passthrough), dim=-1) if passthrough.numel() else out
+        out = out.to(target_dtype)
+        if passthrough.numel():
+            return torch.cat((out, passthrough.to(target_dtype)), dim=-1)
+        return out
     first, second = rotated.chunk(2, dim=-1)
     half_rotated = torch.cat((-second, first), dim=-1)
-    out = (rotated * cos + half_rotated * sin).to(x.dtype)
-    return torch.cat((out, passthrough), dim=-1) if passthrough.numel() else out
+    out = (rotated * cos + half_rotated * sin).to(target_dtype)
+    if passthrough.numel():
+        return torch.cat((out, passthrough.to(target_dtype)), dim=-1)
+    return out
 
 
 def _use_npu_rope(rotated: torch.Tensor, cos: torch.Tensor) -> bool:
@@ -429,6 +479,13 @@ except Exception:
     triton = None
     tl = None
     _TRITON_AVAILABLE = False
+
+_cuda_libdevice = None
+if _TRITON_AVAILABLE and torch.version.cuda is not None:
+    try:
+        from triton.language.extra.cuda import libdevice as _cuda_libdevice
+    except (ImportError, OSError):
+        pass
 
 try:
     import aiter as _aiter_mod
@@ -932,6 +989,258 @@ def magi2_merge_modality_attn_sink_pad(
     out[0, v_len : v_len + nv_len] = (o_nv[0].float() * s_nv).to(o_vv.dtype)
     if v_len + nv_len < total_len:
         out[0, v_len + nv_len :].zero_()
+    return out
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _apply_partial_rope_kernel(
+        x_ptr,
+        cos_ptr,
+        sin_ptr,
+        out_ptr,
+        x_stride_t,
+        x_stride_h,
+        cos_stride_t,
+        sin_stride_t,
+        out_stride_t,
+        out_stride_h,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        ROTARY_DIM: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        h_offs = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        HALF: tl.constexpr = ROTARY_DIM // 2
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+        lo = d_offs < HALF
+        hi = (d_offs >= HALF) & (d_offs < ROTARY_DIM)
+        rot_mask = d_offs < ROTARY_DIM
+        angle_idx = tl.where(lo, d_offs, tl.where(hi, d_offs - HALF, 0))
+        partner = tl.where(lo, d_offs + HALF, tl.where(hi, d_offs - HALF, d_offs))
+
+        cos_d = tl.load(
+            cos_ptr + t * cos_stride_t + angle_idx, mask=rot_mask, other=0.0
+        ).to(tl.float32)
+        sin_d = tl.load(
+            sin_ptr + t * sin_stride_t + angle_idx, mask=rot_mask, other=0.0
+        ).to(tl.float32)
+
+        mask = h_mask[:, None] & d_mask[None, :]
+        x_row = x_ptr + t * x_stride_t + h_offs[:, None] * x_stride_h
+        xd = tl.load(x_row + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        xp = tl.load(x_row + partner[None, :], mask=mask, other=0.0).to(tl.float32)
+        y = tl.where(
+            lo[None, :],
+            xd * cos_d[None, :] - xp * sin_d[None, :],
+            tl.where(hi[None, :], xd * cos_d[None, :] + xp * sin_d[None, :], xd),
+        )
+        out_row = out_ptr + t * out_stride_t + h_offs[:, None] * out_stride_h
+        tl.store(
+            out_row + d_offs[None, :],
+            y.to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    @triton.jit(do_not_specialize=["seq_len"])
+    def _merge_two_lse_with_sink_kernel(
+        oa_ptr,
+        lsea_ptr,
+        ob_ptr,
+        lseb_ptr,
+        sink_ptr,
+        out_ptr,
+        seq_len,
+        oa_stride_b,
+        oa_stride_r,
+        oa_stride_h,
+        lsea_stride_b,
+        lsea_stride_h,
+        ob_stride_b,
+        ob_stride_r,
+        ob_stride_h,
+        lseb_stride_b,
+        lseb_stride_h,
+        out_stride_b,
+        out_stride_r,
+        out_stride_h,
+        BLOCK_R: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        USE_CUDA_LIBDEV: tl.constexpr = False,
+    ):
+        """Fused single-pass FP32 online-softmax 2-way LSE merge + attention sink."""
+        r_start = tl.program_id(0).to(tl.int64) * BLOCK_R
+        h = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(2).to(tl.int64)
+        r_offs = r_start + tl.arange(0, BLOCK_R).to(tl.int64)
+        r_mask = r_offs < seq_len.to(tl.int64)
+        d = tl.arange(0, BLOCK_D).to(tl.int64)
+        d_mask = d < HEAD_DIM
+
+        la = tl.load(
+            lsea_ptr + b * lsea_stride_b + h * lsea_stride_h + r_offs,
+            mask=r_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        lb = tl.load(
+            lseb_ptr + b * lseb_stride_b + h * lseb_stride_h + r_offs,
+            mask=r_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        sink_h = tl.load(sink_ptr + h).to(tl.float32)
+
+        m = tl.maximum(la, lb)
+        is_neginf = m == float("-inf")
+        m_safe = tl.where(is_neginf, 0.0, m)
+        if USE_CUDA_LIBDEV:
+            wa = _cuda_libdevice.exp(la - m_safe)
+            wb = _cuda_libdevice.exp(lb - m_safe)
+            denom = wa + wb
+            lse_tot = tl.where(is_neginf, float("-inf"), m + _cuda_libdevice.log(denom))
+            one = tl.full((BLOCK_R,), 1.0, tl.float32)
+            s_tot = tl.div_rn(one, one + _cuda_libdevice.exp(-(lse_tot - sink_h)))
+            inv_d = tl.where(denom > 0.0, tl.div_rn(s_tot, denom), 0.0)
+        else:
+            wa = tl.exp(la - m_safe)
+            wb = tl.exp(lb - m_safe)
+            denom = wa + wb
+            lse_tot = tl.where(is_neginf, float("-inf"), m + tl.log(denom))
+            s_tot = tl.sigmoid(lse_tot - sink_h)
+            inv_d = tl.where(denom > 0.0, s_tot / denom, 0.0)
+
+        mask = r_mask[:, None] & d_mask[None, :]
+        oa = tl.load(
+            oa_ptr
+            + b * oa_stride_b
+            + r_offs[:, None] * oa_stride_r
+            + h * oa_stride_h
+            + d[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        ob = tl.load(
+            ob_ptr
+            + b * ob_stride_b
+            + r_offs[:, None] * ob_stride_r
+            + h * ob_stride_h
+            + d[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        y = ((wa[:, None] * oa + wb[:, None] * ob) * inv_d[:, None]).to(
+            out_ptr.dtype.element_ty
+        )
+        tl.store(
+            out_ptr
+            + b * out_stride_b
+            + r_offs[:, None] * out_stride_r
+            + h * out_stride_h
+            + d[None, :],
+            y,
+            mask=mask,
+        )
+
+
+def magi2_merge_two_lse_with_sink(
+    o_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    o_b: torch.Tensor,
+    lse_b: torch.Tensor,
+    sink: torch.Tensor,
+) -> torch.Tensor:
+    """Fused single-pass FP32 online-softmax merge of two KV partitions plus attention sink.
+
+    Inputs:
+        o_a, o_b: ``[B, S_q, H, D]`` attention outputs over disjoint KV ranges.
+        lse_a, lse_b: ``[B, H, S_q]`` FP32 log-sum-exp tensors.
+        sink: ``[H]`` per-head attention sink logits.
+    Returns:
+        ``[B, S_q, H, D]`` merged output with ``sigmoid(lse_tot - sink)`` applied.
+    """
+    batch, seq_len, heads, head_dim = o_a.shape
+    if (
+        _TRITON_AVAILABLE
+        and o_a.is_cuda
+        and seq_len > 0
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("lossless")
+        and o_a.stride(-1) == 1
+        and o_b.stride(-1) == 1
+        and lse_a.stride(-1) == 1
+        and lse_b.stride(-1) == 1
+    ):
+        sink_f32 = (
+            sink
+            if (
+                sink.dtype == torch.float32
+                and sink.is_contiguous()
+                and sink.device == o_a.device
+            )
+            else sink.to(device=o_a.device, dtype=torch.float32).contiguous()
+        )
+        out = torch.empty(
+            (batch, seq_len, heads, head_dim), dtype=o_a.dtype, device=o_a.device
+        )
+        block_r = 8 if seq_len <= 128 else 16
+        block_d = triton.next_power_of_2(head_dim)
+        grid = (triton.cdiv(seq_len, block_r), heads, batch)
+        _merge_two_lse_with_sink_kernel[grid](
+            o_a,
+            lse_a,
+            o_b,
+            lse_b,
+            sink_f32,
+            out,
+            seq_len,
+            o_a.stride(0),
+            o_a.stride(1),
+            o_a.stride(2),
+            lse_a.stride(0),
+            lse_a.stride(1),
+            o_b.stride(0),
+            o_b.stride(1),
+            o_b.stride(2),
+            lse_b.stride(0),
+            lse_b.stride(1),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            BLOCK_R=block_r,
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            USE_CUDA_LIBDEV=(
+                torch.version.cuda is not None and _cuda_libdevice is not None
+            ),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return out
+
+    # Portable PyTorch fallback.
+    la = lse_a.float()
+    lb = lse_b.float()
+    m = torch.maximum(la, lb)
+    m_safe = torch.where(torch.isneginf(m), torch.zeros_like(m), m)
+    wa = torch.exp(la - m_safe)
+    wb = torch.exp(lb - m_safe)
+    denom = wa + wb
+    lse_tot = torch.where(torch.isneginf(m), m, m + torch.log(denom))
+    s_tot = torch.sigmoid(lse_tot - sink.float().view(1, heads, 1))
+    inv_d = torch.where(denom > 0, s_tot / denom, torch.zeros_like(denom))
+    out = (
+        (
+            wa.transpose(1, 2).unsqueeze(-1) * o_a.float()
+            + wb.transpose(1, 2).unsqueeze(-1) * o_b.float()
+        )
+        * inv_d.transpose(1, 2).unsqueeze(-1)
+    ).to(o_a.dtype)
     return out
 
 

@@ -363,6 +363,74 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
         plan_topk_v2.assert_called_once()
 
 
+class TestBF16IndexerGraphChunks(CustomTestCase):
+    """A CUDA graph fixes the BF16 indexer's row chunks at capture, and the captured
+    chunks read their top-k plans by address."""
+
+    _ROWS, _COLS, _BUDGET = 640, 262_208, 256 << 20
+
+    def _build(self, *, budget=_BUDGET, plan_fill=0):
+        with (
+            patch.object(
+                PagedIndexerMetadata, "_mqa_logits_budget", return_value=budget
+            ),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.plan_topk_v2",
+                side_effect=lambda lens: lens.new_full((len(lens) + 1, 2), plan_fill),
+            ),
+        ):
+            return PagedIndexerMetadata(
+                page_size=256,
+                compressed_page_size=64,
+                page_table=torch.zeros(
+                    (self._ROWS, self._COLS // 64), dtype=torch.int32
+                ),
+                compressed_seq_lens=torch.arange(self._ROWS, dtype=torch.int32),
+                use_topk_v2=True,
+                use_prefill_cuda_graph=True,
+                use_bf16_indexer=True,
+            )
+
+    def test_replay_refreshes_the_captured_plans_in_place(self):
+        captured = self._build()
+        plans = list(captured.topk_metadata_chunks)
+        self.assertGreater(len(plans), 1)
+        captured.copy_(self._build(plan_fill=7))
+        for plan, held in zip(captured.topk_metadata_chunks, plans, strict=True):
+            self.assertIs(plan, held)
+            self.assertTrue(torch.all(plan == 7))
+        # Another chunk layout would leave captured chunks on stale plans.
+        with self.assertRaises(AssertionError):
+            captured.copy_(self._build(budget=self._BUDGET // 2))
+
+    def test_captured_forward_takes_the_static_budget(self):
+        """Reading free memory syncs the host mid-capture and may chunk a replay
+        unlike its capture; decode captures without use_prefill_cuda_graph."""
+
+        def budget_bytes(*, device_index, allow_sync):
+            self.assertFalse(allow_sync)
+            return self._BUDGET
+
+        for prefill in (True, False):
+            metadata = SimpleNamespace(
+                compressed_seq_lens=SimpleNamespace(
+                    is_cuda=True, device=torch.device("cuda", 0)
+                ),
+                use_prefill_cuda_graph=prefill,
+                use_bf16_indexer=True,
+                max_compressed_seq_len=self._COLS,
+            )
+            with (
+                self.subTest(prefill=prefill),
+                patch(f"{_METADATA}.get_is_capture_mode", return_value=not prefill),
+                patch(f"{_METADATA}.mqa_logits_budget_bytes", budget_bytes),
+            ):
+                budget = PagedIndexerMetadata._mqa_logits_budget(
+                    metadata, num_rows=self._ROWS
+                )
+                self.assertEqual(budget, self._BUDGET)
+
+
 class TestChunkedTopKMatchesUnchunked(CustomTestCase):
     """Each row's top-k depends only on its own logits row, sequence length and
     page-table row, so scoring the batch in row chunks must select the same
