@@ -1,19 +1,21 @@
 //! A request's tools and `tool_choice` as `serving_chat` reads them, and the
-//! constraint they put on the output: DeepSeek's model tag under its parsers,
-//! else the JSON schema `get_json_schema_constraint` builds for a forced call.
+//! constraint they put on the output: the xgrammar model tag of a tool parser
+//! this port builds one for, else the JSON schema `get_json_schema_constraint`
+//! builds for a forced call.
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
-use crate::openai::tag::deepseek::{Calls, Dsml, deepseek_dsml, deepseek_tool_tag};
+use crate::openai::tag::Calls;
+use crate::openai::tag::deepseek::{Dsml, deepseek_dsml, deepseek_tool_tag};
+use crate::openai::tag::qwen3_coder::qwen3_coder_tool_tag;
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
 #[derive(Debug, Deserialize)]
 struct Tool {
-    #[allow(dead_code)]
     #[serde(rename = "type", default = "function_type")]
     kind: String,
     #[serde(deserialize_with = "from_object")]
@@ -64,6 +66,14 @@ impl Tool {
     fn takes_object(&self) -> bool {
         let parameters = &self.function.parameters;
         parameters.is_null() || parameters["type"] == "object"
+    }
+
+    /// xgrammar's `ToolParam` reads the dump as a function tool. It reads any
+    /// other `type`, or `parameters` that are no object, as a builtin tool,
+    /// which a model tag drops or refuses.
+    fn reads_as_function_tool(&self) -> bool {
+        let parameters = &self.function.parameters;
+        self.kind == "function" && (parameters.is_null() || parameters.is_object())
     }
 
     fn is_named(&self, name: &str) -> bool {
@@ -155,9 +165,21 @@ pub(super) struct Parsers<'a> {
     pub(super) chat_encoding_spec: Option<&'a str>,
 }
 
+/// The xgrammar model tag that constrains a forced call or strict tools.
+enum ModelTag {
+    DeepSeek(&'static Dsml),
+    /// `qwen_3_coder`, for the `qwen3_coder` parser under a chat template.
+    Qwen3Coder,
+}
+
 impl Parsers<'_> {
-    fn deepseek_dsml(&self) -> Option<&'static Dsml> {
-        deepseek_dsml(self.tool_call, self.chat_encoding_spec, self.reasoning)
+    fn model_tag(&self) -> Option<ModelTag> {
+        if let Some(dsml) = deepseek_dsml(self.tool_call, self.chat_encoding_spec, self.reasoning) {
+            return Some(ModelTag::DeepSeek(dsml));
+        }
+        let qwen3_coder =
+            self.tool_call == Some("qwen3_coder") && self.chat_encoding_spec.is_none();
+        qwen3_coder.then_some(ModelTag::Qwen3Coder)
     }
 }
 
@@ -209,7 +231,7 @@ impl RequestTools {
         }
         let parser_constrains = self.choice.forces_call() || self.strict();
         let parsed = parsers.tool_call.is_some() || parsers.chat_encoding_spec.is_some();
-        match parser_constrains && parsed && parsers.deepseek_dsml().is_none() {
+        match parser_constrains && parsed && parsers.model_tag().is_none() {
             true => Err(Unsupported("tool_choice")),
             false => Ok(()),
         }
@@ -219,14 +241,14 @@ impl RequestTools {
     ///
     /// # Errors
     /// A forced call next to another constraint, which `to_sampling_params`
-    /// refuses, a DeepSeek tag next to one, and what the tags do not reproduce.
+    /// refuses, a model tag next to one, and what the tags do not reproduce.
     pub(super) fn constraint(
         &self,
         parsers: &Parsers<'_>,
         parallel_tool_calls: bool,
         constrained: bool,
     ) -> Result<Option<ToolConstraint>, Unsupported> {
-        let Some(dsml) = parsers.deepseek_dsml() else {
+        let Some(model_tag) = parsers.model_tag() else {
             let Some(schema) = self.json_schema_constraint(parallel_tool_calls)? else {
                 return Ok(None);
             };
@@ -242,7 +264,19 @@ impl RequestTools {
             ToolChoice::None => return Ok(None),
         };
         let functions: Vec<_> = self.functions().collect();
-        let Some(tag) = deepseek_tool_tag(dsml, calls, &functions, parallel_tool_calls)? else {
+        let tag = match model_tag {
+            ModelTag::DeepSeek(dsml) => {
+                deepseek_tool_tag(dsml, calls, &functions, parallel_tool_calls)?
+            }
+            ModelTag::Qwen3Coder => {
+                let tag = qwen3_coder_tool_tag(calls, &functions, parallel_tool_calls)?;
+                if tag.is_some() && !self.rendered().all(Tool::reads_as_function_tool) {
+                    return Err(Unsupported("tool_definition"));
+                }
+                tag
+            }
+        };
+        let Some(tag) = tag else {
             return Ok(None);
         };
         match constrained {
@@ -251,7 +285,8 @@ impl RequestTools {
         }
     }
 
-    /// The tools recipe receives: a named choice's alone.
+    /// The tools a model tag is built over: a named choice's alone, as recipe
+    /// and xgrammar's `normalize_tool_choice` take them.
     fn rendered(&self) -> impl Iterator<Item = &Tool> {
         self.tools.iter().filter(|tool| match &self.choice {
             ToolChoice::Named(name) => tool.is_named(name),
@@ -379,6 +414,27 @@ mod tests {
         request(tools, choice)?
             .unwrap()
             .json_schema_constraint(parallel)
+    }
+
+    const QWEN3_CODER: Parsers<'static> = Parsers {
+        tool_call: Some("qwen3_coder"),
+        reasoning: Some("qwen3"),
+        chat_encoding_spec: None,
+    };
+
+    /// The structural tag `parsers` constrain the request's calls by.
+    fn model_tag(
+        tools: &[Value],
+        choice: Value,
+        parsers: &Parsers<'_>,
+    ) -> Result<Option<Value>, Unsupported> {
+        let tools = request(tools, choice)?.unwrap();
+        tools.check_parsers(parsers)?;
+        match tools.constraint(parsers, true, false)? {
+            Some(ToolConstraint::StructuralTag(tag)) => Ok(Some(tag)),
+            Some(ToolConstraint::JsonSchema(schema)) => panic!("{schema}"),
+            None => Ok(None),
+        }
     }
 
     #[test]
@@ -575,6 +631,53 @@ mod tests {
             request(&[nested], json!("required")).err(),
             Some(Unsupported("tool_definition"))
         );
+    }
+
+    /// `qwen3_coder` constrains a forced call or strict tools by its model tag
+    /// under a chat template; under an encoding spec they go to the engine.
+    #[test]
+    fn qwen3_coder_takes_its_model_tag_under_a_chat_template() {
+        let city = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        let tools = [tool("f", city)];
+        let required = model_tag(&tools, json!("required"), &QWEN3_CODER).unwrap();
+        assert_eq!(required.unwrap()["format"]["type"], "triggered_tags");
+        assert_eq!(model_tag(&tools, json!("auto"), &QWEN3_CODER), Ok(None));
+        let encoded = Parsers {
+            chat_encoding_spec: Some("kimi_k3"),
+            ..QWEN3_CODER
+        };
+        assert_eq!(
+            model_tag(&tools, json!("required"), &encoded),
+            Err(Unsupported("tool_choice"))
+        );
+        let beside_another = request(&tools, json!("required"))
+            .unwrap()
+            .unwrap()
+            .constraint(&QWEN3_CODER, true, true);
+        assert_eq!(beside_another.err(), Some(Unsupported("tool_choice")));
+    }
+
+    /// A tool xgrammar reads as a builtin goes to the engine when a tag would
+    /// hold it, and only then.
+    #[test]
+    fn qwen3_coder_tags_refuse_tools_read_as_builtins() {
+        let builtin = json!({"type": "web_search", "function": {"name": "f"}});
+        let unschematized = json!({"function": {"name": "f", "strict": false, "parameters": true}});
+        let named = json!({"type": "function", "function": {"name": "g"}});
+        for read_as_builtin in [builtin, unschematized] {
+            let tools = [read_as_builtin, tool("g", Value::Null)];
+            let tag = |choice: Value| model_tag(&tools, choice, &QWEN3_CODER);
+            assert_eq!(
+                tag(json!("required")),
+                Err(Unsupported("tool_definition")),
+                "{}",
+                tools[0]
+            );
+            assert_eq!(tag(json!("auto")), Ok(None), "{}", tools[0]);
+            // `normalize_tool_choice` keeps a named choice's tool alone.
+            let begin = tag(named.clone()).unwrap().unwrap()["format"]["begin"].clone();
+            assert_eq!(begin, "<tool_call>\n<function=g>\n", "{}", tools[0]);
+        }
     }
 
     #[test]

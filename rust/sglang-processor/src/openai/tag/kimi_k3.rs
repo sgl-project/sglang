@@ -40,13 +40,10 @@ const TYPE_KEYWORDS: [(&str, &str); 4] = [
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_SCHEMA_STEPS: usize = 10_000;
 
-/// The auto tag over `tools` (request tool definitions), without the `strip`
-/// tokens `strip_structural_tag_excludes` removes; `None` without tools. Only
-/// the trigger's excludes hold think tokens.
+/// The auto tag over `tools` (request tool definitions); `None` without tools.
 pub(in crate::openai) fn auto_tool_call_tag(
     tools: &[Value],
     parallel_tool_calls: bool,
-    strip: &[&str],
 ) -> Result<Option<Value>, Unsupported> {
     if tools.is_empty() {
         return Ok(None);
@@ -58,17 +55,13 @@ pub(in crate::openai) fn auto_tool_call_tag(
         .ok_or(Unsupported("tool_definition"))?;
     let tools_tag = tool_calls_tag(call_tags, parallel_tool_calls);
     // `_auto_suffix`: a retriggered second tools section would evade the single-call limit.
-    let excludes: Vec<&str> = [THINK_OPEN, THINK_CLOSE, CALL_OPEN]
-        .into_iter()
-        .filter(|token| !strip.contains(token))
-        .collect();
     let format = json!({
         "type": "triggered_tags",
         "triggers": [TOOLS_OPEN],
         "tags": [tools_tag],
         "at_least_one": false,
         "stop_after_first": !parallel_tool_calls,
-        "excludes": excludes,
+        "excludes": [THINK_OPEN, THINK_CLOSE, CALL_OPEN],
     });
     Ok(Some(json!({"type": "structural_tag", "format": format})))
 }
@@ -338,7 +331,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
-                let tag = |tool| auto_tool_call_tag(&[tool], true, &[]);
+                let tag = |tool| auto_tool_call_tag(&[tool], true);
                 assert!(matches!(
                     tag(ref_tool(MAX_SCHEMA_DEPTH - 1, false)),
                     Ok(Some(_))
@@ -356,7 +349,7 @@ mod tests {
     #[test]
     fn call_index_regex_is_bounded() {
         let tool = json!({"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}});
-        let tag = auto_tool_call_tag(&[tool], true, &[]).unwrap().unwrap();
+        let tag = auto_tool_call_tag(&[tool], true).unwrap().unwrap();
         let serialized = tag.to_string();
         assert!(serialized.contains(r#""pattern":"[1-9][0-9]{0,3}""#));
         assert!(!serialized.contains(r#""pattern":"[1-9][0-9]*""#));
