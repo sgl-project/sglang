@@ -56,7 +56,9 @@ if is_npu():
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
         _get_float4_e2m1fn_x2_dtype,
     )
-    from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
+    from sglang.srt.hardware_backend.npu.stream_management import (
+        get_indexer_weight_stream,
+    )
 
     try:
         from sgl_kernel_npu.operators.indexer import (
