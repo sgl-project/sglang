@@ -238,42 +238,67 @@ impl DynamoTokenizer {
     ) -> Result<Self, String> {
         let file = tokenizer_file(path, revision)?;
         let file_path = Path::new(&file);
-        let mut tokenizer = if backend == TokenizerBackend::Fastokens
-            && file.ends_with(".json")
-            && !TekkenTokenizer::is_tekken_file(file_path)
-        {
-            Self::load_fastokens(file_path)?
-        } else {
-            if backend == TokenizerBackend::Fastokens {
-                tracing::warn!(%file, "using the checkpoint's native tokenizer backend with --tokenizer-backend fastokens");
-            }
-            Self::new(
-                load_resolved_tokenizer(&file, false)?,
-                load_resolved_tokenizer(&file, true)?,
-            )
-        };
         let config = crate::resolve_model_file(path, revision, "tokenizer_config.json")
             .and_then(|file| std::fs::read_to_string(file).ok())
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        if let Some(config) = config {
-            tokenizer.bos = affixes::configured_bos(&tokenizer.without_specials, &config);
-            tokenizer.special_tokens = affixes::special_token_policy(&config, tokenizer.bos);
+        if backend == TokenizerBackend::Fastokens
+            && file.ends_with(".json")
+            && !TekkenTokenizer::is_tekken_file(file_path)
+        {
+            return Self::load_fastokens(file_path, config.as_ref());
         }
-        Ok(tokenizer)
+        if backend == TokenizerBackend::Fastokens {
+            tracing::warn!(%file, "using the checkpoint's native tokenizer backend with --tokenizer-backend fastokens");
+        }
+        let without_specials = load_resolved_tokenizer(&file, false)?;
+        let (bos, special_tokens) =
+            affixes::resolve_bos_and_policy(without_specials.as_ref(), config.as_ref());
+        // Ergo reports `num_special_tokens_added() == 0` when loaded without specials,
+        // so it still needs a distinct `add_special_tokens = true` handle under PostProcessor.
+        let is_ergo = file_path
+            .file_name()
+            .is_some_and(|name| name == "tokenizer.model")
+            && dynamo_tokenizers::ErgoTokenizer::declared_in(
+                file_path.parent().unwrap_or_else(|| Path::new(".")),
+            )
+            .unwrap_or(false);
+        let need_with_specials = matches!(special_tokens, SpecialTokenPolicy::PostProcessor)
+            && (is_ergo || without_specials.num_special_tokens_added().unwrap_or(1) != 0);
+        let with_specials = if need_with_specials {
+            load_resolved_tokenizer(&file, true)?
+        } else {
+            without_specials.clone()
+        };
+        Ok(Self {
+            without_specials,
+            with_specials,
+            fast: None,
+            bos,
+            special_tokens,
+        })
     }
 
-    fn load_fastokens(file: &Path) -> Result<Self, String> {
-        let loaded = fast::load_hf_and_fastokens(file, true)?;
+    fn load_fastokens(file: &Path, config: Option<&serde_json::Value>) -> Result<Self, String> {
+        let loaded = fast::load_hf_and_fastokens(
+            file,
+            Some(|plain_hf: &dynamo_tokenizers::HuggingFaceTokenizer| {
+                let (_, policy) = affixes::resolve_bos_and_policy(plain_hf, config);
+                matches!(policy, SpecialTokenPolicy::PostProcessor)
+            }),
+            false,
+        )?;
         let without_specials: Tokenizer = Arc::new(loaded.plain_hf).into();
         let with_specials = loaded
             .with_specials
             .map_or_else(|| without_specials.clone(), |hf| Arc::new(hf).into());
+        let (bos, special_tokens) =
+            affixes::resolve_bos_and_policy(without_specials.as_ref(), config);
         Ok(Self {
             without_specials,
             with_specials,
-            fast: loaded.fast,
-            bos: None,
-            special_tokens: SpecialTokenPolicy::PostProcessor,
+            fast: loaded.fast.map(Box::new),
+            bos,
+            special_tokens,
         })
     }
 
@@ -295,10 +320,17 @@ impl DynamoTokenizer {
 }
 
 /// Vocab ids are non-negative and fit in i32.
-fn with_bos(bos: Option<i32>, encoding: &dynamo_tokenizers::Encoding) -> Vec<i32> {
-    bos.into_iter()
-        .chain(encoding.token_ids().iter().map(|&id| id as i32))
-        .collect()
+fn u32_to_i32_with_bos(bos: Option<i32>, ids: Vec<u32>) -> Vec<i32> {
+    match bos {
+        // Reuses the Vec<u32> buffer in place via std's InPlaceIterable specialization.
+        None => ids.into_iter().map(|id| id as i32).collect(),
+        Some(bos) => {
+            let mut out = Vec::with_capacity(ids.len() + 1);
+            out.push(bos);
+            out.extend(ids.into_iter().map(|id| id as i32));
+            out
+        }
+    }
 }
 
 impl TextTokenizer for DynamoTokenizer {
@@ -311,16 +343,13 @@ impl TextTokenizer for DynamoTokenizer {
         if let Some(fast) = &self.fast
             && let Ok(ids) = fast.encode_with_special_tokens(text, use_post_processor)
         {
-            return Ok(bos
-                .into_iter()
-                .chain(ids.into_iter().map(|id| id as i32))
-                .collect());
+            return Ok(u32_to_i32_with_bos(bos, ids));
         }
         // An input rejected by the fast encoder may still work on Hugging Face.
         let encoding = handle
             .encode(text)
             .map_err(|e| Error::Tokenize(e.to_string()))?;
-        Ok(with_bos(bos, &encoding))
+        Ok(u32_to_i32_with_bos(bos, encoding.into_token_ids()))
     }
 
     fn encode_segments(
@@ -328,12 +357,22 @@ impl TextTokenizer for DynamoTokenizer {
         segments: &[dynamo_tokenizers::EncodeSegment<'_>],
         add_special_tokens: bool,
     ) -> Result<Vec<i32>, Error> {
+        if let [segment] = segments
+            && segment.allow_special
+        {
+            return self.encode(segment.text, add_special_tokens);
+        }
         // Segments that all allow special tokens encode one by one, which keeps their
         // boundaries on backends without segmented encoding, such as Hugging Face's.
         if segments.iter().all(|segment| segment.allow_special) {
             let mut ids = Vec::new();
             for (index, segment) in segments.iter().enumerate() {
-                ids.extend(self.encode(segment.text, add_special_tokens && index == 0)?);
+                let segment_ids = self.encode(segment.text, add_special_tokens && index == 0)?;
+                if ids.is_empty() {
+                    ids = segment_ids;
+                } else {
+                    ids.extend(segment_ids);
+                }
             }
             return Ok(ids);
         }
@@ -343,7 +382,7 @@ impl TextTokenizer for DynamoTokenizer {
         let encoding = handle
             .encode_segments(segments)
             .map_err(|error| Error::Tokenize(error.to_string()))?;
-        Ok(with_bos(bos, &encoding))
+        Ok(u32_to_i32_with_bos(bos, encoding.into_token_ids()))
     }
 }
 
@@ -856,6 +895,10 @@ mod tests {
         for backend in [TokenizerBackend::HuggingFace, TokenizerBackend::Fastokens] {
             let tok = DynamoTokenizer::load_with_backend(path, None, backend).unwrap();
             assert_eq!(tok.fast.is_some(), backend == TokenizerBackend::Fastokens);
+            assert!(
+                Arc::ptr_eq(&tok.without_specials, &tok.with_specials),
+                "OverrideBos must reuse without_specials instead of loading a second handle"
+            );
             assert_eq!(tok.bos_token_id(), Some(7));
             assert_eq!(tok.encode("ab", true).unwrap(), [4]);
             assert_eq!(tok.encode("ab", false).unwrap(), [4]);
@@ -909,6 +952,13 @@ mod tests {
             for backend in [TokenizerBackend::HuggingFace, TokenizerBackend::Fastokens] {
                 let tok = DynamoTokenizer::load_with_backend(path, None, backend).unwrap();
                 assert_eq!(tok.fast.is_some(), backend == TokenizerBackend::Fastokens);
+                let expects_override =
+                    matches!(tok.special_tokens, SpecialTokenPolicy::OverrideBos(_));
+                assert_eq!(
+                    Arc::ptr_eq(&tok.without_specials, &tok.with_specials),
+                    expects_override,
+                    "{backend:?} {config}"
+                );
                 assert_eq!(tok.bos_token_id(), expected_bos, "{backend:?} {config}");
                 assert_eq!(
                     tok.encode("ab", true).unwrap(),

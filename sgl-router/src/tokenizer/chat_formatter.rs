@@ -510,18 +510,15 @@ impl TextTokenizer for RouterTokenizer<'_> {
                 .map(|enc| enc.into_token_ids())
         }
         .map_err(|error| ProcessorError::Tokenize(error.to_string()))?;
-        if let Some(affixes) = self
+        let ids = match self
             .formatter
             .prompt_affixes
             .as_ref()
             .filter(|_| add_special_tokens)
         {
-            return Ok(affixes
-                .apply(&ids)
-                .into_iter()
-                .map(|id| id as i32)
-                .collect());
-        }
+            Some(affixes) => affixes.apply_owned(ids),
+            None => ids,
+        };
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 }

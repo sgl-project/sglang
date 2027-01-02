@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use dynamo_tokenizers::{Tokenizer, TokenizerOptions, traits};
+use dynamo_tokenizers::{HuggingFaceTokenizer, TekkenTokenizer, TokenizerOptions, traits};
 
 /// Tokenizer classes whose `add_bos_token` Python's `_fix_v5_add_bos_eos_token`
 /// (`python/sglang/srt/hf_transformers/tokenizer.py`) restores, paired with each
@@ -24,6 +24,39 @@ fn bos_flag_default(class: &str) -> Option<&'static str> {
         .find_map(|&(name, bos)| (name == class).then_some(bos))
 }
 
+fn config_token_str<'a>(config: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    let value = config.get(key)?;
+    value
+        .as_str()
+        .or_else(|| value["content"].as_str())
+        .filter(|text| !text.is_empty())
+}
+
+fn configured_bos_str(config: &serde_json::Value) -> Option<&str> {
+    match config.get("bos_token") {
+        Some(_) => config_token_str(config, "bos_token"),
+        None => config["tokenizer_class"]
+            .as_str()
+            .and_then(bos_flag_default),
+    }
+}
+
+fn resolve_token_id(tokenizer: &dyn traits::Tokenizer, token: &str) -> Result<Option<u32>, String> {
+    match tokenizer.token_to_id(token) {
+        Ok(id) => Ok(id),
+        Err(_) => {
+            let ids = tokenizer
+                .encode_segments(&[dynamo_tokenizers::EncodeSegment::new(token, true)])
+                .or_else(|_| tokenizer.encode(token))
+                .map_err(|e| e.to_string())?;
+            Ok(match ids.token_ids() {
+                &[id] => Some(id),
+                _ => None,
+            })
+        }
+    }
+}
+
 /// How `DynamoTokenizer` handles `add_special_tokens = true`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SpecialTokenPolicy {
@@ -39,28 +72,26 @@ pub(super) enum SpecialTokenPolicy {
 /// `bos_token` from `tokenizer_config.json` (or the HF class default when
 /// omitted), looked up as Python's `bos_token_id`; tiktoken has no vocab
 /// lookup, so fall back to encoding the token as a special.
-pub(super) fn configured_bos(tokenizer: &Tokenizer, config: &serde_json::Value) -> Option<i32> {
-    let bos = match config.get("bos_token") {
-        Some(value) => value
-            .as_str()
-            .or_else(|| value["content"].as_str())
-            .filter(|text| !text.is_empty())?,
-        None => config["tokenizer_class"]
-            .as_str()
-            .and_then(bos_flag_default)?,
+fn configured_bos(tokenizer: &dyn traits::Tokenizer, config: &serde_json::Value) -> Option<i32> {
+    let bos = configured_bos_str(config)?;
+    resolve_token_id(tokenizer, bos)
+        .ok()
+        .flatten()
+        .and_then(|id| i32::try_from(id).ok())
+}
+
+/// Resolve both `bos_token_id` and the special-token policy from an optional
+/// `tokenizer_config.json`.
+pub(super) fn resolve_bos_and_policy(
+    tokenizer: &dyn traits::Tokenizer,
+    config: Option<&serde_json::Value>,
+) -> (Option<i32>, SpecialTokenPolicy) {
+    let Some(config) = config else {
+        return (None, SpecialTokenPolicy::PostProcessor);
     };
-    match tokenizer.token_to_id(bos) {
-        Ok(id) => id.and_then(|id| i32::try_from(id).ok()),
-        Err(_) => {
-            let ids = tokenizer
-                .encode_segments(&[dynamo_tokenizers::EncodeSegment::new(bos, true)])
-                .ok()?;
-            match ids.token_ids() {
-                &[id] => i32::try_from(id).ok(),
-                _ => None,
-            }
-        }
-    }
+    let bos = configured_bos(tokenizer, config);
+    let policy = special_token_policy(config, bos);
+    (bos, policy)
 }
 
 /// Resolve the special-token policy from `tokenizer_config.json` matching
@@ -72,10 +103,7 @@ pub(super) fn configured_bos(tokenizer: &Tokenizer, config: &serde_json::Value) 
 /// `tokenizer.json`'s BOS/EOS. The other v4 BOS-flag classes initialize
 /// `_add_bos_token=False`, so explicit `false` leaves `changed=False` and
 /// preserves `tokenizer.json`'s post-processor.
-pub(super) fn special_token_policy(
-    config: &serde_json::Value,
-    bos: Option<i32>,
-) -> SpecialTokenPolicy {
+fn special_token_policy(config: &serde_json::Value, bos: Option<i32>) -> SpecialTokenPolicy {
     let Some(class) = config["tokenizer_class"].as_str() else {
         return SpecialTokenPolicy::PostProcessor;
     };
@@ -99,6 +127,21 @@ pub(super) fn special_token_policy(
     }
 }
 
+fn is_gemma_space_replace(step: &serde_json::Value) -> bool {
+    let Some(obj) = step.as_object() else {
+        return false;
+    };
+    obj.len() == 3
+        && obj.get("type").and_then(serde_json::Value::as_str) == Some("Replace")
+        && obj.get("content").and_then(serde_json::Value::as_str) == Some("\u{2581}")
+        && obj
+            .get("pattern")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|pat| {
+                pat.len() == 1 && pat.get("String").and_then(serde_json::Value::as_str) == Some(" ")
+            })
+}
+
 /// Whether SGLang keeps `tokenizer.json`'s normalizer: transformers v5 rebuilds
 /// these classes with their own normalizer, and `_fix_v5_tokenizer_components`
 /// only restores `tokenizer.json`'s normalizer when the pre-tokenizer type also
@@ -109,15 +152,47 @@ fn engine_keeps_normalizer(class: &str, normalizer: &serde_json::Value) -> bool 
         _ if normalizer.is_null() => &[],
         _ => std::slice::from_ref(normalizer),
     };
-    let gemma =
-        serde_json::json!({"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"});
     match class.trim_end_matches("Fast") {
         "LlamaTokenizer" => steps.is_empty(),
         "XLMRobertaTokenizer" => steps.iter().all(|step| step["type"] == "Precompiled"),
-        "GemmaTokenizer" => *steps == [gemma],
+        "GemmaTokenizer" => matches!(steps, [step] if is_gemma_space_replace(step)),
         // Rewritten for infilling; unverified.
         "CodeLlamaTokenizer" => false,
         _ => true,
+    }
+}
+
+enum JsonTokenizer {
+    Hf(HuggingFaceTokenizer),
+    Tekken(TekkenTokenizer),
+}
+
+impl JsonTokenizer {
+    fn from_file(path: &Path, path_str: &str) -> Result<Self, String> {
+        if TekkenTokenizer::is_tekken_file(path) {
+            TekkenTokenizer::from_file(path_str)
+                .map(Self::Tekken)
+                .map_err(|e| format!("load tokenizer ({path_str}): {e}"))
+        } else {
+            HuggingFaceTokenizer::from_file(path)
+                .map(Self::Hf)
+                .map_err(|e| format!("load tokenizer ({path_str}): {e}"))
+        }
+    }
+
+    fn as_trait(&self) -> &dyn traits::Tokenizer {
+        match self {
+            Self::Hf(tok) => tok,
+            Self::Tekken(tok) => tok,
+        }
+    }
+
+    fn with_options(self, options: TokenizerOptions) -> Self {
+        use traits::Tokenizer as _;
+        match self {
+            Self::Hf(tok) => Self::Hf(tok.with_options(options)),
+            Self::Tekken(tok) => Self::Tekken(tok.with_options(options)),
+        }
     }
 }
 
@@ -132,13 +207,46 @@ pub struct PromptAffixes {
 }
 
 impl PromptAffixes {
+    fn trailing_eos(&self, ids: &[u32]) -> Option<u32> {
+        let last = self
+            .suffix
+            .last()
+            .or_else(|| ids.last())
+            .or_else(|| self.prefix.last());
+        self.eos.filter(|&eos| last != Some(&eos))
+    }
+
     /// Apply these affixes to raw token `ids` as the engine tokenizes the same text.
     pub fn apply(&self, ids: &[u32]) -> Vec<u32> {
-        let mut ids = [self.prefix.as_slice(), ids, &self.suffix].concat();
-        if let Some(eos) = self.eos.filter(|&eos| ids.last() != Some(&eos)) {
-            ids.push(eos);
+        let eos = self.trailing_eos(ids);
+        let mut out = Vec::with_capacity(
+            self.prefix.len() + ids.len() + self.suffix.len() + usize::from(eos.is_some()),
+        );
+        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(ids);
+        out.extend_from_slice(&self.suffix);
+        if let Some(eos) = eos {
+            out.push(eos);
         }
-        ids
+        out
+    }
+
+    /// Apply these affixes to an owned token vector, avoiding allocation when no
+    /// prefix needs to be prepended.
+    pub fn apply_owned(&self, mut ids: Vec<u32>) -> Vec<u32> {
+        if self.prefix.is_empty() {
+            let eos = self.trailing_eos(&ids);
+            let extra = self.suffix.len() + usize::from(eos.is_some());
+            if extra > 0 {
+                ids.reserve_exact(extra);
+                ids.extend_from_slice(&self.suffix);
+                if let Some(eos) = eos {
+                    ids.push(eos);
+                }
+            }
+            return ids;
+        }
+        self.apply(&ids)
     }
 }
 
@@ -154,6 +262,12 @@ pub fn prompt_affixes(
     tokenizer_config: &serde_json::Value,
     load_model_config: impl FnOnce() -> Result<Option<serde_json::Value>, String>,
 ) -> Result<PromptAffixes, String> {
+    #[derive(serde::Deserialize)]
+    struct NormalizerOnly {
+        #[serde(default)]
+        normalizer: serde_json::Value,
+    }
+
     let path = tokenizer_path.to_str().ok_or_else(|| {
         format!(
             "tokenizer path is not valid UTF-8: {}",
@@ -165,65 +279,73 @@ pub fn prompt_affixes(
     }
     let raw = std::fs::read_to_string(tokenizer_path)
         .map_err(|e| format!("read {}: {e}", tokenizer_path.display()))?;
-    let file: serde_json::Value = serde_json::from_str(&raw)
+    let file: NormalizerOnly = serde_json::from_str(&raw)
         .map_err(|e| format!("parse {}: {e}", tokenizer_path.display()))?;
     let class = tokenizer_config["tokenizer_class"]
         .as_str()
         .unwrap_or_default();
-    if !engine_keeps_normalizer(class, &file["normalizer"]) {
+    if !engine_keeps_normalizer(class, &file.normalizer) {
         return Err(format!("transformers replaces the {class} normalizer"));
     }
-    let plain = dynamo_tokenizers::create_tokenizer_from_file(path)
-        .map_err(|e| format!("load tokenizer ({path}): {e}"))?;
-    let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>, String> {
-        t.encode(text)
-            .map(dynamo_tokenizers::Encoding::into_token_ids)
-            .map_err(|e| e.to_string())
-    };
-    let special = |key: &str| -> Result<Option<u32>, String> {
-        let Some(token) = tokenizer_config[key]
-            .as_str()
-            .or(tokenizer_config[key]["content"].as_str())
-        else {
-            return Ok(None);
-        };
-        match ids(plain.as_ref(), token)?.as_slice() {
-            [id] => Ok(Some(*id)),
-            _ => Err(format!("{key} {token:?} is not a single token")),
-        }
-    };
+    let plain = JsonTokenizer::from_file(tokenizer_path, path)?;
     // SGLang's `is_embedding_gemma`, whose `_tokenize_texts` ends each prompt with EOS.
     let model_config = load_model_config()?;
     let embedding_gemma = model_config.is_some_and(|model| {
         model["model_type"] == "gemma3_text" && model["use_bidirectional_attention"] == true
     });
     let eos = if embedding_gemma {
-        Some(special("eos_token")?.ok_or("EmbeddingGemma declares no eos_token")?)
+        let token = config_token_str(tokenizer_config, "eos_token")
+            .ok_or("EmbeddingGemma declares no eos_token")?;
+        let id = resolve_token_id(plain.as_trait(), token)?
+            .ok_or_else(|| format!("eos_token {token:?} is not a single token"))?;
+        Some(id)
     } else {
         None
     };
-    if bos_flag_default(class).is_some()
-        && tokenizer_config["add_bos_token"].as_bool().unwrap_or(true)
-    {
-        let bos = special("bos_token")?.ok_or("add_bos_token is set without a bos_token")?;
-        return Ok(PromptAffixes {
-            prefix: vec![bos],
-            suffix: Vec::new(),
-            eos,
-        });
+
+    let add_bos = tokenizer_config["add_bos_token"].as_bool().unwrap_or(true);
+    let bos_str = (bos_flag_default(class).is_some() && add_bos)
+        .then(|| configured_bos_str(tokenizer_config))
+        .flatten();
+    let bos_id = bos_str
+        .map(|token| resolve_token_id(plain.as_trait(), token))
+        .transpose()?
+        .flatten()
+        .and_then(|id| i32::try_from(id).ok());
+    match special_token_policy(tokenizer_config, bos_id) {
+        SpecialTokenPolicy::OverrideBos(bos) => {
+            return Ok(PromptAffixes {
+                prefix: bos.map(|id| id as u32).into_iter().collect(),
+                suffix: Vec::new(),
+                eos,
+            });
+        }
+        SpecialTokenPolicy::PostProcessor => {
+            if bos_flag_default(class).is_some() && add_bos {
+                return Err(match bos_str {
+                    Some(token) => format!("bos_token {token:?} is not a single token"),
+                    None => "add_bos_token is set without a bos_token".into(),
+                });
+            }
+        }
     }
-    let with_specials = dynamo_tokenizers::create_tokenizer_from_file_with_options(
-        path,
-        TokenizerOptions {
-            add_special_tokens: true,
-        },
-    )
-    .map_err(|e| format!("load tokenizer ({path}): {e}"))?;
-    let full = ids(with_specials.as_ref(), "a")?;
-    let bare = ids(plain.as_ref(), "a")?;
+
+    let bare = plain
+        .as_trait()
+        .encode("a")
+        .map(dynamo_tokenizers::Encoding::into_token_ids)
+        .map_err(|e| e.to_string())?;
     if bare.is_empty() {
         return Err("the tokenizer drops the probe text".into());
     }
+    let with_specials = plain.with_options(TokenizerOptions {
+        add_special_tokens: true,
+    });
+    let full = with_specials
+        .as_trait()
+        .encode("a")
+        .map(dynamo_tokenizers::Encoding::into_token_ids)
+        .map_err(|e| e.to_string())?;
     let start = full
         .windows(bare.len())
         .position(|window| window == bare)
@@ -277,6 +399,7 @@ mod tests {
         let llama = json!({"tokenizer_class": "LlamaTokenizerFast", "bos_token": "<|endoftext|>"});
         let mut no_bos = llama.clone();
         no_bos["add_bos_token"] = false.into();
+        let null_bos = json!({"tokenizer_class": "LlamaTokenizerFast", "bos_token": null});
         let embedding_gemma =
             json!({"model_type": "gemma3_text", "use_bidirectional_attention": true});
         let eos = json!({"eos_token": {"content": "<|endoftext|>"}});
@@ -290,9 +413,11 @@ mod tests {
             (template.clone(), json!({}), json!({}), vec![256], None),
             // SGLang restores `add_bos_token=True` when omitted, overriding null post-processor.
             (Value::Null, llama, json!({}), vec![256], None),
+            // Explicit `bos_token: null` on a v4 BOS-flag class strips the post-processor.
+            (template.clone(), null_bos, json!({}), vec![], None),
             // LlamaTokenizerFast with explicit `add_bos_token=false` leaves `tokenizer.json`'s
             // post-processor unchanged in transformers v5.
-            (template, no_bos.clone(), json!({}), vec![256], None),
+            (template.clone(), no_bos.clone(), json!({}), vec![256], None),
             (Value::Null, no_bos, json!({}), vec![], None),
             (Value::Null, eos, embedding_gemma, vec![], Some(256)),
         ] {
@@ -306,9 +431,37 @@ mod tests {
                 }
             );
         }
-        let unknown_bos = json!({"tokenizer_class": "LlamaTokenizerFast"});
+        // Omitted `bos_token` resolves the HF class default ("<s>") when present, and
+        // fails closed when absent from the vocabulary.
+        let mut with_default_bos = byte_level_tokenizer_json();
+        with_default_bos["normalizer"] = Value::Null;
+        with_default_bos["post_processor"] = Value::Null;
+        with_default_bos["model"]["vocab"]["<s>"] = json!(257);
+        with_default_bos["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 257, "special": true, "content": "<s>",
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}));
+        let dir = TestDir::new("affixes-default-bos");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, with_default_bos.to_string()).unwrap();
+        let omitted_bos = json!({"tokenizer_class": "LlamaTokenizerFast"});
+        assert_eq!(
+            prompt_affixes(&path, &omitted_bos, || Ok(Some(json!({})))).unwrap(),
+            PromptAffixes {
+                prefix: vec![257],
+                suffix: vec![],
+                eos: None,
+            }
+        );
         assert!(
-            affixes(Value::Null, Value::Null, unknown_bos, json!({}))
+            affixes(Value::Null, Value::Null, omitted_bos, json!({}))
+                .unwrap_err()
+                .contains("bos_token \"<s>\" is not a single token")
+        );
+        let empty_bos = json!({"tokenizer_class": "LlamaTokenizerFast", "bos_token": ""});
+        assert!(
+            affixes(Value::Null, Value::Null, empty_bos, json!({}))
                 .unwrap_err()
                 .contains("add_bos_token is set without a bos_token")
         );
@@ -328,6 +481,11 @@ mod tests {
                 "GemmaTokenizer",
                 json!({"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}),
                 true,
+            ),
+            (
+                "GemmaTokenizer",
+                json!({"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}", "extra": 1}),
+                false,
             ),
             ("CodeLlamaTokenizerFast", Value::Null, false),
         ] {
@@ -357,5 +515,19 @@ mod tests {
             (affixes.apply(&[7]), affixes.apply(&[7, 1])),
             (vec![7, 1], vec![7, 1])
         );
+        // `apply_owned` preserves the existing buffer when nothing needs to be inserted.
+        let already_terminated = vec![7, 1];
+        let ptr = already_terminated.as_ptr();
+        let out = affixes.apply_owned(already_terminated);
+        assert_eq!(out, vec![7, 1]);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(affixes.apply_owned(vec![7]), vec![7, 1]);
+        let with_prefix = PromptAffixes {
+            prefix: vec![2],
+            suffix: vec![3],
+            eos: Some(1),
+        };
+        assert_eq!(with_prefix.apply(&[7]), vec![2, 7, 3, 1]);
+        assert_eq!(with_prefix.apply_owned(vec![7]), vec![2, 7, 3, 1]);
     }
 }

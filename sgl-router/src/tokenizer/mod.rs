@@ -366,7 +366,7 @@ impl TokenizerRegistry {
             adapter::encode(&tokenizer, text)
         }
         .ok()?;
-        (!ids.is_empty()).then(|| affixes.apply(&ids))
+        (!ids.is_empty()).then(|| affixes.apply_owned(ids))
     }
 
     /// Whether this model has a chat formatter (and thus the chat-aware

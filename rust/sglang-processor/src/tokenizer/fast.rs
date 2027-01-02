@@ -92,7 +92,7 @@ pub(crate) fn bpe_covers_input(spec: &serde_json::Value) -> bool {
 pub(super) struct LoadedHfAndFast {
     pub(super) plain_hf: HuggingFaceTokenizer,
     pub(super) with_specials: Option<HuggingFaceTokenizer>,
-    pub(super) fast: Option<Box<fastokens::Tokenizer>>,
+    pub(super) fast: Option<fastokens::Tokenizer>,
     pub(super) added_ids: HashSet<u32>,
 }
 
@@ -100,7 +100,8 @@ pub(super) struct LoadedHfAndFast {
 /// encoder built from the same merged special-token spec and synced added IDs.
 pub(super) fn load_hf_and_fastokens(
     file: &Path,
-    need_with_specials: bool,
+    need_with_specials: Option<impl FnOnce(&HuggingFaceTokenizer) -> bool>,
+    need_added_ids: bool,
 ) -> Result<LoadedHfAndFast, String> {
     let data = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let mut spec: serde_json::Value =
@@ -109,14 +110,36 @@ pub(super) fn load_hf_and_fastokens(
         dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut spec, model_dir);
     }
 
+    let try_fast = bpe_covers_input(&spec);
+    if !try_fast {
+        tracing::warn!(
+            path = %file.display(),
+            "fastokens needs an UNK token or full byte coverage for BPE; using Hugging Face"
+        );
+        if need_with_specials.is_none() {
+            let plain_hf = HuggingFaceTokenizer::from_json(spec)
+                .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?;
+            return Ok(LoadedHfAndFast {
+                plain_hf,
+                with_specials: None,
+                fast: None,
+                added_ids: HashSet::new(),
+            });
+        }
+    }
+
     // Build the HF decoder/fallback and fastokens encoder from the same merged
     // JSON spec so both backends share the exact added tokens and matching flags.
     let plain_hf = HuggingFaceTokenizer::from_json(spec.clone())
         .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?;
-    let with_specials =
-        if need_with_specials && plain_hf.num_special_tokens_added().unwrap_or(0) != 0 {
+    let build_with_specials = need_with_specials.is_some_and(|check| {
+        plain_hf.num_special_tokens_added().unwrap_or(0) != 0 && check(&plain_hf)
+    });
+
+    if !try_fast {
+        let with_specials = if build_with_specials {
             Some(
-                HuggingFaceTokenizer::from_json(spec.clone())
+                HuggingFaceTokenizer::from_json(spec)
                     .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?
                     .with_options(TokenizerOptions {
                         add_special_tokens: true,
@@ -125,6 +148,25 @@ pub(super) fn load_hf_and_fastokens(
         } else {
             None
         };
+        return Ok(LoadedHfAndFast {
+            plain_hf,
+            with_specials,
+            fast: None,
+            added_ids: HashSet::new(),
+        });
+    }
+
+    let with_specials = if build_with_specials {
+        Some(
+            HuggingFaceTokenizer::from_json(spec.clone())
+                .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?
+                .with_options(TokenizerOptions {
+                    add_special_tokens: true,
+                }),
+        )
+    } else {
+        None
+    };
 
     // Sync each added token's ID with the effective ID assigned by HF 1.x
     // (HF ignores declared IDs for out-of-vocab added tokens and assigns
@@ -134,38 +176,35 @@ pub(super) fn load_hf_and_fastokens(
         .get_mut("added_tokens")
         .and_then(serde_json::Value::as_array_mut)
     {
+        if need_added_ids {
+            added_ids.reserve(added.len());
+        }
         for entry in added.iter_mut() {
             if let Some(content) = entry.get("content").and_then(serde_json::Value::as_str)
                 && let Ok(Some(id)) = plain_hf.token_to_id(content)
             {
                 entry["id"] = serde_json::Value::from(id);
-                added_ids.insert(id);
+                if need_added_ids {
+                    added_ids.insert(id);
+                }
             }
         }
     }
 
-    let fast = if !bpe_covers_input(&spec) {
-        tracing::warn!(
-            path = %file.display(),
-            "fastokens needs an UNK token or full byte coverage for BPE; using Hugging Face"
-        );
-        None
-    } else {
-        match fastokens::Tokenizer::from_json(spec) {
-            Ok(mut fast) => {
-                fast.set_truncation(None);
-                fast.set_padding(None);
-                tracing::info!(path = %file.display(), "loaded fastokens encoder");
-                Some(Box::new(fast))
-            }
-            Err(error) => {
-                tracing::warn!(
-                    path = %file.display(),
-                    %error,
-                    "fastokens could not load tokenizer; using Hugging Face"
-                );
-                None
-            }
+    let fast = match fastokens::Tokenizer::from_json(spec) {
+        Ok(mut fast) => {
+            fast.set_truncation(None);
+            fast.set_padding(None);
+            tracing::info!(path = %file.display(), "loaded fastokens encoder");
+            Some(fast)
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %file.display(),
+                %error,
+                "fastokens could not load tokenizer; using Hugging Face"
+            );
+            None
         }
     };
     Ok(LoadedHfAndFast {
@@ -179,7 +218,7 @@ pub(super) fn load_hf_and_fastokens(
 /// Fastokens encoder paired with the Hugging Face tokenizer built from the same
 /// merged JSON spec, providing HF fallback, decoding, and control-token guards.
 struct GuardedFastTokenizer {
-    fast: Box<fastokens::Tokenizer>,
+    fast: fastokens::Tokenizer,
     hf: HuggingFaceTokenizer,
     added_ids: HashSet<u32>,
 }
@@ -208,7 +247,11 @@ impl traits::Encoder for GuardedFastTokenizer {
             else {
                 return self.hf.encode_segments(segments);
             };
-            ids.extend(segment_ids);
+            if ids.is_empty() {
+                ids = segment_ids;
+            } else {
+                ids.extend(segment_ids);
+            }
             if !segment.allow_special
                 && let Some(id) = ids[start..]
                     .iter()
@@ -282,11 +325,8 @@ struct GuardedFastTiktoken {
     reference: Arc<dyn traits::Tokenizer>,
 }
 
-/// UTF-8 of U+017F.
-const LONG_S: [u8; 2] = [0xC5, 0xBF];
-
 fn has_long_s(text: &str) -> bool {
-    text.as_bytes().windows(2).any(|w| w == LONG_S)
+    text.contains('\u{017F}')
 }
 
 impl traits::Encoder for GuardedFastTiktoken {
@@ -383,7 +423,7 @@ pub fn load_encoder(
                 .map_err(|e| format!("tokenizer load failed ({path}): {e}"))?;
             return Ok((hf, EncodeBackend::FastFallbackHf));
         }
-        let loaded = load_hf_and_fastokens(file_path, false)?;
+        let loaded = load_hf_and_fastokens(file_path, None::<fn(&_) -> bool>, true)?;
         return match loaded.fast {
             Some(fast) => Ok((
                 Arc::new(GuardedFastTokenizer {
