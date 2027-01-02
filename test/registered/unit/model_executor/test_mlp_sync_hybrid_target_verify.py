@@ -104,6 +104,94 @@ class TestMlpSyncHybridTargetVerify(CustomTestCase):
         self.assertEqual(batch._original_forward_mode, ForwardMode.IDLE)
         self.assertEqual(batch.batch_size, 8 // NUM_TOKENS_PER_REQ)
 
+    def test_eager_draft_metadata_batch_matches_dp_padded_shape(self):
+        """Eager multi-step draft pre-plans attention metadata on the DP-padded
+        batch shape without mutating the original draft ForwardBatch."""
+        from sglang.srt.speculative.eagle_info import EagleDraftInput
+        from sglang.srt.speculative.eagle_worker_v2 import (
+            _build_eager_draft_metadata_batch,
+        )
+
+        no_prefill_graph = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=[]))
+            )
+        )
+        draft_runner = MagicMock(is_draft_worker=True)
+        draft_runner.attn_backend.get_cuda_graph_seq_len_fill_value.return_value = 1
+
+        for forward_mode, raw_bs, topk, global_tokens, attn_tp_size, expected_bs in (
+            (ForwardMode.IDLE, 0, 1, [0, 1], 2, 2),
+            (ForwardMode.DECODE, 1, 1, [1, 0], 2, 2),
+            (ForwardMode.IDLE, 0, 2, [0, 2], 2, 1),
+            (ForwardMode.DECODE, 1, 2, [2, 4], 2, 2),
+        ):
+            with self.subTest(
+                mode=forward_mode.name,
+                raw_bs=raw_bs,
+                topk=topk,
+                global_tokens=global_tokens,
+            ):
+                steps = 3
+                spec_info = EagleDraftInput(
+                    topk_p=torch.zeros((raw_bs, topk)),
+                    topk_index=torch.zeros((raw_bs, topk), dtype=torch.int64),
+                    hidden_states=torch.zeros((raw_bs * topk, 4)),
+                    num_tokens_per_req=topk,
+                )
+                fb = ForwardBatch(
+                    forward_mode=forward_mode,
+                    batch_size=raw_bs,
+                    input_ids=torch.zeros(raw_bs * topk, dtype=torch.int64),
+                    req_pool_indices=torch.arange(raw_bs, dtype=torch.int64),
+                    seq_lens=torch.full((raw_bs,), 9, dtype=torch.int64),
+                    out_cache_loc=torch.arange(
+                        raw_bs * topk * steps, dtype=torch.int64
+                    ),
+                    seq_lens_sum=9 * raw_bs,
+                    seq_lens_cpu=torch.full((raw_bs,), 9, dtype=torch.int64),
+                    positions=torch.arange(raw_bs * topk, dtype=torch.int64),
+                    spec_info=spec_info,
+                    is_extend_in_batch=False,
+                    global_num_tokens_cpu=list(global_tokens),
+                    global_num_tokens_for_logprob_cpu=list(global_tokens),
+                )
+                with (
+                    patch.multiple(
+                        fbi,
+                        get_parallel=lambda: SimpleNamespace(attn_tp_size=attn_tp_size),
+                        get_exec=lambda: no_prefill_graph,
+                        _elastic_should_preserve_local_token_counts=lambda **kw: False,
+                        dp_slot_in=lambda per_rank: 0,
+                    ),
+                    patch.object(
+                        fbi.DpPaddingMode,
+                        "get_dp_padding_mode",
+                        return_value=fbi.DpPaddingMode.MAX_LEN,
+                    ),
+                ):
+                    meta_batch = _build_eager_draft_metadata_batch(
+                        fb,
+                        draft_runner=draft_runner,
+                        topk=topk,
+                        speculative_num_steps=steps,
+                    )
+                self.assertIsNotNone(meta_batch)
+                self.assertEqual(meta_batch.forward_mode, ForwardMode.DECODE)
+                self.assertEqual(meta_batch.batch_size, expected_bs)
+                self.assertEqual(meta_batch.req_pool_indices.shape, (expected_bs,))
+                self.assertEqual(meta_batch.seq_lens.shape, (expected_bs,))
+                self.assertEqual(
+                    meta_batch.out_cache_loc.shape, (expected_bs * topk * steps,)
+                )
+                self.assertEqual(
+                    meta_batch.seq_lens_sum, 9 * raw_bs + (expected_bs - raw_bs)
+                )
+                self.assertTrue(bool((meta_batch.seq_lens[raw_bs:] == 1).all()))
+                # Original ForwardBatch remains untouched for ModelRunner padding.
+                self.assertEqual(fb.forward_mode, forward_mode)
+                self.assertEqual(fb.batch_size, raw_bs)
+
 
 if __name__ == "__main__":
     unittest.main()

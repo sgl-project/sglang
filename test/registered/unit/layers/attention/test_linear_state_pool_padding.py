@@ -4,7 +4,10 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    MambaAttnBackendBase,
+    _pad_retrieve_tree_links,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     FlashInferGDNKernel,
 )
@@ -223,6 +226,36 @@ class TestLinearStatePoolPadding(CustomTestCase):
         )
         torch.testing.assert_close(ssm_states[4], fake_h[0, 1].float())
         torch.testing.assert_close(ssm_states[5], fake_h[0, 4].float())
+
+    def test_pad_retrieve_tree_links_fills_padded_rows_with_sentinel(self):
+        """Eager tree-verify metadata pads short/idle link tables with -1 for padded DP rows."""
+        idle_next = torch.full((0, 4), -1, dtype=torch.int64)
+        idle_sib = torch.full((0, 4), -1, dtype=torch.int64)
+        next_t, sib_t, parent_t = _pad_retrieve_tree_links(idle_next, idle_sib, bs=2)
+        self.assertEqual(next_t.shape, (2, 4))
+        self.assertEqual(sib_t.shape, (2, 4))
+        self.assertEqual(parent_t.shape, (2, 4))
+        self.assertTrue(bool((next_t == -1).all()))
+        self.assertTrue(bool((sib_t == -1).all()))
+
+        active_next = torch.tensor([[1, 3, -1, -1]], dtype=torch.int64)
+        active_sib = torch.tensor([[-1, 2, -1, -1]], dtype=torch.int64)
+        next_t, sib_t, parent_t = _pad_retrieve_tree_links(
+            active_next, active_sib, bs=3
+        )
+        self.assertEqual(parent_t.shape, (3, 4))
+        self.assertTrue(torch.equal(next_t[:1], active_next))
+        self.assertTrue(torch.equal(sib_t[:1], active_sib))
+        self.assertTrue(bool((next_t[1:] == -1).all()))
+        self.assertTrue(bool((sib_t[1:] == -1).all()))
+
+        # Unpadded batch reuses input tensors without extra copies.
+        same_next, same_sib, same_parent = _pad_retrieve_tree_links(
+            active_next, active_sib, bs=1
+        )
+        self.assertIs(same_next, active_next)
+        self.assertIs(same_sib, active_sib)
+        self.assertEqual(same_parent.shape, (1, 4))
 
 
 if __name__ == "__main__":
