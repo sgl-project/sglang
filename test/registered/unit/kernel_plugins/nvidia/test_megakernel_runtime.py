@@ -771,12 +771,15 @@ class TestDSparkWorkerRuntime(CustomTestCase):
 
         rounds = []
 
-        def decode_round(batch, *, on_publish):
+        def decode_round(batch, *, on_publish, spec_info=None):
             rounds.append((batch, on_publish))
             return batch.served
 
         worker = self._worker(SimpleNamespace(decode_round=decode_round))
-        worker._forward_decode = lambda batch, on_publish: ("stock", on_publish)
+        worker._forward_decode = lambda batch, on_publish, spec_info=None: (
+            "stock",
+            on_publish,
+        )
         worker._forward_prefill = lambda batch, on_publish, proxy: "prefill"
         worker._verify_planner = SimpleNamespace(note_non_decode_step=lambda: None)
         worker._observers = SimpleNamespace(note_prefill_step=lambda: None)

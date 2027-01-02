@@ -72,7 +72,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         sampling_info,
         *,
         next_token_logits: torch.Tensor,
-        draft_input,
+        prep,
         draft_token_num: int,
         bs: int,
         greedy_mask: torch.Tensor | None = None,
@@ -88,8 +88,8 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,
                 bs=bs,
-                max_top_k=draft_input.max_top_k,
-                uniform_top_k_value=draft_input.uniform_top_k_value,
+                max_top_k=prep.max_top_k,
+                uniform_top_k_value=prep.uniform_top_k_value,
             )
         return cls(
             target_probs=target_probs,

@@ -24,7 +24,6 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
     SpsCostTable,
@@ -53,6 +52,7 @@ from sglang.srt.utils.invariants import (
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.spec_info import SpecDecodePrep
 
 logger = logging.getLogger(__name__)
 
@@ -265,10 +265,10 @@ class DSparkVerifyPlanner:
     def prepare_verify_budget(
         self, batch: ScheduleBatch, future_map: FutureMap
     ) -> None:
-        draft_input = batch.spec_info
+        prep = batch.spec_decode_prep
         if self._budget_planner is None:
             return
-        if draft_input is None:
+        if prep is None:
             local_tier_num_tokens = 0 if batch.batch_size() == 0 else -1
             self._maybe_gather_dp_verify_tier(
                 batch=batch, local_tier_num_tokens=local_tier_num_tokens
@@ -280,18 +280,18 @@ class DSparkVerifyPlanner:
             return
         if not self.plans_verify_budget(num_reqs=batch.batch_size()):
             self._budget_planner.note_non_decode_step()
-            draft_input.verify_token_budget = None
+            prep.verify_token_budget = None
             batch.spec_verify_tier_num_tokens = (
                 batch.batch_size() * self.verify_num_draft_tokens
             )
             return
         resolved = future_map.resolve_confidence_cpu(batch)
-        draft_input.verify_token_budget = self._budget_from_resolved(
+        prep.verify_token_budget = self._budget_from_resolved(
             resolved=resolved, req_pool_indices_cpu=batch.req_pool_indices_cpu
         )
         batch.spec_verify_tier_num_tokens = local_verify_tier_num_tokens(
             bs=batch.batch_size(),
-            verify_token_budget=draft_input.verify_token_budget,
+            verify_token_budget=prep.verify_token_budget,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             min_verify_len=self._schedule_cfg.min_verify_len,
         )
@@ -393,29 +393,29 @@ class DSparkVerifyPlanner:
     def resolve_verify_token_budget(
         self,
         *,
-        draft_input: DFlashDraftInputV2,
+        prep: SpecDecodePrep,
         confidence: Optional[torch.Tensor],
         prefix_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
     ) -> Optional[int]:
         """Per-step verify-token budget: under overlap it was precomputed into
-        the draft input by prepare_verify_budget; otherwise compute it now."""
+        the decode prep by prepare_verify_budget; otherwise compute it now."""
         if not self.schedules_verify_budget or confidence is None:
             return None
         if get_schedule().launches_before_result:
-            return draft_input.verify_token_budget
+            return prep.verify_token_budget
         if not self.plans_verify_budget(num_reqs=int(req_pool_indices.shape[0])):
-            draft_input.verify_token_budget = None
+            prep.verify_token_budget = None
             return None
 
         # No collective: the budget derives only from the broadcast draft tokens
         # (via confidence), replicated req_generation, and the static sps table.
-        draft_input.verify_token_budget = self.compute_budget_sync(
+        prep.verify_token_budget = self.compute_budget_sync(
             confidence=confidence,
             prefix_lens=prefix_lens,
             req_pool_indices=req_pool_indices,
         )
-        return draft_input.verify_token_budget
+        return prep.verify_token_budget
 
     def confidence_budget_prepare(self):
         if not self.schedules_verify_budget:

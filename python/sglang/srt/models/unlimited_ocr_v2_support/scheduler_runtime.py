@@ -27,11 +27,12 @@ if TYPE_CHECKING:
     import torch
 
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-    from sglang.srt.managers.overlap_utils import FutureMap
+    from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.speculative.spec_info import SpecInput
 
 logger = logging.getLogger(__name__)
 
@@ -157,14 +158,14 @@ class UocrSchedulerRuntime:
 
     def resolve_forward_inputs(
         self, batch: ScheduleBatch, future_map: Optional[FutureMap]
-    ) -> None:
+    ) -> Optional[SpecInput | RelayPayload]:
         """Apply forced decode inputs before the forward gathers relayed tokens."""
         output_tokens_buf = (
             future_map.output_tokens_buf if future_map is not None else None
         )
         self._reuse.apply_input_overrides(output_tokens_buf=output_tokens_buf)
         self._reuse.note_prompt_lens(batch)
-        resolve_forward_inputs(batch, future_map)
+        return resolve_forward_inputs(batch, future_map)
 
     def after_forward(
         self, batch: ScheduleBatch, *, chunked_req: Optional[Req]

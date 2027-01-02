@@ -605,8 +605,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         if first_extend_runner is not None:
             first_extend_runner.capture_usage = capture.usage
 
-    def draft(self, batch: ScheduleBatch):
-        draft_input: EagleDraftInput = batch.spec_info
+    def draft(self, batch: ScheduleBatch, draft_input: EagleDraftInput):
         forward_batch, _, iteration_ids = prepare_for_draft(
             draft_input,
             self.req_to_token_pool,
@@ -810,7 +809,6 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
         )
-        batch.spec_info = extend_input
 
         # Chain-style MTP needs FULL to get all-token hidden states;
         # non-chain only needs LAST (the target model's hidden states).
@@ -825,6 +823,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         forward_batch = ForwardBatch.init_new(
             batch,
             self.draft_runner_list[0],
+            spec_info=extend_input,
             capture_hidden_mode=draft_capture_hidden_mode,
             return_hidden_states_before_norm=True,
             iteration_ids=iteration_ids,
@@ -1293,6 +1292,8 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         on_publish=None,
         pp_proxy_tensors=None,
+        *,
+        spec_info=None,
     ):
         self._wait_for_fused_hicache_load(batch)
         self.last_draft_extend_staged = False
@@ -1327,7 +1328,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 )
             return batch_output
         else:
-            if batch.spec_info is None:
+            if spec_info is None:
                 capture_mode = (
                     CaptureHiddenMode.NULL
                     if self.speculative_algorithm.is_standalone()
@@ -1336,7 +1337,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
                     self.draft_runner
                 )
-                batch.spec_info = EagleDraftInput.create_idle_input(
+                spec_info = EagleDraftInput.create_idle_input(
                     device=self.device,
                     hidden_size=hidden_size,
                     dtype=hidden_dtype,
@@ -1344,11 +1345,10 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                     capture_hidden_mode=capture_mode,
                 )
             with draft_model_scope():
-                verify_input: EagleVerifyInput = self.draft(batch)
+                verify_input: EagleVerifyInput = self.draft(batch, spec_info)
                 assert verify_input.is_verify_input()
-                batch.spec_info = verify_input
                 staged = self._draft_extend_plan_for_decode(batch)
-            batch_output = self.verify(batch)
+            batch_output = self.verify(batch, verify_input)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1361,10 +1361,11 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 )
             return batch_output
 
-    def verify(self, batch: ScheduleBatch):
+    def verify(self, batch: ScheduleBatch, verify_input: EagleVerifyInput):
         return run_eagle_worker_verify(
             self,
             batch,
+            verify_input,
             finalize_tree_path=False,
             use_compact_verify=False,
         )

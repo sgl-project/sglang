@@ -189,7 +189,7 @@ def test_simulated_accept_draws_the_stop_row_from_the_draft_logits():
             target_logits=tgt,
             draft_block=block,
             sampling_info=info,
-            draft_input=None,
+            prep=None,
             layout=None,
             prefix_lens=torch.zeros(rows, dtype=torch.int64, device="cuda"),
             draft_tokens=cand[:, 1:],

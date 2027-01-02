@@ -67,7 +67,6 @@ def _prebuilt_batch(pool_indices):
         req_pool_indices=indices,
         req_pool_indices_cpu=indices.clone(),
         seq_lens=torch.full((len(pool_indices),), 10, dtype=torch.int64),
-        spec_info=None,
         input_ids=None,
         prefill_input_ids_cpu=None,
     )
@@ -106,12 +105,12 @@ class TestPdNgramDraftInput(CustomTestCase):
                 batch = _prebuilt_batch([3, 5])
 
                 self.prebuild(batch, future_map)
-                resolve_forward_inputs(batch, future_map)
+                spec_info = resolve_forward_inputs(batch, future_map)
 
-                self.assertIsInstance(batch.spec_info, NgramVerifyInput)
-                self.assertEqual(batch.spec_info.accept_lens.tolist(), [0, 0])
+                self.assertIsInstance(spec_info, NgramVerifyInput)
+                self.assertEqual(spec_info.accept_lens.tolist(), [0, 0])
                 self.assertEqual(
-                    batch.spec_info.accept_tokens.tolist(), [0] * (2 * DRAFT_TOKEN_NUM)
+                    spec_info.accept_tokens.tolist(), [0] * (2 * DRAFT_TOKEN_NUM)
                 )
 
     def test_prebuilt_input_merges_into_a_running_batch(self):
@@ -139,14 +138,12 @@ class TestPdNgramDraftInput(CustomTestCase):
 
                 merged = _prebuilt_batch([1, 3, 5])
                 merged.seq_lens = torch.tensor([20, 10, 10], dtype=torch.int64)
-                resolve_forward_inputs(merged, future_map)
+                spec_info = resolve_forward_inputs(merged, future_map)
 
-                self.assertIsInstance(merged.spec_info, NgramVerifyInput)
-                self.assertEqual(merged.spec_info.accept_lens.tolist(), [1, 0, 0])
-                self.assertEqual(
-                    merged.spec_info.accept_tokens.numel(), 3 * DRAFT_TOKEN_NUM
-                )
-                self.assertEqual(merged.spec_info.new_seq_lens.tolist(), [20, 10, 10])
+                self.assertIsInstance(spec_info, NgramVerifyInput)
+                self.assertEqual(spec_info.accept_lens.tolist(), [1, 0, 0])
+                self.assertEqual(spec_info.accept_tokens.numel(), 3 * DRAFT_TOKEN_NUM)
+                self.assertEqual(spec_info.new_seq_lens.tolist(), [20, 10, 10])
 
 
 class TestPdNgramPromptSeeding(CustomTestCase):

@@ -781,7 +781,7 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         candidates=torch.tensor([[9, 1]]),
         next_token_logits=torch.tensor([[[0.0, 1.0], [1.0, 0.0]]]),
         sampling_info=SimpleNamespace(facts=SamplingFacts()),
-        draft_input=object(),
+        prep=object(),
         prefix_lens=torch.tensor([3]),
         bs=1,
     )
@@ -838,7 +838,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
         candidates=candidates,
         next_token_logits=None,
         sampling_info=SimpleNamespace(facts=SamplingFacts()),
-        draft_input=SimpleNamespace(max_top_k=4, uniform_top_k_value=None),
+        prep=SimpleNamespace(max_top_k=4, uniform_top_k_value=None),
         prefix_lens=torch.tensor([100, 200, 300]),
         bs=3,
     )
@@ -923,7 +923,7 @@ def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
         candidates=candidates,
         next_token_logits=None,
         sampling_info=None,
-        draft_input=object(),
+        prep=object(),
         prefix_lens=torch.tensor([3]),
         bs=1,
         cutoff_verify_lens=torch.tensor([2]) if with_cutoff else None,

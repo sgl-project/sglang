@@ -325,7 +325,6 @@ def prepare_for_draft_extend(
     # When seq_lens_cpu is absent, stay on GPU-only path -- no .tolist()/.cpu().
     gpu_only = batch.seq_lens_cpu is None
 
-    batch.spec_info = draft_extend_input
     # Do NOT cast predict dtype here. The caller (e.g., _draft_extend_for_decode)
     # may run this under a plan stream; casting inside the plan stream creates a
     # cross-stream dependency that can lead to data races and break MTP acceptance.
@@ -392,6 +391,7 @@ def prepare_for_draft_extend(
     forward_batch = ForwardBatch.init_new(
         batch,
         draft_model_runner,
+        spec_info=draft_extend_input,
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=return_hidden_states_before_norm,
         extend_position_info=extend_position_info,
@@ -541,6 +541,7 @@ def prepare_for_draft(
     forward_batch = ForwardBatch.init_new(
         batch,
         draft_model_runner,
+        spec_info=draft_input,
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=False,
         spec_mrope_positions=prepared_mrope_positions,
@@ -674,6 +675,7 @@ def build_eagle_verify_input(
 
 def build_trivial_verify_input(
     batch: ScheduleBatch,
+    draft_input: EagleDraftInput,
     *,
     attn_backend: Any,
     topk: int,
@@ -692,7 +694,6 @@ def build_trivial_verify_input(
             topk=topk, spec_steps=0, num_verify_tokens=1, device=device
         )
 
-    draft_input: EagleDraftInput = batch.spec_info
     bs = batch.seq_lens.shape[0]
 
     retrieve_index = torch.arange(bs, dtype=torch.long, device=device).unsqueeze(1)
@@ -841,6 +842,7 @@ def accept_draft_tree(
 def run_eagle_verify(
     batch: ScheduleBatch,
     *,
+    verify_input: EagleVerifyInput,
     speculative_runtime_hooks: Any,
     target_worker: TpModelWorker,
     req_to_token_pool: ReqToTokenPool,
@@ -868,7 +870,6 @@ def run_eagle_verify(
       this compaction.
     """
     fwd_stream = torch.get_device_module(device).current_stream()
-    verify_input: EagleVerifyInput = batch.spec_info
     record_stream_for_v2_verify(batch, verify_input, fwd_stream)
 
     bs = len(batch.seq_lens)
@@ -908,8 +909,7 @@ def run_eagle_verify(
         if (
             _is_npu
             and target_worker.model_runner.model_config.model_is_mrope
-            and batch.spec_info is not None
-            and getattr(batch.spec_info, "positions", None) is not None
+            and verify_input.positions is not None
             and not batch.forward_mode.is_idle()
         ):
             # mrope_position depends on draft output in default stream and is computed in plan stream,
@@ -1139,6 +1139,7 @@ def run_eagle_verify(
 def run_eagle_worker_verify(
     worker: Any,
     batch: ScheduleBatch,
+    verify_input: EagleVerifyInput,
     *,
     pp_proxy_tensors: Optional[PPProxyTensors] = None,
     finalize_tree_path: bool = True,
@@ -1149,6 +1150,7 @@ def run_eagle_worker_verify(
     max_top_k = compact_verify_max_top_k(batch) if use_compact_verify else None
     return run_eagle_verify(
         batch,
+        verify_input=verify_input,
         speculative_runtime_hooks=worker._speculative_runtime_hooks,
         pp_proxy_tensors=pp_proxy_tensors,
         target_worker=worker.target_worker,

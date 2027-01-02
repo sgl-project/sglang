@@ -553,7 +553,7 @@ class DraftBlockProposer:
         self,
         *,
         batch: ScheduleBatch,
-        draft_input: DFlashDraftInputV2,
+        bonus_tokens: torch.Tensor,
         verify_window: VerifyWindow,
         bs: int,
         device: str,
@@ -574,7 +574,7 @@ class DraftBlockProposer:
         draft_sampler = self._draft_sampler
         fwd = self._run_forward(
             batch=batch,
-            draft_input=draft_input,
+            bonus_tokens=bonus_tokens,
             verify_window=verify_window,
             bs=bs,
             embed_module=embed_module,
@@ -744,7 +744,7 @@ class DraftBlockProposer:
         self,
         *,
         batch: ScheduleBatch,
-        draft_input: DFlashDraftInputV2,
+        bonus_tokens: torch.Tensor,
         verify_window: VerifyWindow,
         bs: int,
         embed_module,
@@ -760,7 +760,7 @@ class DraftBlockProposer:
 
         draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
         if not anchor_prepared:
-            draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
+            draft_block_ids[:, 0].copy_(bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(

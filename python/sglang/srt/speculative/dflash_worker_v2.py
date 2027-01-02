@@ -174,7 +174,11 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import (
+    SpecDecodePrep,
+    SpeculativeAlgorithm,
+    require_bonus_tokens,
+)
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )
@@ -2538,7 +2542,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         candidate_ids: torch.Tensor,
         q_rows: torch.Tensor,
         sampling_info,
-        draft_input,
+        prep: SpecDecodePrep,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
@@ -2561,7 +2565,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
                 sampling_info=sampling_info,
-                draft_input=draft_input,
+                prep=prep,
                 gamma=gamma,
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=cutoff_verify_lens,
@@ -3538,7 +3542,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         candidates: torch.Tensor,
         next_token_logits: torch.Tensor,
         sampling_info,
-        draft_input,
+        prep: SpecDecodePrep,
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
@@ -3560,7 +3564,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 candidate_ids=selector_candidate_ids,
                 q_rows=selector_q_rows,
                 sampling_info=sampling_info,
-                max_top_k=draft_input.max_top_k,
+                max_top_k=prep.max_top_k,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
@@ -3577,7 +3581,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     candidate_ids=selector_candidate_ids,
                     q_rows=selector_q_rows,
                     sampling_info=sampling_info,
-                    draft_input=draft_input,
+                    prep=prep,
                     cutoff_verify_lens=cutoff_verify_lens,
                 )
             )
@@ -3596,8 +3600,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     candidates=candidates,
                     next_token_logits=next_token_logits,
                     sampling_info=sampling_info,
-                    max_top_k=draft_input.max_top_k,
-                    uniform_top_k_value=draft_input.uniform_top_k_value,
+                    max_top_k=prep.max_top_k,
+                    uniform_top_k_value=prep.uniform_top_k_value,
                 )
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, num_correct_drafts)
@@ -3846,6 +3850,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         on_publish=None,
         pp_proxy_tensors=None,
+        *,
+        spec_info=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
             batch_output = self.target_worker.forward_batch_generation(
@@ -3989,15 +3995,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             return batch_output
 
         # Decode / target-verify stage.
-        if batch.spec_info is None:
-            batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
-
-        draft_input = batch.spec_info
-        if not isinstance(draft_input, DFlashDraftInputV2):
-            raise RuntimeError(
-                "DFLASH spec-v2 expected DFlashDraftInputV2 state on the running batch."
-            )
-
         if batch.forward_mode.is_idle():
             self._note_non_decode_step()
             # Under dp attention an idle DP rank must still run the target
@@ -4048,13 +4045,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
+        bonus_tokens = require_bonus_tokens(
+            spec_info, "DFLASH spec-v2 expected bonus_tokens in spec_info."
+        )
+        assert batch.spec_decode_prep is not None
+        prep = batch.spec_decode_prep
+
         if (
             self._megakernel_dflash_runtime is not None
             and not batch.sampling_info.facts.watermark
         ):
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._megakernel_dflash_runtime.decode_round(
-                batch, on_publish=on_publish
+                batch, on_publish=on_publish, spec_info=spec_info
             )
             if result is not None:
                 return result
@@ -4110,7 +4113,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         ring_block_locs
                     )
                 _prepare_dflash_draft_block_unchecked(
-                    bonus_tokens=draft_input.bonus_tokens.view(-1),
+                    bonus_tokens=bonus_tokens.view(-1),
                     prefix_lens=prefix_lens.view(-1),
                     req_pool_indices=batch.req_pool_indices.view(-1),
                     req_to_token=self.model_runner.req_to_token_pool.req_to_token,
@@ -4128,7 +4131,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     e,
                 )
                 block_ids.fill_(int(self._mask_token_id))
-                block_ids[:, 0].copy_(draft_input.bonus_tokens)
+                block_ids[:, 0].copy_(bonus_tokens)
                 torch.add(
                     prefix_lens.unsqueeze(1),
                     self._block_pos_offsets,
@@ -4147,7 +4150,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         else:
             block_ids.fill_(int(self._mask_token_id))
-            block_ids[:, 0].copy_(draft_input.bonus_tokens)
+            block_ids[:, 0].copy_(bonus_tokens)
             torch.add(
                 prefix_lens.unsqueeze(1),
                 self._block_pos_offsets,
@@ -4209,7 +4212,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             seq_lens_cpu=(
                 batch.seq_lens_cpu
                 if batch.seq_lens_cpu is not None
-                else draft_input.nxt_kv_lens_cpu
+                else prep.reserved_kv_lens_cpu
             ),
             write_virtual=verify_out_cache_loc,
             read_extent=block_size,
@@ -4221,7 +4224,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
             self._fill_compact_seq_lens_cpu_bound(
                 batch_seq_lens_cpu=batch.seq_lens_cpu,
-                nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
+                nxt_kv_lens_cpu=prep.reserved_kv_lens_cpu,
                 out=seq_lens_cpu,
             )
             self._rebuild_compact_draft_cache(
@@ -4244,10 +4247,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
                 seq_lens_cpu.add_(draft_block_size)
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
-            elif draft_input.nxt_kv_lens_cpu is not None:
+            elif prep.reserved_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
-                seq_lens_cpu.copy_(draft_input.nxt_kv_lens_cpu)
-                draft_seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+                seq_lens_cpu.copy_(prep.reserved_kv_lens_cpu)
+                draft_seq_lens_sum = int(prep.reserved_kv_lens_sum)
             else:
                 # Allocated lengths include the in-flight verify reservation.
                 for i, req in enumerate(batch.reqs):
@@ -4558,7 +4561,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
         )
         confidence, verify_token_budget, layout = self._plan_verify(
-            batch=batch, draft_input=draft_input, prefix_lens=prefix_lens
+            batch=batch, prep=prep, prefix_lens=prefix_lens
         )
         run_compact = self._verify_planner is not None and (
             self._verify_planner.should_run_compact(layout=layout)
@@ -4585,9 +4588,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_host_seq_lens = seq_lens_cpu_backup + block_size
                 batch.seq_lens_cpu = verify_host_seq_lens
                 batch.seq_lens_sum = int(verify_host_seq_lens.sum())
-            elif draft_input.nxt_kv_lens_cpu is not None:
-                batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
-                batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+            elif prep.reserved_kv_lens_cpu is not None:
+                batch.seq_lens_cpu = prep.reserved_kv_lens_cpu
+                batch.seq_lens_sum = int(prep.reserved_kv_lens_sum)
 
             verify_forward_batch, _ = verify_input.prepare_for_verify(
                 batch,
@@ -4635,7 +4638,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 and self._selector_sample is not None
                 and self._sparse_verify.eligible(
                     verify=verify,
-                    max_top_k=draft_input.max_top_k,
+                    max_top_k=prep.max_top_k,
                     shard_width=logits_output.next_token_logits.shape[1],
                 )
             )
@@ -4656,7 +4659,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             sparse_support = self._sparse_verify.support(
                 tp_group=get_parallel().tp_group,
                 logits_shard=logits,
-                max_top_k=draft_input.max_top_k,
+                max_top_k=prep.max_top_k,
             )
             if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
                 target_predict = target_lp.deferred_argmax(logits).view(
@@ -4666,7 +4669,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             candidates=draft_tokens,
             next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
             sampling_info=info,
-            draft_input=draft_input,
+            prep=prep,
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
@@ -4696,7 +4699,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             info,
             next_token_logits=logits,
-            draft_input=draft_input,
+            prep=prep,
             draft_token_num=int(self.block_size),
             bs=bs,
         )
@@ -4859,7 +4862,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self,
         *,
         batch: ScheduleBatch,
-        draft_input: DFlashDraftInputV2,
+        prep: SpecDecodePrep,
         prefix_lens: torch.Tensor,
     ) -> Tuple[Optional[torch.Tensor], Optional[int], Optional[RaggedVerifyLayout]]:
         """(confidence, verify token budget, layout) of this step; a None layout
@@ -4869,7 +4872,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None, None, None
         confidence = self._draft_confidence
         verify_token_budget = self._verify_planner.resolve_verify_token_budget(
-            draft_input=draft_input,
+            prep=prep,
             confidence=confidence,
             prefix_lens=prefix_lens,
             req_pool_indices=batch.req_pool_indices,

@@ -248,9 +248,9 @@ class EagleDraftExtendInput(SpecInput):
     """Inputs to the draft-extend forward (the fill-draft-kvcache pass after
     target prefill / verify).
 
-    Installed on `batch.spec_info` by the worker's `_draft_extend_for_*`
-    (and synthetically by draft-extend cuda-graph capture), then replaced
-    with a fresh `EagleDraftInput` for the next iter's draft.
+    Passed explicitly as `spec_info` into `ForwardBatch.init_new` by the
+    worker's `_draft_extend_for_*` (and synthetically by draft-extend
+    cuda-graph capture).
     """
 
     # Target-model hidden states for the draft-extend forward; None when the

@@ -48,7 +48,6 @@ from sglang.srt.speculative.dflash_draft_ring import (
     build_draft_kv_ring,
     draft_kv_ring_overhead_bytes,
 )
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -117,6 +116,7 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
+from sglang.srt.speculative.spec_info import require_bonus_tokens
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )
@@ -1127,6 +1127,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         on_publish=None,
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        spec_info=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
             batch_output = self.target_worker.forward_batch_generation(
@@ -1147,7 +1148,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
                 if plan.dspark_prefill_mask is not None:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, pp_proxy_tensors
+                        batch, plan, on_publish, pp_proxy_tensors, spec_info=spec_info
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
@@ -1155,17 +1156,21 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if self._runtime is not None:
             # The bound runtime runs the whole round, or returns None for the stock one.
-            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            result = self._runtime.decode_round(
+                batch, on_publish=on_publish, spec_info=spec_info
+            )
             if result is not None:
                 return result
-        return self._forward_decode(batch, on_publish)
+        return self._forward_decode(batch, on_publish, spec_info=spec_info)
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors, *, spec_info=None
     ):
         """Pair local prefill with peer verification after the shared draft pass."""
         if not batch.forward_mode.is_extend():
-            return self._forward_decode(batch, on_publish, coordination_plan=plan)
+            return self._forward_decode(
+                batch, on_publish, coordination_plan=plan, spec_info=spec_info
+            )
 
         rank = get_parallel().attn_dp_rank
         target_local_only = len(batch.global_num_tokens) == 1
@@ -1418,15 +1423,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         on_publish,
         coordination_plan=None,
+        *,
+        spec_info=None,
     ) -> GenerationBatchResult:
-        if batch.spec_info is None:
-            batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
-        draft_input = batch.spec_info
-        if not isinstance(draft_input, DFlashDraftInputV2):
-            raise RuntimeError(
-                "DSpark spec-v2 expected DFlashDraftInputV2 state on the running batch."
-            )
-
         global_num_reqs = (
             max(batch.global_num_tokens)
             if (self._draft_is_moe or self._compact_attention_dp)
@@ -1484,10 +1483,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self._prepare_inputs_once
             else None
         )
+        bonus_tokens = require_bonus_tokens(
+            spec_info, "DSpark spec-v2 expected bonus_tokens in spec_info."
+        )
+        assert batch.spec_decode_prep is not None
+        prep = batch.spec_decode_prep
+
         window_seq_lens_cpu = (
             batch.seq_lens_cpu
             if batch.seq_lens_cpu is not None
-            else draft_input.nxt_kv_lens_cpu
+            else prep.reserved_kv_lens_cpu
         )
         verify_window = alloc_verify_window(
             batch=batch,
@@ -1497,7 +1502,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
             model_runner=self.model_runner,
             seq_lens_cpu=window_seq_lens_cpu,
-            bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
+            bonus=bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
             draft_kv_ring=self.draft_kv_ring,
         )
@@ -1524,7 +1529,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
-                draft_input=draft_input,
+                bonus_tokens=bonus_tokens,
                 verify_window=verify_window,
                 bs=bs,
                 device=device,
@@ -1541,7 +1546,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         confidence = proposal.confidence
 
         verify_token_budget = self._verify_planner.resolve_verify_token_budget(
-            draft_input=draft_input,
+            prep=prep,
             confidence=confidence,
             prefix_lens=prefix_lens,
             req_pool_indices=batch.req_pool_indices,
@@ -1623,7 +1628,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
                 target_verify = self._verify_executor.run_non_compact(
                     batch=batch,
-                    draft_input=draft_input,
+                    prep=prep,
                     verify_ids_2d=verify_ids_2d,
                     verify_window=verify_window,
                 )
@@ -1677,7 +1682,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             target_logits=target_logits,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            draft_input=draft_input,
+            prep=prep,
             layout=layout,
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
@@ -1713,7 +1718,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
             next_token_logits=target_logits,
-            draft_input=draft_input,
+            prep=prep,
             draft_token_num=self.verify_num_draft_tokens,
             bs=bs,
             greedy_mask=draft_block.greedy_mask,

@@ -75,7 +75,7 @@ def _inputs(device, bs, t):
         target_logits=logits,
         draft_probs=draft_probs,
         sampling_info=sampling_info,
-        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+        prep=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
         gamma=gamma,
         verify_num_draft_tokens=t,
         cutoff_verify_lens=torch.randint(

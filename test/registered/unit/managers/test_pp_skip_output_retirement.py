@@ -154,7 +154,6 @@ class TestSkippedOutputRetirement(CustomTestCase):
             )
         self.assertTrue(result.skipped_output_comm)
         self.assertIsNone(result.next_draft_input)
-        self.assertIs(batch.spec_info, result.next_draft_input)
 
     def test_completion_follows_the_local_forward(self):
         stage = _Stage()
@@ -246,7 +245,6 @@ def _local_batch(reqs=None, **overrides):
         reqs=[_local_req()] if reqs is None else reqs,
         pp_linker_load=False,
         return_logprob=False,
-        spec_info=object(),
     )
     return SimpleNamespace(**{**fields, **overrides})
 
@@ -408,7 +406,6 @@ class TestLocalResult(CustomTestCase):
         self.assertTrue(result.skipped_output_comm)
         self.assertEqual(result.next_token_ids.device.type, "cpu")
         self.assertEqual(result.next_token_ids.tolist(), [0, 0])
-        self.assertIsNone(batch.spec_info)
         # Its KV is checkpointed and sent only once this stage's forward wrote it.
         self.assertIsNot(completion.stream, stage.device_module.current)
         self.assertEqual(completion.after, [forward_done])

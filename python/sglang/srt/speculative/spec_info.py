@@ -4,6 +4,7 @@ from abc import ABC
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
 
+import msgspec
 import torch
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -561,6 +562,22 @@ class SpecInput(ABC):
         batch_size: int,
     ) -> None:
         return None
+
+
+class SpecDecodePrep(msgspec.Struct):
+    """Intra-step decode KV headroom and sampling stats prepared on ScheduleBatch."""
+
+    reserved_kv_lens_cpu: Optional[torch.Tensor] = None
+    reserved_kv_lens_sum: Optional[int] = None
+    max_top_k: int = 1
+    uniform_top_k_value: Optional[int] = None
+    verify_token_budget: Optional[int] = None
+
+
+def require_bonus_tokens(spec_info, message: str) -> torch.Tensor:
+    if spec_info is None or spec_info.bonus_tokens is None:
+        raise RuntimeError(message)
+    return spec_info.bonus_tokens
 
 
 def spec_scale_global_num_tokens(

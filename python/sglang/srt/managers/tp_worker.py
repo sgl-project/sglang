@@ -594,6 +594,7 @@ class TpModelWorker(BaseTpWorker):
         is_verify: bool = False,
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         *,
+        spec_info=None,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         pp_loras: Optional[set[Optional[str]]] = None,
         return_iteration_ids: bool = False,
@@ -621,6 +622,7 @@ class TpModelWorker(BaseTpWorker):
             forward_batch = ForwardBatch.init_new(
                 batch if folded is None else folded.batch,
                 self.model_runner,
+                spec_info=spec_info,
                 capture_hidden_mode=capture_hidden_mode,
                 return_hidden_states_before_norm=False,
                 pp_loras=pp_loras,

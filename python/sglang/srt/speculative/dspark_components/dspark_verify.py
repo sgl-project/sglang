@@ -49,7 +49,6 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
@@ -62,6 +61,7 @@ from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
     resolve_verify_shards,
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.spec_info import SpecDecodePrep
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
@@ -312,7 +312,7 @@ class TargetVerifyExecutor:
         target_logits: Optional[torch.Tensor],
         draft_block: DraftBlockResult,
         sampling_info,
-        draft_input: DFlashDraftInputV2,
+        prep: SpecDecodePrep,
         layout: Optional[RaggedVerifyLayout],
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
@@ -339,7 +339,7 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            draft_input=draft_input,
+            prep=prep,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             prefix_lens=prefix_lens,
@@ -531,7 +531,7 @@ class TargetVerifyExecutor:
         self,
         *,
         batch: ScheduleBatch,
-        draft_input: DFlashDraftInputV2,
+        prep: SpecDecodePrep,
         verify_ids_2d: torch.Tensor,
         verify_window: VerifyWindow,
     ) -> TargetVerifyResult:
@@ -562,9 +562,9 @@ class TargetVerifyExecutor:
             if seq_lens_cpu_backup is not None:
                 batch.seq_lens_cpu = seq_lens_cpu_backup + verify_w
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-            elif draft_input.nxt_kv_lens_cpu is not None:
-                batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
-                batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+            elif prep.reserved_kv_lens_cpu is not None:
+                batch.seq_lens_cpu = prep.reserved_kv_lens_cpu
+                batch.seq_lens_sum = int(prep.reserved_kv_lens_sum)
 
         return self._forward_prepared_verify(
             batch=batch,
@@ -1642,7 +1642,7 @@ def accept_draft_tokens(
     target_logits: torch.Tensor,
     draft_block: DraftBlockResult,
     sampling_info,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     prefix_lens: Optional[torch.Tensor] = None,
@@ -1750,7 +1750,7 @@ def accept_draft_tokens(
                 draft_block, target_logits.shape[-1], target_logits.device
             ),
             sampling_info=sampling_info,
-            draft_input=draft_input,
+            prep=prep,
             gamma=gamma,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,

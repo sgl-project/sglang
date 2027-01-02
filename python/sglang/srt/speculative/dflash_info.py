@@ -89,7 +89,6 @@ class DFlashVerifyInput(SpecInput):
         from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify
 
         batch.input_ids = self.draft_token
-        batch.spec_info = self
         if _is_npu and not batch.forward_mode.is_idle():
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
                 maybe_build_dsv4_verify_bundle,
@@ -99,6 +98,7 @@ class DFlashVerifyInput(SpecInput):
                 batch,
                 self.draft_token_num,
                 live_seq_lens_cpu=self.live_seq_lens_cpu,
+                ragged_verify_layout=self.ragged_verify_layout,
             )
 
         batch.forward_mode = (
@@ -126,6 +126,7 @@ class DFlashVerifyInput(SpecInput):
         verify_forward_batch = ForwardBatch.init_new(
             batch,
             target_worker.model_runner,
+            spec_info=self,
             capture_hidden_mode=self.capture_hidden_mode,
             return_hidden_states_before_norm=False,
             ragged_verify_layout=self.ragged_verify_layout,

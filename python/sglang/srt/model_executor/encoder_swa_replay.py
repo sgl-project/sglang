@@ -214,7 +214,6 @@ def _build_replay_batch(*, batch, runner, rows):
     replay.extend_logprob_start_lens = lens
     replay.extend_input_logprob_token_ids = None
     replay.is_prefill_only = True
-    replay.spec_info = None
     replay.sampling_info = None
     replay.has_grammar = False
     replay.multimodal_inputs = [None] * len(reqs)

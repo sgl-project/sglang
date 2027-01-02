@@ -63,7 +63,7 @@ def _dflash_draw(monkeypatch):
             candidates=torch.tensor([[9, 1, 2, 3]]),
             next_token_logits=torch.zeros(1, 4, 8),
             sampling_info=SimpleNamespace(facts=SamplingFacts(all_greedy=True)),
-            draft_input=object(),
+            prep=object(),
             prefix_lens=torch.tensor([3]),
             bs=1,
         ).accept_lens.item()

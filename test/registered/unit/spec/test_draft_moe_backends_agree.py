@@ -170,11 +170,10 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         decode = SimpleNamespace(
             forward_mode=SimpleNamespace(is_extend=lambda: False),
             is_extend_in_batch=False,
-            spec_info=object(),
         )
         run = multi_layer.MultiLayerEagleWorkerV2.forward_batch_generation
         run(worker, prefill)
-        run(worker, decode)
+        run(worker, decode, spec_info=object())
 
         target = _choices_of(build_moe_backends(ModelRole.TARGET))
         self.assertEqual(seen.pop("target"), target)

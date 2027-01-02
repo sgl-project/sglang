@@ -485,7 +485,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 def _extend(*args, **kwargs):
                     draft_runner.shared_read_done_event = prior_event
 
-                def _draft(batch, with_topology=False):
+                def _draft(batch, draft_input, with_topology=False):
                     seen_at_tail_draft.append(draft_runner.shared_read_done_event)
                     return (
                         SimpleNamespace(draft_token=torch.zeros(1)),
@@ -503,9 +503,11 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     speculative_num_steps=1,
                     _post_verify_graphs=None,
                     last_shared_read_runner=draft_runner,
-                    verify=lambda batch, pp_proxy_tensors=None: SimpleNamespace(
-                        next_draft_input=SimpleNamespace(),
-                        new_seq_lens=torch.tensor([4], dtype=torch.int32),
+                    verify=lambda batch, verify_input, pp_proxy_tensors=None: (
+                        SimpleNamespace(
+                            next_draft_input=SimpleNamespace(),
+                            new_seq_lens=torch.tensor([4], dtype=torch.int32),
+                        )
                     ),
                 )
                 verify_input = SimpleNamespace(
@@ -515,9 +517,10 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     forward_mode=ForwardMode.DECODE,
                     is_extend_in_batch=False,
                     seq_lens=torch.tensor([3], dtype=torch.int32),
-                    spec_info=verify_input,
                 )
-                ew.EAGLEWorkerV2.forward_batch_generation(worker, batch)
+                ew.EAGLEWorkerV2.forward_batch_generation(
+                    worker, batch, spec_info=verify_input
+                )
                 if expect_cleared:
                     self.assertEqual(seen_at_tail_draft, [None])
                     self.assertIsNone(draft_runner.shared_read_done_event)

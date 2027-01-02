@@ -121,7 +121,6 @@ class TestDPBalanceStats(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=forward_mode,
             batch_size=lambda: local_tokens,
-            spec_info=None,
             reqs=list(reqs),
             # Spec batches carry no CPU seq_lens at schedule time.
             seq_lens_cpu=None,
@@ -562,7 +561,6 @@ class TestDPStepCounter(CustomTestCase):
         return SimpleNamespace(
             forward_mode=forward_mode,
             batch_size=lambda: num_reqs,
-            spec_info=None,
             reqs=[SimpleNamespace(rid=f"req-{i}", seqlen=1) for i in range(num_reqs)],
             seq_lens_cpu=None,
             dp_balance_stats=None,

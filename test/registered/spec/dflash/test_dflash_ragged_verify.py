@@ -52,7 +52,7 @@ def _selector_accept(candidates, target_tokens, cutoff_verify_lens):
             temperatures=torch.ones(bs, 1, device=DEVICE),
             facts=SamplingFacts(),
         ),
-        draft_input=None,
+        prep=None,
         prefix_lens=torch.zeros(bs, dtype=torch.int64, device=DEVICE),
         bs=bs,
         cutoff_verify_lens=cutoff_verify_lens,

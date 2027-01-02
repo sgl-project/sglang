@@ -155,7 +155,7 @@ def _case_accept_sampling_row_split(tc):
                         target_logits=logits,
                         draft_probs=draft_probs,
                         sampling_info=sampling_info,
-                        draft_input=draft_input,
+                        prep=draft_input,
                         gamma=gamma,
                         verify_num_draft_tokens=t,
                         cutoff_verify_lens=cutoff_verify_lens,

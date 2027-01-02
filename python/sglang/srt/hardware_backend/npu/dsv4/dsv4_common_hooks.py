@@ -234,6 +234,7 @@ def maybe_build_dsv4_verify_bundle(
     draft_token_num: int,
     *,
     live_seq_lens_cpu: torch.Tensor | None = None,
+    ragged_verify_layout=None,
 ):
     """Build the DSV4 cache-location view for one target-verify pass.
 
@@ -258,9 +259,7 @@ def maybe_build_dsv4_verify_bundle(
         # would be a pageable D2H that drains the whole async task queue (the
         # per-step StreamSynchronize bubble). Build the whole bundle on
         # device; every op stays asynchronous.
-        ragged_layout = getattr(
-            getattr(batch, "spec_info", None), "ragged_verify_layout", None
-        )
+        ragged_layout = ragged_verify_layout
         out_full_loc = batch.out_cache_loc
         t = out_full_loc.numel()
         bs = len(req_indices)
@@ -284,9 +283,7 @@ def maybe_build_dsv4_verify_bundle(
         )
     live_seq_lens = live_seq_lens_cpu[: len(req_indices)].tolist()
 
-    ragged_layout = getattr(
-        getattr(batch, "spec_info", None), "ragged_verify_layout", None
-    )
+    ragged_layout = ragged_verify_layout
     if ragged_layout is None:
         verify_lens = [int(draft_token_num)] * len(req_indices)
     elif ragged_layout.verify_lens_cpu is not None:

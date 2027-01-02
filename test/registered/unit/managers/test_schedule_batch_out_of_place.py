@@ -431,19 +431,15 @@ class TestSortLongestKvFirst(unittest.TestCase):
                         )
 
                     batch.sort_longest_kv_first()
-                    resolve_forward_inputs(batch, future_map)
+                    spec_info = resolve_forward_inputs(batch, future_map)
 
                     pool = batch.req_pool_indices
                     self.assertEqual([req.rid for req in batch.reqs], self.EXPECTED)
+                    self.assertTrue(torch.equal(spec_info.bonus_tokens, pool * 10 + 1))
+                    self.assertTrue(torch.equal(spec_info.topk_index[:, 0], pool))
+                    self.assertTrue(torch.equal(spec_info.topk_p[:, 0], pool.float()))
                     self.assertTrue(
-                        torch.equal(batch.spec_info.bonus_tokens, pool * 10 + 1)
-                    )
-                    self.assertTrue(torch.equal(batch.spec_info.topk_index[:, 0], pool))
-                    self.assertTrue(
-                        torch.equal(batch.spec_info.topk_p[:, 0], pool.float())
-                    )
-                    self.assertTrue(
-                        torch.equal(batch.spec_info.hidden_states[:, 3], pool.float())
+                        torch.equal(spec_info.hidden_states[:, 3], pool.float())
                     )
 
 

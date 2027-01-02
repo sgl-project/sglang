@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
+    from sglang.srt.speculative.eagle_info import EagleVerifyInput
     from sglang.srt.speculative.pp_spec_relay import PPSpecRelayTable
 
 
@@ -1809,9 +1810,6 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
-        # A skipped result carries no draft. Drop the last stage's local
-        # proposal too so PD prefill sees the same draft on batch and result.
-        batch.spec_info = None
         # On the host: read back from the device, it would wait for the schedule
         # stream, which follows the newest forward.
         placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
@@ -2220,7 +2218,9 @@ class SchedulerPPMixin:
                 top_scores = top_scores[keep]
         table.stash_tree(live_indices, tokens, parents, top_scores)
 
-    def _pp_spec_rebuild_verify_input(self: Scheduler, batch: ScheduleBatch) -> None:
+    def _pp_spec_rebuild_verify_input(
+        self: Scheduler, batch: ScheduleBatch
+    ) -> EagleVerifyInput:
         from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
         from sglang.srt.speculative.eagle_info import EagleVerifyInput
         from sglang.srt.speculative.eagle_utils import (
@@ -2235,13 +2235,12 @@ class SchedulerPPMixin:
         device = self.device
 
         if batch.forward_mode.is_idle() or bs == 0:
-            batch.spec_info = EagleVerifyInput.create_idle_input(
+            return EagleVerifyInput.create_idle_input(
                 topk=spec.speculative_eagle_topk,
                 spec_steps=steps,
                 num_verify_tokens=num_draft_tokens,
                 device=device,
             )
-            return
 
         bonus_tokens, draft_tokens, parent_list, top_scores_index = (
             self._get_pp_spec_relay_table().gather(batch.req_pool_indices)
@@ -2286,7 +2285,7 @@ class SchedulerPPMixin:
             tree_mask_buf,
             fill_prefix_mask=fill_mask,
         )
-        batch.spec_info = EagleVerifyInput(
+        return EagleVerifyInput(
             draft_token=flat_draft_tokens,
             custom_mask=tree_mask,
             positions=positions,

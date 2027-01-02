@@ -31,11 +31,11 @@ def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
         forward_mode=ForwardMode.TARGET_VERIFY,
         seq_lens=torch.zeros(len(mm_inputs)),
         ragged_verify_layout=layout,
+        spec_info=types.SimpleNamespace(positions=positions),
     )
     batch = types.SimpleNamespace(
         reqs=[types.SimpleNamespace(eviction_request=None) for _ in mm_inputs],
         multimodal_inputs=mm_inputs,
-        spec_info=types.SimpleNamespace(positions=positions),
     )
     ForwardBatch.compute_spec_mrope_positions(forward_batch, _CPU, batch)
     return forward_batch.mrope_positions

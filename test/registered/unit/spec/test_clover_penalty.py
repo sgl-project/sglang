@@ -314,14 +314,14 @@ class TestCloverPenalties(CustomTestCase):
             return torch.tensor([[2, 3]], dtype=torch.int64)
 
         worker._draft = fake_draft
+        spec_info = CloverDraftInput.from_tokens(
+            torch.tensor([2], dtype=torch.int64),
+            torch.tensor([1], dtype=torch.int64),
+        )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             is_extend_in_batch=False,
             batch_size=lambda: 1,
-            spec_info=CloverDraftInput.from_tokens(
-                torch.tensor([2], dtype=torch.int64),
-                torch.tensor([1], dtype=torch.int64),
-            ),
             sampling_info=sampling_info,
             seq_lens=torch.tensor([1], dtype=torch.int64),
             seq_lens_cpu=torch.tensor([1], dtype=torch.int64),
@@ -347,7 +347,7 @@ class TestCloverPenalties(CustomTestCase):
                 "sglang.srt.speculative.clover_worker.commit_mamba_states_after_verify"
             ),
         ):
-            result = worker.forward_batch_generation(batch)
+            result = worker.forward_batch_generation(batch, spec_info=spec_info)
         self.assertIsNotNone(seen_penalties[0][0])
         self.assertEqual(result.accept_lens.tolist(), [2])
         _, next_rows = make_step_penalties([req], pool=pool, reset=False)

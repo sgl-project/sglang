@@ -212,7 +212,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         batch.hisparse_coordinator = None
         batch.model_config = MagicMock(is_encoder_decoder=False)
         batch.sampling_info = MagicMock()
-        batch.spec_info = None
         batch.multimodal_inputs = None
         if with_tensors:
             batch_size = len(reqs)

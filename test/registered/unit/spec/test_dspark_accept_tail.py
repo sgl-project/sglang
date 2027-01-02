@@ -102,7 +102,7 @@ class TestAcceptTailParity(CustomTestCase):
                 greedy_draft=True,
             ),
             sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
-            draft_input=None,
+            prep=None,
             layout=None
             if verify_lens is None
             else SimpleNamespace(verify_lens=verify_lens),

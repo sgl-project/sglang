@@ -32,7 +32,7 @@ def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
         sampling_info=SamplingBatchInfo.greedy(
             candidates.shape[0], vocab_size=8, device="cpu"
         ),
-        draft_input=None,
+        prep=None,
         prefix_lens=torch.tensor([10, 20]),
         bs=candidates.shape[0],
         target_predict=target_predict,
