@@ -516,6 +516,9 @@ def _dfs_weight_order(
 class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
+    is_eagle: bool
+    # A device match normally names the entire cached prefix by its last node.
+    device_prefix_is_tree_path = True
     supports_media_prefix = False
     # Whether every write into a newly allocated KV slot is ordered behind the
     # forward stream; release then frees a slot the in-flight forward still writes.

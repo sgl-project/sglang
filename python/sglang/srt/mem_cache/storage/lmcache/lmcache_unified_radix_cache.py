@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
     """Unified radix tree with device-direct LMCache MP KV/state I/O."""
 
+    # A submitted load can extend the device hit with unpublished private slots.
+    device_prefix_is_tree_path = False
     supports_media_prefix = False
 
     def __init__(

@@ -757,6 +757,62 @@ class TestLpmWithPriority(_ServerArgsTestCase):
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_shared_extension_after_cached_prompt(self):
+        """Only followers sharing new work wait, even with a long cached header."""
+        planner = _make_planner("lpm")
+        header = [1] * 512
+        other = [2] * 512
+        for prefix in (header, other):
+            planner.tree_cache.insert(InsertParams(key=RadixKey(array("q", prefix))))
+        shared = [3] * 2000
+        queue = [
+            _make_req("leader", "", header + shared + [4]),
+            _make_req("follower", "", header + shared + [5]),
+            _make_req("different_tail", "", header + shared[:31] + [6] * 2000),
+            _make_req("different_header", "", other + shared + [4]),
+            _make_req("miss", "", [7] * 100),
+        ]
+        self.assertEqual(
+            [r.rid for r in planner.calc_priority(queue)],
+            ["leader", "different_tail", "different_header", "miss", "follower"],
+        )
+
+    def test_cached_prompt_reuse_boundary(self):
+        """A follower must be able to reuse the next full page before its last token."""
+        for page, cached, length, shared, expected in (
+            (1, 100, 100, 100, set()),
+            (64, 100, 100, 100, set()),
+            (64, 64, 128, 128, set()),
+            (64, 64, 129, 127, set()),
+            (64, 64, 129, 128, {"b"}),
+        ):
+            with self.subTest(page=page, cached=cached, length=length, shared=shared):
+                cache = RadixCache.create_simulated(page_size=page)
+                cache.insert(InsertParams(key=RadixKey(array("q", range(cached)))))
+                planner = _make_planner("lpm", tree_cache=cache)
+                pair = [
+                    _make_req("a", "", range(length)),
+                    _make_req("b", "", list(range(shared)) + [9] * (length - shared)),
+                ]
+                self.assertEqual(planner._compute_prefix_matches(pair), expected)
+
+    def test_explicit_check_cap_and_extension_budget(self):
+        """Short tails spend no budget and the cap still applies to device hits."""
+        planner = _make_planner("lpm")
+        planner.tree_cache.insert(InsertParams(key=RadixKey(array("q", range(64)))))
+        short = _make_req("short", "", range(74))
+        warm = [_make_req(rid, "", range(100)) for rid in ("a", "b", "c")]
+        cold = [_make_req(rid, "", [8] * 40) for rid in ("x", "y")]
+        with patch.object(planner_mod, "WAITING_QUEUE_PREFIX_MATCH_MAX", 2):
+            for cap, expected in ((0, {"y"}), (63, {"y"}), (64, {"b", "y"})):
+                with patch.object(
+                    planner_mod, "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", cap
+                ):
+                    self.assertEqual(
+                        planner._compute_prefix_matches([short] + warm + cold), expected
+                    )
+                    self.assertEqual(warm[-1].num_matched_prefix_tokens, 64)
+
     def test_host_hits_do_not_deprioritize_cold_requests(self):
         """A host-only hit must not take the cold group's first slot."""
         planner = _make_planner("lpm")

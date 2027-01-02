@@ -6786,6 +6786,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.page_size = value
 
     @property
+    def is_eagle(self) -> bool:
+        return self.tree_core.is_eagle
+
+    @property
     def enable_storage(self):
         return self.tree_core.enable_storage
 

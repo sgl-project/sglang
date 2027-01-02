@@ -47,14 +47,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Requests with at most this many cached tokens are checked for prefixes shared
-# within the waiting queue; -1 disables the check.
-IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD = int(
-    os.environ.get("IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", "32")
+# An explicit cap applies to both cold and cached requests. -1 disables both.
+IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD = (
+    int(os.environ["IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD"])
+    if "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD" in os.environ
+    else None
 )
 
-# A checked request sharing at least this many tokens with one ahead of it in
-# the waiting queue is deprioritized.
+# Minimum shared tokens beyond the device hit.
 IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", "32")
 )
@@ -454,35 +454,78 @@ class SchedulePlanner:
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
 
-        # In-batch prefix caching: of the requests with almost nothing cached that
-        # share a prefix, only one runs, so the shared prefix is computed once.
+        limit = IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+        cold_limit = 32 if limit is None else limit
+        threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        extension_budget = WAITING_QUEUE_PREFIX_MATCH_MAX
+        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
         candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            matched = r.num_matched_prefix_tokens
+            if threshold <= 0:
+                if matched <= cold_limit:
+                    temporary_deprioritized.add(r.rid)
+                continue
+            if force_miss:
+                continue
+            if r.prefix_len:
+                if (
+                    extension_budget <= 0
+                    or matched != r.prefix_len
+                    or len(prefix_ids) - matched <= threshold
+                    or (limit is not None and matched > limit)
+                ):
+                    continue
+                key = self._shared_extension_key(r, prefix_ids, threshold)
+                if key is None:
+                    continue
+                extension_budget -= 1
+            else:
+                # Host-only hits retain the cold group's original eligibility cap.
+                if matched > cold_limit:
+                    continue
+                end = threshold
                 if is_mm_page_proof_namespace(r.cache_salt):
-                    # Require an entire cache page before counting a media match.
-                    threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                    end = ceil_align(end, self.tree_cache.page_size)
+                if len(prefix_ids) < end:
+                    continue
+                key = RadixKey.prefix_hash_key_from_req(r, prefix_ids[:end])
+            candidates.append((r, key))
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
-        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
         seen_in_batch_prefixes: Set[tuple] = set()
-        for r, key_ids, threshold in candidates:
-            if threshold <= 0:
+        for r, key in candidates:
+            if key in seen_in_batch_prefixes:
                 temporary_deprioritized.add(r.rid)
-            elif not force_miss and len(key_ids) >= threshold:
-                in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
-                if in_batch_key in seen_in_batch_prefixes:
-                    temporary_deprioritized.add(r.rid)
-                else:
-                    seen_in_batch_prefixes.add(in_batch_key)
+            else:
+                seen_in_batch_prefixes.add(key)
         return temporary_deprioritized
+
+    def _shared_extension_key(self, r: Req, prefix_ids, threshold: int) -> tuple | None:
+        cache = self.tree_cache
+        start = r.prefix_len
+        end = ceil_align(start + threshold, cache.page_size)
+        if end + int(cache.is_eagle) > r._compute_max_prefix_len(len(prefix_ids)):
+            return None
+        # A full KV page alone does not imply a reusable state or window.
+        if (
+            not cache.device_prefix_is_tree_path
+            or cache.supports_mamba()
+            or cache.supports_swa()
+            or r.skip_radix_cache_insert
+            or r.session_cut is not None
+            or cache.staged_storage_prefix_end(r.cache_request_handle) > start
+        ):
+            return None
+        # The node identifies the cached path. Project media at absolute offsets
+        # and hash only the additional pages, even for very long system prompts.
+        key = RadixKey.from_req(r, prefix_ids, is_bigram=cache.is_eagle)
+        return r.last_node, start, key.child_key_at(start, end - start)
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
         # The external store lookup is a remote call plus a collective, so ranking
