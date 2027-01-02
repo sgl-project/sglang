@@ -17,13 +17,17 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _THREADS: int = 256
+_MAX_THREADS: int = 1024
+_SUPPORTED_IDX_DTYPES = (torch.int32, torch.int64)
 
 
 @cache_once
 def _jit_topk_sum_module(threads: int) -> Module:
+    if not (1 <= threads <= _MAX_THREADS):
+        raise ValueError(f"threads must be in [1, {_MAX_THREADS}], got {threads!r}")
     args = make_cpp_args(threads, is_arch_support_pdl())
     return load_jit(
-        "moe_topk_sum_" + str(threads),
+        "moe_topk_sum",
         *args,
         cuda_files=["moe/topk_sum.cuh"],
         cuda_wrappers=[("run", f"TopkSumKernel<{args}>::run")],
@@ -46,6 +50,12 @@ def moe_topk_sum(
 
 @cache_once
 def _jit_topk_sum_masked_module(threads: int, idx_dtype: torch.dtype) -> Module:
+    if not (1 <= threads <= _MAX_THREADS):
+        raise ValueError(f"threads must be in [1, {_MAX_THREADS}], got {threads!r}")
+    if idx_dtype not in _SUPPORTED_IDX_DTYPES:
+        raise ValueError(
+            f"Unsupported topk_ids dtype {idx_dtype}. Supported: int32, int64"
+        )
     args = make_cpp_args(threads, is_arch_support_pdl(), idx_dtype)
     return load_jit(
         "moe_topk_sum_masked",
@@ -64,6 +74,5 @@ def moe_topk_sum_masked(
     threads: int = _THREADS,
 ) -> torch.Tensor:
     """out[M, K] = sum_{j: topk_ids[m, j] >= 0} x[m, j, K] * scale for contiguous bf16 tensors."""
-    ids = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
-    _jit_topk_sum_masked_module(threads, ids.dtype).run(x, ids, out, scale)
+    _jit_topk_sum_masked_module(threads, topk_ids.dtype).run(x, topk_ids, out, scale)
     return out

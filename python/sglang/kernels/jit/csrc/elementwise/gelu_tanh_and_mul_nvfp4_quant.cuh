@@ -4,7 +4,6 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/activation.cuh>
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -15,6 +14,7 @@
 #include <tensorrt_llm/kernels/quantization_utils.cuh>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -97,44 +97,37 @@ struct Kernel {
       tvm::ffi::TensorView sf_out) {
     using namespace host;
     auto M = SymbolicSize{"num_tokens"};
-    auto TwoK = SymbolicSize{"two_hidden_dim"};
-    auto HalfK = SymbolicSize{"packed_hidden_dim"};
-    auto PaddedM = SymbolicSize{"padded_num_tokens"};
-    auto ScaleCols = SymbolicSize{"scale_cols"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({M, TwoK}).with_dtype<bf16_t>().with_device(device).verify(input);
+    TensorMatcher({M, -1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(input);
     TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).verify(global_scale);
-    TensorMatcher({M, HalfK}).with_dtype<uint8_t>().with_device(device).verify(fp4_out);
-    TensorMatcher({PaddedM, ScaleCols}).with_dtype<uint8_t>().with_device(device).verify(sf_out);
 
-    const uint32_t num_rows = static_cast<uint32_t>(M.unwrap());
-    if (num_rows == 0) {
-      return;
-    }
-    const int64_t two_k = TwoK.unwrap();
-    RuntimeCheck(two_k % 128 == 0, "input width must be divisible by 128 (K % 64 == 0)");
-    const uint32_t hidden_dim = static_cast<uint32_t>(two_k / 2);
-    const uint32_t scale_cols = hidden_dim / kGroupSize;
-    RuntimeCheck(HalfK.unwrap() == hidden_dim / 2, "fp4_out width mismatch");
-    RuntimeCheck(ScaleCols.unwrap() == scale_cols, "sf_out width mismatch");
-    const uint32_t padded_rows = div_ceil(num_rows, uint32_t(128)) * 128;
-    RuntimeCheck(PaddedM.unwrap() == padded_rows, "sf_out rows must be padded to 128");
-    RuntimeCheck(reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 32 == 0, "input must be 32-byte aligned");
+    const auto num_rows = M.unwrap();
+    const auto two_k = input.size(1);
+    CHECK_HOST(two_k > 0 && two_k % 128 == 0) << two_k;
+
+    const auto hidden_dim = two_k / 2;
+    const auto scale_cols = hidden_dim / kGroupSize;
+    const auto padded_rows = div_ceil(num_rows, 128) * 128;
+
+    TensorMatcher({M, hidden_dim / 2}).with_dtype<uint8_t>().with_device(device).ensure_alignment(8).verify(fp4_out);
+    TensorMatcher({padded_rows, scale_cols}).with_dtype<uint8_t>().with_device(device).verify(sf_out);
+
+    if (num_rows == 0) return;
 
     const auto params = Params{
         .input = input.data_ptr(),
         .global_scale = static_cast<const float*>(global_scale.data_ptr()),
         .fp4_out = fp4_out.data_ptr(),
         .sf_out = sf_out.data_ptr(),
-        .num_rows = num_rows,
-        .padded_rows = padded_rows,
-        .hidden_dim = hidden_dim,
-        .scale_cols = scale_cols,
+        .num_rows = static_cast<uint32_t>(num_rows),
+        .padded_rows = static_cast<uint32_t>(padded_rows),
+        .hidden_dim = static_cast<uint32_t>(hidden_dim),
+        .scale_cols = static_cast<uint32_t>(scale_cols),
     };
-    const uint32_t col_tiles = div_ceil(scale_cols, static_cast<uint32_t>(kThreads));
-    const uint32_t grid_rows = (num_rows < 32) ? std::min(padded_rows, 32u) : num_rows;
+    const auto col_tiles = static_cast<uint32_t>(div_ceil(scale_cols, kThreads));
+    const auto grid_rows = static_cast<uint32_t>((num_rows < 32) ? std::min<int64_t>(padded_rows, 32) : num_rows);
     LaunchKernel(dim3(grid_rows, col_tiles), kThreads, device.unwrap())
         .config({.use_pdl = kUsePDL})(kernel<kUsePDL, kFastMath>, params);
   }

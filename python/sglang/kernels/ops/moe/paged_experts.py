@@ -88,7 +88,7 @@ def paged_experts_decide(
         count,
         run_ids,
         run_w,
-        int(host_ids),
+        host_ids,
     )
 
 
@@ -110,7 +110,7 @@ def paged_experts_gather(
     the SMs to a kernel running beside the copy).
     """
     _backend(hosts.device.type).paged_experts_gather(
-        hosts, gpus, row_bytes, src, dst, count, int(blocks)
+        hosts, gpus, row_bytes, src, dst, count, blocks
     )
 
 
@@ -144,9 +144,9 @@ def paged_experts_precopy_plan(
     """
     _backend(logits.device.type).paged_experts_precopy_plan(
         logits,
-        int(top_k),
-        float(margin),
-        int(max_copies),
+        top_k,
+        margin,
+        max_copies,
         step,
         slot_expert,
         expert_slot,
@@ -210,9 +210,9 @@ def paged_experts_tiered_plan(
         clock,
         doorbell,
         rows_out,
-        int(publish_row_address),
-        int(publish_flag_address),
-        int(row_len),
+        publish_row_address,
+        publish_flag_address,
+        row_len,
     )
 
 
@@ -239,14 +239,9 @@ def paged_experts_await_rows(
 
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
     """The address under which the GPU/NPU reads the pinned host tensor ``pinned``."""
-    accelerator = getattr(torch, "accelerator", None)
-    device = (
-        accelerator.current_accelerator(check_available=True)
-        if accelerator is not None
-        else None
-    )
+    device = torch.accelerator.current_accelerator(check_available=True)
     if device is None:
         raise RuntimeError(
             "No available accelerator for paged_experts_host_device_pointer"
         )
-    return int(_backend(device.type).paged_experts_host_device_pointer(pinned))
+    return _backend(device.type).paged_experts_host_device_pointer(pinned)

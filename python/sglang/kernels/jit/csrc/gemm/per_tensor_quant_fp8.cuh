@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -98,36 +100,30 @@ void per_tensor_quant_fp8_impl(
       "kIsStatic+kSkipQuant=no work. Use per_tensor_absmax_fp8 for absmax-only "
       "or per_tensor_quant_fp8<is_static=true> for static-scale quant.");
 
+  constexpr int64_t kVecSize = 16 / sizeof(DType);
+  constexpr int64_t kElementsPerBlock = kBlockSize * kVecSize;
+
   auto device = SymbolicDevice{};
   auto N = SymbolicSize{"num_elements"};
   device.set_options<kDLGPU>();
 
-  TensorMatcher({N})  //
-      .with_dtype<DType>()
-      .with_device(device)
-      .verify(input);
+  TensorMatcher({N}).with_dtype<DType>().with_device(device).ensure_alignment(16).verify(input);
   if constexpr (!kSkipQuant) {
-    TensorMatcher({N})  //
-        .with_dtype<fp8_e4m3_t>()
-        .with_device(device)
-        .verify(output_q);
+    TensorMatcher({N}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(kVecSize).verify(output_q);
   }
-  TensorMatcher({1})  //
-      .with_dtype<float>()
-      .with_device(device)
-      .verify(output_s);
+  TensorMatcher({1}).with_dtype<float>().with_device(device).verify(output_s);
 
   const auto num_elements = N.unwrap();
+  CHECK_HOST(num_elements > 0);
 
-  constexpr size_t kElementsPerBlock = kBlockSize * (16 / sizeof(DType));
-  const uint32_t num_blocks = div_ceil(num_elements, kElementsPerBlock);
+  const auto num_blocks = static_cast<uint32_t>(div_ceil(num_elements, kElementsPerBlock));
 
   if constexpr (!kIsStatic) {
     LaunchKernel(num_blocks, kBlockSize, device.unwrap())(
         per_tensor_absmax_kernel<DType>,
         static_cast<const DType*>(input.data_ptr()),
         static_cast<float*>(output_s.data_ptr()),
-        static_cast<int64_t>(num_elements));
+        num_elements);
   }
 
   if constexpr (!kSkipQuant) {
@@ -136,7 +132,7 @@ void per_tensor_quant_fp8_impl(
         static_cast<const DType*>(input.data_ptr()),
         static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
         static_cast<const float*>(output_s.data_ptr()),
-        static_cast<int64_t>(num_elements));
+        num_elements);
   }
 }
 

@@ -10,9 +10,16 @@ from sglang.srt.utils.custom_op import register_custom_op
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+_SUPPORTED_INPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @cache_once
 def per_tensor_quant_fp8_module(is_static: bool, dtype: torch.dtype) -> Module:
+    if dtype not in _SUPPORTED_INPUT_DTYPES:
+        raise ValueError(
+            f"Unsupported input dtype {dtype} for per_tensor_quant_fp8. "
+            f"Supported: {_SUPPORTED_INPUT_DTYPES}"
+        )
     args = make_cpp_args(is_static, dtype)
     return load_jit(
         "per_tensor_quant_fp8",
@@ -47,6 +54,11 @@ def per_tensor_quant_fp8(
 
 @cache_once
 def _jit_per_tensor_absmax_fp8_module(dtype: torch.dtype) -> Module:
+    if dtype not in _SUPPORTED_INPUT_DTYPES:
+        raise ValueError(
+            f"Unsupported input dtype {dtype} for per_tensor_absmax_fp8. "
+            f"Supported: {_SUPPORTED_INPUT_DTYPES}"
+        )
     args = make_cpp_args(dtype)
     return load_jit(
         "per_tensor_absmax_fp8",

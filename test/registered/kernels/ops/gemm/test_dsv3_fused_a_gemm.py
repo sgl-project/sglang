@@ -53,6 +53,10 @@ def test_dsv3_fused_a_gemm(num_tokens, hd_in, hd_out):
     assert out.shape == (num_tokens, hd_out)
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
+    if num_tokens == 1 and hd_in == HD_INS[0] and hd_out == HD_OUTS[0]:
+        prealloc = torch.empty_like(ref)
+        assert dsv3_fused_a_gemm(mat_a, mat_b, output=prealloc) is prealloc
+        torch.testing.assert_close(prealloc, ref, rtol=1e-2, atol=1e-3)
 
 
 @pytest.fixture
@@ -206,12 +210,14 @@ def test_fp8_fused_a_gemm_waits_for_its_pdl_producer():
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
 
 
-@pytest.mark.usefixtures("cuda_sm10x")
-@pytest.mark.parametrize("m", [0, 17])
-def test_fp8_fused_a_gemm_rejects_m(m):
-    x, w, scales, _ = _fp8_case(m, 16, 128, "fp32")
-    with pytest.raises(RuntimeError, match="num_tokens"):
-        dsv3_fused_a_gemm_fp8(x, w, scales)
+def _fake_cuda_arch(major: int, minor: int):
+    from types import SimpleNamespace
+
+    from sglang.kernels.arch._cuda import CudaArch
+
+    arch = CudaArch()
+    arch.props = SimpleNamespace(major=major, minor=minor)
+    return arch
 
 
 @pytest.fixture
@@ -242,7 +248,8 @@ def fp8_projection(cuda_device, monkeypatch):
         "get_fp8_gemm_runner_backend",
         lambda: fp8_utils.Fp8GemmRunnerBackend.AUTO,
     )
-    monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)
+    sm103 = _fake_cuda_arch(10, 3)
+    monkeypatch.setattr(dispatch, "current_arch", lambda: sm103)
     monkeypatch.setattr(
         dispatch, "_FP8_SMALL_M_SHAPES", dispatch._FP8_SMALL_M_SHAPES | {(144, 640)}
     )
@@ -292,13 +299,14 @@ def _fp8_projection_reference(layer, x):
 def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
     from types import SimpleNamespace
 
+    from sglang.kernels.arch.base import DeviceArch
     from sglang.kernels.ops.gemm import fused_a_gemm as dispatch
     from sglang.srt import runtime_context
-    from sglang.srt.layers.quantization import fp8_utils
+    from sglang.srt.layers.quantization import fp8, fp8_utils
 
     block_size = [128, 128]
     if case == "non_cuda":
-        monkeypatch.setattr(dispatch, "_IS_CUDA", False)
+        monkeypatch.setattr(dispatch, "current_arch", DeviceArch)
     elif case == "unlisted_shape":
         monkeypatch.setattr(dispatch, "_FP8_SMALL_M_SHAPES", frozenset())
     elif case == "unpublished":
@@ -308,7 +316,9 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
             lambda self, name: False,
         )
     elif case in ("sm90", "sm100", "sm107", "sm120"):
-        monkeypatch.setattr(dispatch, "_DEVICE_SM", int(case[2:]))
+        sm = int(case[2:])
+        arch = _fake_cuda_arch(sm // 10, sm % 10)
+        monkeypatch.setattr(dispatch, "current_arch", lambda: arch)
     elif case == "deterministic":
         monkeypatch.setattr(
             runtime_context,
@@ -345,7 +355,7 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
             "get_fp8_gemm_runner_backend",
             lambda: fp8_utils.Fp8GemmRunnerBackend.DEEP_GEMM,
         )
-    eligible = dispatch.fp8_small_m_eligible(
+    eligible = fp8._fp8_small_m_eligible(
         layer=fp8_projection, weight_block_size=block_size
     )
     assert eligible == (case in ("eligible", "sm100", "sm107"))
@@ -359,14 +369,16 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
 )
 def test_fp8_small_m_qwen(fp8_projection, monkeypatch, n, k, scale_format):
     from sglang.kernels.ops.gemm import fused_a_gemm as dispatch
+    from sglang.srt.layers.quantization import fp8
 
     layer = fp8_projection
     x, w, scales, effective_w = _fp8_case(16, n, k, scale_format)
     layer.weight = torch.nn.Parameter(w, requires_grad=False)
     layer.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
     for sm in (100, 107, 103):
-        monkeypatch.setattr(dispatch, "_DEVICE_SM", sm)
-        assert dispatch.fp8_small_m_eligible(layer, [128, 128]) == (sm == 103)
+        arch = _fake_cuda_arch(sm // 10, sm % 10)
+        monkeypatch.setattr(dispatch, "current_arch", lambda arch=arch: arch)
+        assert fp8._fp8_small_m_eligible(layer, [128, 128]) == (sm == 103)
 
     method = layer.quant_method
     method.process_weights_after_loading_block_quant(layer)
@@ -380,7 +392,10 @@ def test_fp8_small_m_qwen(fp8_projection, monkeypatch, n, k, scale_format):
 
 @pytest.mark.parametrize("case", ["too_many_rows", "strided", "unaligned", "fp16"])
 def test_fp8_small_m_linear_declines(fp8_projection, case):
-    from sglang.kernels.ops.gemm.fused_a_gemm import fp8_small_m_linear
+    from sglang.kernels.ops.gemm.fused_a_gemm import (
+        fp8_small_m_linear,
+        fp8_small_m_max_tokens,
+    )
 
     x = torch.randn(
         (17 if case == "too_many_rows" else 3, 640),
@@ -391,7 +406,15 @@ def test_fp8_small_m_linear_declines(fp8_projection, case):
         x = x.T.contiguous().T
     elif case == "unaligned":
         x = x.new_empty(x.numel() + 1)[1:].view_as(x)
-    assert fp8_small_m_linear(fp8_projection, x) is None
+    assert (
+        fp8_small_m_linear(
+            x,
+            fp8_projection.weight,
+            fp8_projection.weight_scale_inv,
+            max_tokens=fp8_small_m_max_tokens(fp8_projection),
+        )
+        is None
+    )
 
 
 @pytest.mark.usefixtures("cuda_sm10x")

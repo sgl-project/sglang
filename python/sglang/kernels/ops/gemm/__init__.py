@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
     from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
+_SM80_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
@@ -359,7 +360,7 @@ register_op(
     spec.CUDA_ONLY,
     module="flashinfer_bmm_fp8",
 )
-register_op("gemm.dsv3_fused_a_gemm", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("gemm.dsv3_fused_a_gemm", KernelBackend.JIT, spec.CUDA_SM90_PLUS)
 register_op(
     "gemm.dsv3_fused_a_gemm_fp8",
     KernelBackend.JIT,
@@ -600,7 +601,7 @@ register_op(
     target="sglang.kernels.ops.gemm.sm120_nvfp4_moe:try_nvfp4_moe",
 )
 register_op(
-    "gemm.gptq_marlin_gemm", KernelBackend.JIT, spec.CUDA_ONLY, module="gptq_marlin"
+    "gemm.gptq_marlin_gemm", KernelBackend.JIT, _SM80_PLUS, module="gptq_marlin"
 )
 register_op(
     "gemm.rel_proj_small_t",
@@ -703,8 +704,8 @@ for _fn in ("hopper_fp8_block32_gemv_bf16", "hopper_fp8_block32_gemv_fp8"):
     )
 del _fn
 register_op("gemm.blackwell_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM10X)
-register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
-register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, _SM80_PLUS)
+register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, _SM80_PLUS)
 
 
 for _dtype in ("int8", "w4a8"):

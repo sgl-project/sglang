@@ -13,11 +13,12 @@
 # ==============================================================================
 from __future__ import annotations
 
-import os
 from typing import Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import print_info_once
 
@@ -117,19 +118,13 @@ def maybe_enable_geglu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     mlp._enable_geglu_fp4_quant_fusion = False
     mlp._down_input_scale_inv_1d = None
     # FlashInfer 4-over-6 uses a different scale search.
-    if os.getenv("FLASHINFER_NVFP4_4OVER6", "").strip().lower() not in {
-        "",
-        "0",
-        "false",
-        "off",
-        "no",
-    }:
+    if envs.FLASHINFER_NVFP4_4OVER6.get():
         return
-    from sglang.srt.utils import get_device_capability, is_cuda
-
-    if not is_cuda() or get_device_capability()[0] < 10:
+    if not current_arch().is_sm_at_least(10):
         return
     if not _supports_fp4_input_fusion(mlp.gate_up_proj, mlp.down_proj):
+        return
+    if mlp.down_proj.params_dtype != torch.bfloat16:
         return
     mlp._enable_geglu_fp4_quant_fusion = True
     mlp.down_proj._accepts_prequantized_fp4 = True
@@ -142,11 +137,7 @@ def can_run_geglu_fp4_quant_fusion(
     return (
         mlp._enable_geglu_fp4_quant_fusion
         and not isinstance(gate_up, tuple)
-        and gate_up.is_cuda
         and gate_up.dim() == 2
-        and gate_up.dtype == torch.bfloat16
-        and gate_up.is_contiguous()
-        and gate_up.data_ptr() % 32 == 0
         and not torch.compiler.is_compiling()
         and not get_forward().sp_active
         and not hasattr(mlp.down_proj, "base_layer")

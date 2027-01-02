@@ -16,6 +16,10 @@ from sglang.kernels.ops.gemm.router_gate_matvec import (
     ROUTER_GATE_MATVEC_MAX_M,
     router_gate_matvec,
 )
+from sglang.kernels.ops.gemm.router_gate_matvec_cuda import (
+    router_gate_matvec_cuda,
+    use_router_gate_matvec_cuda,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     block_quant_fp8,
     is_fp8_fnuz,
@@ -951,12 +955,24 @@ class BailingMoEGate(nn.Module):
         else:
             self.expert_bias = None
 
+        self._use_matvec = self.params_dtype in (torch.float32, torch.bfloat16)
+        self._use_cuda_matvec = (
+            self._use_matvec
+            and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+            and current_arch().is_sm(9, 0)
+            and use_router_gate_matvec_cuda(
+                config.num_experts, config.hidden_size, self.params_dtype
+            )
+        )
+
     def forward(self, hidden_states):
         if (
-            hidden_states.is_cuda
+            self._use_matvec
+            and hidden_states.is_cuda
             and 0 < hidden_states.shape[0] <= ROUTER_GATE_MATVEC_MAX_M
-            and self.weight.dtype in (torch.float32, torch.bfloat16)
         ):
+            if self._use_cuda_matvec and hidden_states.dtype == torch.bfloat16:
+                return router_gate_matvec_cuda(hidden_states, self.weight)
             # Decode-sized M: one fp32-accumulating triton matvec for either
             # gate dtype. Cold-cache (rotating weights) it beats the library
             # path up to M=8 — by ~2.6-3x at the bs=1 verify shape (M=4) —

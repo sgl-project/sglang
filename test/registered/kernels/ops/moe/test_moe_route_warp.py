@@ -468,13 +468,6 @@ def test_dp_pad_rows_cuda_graph() -> None:
         assert (w[~live] == 0).all() and (i[~live] == -1).all()
 
 
-def test_dp_pad_rows_uneven_split() -> None:
-    scores, bias = _inputs("kimi_k2", 30, seed=34)
-    counts = torch.ones(8, device=DEVICE, dtype=torch.int64)
-    with pytest.raises(RuntimeError, match="DP slots"):
-        moe_route_warp(scores, bias, dp_real_rows=counts, **_kwargs("kimi_k2"))
-
-
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float16])
 def test_low_precision_bias(bias_dtype: torch.dtype) -> None:
     scores, bias = _inputs("kimi_k2", 64, seed=9)

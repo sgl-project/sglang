@@ -17,6 +17,8 @@
 // BLOCK_DIM, SM_VER, NUM_ITERS) so each unique shape is compiled once via
 // sglang's tvm-ffi load_jit cache.
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -214,7 +216,7 @@ __global__ void ipm_solve_kernel(
     __syncthreads();
   }
 
-  // Compute residual ‖A x - b‖_inf for the convergence check.
+  // Compute residual ||A x - b||_inf for the convergence check.
   matmul_NT<NC, 1, NV, SM_VER, BLOCK_DIM>(a[0], x, ax2c);
   if (tid < 32) {
     max_residual = 0.f;
@@ -253,16 +255,14 @@ void ipm_solve(tvm::ffi::TensorView A, tvm::ffi::TensorView b, tvm::ffi::TensorV
   TensorMatcher({NV}).with_dtype<float>().with_device<kDLGPU>(device_).verify(c);
   TensorMatcher({NV}).with_dtype<float>().with_device<kDLGPU>(device_).verify(result);
 
-  const DLDevice device = device_.unwrap();
-  const size_t smem_bytes = sizeof(ipm_smem<NC, NV>);
-
-  using KernelT = void (*)(float*, const float*, const float*, const float*);
-  KernelT kernel = ipm_solve_kernel<NC, NV, BLOCK_DIM, SM_VER, NUM_ITERS>;
+  const auto device = device_.unwrap();
+  constexpr size_t smem_bytes = sizeof(ipm_smem<NC, NV>);
+  constexpr auto kernel = ipm_solve_kernel<NC, NV, BLOCK_DIM, SM_VER, NUM_ITERS>;
 
   // Opt in to >48 KB dynamic shared memory if needed (Hopper supports up to
   // 228 KB per block).
-  if (smem_bytes > 48 * 1024) {
-    runtime::set_max_dynamic_smem(kernel, smem_bytes);
+  if constexpr (smem_bytes > 48 * 1024) {
+    runtime::set_max_dynamic_smem_per_device<kernel>(device, smem_bytes);
   }
 
   LaunchKernel(/*grid_dim=*/1, /*block_dim=*/BLOCK_DIM, device, smem_bytes)(

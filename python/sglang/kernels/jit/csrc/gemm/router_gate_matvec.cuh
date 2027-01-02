@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -164,21 +166,25 @@ struct RouterGateMatvecKernel {
   static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView w, const tvm::ffi::TensorView out) {
     using namespace host;
 
+    constexpr int64_t kXAlign = GateVec<WT>::kElems * sizeof(bf16_t);
+    constexpr int64_t kWAlign = GateVec<WT>::kElems * sizeof(WT);
+    constexpr uint32_t kChunk = kGateThreads * GateVec<WT>::kElems;
+
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
     auto M = SymbolicSize{"M"};
     auto E = SymbolicSize{"E"};
     auto K = SymbolicSize{"K"};
-    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({E, K}).with_dtype<WT>().with_device(device).verify(w);
+    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kXAlign).verify(x);
+    TensorMatcher({E, K}).with_dtype<WT>().with_device(device).ensure_alignment(kWAlign).verify(w);
     TensorMatcher({M, E}).with_dtype<fp32_t>().with_device(device).verify(out);
 
     const auto m = static_cast<uint32_t>(M.unwrap());
     const auto e = static_cast<uint32_t>(E.unwrap());
     const auto k = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(m >= 1 && m <= kMaxM, "M must be in [1, kMaxM]");
-    RuntimeCheck(k % (kGateThreads * GateVec<WT>::kElems) == 0, "K must be a multiple of the block chunk");
-    RuntimeCheck(e % kRows == 0, "E must be a multiple of kRows");
+    CHECK_HOST(m >= 1 && m <= kMaxM) << m;
+    CHECK_HOST(e >= kRows && e % kRows == 0) << e;
+    CHECK_HOST(k >= kChunk && k % kChunk == 0) << k;
 
     LaunchKernel(e / kRows, kGateThreads, device.unwrap())(
         router_gate_matvec_kernel<WT, kMaxM, kRows>,

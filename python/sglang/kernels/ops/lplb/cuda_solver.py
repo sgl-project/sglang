@@ -18,6 +18,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.ops.lplb.shmem_budget import assert_fits
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -30,18 +31,16 @@ DISPATCH_BLOCK_DIM = 256
 DEFAULT_NUM_ITERS = 5
 
 
-def _sm_ver() -> int:
-    cuda = current_arch().cuda
-    assert cuda is not None, "the LPLB CUDA solver needs an NVIDIA GPU"
-    return cuda.sm_version * 10
-
-
 @cache_once
-def _ipm_module(
-    nc: int, nv: int, block_dim: int, num_iters: int, sm_ver: int
-) -> Module:
+def _ipm_module(nc: int, nv: int, block_dim: int, num_iters: int) -> Module:
     """JIT-compile the IPM kernel for one shape. Cached for the process lifetime."""
-    args = make_cpp_args(nc, nv, block_dim, sm_ver, num_iters)
+    arch = current_arch()
+    if not arch.is_sm_at_least(9):
+        raise RuntimeError(
+            "LPLB CUDA IPM solver requires NVIDIA SM 9.0+ (Hopper or newer)"
+        )
+    assert_fits(nc, nv)
+    args = make_cpp_args(nc, nv, block_dim, arch.cuda.sm_version * 10, num_iters)
     # The kernel uses cuBLASDx (header-only) for the GEMMs and a hand-written
     # block-level Cholesky for the POSV. No -rdc=true / static-lib linkage
     # required, so sglang's tvm-ffi load_jit handles the build with the
@@ -64,7 +63,7 @@ def warmup(
     """JIT-compile the kernel for ``(nc, nv)`` so the first real solve isn't
     paying the compile cost. Raises on compile or launch failure.
     """
-    module = _ipm_module(nc, nv, DEFAULT_BLOCK_DIM, num_iters, _sm_ver())
+    module = _ipm_module(nc, nv, DEFAULT_BLOCK_DIM, num_iters)
     # Trigger any first-call lazy initialization.
     A = torch.zeros(nc, nv, dtype=torch.float32, device=device)
     b = torch.zeros(nc, dtype=torch.float32, device=device)
@@ -100,13 +99,8 @@ def solve_ipm(
         x: Solution vector, shape ``(NV,)``, float32. The kernel writes 0.5
         for every entry on non-convergence (matches the prior Numba behavior).
     """
-    assert A.is_cuda and b.is_cuda and c.is_cuda
-    assert A.dtype == torch.float32
     nc, nv = A.shape
-    assert b.shape == (nc,), f"b shape mismatch: {b.shape} vs ({nc},)"
-    assert c.shape == (nv,), f"c shape mismatch: {c.shape} vs ({nv},)"
-
-    module = _ipm_module(nc, nv, DEFAULT_BLOCK_DIM, num_iters, _sm_ver())
+    module = _ipm_module(nc, nv, DEFAULT_BLOCK_DIM, num_iters)
     if result is None:
         result = torch.empty(nv, dtype=torch.float32, device=A.device)
     module.ipm_solve(A, b, c, result)
@@ -239,17 +233,12 @@ def dispatch_probability(
     original_shape = topk_ids.shape
     flat_ids = topk_ids.reshape(-1).contiguous().to(torch.int32)
     n = flat_ids.shape[0]
-    num_logical, max_copies = log2phy_prob.shape
-    assert log2phy_map.shape == (num_logical, max_copies)
+    _, max_copies = log2phy_prob.shape
     map32 = log2phy_map.contiguous().to(torch.int32)
 
     out = torch.empty(n, dtype=torch.int32, device=topk_ids.device)
     if random_vals is None:
         random_vals = torch.rand(n, dtype=torch.float32, device=topk_ids.device)
-    else:
-        assert random_vals.shape == (n,), (
-            f"random_vals must be shape ({n},), got {tuple(random_vals.shape)}"
-        )
     module = _dispatch_module(max_copies, DISPATCH_BLOCK_DIM)
     module.dispatch_probability(out, flat_ids, log2phy_prob, map32, random_vals)
     return out.view(original_shape).to(topk_ids.dtype)

@@ -24,6 +24,8 @@ limitations under the License.
 // using fused scatter for eligible shapes and two kernels otherwise. Larger
 // domains keep the old path through the Python dispatcher.
 
+#pragma once
+
 #include <sgl_kernel/bits.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -34,6 +36,8 @@ limitations under the License.
 #include <tvm/ffi/container/tensor.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 
 #ifndef WARP_SIZE
 #define WARP_SIZE 32
@@ -486,74 +490,99 @@ struct MoeLoraMergedAlignKernel {
   run(tvm::ffi::TensorView topk_ids,
       tvm::ffi::TensorView token_lora_mapping,
       tvm::ffi::TensorView token_lora_mask,
-      int64_t num_experts,
-      int64_t block_size,
+      int32_t num_experts,
+      int32_t block_size,
       tvm::ffi::TensorView sorted_token_ids,
       tvm::ffi::TensorView expert_ids,
       tvm::ffi::TensorView num_tokens_post_pad,
       tvm::ffi::TensorView cumsum_buffer,
-      bool pad_sorted_token_ids,
-      int64_t top_k,
-      int64_t num_experts_for_weight,
-      int64_t local_expert_offset,
-      int64_t local_num_experts,
+      int32_t num_experts_for_weight,
+      int32_t local_expert_offset,
+      int32_t local_num_experts,
       bool ep_local,
       bool shared_outer,
       bool do_skip,
       bool compact,
       bool fuse_scatter,
       tvm::ffi::Optional<tvm::ffi::TensorView> adapter_enabled,
-      int64_t num_slots,
-      int64_t enabled_stride) {
+      int32_t num_slots) {
     using namespace host;
 
-    auto device = topk_ids.device();
-    const cudaStream_t stream = LaunchKernel::resolve_device(device);
+    auto num_tokens_sym = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
 
-    int threads = 1024;
-    threads = ((threads + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
+    TensorMatcher({num_tokens_sym, -1}).with_dtype<scalar_t>().with_device(device).verify(topk_ids);
+    TensorMatcher({num_tokens_sym}).with_dtype<int32_t>().with_device(device).verify(token_lora_mapping);
+    TensorMatcher({num_tokens_sym}).with_dtype(DLDataType{kDLBool, 8, 1}).with_device(device).verify(token_lora_mask);
+    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).ensure_alignment(16).verify(sorted_token_ids);
+    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(expert_ids);
+    if constexpr (WriteInactivePrefixCount) {
+      TensorMatcher({2}).with_dtype<int32_t>().with_device(device).ensure_alignment(8).verify(num_tokens_post_pad);
+    } else {
+      TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_tokens_post_pad);
+    }
+    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(cumsum_buffer);
 
-    int64_t max_num_tokens_padded = sorted_token_ids.size(0);
+    constexpr int32_t kThreads = 1024;
+    constexpr int32_t kMaxBuckets = 1024;
 
-    // num_experts here is the bucket count. Non-compact: virtual_num_experts+1
-    // (typically 385). Compact: local_num_experts+1 (typically 49). Both use the
-    // same single-block align path (valid for any bucket count <= 1024 that fits
-    // shared memory); the v2 (>1024) regime keeps the old path via the wrapper.
-    RuntimeCheck(
-        num_experts <= 1024, "moe_lora_merged_align: num_experts (bucket count) must be <= 1024, got ", num_experts);
-    const scalar_t* topk_ids_ptr = static_cast<const scalar_t*>(topk_ids.data_ptr());
-    const int32_t* tlm_ptr = static_cast<const int32_t*>(token_lora_mapping.data_ptr());
-    bool* token_lora_mask_ptr = static_cast<bool*>(token_lora_mask.data_ptr());
-    int32_t* sorted_token_ids_ptr = static_cast<int32_t*>(sorted_token_ids.data_ptr());
-    int32_t* expert_ids_ptr = static_cast<int32_t*>(expert_ids.data_ptr());
-    int32_t* num_tokens_post_pad_ptr = static_cast<int32_t*>(num_tokens_post_pad.data_ptr());
-    int32_t* cumsum_buffer_ptr = static_cast<int32_t*>(cumsum_buffer.data_ptr());
-    size_t numel = topk_ids.numel();
+    const auto top_k = topk_ids.size(1);
+    const auto numel = topk_ids.numel();
+    CHECK_HOST(top_k > 0);
+    CHECK_HOST(block_size > 0) << block_size;
+    // num_experts is the bucket count (virtual_num_experts + 1, or local_num_experts + 1 when compact).
+    CHECK_HOST(num_experts > 0 && num_experts <= kMaxBuckets) << num_experts;
+    CHECK_HOST(num_experts_for_weight > 0) << num_experts_for_weight;
+    CHECK_HOST(num_slots >= 0) << num_slots;
+    CHECK_HOST(!ep_local || (local_expert_offset >= 0 && local_num_experts >= 0))
+        << local_expert_offset << ' ' << local_num_experts;
+    if (compact) {
+      CHECK_HOST(ep_local && !shared_outer && num_slots <= 1);
+      CHECK_HOST(local_num_experts < num_experts) << local_num_experts << ' ' << num_experts;
+    } else {
+      const auto required_buckets = static_cast<int64_t>(num_slots) * num_experts_for_weight + 1;
+      CHECK_HOST(required_buckets <= num_experts) << required_buckets << ' ' << num_experts;
+    }
+
     const int32_t* enabled_ptr = nullptr;
+    int64_t enabled_stride = 0;
     if constexpr (HasAdapterEnabled) {
       CHECK_HOST(adapter_enabled.has_value());
-      TensorMatcher({num_slots})
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .with_strides({enabled_stride})
-          .verify(adapter_enabled.value());
-      enabled_ptr = static_cast<const int32_t*>(adapter_enabled.value().data_ptr());
+      const auto enabled_view = adapter_enabled.value();
+      TensorMatcher({num_slots}).with_strides({-1}).with_dtype<int32_t>().with_device(device).verify(enabled_view);
+      enabled_stride = enabled_view.stride(0);
+      enabled_ptr = static_cast<const int32_t*>(enabled_view.data_ptr());
+    } else {
+      CHECK_HOST(!adapter_enabled.has_value());
     }
-    TensorMatcher({WriteInactivePrefixCount ? 2 : 1})
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .ensure_alignment(WriteInactivePrefixCount ? 8 : 4)
-        .verify(num_tokens_post_pad);
 
-    const size_t scan_size = host::round_up_pow2(static_cast<uint32_t>(num_experts));
+    const auto active_buckets = std::min<int64_t>(numel, do_skip ? num_experts - 1 : num_experts);
+    const auto min_m_blocks = active_buckets == 0 ? 0 : (numel - active_buckets) / block_size + active_buckets;
+    const auto min_tokens_padded = min_m_blocks * block_size;
+    const auto max_num_tokens_padded = sorted_token_ids.size(0);
+    CHECK_HOST(max_num_tokens_padded >= min_tokens_padded) << max_num_tokens_padded << ' ' << min_tokens_padded;
+    CHECK_HOST(expert_ids.size(0) >= min_m_blocks) << expert_ids.size(0) << ' ' << min_m_blocks;
+    CHECK_HOST(cumsum_buffer.size(0) >= num_experts + 1) << cumsum_buffer.size(0) << ' ' << num_experts;
+
+    const auto dl_device = device.unwrap();
+    const auto* topk_ids_ptr = static_cast<const scalar_t*>(topk_ids.data_ptr());
+    const auto* tlm_ptr = static_cast<const int32_t*>(token_lora_mapping.data_ptr());
+    auto* token_lora_mask_ptr = static_cast<bool*>(token_lora_mask.data_ptr());
+    auto* sorted_token_ids_ptr = static_cast<int32_t*>(sorted_token_ids.data_ptr());
+    auto* expert_ids_ptr = static_cast<int32_t*>(expert_ids.data_ptr());
+    auto* num_tokens_post_pad_ptr = static_cast<int32_t*>(num_tokens_post_pad.data_ptr());
+    auto* cumsum_buffer_ptr = static_cast<int32_t*>(cumsum_buffer.data_ptr());
+
+    const auto scan_size = static_cast<int32_t>(host::round_up_pow2(static_cast<uint32_t>(num_experts)));
 
     if (fuse_scatter) {
-      // One block does fill + histogram + scan + expert_ids + scatter. Extra
-      // shared for the scatter cursor [num_experts] and cached virtual ids [numel].
-      const size_t shmem =
-          (num_experts + (num_experts + 1) + scan_size + WARP_SIZE + num_experts + numel) * sizeof(int32_t);
-      auto fused = moe_lora_merged::fused_align_scatter_kernel<scalar_t, HasAdapterEnabled, WriteInactivePrefixCount>;
-      LaunchKernel(dim3(1), dim3(threads), stream, shmem)(
+      constexpr auto fused =
+          moe_lora_merged::fused_align_scatter_kernel<scalar_t, HasAdapterEnabled, WriteInactivePrefixCount>;
+      // Extra shared memory for the scatter cursor [num_experts] and cached virtual ids [numel].
+      // The Python wrapper caps fused_shmem at 47 KiB (within the 48 KiB default smem limit).
+      const auto shmem = (numel + num_experts * 3 + 1 + scan_size + WARP_SIZE) * sizeof(int32_t);
+      LaunchKernel(dim3(1), dim3(kThreads), dl_device, shmem)(
           fused,
           topk_ids_ptr,
           tlm_ptr,
@@ -561,31 +590,31 @@ struct MoeLoraMergedAlignKernel {
           sorted_token_ids_ptr,
           expert_ids_ptr,
           num_tokens_post_pad_ptr,
-          (int32_t)num_experts,
-          (int32_t)block_size,
-          numel,
+          num_experts,
+          block_size,
+          static_cast<std::size_t>(numel),
           cumsum_buffer_ptr,
-          (int32_t)scan_size,
-          (int32_t)max_num_tokens_padded,
-          (int)top_k,
-          (int)num_experts_for_weight,
-          (int)local_expert_offset,
-          (int)local_num_experts,
+          scan_size,
+          static_cast<int32_t>(max_num_tokens_padded),
+          static_cast<int>(top_k),
+          num_experts_for_weight,
+          local_expert_offset,
+          local_num_experts,
           ep_local,
           shared_outer,
           do_skip,
           compact,
           enabled_ptr,
-          static_cast<int>(num_slots),
+          num_slots,
           enabled_stride);
       return;
     }
 
-    const size_t shared_mem_size = (num_experts + (num_experts + 1) + scan_size + WARP_SIZE) * sizeof(int32_t);
+    const auto shared_mem_size = (num_experts * 2 + 1 + scan_size + WARP_SIZE) * sizeof(int32_t);
 
-    auto align_kernel =
+    constexpr auto align_kernel =
         moe_lora_merged::moe_align_block_size_kernel<scalar_t, HasAdapterEnabled, WriteInactivePrefixCount>;
-    LaunchKernel(dim3(2), dim3(threads), stream, shared_mem_size)(
+    LaunchKernel(dim3(2), dim3(kThreads), dl_device, shared_mem_size)(
         align_kernel,
         topk_ids_ptr,
         tlm_ptr,
@@ -593,50 +622,49 @@ struct MoeLoraMergedAlignKernel {
         sorted_token_ids_ptr,
         expert_ids_ptr,
         num_tokens_post_pad_ptr,
-        (int32_t)num_experts,
-        (int32_t)block_size,
-        numel,
+        num_experts,
+        block_size,
+        static_cast<std::size_t>(numel),
         cumsum_buffer_ptr,
-        pad_sorted_token_ids,
-        (int32_t)scan_size,
-        (int32_t)max_num_tokens_padded,
-        (int)top_k,
-        (int)num_experts_for_weight,
-        (int)local_expert_offset,
-        (int)local_num_experts,
+        true,
+        scan_size,
+        static_cast<int32_t>(max_num_tokens_padded),
+        static_cast<int>(top_k),
+        num_experts_for_weight,
+        local_expert_offset,
+        local_num_experts,
         ep_local,
         shared_outer,
         do_skip,
         compact,
         enabled_ptr,
-        static_cast<int>(num_slots),
+        num_slots,
         enabled_stride);
 
     if (numel == 0) return;
 
-    const int block_threads = std::min(256, threads);
-    const int num_blocks = (numel + block_threads - 1) / block_threads;
-    const int max_blocks = 65535;
-    const int actual_blocks = std::min(num_blocks, max_blocks);
+    constexpr int32_t kSortThreads = 256;
+    constexpr int64_t kMaxBlocks = 65535;
+    const auto actual_blocks = static_cast<uint32_t>(std::min(host::div_ceil(numel, kSortThreads), kMaxBlocks));
 
-    auto sort_kernel = moe_lora_merged::count_and_sort_expert_tokens_kernel<scalar_t, HasAdapterEnabled>;
-    LaunchKernel(dim3(actual_blocks), dim3(block_threads), stream)(
+    constexpr auto sort_kernel = moe_lora_merged::count_and_sort_expert_tokens_kernel<scalar_t, HasAdapterEnabled>;
+    LaunchKernel(dim3(actual_blocks), dim3(kSortThreads), dl_device)(
         sort_kernel,
         topk_ids_ptr,
         tlm_ptr,
         sorted_token_ids_ptr,
         cumsum_buffer_ptr,
-        numel,
-        (int)top_k,
-        (int)num_experts_for_weight,
-        (int)local_expert_offset,
-        (int)local_num_experts,
+        static_cast<std::size_t>(numel),
+        static_cast<int>(top_k),
+        num_experts_for_weight,
+        local_expert_offset,
+        local_num_experts,
         ep_local,
         shared_outer,
         do_skip,
         compact,
         enabled_ptr,
-        static_cast<int>(num_slots),
+        num_slots,
         enabled_stride);
   }
 };

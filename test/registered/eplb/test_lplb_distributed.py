@@ -116,6 +116,11 @@ def test_dispatch_probability_matches_torch_reference():
         f"{(cuda_out != torch_out).sum().item()}/{cuda_out.numel()} mismatches"
     )
 
+    # Empty batch (idle DP-attention rank) must return an empty tensor without crashing.
+    empty_ids = torch.empty((0, topk), dtype=torch.int32, device=device)
+    empty_out = dispatch_probability(empty_ids, log2phy_prob, log2phy_map)
+    assert empty_out.shape == (0, topk) and empty_out.dtype == torch.int32
+
 
 @pytest.mark.skipif(
     not torch.cuda.is_available(),

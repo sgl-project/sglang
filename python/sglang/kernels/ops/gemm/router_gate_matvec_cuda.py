@@ -10,9 +10,10 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_MAX_M = 8
 _THREADS = 256
 _ROWS = 4  # measured best on H20
+_MAX_ROWS = 8
+_SUPPORTED_WEIGHT_DTYPES = (torch.float32, torch.bfloat16)
 
 
 def _max_m_bucket(m: int) -> int:
@@ -23,45 +24,41 @@ def _max_m_bucket(m: int) -> int:
 def _jit_router_gate_matvec_module(
     w_dtype: torch.dtype, max_m: int, rows: int
 ) -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("router_gate_matvec_cuda requires CUDA SM80+")
+    if w_dtype not in _SUPPORTED_WEIGHT_DTYPES:
+        raise ValueError(
+            "router_gate_matvec_cuda requires float32 or bfloat16 weights, "
+            f"got {w_dtype}"
+        )
     args = make_cpp_args(w_dtype, max_m, rows)
     return load_jit(
         "router_gate_matvec",
         *args,
         cuda_files=["gemm/router_gate_matvec.cuh"],
         cuda_wrappers=[("run", f"sglang::RouterGateMatvecKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
 def use_router_gate_matvec_cuda(
-    x: torch.Tensor, weight: torch.Tensor, rows: int = _ROWS
+    e: int, k: int, weight_dtype: torch.dtype, rows: int = _ROWS
 ) -> bool:
-    if not (
-        x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()
-    ):
+    """Whether static gate shape/dtype and local GPU arch support the CUDA JIT kernel."""
+    if not current_arch().is_sm_at_least(8):
         return False
-    if weight.dtype not in (torch.float32, torch.bfloat16):
+    if weight_dtype not in _SUPPORTED_WEIGHT_DTYPES or not (1 <= rows <= _MAX_ROWS):
         return False
-    if not weight.is_contiguous():
-        return False
-    m, k = x.shape
-    e = weight.shape[0]
-    chunk = _THREADS * (8 if weight.dtype == torch.bfloat16 else 4)
-    return (
-        1 <= m <= _MAX_M
-        and k % chunk == 0
-        and e % rows == 0
-        and current_arch().is_sm(9)
-    )
+    chunk = _THREADS * (8 if weight_dtype == torch.bfloat16 else 4)
+    return e > 0 and e % rows == 0 and k > 0 and k % chunk == 0
 
 
 def router_gate_matvec_cuda(
     x: torch.Tensor, weight: torch.Tensor, rows: int = _ROWS
 ) -> torch.Tensor:
     """out[M, E] fp32 = x[M, K] (bf16) @ weight[E, K]^T (fp32 or bf16)."""
-    m, k = x.shape
+    m = x.shape[0]
     e = weight.shape[0]
-    out = torch.empty((m, e), dtype=torch.float32, device=x.device)
     module = _jit_router_gate_matvec_module(weight.dtype, _max_m_bucket(m), rows)
+    out = torch.empty((m, e), dtype=torch.float32, device=x.device)
     module.run(x, weight, out)
     return out

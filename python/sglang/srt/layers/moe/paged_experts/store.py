@@ -149,8 +149,7 @@ def pinned_rows_take_direct_io() -> bool:
 
 def accelerator_type() -> str:
     """The current accelerator's device type (cuda, also on ROCm; npu, xpu, ...)."""
-    accelerator = getattr(torch, "accelerator", None)
-    current = accelerator.current_accelerator() if accelerator is not None else None
+    current = torch.accelerator.current_accelerator()
     return current.type if current is not None else "cuda"
 
 
@@ -250,8 +249,16 @@ class HostExpertStore:
                     f"of even size; {name} has {row_bytes} bytes per expert, "
                     f"host strides={host.stride()}, device strides={gpu.stride()}"
                 )
-            hosts.append(_as_int64(paged_experts_host_device_pointer(host)))
-            gpus.append(_as_int64(gpu.data_ptr()))
+            host_ptr = paged_experts_host_device_pointer(host)
+            gpu_ptr = gpu.data_ptr()
+            align = 16 if row_bytes % 16 == 0 else (4 if row_bytes % 4 == 0 else 2)
+            if host_ptr % align != 0 or gpu_ptr % align != 0:
+                raise RuntimeError(
+                    f"Paged experts: {name} rows ({row_bytes} B) require {align}-byte "
+                    f"aligned host/GPU pointers, got host={host_ptr:#x}, gpu={gpu_ptr:#x}"
+                )
+            hosts.append(_as_int64(host_ptr))
+            gpus.append(_as_int64(gpu_ptr))
             sizes.append(row_bytes)
         self._gather_args = [
             torch.tensor(v, dtype=torch.int64, device=gpu.device)

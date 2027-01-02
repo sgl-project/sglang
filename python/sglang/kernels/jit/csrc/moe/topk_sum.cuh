@@ -1,3 +1,5 @@
+#pragma once
+
 // Top-k expert-output sum: out[M, K] = sum_j in[M, topk, K] * scale.
 //
 // Replaces sgl_kernel's moe_sum_reduce_kernel_general (~5.7us at decode
@@ -7,7 +9,7 @@
 // CTAs) is no faster and 128/256 are slower.
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/type.cuh>   // For bf16_t, fp32_t, device::cast
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel
@@ -71,6 +73,8 @@ __global__ void topk_sum_kernel(const TopkSumParams __grid_constant__ params) {
 
 template <int kThreads, bool kUsePDL>
 struct TopkSumKernel {
+  static constexpr uint32_t kVecN = 8;
+  static constexpr int64_t kVecAlign = alignof(device::AlignedVector<bf16_t, kVecN>);
   static constexpr auto kernel = topk_sum_kernel<kThreads, kUsePDL>;
 
   static void run(const tvm::ffi::TensorView in, const tvm::ffi::TensorView out, float scale) {
@@ -82,14 +86,14 @@ struct TopkSumKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({M_, T_, K_}).with_dtype<bf16_t>().with_device(device).verify(in);
-    TensorMatcher({M_, K_}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({M_, T_, K_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kVecAlign).verify(in);
+    TensorMatcher({M_, K_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kVecAlign).verify(out);
 
     const auto M = static_cast<uint32_t>(M_.unwrap());
     const auto topk = static_cast<uint32_t>(T_.unwrap());
     const auto K = static_cast<uint32_t>(K_.unwrap());
 
-    RuntimeCheck(K % 8 == 0, "K must be divisible by 8 for vectorized loads");
+    CHECK_HOST(K > 0 && K % kVecN == 0) << K;
     if (M == 0) return;
 
     const auto params = TopkSumParams{
@@ -100,8 +104,8 @@ struct TopkSumKernel {
         .scale = scale,
     };
 
-    const uint32_t n_vecs = K / 8;
-    dim3 grid((n_vecs + kThreads - 1) / kThreads, M);
+    const auto blocks_k = div_ceil(K / kVecN, kThreads);
+    dim3 grid(blocks_k, M);
     LaunchKernel(grid, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };
@@ -160,6 +164,8 @@ __global__ void topk_sum_masked_kernel(const TopkSumMaskedParams<idx_t> __grid_c
 
 template <int kThreads, bool kUsePDL, typename idx_t>
 struct TopkSumMaskedKernel {
+  static constexpr uint32_t kVecN = 8;
+  static constexpr int64_t kVecAlign = alignof(device::AlignedVector<bf16_t, kVecN>);
   static constexpr auto kernel = topk_sum_masked_kernel<kThreads, kUsePDL, idx_t>;
 
   static void
@@ -172,15 +178,15 @@ struct TopkSumMaskedKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({M_, T_, K_}).with_dtype<bf16_t>().with_device(device).verify(in);
+    TensorMatcher({M_, T_, K_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kVecAlign).verify(in);
     TensorMatcher({M_, T_}).with_dtype<idx_t>().with_device(device).verify(topk_ids);
-    TensorMatcher({M_, K_}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({M_, K_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kVecAlign).verify(out);
 
     const auto M = static_cast<uint32_t>(M_.unwrap());
     const auto topk = static_cast<uint32_t>(T_.unwrap());
     const auto K = static_cast<uint32_t>(K_.unwrap());
 
-    RuntimeCheck(K % 8 == 0, "K must be divisible by 8 for vectorized loads");
+    CHECK_HOST(K > 0 && K % kVecN == 0) << K;
     if (M == 0) return;
 
     const auto params = TopkSumMaskedParams<idx_t>{
@@ -192,8 +198,8 @@ struct TopkSumMaskedKernel {
         .scale = scale,
     };
 
-    const uint32_t n_vecs = K / 8;
-    dim3 grid(M, (n_vecs + kThreads - 1) / kThreads);
+    const auto blocks_k = div_ceil(K / kVecN, kThreads);
+    dim3 grid(M, blocks_k);
     LaunchKernel(grid, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };

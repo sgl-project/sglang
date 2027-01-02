@@ -371,14 +371,30 @@ def test_sm103_dense_o_proj_w8a16_dispatch_and_parity(monkeypatch, n, k, max_m):
         small_m_w8a16=True,
         small_m_w8a16_max_tokens=0,
     )
-    monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)
+    from sglang.kernels.arch._cuda import CudaArch
+
+    sm103 = CudaArch()
+    sm103.props = SimpleNamespace(major=10, minor=3)
+    monkeypatch.setattr(dispatch, "current_arch", lambda: sm103)
     layer.small_m_w8a16_max_tokens = dispatch.fp8_small_m_max_tokens(layer)
     assert layer.small_m_w8a16_max_tokens == max_m
-    # Cached cutoff is reused without re-inspecting _DEVICE_SM or weight shape.
-    monkeypatch.setattr(dispatch, "_DEVICE_SM", 0)
+    # Cached cutoff is reused without re-inspecting device arch or weight shape.
+    sm0 = CudaArch()
+    sm0.props = SimpleNamespace(major=0, minor=0)
+    monkeypatch.setattr(dispatch, "current_arch", lambda: sm0)
     assert dispatch.fp8_small_m_max_tokens(layer) == max_m
-    assert dispatch.fp8_small_m_linear(layer, x[:max_m]) is not None
-    assert dispatch.fp8_small_m_linear(layer, x[: max_m + 1]) is None
+    assert (
+        dispatch.fp8_small_m_linear(
+            x[:max_m], w, ws, max_tokens=layer.small_m_w8a16_max_tokens
+        )
+        is not None
+    )
+    assert (
+        dispatch.fp8_small_m_linear(
+            x[: max_m + 1], w, ws, max_tokens=layer.small_m_w8a16_max_tokens
+        )
+        is None
+    )
 
     # Upstream BF16 preference must agree with the per-shape small-M token budget.
     from sglang.srt.layers.quantization import fp8_activation

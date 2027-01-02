@@ -652,7 +652,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
     op = "moe.muse_spark_routing"
     priority = (KernelBackend.JIT, KernelBackend.TRITON)
     capabilities = {
-        KernelBackend.JIT: {CapabilityRequirement.CUDA},
+        KernelBackend.JIT: {CapabilityRequirement.cuda(min_sm=(8, 0))},
         KernelBackend.TRITON: {
             CapabilityRequirement.CUDA,
             CapabilityRequirement.HIP,

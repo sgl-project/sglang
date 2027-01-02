@@ -67,7 +67,7 @@ struct MMATrait {
   static constexpr uint32_t kRedPitch = BLOCK_M + 4;  // padded against bank conflicts
   static_assert(kWCopies * kNumWLoadWarps * 32 == BLOCK_M * kChunksPerRow);
   static_assert(kXCopies * kNumXLoadWarps * 32 == BLOCK_N * kChunksPerRow);
-  static_assert(kSteps % 2 == 0 && kNumStages <= kNumKBlocks);
+  static_assert(kSteps % 2 == 0 && kNumStages >= 1 && kNumStages <= kWarpThreads && kNumStages <= kNumKBlocks);
 };
 
 // Tiles are rows of BLOCK_K bf16; 16 B chunk c of row r sits at chunk c ^ (r % 8), so the 8 rows of an ldmatrix matrix
@@ -293,9 +293,9 @@ struct LMHeadMMAKernel {
         .verify(out);
     const auto n = static_cast<uint32_t>(N.unwrap());
     const auto w_rows = static_cast<uint32_t>(W.unwrap());
-    CHECK_HOST(w_rows % BLOCK_M == 0) << "out_features " << w_rows << " must be a multiple of " << BLOCK_M;
+    CHECK_HOST(w_rows > 0 && w_rows % BLOCK_M == 0) << w_rows;
     // One CTA covers every row of x, so each weight byte is read from HBM once.
-    CHECK_HOST(n <= BLOCK_N) << "num_rows " << n << " > " << BLOCK_N;
+    CHECK_HOST(n <= BLOCK_N) << n;
     if (n == 0) return;
     runtime::set_max_dynamic_smem_per_device<kernel>(device_.unwrap(), kSmemBytes);
     LaunchKernel(w_rows / BLOCK_M, Trait::kNumThreads, device_.unwrap(), kSmemBytes)

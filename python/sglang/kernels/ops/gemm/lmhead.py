@@ -1,10 +1,10 @@
-"""lm_head shard GEMM for few rows of x on SM100: ``out[N, W] = x[N, K] @ w[W, K].T``, bf16 in, fp32 accumulation,
+"""lm_head shard GEMM for few rows of x: ``out[N, W] = x[N, K] @ w[W, K].T``, bf16 in, fp32 accumulation,
 bf16 out, for weights far larger than L2 (the DFlash2 draft lm_head shard, W = V / TP + 256).
 
-- ``lmhead_mma`` (N <= 16): mma.sync, FlashInfer's warp-split-K structure (csrc/gemm/lmhead_mma.cuh).
-- ``lmhead_umma`` (N <= 128): UMMA (tcgen05.mma), one whole weight tile per CTA, tile height chosen so the tiles fill
-  one wave (cuBLAS's structure; csrc/gemm/lmhead_umma.cuh).
-- ``lmhead_gemm``: the dispatch between them, cuBLAS above N = 128.
+- ``lmhead_mma`` (SM90+, N <= 16): mma.sync, FlashInfer's warp-split-K structure (csrc/gemm/lmhead_mma.cuh).
+- ``lmhead_umma`` (SM10x, N <= 128): UMMA (tcgen05.mma), one whole weight tile per CTA, tile height chosen so the tiles
+  fill one wave (cuBLAS's structure; csrc/gemm/lmhead_umma.cuh).
+- ``lmhead_gemm`` (SM10x): the dispatch between them, cuBLAS above N = 128.
 """
 
 from __future__ import annotations
@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 
 # mma.sync kernel: BLOCK_M = 16 weight rows x BLOCK_N = 8 / 16 rows of x per CTA, BLOCK_K = 256 per stage.
 _MMA_BLOCK_M, _MMA_BLOCK_K = 16, 256
-_CTA_RESERVED_SMEM = 1024  # shared memory the driver reserves per CTA on SM100
+_MMA_MAX_STAGES = 32  # mbarrier init uses one 32-lane warp
+_CTA_RESERVED_SMEM = 1024  # shared memory the driver reserves per CTA on SM90+
 
 
 def _get_mma_block_n(n: int) -> int:
@@ -51,14 +52,16 @@ def _get_mma_ctas_per_sm(block_n: int, num_stages: int) -> int:
 
 
 @cache_once
-def _get_mma_num_stages(n: int, w_rows: int, hidden: int) -> int:
-    """The deepest ring (>= 2 stages) that keeps the whole grid resident in one wave; when no ring fits, the
-    deepest ring at 3 CTAs per SM (several waves, balanced by the block scheduler). A nearly empty last wave costs
-    about a CTA's whole duration (TP16 N = 16: 3 stages, 4 CTAs per SM, 1.08 waves: 29.9 us vs 24.9)."""
-    block_n = _get_mma_block_n(n)
+def _get_mma_num_stages(block_n: int, w_rows: int, hidden: int) -> int:
+    """The deepest ring (>= 2 stages when available) that keeps the whole grid resident in one wave; when no ring fits,
+    the deepest ring at 3 CTAs per SM (falling back to 1 CTA per SM on smaller-smem GPUs or hidden == 256). A nearly
+    empty last wave costs about a CTA's whole duration (TP16 N = 16: 3 stages, 4 CTAs per SM, 1.08 waves: 29.9 us vs
+    24.9)."""
     ctas = w_rows // _MMA_BLOCK_M
     num_sms = current_arch().num_sms
-    max_stages = hidden // _MMA_BLOCK_K
+    max_stages = min(_MMA_MAX_STAGES, hidden // _MMA_BLOCK_K)
+    if max_stages <= 1:
+        return 1
     one_wave = [
         s
         for s in range(2, max_stages + 1)
@@ -66,20 +69,27 @@ def _get_mma_num_stages(n: int, w_rows: int, hidden: int) -> int:
     ]
     if one_wave:
         return max(one_wave)
-    return max(
-        s for s in range(2, max_stages + 1) if _get_mma_ctas_per_sm(block_n, s) >= 3
-    )
+    for min_ctas in (3, 1):
+        multi_wave = [
+            s
+            for s in range(2, max_stages + 1)
+            if _get_mma_ctas_per_sm(block_n, s) >= min_ctas
+        ]
+        if multi_wave:
+            return max(multi_wave)
+    return 1
 
 
 @cache_once
 def _jit_mma_module(block_n: int, num_stages: int, hidden: int) -> Module:
+    if not current_arch().is_sm_at_least(9, 0):
+        raise RuntimeError(f"lmhead_mma requires CUDA SM90+, got {current_arch()}")
     args = make_cpp_args(block_n, num_stages, hidden, is_arch_support_pdl())
     return load_jit(
         "lmhead_mma",
         *args,
         cuda_files=["gemm/lmhead_mma.cuh"],
         cuda_wrappers=[("run", f"sglang::LMHeadMMAKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
@@ -90,18 +100,22 @@ def lmhead_mma(
     out: Optional[torch.Tensor] = None,
     num_stages: Optional[int] = None,
 ) -> torch.Tensor:
-    """N <= 16."""
+    """SM90+ mma.sync lm_head shard GEMM (N <= 16)."""
     n, hidden = x.shape
+    block_n = _get_mma_block_n(n)
     if num_stages is None:
-        num_stages = _get_mma_num_stages(n, w.shape[0], hidden)
+        num_stages = _get_mma_num_stages(block_n, w.shape[0], hidden)
     if out is None:
         out = x.new_empty((n, w.shape[0]))
-    _jit_mma_module(_get_mma_block_n(n), num_stages, hidden).run(x, w, out)
+    _jit_mma_module(block_n, num_stages, hidden).run(x, w, out)
     return out
 
 
 # UMMA kernel: BLOCK_M = 64 / 128 rows of x (UMMA M) x one whole tile of BLOCK_N weight rows (UMMA N) per CTA.
 _UMMA_BLOCK_K = 64
+_UMMA_MAX_STAGES = 16
+# 16 * 16 B (full/empty mbarriers for up to 16 stages) + 8 B (acc_full) + 8 B (tmem_base + struct padding).
+_UMMA_SMEM_TAIL_BYTES = _UMMA_MAX_STAGES * 16 + 16
 
 
 def _get_umma_block_m(n: int) -> int:
@@ -114,25 +128,28 @@ def _get_umma_block_n(w_rows: int, block_m: int) -> int:
     """The smallest legal UMMA N (a multiple of 8 for M = 64, of 16 otherwise) whose tile count fits one wave."""
     num_sms = current_arch().num_sms
     align = 8 if block_m == 64 else 16
-    return min(256, -(-(-(-w_rows // num_sms)) // align) * align)
+    return max(align, min(256, -(-(-(-w_rows // num_sms)) // align) * align))
 
 
 @cache_once
 def _get_umma_num_stages(block_m: int, block_n: int) -> int:
     stage = (block_m + block_n) * _UMMA_BLOCK_K * 2
-    # 256 B covers the mbarriers and the TMEM address slot after the ring.
-    return min(16, (current_arch().smem_per_block_optin - 256) // stage)
+    return min(
+        _UMMA_MAX_STAGES,
+        (current_arch().smem_per_block_optin - _UMMA_SMEM_TAIL_BYTES) // stage,
+    )
 
 
 @cache_once
 def _jit_umma_module(block_m: int, block_n: int, num_stages: int) -> Module:
+    if not current_arch().is_sm(10):
+        raise RuntimeError(f"lmhead_umma requires CUDA SM10x, got {current_arch()}")
     args = make_cpp_args(block_m, block_n, num_stages, is_arch_support_pdl())
     return load_jit(
         "lmhead_umma",
         *args,
         cuda_files=["gemm/lmhead_umma.cuh"],
         cuda_wrappers=[("run", f"sglang::LMHeadUMMAKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
@@ -145,7 +162,7 @@ def lmhead_umma(
     block_n: Optional[int] = None,
     num_stages: Optional[int] = None,
 ) -> torch.Tensor:
-    """N <= 128."""
+    """SM10x UMMA lm_head shard GEMM (N <= 128)."""
     n = x.shape[0]
     if block_m is None:
         block_m = _get_umma_block_m(n)
@@ -165,7 +182,7 @@ def lmhead_gemm(
     *,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """``x[N, K] @ w[W, K].T``: mma.sync for N <= 16, UMMA for N <= 128 (measured on GB300 at TP8 / TP16 shards);
+    """SM10x ``x[N, K] @ w[W, K].T``: mma.sync for N <= 16, UMMA for N <= 128 (measured on GB300 at TP8 / TP16 shards);
     cuBLAS above N = 128 or for a shard too tall for one wave of 256-row tiles (TP4). Our kernels launch with PDL
     where the arch supports it; cuBLAS decides for itself (its kernels carry the PDL launch attribute).
     """

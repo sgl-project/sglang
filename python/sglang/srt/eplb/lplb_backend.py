@@ -30,13 +30,4 @@ def get_lplb_backend():
 
 def get_lplb_warmup() -> Callable:
     """Return the platform's ``warmup(nc, nv, num_iters, device)`` callable."""
-    from sglang.srt.utils import is_npu
-
-    if is_npu():
-        from sglang.srt.hardware_backend.npu.lplb import npu_solver
-
-        return npu_solver.warmup
-
-    from sglang.kernels.ops.lplb.torch_solver import warmup
-
-    return warmup
+    return get_lplb_backend().warmup
