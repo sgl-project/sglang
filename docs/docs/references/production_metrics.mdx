@@ -19,6 +19,10 @@ $ curl http://localhost:30000/metrics
 # TYPE sglang:prompt_tokens_total counter
 sglang:prompt_tokens_total{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 961.0
 sglang:prompt_tokens_total{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 955.0
+# HELP sglang:received_prompt_tokens_total Number of prompt tokens received, counted once per request after it is tokenized and validated. Unlike sglang:prompt_tokens_total, which is only updated at request completion, this counter tracks arrivals, so its rate is the input token arrival rate even while requests are queued, running or aborted.
+# TYPE sglang:received_prompt_tokens_total counter
+sglang:received_prompt_tokens_total{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 993.0
+sglang:received_prompt_tokens_total{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 967.0
 # HELP sglang:generation_tokens_total Number of generation tokens processed.
 # TYPE sglang:generation_tokens_total counter
 sglang:generation_tokens_total{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 2029.0
@@ -144,6 +148,18 @@ sglang:spec_num_steps{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instru
 # TYPE sglang:spec_num_draft_tokens gauge
 sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 ```
+
+`sglang:received_prompt_tokens_total` counts the prompt tokens of a request once, when it is tokenized and validated and about to be dispatched. `sglang:prompt_tokens_total` books the same tokens when the request finishes. The `rate()` of the received counter is the input token arrival rate, which the completion-time counter cannot show while requests are queued, long-running or aborted. Plot the two rates together: an arrival rate that stays above the finished rate means requests are piling up, i.e. the offered load exceeds what the server can serve.
+
+```promql
+# Input token arrival rate: what the clients send.
+sum(rate(sglang:received_prompt_tokens_total[5m]))
+
+# Prompt tokens of finished requests: what the server has served.
+sum(rate(sglang:prompt_tokens_total[5m]))
+```
+
+The difference between the two rates is not the volume of tokens in flight, because the two counters are not a matched pair. An aborted request is counted as received but never as finished, so a steady abort rate leaves a permanent positive difference even without any queue buildup. With parallel sampling (`n > 1`), `sglang:prompt_tokens_total` books the prompt of every sample and of the warmup request separately, while `sglang:received_prompt_tokens_total` books it once per request, which makes the difference negative. Compare the two rates directly only on traffic with `n = 1` and few aborts.
 
 ## Request-level time per output token (TPOT)
 
