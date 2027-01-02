@@ -28,6 +28,7 @@ from torch.cuda import Stream as CudaStream
 
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -46,6 +47,7 @@ class TestLoRAOverlapLoader(CustomTestCase):
     mock_torch: MagicMock
 
     def setUp(self):
+        self.enterContext(get_parallel().override(tp_size=1, pp_size=1))
         self.torch_patcher = patch("sglang.srt.lora.lora_overlap_loader.torch")
         self.mock_torch = self.torch_patcher.start()
 
@@ -76,11 +78,10 @@ class TestLoRAOverlapLoader(CustomTestCase):
     def _create_loader(self) -> LoRAOverlapLoader:
         return LoRAOverlapLoader(cast(LoRAManager, self.mock_lora_manager))
 
-    def _mark_loras_loaded(self, new_loras, _loras_to_be_loaded):
+    def _mark_loras_loaded(self, new_loras, _loras_to_be_loaded=None):
+        resident = self.mock_lora_manager.memory_pool.uid_to_buffer_id
         for lora_id in new_loras:
-            self.mock_lora_manager.memory_pool.uid_to_buffer_id[lora_id] = len(
-                self.mock_lora_manager.memory_pool.uid_to_buffer_id
-            )
+            resident.setdefault(lora_id, len(resident))
 
     def _create_mock_event(self, query_return: bool = False) -> MagicMock:
         event = MagicMock(spec=CudaEvent)
@@ -129,6 +130,37 @@ class TestLoRAOverlapLoader(CustomTestCase):
         self.mock_lora_manager.fetch_new_loras.assert_called_once_with(
             {"lora_A"}, set()
         )
+
+    def test_distributed_admission_only_loads_selected_adapters(self):
+        """TP ranks and PP stages must agree before any local copy completes.
+        A candidate skipped later in the scan must not evict another adapter."""
+        resident = self.mock_lora_manager.memory_pool.uid_to_buffer_id
+        self.mock_lora_manager.validate_lora_batch.side_effect = lambda ids: (
+            len(ids) <= 2
+        )
+        for tp, pp in ((2, 1), (1, 2)):
+            with (
+                self.subTest(tp=tp, pp=pp),
+                get_parallel().override(tp_size=tp, pp_size=pp),
+            ):
+                loader = self._create_loader()
+                resident.clear()
+                resident[None] = 0
+                self.assertTrue(loader.try_overlap_load_lora("skipped", {None}))
+                self.assertTrue(loader.try_overlap_load_lora("selected", {None}))
+                self.assertEqual(resident, {None: 0})
+                self.assertFalse(
+                    loader.try_overlap_load_lora("skipped", {None, "selected"})
+                )
+
+                loader.load_admitted_loras({None, "selected"})
+                self.assertEqual(resident, {None: 0, "selected": 1})
+                self.assertFalse(loader.lora_to_overlap_load_event)
+                stream = self.mock_device_module.current_stream.return_value
+                stream.wait_stream.assert_called_once_with(loader.load_stream)
+                stream.wait_stream.reset_mock()
+                loader.load_admitted_loras({None, "selected"})
+                stream.wait_stream.assert_not_called()
 
     def test_pending_load_is_synchronized_before_unload(self):
         manager = LoRAManager.__new__(LoRAManager)
