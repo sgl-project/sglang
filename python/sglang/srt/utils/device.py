@@ -1514,16 +1514,13 @@ def is_gfx95_supported(device_index: int = 0):
         return False
 
 
-@lru_cache(maxsize=1)
-def is_gfx942_supported():
-    """
-    Returns whether the current platform is AMD CDNA3 (gfx942 — MI300X / MI325X).
-    """
-    if is_hip():
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
-        return any(gfx in gcn_arch for gfx in ["gfx942"])
-    else:
+@lru_cache(maxsize=None)
+def is_gfx942_supported(device_index: int = 0) -> bool:
+    """Whether the device targets gfx942 (MI300A, MI300X or MI325X)."""
+    if not is_hip():
         return False
+    arch = torch.cuda.get_device_properties(device_index).gcnArchName
+    return arch.partition(":")[0] == "gfx942"
 
 
 @lru_cache(maxsize=1)
