@@ -225,7 +225,9 @@ _EXPORTS: dict[str, str] = {
     "apply_ltx2_split_rotary_emb": "rope.ltx2_rotary_triton",
     "fused_ltx25_decoder_rope": "rope.ltx25_decoder_rope_jit",
     "can_use_fused_inplace_qknorm_rope": "rope.qknorm_rope_jit",
+    "can_use_fused_inplace_qknorm_rope_npu": "rope.qknorm_rope_npu_triton",
     "fused_inplace_qknorm_rope": "rope.qknorm_rope_jit",
+    "fused_inplace_qknorm_rope_npu": "rope.qknorm_rope_npu_triton",
     "can_use_fused_rmsnorm_interleaved_rope": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_into_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
@@ -591,6 +593,12 @@ _register("fused_temb_table_slices", KernelBackend.TRITON, op="temb_table_slices
 _register("ltx2_ada_values9", KernelBackend.TRITON, op="ltx2_ada_values")
 _register("head_gate_mul", KernelBackend.TRITON)
 _register("fused_inplace_qknorm_rope", KernelBackend.JIT)
+_register(
+    "fused_inplace_qknorm_rope_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="fused_inplace_qknorm_rope",
+)
 _register(
     "fused_rmsnorm_interleaved_rope_",
     KernelBackend.CUTE_DSL,
