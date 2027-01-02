@@ -288,6 +288,8 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def _manager(self):
+        import itertools
+
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
         m._stopped = False
@@ -302,6 +304,9 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._monitor_cache = {}
         m.transport = MagicMock()
         m._tp_up_scratch = MagicMock()
+        m._staging_key_indices = itertools.count()
+        m._draft_head_packer = None
+        m._draft_head_packer_lock = threading.Lock()
         m.request_status = MagicMock(spec=PPConsensusStore)
         # Built from KVArgs' own annotations: teardown walks several ptr/len
         # pairs, and hardcoding them here goes stale every time one is added.
@@ -399,6 +404,185 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
             finally:
                 release.set()
                 del tp_up_gather._PINNED_SCRATCH[pinned:]
+
+    def _draft_packer_fixture(self):
+        import contextlib
+
+        import torch
+
+        from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+
+        registered = []
+        deregistered = []
+        engine = SimpleNamespace(
+            batch_register=lambda ptrs, lens: (registered.extend(zip(ptrs, lens)), 0)[
+                1
+            ],
+            batch_deregister=lambda ptrs: (deregistered.extend(ptrs), 0)[1],
+        )
+        m = self._manager()
+        m.transport = MooncakeTransport(engine=engine)
+        m.kv_args.gpu_id = 0
+        m.kv_args.page_size = 2
+        m.kv_args.draft_window_pages = 2
+        m.draft_kv_tensors = [torch.zeros((8, 4, 4), dtype=torch.uint8)]
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            patch.object(
+                torch.cuda,
+                "Stream",
+                lambda *a, **kw: SimpleNamespace(synchronize=lambda: None),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                torch.cuda, "device", lambda *a, **kw: contextlib.nullcontext()
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                torch.cuda, "stream", lambda *a, **kw: contextlib.nullcontext()
+            )
+        )
+        self.addCleanup(stack.close)
+        return m, registered, deregistered
+
+    def test_failed_draft_head_packer_send_retires_and_pins_buffer(self):
+        """A timed-out batch_transfer_sync may continue reading the draft staging
+        buffer on the RNIC (ADR #44186), so failed sends must retire and pin that
+        buffer, allocate a replacement when the pool drains, and skip deregistering
+        retired regions on teardown."""
+        import ctypes
+
+        import numpy as np
+
+        from sglang.srt.disaggregation.mooncake import draft_head_packer
+        from sglang.srt.disaggregation.mooncake.buffers import (
+            BufferKind,
+            MooncakeBufferKey,
+        )
+
+        m, registered, deregistered = self._draft_packer_fixture()
+        pinned_before = len(draft_head_packer._PINNED_BUFFERS)
+        try:
+            packer = m._get_draft_head_packer()
+            dst_key = MooncakeBufferKey(BufferKind.KV, 0)
+            jobs = [
+                draft_head_packer.DraftEntryJob(
+                    entry=0, dst_key=dst_key, head_start=0, num_heads=2
+                )
+            ]
+            pages = np.array([0, 1], dtype=np.int32)
+            m.draft_kv_tensors[0][:4].fill_(0xA5)
+            failed_ptrs = []
+            packed_nbytes = 2 * 2 * 2 * 4
+
+            def fail_transfer(copies):
+                ptr, _ = m.transport._registrations[copies[0].src]
+                self.assertEqual(
+                    ctypes.string_at(ptr, packed_nbytes), bytes([0xA5]) * packed_nbytes
+                )
+                failed_ptrs.append(ptr)
+                return -1
+
+            for _ in range(draft_head_packer._NUM_BUFFERS):
+                self.assertEqual(
+                    packer.send(
+                        src_page_indices=pages,
+                        dst_page_indices=pages,
+                        jobs=jobs,
+                        transfer=fail_transfer,
+                    ),
+                    -1,
+                )
+            self.assertEqual(len(set(failed_ptrs)), draft_head_packer._NUM_BUFFERS)
+
+            m.draft_kv_tensors[0][:4].fill_(0x5A)
+            ok_ptrs = []
+
+            def ok_transfer(copies):
+                ptr, _ = m.transport._registrations[copies[0].src]
+                self.assertEqual(
+                    ctypes.string_at(ptr, packed_nbytes), bytes([0x5A]) * packed_nbytes
+                )
+                ok_ptrs.append(ptr)
+                return 0
+
+            self.assertEqual(
+                packer.send(
+                    src_page_indices=pages,
+                    dst_page_indices=pages,
+                    jobs=jobs,
+                    transfer=ok_transfer,
+                ),
+                0,
+            )
+            self.assertEqual(len(ok_ptrs), 1)
+            self.assertNotIn(ok_ptrs[0], failed_ptrs)
+            self.assertEqual(len(registered), draft_head_packer._NUM_BUFFERS + 1)
+            for ptr in failed_ptrs:
+                self.assertEqual(
+                    ctypes.string_at(ptr, packed_nbytes), bytes([0xA5]) * packed_nbytes
+                )
+
+            MooncakeKVManager.teardown(m)
+            self.assertEqual(deregistered, ok_ptrs)
+        finally:
+            del draft_head_packer._PINNED_BUFFERS[pinned_before:]
+
+    def test_teardown_with_live_worker_pins_draft_head_packer_buffers(self):
+        """When a transfer worker outlives teardown's join, draft head packer
+        staging buffers must stay pinned and registered rather than being
+        deregistered under a potentially active worker."""
+        import numpy as np
+
+        from sglang.srt.disaggregation.mooncake import draft_head_packer
+        from sglang.srt.disaggregation.mooncake.buffers import (
+            BufferKind,
+            MooncakeBufferKey,
+        )
+
+        class _ShortJoinThread(threading.Thread):
+            def join(self, timeout=None):
+                super().join(timeout=0.05)
+
+        m, registered, deregistered = self._draft_packer_fixture()
+        pinned_before = len(draft_head_packer._PINNED_BUFFERS)
+        holding, release = threading.Event(), threading.Event()
+        t = _ShortJoinThread(
+            target=lambda: (holding.set(), release.wait(10)), daemon=True
+        )
+        try:
+            packer = m._get_draft_head_packer()
+            self.assertEqual(len(registered), draft_head_packer._NUM_BUFFERS)
+            t.start()
+            self.assertTrue(holding.wait(10))
+            m._worker_threads = [t]
+            MooncakeKVManager.teardown(m)
+            self.assertTrue(t.is_alive())
+            self.assertEqual(deregistered, [])
+            pages = np.array([0], dtype=np.int32)
+            jobs = [
+                draft_head_packer.DraftEntryJob(
+                    entry=0,
+                    dst_key=MooncakeBufferKey(BufferKind.KV, 0),
+                    head_start=0,
+                    num_heads=2,
+                )
+            ]
+            self.assertEqual(
+                packer.send(
+                    src_page_indices=pages,
+                    dst_page_indices=pages,
+                    jobs=jobs,
+                    transfer=lambda _: 0,
+                ),
+                -1,
+            )
+        finally:
+            release.set()
+            threading.Thread.join(t, timeout=10)
+            del draft_head_packer._PINNED_BUFFERS[pinned_before:]
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")

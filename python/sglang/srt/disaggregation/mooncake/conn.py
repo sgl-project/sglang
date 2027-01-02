@@ -593,6 +593,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._tp_up_scratch.close()
         except Exception:
             logger.exception("Failed to release TP-up gather scratch on teardown")
+        with self._draft_head_packer_lock:
+            packer = self._draft_head_packer
+            self._draft_head_packer = None
+        if packer is not None:
+            try:
+                if workers_alive:
+                    packer.abandon()
+                else:
+                    packer.close()
+            except Exception:
+                logger.exception("Failed to release draft head packer on teardown")
         # Deregister memory from the transfer engine, staging buffers included.
         try:
             self.transport.close()
@@ -2535,6 +2546,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     page_size=self.kv_args.page_size,
                     window_pages=self.kv_args.draft_window_pages,
                     register=self._register_draft_staging,
+                    deregister=self.transport.deregister,
+                    untrack=self.transport.untrack,
                 )
             return self._draft_head_packer
 
