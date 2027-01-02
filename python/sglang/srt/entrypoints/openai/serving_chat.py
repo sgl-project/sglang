@@ -1611,6 +1611,9 @@ class OpenAIServingChat(OpenAIServingBase):
             - assistant_prefix: Content of the last assistant message (string only), or None
         """
         assistant_prefix = None
+        if isinstance(request.continue_final_message, str):
+            # The renderer owns the field boundary and needs the complete message.
+            return messages, None
         if messages and messages[-1].get("role") == "assistant":
             last_content = messages[-1].get("content")
             # Only process string content, ignore multimodal content (lists)
@@ -2265,6 +2268,41 @@ class OpenAIServingChat(OpenAIServingBase):
             and reasoning_parser.detector.answer_started
         )
 
+    def _validate_continuation_target(
+        self, request: ChatCompletionRequest
+    ) -> str | None:
+        if not isinstance(request.continue_final_message, str):
+            return None
+        if (
+            self.chat_encoding_spec is not None
+            or self._encoding_adapter is not None
+            or self.template_manager.chat_template_name is not None
+        ):
+            return (
+                "Field-specific continue_final_message requires the Hugging Face "
+                "chat-template renderer; this model's encoder is not supported."
+            )
+        if request.separate_reasoning:
+            if (
+                request.continue_final_message == "reasoning_content"
+                and not self.reasoning_parser
+            ):
+                return (
+                    "Continuing reasoning_content with separate_reasoning requires "
+                    "a supported reasoning parser."
+                )
+            if (
+                self.reasoning_parser
+                and not ReasoningParser.supports_field_continuation(
+                    self.reasoning_parser
+                )
+            ):
+                return (
+                    f"Reasoning parser {self.reasoning_parser!r} does not support "
+                    "field-specific continue_final_message."
+                )
+        return None
+
     def _inline_think_tokens(self) -> tuple[str, str]:
         if self._reasoning_detector is not None:
             return (
@@ -2347,11 +2385,16 @@ class OpenAIServingChat(OpenAIServingBase):
         if not request.messages:
             return "Messages cannot be empty."
 
+        continuation_error = self._validate_continuation_target(request)
+        if continuation_error:
+            return continuation_error
+
         template_error = request_chat_template_error(
             request.chat_template_kwargs, self.default_chat_template_kwargs
         )
         if template_error is not None:
             return template_error
+
         if (
             self.is_qwen4_tokenizer
             and (request.chat_template_kwargs or {}).get("chat_template") is not None
@@ -3684,6 +3727,9 @@ class OpenAIServingChat(OpenAIServingBase):
         sends_text_only_prompt_as_ids: bool = False,
     ) -> MessageProcessingResult:
         """Apply Jinja chat template"""
+        continuation_error = self._validate_continuation_target(request)
+        if continuation_error:
+            raise ValueError(continuation_error)
         prompt = ""
         prompt_ids = []
         decoded_prompt = None
@@ -3876,6 +3922,23 @@ class OpenAIServingChat(OpenAIServingBase):
                 response_format=request.response_format,
             )
 
+            continuation_target = (
+                request.continue_final_message
+                if isinstance(request.continue_final_message, str)
+                else None
+            )
+            if continuation_target is not None:
+                for key, expected in (
+                    ("continue_final_message", continuation_target),
+                    ("add_generation_prompt", False),
+                ):
+                    if key in extra_template_kwargs:
+                        if extra_template_kwargs.pop(key) != expected:
+                            raise ValueError(
+                                f"chat_template_kwargs.{key} conflicts with "
+                                "continue_final_message."
+                            )
+
             rc = self.template_manager.reasoning_config
             if rc is not None and rc.effort_kwarg is not None:
                 if request.reasoning_effort == "low":
@@ -3926,6 +3989,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     use_cache=is_multimodal and not uses_image_placeholders,
                     decode_prompt=needs_prompt_text,
                     add_generation_prompt=add_generation_prompt is not False,
+                    continuation_target=continuation_target,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -3944,6 +4008,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         use_cache=is_multimodal and not uses_image_placeholders,
                         decode_prompt=needs_prompt_text,
                         add_generation_prompt=add_generation_prompt is not False,
+                        continuation_target=continuation_target,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -3994,6 +4059,7 @@ class OpenAIServingChat(OpenAIServingBase):
         use_cache: bool,
         decode_prompt: bool = True,
         add_generation_prompt: bool = True,
+        continuation_target: Optional[str] = None,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -4011,6 +4077,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         template_kwargs,
                         encode_kwargs,
                         add_generation_prompt,
+                        continuation_target,
                     ),
                 )
             except TypeError:
@@ -4028,6 +4095,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     self._chat_template_cache[cache_key] = (prompt_ids, decoded_prompt)
                 return list(prompt_ids), decoded_prompt
 
+        continuation_kwargs = (
+            {"continue_final_message": continuation_target}
+            if continuation_target is not None
+            else {}
+        )
+        add_generation_prompt = add_generation_prompt and continuation_target is None
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
@@ -4036,11 +4109,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 add_generation_prompt=add_generation_prompt,
                 tools=tools,
                 return_dict=False,
+                **continuation_kwargs,
                 **template_kwargs,
             )
         else:
             segments = None
-            if self.template_manager.python_chat_template is not None:
+            if (
+                continuation_target is None
+                and self.template_manager.python_chat_template is not None
+            ):
                 segments = render_chat_segments(
                     self.tokenizer_manager.tokenizer,
                     self.template_manager.python_chat_template,
@@ -4060,6 +4137,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     add_generation_prompt=add_generation_prompt,
                     tools=tools,
                     return_dict=False,
+                    **continuation_kwargs,
                     **template_kwargs,
                 )
                 prompt_ids = parallel_prompt_encode(
@@ -4084,6 +4162,9 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal: bool,
     ) -> MessageProcessingResult:
         """Apply conversation template"""
+        continuation_error = self._validate_continuation_target(request)
+        if continuation_error:
+            raise ValueError(continuation_error)
         prompt = ""
         prompt_ids = []
         conv = generate_chat_conv(
@@ -5568,6 +5649,9 @@ class OpenAIServingChat(OpenAIServingBase):
         if not self.reasoning_parser:
             return False
 
+        if isinstance(request.continue_final_message, str):
+            return request.continue_final_message == "reasoning_content"
+
         if self.chat_encoding_spec in ("dsv4", "dsv41"):
             # Mirrors DeepSeekRecipe.parse_start: a task outside
             # TASKS_AFTER_HEADER replaces the think header, so the output is
@@ -5580,6 +5664,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # The dsv32 encoder opens the prompt's thinking block from the
             # same resolved setting (_apply_jinja_template), like dsv4/dsv41.
             return self._thinking_requested(request)
+
 
         if (
             self.chat_encoding_spec == "ergo"
