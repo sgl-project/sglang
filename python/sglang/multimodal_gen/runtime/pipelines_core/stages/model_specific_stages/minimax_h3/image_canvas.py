@@ -26,6 +26,7 @@ import torch
 from PIL import Image
 
 from sglang.kernels import get_kernel
+from sglang.media_input.pillow_resize import pillow_vertical_first
 from sglang.multimodal_gen import envs
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,17 @@ def _pil_lanczos_resize(array: np.ndarray, width: int, height: int) -> np.ndarra
         1,
         min(envs.SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS, os.cpu_count() or 1),
     )
-    if threads == 1 or height < 2 * threads or in_h % height != 0:
+    # Pillow chooses the pass order using the full source and the strip's
+    # output height. The shortest strip has the largest height reduction.
+    if (
+        threads == 1
+        or height < 2 * threads
+        or in_h % height != 0
+        or pillow_vertical_first(
+            in_h=in_h, in_w=in_w, out_h=height // threads, out_w=width
+        )
+        != pillow_vertical_first(in_h=in_h, in_w=in_w, out_h=height, out_w=width)
+    ):
         return np.array(image.resize((width, height), Image.Resampling.LANCZOS))
     scale = in_h // height
     bounds = [height * i // threads for i in range(threads + 1)]
@@ -164,7 +175,7 @@ def _pil_round_clip(acc: torch.Tensor) -> torch.Tensor:
 def _gpu_lanczos_resize_chw(q: torch.Tensor, width: int, height: int) -> torch.Tensor:
     """Pillow-exact LANCZOS resize of a ``[3, H, W]`` uint8 device tensor.
 
-    Pillow resamples horizontally, rounds to 8 bit, then resamples vertically.
+    Pillow rounds to 8 bits between passes.
     Each pass here is a float64 matmul with the integer tap matrix: every
     product and partial sum is an integer far below 2**53, so the result is
     exact whatever the accumulation order of the GEMM (float64 is not affected
@@ -173,8 +184,12 @@ def _gpu_lanczos_resize_chw(q: torch.Tensor, width: int, height: int) -> torch.T
     c, h, w = q.shape
     kx = _pil_lanczos_matrix_device(w, width, q.device)  # [width, w]
     ky = _pil_lanczos_matrix_device(h, height, q.device)  # [height, h]
-    tmp = _pil_round_clip(q.reshape(c * h, w).to(torch.float64) @ kx.t())
-    out = _pil_round_clip(torch.matmul(ky, tmp.view(c, h, width)))
+    if pillow_vertical_first(in_h=h, in_w=w, out_h=height, out_w=width):
+        tmp = _pil_round_clip(ky @ q.to(torch.float64))
+        out = _pil_round_clip(tmp @ kx.t())
+    else:
+        tmp = _pil_round_clip(q.reshape(c * h, w).to(torch.float64) @ kx.t())
+        out = _pil_round_clip(torch.matmul(ky, tmp.view(c, h, width)))
     return out.to(torch.uint8)
 
 

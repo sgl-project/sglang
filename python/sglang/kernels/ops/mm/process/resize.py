@@ -10,8 +10,8 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
-from packaging.version import Version
-from PIL import __version__ as pillow_version
+
+from sglang.media_input.pillow_resize import pillow_vertical_first
 
 # Filters each reference implements on uint8 RGB with antialiasing.
 _REFERENCE_FILTERS = {
@@ -20,7 +20,6 @@ _REFERENCE_FILTERS = {
 }
 _SUPPORT = {"lanczos": 3.0, "bicubic": 2.0, "bilinear": 1.0}
 _PILLOW_PRECISION = 22
-_PILLOW_VERTICAL_FIRST = Version(pillow_version) >= Version("12.2")
 _MAX_INDEX = 2**31 - 1
 
 
@@ -441,7 +440,7 @@ def resize_rgb(
     callers choose it, the kernel never substitutes one for another:
 
     - ``"pillow"``: the installed Pillow ``Image.resize`` with ``filter`` in lanczos,
-      bicubic or bilinear (22-bit integer weights). Pillow <13 is supported.
+      bicubic or bilinear (22-bit integer weights).
       RGBA input follows ``Image.resize`` on mode RGBA: it resamples
       alpha-premultiplied values and returns RGBA, and returns the input
       unchanged when the size does not change.
@@ -514,13 +513,12 @@ def resize_rgb(
     )
     if max(source_span, per_image) > _MAX_INDEX:
         raise ValueError("RGB resampling indexes each image with int32 offsets")
-    # Pillow 12.2 changed the pass order for tall images during downsampling
     order = (
         ("y", "x")
         if reference == "pillow"
-        and _PILLOW_VERTICAL_FIRST
-        and source_h > 100 * source_w
-        and height < source_h
+        and pillow_vertical_first(
+            in_h=source_h, in_w=source_w, out_h=height, out_w=width
+        )
         else ("x", "y")
     )
     target = {"x": width, "y": height}

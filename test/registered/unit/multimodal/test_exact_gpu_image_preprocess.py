@@ -19,6 +19,11 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
 
+from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    materialize_image_gpu,
+    patchify_image,
+    prepare_image_gpu,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     ExactGpuGlm4vImageProcessor,
     ExactGpuGlm5NextImageProcessor,
@@ -132,6 +137,29 @@ assert torch.equal(expected["pixel_values"], actual["pixel_values"])
 
 
 class TestExactGpuImagePreprocess(CustomTestCase):
+    def test_deepseek_v41_cuda_patches_match_pillow(self):
+        """CUDA must preserve the Pillow pixels and gray padding through BF16 patching."""
+        config = SimpleNamespace(
+            vision_patch_size=14,
+            vision_downsample_ratio=3,
+            vision_max_n_token=1024,
+            vision_min_pixels=295936,
+            vision_max_wh_ratio=None,
+        )
+        rng = np.random.default_rng(2026)
+        # Both resize orders, a padded single column, and an aligned image.
+        for h, w in ((2701, 901), (900, 2700), (50_000, 1), (560, 560)):
+            with self.subTest(height=h, width=w):
+                image = Image.fromarray(
+                    rng.integers(256, size=(h, w, 3), dtype=np.uint8)
+                )
+                expected, _, _, lh, lw = patchify_image(image, config)
+                pixels, plan, gh, gw = prepare_image_gpu(image, config)
+                actual = materialize_image_gpu(pixels.cuda(), plan)
+                self.assertTrue(actual.is_cuda)
+                self.assertEqual((gh, gw), (lh, lw))
+                torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
     def _assert_same_features(self, expected, actual):
         self.assertTrue(
             torch.equal(expected["image_grid_thw"], actual["image_grid_thw"].cpu())

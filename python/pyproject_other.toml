@@ -49,8 +49,7 @@ runtime_base = [
   "openai-harmony==0.0.4",
   "packaging",
   "partial_json_parser",
-  # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic.
-  "pillow<13",
+  "pillow<14",
   "prometheus-client>=0.20.0",
   "protobuf>=6.33.5",
   "psutil",
@@ -99,7 +98,6 @@ diffusion_common = [
   "httpx",
   "imageio==2.36.0",
   "imageio-ffmpeg==0.5.1",
-  "moviepy>=2.0.0",
   "msgpack",
   "opencv-python-headless==4.10.0.84",
   "PyYAML==6.0.1",

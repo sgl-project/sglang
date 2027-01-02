@@ -187,6 +187,13 @@ mod python {
     }
 
     pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+        // Resolve once while holding the GIL. Resize runs on detached workers.
+        let version = parent
+            .py()
+            .import("sglang.media_input.pillow_resize")?
+            .getattr("PILLOW_VERSION")?
+            .extract()?;
+        resize::PILLOW_VERSION.get_or_init(|| version);
         let m = PyModule::new(parent.py(), "common")?;
         m.add_function(wrap_pyfunction!(resize_rgb, &m)?)?;
         m.add_function(wrap_pyfunction!(scaled_dims, &m)?)?;
