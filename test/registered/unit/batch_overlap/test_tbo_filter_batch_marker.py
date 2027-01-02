@@ -11,12 +11,18 @@ it. CPU-only.
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.batch_overlap import two_batch_overlap
 from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import mimo_v2
+from sglang.srt.models.mimo_v2 import MiMoV2Model
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -132,6 +138,85 @@ class TestTboFilterBatchMarker(CustomTestCase):
         parent.input_candidate_selectors = [object()] + [None] * 7
         child = _filter(parent, lo=0, hi=4)
         self.assertIsNone(child.input_candidate_selectors)
+
+    def test_split_rebases_extend_start_loc_to_child_tokens(self):
+        """Each child's token buffers start at its own row 0, so its per-request
+        extend offsets must too; parent-relative offsets made the second child
+        read other requests' tokens or run past its buffer."""
+        extend_lens = [3, 2, 4]
+        parent = _make_target_verify_batch(3)
+        parent.forward_mode = ForwardMode.EXTEND
+        parent.input_ids = torch.arange(9)
+        parent.positions = torch.arange(9)
+        parent.out_cache_loc = torch.arange(9)
+        parent.extend_num_tokens = 9
+        parent.extend_seq_lens = torch.tensor(extend_lens, dtype=torch.int32)
+        parent.extend_seq_lens_cpu = extend_lens
+        parent.extend_start_loc = torch.tensor([0, 3, 5], dtype=torch.int32)
+        parent.tbo_split_seq_index = 1
+
+        with (
+            get_context().override_server_args(
+                attention_backend="triton", moe_dense_tp_size=None
+            ),
+            get_parallel().override(attn_tp_size=1),
+            patch.object(
+                two_batch_overlap,
+                "get_attn_backend",
+                return_value=TboAttnBackend.__new__(TboAttnBackend),
+            ),
+            # Split at a request boundary, not inside a request.
+            patch.object(
+                two_batch_overlap, "_is_two_chunk_split_enabled", return_value=False
+            ),
+        ):
+            TboForwardBatchPreparer.prepare_raw(
+                parent, tbo_children_num_token_non_padded=torch.tensor([3, 6])
+            )
+        children = parent.tbo_children
+
+        self.assertEqual(children[0].extend_start_loc.tolist(), [0])
+        self.assertEqual(children[1].extend_start_loc.tolist(), [0, 2])
+        self.assertEqual(parent.extend_start_loc.tolist(), [0, 3, 5])
+
+    def test_mimo_overlaps_layers_only_with_an_a2a_backend(self):
+        """MiMo's MoE op_* stages need an a2a dispatcher. Attention DP allows TBO
+        with --moe-a2a-backend none, where staged layers crashed on the missing
+        ep_size; the ordinary layers must run there, with aux capture."""
+        hidden = torch.ones(4, 2)
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                layer = Mock(return_value=hidden)
+                model = MiMoV2Model.__new__(MiMoV2Model)
+                torch.nn.Module.__init__(model)
+                model.__dict__.update(
+                    pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=False),
+                    config=SimpleNamespace(num_hidden_layers=3),
+                    layers=[layer] * 3,
+                    start_layer=0,
+                    end_layer=3,
+                    layers_to_capture=[1],
+                    _supports_staged_moe=staged,
+                )
+                with (
+                    patch.object(mimo_v2, "residual_batch"),
+                    patch.object(
+                        mimo_v2, "model_forward_stages", return_value=hidden
+                    ) as stages,
+                ):
+                    model.forward(
+                        input_ids=None,
+                        positions=None,
+                        forward_batch=SimpleNamespace(can_run_tbo=True),
+                        input_embeds=hidden,
+                    )
+                self.assertEqual(stages.called, staged)
+                self.assertEqual(layer.call_count, 1 if staged else 3)
+                captures = [
+                    call.kwargs["captured_last_layer_outputs"] is not None
+                    for call in layer.call_args_list
+                ]
+                self.assertEqual(captures, [False] if staged else [False, True, False])
 
     def test_filter_batch_drops_aux_hidden_states_buffer(self):
         """Decode graph capture sets the shared aux output on the parent before

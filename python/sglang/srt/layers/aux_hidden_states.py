@@ -25,6 +25,12 @@ class AuxHiddenStateList(list):
         """
         self.append(hidden if owned else hidden.clone())
 
+    def slot(self, like: torch.Tensor, num_rows: int) -> torch.Tensor:
+        """Append an uninitialized capture of ``num_rows`` rows for a producer
+        that writes it in place."""
+        self.append(like.new_empty((num_rows, *like.shape[1:])))
+        return self[-1]
+
 
 class AuxHiddenStatePacker:
     """Drop-in for the ``[]`` a model collects Eagle3/DFlash captures into.
@@ -49,14 +55,15 @@ class AuxHiddenStatePacker:
     ) -> AuxHiddenStatePacker:
         return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
 
-    def slot(self, like: torch.Tensor) -> torch.Tensor:
-        """Take the next capture's view of the packed buffer, shaped like ``like``,
-        for a producer that writes it in place."""
+    def slot(self, like: torch.Tensor, num_rows: Optional[int] = None) -> torch.Tensor:
+        """Take the next capture's view of the packed buffer, shaped like ``like``
+        (with ``num_rows`` rows if given), for a producer that writes it in place."""
+        shape = like.shape if num_rows is None else (num_rows, *like.shape[1:])
         if self._buffer is None:
             self._buffer = like.new_empty(
-                (*like.shape[:-1], int(like.shape[-1]) * self._num_captures)
+                (*shape[:-1], int(shape[-1]) * self._num_captures)
             )
-        return self.slot_of(like.shape, like.dtype)
+        return self.slot_of(shape, like.dtype)
 
     def slot_of(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
         """``slot`` for a capture of ``shape`` and ``dtype``; needs the ``out``
@@ -95,6 +102,41 @@ class AuxHiddenStatePacker:
                 f"captured {self._idx} of {self._num_captures} aux hidden states"
             )
         return self._buffer
+
+
+class TboChildCapture:
+    """One TBO child's collector: writes each capture's rows of the parent batch
+    straight into the parent's slot.
+
+    ``slots`` is shared by the two children. Their layers interleave, so
+    whichever reaches a capture first takes its slot from ``parent``.
+    """
+
+    def __init__(
+        self,
+        parent: AuxHiddenStateAccumulator,
+        slots: List[torch.Tensor],
+        *,
+        num_rows: int,
+        token_range: Sequence[int],
+        end_token: int,
+    ) -> None:
+        self._parent = parent
+        self._slots = slots
+        self._num_rows = num_rows
+        self._token_range = token_range
+        self._end_token = end_token
+        self._idx = 0
+
+    def capture(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
+        if self._idx == len(self._slots):
+            slot = self._parent.slot(hidden, num_rows=self._num_rows)
+            # Padding rows belong to neither child.
+            slot[self._end_token :].zero_()
+            self._slots.append(slot)
+        start, end = self._token_range
+        self._slots[self._idx][start:end].copy_(hidden[: end - start])
+        self._idx += 1
 
 
 # Both collectors accept borrowed values through capture; storage belongs to aux.
