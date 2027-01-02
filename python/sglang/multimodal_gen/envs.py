@@ -615,7 +615,7 @@ _register_bool("SGLANG_MAGI2_SM90_EP_DIRECT")
 # mean + beta * std with pooled tail approximation and full dense protection on
 # non-video (audio/text) tokens via force_block_mask.
 _register_str("SGLANG_MAGI2_SOL_ATTN_BETA", "")
-_register_str("SGLANG_MAGI2_SSA2_BACKEND", "sage")
+_register_str("SGLANG_MAGI2_SSA2_BACKEND", "auto")
 _register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
 # MAGI-2 Base precision tier. Empty/bf16 keeps the default BF16 behavior.
 # B300 fp8_experts streams FP8 experts. fp8_experts_fast also enables BF16x3

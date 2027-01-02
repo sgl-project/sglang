@@ -435,13 +435,19 @@ class TestMagi2BaseSSA2(CustomTestCase):
         torch.backends.cuda.matmul.allow_tf32 = False
 
     def test_backend_contract(self):
-        from sglang.kernels.ops.attention.ssa2 import sage_selected
+        from sglang.kernels.ops.attention.ssa2 import deco_selected, sage_selected
         from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
             ssa2_gqa,
         )
 
-        with mock.patch.object(ssa2_gqa, "_has_deco", return_value=False):
+        with mock.patch.object(ssa2_gqa, "_has_deco", return_value=True) as probe:
             self.assertIs(ssa2_gqa._selected_kernel("sage", (10, 0)), sage_selected)
+            self.assertIs(ssa2_gqa._selected_kernel("auto", (9, 0)), sage_selected)
+            probe.assert_not_called()
+            for sm in ((10, 0), (10, 3), (12, 0)):
+                self.assertIs(ssa2_gqa._selected_kernel("auto", sm), deco_selected)
+        with mock.patch.object(ssa2_gqa, "_has_deco", return_value=False):
+            self.assertIs(ssa2_gqa._selected_kernel("auto", (10, 0)), sage_selected)
             with self.assertRaisesRegex(ImportError, "11665"):
                 ssa2_gqa._selected_kernel("deco", (10, 0))
             with self.assertRaisesRegex(ValueError, "SM90"):

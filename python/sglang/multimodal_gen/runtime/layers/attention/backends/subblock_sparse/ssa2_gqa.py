@@ -31,11 +31,15 @@ def _has_deco():
 def _selected_kernel(name, sm):
     if name == "sage":
         return sage_selected
-    if name != "deco":
-        raise ValueError(f"Expected MAGI-2 SSA2 sage or deco, got {name!r}")
+    if name not in ("auto", "deco"):
+        raise ValueError(f"Expected MAGI-2 SSA2 auto, sage or deco, got {name!r}")
     if sm not in ((10, 0), (10, 3), (12, 0)):
+        if name == "auto":
+            return sage_selected
         raise ValueError("MAGI-2 DECO needs SM100, SM103 or SM120. Use Sage on SM90.")
     if not _has_deco():
+        if name == "auto":
+            return sage_selected
         raise ImportError(
             "MAGI-2 DECO requires flashinfer.sparse_deco.sparse_deco_attention "
             "(FlashInfer PR #11665). Install a compatible build or set "
