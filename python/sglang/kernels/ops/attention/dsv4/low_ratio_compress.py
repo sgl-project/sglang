@@ -249,3 +249,148 @@ def c2_prefill_norm_rope_store(
         extend_seq_lens,
     )
     return out
+
+
+# Native-output variants: the same C1/C2 source math, but the finished
+# (post-RoPE, fp4 fake-quantized) bf16 row is written to ``finished`` instead of
+# a paged FP8 cache. They are separate JIT instantiations, so the FP8 launches
+# above keep their exact params and Python call path.
+
+
+@cache_once
+def _jit_c1_finished_module(head_dim: int, rope_dim: int, page_size: int):
+    args = make_cpp_args(
+        head_dim, rope_dim, page_size, KVLayout.V4.cpp_name, is_arch_support_pdl(), True
+    )
+    return load_jit(
+        make_name("c1_decode_finished"),
+        *args,
+        cuda_files=["deepseek_v4/c1.cuh"],
+        cuda_wrappers=[
+            ("decode_fusion", f"FlashCompress1Kernel<{args}>::run_decode_fusion"),
+        ],
+    )
+
+
+@cache_once
+def _jit_c2_finished_module(head_dim: int, rope_dim: int, page_size: int) -> Module:
+    args = make_cpp_args(
+        head_dim, rope_dim, page_size, KVLayout.V4.cpp_name, is_arch_support_pdl(), True
+    )
+    return load_jit(
+        make_name("c2_finished"),
+        *args,
+        cuda_files=["deepseek_v4/c2.cuh"],
+        cuda_wrappers=[
+            ("decode_fusion", f"FlashCompress2Kernel<{args}>::run_decode_fusion"),
+            ("prefill_fusion", f"FlashCompress2Kernel<{args}>::run_prefill_fusion"),
+        ],
+    )
+
+
+def c1_decode_norm_rope_finished(
+    kv_input: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    finished: torch.Tensor,
+    *,
+    page_size: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """:func:`c1_decode_norm_rope_store` with the V4 source math, writing the
+    finished ``[num_tokens, head_dim]`` bf16 rows to ``finished`` instead of a
+    cache. Padded rows (``out_loc <= 0``) are written too; the consumer masks them.
+
+    :return: ``out``, the pre-RoPE post-norm latent.
+    """
+    num_tokens, head_dim = kv_input.shape
+    if out is None:
+        out = kv_input.new_empty((num_tokens, head_dim))
+    module = _jit_c1_finished_module(head_dim, freqs_cis.shape[-1], page_size)
+    module.decode_fusion(
+        kv_input, out, norm_weight, freqs_cis, positions, out_loc, finished, float(eps)
+    )
+    return out
+
+
+def c2_decode_norm_rope_finished(
+    kv_input: torch.Tensor,
+    kv_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    req: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    finished: torch.Tensor,
+    *,
+    page_size: int,
+    ring_size: int,
+    draft_len: int = 1,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """:func:`c2_decode_norm_rope_store` writing finished bf16 rows to ``finished``."""
+    num_tokens, fused_dim = kv_input.shape
+    head_dim = fused_dim // 2
+    if out is None:
+        out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
+    module = _jit_c2_finished_module(head_dim, freqs_cis.shape[-1], page_size)
+    module.decode_fusion(
+        kv_input,
+        kv_state,
+        out,
+        norm_weight,
+        positions,
+        req,
+        raw_out_loc,
+        eps,
+        freqs_cis,
+        finished,
+        ring_size,
+        draft_len,
+    )
+    return out
+
+
+def c2_prefill_norm_rope_finished(
+    kv_input: torch.Tensor,
+    kv_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    req: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    finished: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    *,
+    page_size: int,
+    ring_size: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """:func:`c2_prefill_norm_rope_store` writing finished bf16 rows to ``finished``."""
+    num_tokens, fused_dim = kv_input.shape
+    head_dim = fused_dim // 2
+    if out is None:
+        out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
+    module = _jit_c2_finished_module(head_dim, freqs_cis.shape[-1], page_size)
+    module.prefill_fusion(
+        kv_input,
+        kv_state,
+        out,
+        norm_weight,
+        positions,
+        req,
+        raw_out_loc,
+        eps,
+        freqs_cis,
+        finished,
+        ring_size,
+        extend_start_loc,
+        extend_seq_lens,
+    )
+    return out

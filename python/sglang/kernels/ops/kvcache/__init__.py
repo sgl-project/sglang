@@ -94,3 +94,9 @@ register_op(
     spec.CUDA_ONLY,
     module="peer_page_gather",
 )
+register_op(
+    "kvcache.dsv41_mxfp4_store_kv",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="dsv41_mxfp4_store",
+)

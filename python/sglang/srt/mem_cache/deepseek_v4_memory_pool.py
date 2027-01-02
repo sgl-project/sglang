@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4PagedBufferInfo,
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
+from sglang.srt.mem_cache.deepseek_v4_mxfp4_pool import DeepSeekV41MXFP4KVPool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
@@ -1040,6 +1041,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    is_native_mxfp4 = False
 
     def __init__(
         self,
@@ -1073,6 +1075,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         is_draft_worker: bool = False,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
+        native_mxfp4: bool = False,
     ):
         super().__init__(
             swa_size,
@@ -1093,6 +1096,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V41_NEW,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
+        self.is_native_mxfp4 = native_mxfp4
         c4_logical_size = c128_size * 32
 
         self.max_num_reqs = max_num_reqs
@@ -1882,6 +1886,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         physical rows for the allocator's dummy logical page.
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the NPU bf16
         PA_ND variant, which needs ``global_page_size`` for its kernel view."""
+        if self.is_native_mxfp4:
+            assert cls is DeepSeekV4SingleKVPool, f"native MXFP4 cannot replace {cls}"
+            cls = DeepSeekV41MXFP4KVPool
+            kv_layout = None
         return cls(
             size,
             page_size,
@@ -1908,6 +1916,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
         """See :func:`resolve_compressed_kv_layout`."""
+        # Native rows report V4 so the generic paths store finished, rotated values.
+        if self.is_native_mxfp4:
+            return KVLayout.V4
         layout = resolve_compressed_kv_layout(
             self.kv_layout, compress_ratio, self.compressed_kv_layout_option
         )
@@ -2208,6 +2219,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             return self.request_window.buffer(self._swa_local_layer_id(layer_id))
         return self.swa_kv_pool.kv_buffer[self._swa_local_layer_id(layer_id)]
 
+    def get_swa_mxfp4_views(self, layer_id: int):
+        self.wait_layer_transfer(layer_id)
+        return self.swa_kv_pool.get_mxfp4_views(self._swa_local_layer_id(layer_id))
+
+    def get_extra_mxfp4_views(self, layer_id: int):
+        self.wait_layer_transfer(layer_id)
+        _, local_layer, pool = self.layer_mapping[layer_id]
+        return None if pool is None else pool.get_mxfp4_views(local_layer)
+
     def set_swa_key_buffer(
         self,
         layer_id: int,
@@ -2259,6 +2279,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_swa_key_bytes_per_token(self) -> int:
         """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
         kernel detects the SWA cache's format from."""
+        if self.is_native_mxfp4:
+            return self.swa_kv_pool.get_bytes_per_token()
         if self.uniform_fp8:
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
             return self.swa_kv_pool.kv_cache_total_dim
@@ -2415,6 +2437,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         swa_loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        if self.is_native_mxfp4:
+            return self.swa_kv_pool.set_key_buffer_fused(
+                self._swa_local_layer_id(layer_id), swa_loc, cache_k
+            )
         return fused_store_cache(
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
@@ -2436,6 +2462,19 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         q: Optional[torch.Tensor] = None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
+        if self.is_native_mxfp4:
+            self.swa_kv_pool.row_pool.store_swa_norm_rope_rows(
+                self._swa_local_layer_id(layer_id),
+                swa_loc,
+                kv,
+                kv_weight,
+                eps,
+                freqs_cis,
+                positions,
+                q=q,
+                paged_locations=True,
+            )
+            return
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
             fused_k_norm_rope_uniform_fp8(
@@ -2497,6 +2536,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ``freqs_cis`` if it is not rotated yet: the kernel rounds to e2m1 once."""
         _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
+        if self.is_native_mxfp4:
+            assert freqs_cis is None, "native MXFP4 rows store finished values"
+            return compress_kv_pool.set_key_buffer_fused(
+                compress_layer_id, loc, cache_k
+            )
         if freqs_cis is not None:
             assert compress_kv_pool.kv_layout.is_fp4, (
                 "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"

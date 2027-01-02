@@ -78,6 +78,7 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "fp8_e4m3",
     "mxfp8",
     "mxfp4",
+    "mxfp4_dsv41",
     "bf16",
     "bfloat16",
     "int8",
