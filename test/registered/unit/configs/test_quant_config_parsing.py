@@ -1,7 +1,10 @@
+import tempfile
 import unittest
 
 import torch
+from transformers import LlamaConfig
 
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.gptq.gptq import CPUGPTQConfig, GPTQLinearMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -11,6 +14,33 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
+
+
+class TestDraftQuantInheritance(CustomTestCase):
+    def test_unquantized_draft_drops_only_inherited_quantization(self):
+        """The target's method is copied onto a draft that sets none, and loading
+        an unquantized draft with it fails."""
+        for is_draft, explicit, ora_precision, expected in (
+            (True, False, None, None),
+            (True, True, None, "awq"),
+            (False, False, None, "awq"),
+            # Ora tags FP8 weights without a quantization config.
+            (True, False, "fp8", "fp8"),
+        ):
+            with (
+                self.subTest(draft=is_draft, explicit=explicit, ora=ora_precision),
+                tempfile.TemporaryDirectory() as path,
+            ):
+                LlamaConfig(
+                    architectures=["LlamaForCausalLM"], ora_precision=ora_precision
+                ).save_pretrained(path)
+                config = ModelConfig(
+                    path,
+                    quantization="awq",
+                    is_draft_model=is_draft,
+                    is_draft_quantization_explicit=explicit,
+                )
+                self.assertEqual(config.quantization, expected)
 
 
 class TestCPUGPTQDynamicConfig(CustomTestCase):

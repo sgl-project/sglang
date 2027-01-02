@@ -279,9 +279,10 @@ class TestPagedExpertsKernels(CustomTestCase):
             same_bytes,
         )
 
-        rows = {"w13": ((2, 2048), torch.bfloat16), "scales": ((3, 5), torch.float32)}
+        w13_shape = (2, mmap.PAGESIZE // 2)  # Two pages per bfloat16 row.
+        rows = {"w13": (w13_shape, torch.bfloat16), "scales": ((3, 5), torch.float32)}
         source = {
-            "w13": torch.randn(E, 2, 2048).bfloat16(),
+            "w13": torch.randn(E, *w13_shape).bfloat16(),
             "scales": torch.randn(E, 3, 5),
         }
         opened = []

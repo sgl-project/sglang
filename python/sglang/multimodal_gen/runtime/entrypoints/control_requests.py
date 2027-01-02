@@ -52,13 +52,13 @@ class GetDisaggStatsReq(msgspec.Struct):
 
 
 class AutoResidencyReq(msgspec.Struct, frozen=True):
-    """Apply, validate, or roll back warmup-calibrated residency placement.
+    """Check cache, apply, validate, or roll back warmup-calibrated residency placement.
 
-    Sent by the server warmup orchestrator after the synthetic warmup
-    requests finish and before the server reports ready.
+    Sent by the server warmup orchestrator during startup warmup
+    and before the server reports ready.
     """
 
-    action: str = "apply"  # "apply" | "validate" | "rollback"
+    action: str = "apply"  # "check_cache" | "apply" | "validate" | "rollback"
 
 
 class StartProfileReq(msgspec.Struct):

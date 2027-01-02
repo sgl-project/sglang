@@ -1182,6 +1182,34 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
     }
 
+    const resolveFlag = (flag) => interpolate(flag, envValues || {}, modelName).trim();
+    const isDefaultPort = (flag) => /^--port(?:=|\s+)30000$/.test(resolveFlag(flag));
+    const isDefaultHost = (flag) => /^--host(?:=|\s+)127\.0\.0\.1$/.test(resolveFlag(flag));
+    const isHostFlag = (flag) => flag.split(/[\s=]/)[0] === "--host";
+    const formatCommandBuilderFlags = (dockerBridge) => {
+      if (!commandBuilder) return flags;
+      const out = [];
+      let hasHost = false;
+      for (const f of flags) {
+        if (isDefaultPort(f)) continue;
+        if (isHostFlag(f)) {
+          if (isDefaultHost(f)) {
+            if (dockerBridge) {
+              out.push("--host 0.0.0.0");
+              hasHost = true;
+            }
+            continue;
+          }
+          hasHost = true;
+        }
+        out.push(f);
+      }
+      // Bridge-networked Docker (-p port:port) cannot reach a server bound to
+      // container loopback 127.0.0.1; bind 0.0.0.0 unless a non-loopback host is set.
+      if (dockerBridge && !hasHost) out.push("--host 0.0.0.0");
+      return out;
+    };
+
     let cmd;
     if (mode === "docker") {
       // Image keyed by `hw|variant|quant` (most specific), then `variant|quant`,
@@ -1310,11 +1338,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         "  --ipc=host",
         `  ${image}`,
         `  ${dockerRunCommand}`,
-        ...flags.map((f) => "    " + f),
+        ...formatCommandBuilderFlags(!hostNetwork).map((f) => "    " + f),
       ];
       cmd = dockerLines.join(" \\\n");
     } else {
-      const flagBlock = flags.map((f) => "  " + f).join(" \\\n");
+      const flagBlock = formatCommandBuilderFlags(false).map((f) => "  " + f).join(" \\\n");
       const envBlock = cellEnv.length ? cellEnv.join(" \\\n") + " \\\n" : "";
       const pythonSetupCommand = typeof config.pythonSetupCommand === "function"
         ? config.pythonSetupCommand(sel)
@@ -1372,6 +1400,32 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       else if (key === "ring_degree") next.kv_gather_degree = 1;
     }
     return next;
+  };
+
+  const commandHeaderModeDisplay = (
+    modes,
+    activeMode,
+    isBuilder = Boolean(commandBuilder),
+    dynamicMode = isDynamic,
+  ) => {
+    if (modes.length > 1) {
+      return {
+        kind: "tabs",
+        tabs: modes.map((mode) => ({
+          mode,
+          label: mode === "docker" ? "Docker" : (isBuilder ? "Shell" : "Python"),
+        })),
+      };
+    }
+    if (isBuilder) {
+      return activeMode === "docker"
+        ? { kind: "label", label: "Docker" }
+        : { kind: "none", label: null };
+    }
+    return {
+      kind: "label",
+      label: dynamicMode ? "Shell" : (activeMode === "docker" ? "Docker" : "Python"),
+    };
   };
   // ==== end COMMAND ENGINE ====
 
@@ -5378,41 +5432,45 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   >
                     <span>{VERIFY_LABEL[serveStatus]}</span>
                   </div>
-                  {runModes.length > 1 ? (
-                    <div style={s.runModeWrap} role="tablist" aria-label="Output format">
-                      {runModes.map((mode, index) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          className="sg-command-visualizer-tab"
-                          tabIndex={activeRunMode === mode ? 0 : -1}
-                          style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
-                          onClick={() => setRunMode(mode)}
-                          onKeyDown={(e) => {
-                            if (runModes.length < 2) return;
-                            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
-                            e.preventDefault();
-                            const nextIdx = e.key === "Home" ? 0
-                              : e.key === "End" ? runModes.length - 1
-                              : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
-                            setRunMode(runModes[nextIdx]);
-                            const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
-                            if (btns && btns[nextIdx]) btns[nextIdx].focus();
-                          }}
-                          role="tab"
-                          id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
-                          aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
-                          aria-selected={activeRunMode === mode}
-                        >
-                          <span>{mode === "docker" ? "Docker" : "Python"}</span>
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <span style={s.commandFormatLabel}>
-                      {activeRunMode === "docker" ? "Docker" : "Python"}
-                    </span>
-                  )}
+                  {(() => {
+                    const headerMode = commandHeaderModeDisplay(runModes, activeRunMode, true, false);
+                    if (headerMode.kind === "tabs") {
+                      return (
+                        <div style={s.runModeWrap} role="tablist" aria-label="Output format">
+                          {headerMode.tabs.map(({ mode, label }, index) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              className="sg-command-visualizer-tab"
+                              tabIndex={activeRunMode === mode ? 0 : -1}
+                              style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
+                              onClick={() => setRunMode(mode)}
+                              onKeyDown={(e) => {
+                                if (runModes.length < 2) return;
+                                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                                e.preventDefault();
+                                const nextIdx = e.key === "Home" ? 0
+                                  : e.key === "End" ? runModes.length - 1
+                                  : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
+                                setRunMode(runModes[nextIdx]);
+                                const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                                if (btns && btns[nextIdx]) btns[nextIdx].focus();
+                              }}
+                              role="tab"
+                              id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                              aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
+                              aria-selected={activeRunMode === mode}
+                            >
+                              <span>{label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    }
+                    return headerMode.kind === "label" ? (
+                      <span style={s.commandFormatLabel}>{headerMode.label}</span>
+                    ) : null;
+                  })()}
                 </div>
                 <div className="sg-cmd-head-actions" style={s.iconRow}>
                   <button

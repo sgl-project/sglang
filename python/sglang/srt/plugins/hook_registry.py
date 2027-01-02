@@ -28,7 +28,7 @@ import logging
 import pkgutil
 import sys
 import types
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
 from enum import Enum
 from typing import ClassVar, NamedTuple
@@ -195,6 +195,7 @@ class HookRegistry:
         attributes resolve against the *replaced* class rather than the
         original.
         """
+        applied = Counter()
         sorted_items = sorted(cls._hooks.items(), key=cls._target_sort_key)
         for target, hooks in sorted_items:
             if target in cls._patched:
@@ -211,9 +212,15 @@ class HookRegistry:
                 cls._patched.add(target)
                 cls._applied_count[target] = len(hooks)
                 cls._failed_targets.pop(target, None)
+                applied.update(_format_source(source) for _, _, source in hooks)
             except Exception as e:
                 cls._failed_targets[target] = e
                 logger.exception("Failed to apply hooks to %s", target)
+        if applied:
+            logger.info(
+                "Applied plugin hooks: %s",
+                "; ".join(f"{n} ({source})" for source, n in sorted(applied.items())),
+            )
 
     @staticmethod
     def _target_sort_key(item):
@@ -353,7 +360,8 @@ class HookRegistry:
                 )
 
         sources = sorted({_format_source(src) for _, _, src in hooks})
-        logger.info(
+        logger.log(
+            logging.INFO if has_replace else logging.DEBUG,
             "Applied %d hook(s) to %s (from: %s)",
             len(hooks),
             target,

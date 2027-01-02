@@ -23,6 +23,10 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DIFFUSION_DEFAULT_FLAG_SKIP,
+  findRedundantDiffusionFlags,
+} from "./diffusion_default_flags.mjs";
 
 const SNIPPETS = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "snippets");
 const CONFIGS = join(SNIPPETS, "configs");
@@ -271,6 +275,11 @@ for (const path of walk(CONFIGS)) {
       const families = flags.map((flag) => flag.split(/[\s=]/)[0]);
       const duplicate = families.find((family, index) => families.indexOf(family) !== index);
       if (duplicate) fail(where, `${label} emits duplicate flag family ${duplicate}`);
+      if (!DIFFUSION_DEFAULT_FLAG_SKIP.has(where)) {
+        for (const redundant of findRedundantDiffusionFlags(flags, { hw: selection.hw })) {
+          fail(where, `${label} emits redundant CLI default flag "${redundant}"`);
+        }
+      }
       return resolved;
     };
 
