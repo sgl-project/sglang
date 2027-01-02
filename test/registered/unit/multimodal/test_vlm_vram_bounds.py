@@ -939,7 +939,8 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
         pp0 = _StubScheduler()
         pp0.pause_state = PauseState()
         pp0.request_receiver = SimpleNamespace(
-            recv_requests=lambda local_reqs=None: [pause_req, held_req]
+            recv_requests=lambda local_reqs=None: [pause_req, held_req],
+            last_header=None,
         )
         pp0_budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=20)
         pp0.mm_feature_receive_budget = pp0_budget
@@ -1049,7 +1050,8 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
             device_index=0, gpu_budget_bytes=64
         )
         sched.request_receiver = SimpleNamespace(
-            recv_requests=lambda local_reqs=None: [admitted_req, held_bad_req]
+            recv_requests=lambda local_reqs=None: [admitted_req, held_bad_req],
+            last_header=None,
         )
         sched.pause_state = PauseState()
 
