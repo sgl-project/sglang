@@ -13,7 +13,7 @@ from sglang.srt.distributed.device_communicators.vocab_exchange import (
     distributed_argmax,
 )
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
+from sglang.srt.kernel_plugins.megakernel.binding import megakernel_entry
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
