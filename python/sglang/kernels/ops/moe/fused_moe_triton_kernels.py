@@ -413,6 +413,7 @@ def fused_moe_kernel(
     FUSE_SUM_ALL_REDUCE: tl.constexpr,
     ROUTER_TOPK: tl.constexpr,
     FUSE_SWIGLU: tl.constexpr = False,
+    FUSE_RELU2: tl.constexpr = False,
     USE_GDC: tl.constexpr = False,
     GDC_EARLY: tl.constexpr = False,
     A_OUTPUT_SLICES: tl.constexpr = 1,
@@ -719,6 +720,12 @@ def fused_moe_kernel(
         accumulator *= moe_weight[:, None]
 
     accumulator = accumulator.to(compute_type)
+    if FUSE_RELU2:
+        # Round to compute_type before relu+square so this matches
+        # torch.square(F.relu(x)) on the stored bf16/fp16 GEMM1 output.
+        acc_f32 = accumulator.to(tl.float32)
+        acc_relu = tl.maximum(0.0, acc_f32, tl.PropagateNan.ALL)
+        accumulator = (acc_relu * acc_relu).to(compute_type)
     # -----------------------------------------------------------
     # Write back the block of the output
     if A_OUTPUT_SLICES == 2:
@@ -920,6 +927,7 @@ def invoke_fused_moe_kernel(
     mask_output: bool = False,
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
+    fuse_relu2: bool = False,
     a_output_slices: int = 1,
     swiglu_alpha: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
@@ -969,6 +977,28 @@ def invoke_fused_moe_kernel(
         assert not (fuse_add_to_output or mask_output or fuse_sum_all_reduce)
         assert not lora_preserve_base
         assert compute_type == tl.bfloat16
+
+    if fuse_relu2:
+        # The relu2 epilogue replaces GEMM1's raw output with the full-width
+        # activated tensor, so quantized / scattered / weighted C is excluded.
+        assert not (
+            use_fp8_w8a8
+            or use_int8_w8a8
+            or use_int8_w8a16
+            or use_int4_w4a16
+            or per_channel_quant
+        )
+        assert bias is None
+        assert not (mul_routed_weight or c_sorted or fuse_swiglu)
+        assert not (
+            fuse_add_to_output
+            or mask_output
+            or fuse_sum_all_reduce
+            or lora_preserve_base
+        )
+        assert a_output_slices == 1
+        assert paged_expert_info is None
+        assert compute_type in (tl.bfloat16, tl.float16)
 
     if use_fp8_w8a8:
         swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
@@ -1249,6 +1279,7 @@ def invoke_fused_moe_kernel(
             FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
             ROUTER_TOPK=router_topk,
             FUSE_SWIGLU=fuse_swiglu,
+            FUSE_RELU2=fuse_relu2,
             SWIGLU_ALPHA=float(swiglu_alpha or 0.0),
             SWIGLU_LIMIT=float(swiglu_limit or 0.0),
             HAS_SWIGLU_ALPHA=swiglu_alpha is not None,

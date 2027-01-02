@@ -753,6 +753,21 @@ def _fused_moe_kernel_sequence(
         and (not (hooks and hooks.after_down is not None))
     )
 
+    # Non-gated relu2: apply relu^2 in the GEMM1 epilogue and write the
+    # activated rows straight into GEMM2's input buffer.
+    fuse_relu2_epilogue = (
+        activation == "relu2"
+        and not is_gated
+        and gemm1_limit is None
+        and _is_cuda
+        and not fuse_swiglu_interleaved
+        and not down_moe_use_tma
+        and not apply_router_weight_on_input
+        and hooks is None
+        and b1 is None
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16))
+    )
     if fuse_swiglu_interleaved:
         _validate_fused_swiglu_interleaved(
             activation=activation,
@@ -774,6 +789,13 @@ def _fused_moe_kernel_sequence(
         intermediate_cache1 = None
         gemm1_out = intermediate_cache2 = torch.empty(
             (total_tokens, N // 2),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+    elif fuse_relu2_epilogue:
+        intermediate_cache1 = None
+        gemm1_out = intermediate_cache2 = torch.empty(
+            (total_tokens, N),
             device=hidden_states.device,
             dtype=hidden_states.dtype,
         )
@@ -814,6 +836,7 @@ def _fused_moe_kernel_sequence(
         b_use_tma=up_moe_use_tma,
         filter_expert=filter_expert,
         fuse_swiglu=fuse_swiglu_interleaved,
+        fuse_relu2=fuse_relu2_epilogue,
         swiglu_alpha=gemm1_alpha,
         swiglu_limit=gemm1_limit,
         paged_expert_info=w1_info,
@@ -886,7 +909,7 @@ def _fused_moe_kernel_sequence(
         and (128 < N // 2 < 256 or fuse_320)
         and (N // 2) % 16 == 0
     )
-    if not fuse_swiglu_interleaved:
+    if not fuse_swiglu_interleaved and not fuse_relu2_epilogue:
         intermediate_cache2 = (
             None
             if use_native_fused_fp8_tail or fuse_clamped_fp8
@@ -910,6 +933,9 @@ def _fused_moe_kernel_sequence(
     # Activation function with multiplication
     if fuse_swiglu_interleaved:
         # silu(gate) * up was already applied by the up-GEMM epilogue.
+        pass
+    elif fuse_relu2_epilogue:
+        # relu^2 was already applied by the GEMM1 epilogue.
         pass
     elif activation == "silu_rounded" and is_gated:
         if _is_cuda:
