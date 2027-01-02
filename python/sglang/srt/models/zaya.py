@@ -71,7 +71,10 @@ from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    maybe_remap_kv_scale_name,
+)
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -1995,6 +1998,10 @@ class ZayaForCausalLM(nn.Module):
                     )
             return
 
+        if "scale" in ckpt_name:
+            ckpt_name = maybe_remap_kv_scale_name(ckpt_name, params_dict)
+            if ckpt_name is None:
+                return
         param = params_dict.get(ckpt_name)
         if param is None:
             return
@@ -2080,6 +2087,12 @@ class ZayaForCausalLM(nn.Module):
                 self._loaded_expert_ids.setdefault(param_name, set()).add(expert_id)
                 loaded_params.add(param_name)
                 continue
+
+            # Map KV-cache scale names to the attention's k_scale/v_scale.
+            if "scale" in ckpt_name:
+                ckpt_name = maybe_remap_kv_scale_name(ckpt_name, params_dict)
+                if ckpt_name is None:
+                    continue
 
             if ckpt_name not in params_dict:
                 logger.warning(
