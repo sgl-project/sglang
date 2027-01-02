@@ -84,6 +84,35 @@ class TestPoolsideV1Detector(CustomTestCase):
         self.assertEqual(args["count"], 3)
         self.assertEqual(args["options"], {"verbose": True})
 
+    def test_literal_wire_close_tags_are_preserved_in_both_modes(self):
+        """A string containing the wire format's own close tags must survive
+        non-streaming and streaming parsing without losing the following arg."""
+        for literal_close in ("</arg_value>", "</tool_call>"):
+            with self.subTest(literal_close=literal_close):
+                location = f"<div>hello{literal_close} world</div>"
+                text = (
+                    "<tool_call>get_weather\n"
+                    "<arg_key>location</arg_key>\n"
+                    f"<arg_value>{location}</arg_value>\n"
+                    "<arg_key>count</arg_key>\n<arg_value>3</arg_value>\n"
+                    "</tool_call>"
+                )
+                expected = {"location": location, "count": 3}
+
+                result = PoolsideV1Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
+                for chunk_size in (1, 5, len(text)):
+                    with self.subTest(chunk_size=chunk_size):
+                        chunks = [
+                            text[i : i + chunk_size]
+                            for i in range(0, len(text), chunk_size)
+                        ]
+                        names, params = self._collect(PoolsideV1Detector(), chunks)
+                        self.assertEqual(names, ["get_weather"])
+                        self.assertEqual(json.loads(params), expected)
+
     def test_multiple_tool_calls(self):
         text = (
             "<tool_call>get_weather\n<arg_key>location</arg_key>\n"
@@ -258,9 +287,8 @@ class TestPoolsideV1Detector(CustomTestCase):
         """Non-streaming: malformed `<arg_key>K1</arg_key><arg_key>K2</arg_key>
         <arg_value>V</arg_value>` (model emitted a key, then re-emitted a new
         key without a value for the first) yields `{K2: V}` — the orphan K1
-        is dropped. Without the `[^<]` constraint in arg_pair_regex, the
-        non-greedy `.*?` backtracks across the `</arg_key>` boundary and
-        produces a junk key spanning both <arg_key> tags."""
+        is dropped. Each key is bounded by its own `</arg_key>` so a later
+        key cannot be folded into the orphan's span."""
         text = (
             "<tool_call>get_weather\n"
             "<arg_key>location</arg_key>"
@@ -283,7 +311,7 @@ class TestPoolsideV1Detector(CustomTestCase):
         discard ate the second `<arg_key>` as garbage and the value bound to
         the stale `current_pending_key`. With the orphan-key-replace branch
         in READING_VALUE, the new key wins and streaming matches the
-        non-streaming regex path."""
+        non-streaming path."""
         detector = PoolsideV1Detector()
         wire = (
             "<tool_call>get_weather\n"
