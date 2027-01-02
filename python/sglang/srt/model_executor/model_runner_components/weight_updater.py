@@ -308,6 +308,7 @@ class WeightUpdater:
                     active_loader.load_weights_and_postprocess(
                         model, iter, target_device
                     )
+            current_platform.on_weights_updated(model)
             if weight_name_filter is None:
                 model._weights_invalid_error = None
             return model
@@ -341,6 +342,7 @@ class WeightUpdater:
                     if isinstance(rollback_loader, ShardedStateLoader):
                         _discard_pending_weight_halves(model)
                         rollback_loader.reload_weights(model, self.model_config)
+                        current_platform.on_weights_updated(model)
                         model._weights_invalid_error = None
                     elif isinstance(rollback_loader, DefaultModelLoader):
                         model_load_weights(
@@ -457,6 +459,15 @@ class WeightUpdater:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         err = _unpaired_weight_halves_error(model)
+        # Tensor and distributed refits may load multiple buckets per session.
+        # Other weights can have been written even if a fused pair is incomplete.
+        refresh_error = _refresh_after_weight_update(
+            model, tp_rank=getattr(self, "tp_rank", None)
+        )
+        if err is None:
+            err = refresh_error
+        elif refresh_error is not None:
+            err = f"{err} | {refresh_error}"
         if err is None:
             model._weights_invalid_error = None
         return err
@@ -610,8 +621,17 @@ class WeightUpdater:
             error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)
-            elif loaded:
-                model._weights_invalid_error = None
+            if loaded:
+                # Other weights can have been written even if a fused pair is incomplete.
+                refresh_error = _refresh_after_weight_update(
+                    model, tp_rank=self.tp_rank
+                )
+                if error is None and refresh_error is None:
+                    model._weights_invalid_error = None
+                if refresh_error is not None:
+                    return False, (
+                        refresh_error if error is None else f"{error} | {refresh_error}"
+                    )
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"
@@ -681,6 +701,23 @@ class WeightUpdater:
         if loaded and not post_ran:
             _postprocess()
         return loaded
+
+
+def _refresh_after_weight_update(
+    model: torch.nn.Module, *, tp_rank: Optional[int]
+) -> Optional[str]:
+    try:
+        current_platform.on_weights_updated(model)
+    except Exception as e:
+        rank = f" (tp_rank={tp_rank})" if tp_rank is not None else ""
+        error = (
+            "Model weights are inconsistent after a failed weight-update refresh"
+            f"{rank}: {e}. Reload weights before serving."
+        )
+        logger.error(error)
+        model._weights_invalid_error = error
+        return error
+    return None
 
 
 def _discard_pending_weight_halves(model: torch.nn.Module) -> List[str]:
