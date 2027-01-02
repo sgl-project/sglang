@@ -465,6 +465,14 @@ class SchedulePlanner:
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # Require an entire cache page before counting a media match.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
+                if 0 < threshold <= r.prefix_len:
+                    # The usual comparison ends inside the device hit. Require
+                    # another shared span that the waiting request can reuse.
+                    threshold = ceil_align(
+                        r.prefix_len + threshold, self.tree_cache.page_size
+                    )
+                    if r._compute_max_prefix_len(len(prefix_ids)) < threshold:
+                        continue
                 candidates.append((r, prefix_ids[:threshold], threshold))
 
         if leader_key is not None:
