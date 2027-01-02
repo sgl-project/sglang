@@ -25,6 +25,7 @@ const DFLASH2_FLAGS = [
 // DP attention off NPU, so the B300 / B200 High-Throughput recipes
 // (--attn-dp-size 2) cannot switch to it.
 const BLACKWELL_HW = ["b300", "gb300", "b200", "gb200"];
+const GFX942_HW = ["mi325x", "mi300x"];
 const DFLASH2_NOTE =
   "DFlash2 loads its draft from RadixArk/Minimax-M3.1-Flash-Dflash2 and runs in colocated serving only "
   + "(no PD disaggregation).";
@@ -44,18 +45,21 @@ const MONOKERNEL_NOTE =
 const cfg = {
   modelName: "MiniMax-M3.1-Flash",
 
-  supportedHardware: ["b300", "gb300", "b200", "gb200", "h200", "mi355x", "mi350x"],
+  supportedHardware: ["b300", "gb300", "b200", "gb200", "h200", "mi355x", "mi350x", "mi325x", "mi300x"],
 
   variants: [
     { id: "flash", label: "Flash" },
   ],
   quantizations: [
-    { id: "nvfp4", label: "NVFP4" },
+    { id: "nvfp4", label: "NVFP4",
+      disabled: (s) => GFX942_HW.includes(s.hw),
+      disableReason: "MI300X / MI325X (gfx942) serve the Quark MXFP4 checkpoint; pick MXFP4." },
     // AMD's Quark MXFP4 export of the same weights, validated on MI355X; MI350X
-    // (same gfx950) runs the same command.
+    // (same gfx950) runs the same command. gfx942 has no FP4 MFMA, so it runs the
+    // MoE as W4A16 (MXFP4 weights upcast in triton_kernels, bf16 activations).
     { id: "mxfp4", label: "MXFP4",
-      disabled: (s) => !["mi355x", "mi350x"].includes(s.hw),
-      disableReason: "The Quark MXFP4 checkpoint is for AMD MI350X / MI355X only." },
+      disabled: (s) => !["mi355x", "mi350x", ...GFX942_HW].includes(s.hw),
+      disableReason: "The Quark MXFP4 checkpoint is for AMD MI300X / MI325X / MI350X / MI355X only." },
   ],
   // Low-Latency: AMD, plus the B300 / GB300 MonoKernel recipe. Balanced + High-Throughput elsewhere.
   strategies: [
@@ -69,7 +73,7 @@ const cfg = {
 
   // Orthogonal to the cell grid: the picked option layers onto whichever cell is
   // showing. Blackwell and AMD cells already carry --speculative-algorithm DSPARK
-  // with block verification, so DSpark adds nothing; DFlash2 swaps both flags in
+  // (with block verification, except the gfx942 Balanced cell), so DSpark adds nothing; DFlash2 swaps both flags in
   // place and adds its draft flag. The H200 cells run without speculation and hide the
   // row; the Playground's Speculative card turns DSpark on there.
   overlayDims: [
@@ -101,6 +105,8 @@ const cfg = {
     "flash|nvfp4": "MiniMaxAI/MiniMax-M3.1-Flash",
     "mi355x|flash|mxfp4": "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
     "mi350x|flash|mxfp4": "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
+    "mi325x|flash|mxfp4": "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
+    "mi300x|flash|mxfp4": "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
   },
 
   placeholders: {
@@ -123,6 +129,8 @@ const cfg = {
     h200:  "lmsysorg/sglang:latest",
     mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
     mi350x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
+    mi325x: "lmsysorg/sglang-rocm:v1.0.1-rocm724-mi30x",
+    mi300x: "lmsysorg/sglang-rocm:v1.0.1-rocm724-mi30x",
   },
 
   github: {
@@ -155,8 +163,8 @@ const cfg = {
           { id: null, label: "Inherited" },
           { id: "flashinfer_trtllm_routed", label: "TRT-LLM routed (MoE TP)",
             flags: ["--moe-runner-backend flashinfer_trtllm_routed"],
-            disable: { hw: ["h200", "mi355x", "mi350x"] },
-            disableReason: "The TRT-LLM routed MoE needs the Blackwell NVFP4 kernels; Hopper serves the experts through Marlin W4A16, and AMD gfx950 requantizes them to MXFP4 for aiter." },
+            disable: { hw: ["h200", "mi355x", "mi350x", ...GFX942_HW] },
+            disableReason: "The TRT-LLM routed MoE needs the Blackwell NVFP4 kernels; Hopper serves the experts through Marlin W4A16, AMD gfx950 requantizes them to MXFP4 for aiter, and gfx942 runs the MXFP4 checkpoint through triton_kernels." },
           { id: "megamoe", label: "MegaMoE (EP = TP)",
             flags: ["--moe-a2a-backend megamoe"],
             env: ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768"],
@@ -178,7 +186,7 @@ const cfg = {
     // The checkpoint ships the DSpark draft in its own dspark/ subfolder; the server
     // finds it there and defaults --speculative-draft-model-path to that folder
     // (local path or Hub snapshot), so no draft flag is needed.
-    // DSpark: Blackwell, H200 or AMD gfx950. On H200 it has been measured at --tp 8,
+    // DSpark: Blackwell, H200 or AMD. On H200 it has been measured at --tp 8,
     // not with DP attention. DFlash2: Blackwell only,
     // no DP attention, colocated serving only (the note says so; this card is
     // applied before the PD card, so it cannot read the PD role).
@@ -196,7 +204,7 @@ const cfg = {
           flags: DFLASH2_FLAGS,
           note: DFLASH2_NOTE,
           disable: [
-            { when: { hw: ["h200", "mi355x", "mi350x"] },
+            { when: { hw: ["h200", "mi355x", "mi350x", ...GFX942_HW] },
               reason: "M3.1 NVFP4 DFlash2 requires NVIDIA Blackwell (B300 / GB300 / B200 / GB200)." },
             { when: { dpAttnOn: [true] },
               reason: "DFlash2 does not support DP attention. Turn DP-Attention off in the Attention card above to use DFlash2." },
@@ -274,7 +282,7 @@ const cfg = {
       backends: [
         { id: null,       label: "None (L2 only)" },
         { id: "mooncake", label: "Mooncake",
-          hide: { hw: ["h200", "mi350x", "mi355x"] } },
+          hide: { hw: ["h200", "mi350x", "mi355x", ...GFX942_HW] } },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
@@ -725,6 +733,122 @@ const cfg = {
         "--max-running-requests 128",
         "--cuda-graph-max-bs-decode 128",
         "--mem-fraction-static 0.8",
+        "--tokenizer-worker-num 8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // MI325X (gfx942): one TP2 server per GPU pair, graphed DSpark (block verification
+    // off). 2x MI325X, 8192 in / 1024 out: 157 / 283 / 416 / 440 output tok/s at
+    // concurrency 4 / 16 / 64 / 128 (1.67x / 1.25x / 1.15x / 1.07x the same command
+    // without DSpark); full GSM8K 96.5 (96.7 without DSpark).
+    {
+      match: { hw: "mi325x", variant: "flash", quant: "mxfp4", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: ["SGLANG_USE_AITER=1", "SGLANG_USE_AITER_MOE_GU_ITLV=0"],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--reasoning-parser minimax-m3",
+        "--tool-call-parser minimax-m3",
+        "--tp 2",
+        "--attention-backend aiter",
+        "--speculative-algorithm DSPARK",
+        "--disable-shared-experts-fusion",
+        "--cuda-graph-backend-prefill breakable",
+        "--fp8-gemm-backend aiter",
+        "--chunked-prefill-size 32768",
+        "--max-running-requests 256",
+        "--cuda-graph-max-bs-decode 256",
+        "--mem-fraction-static 0.8",
+        "--context-length 131072",
+        "--page-size 128",
+        "--tokenizer-worker-num 8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // MI300X (gfx942, 192 GB): the MI325X command with --chunked-prefill-size 8192. At 32768
+    // the prefill CUDA graphs take ~39 GB per GPU and do not fit at TP2. Full GSM8K 96.9.
+    {
+      match: { hw: "mi300x", variant: "flash", quant: "mxfp4", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: ["SGLANG_USE_AITER=1", "SGLANG_USE_AITER_MOE_GU_ITLV=0"],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--reasoning-parser minimax-m3",
+        "--tool-call-parser minimax-m3",
+        "--tp 2",
+        "--attention-backend aiter",
+        "--speculative-algorithm DSPARK",
+        "--disable-shared-experts-fusion",
+        "--cuda-graph-backend-prefill breakable",
+        "--fp8-gemm-backend aiter",
+        "--chunked-prefill-size 8192",
+        "--max-running-requests 256",
+        "--cuda-graph-max-bs-decode 256",
+        "--mem-fraction-static 0.8",
+        "--context-length 131072",
+        "--page-size 128",
+        "--tokenizer-worker-num 8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // MI325X (gfx942) Low-Latency: TP4, graphed DSpark with block verification (the MI355X
+    // Low-Latency flags plus the extra flags of the TP2 cell).
+    // 4x MI325X, 8192 in / 1024 out: 95 / 220 / 330 / 438 / 551 output tok/s at concurrency 1 / 4 / 8 / 16 / 32 (3.35x / 2.09x / 1.55x / 1.31x / 1.30x the
+    // same command without DSpark); full GSM8K 96.2. Per user it is 1.4-1.6x faster than TP2.
+    {
+      match: { hw: "mi325x", variant: "flash", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
+      verified: true,
+      env: ["SGLANG_USE_AITER=1", "SGLANG_USE_AITER_MOE_GU_ITLV=0"],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--reasoning-parser minimax-m3",
+        "--tool-call-parser minimax-m3",
+        "--tp 4",
+        "--attention-backend aiter",
+        "--speculative-algorithm DSPARK",
+        "--speculative-use-block-verification",
+        "--disable-shared-experts-fusion",
+        "--cuda-graph-backend-prefill breakable",
+        "--fp8-gemm-backend aiter",
+        "--chunked-prefill-size 32768",
+        "--max-running-requests 128",
+        "--cuda-graph-max-bs-decode 128",
+        "--mem-fraction-static 0.8",
+        "--context-length 131072",
+        "--page-size 128",
+        "--tokenizer-worker-num 8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // MI300X (gfx942): same Low-Latency command as MI325X. Not run yet.
+    {
+      match: { hw: "mi300x", variant: "flash", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
+      env: ["SGLANG_USE_AITER=1", "SGLANG_USE_AITER_MOE_GU_ITLV=0"],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--reasoning-parser minimax-m3",
+        "--tool-call-parser minimax-m3",
+        "--tp 4",
+        "--attention-backend aiter",
+        "--speculative-algorithm DSPARK",
+        "--speculative-use-block-verification",
+        "--disable-shared-experts-fusion",
+        "--cuda-graph-backend-prefill breakable",
+        "--fp8-gemm-backend aiter",
+        "--chunked-prefill-size 32768",
+        "--max-running-requests 128",
+        "--cuda-graph-max-bs-decode 128",
+        "--mem-fraction-static 0.8",
+        "--context-length 131072",
+        "--page-size 128",
         "--tokenizer-worker-num 8",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
