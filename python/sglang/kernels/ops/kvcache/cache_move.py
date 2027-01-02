@@ -91,7 +91,26 @@ def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
 
 
 @triton.jit
-def _div_kv_scale(val, scale, SCALE_IS_TENSOR: tl.constexpr, DTYPE: tl.constexpr):
+def _to_fp8_keep_nan_sign(val, FP8_DTYPE: tl.constexpr):
+    """Cast to FP8 with eager torch's NaN bytes, 0x7F for +NaN and 0xFF for -NaN;
+    gfx1250's convert writes 0xFF for both."""
+    bits = val.to(FP8_DTYPE).to(tl.uint8, bitcast=True)
+    if val.dtype.primitive_bitwidth == 32:
+        sign = (val.to(tl.uint32, bitcast=True) >> 31).to(tl.uint8)
+    else:
+        sign = (val.to(tl.uint16, bitcast=True) >> 15).to(tl.uint8)
+    bits = tl.where(val != val, (sign << 7) | 0x7F, bits)
+    return bits.to(FP8_DTYPE, bitcast=True)
+
+
+@triton.jit
+def _div_kv_scale(
+    val,
+    scale,
+    SCALE_IS_TENSOR: tl.constexpr,
+    DTYPE: tl.constexpr,
+    IS_GFX1250: tl.constexpr = False,
+):
     """``val`` (of dtype ``DTYPE``) divided as eager ``val.div_(scale)`` does.
 
     A 0-dim device tensor is rounded to ``DTYPE`` first and the division is
@@ -103,6 +122,12 @@ def _div_kv_scale(val, scale, SCALE_IS_TENSOR: tl.constexpr, DTYPE: tl.constexpr
         val = tl.div_rn(val, scale.to(DTYPE).to(tl.float32))
     else:
         val = val * tl.div_rn(1.0, scale)
+    if IS_GFX1250:
+        # An opaque copy. LLVM otherwise folds the multiply and the BF16/FP16 round
+        # into one v_fma_mixlo, which rounds once where eager rounds twice.
+        val = tl.inline_asm_elementwise(
+            "v_mov_b32 $0, $1", "=v,v", [val], dtype=tl.float32, is_pure=True, pack=1
+        )
     return val.to(DTYPE)
 
 
@@ -128,6 +153,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     V_SCALE_IS_TENSOR: tl.constexpr = False,
     PAGE: tl.constexpr = 1,
     HEAD_ELEMS: tl.constexpr = 1,
+    IS_GFX1250: tl.constexpr = False,
 ):
     bid = tl.program_id(0)
     row = tl.program_id(1)
@@ -158,13 +184,23 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
 
     k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0)
-    k_val = _div_kv_scale(k_val, k_scale, K_SCALE_IS_TENSOR, src_k_ptr.dtype.element_ty)
+    k_val = _div_kv_scale(
+        k_val, k_scale, K_SCALE_IS_TENSOR, src_k_ptr.dtype.element_ty, IS_GFX1250
+    )
     k_val = _saturate_to_fp8_range(k_val, FP8_MAX, src_k_ptr.dtype.element_ty)
-    k_val = k_val.to(dst_k_ptr.dtype.element_ty)
+    if IS_GFX1250:
+        k_val = _to_fp8_keep_nan_sign(k_val, dst_k_ptr.dtype.element_ty)
+    else:
+        k_val = k_val.to(dst_k_ptr.dtype.element_ty)
     v_val = tl.load(src_v_row_ptr, mask=mask_elem, other=0)
-    v_val = _div_kv_scale(v_val, v_scale, V_SCALE_IS_TENSOR, src_v_ptr.dtype.element_ty)
+    v_val = _div_kv_scale(
+        v_val, v_scale, V_SCALE_IS_TENSOR, src_v_ptr.dtype.element_ty, IS_GFX1250
+    )
     v_val = _saturate_to_fp8_range(v_val, FP8_MAX, src_v_ptr.dtype.element_ty)
-    v_val = v_val.to(dst_v_ptr.dtype.element_ty)
+    if IS_GFX1250:
+        v_val = _to_fp8_keep_nan_sign(v_val, dst_v_ptr.dtype.element_ty)
+    else:
+        v_val = v_val.to(dst_v_ptr.dtype.element_ty)
 
     tl.store(dst_k_row_ptr, k_val, mask=mask_elem)
     tl.store(dst_v_row_ptr, v_val, mask=mask_elem)
