@@ -3,7 +3,7 @@ prefix that outlived its window, for the worker's replay to fill."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Mapping, Optional
+from typing import TYPE_CHECKING
 
 import msgspec
 import torch
@@ -17,6 +17,8 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -36,7 +38,7 @@ def swa_recompute_len(*, sliding_window: int, num_layers: int, page_size: int) -
 
 
 def swa_recompute_fits_chunk(
-    chunk_tokens: Optional[int], replay_len: int, page_size: int
+    chunk_tokens: int | None, replay_len: int, page_size: int
 ) -> bool:
     return chunk_tokens is None or chunk_tokens >= replay_len + page_size
 
@@ -53,7 +55,7 @@ class SWARecompute(msgspec.Struct):
     # False once a batch took the replay.
     pending: bool = True
 
-    def take_start(self) -> Optional[int]:
+    def take_start(self) -> int | None:
         pending, self.pending = self.pending, False
         return self.start if pending else None
 
@@ -93,7 +95,7 @@ def validate_swa_recompute(
 
 def _recomputable_full_len(
     cache: UnifiedRadixCache, key: RadixKey, matched_len: int
-) -> tuple[int, Optional[NodeId]]:
+) -> tuple[int, NodeId | None]:
     """Device FULL length a replay can reach from ``matched_len``, else ``matched_len``."""
     replay_len = cache.swa_recompute_len
     window = ceil_align(cache.sliding_window_size, cache.page_size)
@@ -136,7 +138,7 @@ def swa_recompute_hit_length(
 
 def init_swa_recompute(
     cache: UnifiedRadixCache, req: Req, key: RadixKey
-) -> Optional[tuple[int, NodeId, SWARecompute]]:
+) -> tuple[int, NodeId, SWARecompute] | None:
     """Bind fresh SWA rows behind the FULL prefix and publish its last window;
     it holds no data until the replay runs, so the request must join this batch."""
     matched_len = req.prefix_len
@@ -175,7 +177,7 @@ def init_swa_recompute(
 
 def _bind_replay_rows(
     cache: UnifiedRadixCache, *, req: Req, key: RadixKey, node_id: NodeId, full_len: int
-) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Map fresh SWA rows to the replayed FULL rows and publish the last window."""
     replay_len = cache.swa_recompute_len
     window = ceil_align(cache.sliding_window_size, cache.page_size)

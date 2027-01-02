@@ -2,13 +2,17 @@
 its last ``swa_recompute_len`` tokens. The replay reads compressed and indexer
 entries from the cache and writes only SWA rows and the 4x compressor state."""
 
-from typing import List, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import msgspec
 
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.encoder_swa_replay import build_replay_batch
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 class SWARecomputeOutput(msgspec.Struct, frozen=True):
@@ -17,7 +21,7 @@ class SWARecomputeOutput(msgspec.Struct, frozen=True):
     logits_output: LogitsProcessorOutput
 
 
-def swa_recompute_batch(batch: ScheduleBatch, runner) -> Optional[ScheduleBatch]:
+def swa_recompute_batch(batch: ScheduleBatch, runner) -> ScheduleBatch | None:
     """One batch over every request that owes a replay, in batch order."""
     if batch.swa_recompute_starts is None:
         return None
@@ -42,13 +46,13 @@ def swa_recompute_batch(batch: ScheduleBatch, runner) -> Optional[ScheduleBatch]
 
 
 def run_swa_recompute(
-    *, runner, replay: Optional[ScheduleBatch], capture_hidden_mode
-) -> List[SWARecomputeOutput]:
+    *, runner, replay: ScheduleBatch | None, capture_hidden_mode
+) -> SWARecomputeOutput | None:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 
     if replay is None:
-        return []
+        return None
     forward_batch = ForwardBatch.init_new(
         replay,
         runner,
@@ -59,4 +63,4 @@ def run_swa_recompute(
     out = runner.forward(forward_batch)
     # The scheduled extend publishes its own read-done event after this.
     runner.shared_read_done_event = None
-    return [SWARecomputeOutput(batch=replay, logits_output=out.logits_output)]
+    return SWARecomputeOutput(batch=replay, logits_output=out.logits_output)

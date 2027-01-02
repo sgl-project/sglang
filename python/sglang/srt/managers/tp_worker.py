@@ -605,7 +605,7 @@ class TpModelWorker(BaseTpWorker):
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
-        swa_recompute_outputs = None
+        swa_recompute_output = None
         if batch is not None:
             # update the consumer index of hicache to the running batch
             self.set_hicache_consumer(batch.hicache_consumer_index)
@@ -625,7 +625,7 @@ class TpModelWorker(BaseTpWorker):
                     run_encoder_swa_replay(self, batch)
 
             if batch.swa_recompute_starts is not None:
-                swa_recompute_outputs = run_swa_recompute(
+                swa_recompute_output = run_swa_recompute(
                     runner=self.model_runner,
                     replay=(
                         swa_recompute_replay
@@ -694,7 +694,7 @@ class TpModelWorker(BaseTpWorker):
                     output=out.routed_experts_output, relayed=relayed_routed_experts
                 ),
                 indexer_topk_output=out.indexer_topk_output,
-                swa_recompute_outputs=swa_recompute_outputs,
+                swa_recompute_output=swa_recompute_output,
                 iteration_ids=(
                     None
                     if not return_iteration_ids

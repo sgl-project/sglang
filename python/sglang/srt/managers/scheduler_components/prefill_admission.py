@@ -1094,10 +1094,10 @@ class PrefillAdder:
             )
         return requests
 
-    def _nothing_releases_capacity(self) -> bool:
+    def _can_release_capacity(self) -> bool:
         # Running work, counted prefills (including continuing chunks) and KV
         # awaiting a decode transfer can release capacity.
-        return not (
+        return bool(
             self.counted_reqs
             or (self.running_batch is not None and self.running_batch.reqs)
             or self.kv_awaiting_transfer
@@ -1105,7 +1105,7 @@ class PrefillAdder:
 
     def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
         # Only idle budget failures should force recomputation.
-        if not self._nothing_releases_capacity():
+        if self._can_release_capacity():
             return
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
@@ -1177,7 +1177,7 @@ class PrefillAdder:
             if (
                 req.swa_recompute_hit_length
                 and admission in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE)
-                and self._nothing_releases_capacity()
+                and not self._can_release_capacity()
             ):
                 # Nothing will free window rows, so the replay never fits.
                 admission = self._select_without_swa_recompute(

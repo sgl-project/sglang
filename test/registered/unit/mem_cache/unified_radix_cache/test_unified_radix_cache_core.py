@@ -701,15 +701,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         tokens = self._make_seq(1, 32)
         self._insert(cache, allocator, req_to_token_pool, tokens)
         # The leaf holding the live window goes; the tombstoned prefix stays.
-        cache.evict(
-            EvictParams(
-                window_num_tokens={
-                    cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW)): len(
-                        tokens
-                    )
-                }
-            )
-        )
+        window_pool = cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW))
+        cache.evict(EvictParams(window_num_tokens={window_pool: len(tokens)}))
         prefix_len = len(tokens) - self.cfg.sliding_window_size
         match = match_prefix(cache, tokens)
         self.assertEqual(match.device_prefix_len, 0)

@@ -6,6 +6,7 @@ RadixCache.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -44,7 +45,7 @@ class _StubReq:
         return max(input_len - 1, 0)
 
 
-class TestMatchKvCacheSWARecomputeHit(unittest.TestCase):
+class TestMatchKvCacheSWARecomputeHit(CustomTestCase):
     def _match(self, max_prefix_len):
         class _StubTreeCache:
             def window_reprefill_tail_tokens(self, req=None):

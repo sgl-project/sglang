@@ -1248,7 +1248,8 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if replay is not None:
             # Replayed positions first: they are older and may share draft ring slots.
-            (recompute,) = batch_output.swa_recompute_outputs
+            recompute = batch_output.swa_recompute_output
+            assert recompute is not None
             self._inject_prefill_target_hidden(
                 recompute.batch,
                 recompute.logits_output,
