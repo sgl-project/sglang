@@ -273,6 +273,10 @@ def codec(type_name):
 # SamplingParams never receives them.
 SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice", "use_remaining_context"})
 
+# Request fields only the Rust gRPC service reads;
+# the HTTP contract gate refuses them (`entrypoints/api_contract.py`).
+GRPC_ONLY_REQUEST_FIELDS = frozenset({"legacy_return_hidden_states"})
+
 
 class TestCrossLanguageFixtures(CustomTestCase):
     def test_fixtures_decode_to_their_canonical_bytes(self):
@@ -326,7 +330,7 @@ class TestRequestFieldParity(CustomTestCase):
         """Every schema field is a `GenerateReqInput` field, so a schema body
         constructs the dataclass as-is, and the dataclass-only fields are
         exactly the classified ones."""
-        schema = set(GenerateRequest.__struct_fields__)
+        schema = set(GenerateRequest.__struct_fields__) - GRPC_ONLY_REQUEST_FIELDS
         dataclass_fields = {f.name for f in dataclasses.fields(GenerateReqInput)}
         self.assertEqual(schema - dataclass_fields, set())
         self.assertEqual(
@@ -461,7 +465,7 @@ class TestResponseParity(CustomTestCase):
                 "input_top_logprobs",
                 "output_token_ids_logprobs",
                 "input_token_ids_logprobs",
-                "hidden_states",
+                "legacy_hidden_states",
                 "e2e_latency",
                 "cached_tokens",
                 "reasoning_tokens",
@@ -473,6 +477,7 @@ class TestResponseParity(CustomTestCase):
                 "video_tokens",
                 "cached_tokens_details",
                 "dp_rank",
+                "hidden_states",
             ],
         )
 
