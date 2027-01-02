@@ -164,12 +164,12 @@ def matmul_kernel_persistent(
             # post-GEMM `out += bias` semantics of the DeepGEMM and FlashInfer paths.
             c = accumulator.to(tl.bfloat16)
             if HAS_BIAS:
-                bias_ptrs = bias_ptr + offs_cn * stride_bias
+                bias_ptrs = bias_ptr + offs_cn.to(tl.int64) * stride_bias
                 bias = tl.load(bias_ptrs, mask=offs_cn < N, other=0.0).to(tl.bfloat16)
                 c = c + bias[None, :]
         else:
             if HAS_BIAS:
-                bias_ptrs = bias_ptr + offs_cn * stride_bias
+                bias_ptrs = bias_ptr + offs_cn.to(tl.int64) * stride_bias
                 bias = tl.load(bias_ptrs, mask=offs_cn < N, other=0.0).to(tl.float32)
                 accumulator += bias
             if c_ptr.dtype.element_ty == tl.float8e4nv:
@@ -224,6 +224,18 @@ def _matmul_persistent_configs() -> dict:
     return configs
 
 
+def _row_bias_stride(bias: torch.Tensor | None, n: int) -> int:
+    if bias is None:
+        return 0
+    if bias.ndim != 1 and not (bias.ndim == 2 and bias.shape[0] == 1):
+        raise RuntimeError("Triton matmul requires a vector or single-row bias")
+    if bias.shape[-1] == 1:
+        return 0
+    if bias.shape[-1] != n:
+        raise RuntimeError(f"Expected bias width 1 or {n}, got {bias.shape[-1]}")
+    return bias.stride(-1)
+
+
 def _matmul_persistent_triton(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -233,9 +245,7 @@ def _matmul_persistent_triton(
     # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     assert a.dtype == b.dtype, "Incompatible dtypes"
-    assert bias is None or bias.dim() == 1, (
-        "Currently assuming bias is 1D, let Horace know if you run into this"
-    )
+    stride_bias = _row_bias_stride(bias, b.shape[1])
     NUM_SMS = get_device_core_count()
     M, K = a.shape
     K, N = b.shape
@@ -268,7 +278,7 @@ def _matmul_persistent_triton(
         b.stride(1),  #
         c.stride(0),
         c.stride(1),  #
-        bias.stride(0) if bias is not None else 0,
+        stride_bias,
         NUM_SMS=NUM_SMS,  #
         A_LARGE=(
             (M - 1) * abs(a.stride(0)) + (K - 1) * abs(a.stride(1)) >= 2**31
@@ -353,9 +363,9 @@ def _matmul_small_k_bf16_kernel(
         acc = tl.dot(a, b, acc)
 
     # Match the separate bias add after the GEMM rounds to BF16.
-    bias = tl.load(bias_ptr + offs_n * stride_bias, mask=mask_n, other=0.0).to(
-        tl.bfloat16
-    )
+    bias = tl.load(
+        bias_ptr + offs_n.to(tl.int64) * stride_bias, mask=mask_n, other=0.0
+    ).to(tl.bfloat16)
     c = acc.to(tl.bfloat16) + bias[None, :]
     tl.store(
         c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
@@ -391,6 +401,7 @@ def _matmul_small_k_bf16_triton(
 ) -> torch.Tensor:
     M, K = a.shape
     N = b.shape[1]
+    stride_bias = _row_bias_stride(bias, N)
     c = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
     if M == 0:
         return c
@@ -422,7 +433,7 @@ def _matmul_small_k_bf16_triton(
         stride_bn,
         c.stride(0),
         c.stride(1),
-        bias.stride(0),
+        stride_bias,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=64,
@@ -465,6 +476,7 @@ def _segmented_matmul_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_bias,
     SEGMENT_K: tl.constexpr,
     SEGMENT_COUNT: tl.constexpr,
     SPLIT: tl.constexpr,
@@ -517,7 +529,11 @@ def _segmented_matmul_kernel(
         )
     else:
         if HAS_BIAS:
-            bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0)
+            bias = tl.load(
+                bias_ptr + offs_n.to(tl.int64) * stride_bias,
+                mask=offs_n < N,
+                other=0.0,
+            )
             total += bias.to(tl.float32)[None, :]
         tl.store(
             c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
@@ -533,19 +549,23 @@ def _segment_reduce_kernel(
     bias_ptr,
     M,
     N,
+    stride_bias,
     SEGMENT_COUNT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < M * N
+    size = tl.cast(M, tl.int64) * N
+    mask = offs < size
     total = tl.zeros((BLOCK,), dtype=tl.float32)
     for s in range(SEGMENT_COUNT):
-        total += tl.load(
-            partial_ptr + s * (M * N).to(tl.int64) + offs, mask=mask, other=0.0
-        )
+        total += tl.load(partial_ptr + s * size + offs, mask=mask, other=0.0)
     if HAS_BIAS:
-        total += tl.load(bias_ptr + offs % N, mask=mask, other=0.0).to(tl.float32)
+        total += tl.load(
+            bias_ptr + (offs % N).to(tl.int64) * stride_bias,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
     tl.store(c_ptr + offs, total.to(c_ptr.dtype.element_ty), mask=mask)
 
 
@@ -586,6 +606,7 @@ def _matmul_segmented_triton(
 ):
     M, K = a.shape
     N = b.shape[1]
+    stride_bias = _row_bias_stride(bias, N)
     block_m, block_n, num_warps, num_stages, split = _segmented_matmul_launch(M, N)
     num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     segment_k = (
@@ -612,6 +633,7 @@ def _matmul_segmented_triton(
         b.stride(1),
         c.stride(0),
         c.stride(1),
+        stride_bias,
         SEGMENT_K=segment_k,
         SEGMENT_COUNT=_SEGMENT_COUNT,
         SPLIT=split,
@@ -633,6 +655,7 @@ def _matmul_segmented_triton(
             bias,
             M,
             N,
+            stride_bias,
             SEGMENT_COUNT=_SEGMENT_COUNT,
             HAS_BIAS=bias is not None,
             BLOCK=block,
