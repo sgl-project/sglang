@@ -123,12 +123,13 @@ def test_q8_raw_fp8_pool_allocation_matches_layout_guard(rank, rope, expected_di
         )
 
 
-def _make_padder():
+def _make_backend():
     backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
     backend.dsa_shards_index_k = False
     backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
     backend._q8kv8_topk_pad_buf = None
     backend._q8kv8_topk_pad_width = None
+    backend._q8kv8_born_q_buf = None
     return backend
 
 
@@ -136,8 +137,7 @@ def _make_padder():
 def test_born_fp8_query_buffer_preserves_native_small_heads_and_reuses_storage(
     heads, kernel_heads
 ):
-    backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
-    backend._q8kv8_born_q_buf = None
+    backend = _make_backend()
     query = backend.q8kv8_acquire_born_q_buffer(3, heads, 512, torch.device("cpu"))
     assert query.shape == (3, kernel_heads, 512)
     assert torch.count_nonzero(query[:, heads:].float()) == 0
@@ -148,7 +148,7 @@ def test_born_fp8_query_buffer_preserves_native_small_heads_and_reuses_storage(
 
 def test_pad_topk_width_pads_kpool_width_with_minus_one():
     indices = torch.arange(2 * 2051, dtype=torch.int32).view(2, 2051)
-    padded = _make_padder()._pad_topk_width_buffered(indices, multiple=128)
+    padded = _make_backend()._pad_topk_width_buffered(indices, multiple=128)
     assert padded.shape == (2, 2176) and padded.is_contiguous()
     assert torch.equal(padded[:, :2051], indices)
     assert (padded[:, 2051:] == -1).all()
@@ -158,7 +158,7 @@ def test_pad_topk_width_reuses_the_buffer_without_leaking_stale_ids():
     """The pad columns are -1-filled once at allocation and never rewritten, so a
     later call with fewer rows must still read -1 there rather than ids left by
     an earlier, larger call."""
-    padder = _make_padder()
+    padder = _make_backend()
     first = padder._pad_topk_width_buffered(
         torch.full((4, 2051), 7, dtype=torch.int32), multiple=128
     )
@@ -177,7 +177,7 @@ def test_pad_topk_width_does_not_share_a_buffer_across_different_real_widths():
     round to 2176 at multiple=128. Reusing the buffer across them would leave the
     wider call's real ids in columns the narrower call must read as padding, and
     the SM90 kernel's -1 clamp would consume them as genuine top-k indices."""
-    padder = _make_padder()
+    padder = _make_backend()
     wide = padder._pad_topk_width_buffered(
         torch.arange(1, 2100 + 1, dtype=torch.int32).unsqueeze(0), multiple=128
     )

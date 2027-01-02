@@ -1022,6 +1022,63 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def sparse_prefill_num_qo_tokens(num_tokens: int) -> int:
+    """Token count that selects the sparse-prefill route for this forward.
+
+    A breakable prefill graph captures the model once per bucket while its
+    attention runs eagerly on the real token count at replay, so the
+    captured Q layout must follow the smallest count the bucket can replay.
+    """
+    min_replay_num_tokens = get_prefill_graph_min_replay_num_tokens()
+    return num_tokens if min_replay_num_tokens is None else min_replay_num_tokens
+
+
+def sparse_prefill_kernel_num_heads(
+    num_tokens: int,
+    *,
+    n_heads: int,
+    n_local_heads: int,
+    attn_tp_size: int,
+    is_dsv41: bool,
+    forward_batch: ForwardBatch,
+    attn_backend,
+) -> int:
+    """Query-head width the attention kernel is launched with for this forward."""
+    if attn_tp_size == 1 or (
+        is_dsv41 and getattr(attn_backend, "supports_unpadded_dsv41_q", False)
+    ):
+        return n_local_heads
+
+    prefill_backend = getattr(attn_backend, "dsv4_prefill_backend", None)
+    if (
+        prefill_backend is not None
+        and n_local_heads in (8, 16, 32)
+        and use_dsv4_q8kv8_sparse_prefill(prefill_backend)
+        and get_platform().is_sm90
+        and attn_backend._use_sparse_prefill(
+            forward_batch,
+            num_qo_tokens=sparse_prefill_num_qo_tokens(num_tokens),
+        )
+    ):
+        return n_local_heads
+
+    if get_platform().is_sm120:
+        # Prefill already accepts the native per-rank query width.
+        if num_tokens > SM120_DECODE_MAX_TOKENS:
+            return n_local_heads
+
+        if envs.SGLANG_SM120_FLASHMLA_BACKEND.get() == "flashinfer":
+            from sglang.kernels.ops.attention.flash_mla_sm120 import (
+                flashinfer_dsv4_decode_supports_num_heads,
+            )
+
+            if flashinfer_dsv4_decode_supports_num_heads(n_local_heads, num_tokens):
+                return n_local_heads
+
+    # Other FlashMLA implementations retain their existing padded shape.
+    return 64 if n_local_heads <= 64 else n_heads
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1274,53 +1331,20 @@ class MqaAttentionBase(nn.Module):
 
     @staticmethod
     def _sparse_prefill_num_qo_tokens(num_tokens: int) -> int:
-        """Token count that selects the sparse-prefill route for this forward.
-
-        A breakable prefill graph captures the model once per bucket while its
-        attention runs eagerly on the real token count at replay, so the
-        captured Q layout must follow the smallest count the bucket can replay.
-        """
-        min_replay_num_tokens = get_prefill_graph_min_replay_num_tokens()
-        return num_tokens if min_replay_num_tokens is None else min_replay_num_tokens
+        return sparse_prefill_num_qo_tokens(num_tokens)
 
     def _kernel_num_heads(
         self, num_tokens: int, *, forward_batch: ForwardBatch, attn_backend
     ) -> int:
-        if self.attn_tp_size == 1 or (
-            self.is_dsv41 and getattr(attn_backend, "supports_unpadded_dsv41_q", False)
-        ):
-            return self.n_local_heads
-
-        prefill_backend = getattr(attn_backend, "dsv4_prefill_backend", None)
-        if (
-            prefill_backend is not None
-            and self.n_local_heads in (8, 16, 32)
-            and use_dsv4_q8kv8_sparse_prefill(prefill_backend)
-            and get_platform().is_sm90
-            and attn_backend._use_sparse_prefill(
-                forward_batch,
-                num_qo_tokens=self._sparse_prefill_num_qo_tokens(num_tokens),
-            )
-        ):
-            return self.n_local_heads
-
-        if get_platform().is_sm120:
-            # Prefill already accepts the native per-rank query width.
-            if num_tokens > SM120_DECODE_MAX_TOKENS:
-                return self.n_local_heads
-
-            if envs.SGLANG_SM120_FLASHMLA_BACKEND.get() == "flashinfer":
-                from sglang.kernels.ops.attention.flash_mla_sm120 import (
-                    flashinfer_dsv4_decode_supports_num_heads,
-                )
-
-                if flashinfer_dsv4_decode_supports_num_heads(
-                    self.n_local_heads, num_tokens
-                ):
-                    return self.n_local_heads
-
-        # Other FlashMLA implementations retain their existing padded shape.
-        return 64 if self.n_local_heads <= 64 else self.n_heads
+        return sparse_prefill_kernel_num_heads(
+            num_tokens,
+            n_heads=self.n_heads,
+            n_local_heads=self.n_local_heads,
+            attn_tp_size=self.attn_tp_size,
+            is_dsv41=self.is_dsv41,
+            forward_batch=forward_batch,
+            attn_backend=attn_backend,
+        )
 
     def _zero_padded_q(self, x, kernel_num_heads, attn_backend) -> torch.Tensor:
         # One zeroed buffer per metadata, grown to the most rows it has served; each
