@@ -15,6 +15,7 @@ from urllib3.util.retry import Retry
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs import Hf3fsMetadataInterface
+from sglang.srt.utils.auth import add_api_key_middleware, bearer_auth_headers
 from sglang.srt.utils.json_response import ORJSONResponse
 
 # --- Configuration ---
@@ -195,11 +196,21 @@ class GlobalMetadataState:
 class Hf3fsMetadataServer:
     """HF3FS Metadata Server that manages metadata for multiple ranks."""
 
-    def __init__(self, persistence_path: Optional[str] = None, save_interval: int = 60):
+    def __init__(
+        self,
+        persistence_path: Optional[str] = None,
+        save_interval: int = 60,
+        api_key: Optional[str] = None,
+    ):
         self.state = GlobalMetadataState(persistence_path, save_interval)
         self.app = FastAPI(default_response_class=ORJSONResponse)
+        self.api_key = api_key
 
         self._setup_routes()
+        if api_key:
+            # The metadata routes are not declared in auth_levels.json, so they
+            # use the default "normal" level and require this key when configured.
+            add_api_key_middleware(self.app, get_keys=lambda: (api_key, None))
 
     def _setup_routes(self):
         """Setup FastAPI routes."""
@@ -330,6 +341,15 @@ class Hf3fsMetadataServer:
         else:
             logging.info("Persistence is DISABLED.")
 
+        if self.api_key:
+            logging.info("API key authentication is ENABLED.")
+        else:
+            logging.warning(
+                "API key authentication is DISABLED; metadata endpoints accept "
+                "unauthenticated requests. Use --api-key when the server is "
+                "reachable outside a trusted network."
+            )
+
         uvicorn.run(self.app, host=host, port=port)
 
 
@@ -337,8 +357,14 @@ class Hf3fsMetadataServer:
 class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
     """Global http metadata client for HF3FS."""
 
-    def __init__(self, base_url: str, max_retries: int = 3):
+    def __init__(
+        self,
+        base_url: str,
+        max_retries: int = 3,
+        api_key: Optional[str] = None,
+    ):
         self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
         self._session = requests.Session()
 
         retry_strategy = Retry(
@@ -356,6 +382,7 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
         try:
             url = f"{self.base_url}/{endpoint}"
             headers = {"Content-Type": "application/json"}
+            headers.update(bearer_auth_headers(self.api_key))
             payload = meteorjson.dumps(json_data)  # type: ignore[union-attr]
             response = self._session.post(url, data=payload, headers=headers)
             response.raise_for_status()
@@ -496,11 +523,14 @@ def run_metadata_server(
     port: int = 18000,
     persistence_path: Optional[str] = None,
     save_interval: int = 60,
+    api_key: Optional[str] = None,
 ):
     """Run the HF3FS metadata server."""
     global server
     server = Hf3fsMetadataServer(
-        persistence_path=persistence_path, save_interval=save_interval
+        persistence_path=persistence_path,
+        save_interval=save_interval,
+        api_key=api_key,
     )
 
     server.run(host=host, port=port)
@@ -527,6 +557,21 @@ if __name__ == "__main__":
         default=60,
         help="Interval in seconds for periodically saving metadata to disk.",
     )
+    parser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help=(
+            "If set, require 'Authorization: Bearer <api-key>' on all metadata "
+            "endpoints."
+        ),
+    )
     args = parser.parse_args()
 
-    run_metadata_server(args.host, args.port, args.persistence_path, args.save_interval)
+    run_metadata_server(
+        args.host,
+        args.port,
+        args.persistence_path,
+        args.save_interval,
+        api_key=args.api_key,
+    )

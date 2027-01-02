@@ -1,7 +1,12 @@
 # 1. Startup 3fs metadata service
 ```bash
-nohup python3 -m sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server > meta.out &
+nohup python3 -m sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server \
+  --api-key '<metadata-server-api-key>' > meta.out &
 ```
+
+`--api-key` is optional for backwards compatibility, but any metadata server
+reachable outside a trusted network should set it. When configured, every
+request must carry `Authorization: Bearer <metadata-server-api-key>`.
 
 
 # 2. Startup sglang engine
@@ -13,9 +18,13 @@ vim /sgl-workspace/sglang/benchmark/hf3fs/hf3fs_config.json
     "file_size": 1099511627776,
     "numjobs": 16,
     "entries": 8,
-    "metadata_server_url": "http://metaServerIp:18000"
+    "metadata_server_url": "http://metaServerIp:18000",
+    "metadata_server_api_key": "<metadata-server-api-key>"
 }
 ```
+
+`metadata_server_api_key` must match the server's `--api-key`; omit it only
+when the metadata server has no API key configured.
 
 Instances that share a `file_path_prefix` and metadata server must run the same model, page size and TP/PP layout. Page keys do not encode them, and the server keeps its tables across restarts, so after changing any of these, use a new `file_path_prefix` and a fresh metadata server (or persistence file).
 
