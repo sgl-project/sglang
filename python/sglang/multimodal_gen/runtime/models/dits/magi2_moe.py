@@ -1086,8 +1086,28 @@ class Magi2MultiHeadExperts(nn.Module):
 
     def _unfused(self, tokens, ids, weights):
         """Preserve the base model's rounding through each expert and the reduction."""
+        from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+
+        fuse_pointwise = (
+            tokens.is_cuda
+            and tokens.dtype == torch.bfloat16
+            and weights.dtype == torch.float32
+            and self.head_dim == 512
+            and ids.size(1) == 8
+            and not torch.is_autocast_enabled("cuda")
+            and not torch.is_grad_enabled()
+            and request_allows("lossless")
+            and is_cuda_cap(12, 0, tokens.device)
+        )
+        if fuse_pointwise:
+            from sglang.kernels.ops.diffusion import magi2_moe_combine
+
         n = self.num_heads
-        out = torch.zeros_like(tokens, dtype=torch.float32).view(-1, n, self.head_dim)
+        out = (
+            torch.empty_like(tokens, memory_format=torch.contiguous_format)
+            if fuse_pointwise
+            else torch.zeros_like(tokens, dtype=torch.float32)
+        ).view(-1, n, self.head_dim)
         for head in range(n):
             offset = head * self.num_experts_per_head
             local = ids[head::n].flatten() - offset
@@ -1117,7 +1137,13 @@ class Magi2MultiHeadExperts(nn.Module):
             # gives expert ID order without competing CUDA index_add_ updates.
             positions = torch.empty_like(order)
             positions[order] = torch.arange(order.numel(), device=order.device)
-            for choice in positions.view(-1, ids.size(1)).sort(dim=1).values.T:
+            choices = positions.view(-1, ids.size(1)).sort(dim=1).values
+            if fuse_pointwise:
+                magi2_moe_combine(
+                    values, choices, probs[choices], out[:, head], base=True
+                )
+                continue
+            for choice in choices.T:
                 out[:, head].add_(
                     values.index_select(0, choice).float()
                     * probs.index_select(0, choice)[:, None]
