@@ -94,7 +94,7 @@ class TestInkling2CuteAotCache(CustomTestCase):
         # Always verify disk-key normalization/pickleability for all 5 key shapes.
         sample_keys = [
             (2048, 2, 4, "torch.bfloat16", True, False),
-            (64, 1536, 2048, 128, 10, 0, 148),
+            (64, 1536, 2048, 128, "torch.float32", False, 10, 0, 74),
             ("BFloat16", "BFloat16", 128, 1, "BFloat16", 0, (2, 16)),
             ("BFloat16", "BFloat16", "BFloat16", None, 2048, (2, 16), True),
             (128, 8, 8, 256, 1024, 128, 64, "torch.bfloat16", False, True),
@@ -145,10 +145,12 @@ class TestInkling2CuteAotCache(CustomTestCase):
                 / "python/sglang/kernels/ops/gemm/inkling2_cute_grouped_nvfp4.py"
             ).read_text(encoding="utf-8")
             self.assertIn("max_active_clusters=max_active_clusters", src)
-            self.assertIn(
-                "(experts, n, k, token_tile, major, minor, max_active_clusters)", src
-            )
+            self.assertIn("str(out_dtype)", src)
+            self.assertIn("fused_scale", src)
+            self.assertIn("_resolve_max_active_clusters(cluster_shape_mn, device)", src)
             return
+
+        import torch
 
         from sglang.kernels.jit.cute_aot_cache import JITCache
 
@@ -157,32 +159,50 @@ class TestInkling2CuteAotCache(CustomTestCase):
         fake_cache = JITCache()
         mig_compiled = MagicMock(name="mig")
         full_compiled = MagicMock(name="full")
-        fake_cache[(64, 1536, 2048, 128, 10, 0, 20)] = mig_compiled
-        mig_props = MagicMock(multi_processor_count=20)
-        full_props = MagicMock(multi_processor_count=148)
+        scaled_compiled = MagicMock(name="scaled")
+        fake_cache[(64, 1536, 2048, 128, "torch.float32", False, 10, 0, 20)] = (
+            mig_compiled
+        )
         with (
             patch.object(mod.torch.cuda, "current_device", return_value=0),
             patch.object(mod.torch.cuda, "get_device_capability", return_value=(10, 0)),
             patch.object(
-                mod.torch.cuda,
-                "get_device_properties",
-                side_effect=[mig_props, full_props],
+                mod,
+                "_resolve_max_active_clusters",
+                side_effect=[20, 74, 74],
             ),
             patch.object(mod, "_get_grouped_nvfp4_aot_cache", return_value=fake_cache),
             patch.object(mod, "_RoutedSwapGemm") as mock_gemm,
-            patch.object(mod.cute, "compile", return_value=full_compiled) as mock_comp,
+            patch.object(mod, "_RoutedSwapScaledGemm") as mock_scaled_gemm,
+            patch.object(
+                mod.cute,
+                "compile",
+                side_effect=[full_compiled, scaled_compiled],
+            ) as mock_comp,
         ):
             got_mig = mod._compile(64, 1536, 2048, 128)
             mod._compile.cache_clear()
             got_full = mod._compile(64, 1536, 2048, 128)
+            got_scaled = mod._compile(
+                64, 1536, 2048, 128, torch.bfloat16, fused_scale=True
+            )
 
         self.assertIs(got_mig, mig_compiled)
         self.assertIs(got_full, full_compiled)
-        self.assertIn((64, 1536, 2048, 128, 10, 0, 148), fake_cache)
-        mock_gemm.assert_called_once_with(
-            64, 1536, 2048, "sm_100", 128, max_active_clusters=148
+        self.assertIs(got_scaled, scaled_compiled)
+        self.assertIn(
+            (64, 1536, 2048, 128, "torch.float32", False, 10, 0, 74), fake_cache
         )
-        mock_comp.assert_called_once()
+        self.assertIn(
+            (64, 1536, 2048, 128, "torch.bfloat16", True, 10, 0, 74), fake_cache
+        )
+        mock_gemm.assert_called_once_with(
+            64, 1536, 2048, "sm_100", 128, max_active_clusters=74
+        )
+        mock_scaled_gemm.assert_called_once_with(
+            64, 1536, 2048, "sm_100", 128, max_active_clusters=74
+        )
+        self.assertEqual(mock_comp.call_count, 2)
         mod._compile.cache_clear()
 
     def test_paged_bias_decode_skips_pdl_query_on_l1_hit(self):

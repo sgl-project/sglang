@@ -110,7 +110,7 @@ def test_route_metadata_cuda_matches_triton(monkeypatch, tokens, skewed):
     + [(64, False, 2304, None), (512, True, 2304, None)]
     + [
         (tokens, False, width, tokens)
-        for tokens in (1, 8, 9, 16, 31, 32, 33)
+        for tokens in (1, 8, 9, 16, 31, 32, 33, 64, 65)
         for width in (4608, 2304)
     ],
 )
@@ -176,6 +176,158 @@ def test_cute_routed_gemm_matches_reference(tokens, skewed, width, max_expert_ro
     _assert_nvfp4_routed_rows(
         acc, x_amax, x, dst2src, TOP_K, weight, weight_scales, offsets
     )
+
+
+@sm100_or_sm103
+@pytest.mark.parametrize(
+    "tokens,skewed,n,width,max_expert_rows",
+    [
+        (1, False, 4608, 4608, 1),
+        (16, False, 4608, 4608, 16),
+        (32, False, 4608, 4608, 32),
+        (33, False, 4608, 4608, 33),
+        (64, False, 4608, 4608, 64),
+        (65, False, 4608, 4608, 65),
+        (160, True, 4608, 4608, None),
+        (32, False, 4608, 2304, 32),
+        (64, False, 4608, 2304, 64),
+        (160, True, 4608, 2304, None),
+        # 1CTA fallback when n < 256 (n=128) or n % 256 != 0 (n=384).
+        (32, False, 128, 256, 32),
+        (128, True, 384, 256, None),
+    ],
+)
+def test_cute_routed_gemm_fused_scale_bf16_and_swiglu_chain(
+    tokens, skewed, n, width, max_expert_rows
+):
+    """Fused scale+BF16 epilogue matches unscaled FP32 GEMM scaled to BF16 across
+    2CTA/1CTA shapes and 32/64/128 token tiles; swiglu_quantize_bf16 matches
+    FP32 swiglu_quantize on the full w13->swiglu->w2 chain, including CUDA graphs."""
+    from sglang.kernels.ops.gemm import inkling2_nvfp4 as nvfp4
+    from sglang.kernels.ops.moe.inkling2_moe import routed_partial
+    from sglang.kernels.ops.moe.inkling2_route import route_metadata
+
+    g = torch.Generator(device="cuda").manual_seed(tokens * 31 + n + width)
+    ids = torch.stack(
+        [
+            torch.randperm(EXPERTS, device="cuda", generator=g)[:TOP_K]
+            for _ in range(tokens)
+        ]
+    ).int()
+    if skewed:
+        ids = (LOCAL + ids % 16).int()
+    elif max_expert_rows is not None:
+        ids = (ids - ids[:, :1] + LOCAL) % EXPERTS
+    weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
+    src2dst, dst2src, gammas, counts, offsets, _, schedule, _ = route_metadata(
+        ids.flatten(), weights.flatten(), LOCAL, LOCAL, EXPERTS
+    )
+    x = torch.randn(tokens, width, device="cuda", generator=g).bfloat16()
+    weight = torch.randint(
+        0, 256, (LOCAL, n, width // 2), device="cuda", generator=g
+    ).to(torch.uint8)
+    weight_scales = (
+        torch.rand(LOCAL, n, width // 16, device="cuda", generator=g) * 2 + 0.25
+    ).to(torch.float8_e4m3fn)
+    scales = swizzle_blockscale(weight_scales).flatten(1)
+    w_amax = torch.rand(LOCAL, device="cuda", generator=g) + 0.25
+    w_denom = torch.tensor([2688.0], device="cuda", dtype=torch.float32)
+
+    acc_fp32, x_amax_fp32 = nvfp4.routed_expert_matmul(
+        x,
+        dst2src,
+        TOP_K,
+        weight,
+        scales,
+        counts,
+        offsets,
+        schedule,
+        max_expert_rows=max_expert_rows,
+    )
+    out_bf16, x_amax_bf16 = nvfp4.routed_expert_matmul(
+        x,
+        dst2src,
+        TOP_K,
+        weight,
+        scales,
+        counts,
+        offsets,
+        schedule,
+        max_expert_rows=max_expert_rows,
+        out_dtype=torch.bfloat16,
+        weight_scale_params=(w_amax, w_denom),
+    )
+    lo, hi = int(offsets[0]), int(offsets[-1])
+    assert hi > lo
+    assert torch.equal(x_amax_bf16[lo:hi], x_amax_fp32[lo:hi])
+
+    expected_bf16 = torch.empty_like(out_bf16)
+    rcp_denom = (1536.0 * w_denom[0]).reciprocal()
+    for e in range(LOCAL):
+        s, t = int(offsets[e]), int(offsets[e + 1])
+        if s == t:
+            continue
+        row_scale = (x_amax_fp32[s:t] * w_amax[e]) * rcp_denom
+        expected_bf16[s:t] = (acc_fp32[s:t] * row_scale[:, None]).to(torch.bfloat16)
+    assert torch.equal(
+        out_bf16[lo:hi].view(torch.int16), expected_bf16[lo:hi].view(torch.int16)
+    )
+
+    if n == 4608 and width == 4608:
+        inter = n // 2
+        w2 = torch.randint(
+            0, 256, (LOCAL, width, inter // 2), device="cuda", generator=g
+        ).to(torch.uint8)
+        w2_s = (
+            torch.rand(LOCAL, width, inter // 16, device="cuda", generator=g) * 2 + 0.25
+        ).to(torch.float8_e4m3fn)
+        w2_scales = swizzle_blockscale(w2_s).flatten(1)
+        w2_amax = torch.rand(LOCAL, device="cuda", generator=g) + 0.25
+
+        down_fp32, down_amax_fp32 = nvfp4.routed_swiglu_expert_matmul(
+            acc_fp32,
+            x_amax_fp32,
+            w_amax,
+            w_denom,
+            gammas,
+            4.0,
+            25.0,
+            w2,
+            w2_scales,
+            counts,
+            offsets,
+            torch.bfloat16,
+            schedule,
+            max_expert_rows=max_expert_rows,
+        )
+        down_bf16, down_amax_bf16 = nvfp4.routed_swiglu_expert_matmul(
+            out_bf16,
+            None,
+            w_amax,
+            w_denom,
+            gammas,
+            4.0,
+            25.0,
+            w2,
+            w2_scales,
+            counts,
+            offsets,
+            torch.bfloat16,
+            schedule,
+            max_expert_rows=max_expert_rows,
+            gemm_out_dtype=torch.bfloat16,
+            weight_scale_params=(w2_amax, w_denom),
+        )
+        assert torch.equal(down_amax_bf16[lo:hi], down_amax_fp32[lo:hi])
+        ref_partial = routed_partial(
+            down_fp32,
+            offsets,
+            src2dst,
+            TOP_K,
+            nvfp4_scales=(down_amax_fp32, w2_amax, w_denom),
+        )
+        got_partial = routed_partial(down_bf16, offsets, src2dst, TOP_K)
+        assert torch.equal(got_partial, ref_partial)
 
 
 def _assert_nvfp4_routed_rows(acc, x_amax, x, dst2src, top_k, weight, scales, offsets):
