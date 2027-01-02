@@ -1181,6 +1181,7 @@ class ServerArgsAutoTuner:
             fold_group_size,
             policy=args.encoder_parallel,
             prefer_dp=args.batching_max_size > 1,
+            workers_per_node=args.node_local_gpu_worker_count,
         ):
             return fold_group_size
         return tp_size

@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.utils import get_int_env_var
 
 
 def get_attention_head_partition(
@@ -139,6 +140,14 @@ def encoder_folding_worthwhile(config: EncoderConfig, group_size: int) -> bool:
     )
 
 
+def encoder_group_is_node_local(group, workers_per_node: int) -> bool:
+    """The native launcher and torchrun assign consecutive ranks per node."""
+    if workers_per_node <= 0:
+        return False
+    node = group.ranks[0] // workers_per_node
+    return all(rank // workers_per_node == node for rank in group.ranks[1:])
+
+
 def group_has_measured_topology(group) -> bool:
     """Whether the measured fold/dp verdicts transfer to this group's topology.
 
@@ -177,6 +186,7 @@ def should_keep_encoder_folding(
     policy: str = "auto",
     prefer_dp: bool = False,
     group=None,
+    workers_per_node: int | None = None,
 ) -> bool:
     """Shared eligibility check for keeping a proposed encoder fold group."""
     if group_size <= 1:
@@ -191,15 +201,28 @@ def should_keep_encoder_folding(
             config, group_size
         ):
             return False
-        target_group = (
-            group if group is not None else SimpleNamespace(world_size=group_size)
-        )
-        return group_has_measured_topology(target_group)
+        if workers_per_node is None:
+            if not torch.distributed.is_torchelastic_launched():
+                return False
+            workers_per_node = get_int_env_var("LOCAL_WORLD_SIZE")
+        if group is None:
+            # Planning precedes group creation. Budget for a full encoder if
+            # any contiguous world or SP group can cross a node boundary.
+            if workers_per_node <= 0 or workers_per_node % group_size:
+                return False
+            group = SimpleNamespace(world_size=group_size)
+        elif not encoder_group_is_node_local(group, workers_per_node):
+            return False
+        return group_has_measured_topology(group)
     return False
 
 
 def finalize_encoder_folding(
-    config: EncoderConfig, policy: str = "auto", prefer_dp: bool = False
+    config: EncoderConfig,
+    policy: str = "auto",
+    prefer_dp: bool = False,
+    *,
+    workers_per_node: int | None = None,
 ) -> None:
     """resolve fold-vs-replicate once real dims are known (post update_model_arch,
     pre construction); folding shards the weights, so it rules out dp for the
@@ -213,6 +236,7 @@ def finalize_encoder_folding(
         policy=policy,
         prefer_dp=prefer_dp,
         group=group,
+        workers_per_node=workers_per_node,
     ):
         config.parallel_folding_mode = None
 
