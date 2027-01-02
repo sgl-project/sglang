@@ -384,16 +384,21 @@ class OpenAIServingRerank(OpenAIServingBase):
         raw_request: Request,
     ) -> Union[List[RerankResponse], ErrorResponse, ORJSONResponse]:
         """Handle the rerank request"""
-        chat_template = getattr(self.tokenizer_manager.tokenizer, "chat_template", None)
-        model_path = getattr(self.tokenizer_manager.model_config, "model_path", "")
-        rerank_ret = await self._handle_rerank_paths(
-            request=request,
-            raw_request=raw_request,
-            chat_template=chat_template,
-            model_path=model_path,
-        )
-        if rerank_ret is not None:
-            return rerank_ret
+        if not self._use_query_document_chat:
+            chat_template = getattr(
+                self.tokenizer_manager.tokenizer, "chat_template", None
+            )
+            model_path = getattr(self.tokenizer_manager.model_config, "model_path", "")
+            rerank_ret = await self._handle_rerank_paths(
+                request=request,
+                raw_request=raw_request,
+                chat_template=(
+                    chat_template if isinstance(chat_template, str) else None
+                ),
+                model_path=model_path,
+            )
+            if rerank_ret is not None:
+                return rerank_ret
 
         # Default cross-encoder rerank path (existing behavior).
         try:
