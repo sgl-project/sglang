@@ -42,11 +42,15 @@ from sglang.multimodal_gen.test.test_utils import (
     find_free_port,
     wait_for_server_health,
 )
+from sglang.srt.utils import get_device_count
 from sglang.srt.utils.network import get_free_port_below_ephemeral, is_port_available
 from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
 HOST = "127.0.0.1"
 _LOG_DIR = Path(os.environ.get("SGLANG_TEST_LOG_DIR", "/tmp"))
+if artifact_dir := os.environ.get("SGLANG_DIFFUSION_ARTIFACT_DIR"):
+    _LOG_DIR = Path(artifact_dir) / "disagg"
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Env knob: bump if a cold HF download is needed on a fresh CI runner.
 _STARTUP_TIMEOUT_S = float(os.environ.get("SGLANG_DISAGG_STARTUP_TIMEOUT", "600"))
@@ -188,14 +192,20 @@ class DisaggCluster:
 
     # -- internals -----------------------------------------------------------
 
-    def _start_proc(self, cmd: list[str], log_path: Path) -> subprocess.Popen:
+    def _start_proc(
+        self,
+        cmd: list[str],
+        log_path: Path,
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.Popen:
         fh = open(log_path, "w")
         proc = subprocess.Popen(
             cmd,
             stdout=fh,
             stderr=subprocess.STDOUT,
             preexec_fn=os.setsid,
-            env=os.environ.copy(),
+            env={**os.environ, **(env_overrides or {})},
         )
         self._procs.append(proc)
         self._fhs.append(fh)
@@ -380,7 +390,7 @@ def _generate_image(api_port: int, model: str, **overrides) -> bytes:
 
 
 def _require_gpus(n: int) -> None:
-    available = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    available = get_device_count()
     if available < n:
         raise unittest.SkipTest(f"need {n} GPUs, have {available}")
 
@@ -736,7 +746,7 @@ class TestStageEncoderPools(CustomTestCase):
                     expected = {**text, **image}
                     self.assertTrue(
                         all(
-                            t.is_cuda and torch.isfinite(t).all()
+                            t.device.type != "cpu" and torch.isfinite(t).all()
                             for t in tree_leaves(expected)
                         )
                     )
@@ -809,6 +819,12 @@ class TestStageEncoderPools(CustomTestCase):
                             str(find_free_port(HOST)),
                         ],
                         log,
+                        # Compare two uncached VAE encodes bit-for-bit on ROCm.
+                        env_overrides=(
+                            {"MIOPEN_DEBUG_CONVOLUTION_DETERMINISTIC": "1"}
+                            if torch.version.hip and role == "image"
+                            else None
+                        ),
                     )
                     self.assertTrue(
                         _wait_for_log(

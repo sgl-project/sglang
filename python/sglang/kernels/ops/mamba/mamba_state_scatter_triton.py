@@ -16,23 +16,23 @@ from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
 
-def _require_entry_contiguous_dst(
-    dst: torch.Tensor, entry_start_dim: int, fn_name: str
+def _require_entry_contiguous(
+    tensor: torch.Tensor, entry_start_dim: int, fn_name: str, name: str = "dst"
 ) -> None:
-    """dst layout contract: the kernels index through the real layer/slot
-    strides (int64) plus a FLAT element offset within one (layer, slot)
-    entry — layer/slot strides may be arbitrary (envelope-strided unified
-    pool views), but the trailing entry dims must be contiguous.
+    """Layout contract: the kernels index through the real outer strides
+    (int64) plus a FLAT element offset within one entry — outer strides may be
+    arbitrary (envelope-strided unified pool views), but the trailing entry
+    dims must be contiguous.
     """
     expected = 1
-    for i in range(dst.ndim - 1, entry_start_dim - 1, -1):
-        if dst.shape[i] != 1 and dst.stride(i) != expected:
+    for i in range(tensor.ndim - 1, entry_start_dim - 1, -1):
+        if tensor.shape[i] != 1 and tensor.stride(i) != expected:
             raise ValueError(
-                f"{fn_name}: dst entry dims (dims {entry_start_dim}.."
-                f"{dst.ndim - 1}) must be contiguous; got "
-                f"shape={tuple(dst.shape)} strides={tuple(dst.stride())}"
+                f"{fn_name}: {name} entry dims (dims {entry_start_dim}.."
+                f"{tensor.ndim - 1}) must be contiguous; got "
+                f"shape={tuple(tensor.shape)} strides={tuple(tensor.stride())}"
             )
-        expected *= dst.shape[i]
+        expected *= tensor.shape[i]
 
 
 @triton.jit
@@ -225,6 +225,35 @@ def track_mamba_states_if_needed(
     )
 
 
+def track_ssm_states_all_layers(
+    ssm_states_pool: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    check_freed_slots: bool = False,
+):
+    """`track_mamba_states_all_layers` for the SSM pool only.
+
+    Zero conv numel per row gives the kernel no conv chunks, so only SSM work
+    items run. `ssm_states_pool` also stands in for the unused conv pointer.
+    """
+    _launch_track_mamba_states(
+        ssm_states_pool,
+        ssm_states_pool,
+        cache_indices,
+        mamba_track_mask,
+        mamba_track_indices,
+        batch_size,
+        ssm_states_pool.shape[0],
+        (0, 0),
+        (ssm_states_pool.stride(0), ssm_states_pool.stride(1)),
+        0,
+        ssm_states_pool[0, 0].numel(),
+        check_freed_slots,
+    )
+
+
 @triton.jit
 def _fused_mamba_state_scatter_with_mask_kernel(
     src_ptr,
@@ -271,14 +300,12 @@ def _fused_mamba_state_scatter_with_mask_kernel(
 
     src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    # Bounds check to avoid illegal memory access
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    # Separate bounds checks also lower safely on the HGGC Triton backend.
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     # Compute base offsets
@@ -295,8 +322,16 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     mask = offsets < elem_per_entry
 
     # Load from source and store to destination
-    data = tl.load(src_ptr + src_offset + offsets, mask=mask)
+    data = tl.load(src_ptr + src_offset + offsets, mask=mask, other=0.0)
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
+
+
+def _is_raw_index(indices: torch.Tensor | None) -> bool:
+    return indices is None or (
+        indices.ndim == 1
+        and indices.is_contiguous()
+        and indices.dtype in (torch.int32, torch.int64)
+    )
 
 
 def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Tensor:
@@ -307,6 +342,15 @@ def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Te
             f"source indices length mismatch: {src.shape=} vs {steps.shape=}"
         )
     return src.to(torch.int32).contiguous()
+
+
+def _conv_dst_entry_contiguous(dst: torch.Tensor) -> bool:
+    expected = 1
+    for axis in range(dst.ndim - 1, 1, -1):
+        if dst.shape[axis] != 1 and dst.stride(axis) != expected:
+            return False
+        expected *= dst.shape[axis]
+    return True
 
 
 def fused_mamba_state_scatter_with_mask(
@@ -383,9 +427,8 @@ def fused_mamba_state_scatter_with_mask(
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
-    _require_entry_contiguous_dst(dst, 2, "fused_mamba_state_scatter_with_mask")
-    if not src.is_contiguous():
-        raise ValueError("src tensor must be contiguous")
+    _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
+    _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
 
     # Block size for copying elements
     BLOCK_SIZE = 1024
@@ -428,10 +471,14 @@ def _fused_conv_window_scatter_with_mask_kernel(
     src_win_stride,
     dst_layer_stride,
     dst_req_stride,
+    dst_dim_stride,
+    dst_win_stride,
     src_req_size,
     src_step_size,
     dst_req_size,
+    DST_ENTRY_CONTIGUOUS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SRC_IS_ROW: tl.constexpr = False,
 ):
     """Scatter accepted conv windows from the deduplicated sliding-window source.
 
@@ -441,7 +488,7 @@ def _fused_conv_window_scatter_with_mask_kernel(
     and step ``t``'s window is the slice ``shared[:, t:t+K-1]``. That window is
     non-contiguous, so we index every ``(dim, win)`` element through the view's
     strides (``src_step_stride`` / ``src_dim_stride`` / ``src_win_stride``). The
-    destination conv-state row stays contiguous in ``(dim, K-1)`` order.
+    destination is indexed through its ``(dim, K-1)`` strides as well.
     """
     pid_req = tl.program_id(0)
     pid_layer = tl.program_id(1).to(tl.int64)
@@ -452,14 +499,17 @@ def _fused_conv_window_scatter_with_mask_kernel(
         return
 
     dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
-    src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
+    # SRC_IS_ROW: request i reads scratch row i, and src_indices_raw_ptr is unused.
+    if SRC_IS_ROW:
+        src_idx = pid_req.to(tl.int64)
+    else:
+        src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     start = pid_block * BLOCK_SIZE
@@ -477,19 +527,23 @@ def _fused_conv_window_scatter_with_mask_kernel(
         + d * src_dim_stride
         + w * src_win_stride
     )
-    # dst window is contiguous in (dim, K-1) order -> flat element index `e`.
-    dst_off = pid_layer * dst_layer_stride + dst_idx * dst_req_stride + e
+    dst_base = pid_layer * dst_layer_stride + dst_idx * dst_req_stride
+    if DST_ENTRY_CONTIGUOUS:
+        dst_off = dst_base + e
+    else:
+        dst_off = dst_base + d * dst_dim_stride + w * dst_win_stride
 
     data = tl.load(src_ptr + src_off, mask=mask, other=0.0)
     tl.store(dst_ptr + dst_off, data, mask=mask)
 
 
 def fused_conv_window_scatter_with_mask(
-    dst: torch.Tensor,  # conv_states [num_layers, cache_size, dim, K-1] (contiguous)
+    dst: torch.Tensor,  # conv_states [num_layers, cache_size, dim, K-1]
     src: torch.Tensor,  # deduped conv-window view [num_layers, spec_size, draft_tokens, dim, K-1]
     dst_indices_raw: torch.Tensor,  # [total_requests]
     step_indices_raw: torch.Tensor,  # [total_requests], entry >= 0 means valid
     src_indices_raw: torch.Tensor | None = None,  # [total_requests]
+    raw_indices: bool = False,
 ):
     """Conv-window variant of :func:`fused_mamba_state_scatter_with_mask`.
 
@@ -497,8 +551,12 @@ def fused_conv_window_scatter_with_mask(
     overlapping ``as_strided`` view over a shared ``[..., dim, D+K-2]`` buffer,
     so its per-step windows are intentionally non-contiguous. This kernel indexes
     ``(dim, win)`` elements through the view's strides instead of flat-copying.
-    ``dst`` (the real conv-state pool) is the usual contiguous
-    ``[layers, cache, dim, K-1]``.
+    ``dst`` (the real conv-state pool) is ``[layers, cache, dim, K-1]``, indexed
+    through its strides (XPU stores it channel-contiguous).
+
+    ``raw_indices`` lets the kernel read 1-D contiguous int32 / int64 indices
+    without the int32 copies and the scratch-row ``arange``; it is verified on
+    ROCm only, so callers set it there.
     """
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0 or dst.numel() == 0:
@@ -536,11 +594,25 @@ def fused_conv_window_scatter_with_mask(
     # `src` is an intentionally non-contiguous (overlapping) view indexed per
     # dim through its real strides, so we do NOT assert src contiguity here
     # (unlike the dense scatter).
-    _require_entry_contiguous_dst(dst, 2, "fused_conv_window_scatter_with_mask")
 
-    dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
-    step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
-    src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+    src_is_row = False
+    if raw_indices and all(
+        _is_raw_index(t) for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
+    ):
+        # the kernel widens whatever integer type it loads
+        src_is_row = src_indices_raw is None
+        if src_is_row:
+            # unread with SRC_IS_ROW; the kernel only needs a valid pointer
+            src_indices_raw = step_indices_raw
+        elif src_indices_raw.shape != step_indices_raw.shape:
+            raise ValueError(
+                f"source indices length mismatch: {src_indices_raw.shape=} vs "
+                f"{step_indices_raw.shape=}"
+            )
+    else:
+        dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
+        step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
+        src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
     BLOCK_SIZE = 1024
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
@@ -560,21 +632,25 @@ def fused_conv_window_scatter_with_mask(
         src.stride(4),
         dst.stride(0),
         dst.stride(1),
+        dst.stride(2),
+        dst.stride(3),
         src_req_size,
         src_step_size,
         dst_req_size,
+        DST_ENTRY_CONTIGUOUS=_conv_dst_entry_contiguous(dst),
         BLOCK_SIZE=BLOCK_SIZE,
+        SRC_IS_ROW=src_is_row,
     )
 
 
 _CONV_MULTI_MAX_TYPES = 8
-_CONV_MULTI_META_COLS = 12
+_CONV_MULTI_META_COLS = 14
 _conv_multi_meta_cache: dict = {}
 
 
 @triton.jit(do_not_specialize=["idx1_ptr", "step1_ptr", "idx2_ptr", "step2_ptr", "n1"])
 def _fused_conv_window_scatter_multi_kernel(
-    meta_ptr,  # int64 [num_types, 12]: src_ptr, dst_ptr, elem, s_l, s_r, s_s, s_d, s_w, d_l, d_r, block_start, last_axis
+    meta_ptr,  # int64 [num_types, 14]: src_ptr, dst_ptr, elem, s_l, s_r, s_s, s_d, s_w, d_l, d_r, block_start, last_axis, d_d, d_w
     idx1_ptr,
     step1_ptr,
     idx2_ptr,
@@ -585,6 +661,7 @@ def _fused_conv_window_scatter_multi_kernel(
     dst_req_size,
     NUM_TYPES: tl.constexpr,
     META_COLS: tl.constexpr,
+    DST_ENTRY_CONTIGUOUS_MASK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     CONTIGUOUS: tl.constexpr = False,
 ):
@@ -614,6 +691,7 @@ def _fused_conv_window_scatter_multi_kernel(
     ):
         return
 
+    # One bit per type lets the static loop fold each destination-layout branch.
     for t in tl.static_range(NUM_TYPES):
         block_start = tl.load(meta_ptr + t * META_COLS + 10)
         block_end = tl.load(
@@ -652,7 +730,17 @@ def _fused_conv_window_scatter_multi_kernel(
                 src_off += (e // last_axis) * src_dim_stride + (
                     e % last_axis
                 ) * src_win_stride
-            dst_off = pid_layer * dst_layer_stride + dst_idx * dst_req_stride + e
+            dst_base = pid_layer * dst_layer_stride + dst_idx * dst_req_stride
+            if ((DST_ENTRY_CONTIGUOUS_MASK >> t) & 1) != 0:
+                dst_off = dst_base + e
+            else:
+                dst_dim_stride = tl.load(meta_ptr + t * META_COLS + 12)
+                dst_win_stride = tl.load(meta_ptr + t * META_COLS + 13)
+                dst_off = (
+                    dst_base
+                    + (e // last_axis) * dst_dim_stride
+                    + (e % last_axis) * dst_win_stride
+                )
             data = tl.load(src_ptr + src_off, mask=mask, other=0.0)
             tl.store(dst_ptr + dst_off, data, mask=mask)
 
@@ -676,6 +764,8 @@ def _conv_multi_build_meta(pairs, block_size: int):
                 dst.stride(1),
                 block_start,
                 dst.shape[3],
+                dst.stride(2),
+                dst.stride(3),
             ]
         )
         block_start += triton.cdiv(elem, block_size)
@@ -695,12 +785,6 @@ def _conv_multi_eligible(pairs) -> bool:
         if dst.shape[0] != layers:
             return False
         if src.shape[0] != layers or src.shape[3:] != dst.shape[2:]:
-            return False
-        # The descriptor carries layer/slot strides. Only the trailing
-        # feature block is flat-copied, including for unified pool views.
-        if (dst.shape[3] != 1 and dst.stride(3) != 1) or (
-            dst.shape[2] != 1 and dst.stride(2) != dst.shape[3]
-        ):
             return False
         if src.shape[1:3] != pairs[0][1].shape[1:3]:
             return False
@@ -771,6 +855,9 @@ def fused_conv_window_scatter_multi(
 
     dst0, src0 = pairs[0]
     grid = (n1 + n2, dst0.shape[0], total_blocks)
+    dst_entry_contiguous_mask = sum(
+        int(_conv_dst_entry_contiguous(dst)) << i for i, (dst, _) in enumerate(pairs)
+    )
     _fused_conv_window_scatter_multi_kernel[grid](
         meta,
         idx1,
@@ -783,6 +870,7 @@ def fused_conv_window_scatter_multi(
         dst0.shape[1],
         NUM_TYPES=len(pairs),
         META_COLS=_CONV_MULTI_META_COLS,
+        DST_ENTRY_CONTIGUOUS_MASK=dst_entry_contiguous_mask,
         BLOCK_SIZE=BLOCK_SIZE,
         CONTIGUOUS=contiguous,
     )
@@ -795,13 +883,18 @@ def scatter_mamba_states_after_mtp_verify(
     mamba_track_indices: torch.Tensor | None,
     mamba_steps_to_track: torch.Tensor | None,
     src_indices_raw: torch.Tensor | None = None,
+    skip_ssm: bool = False,
+    conv_raw_indices: bool = False,
 ) -> None:
     """Scatter per-step verify states (ssm + all conv types) into the
-    persistent caches, plus the interval-crossing track slots."""
+    persistent caches, plus the interval-crossing track slots.
+
+    ``skip_ssm`` leaves the SSM state to the caller: the lossless GDN tuple
+    verify keeps no per-draft SSM snapshot and replays the accepted state."""
     ssm_states = mamba_caches.temporal
     intermediate_state_cache = mamba_caches.intermediate_ssm
 
-    if ssm_states.numel() > 0:
+    if ssm_states.numel() > 0 and not skip_ssm:
         fused_mamba_state_scatter_with_mask(
             ssm_states,
             intermediate_state_cache,
@@ -819,6 +912,26 @@ def scatter_mamba_states_after_mtp_verify(
                 src_indices_raw,
             )
 
+    scatter_conv_windows_after_mtp_verify(
+        mamba_caches,
+        state_indices_tensor,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        src_indices_raw,
+        raw_indices=conv_raw_indices,
+    )
+
+
+def scatter_conv_windows_after_mtp_verify(
+    mamba_caches,
+    state_indices_tensor: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    mamba_track_indices: torch.Tensor | None,
+    mamba_steps_to_track: torch.Tensor | None,
+    src_indices_raw: torch.Tensor | None = None,
+    raw_indices: bool = False,
+) -> None:
     pairs = [
         (conv, window)
         for conv, window in zip(
@@ -846,6 +959,7 @@ def scatter_mamba_states_after_mtp_verify(
             state_indices_tensor,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=raw_indices,
         )
     if mamba_track_indices is not None:
         for conv_states, intermediate_conv_window_cache in pairs:
@@ -855,6 +969,7 @@ def scatter_mamba_states_after_mtp_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=raw_indices,
             )
 
 

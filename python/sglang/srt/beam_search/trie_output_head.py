@@ -176,7 +176,7 @@ def _project_lm_head(
 
 
 def _transform_logits(processor: LogitsProcessor, logits: torch.Tensor) -> torch.Tensor:
-    if processor.logit_scale is not None:
+    if processor.logit_scale is not None and processor.logit_scale != 1.0:
         logits.mul_(processor.logit_scale)
     softcap = processor.final_logit_softcapping
     if softcap is None:
@@ -299,9 +299,10 @@ class BeamTrieOutputHead:
                 row_log_sum = chunk_log_sum
             else:
                 next_max = torch.maximum(row_max, chunk_max)
+                # Shift the maxima before adding small log sums.
                 row_log_sum = torch.logaddexp(
-                    row_log_sum + row_max - next_max,
-                    chunk_log_sum + chunk_max - next_max,
+                    row_log_sum + (row_max - next_max),
+                    chunk_log_sum + (chunk_max - next_max),
                 )
                 row_max = next_max
 

@@ -17,6 +17,9 @@ from einops import rearrange
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.quantization.fp8_kernel import (
+    create_per_token_group_quant_fp8_output_scale,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -85,7 +88,6 @@ def rms_norm_ref(
     activation="swish",
 ):
     dtype = x.dtype
-    N = x.shape[-1]
     weight = weight.float()
     bias = bias.float() if bias is not None else None
     if upcast:
@@ -137,12 +139,19 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    STORE_STATS: tl.constexpr = True,
+    QUANT_BLOCK: tl.constexpr = False,
+    QUANT_HEADS: tl.constexpr = 1,
+    SCALE_UE8M0: tl.constexpr = False,
+    stride_s_tok=0,
+    stride_s_grp=0,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
 
     # Map the program id to the starting row of X and Y it should compute.
-    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    # int64: rows * stride overflows int32.
+    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
     group = tl.program_id(1)
 
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
@@ -182,10 +191,10 @@ def _layer_norm_fwd_1pass_kernel(
     # Compute mean and variance per row (reduce along axis 1)
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
-        # Store mean for each row
-        mean_offsets = group * M + rows
-        mean_mask = rows < M
-        tl.store(Mean + mean_offsets, mean, mask=mean_mask)
+        if STORE_STATS:
+            mean_offsets = group * M + rows
+            mean_mask = rows < M
+            tl.store(Mean + mean_offsets, mean, mask=mean_mask)
         # Broadcast mean back to 2D for subtraction
         xbar = tl.where(mask, x - mean[:, None], 0.0)
         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
@@ -196,10 +205,10 @@ def _layer_norm_fwd_1pass_kernel(
 
     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
 
-    # Store rstd for each row
-    rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    if STORE_STATS:
+        rstd_offsets = group * M + rows
+        rstd_mask = rows < M
+        tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -231,7 +240,38 @@ def _layer_norm_fwd_1pass_kernel(
         elif ACTIVATION == "sigmoid":
             y *= tl.sigmoid(z)
 
-    if QUANT:  # the block is one token: per-token FP8 as _per_token_group_quant_8bit
+    if QUANT_BLOCK:
+        # Match the standalone quantizer after the gate rounds to BF16.
+        y = tl.where(mask, y.to(X.dtype.element_ty).to(tl.float32), 0.0)
+        amax = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-10)
+        raw_s = amax * (1.0 / 448.0)
+        if SCALE_UE8M0:
+            bits = raw_s.to(tl.uint32, bitcast=True)
+            exp = (bits >> 23) & 0xFF
+            mant = bits & 0x7FFFFF
+            ue8m0_exp = tl.where(mant != 0, exp + 1, exp)
+            inv_s = ((254 - ue8m0_exp) << 23).to(tl.float32, bitcast=True)
+            y_q = tl.clamp(y * inv_s[:, None], -448.0, 448.0).to(Q.dtype.element_ty)
+            tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
+            # ROWS_PER_BLOCK == 4 and QUANT_HEADS % 4 == 0 guarantee all 4 rows
+            # belong to the same token and 4 consecutive groups.
+            shifts = (tl.arange(0, 4) * 8).to(tl.uint32)
+            packed = tl.sum((ue8m0_exp.to(tl.uint32) & 0xFF) << shifts, axis=0).to(
+                tl.int32
+            )
+            tok = row_start // QUANT_HEADS
+            pack_idx = (row_start % QUANT_HEADS) // 4
+            tl.store(S + tok * stride_s_tok + pack_idx * stride_s_grp, packed)
+        else:
+            quant_scale = 448.0 / amax
+            y_q = tl.clamp(y * quant_scale[:, None], -448.0, 448.0).to(
+                Q.dtype.element_ty
+            )
+            tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
+            tok = rows // QUANT_HEADS
+            grp = rows % QUANT_HEADS
+            tl.store(S + tok * stride_s_tok + grp * stride_s_grp, raw_s, mask=rows < M)
+    elif QUANT:  # the block is one token: per-token FP8 as _per_token_group_quant_8bit
         y = tl.where(mask, y.to(Y.dtype.element_ty).to(tl.float32), 0.0)
         y_s = tl.maximum(tl.max(tl.abs(y)), 1e-10) / 448.0
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(Q.dtype.element_ty)
@@ -279,6 +319,10 @@ def _layer_norm_fwd(
     is_rms_norm=False,
     activation: str = "swish",
     quant_heads: int = 0,
+    return_stats: bool = True,
+    block_fp8_quant: bool = False,
+    scale_ue8m0: bool = False,
+    scale_transposed: bool = False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -300,29 +344,65 @@ def _layer_norm_fwd(
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
     # allocate output
-    if out is not None:
+    if block_fp8_quant:
+        out = x  # QUANT_BLOCK writes only Q and S.
+    elif out is not None:
         assert out.shape == x.shape
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
+    # return_stats=False returns (out, None, None): no per-row statistics
+    # are allocated or written.
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
-        if not is_rms_norm
+        if return_stats and not is_rms_norm
         else None
     )
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    rstd = (
+        torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+        if return_stats
+        else None
+    )
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    # heuristics for number of warps
-    num_warps = min(max(BLOCK_N // 256, 1), 8)
     # Calculate rows per block based on SM count
-    rows_per_block = calc_rows_per_block(M, x.device)
+    rows_per_block = (
+        4 if block_fp8_quant and scale_ue8m0 else calc_rows_per_block(M, x.device)
+    )
+    num_warps = rows_per_block if block_fp8_quant else min(max(BLOCK_N // 256, 1), 8)
     quant = {}
-    # quant_heads: one block per token, same per-warp row split (rows round identically), FP8 (q, scale) out
-    if quant_heads:
+    if block_fp8_quant:
+        assert quant_heads > 0 and ngroups == 1 and N == 128 and M % quant_heads == 0
+        assert not scale_ue8m0 or (scale_transposed and quant_heads % 4 == 0)
+        q = torch.empty(
+            (M // quant_heads, quant_heads * N),
+            dtype=torch.float8_e4m3fn,
+            device=x.device,
+        )
+        s = create_per_token_group_quant_fp8_output_scale(
+            x_shape=q.shape,
+            device=x.device,
+            group_size=128,
+            column_major_scales=scale_transposed,
+            scale_tma_aligned=scale_transposed,
+            scale_ue8m0=scale_ue8m0,
+        )
+        if M == 0:
+            return (q, s), mean, rstd
+        quant = {
+            "Q": q,
+            "S": s,
+            "QUANT_BLOCK": True,
+            "QUANT_HEADS": quant_heads,
+            "SCALE_UE8M0": scale_ue8m0,
+            "stride_s_tok": s.stride(0),
+            "stride_s_grp": s.stride(1),
+        }
+    elif quant_heads:
+        # Per-token FP8 uses one block per token.
         assert ngroups == 1 and M % quant_heads == 0
         # at most 1024 threads (16 wave64s) per block; each row still reduces inside one warp
         num_warps = min(num_warps * quant_heads // rows_per_block, 16)
@@ -378,6 +458,7 @@ def _layer_norm_fwd(
             IS_RMS_NORM=is_rms_norm,
             num_warps=num_warps,
             ACTIVATION=activation,
+            STORE_STATS=return_stats,
             **pdl_kwargs,
             **quant,
         )
@@ -425,54 +506,22 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
-        if activation == "sigmoid":
-            # Qwen3.8-Flash-Next needs output = RMSNorm(x) * sigmoid(z).
-            #
-            # The current NPU _layer_norm_fwd computes the following, where
-            # norm is RMSNorm if is_rms_norm=True, otherwise LayerNorm:
-            #   z provided, norm_before_gate=True:  y = norm(x) * swish(z)
-            #   z provided, norm_before_gate=False: y = norm(x * swish(z))
-            #   z=None, either order:               y = norm(x)
-            # Its activation argument is currently ignored: with z provided,
-            # the gate is always swish(z) = z * sigmoid(z), not sigmoid(z).
-            # With z=None, gating is skipped entirely, so even specifying
-            # activation="swish" would not apply swish to anything.
-            #
-            # We therefore pass z=None and omit activation to use only the
-            # kernel's normalization, then apply sigmoid(z) ourselves:
-            #   norm_before_gate=True:
-            #     norm_input = x; y = norm(x); output = y * sigmoid(z).
-            #   norm_before_gate=False:
-            #     norm_input = x * sigmoid(z); output = y = norm(norm_input).
-            # For this model, the first case gives RMSNorm(x) * sigmoid(z).
-            #
-            # TODO: Replace this adapter with a fused sgl-kernel-npu kernel
-            # once it supports sigmoid gating and passes accuracy and NPU
-            # graph tests for both gate orders and supported layouts.
-            gate = None
-            if z is not None:
-                gate = torch.sigmoid(z.reshape_as(x).float())
-
-            norm_input = x
-            if gate is not None and not norm_before_gate:
-                norm_input = (x.float() * gate).to(x.dtype)
-
-            y, _, _ = _layer_norm_fwd(
-                norm_input,
-                weight,
-                bias,
-                eps,
-                z=None,
-                group_size=group_size,
-                norm_before_gate=norm_before_gate,
-                is_rms_norm=is_rms_norm,
+        assert activation in ("swish", "sigmoid")
+        # TODO: Drop this check and its marker once SGLang requires a kernel version
+        # with sigmoid gating.
+        if (
+            activation == "sigmoid"
+            # Both sigmoid and swish act on z. Without z, the old kernel
+            # just normalizes x.
+            and z is not None
+            and not getattr(_layer_norm_fwd, "supports_sigmoid_gate", False)
+        ):
+            raise RuntimeError(
+                "Install a version of sgl-kernel-npu that supports sigmoid gating."
             )
-            if gate is not None and norm_before_gate:
-                y = (y.float() * gate).to(x.dtype)
-
-            return y.reshape(x_shape_og)
-        assert activation == "swish", "NPU only supports swish or sigmoid activation"
-    y, mean, rstd = _layer_norm_fwd(
+        if z is not None:
+            z = z.reshape_as(x)
+    y, _, _ = _layer_norm_fwd(
         x,
         weight,
         bias,
@@ -482,6 +531,7 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
+        return_stats=False,
     )
     return y.reshape(x_shape_og)
 
@@ -621,11 +671,13 @@ class RMSNorm(BaseFusedOp):
         assert (
             self.norm_before_gate
             and self.group_size is None
-            and self.activation == "swish"
+            and self.activation in ("swish", "silu", "sigmoid")
         ), (
-            "CPU rmsnorm_gated currently only supports norm before gate without group size or activation other than swish"
+            "CPU rmsnorm_gated currently only supports norm before gate without group size and silu/swish/sigmoid activation"
         )
-        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, self.weight, z, self.eps)
+        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+            x, self.weight, z, self.eps, self.activation
+        )
 
     def forward_triton(self, x, z=None):
         return layernorm_fn(

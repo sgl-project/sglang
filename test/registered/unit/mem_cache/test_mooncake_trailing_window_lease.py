@@ -46,6 +46,7 @@ def _component_keys(page_keys, transfer):
 def _make_store(binding, kv_pages):
     store = MooncakeStore.__new__(MooncakeStore)
     store.store = binding
+    store.use_probe_key = True
     store.config_prefix = None
     store.enable_storage_metrics = False
     store.mem_pool_host = SimpleNamespace(kv_buffer=object())
@@ -97,15 +98,6 @@ class TestMooncakeTrailingWindowLease(CustomTestCase):
         self.assertEqual(binding.calls[-1][0], "batch_is_exist")
         self.assertEqual(len(binding.calls[-1][1]), 4 * 4)
         self.assertEqual(result.restorable_prefix_pages, [1, 2])
-
-    def test_legacy_binding_leases_every_page(self):
-        binding = _LegacyBinding(missing={"p3_conv_0"})
-        store = _make_store(binding, kv_pages=4)
-
-        result = store.batch_exists_v2(list(PAGES), _transfers())
-
-        self.assertEqual([call[0] for call in binding.calls], ["batch_is_exist"])
-        self.assertEqual(result.restorable_prefix_pages, [1, 2, 3])
 
 
 if __name__ == "__main__":

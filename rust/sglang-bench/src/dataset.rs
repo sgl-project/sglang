@@ -1,7 +1,8 @@
 //! Prompt generation, ported from `python/sglang/benchmark/datasets/`.
 //!
 //! The `random`, `random-ids` and `sharegpt` samplers are here; they are the
-//! ones a large-batch run uses. Sampling is seeded, so a run reproduces
+//! ones a large-batch run uses (`timed-trace` lives in `timed_trace.rs`).
+//! Sampling is seeded, so a run reproduces
 //! itself, but it does not reproduce the Python script's selection: the two
 //! use different random number generators, so the same `--seed` draws
 //! different prompts. Totals and distributions match; individual prompts do
@@ -13,7 +14,7 @@ use anyhow::{Context, Result};
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use serde::Deserialize;
-use tokenizers::Tokenizer;
+use tokenizers::pipeline::{DecodeOptions, EncodeOptions, Token, Tokenizer};
 
 use crate::args::{Args, DatasetName};
 
@@ -34,16 +35,20 @@ pub struct DatasetRow {
     /// Always 0 here: this port has no image datasets. The field exists so the
     /// reported totals keep the Python script's shape.
     pub vision_prompt_len: usize,
+    /// Arrival time in seconds for trace replay; `None` for the sampled
+    /// datasets, which are paced by `--request-rate`.
+    pub timestamp: Option<f64>,
 }
 
 impl DatasetRow {
-    fn new(prompt: Prompt, prompt_len: usize, output_len: usize) -> Self {
+    pub(crate) fn new(prompt: Prompt, prompt_len: usize, output_len: usize) -> Self {
         Self {
             prompt,
             prompt_len,
             output_len,
             text_prompt_len: prompt_len,
             vision_prompt_len: 0,
+            timestamp: None,
         }
     }
 }
@@ -56,8 +61,8 @@ pub fn needs_corpus(name: DatasetName) -> bool {
 
 /// Build the request set for `--dataset-name`. `corpus` is the ShareGPT path
 /// when [`needs_corpus`] asked for one.
-/// `tokenizer` may be absent only for `random-ids` with `--tokenize-prompt
-/// --vocab-size`, the one combination that reads nothing from it.
+/// `tokenizer` may be absent only where `--vocab-size` replaces it: the
+/// token-id datasets, which read nothing else from it.
 pub fn load(
     args: &Args,
     tokenizer: Option<&Tokenizer>,
@@ -72,6 +77,7 @@ pub fn load(
             let corpus = corpus.context("the sharegpt dataset needs a corpus path")?;
             sample_sharegpt(args, required(tokenizer)?, corpus, &mut rng)?
         }
+        DatasetName::TimedTrace => crate::timed_trace::load(args, tokenizer)?,
     };
     anyhow::ensure!(
         !rows.is_empty(),
@@ -251,9 +257,10 @@ fn load_sharegpt_pairs(path: &Path, rng: &mut StdRng) -> Result<Vec<(String, Str
     Ok(pairs)
 }
 
-fn required(tokenizer: Option<&Tokenizer>) -> Result<&Tokenizer> {
+pub(crate) fn required(tokenizer: Option<&Tokenizer>) -> Result<&Tokenizer> {
     tokenizer.context(
-        "this dataset needs a tokenizer; --vocab-size only covers random-ids with --tokenize-prompt",
+        "this dataset needs a tokenizer; --vocab-size only covers the token-id datasets \
+         (random-ids with --tokenize-prompt, timed-trace)",
     )
 }
 
@@ -262,25 +269,29 @@ fn to_prompt(ids: Vec<u32>, return_text: bool, tokenizer: Option<&Tokenizer>) ->
         return Ok(Prompt::TokenIds(ids));
     }
     let text = required(tokenizer)?
-        .decode(&ids, false)
+        .decode(
+            &ids,
+            &DecodeOptions::default().with_skip_special_tokens(false),
+        )
         .map_err(|error| anyhow::anyhow!("decode failed: {error}"))?;
     Ok(Prompt::Text(text))
 }
 
 fn encode(tokenizer: &Tokenizer, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-    let encoding = tokenizer
-        .encode(text, add_special_tokens)
+    let options = EncodeOptions::default()
+        .with_add_special_tokens(add_special_tokens)
+        .without_padding()
+        .without_truncation();
+    let mut tokens = Vec::with_capacity(text.len() / 4);
+    tokenizer
+        .encode_into(text, &options, &mut tokens)
         .map_err(|error| anyhow::anyhow!("encode failed: {error}"))?;
-    Ok(encoding.get_ids().to_vec())
+    Ok(tokens.into_iter().map(Token::id).collect())
 }
 
-/// How many special tokens the tokenizer adds around a prompt, measured the
-/// only way its API allows: encode nothing and count what appears.
+/// How many special tokens the tokenizer adds around a prompt.
 fn num_special_tokens(tokenizer: &Tokenizer) -> usize {
-    tokenizer
-        .encode("", true)
-        .map(|encoding| encoding.len())
-        .unwrap_or(0)
+    tokenizer.get_post_processor().single().n_special()
 }
 
 /// Re-tokenize the generated texts to report the server's token count against
@@ -291,10 +302,18 @@ pub fn retokenized_lens(tokenizer: &Tokenizer, texts: &[&str]) -> Result<Vec<usi
     if texts.is_empty() {
         return Ok(Vec::new());
     }
+    let options = EncodeOptions::default()
+        .with_add_special_tokens(false)
+        .without_padding()
+        .without_truncation();
     let encodings = tokenizer
-        .encode_batch(texts.to_vec(), false)
+        .encode(texts, &options)
+        .wait()
         .map_err(|error| anyhow::anyhow!("batch encode failed: {error}"))?;
-    Ok(encodings.iter().map(tokenizers::Encoding::len).collect())
+    Ok(encodings
+        .iter()
+        .map(|encoding| encoding.ids().len())
+        .collect())
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -44,8 +45,18 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
-    if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
-        _validate_prefill_complete(server_args)
+    if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
+        raise ValueError(
+            "--allow-auto-truncate is not supported with PD disaggregation: "
+            "prefill and decode truncate to their own KV capacity and never "
+            "cross-check the prompt length, so the decode KV would be wrong."
+        )
+
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        _validate_deferred_decode_allocation(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -103,6 +114,18 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 f"{cfg.disaggregation_transfer_backend!r}."
             )
 
+    if cfg.disaggregation_decode_radix_cache_prompt_only and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_radix_cache
+    ):
+        raise ValueError(
+            "--disaggregation-decode-radix-cache-prompt-only requires "
+            "--disaggregation-mode decode and "
+            "--disaggregation-decode-enable-radix-cache"
+        )
+
+    _validate_decode_admission_cap(server_args)
+
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
             if cfg.enable_hisparse:
@@ -151,11 +174,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
 
     elif cfg.disaggregation_mode == "prefill":
-        assert cfg.disaggregation_transfer_backend != "fake", (
-            "Prefill server does not support 'fake' as the transfer backend"
-        )
-
-        if envs.SGLANG_RUST_SERVER.get():
+        if cfg.disaggregation_transfer_backend == "fake":
+            if cfg.enable_pd_role_switch:
+                raise ValueError("Fake prefill does not support PD role switching.")
+        elif envs.SGLANG_RUST_SERVER.get():
             _alias_bootstrap_port_to_api_port(server_args)
 
     if cfg.disaggregation_mode in ("prefill", "decode"):
@@ -214,24 +236,61 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 )
 
 
-def _validate_prefill_complete(server_args: ServerArgs) -> None:
+def _validate_decode_admission_cap(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    cap = cfg.disaggregation_decode_admission_cap
+    max_wait_ms = cfg.disaggregation_decode_admission_max_wait_ms
+    if cap < 0:
+        raise ValueError(
+            f"--disaggregation-decode-admission-cap must be >= 0, got {cap}"
+        )
+    if max_wait_ms is not None:
+        if cap == 0:
+            raise ValueError(
+                "--disaggregation-decode-admission-max-wait-ms requires "
+                "--disaggregation-decode-admission-cap > 0"
+            )
+        if max_wait_ms < 0:
+            raise ValueError(
+                "--disaggregation-decode-admission-max-wait-ms must be >= 0, "
+                f"got {max_wait_ms}"
+            )
+    if cap == 0:
+        return
+    if cfg.disaggregation_mode != "decode" and not (
+        cfg.disaggregation_mode == "prefill" and cfg.enable_pd_role_switch
+    ):
+        raise ValueError(
+            "--disaggregation-decode-admission-cap requires --disaggregation-mode "
+            "decode (or prefill with --enable-pd-role-switch)"
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support pipeline "
+            f"parallelism (--pp-size {cfg.pp_size})"
+        )
+    if cfg.disaggregation_decode_host_receive_threshold < 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support decode host "
+            "receive (--disaggregation-decode-host-receive-threshold "
+            f"{cfg.disaggregation_decode_host_receive_threshold})"
+        )
+
+
+def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    policy = cfg.disaggregation_decode_allocation_policy
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
-    if cfg.disaggregation_transfer_backend != "mooncake":
-        unsupported.append("transfer backends other than Mooncake")
-    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+    if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
+        unsupported.append("transfer backends other than Mooncake and NIXL")
+    if cfg.attn_cp_size != 1:
         unsupported.append("attention context parallelism")
     if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
         unsupported.append("decode pipeline parallelism")
-    # Compared as a product, not divided: the validators that reject
-    # non-positive or non-dividing widths run after this hook.
-    if cfg.tp_size != cfg.attn_dp_size * cfg.attn_cp_size:
-        unsupported.append(
-            "attention tensor parallelism other than one "
-            "(tp_size must equal attn_dp_size * attn_cp_size)"
-        )
+    if cfg.disaggregation_transfer_backend == "nixl" and cfg.pp_size != 1:
+        unsupported.append("pipeline parallelism with NIXL")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
@@ -242,10 +301,8 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         unsupported.append("decode host KV buffering")
-    if cfg.disaggregation_mode == "decode" and (
-        cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
-    ):
-        unsupported.append("decode radix cache or decode HiCache")
+    if cfg.disaggregation_mode == "decode" and cfg.enable_hierarchical_cache:
+        unsupported.append("decode HiCache")
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
@@ -257,11 +314,11 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("prefill HiCache other than L2 write_back")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         unsupported.append("staging buffers")
-    if envs.SGLANG_RUST_SERVER.get():
+    if policy == "just_in_time" and envs.SGLANG_RUST_SERVER.get():
         unsupported.append("the Rust bootstrap registry")
     if unsupported:
         raise ValueError(
-            "--disaggregation-decode-allocation-policy prefill_complete does not "
+            f"--disaggregation-decode-allocation-policy {policy} does not "
             "yet support " + ", ".join(unsupported)
         )
 
@@ -323,6 +380,7 @@ def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+    from sglang.srt.configs.model_config import is_encoderless_language_only_model
     from sglang.srt.server_args import resolve_encoder_transfer_backend
 
     cfg = resolving_view(server_args)
@@ -409,7 +467,7 @@ def handle_encoder_disaggregation(server_args: Any):
         )
 
     if (
-        model_arch in ("MuseSparkForConditionalGeneration", *INKLING2_ARCHS)
+        is_encoderless_language_only_model([model_arch])
         and cfg.language_only
         and cfg.enable_adaptive_dispatch_to_encoder
     ):

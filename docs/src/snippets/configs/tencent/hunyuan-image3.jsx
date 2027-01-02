@@ -1,7 +1,6 @@
 export const config = {
   modelName: "HunyuanImage-3.0-Instruct",
   supportedHardware: ["h200"],
-  groupHardware: false,
   runModes: ["python"],
   showPlaygroundLink: false,
   matchDims: [],
@@ -50,9 +49,13 @@ export const config = {
         : resource.autoTopology(s);
       return {
         match: { hw: s.hw }, nnodes: 1, verified: false,
-        flags: ["--model-path {{MODEL_NAME}}", `--num-gpus ${Number(s.gpus_per_node)}`,
-          `--tp-size ${topology.tp_size}`, "--ulysses-degree 1", "--ring-degree 1",
-          "--host {{HOST_IP}}", "--port {{PORT}}"],
+        flags: [
+          "--model-path {{MODEL_NAME}}",
+          ...(Number(s.gpus_per_node) > 1 ? [`--num-gpus ${Number(s.gpus_per_node)}`] : []),
+          ...(topology.tp_size > 1 ? [`--tp-size ${topology.tp_size}`] : []),
+          "--host {{HOST_IP}}",
+          "--port {{PORT}}",
+        ],
         builder: {
           topology,
           topologySummary: `TP ${topology.tp_size}; replicated vision encoder and VAE`,

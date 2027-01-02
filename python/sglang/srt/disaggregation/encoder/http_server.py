@@ -63,6 +63,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
+import zmq
+from fastapi import Body, FastAPI
+from fastapi.responses import Response
 
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
@@ -134,6 +137,7 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     MMError,
 )
+from sglang.srt.disaggregation.encoder.wire import sock_send
 from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -180,6 +184,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     read_from_shared_memory,
     write_data_for_multi_tokenizer,
 from sglang.srt.managers.schedule_batch import Modality
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 from sglang.srt.runtime_context import (
@@ -221,6 +226,7 @@ from sglang.version import __version__
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import configure_logger
 from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
@@ -786,6 +792,25 @@ async def health_generate(request: Request) -> Response:
             input_ids=[0],
             sampling_params=sampling_params,
             log_metrics=False,
+        # A health encode participates in the same TP collectives as a real
+        # request. Serialize its broadcast and rank-0 forward with every other
+        # collective dispatch, then recheck whether traffic made the probe
+        # unnecessary while it waited for the lock.
+        await encoder.encode_dispatch_lock.acquire()
+        owns_dispatch_lock = True
+        if encoder.has_pending_embeddings():
+            return Response(status_code=200)
+        for socket in send_sockets:
+            sock_send(socket, dummy_request)
+
+        encode_task = asyncio.create_task(
+            encoder.encode(
+                mm_items=mm_items,
+                modality=modality,
+                req_id=req_id,
+                num_parts=1,
+                part_idx=0,
+            )
         )
         if get_disagg().disaggregation_mode != DisaggregationMode.NULL.value:
             gri.bootstrap_host = FAKE_BOOTSTRAP_HOST

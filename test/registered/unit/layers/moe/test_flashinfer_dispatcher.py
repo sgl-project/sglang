@@ -18,7 +18,7 @@ from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingCommunication:
@@ -52,6 +52,7 @@ def _make_dispatcher(*, dispatch_type, max_num_tokens, quant_config):
     dispatcher.ep_size = 1
     dispatcher.invalid_token_expert_id = 8
     dispatcher.payload_in_workspace = False
+    dispatcher._keep_fp32_topk_weights = False
     dispatcher.quant_config = quant_config
     dispatcher.moe_a2a = _RecordingCommunication()
     dispatcher.decode_a2a_namespace = _WorkspaceNamespace.DECODE

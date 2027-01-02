@@ -18,8 +18,8 @@ from typing import (
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.ring_swa import ring_regions_of
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     PoolStats,
@@ -51,7 +51,8 @@ from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.watchdog import WatchdogRaw
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
 
 
@@ -63,7 +64,6 @@ BUSY_MEM_CHECK_LOG_RING_SIZE = 1000
 
 @dataclass(kw_only=True, slots=True)
 class SchedulerInvariantChecker:
-    disaggregation_mode: DisaggregationMode
     # Logical token page width; CP KV sharding uses CP size * physical page_size.
     page_size: int
     tree_cache: BasePrefixCache
@@ -269,11 +269,11 @@ class SchedulerInvariantChecker:
         """Conservation of one window sub-pool, by the counts of the tree slot
         that keeps it."""
         allocator = self.token_to_kv_pool_allocator
-        if is_swa_req_ring(allocator):
+        if is_swa_req_ring(allocator) or ring_regions_of(allocator) is not None:
             # Per-request window ring: there is no token pool to conserve;
             # ring-slot leaks are caught by the req_to_token check instead.
             return False, (
-                f"[{window.name}] unified ring (leak-check skipped): "
+                f"[{window.name}] per-request ring (leak-check skipped): "
                 f"available={window.available_size}, "
                 f"evictable={window.evictable_size}, "
                 f"total={window.capacity}"

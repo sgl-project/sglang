@@ -7,25 +7,20 @@ listener closed."""
 import contextlib
 import ctypes
 import multiprocessing as mp
+import multiprocessing.connection
 import os
 import signal
-import socket
-import sys
 import threading
 import time
-from types import SimpleNamespace
+import uuid
 
 import pytest
 
 from sglang.srt.entrypoints import engine
-from sglang.srt.entrypoints import sidecar as sidecar_module
 from sglang.srt.managers.io_struct import ShutdownReq
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.runtime_context import (
-    SpawnRanks,
     create_context,
-    get_context,
-    get_parallel,
     use_context,
 )
 from sglang.srt.rust_server import shutdown as rust_shutdown
@@ -39,7 +34,7 @@ from sglang.srt.rust_server.server import (
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=21, suite="base-a-test-cpu")
 
 
 @pytest.fixture
@@ -146,25 +141,6 @@ def _dp_listener(fake, *, hold, attn_dp_size=3, force_env=False, monkeypatch=Non
     return server
 
 
-def test_dp_listener_preserves_an_existing_topology(restore_sigterm):
-    context = create_context(ServerArgs(model_path="dummy"), role="test")
-    fake = _FakeServer()
-    try:
-        with use_context(context):
-            server = _dp_listener(fake, hold=True)
-            assert get_context() is context
-            assert get_parallel().tp_size == 1
-            assert get_parallel().attn_dp_size == 1
-            fake.begin_drain(False)
-            fake.closed = True
-            server.on_drain_rows([DRAINING | CLOSED] * 3)
-            assert fake.releases == 1
-    finally:
-        signal.set_wakeup_fd(-1)
-        os.close(fake.read_fd)
-        os.close(fake.write_fd)
-
-
 def test_any_draining_listener_drains_every_listener(restore_sigterm):
     fake = _FakeServer()
     server = _dp_listener(fake, hold=False)
@@ -262,71 +238,6 @@ def test_a_mismatched_row_set_fails_open_with_one_error(restore_sigterm, caplog,
     assert len([r for r in caplog.records if "drain barrier" in r.message]) == 1
 
 
-def _hold_scheduler(**parallel):
-    from sglang.srt.managers.scheduler import Scheduler
-
-    scheduler = Scheduler.__new__(Scheduler)
-    scheduler.require_mlp_sync = parallel.pop("require_mlp_sync", True)
-    scheduler.rust_server_endpoints = [{}] * parallel.pop("endpoints", 2)
-    tp_rank = parallel.pop("tp_rank", 0)
-    fields = dict(tp_size=2, attn_dp_size=2, dp_size=1, pp_size=1)
-    fields.update(parallel)
-    context = create_context(
-        ServerArgs(model_path="dummy", **fields),
-        role="test",
-        ranks=SpawnRanks(world_rank=tp_rank),
-    )
-    return scheduler, context
-
-
-@pytest.mark.parametrize(
-    ("case", "hold"),
-    [
-        (dict(), True),
-        (dict(tp_rank=1), False),
-        (dict(attn_dp_size=1, endpoints=1), False),
-        # `--dp-size` replicas with a gathered buffer: each its own listener.
-        (dict(attn_dp_size=1, dp_size=2, endpoints=1), False),
-        (dict(endpoints=1), False),
-        (dict(require_mlp_sync=False), False),
-        (dict(pp_size=2), False),
-        (dict(skip_all_gather=True), False),
-    ],
-)
-def test_rank_0_holds_its_drain_end_only_where_every_step_gathers(case, hold):
-    from sglang.srt.environ import envs
-
-    case = dict(case)
-    skip = case.pop("skip_all_gather", False)
-    scheduler, context = _hold_scheduler(**case)
-    with (
-        use_context(context),
-        envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip),
-    ):
-        assert scheduler._holds_rust_drain_end() is hold
-
-
-def test_scheduler_gathers_its_listener_drain_state():
-    from sglang.srt.environ import envs
-    from sglang.srt.managers.scheduler import Scheduler
-
-    scheduler = Scheduler.__new__(Scheduler)
-    scheduler.rust_server = None
-    with envs.SGLANG_RUST_SERVER.override(False):
-        assert scheduler._dp_drain_column_callbacks() == {}
-    with envs.SGLANG_RUST_SERVER.override(True):
-        callbacks = scheduler._dp_drain_column_callbacks()
-        assert callbacks["get_drain_state"]() == NO_LISTENER
-        assert "on_drain_rows" not in callbacks
-        fake = _FakeServer()
-        scheduler.rust_server = RustServer(fake, http_port=0)
-        callbacks = scheduler._dp_drain_column_callbacks()
-        fake.closed = True
-        assert callbacks["get_drain_state"]() == CLOSED
-        callbacks["on_drain_rows"]([DRAINING])
-        assert fake.drains == [False]
-
-
 def _sigaction(signum, new=None):
     """Raw sigaction(2): the disposition before `new` (if any) applied, as an
     opaque buffer whose first field is the handler."""
@@ -352,66 +263,22 @@ def test_claimed_sigterm_survives_an_llvm_style_restore(restore_sigterm):
     assert fake.drains == [False]
 
 
-def _claimed_child(ready):
-    claim_sigterm_before_compiles()
+def _shutdown_name():
+    return f"test_rust_shutdown_{os.getpid()}_{uuid.uuid4().hex}"
+
+
+def _exits_with(delay, code):
+    if delay > 0:
+        time.sleep(delay)
+    os._exit(code)
+
+
+def _exits_zero_on_sigterm(ready):
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
     ready.set()
-    while True:
-        time.sleep(0.05)
-
-
-def test_claimed_sigterm_keeps_the_default_effect():
-    """Before the drain handler is installed, SIGTERM still terminates."""
-    ctx = mp.get_context("fork")
-    ready = ctx.Event()
-    child = ctx.Process(target=_claimed_child, args=(ready,))
-    child.start()
-    assert ready.wait(30)
-    os.kill(child.pid, signal.SIGTERM)
-    child.join(10)
-    assert child.exitcode == -signal.SIGTERM
-
-
-def _exits_later():
-    time.sleep(2.5)
-
-
-def test_a_stray_datagram_does_not_start_the_bound(monkeypatch):
-    """Any local process can reach the abstract socket: without a SIGTERM, a
-    datagram must not start the exit bound (which would kill the schedulers)."""
-    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
-    ctx = mp.get_context("fork")
-    name = _name()
-    child = ctx.Process(target=_exits_later)
-    child.start()
-    drain = rust_shutdown.RustServerSigtermDrain([child], [child], None, name)
-    _notify(name)
-    start = time.monotonic()
-    drain.wait()
-    assert child.exitcode == 0
-    assert time.monotonic() - start >= 2
-
-
-def _notify(name):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-        sock.sendto(b"drained", "\0" + name)
-
-
-def _listener_child(ready, done, name):
-    # A listener-hosting rank-0 scheduler: on SIGTERM it drains for a while
-    # (a long stream), reports the listener closed, then the schedulers exit.
-    sigterm = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: sigterm.set())
-    ready.set()
-    sigterm.wait()
-    time.sleep(2)
-    _notify(name)
-    done.set()
-
-
-def _worker_child(ready, done):
-    # Any other rank: a forwarded SIGTERM would kill it (default action).
-    ready.set()
-    done.wait()
+    done.wait(30)
+    os._exit(0)
 
 
 def _wedged_child(ready):
@@ -420,280 +287,641 @@ def _wedged_child(ready):
     time.sleep(60)
 
 
-class _FakeWatchdog:
-    stopped = False
-
-    def stop(self):
-        self.stopped = True
-
-
-def _name():
-    return f"sglang-drain-unit-{os.getpid()}-{time.monotonic_ns()}"
-
-
-def test_main_process_relays_sigterm_and_waits_for_the_drain(
-    restore_sigterm, monkeypatch
-):
-    """SIGTERM goes to listener ranks only, and Python's exit bound does not
-    start while the listener is still draining."""
+def test_drain_wait_clean_all_zero_and_sigterm_straggler(restore_sigterm, monkeypatch):
+    """All-zero exits and SIGTERM-bounded straggler kills return cleanly."""
     monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
     ctx = mp.get_context("fork")
-    name = _name()
-    ready = [ctx.Event(), ctx.Event()]
-    done = ctx.Event()
-    listener = ctx.Process(target=_listener_child, args=(ready[0], done, name))
-    worker = ctx.Process(target=_worker_child, args=(ready[1], done))
-    listener.start()
-    worker.start()
-    assert all(event.wait(30) for event in ready)
-    watchdog = _FakeWatchdog()
-    drain = rust_shutdown.RustServerSigtermDrain(
-        [listener, worker], [listener], watchdog, name
-    )
-    drain.install()
 
-    start = time.monotonic()
-    os.kill(os.getpid(), signal.SIGTERM)
-    drain.wait()
-    assert watchdog.stopped
-    assert (listener.exitcode, worker.exitcode) == (0, 0)
-    assert time.monotonic() - start >= 2
-
-
-def _follower_listener_child(ready, done):
-    # A listener-hosting scheduler on a node >= 1: it drains on the SIGTERM
-    # its launcher relays, then exits as rank 0's ShutdownReq would stop it.
-    # Without a relay it gives up and exits 3.
-    sigterm = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: sigterm.set())
-    ready.set()
-    relayed = sigterm.wait(10)
-    time.sleep(1)
-    done.set()
-    sys.exit(0 if relayed else 3)
-
-
-def test_follower_node_relays_sigterm_to_its_listeners(restore_sigterm, monkeypatch):
-    """A node >= 1 launcher relays SIGTERM to the Rust listeners on its node,
-    and only to them, so they drain as node 0's do; it then waits for its
-    schedulers. A sidecar running meanwhile is stopped first, and SIGTERM
-    then reaches the drain."""
-    monkeypatch.setattr(engine, "get_parallel", lambda: SimpleNamespace(node_rank=1))
-    sidecar_stops = []
-
-    @contextlib.contextmanager
-    def sidecar(node_hosts_listener):
-        assert node_hosts_listener
-        with sidecar_module._stop_on_sigterm(lambda: sidecar_stops.append(True)):
-            yield
-
-    monkeypatch.setattr(engine, "rust_server_sidecar", sidecar)
-    ctx = mp.get_context("fork")
-    ready = [ctx.Event(), ctx.Event()]
-    done = ctx.Event()
-    listener = ctx.Process(target=_follower_listener_child, args=(ready[0], done))
-    worker = ctx.Process(target=_worker_child, args=(ready[1], done))
-    listener.start()
-    worker.start()
-    assert all(event.wait(30) for event in ready)
-    procs = [listener, worker]
-    result = engine.SchedulerInitResult(
-        scheduler_infos=[],
-        block_until_scheduler_exits=lambda: [proc.join() for proc in procs],
-        scheduler_procs=procs,
-        rust_listener_procs=[listener],
-    )
-
-    threading.Timer(0.5, os.kill, args=(os.getpid(), signal.SIGTERM)).start()
-    engine._block_until_follower_schedulers_exit(result, procs, _name(), True)
-    assert (listener.exitcode, worker.exitcode) == (0, 0)
-    assert sidecar_stops == [True]
-
-
-def test_main_process_bounds_a_wedged_scheduler(restore_sigterm, monkeypatch, caplog):
-    """A wedged scheduler never exits; Python's exit bound starts once its
-    listener reports the (forced) drain ended, not before, and the scheduler
-    is killed and reaped when the bound expires. The kill is logged at info,
-    as it is routine for schedulers still in the kernel's exit teardown."""
-    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
-    ctx = mp.get_context("fork")
-    name = _name()
-    ready = ctx.Event()
-    wedged = ctx.Process(target=_wedged_child, args=(ready,))
-    wedged.start()
-    assert ready.wait(30)
-    drain = rust_shutdown.RustServerSigtermDrain([wedged], [wedged], None, name)
-    drain.install()
-    caplog.set_level("INFO", logger=rust_shutdown.logger.name)
+    clean_procs = [ctx.Process(target=_exits_with, args=(0.05, 0)) for _ in range(2)]
+    for proc in clean_procs:
+        proc.start()
     try:
-        os.kill(os.getpid(), signal.SIGTERM)
-        start = time.monotonic()
-        threading.Timer(2, _notify, args=(name,)).start()
+        drain = rust_shutdown.RustServerSigtermDrain(
+            clean_procs, [clean_procs[0]], None, _shutdown_name()
+        )
         drain.wait()
-        elapsed = time.monotonic() - start
-        assert 2 + 1 <= elapsed < 2 + 1 + 3, elapsed
-        assert wedged.exitcode == -signal.SIGKILL
-        [kill_log] = [r for r in caplog.records if "SIGKILL" in r.message]
-        assert kill_log.levelname == "INFO"
-        assert f"[{wedged.pid}]" in kill_log.message
+        assert [proc.exitcode for proc in clean_procs] == [0, 0]
     finally:
-        wedged.kill()
-        wedged.join()
+        for proc in clean_procs:
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
 
-
-def _closes_sentinel_then_exits(ready, release, seconds):
-    # Closes every inherited fd, the sentinel's write end too, as a process
-    # does in the kernel's exit teardown before it can be reaped; it exits
-    # ``seconds`` after ``release``.
-    os.closerange(3, 1 << 16)
-    ready.set()
-    release.wait(60)
-    time.sleep(seconds)
-    os._exit(0)
-
-
-def test_main_process_reaps_a_scheduler_slow_to_exit_after_sigkill(
-    restore_sigterm, monkeypatch
-):
-    """A scheduler that stays unreapable for a while after the SIGKILL (the
-    kernel freeing a large HiCache host pool) is reaped without error."""
-    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0)
-    ctx = mp.get_context("fork")
-    name = _name()
-    ready, release = ctx.Event(), ctx.Event()
-    exiting = ctx.Process(target=_closes_sentinel_then_exits, args=(ready, release, 2))
-    exiting.start()
-    assert ready.wait(30)
-    # Stands in for the teardown, which the SIGKILL does not cut short.
-    monkeypatch.setattr(exiting, "kill", release.set)
-    drain = rust_shutdown.RustServerSigtermDrain([exiting], [], None, name)
-    drain.install()
-    try:
-        os.kill(os.getpid(), signal.SIGTERM)
-        _notify(name)
-        start = time.monotonic()
-        drain.wait()
-        assert time.monotonic() - start >= 2
-        assert exiting.exitcode == 0
-    finally:
-        if exiting.exitcode is None:
-            os.kill(exiting.pid, signal.SIGKILL)
-        exiting.join()
-
-
-def _exits_soon():
-    time.sleep(0.5)
-
-
-def test_a_clean_exit_without_sigterm_bounds_the_others(monkeypatch):
-    """No SIGTERM reached this launcher (another node's, or one scheduler's
-    own, began the drain): the first scheduler exiting 0 starts the exit
-    bound and stops the watchdog, so killing a straggler is not a crash."""
-    from sglang.srt.utils.watchdog import SubprocessWatchdog
-
-    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
-    sigquits = []
-    previous = signal.signal(signal.SIGQUIT, lambda *_: sigquits.append(True))
-    ctx = mp.get_context("fork")
-    ready = ctx.Event()
-    clean = ctx.Process(target=_exits_soon)
-    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    clean_ready, wedged_ready = ctx.Event(), ctx.Event()
+    clean = ctx.Process(target=_exits_zero_on_sigterm, args=(clean_ready,))
+    wedged = ctx.Process(target=_wedged_child, args=(wedged_ready,))
     clean.start()
     wedged.start()
     try:
-        assert ready.wait(30)
-        watchdog = SubprocessWatchdog([clean, wedged], interval=0.1)
-        watchdog.start()
+        assert clean_ready.wait(30) and wedged_ready.wait(30)
         drain = rust_shutdown.RustServerSigtermDrain(
-            [clean, wedged], [clean], watchdog, _name()
+            [clean, wedged], [clean], None, _shutdown_name()
         )
-        start = time.monotonic()
+        drain.install()
+        os.kill(os.getpid(), signal.SIGTERM)
         drain.wait()
-        assert 0.5 + 1 <= time.monotonic() - start < 0.5 + 1 + 3
         assert (clean.exitcode, wedged.exitcode) == (0, -signal.SIGKILL)
-        time.sleep(0.5)  # past several watchdog rounds
-        assert sigquits == [], "the straggler's kill read as a crash"
     finally:
-        signal.signal(signal.SIGQUIT, previous)
         for proc in (clean, wedged):
             if proc.exitcode is None:
                 proc.kill()
             proc.join()
 
 
-def _crashes_soon():
-    time.sleep(0.5)
-    os._exit(1)
-
-
-def test_a_crash_without_sigterm_bounds_the_others_and_still_reports(monkeypatch):
-    """A scheduler that crashed (non-zero exit) while a sibling is wedged in a
-    collective: the exit bound still applies, so the launcher returns even when
-    a custom SIGQUIT handler leaves the tree alive, and the watchdog stays
-    armed, so the crash is still reported."""
-    from sglang.srt.utils.watchdog import SubprocessWatchdog
-
+def test_drain_wait_clean_gang_shutdown_straggler_returns_zero(monkeypatch):
+    """Without SIGTERM, a clean peer exit (with no crashed peer) bounds and
+    SIGKILLs wedged stragglers and still returns cleanly."""
     monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
-    sigquits = []
-    previous = signal.signal(signal.SIGQUIT, lambda *_: sigquits.append(True))
     ctx = mp.get_context("fork")
     ready = ctx.Event()
-    crashed = ctx.Process(target=_crashes_soon)
+    clean = ctx.Process(target=_exits_with, args=(0.05, 0))
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    clean.start()
+    wedged.start()
+    try:
+        assert ready.wait(30)
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [clean, wedged], [clean], None, _shutdown_name()
+        )
+        drain.wait()
+        assert (clean.exitcode, wedged.exitcode) == (0, -signal.SIGKILL)
+    finally:
+        for proc in (clean, wedged):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+
+def test_drain_wait_crash_early_return_and_loop_exit_raise(monkeypatch):
+    """A non-zero scheduler exit raises RuntimeError on both the deadline
+    early-return path (wedged sibling killed) and the normal loop-exit path."""
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
+    ctx = mp.get_context("fork")
+
+    # Early-return path after deadline straggler kill.
+    ready = ctx.Event()
+    crashed = ctx.Process(target=_exits_with, args=(0.05, 1))
     wedged = ctx.Process(target=_wedged_child, args=(ready,))
     crashed.start()
     wedged.start()
-    watchdog = SubprocessWatchdog([crashed, wedged], interval=0.1)
     try:
         assert ready.wait(30)
-        watchdog.start()
         drain = rust_shutdown.RustServerSigtermDrain(
-            [crashed, wedged], [crashed], watchdog, _name()
+            [crashed, wedged], [crashed], None, _shutdown_name()
         )
-        start = time.monotonic()
-        drain.wait()
-        assert 0.5 + 1 <= time.monotonic() - start < 0.5 + 1 + 3
+        with pytest.raises(RuntimeError, match=f"pid={crashed.pid} exitcode=1"):
+            drain.wait()
         assert (crashed.exitcode, wedged.exitcode) == (1, -signal.SIGKILL)
-        assert sigquits, "the crash was not reported"
     finally:
-        watchdog.stop()
-        signal.signal(signal.SIGQUIT, previous)
+        for proc in (crashed, wedged):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+    # Normal loop-exit path (all schedulers exited before deadline).
+    solo = ctx.Process(target=_exits_with, args=(0.05, 1))
+    solo.start()
+    try:
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [solo], [solo], None, _shutdown_name()
+        )
+        with pytest.raises(RuntimeError, match=f"pid={solo.pid} exitcode=1"):
+            drain.wait()
+    finally:
+        if solo.exitcode is None:
+            solo.kill()
+        solo.join()
+
+
+@pytest.mark.parametrize("order", ["simultaneous", "clean_first"])
+def test_drain_wait_crash_racing_clean_peer_exit_still_raises(monkeypatch, order):
+    """A peer exiting 0 must never mask another scheduler's non-zero crash."""
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 2)
+    ctx = mp.get_context("fork")
+    if order == "simultaneous":
+        clean = ctx.Process(target=_exits_with, args=(0.0, 0))
+        crashed = ctx.Process(target=_exits_with, args=(0.0, 1))
+        clean.start()
+        crashed.start()
+        clean.join(10)
+        crashed.join(10)
+    else:
+        clean = ctx.Process(target=_exits_with, args=(0.05, 0))
+        crashed = ctx.Process(target=_exits_with, args=(0.35, 1))
+        clean.start()
+        crashed.start()
+    try:
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [clean, crashed], [clean], None, _shutdown_name()
+        )
+        with pytest.raises(RuntimeError, match=f"pid={crashed.pid} exitcode=1"):
+            drain.wait()
+        assert (clean.exitcode, crashed.exitcode) == (0, 1)
+    finally:
+        for proc in (clean, crashed):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+
+@pytest.mark.parametrize("crash_code", [1, -signal.SIGKILL])
+def test_drain_wait_latches_crash_before_later_sigterm(monkeypatch, crash_code):
+    """A scheduler crash observed before SIGTERM (both +1, which would be
+    suppressed after SIGTERM, and -SIGKILL) stays latched and raises even when
+    SIGTERM arrives before wait() finishes."""
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1.5)
+    ctx = mp.get_context("fork")
+    ready = ctx.Event()
+    crashed = (
+        ctx.Process(target=_sigkills_self, args=(0.3,))
+        if crash_code == -signal.SIGKILL
+        else ctx.Process(target=_exits_with, args=(0.3, crash_code))
+    )
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    crashed.start()
+    wedged.start()
+    timer = None
+    try:
+        assert ready.wait(30)
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [crashed, wedged], [wedged], None, _shutdown_name()
+        )
+        timer = threading.Timer(0.8, drain._on_sigterm)
+        timer.start()
+        with pytest.raises(
+            RuntimeError, match=f"pid={crashed.pid} exitcode={crash_code}"
+        ):
+            drain.wait()
+        assert drain._sigterm_received
+        assert (crashed.exitcode, wedged.exitcode) == (
+            crash_code,
+            -signal.SIGKILL,
+        )
+    finally:
+        if timer is not None:
+            timer.cancel()
         for proc in (crashed, wedged):
             if proc.exitcode is None:
                 proc.kill()
             proc.join()
 
 
-def test_main_process_raises_on_an_unreaped_scheduler(
-    restore_sigterm, monkeypatch, caplog
+@pytest.mark.parametrize("crash_code", [1, -signal.SIGKILL])
+def test_drain_wait_latches_crash_after_clean_peer_before_later_sigterm(
+    monkeypatch, crash_code
 ):
-    """A killed scheduler not reaped within the bound logs an error and
-    raises, as Python's ``kill_process_tree`` does, instead of blocking the
-    main process, also when its sentinel closed early, where
-    ``join(timeout)`` would block in waitpid."""
-    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0)
-    monkeypatch.setattr(rust_shutdown, "_REAP_TIMEOUT_SECS", 1)
+    """Even if a clean peer exit already set the deadline, a sibling crashing
+    before SIGTERM (+1 or -SIGKILL) is latched and still raises if SIGTERM
+    arrives afterward."""
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1.5)
     ctx = mp.get_context("fork")
-    name = _name()
-    ready, release = ctx.Event(), ctx.Event()
-    wedged = ctx.Process(target=_closes_sentinel_then_exits, args=(ready, release, 6))
+    ready = ctx.Event()
+    clean = ctx.Process(target=_exits_with, args=(0.05, 0))
+    crashed = (
+        ctx.Process(target=_sigkills_self, args=(0.25,))
+        if crash_code == -signal.SIGKILL
+        else ctx.Process(target=_exits_with, args=(0.25, crash_code))
+    )
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    clean.start()
+    crashed.start()
     wedged.start()
-    assert ready.wait(30)
-    # Stands in for a scheduler whose exit teardown outlasts the reap bound.
-    monkeypatch.setattr(wedged, "kill", release.set)
-    drain = rust_shutdown.RustServerSigtermDrain([wedged], [], None, name)
-    drain.install()
+    timer = None
     try:
-        os.kill(os.getpid(), signal.SIGTERM)
-        _notify(name)
-        start = time.monotonic()
-        with pytest.raises(RuntimeError, match=f"pids=\\[{wedged.pid}\\]"):
+        assert ready.wait(30)
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [clean, crashed, wedged], [wedged], None, _shutdown_name()
+        )
+        timer = threading.Timer(0.7, drain._on_sigterm)
+        timer.start()
+        with pytest.raises(
+            RuntimeError, match=f"pid={crashed.pid} exitcode={crash_code}"
+        ):
             drain.wait()
-        assert time.monotonic() - start < 1 + 3
-        assert any(r.levelname == "ERROR" for r in caplog.records)
+        assert drain._sigterm_received
     finally:
-        if wedged.exitcode is None:
-            os.kill(wedged.pid, signal.SIGKILL)
-        wedged.join()
+        if timer is not None:
+            timer.cancel()
+        for proc in (clean, crashed, wedged):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+
+def test_drain_wait_post_sigterm_fatal_signal_raises_while_drain_and_deadline_kill_pass(
+    monkeypatch,
+):
+    """After SIGTERM, a fatal signal such as SIGKILL on a scheduler (not sent by
+    our own deadline) raises RuntimeError, while drain exits (+1/-SIGTERM) and
+    our own deadline SIGKILL on a wedged straggler return cleanly."""
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 1)
+    ctx = mp.get_context("fork")
+
+    # Case 1: post-SIGTERM external SIGKILL raises even with a wedged sibling.
+    ready = ctx.Event()
+    killed = ctx.Process(target=_sigkills_self, args=(0.05,))
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    killed.start()
+    wedged.start()
+    try:
+        assert ready.wait(30)
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [killed, wedged], [wedged], None, _shutdown_name()
+        )
+        drain._on_sigterm()
+        with pytest.raises(
+            RuntimeError, match=f"pid={killed.pid} exitcode={-signal.SIGKILL}"
+        ):
+            drain.wait()
+    finally:
+        for proc in (killed, wedged):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+    # Case 2: post-SIGTERM drain exit (+1) plus own deadline SIGKILL on a wedged
+    # straggler returns cleanly without raising.
+    ready2 = ctx.Event()
+    exited_one = ctx.Process(target=_exits_with, args=(0.05, 1))
+    straggler = ctx.Process(target=_wedged_child, args=(ready2,))
+    exited_one.start()
+    straggler.start()
+    try:
+        assert ready2.wait(30)
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [exited_one, straggler], [straggler], None, _shutdown_name()
+        )
+        drain._on_sigterm()
+        drain.wait()
+        assert (exited_one.exitcode, straggler.exitcode) == (1, -signal.SIGKILL)
+    finally:
+        for proc in (exited_one, straggler):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+
+def test_drain_wait_latches_positive_exit_when_sigterm_fires_during_crash_log(
+    monkeypatch,
+):
+    """A positive (+1) pre-SIGTERM exit (which would be suppressed after SIGTERM)
+    stays latched even when SIGTERM arrives while logging 'Scheduler crashed'."""
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0.5)
+    ctx = mp.get_context("fork")
+    ready = ctx.Event()
+    crashed = ctx.Process(target=_exits_with, args=(0.05, 1))
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    crashed.start()
+    wedged.start()
+    orig_warn = rust_shutdown.logger.warning
+    try:
+        assert ready.wait(30)
+        drain = rust_shutdown.RustServerSigtermDrain(
+            [crashed, wedged], [wedged], None, _shutdown_name()
+        )
+
+        def _sigterm_on_crash_log(msg, *args, **kwargs):
+            if "Scheduler crashed" in str(msg):
+                drain._on_sigterm()
+            orig_warn(msg, *args, **kwargs)
+
+        monkeypatch.setattr(rust_shutdown.logger, "warning", _sigterm_on_crash_log)
+        with pytest.raises(RuntimeError, match=f"pid={crashed.pid} exitcode=1"):
+            drain.wait()
+        assert drain._sigterm_received
+        assert (crashed.exitcode, wedged.exitcode) == (1, -signal.SIGKILL)
+    finally:
+        for proc in (crashed, wedged):
+            if proc.exitcode is None:
+                proc.kill()
+            proc.join()
+
+
+def _sigkills_self(delay):
+    if delay > 0:
+        time.sleep(delay)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def test_wait_for_scheduler_procs_sigkilled_child_with_wedged_sibling():
+    """A SIGKILLed child (no SIGQUIT) raises within a bounded time even when an
+    earlier sibling in the list is wedged forever, letting caller cleanup reap
+    the wedged sibling."""
+    ctx = mp.get_context("fork")
+    ready = ctx.Event()
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    crashed = ctx.Process(target=_sigkills_self, args=(0.05,))
+    wedged.start()
+    crashed.start()
+    flag = engine._SigtermFlag()
+    try:
+        assert ready.wait(30)
+        start = time.monotonic()
+        with pytest.raises(
+            RuntimeError, match=f"pid={crashed.pid} exitcode={-signal.SIGKILL}"
+        ):
+            engine._wait_for_scheduler_procs([wedged, crashed], sigterm_received=flag)
+        assert time.monotonic() - start < 3.0
+        assert wedged.is_alive()
+    finally:
+        for proc in (wedged, crashed):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+    assert not wedged.is_alive()
+    assert wedged.exitcode == -signal.SIGKILL
+
+
+def test_wait_for_scheduler_procs_latches_crash_before_later_sigterm():
+    """Once a non-zero exit is observed before SIGTERM, a subsequent SIGTERM
+    must not erase the latched failure."""
+    ctx = mp.get_context("fork")
+    crashed = ctx.Process(target=_exits_with, args=(0.05, 1))
+    crashed.start()
+    flag = engine._SigtermFlag()
+
+    class _SigtermOnStopWatchdog:
+        def start(self):
+            pass
+
+        def stop(self):
+            flag.set()
+
+    try:
+        with pytest.raises(RuntimeError, match=f"pid={crashed.pid} exitcode=1"):
+            engine._wait_for_scheduler_procs(
+                [crashed], sigterm_received=flag, watchdog=_SigtermOnStopWatchdog()
+            )
+        assert flag.received
+    finally:
+        if crashed.is_alive():
+            crashed.kill()
+        crashed.join(timeout=5)
+
+
+def _sigterms_self(delay):
+    if delay > 0:
+        time.sleep(delay)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def test_wait_for_scheduler_procs_sigterm_before_drain_exits_returns():
+    """When SIGTERM is already recorded, drain-looking exits (0, positive codes,
+    and -SIGTERM) join all children and return cleanly."""
+    ctx = mp.get_context("fork")
+    exited_one = ctx.Process(target=_exits_with, args=(0.05, 1))
+    termed = ctx.Process(target=_sigterms_self, args=(0.05,))
+    flag = engine._SigtermFlag()
+    flag.set()
+    exited_one.start()
+    termed.start()
+    try:
+        engine._wait_for_scheduler_procs([exited_one, termed], sigterm_received=flag)
+        assert (exited_one.exitcode, termed.exitcode) == (1, -signal.SIGTERM)
+    finally:
+        for proc in (exited_one, termed):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+
+
+def test_wait_for_scheduler_procs_sigterm_followed_by_sigkill_raises():
+    """After SIGTERM, a fatal signal such as SIGKILL still raises promptly
+    instead of waiting forever on a wedged sibling."""
+    ctx = mp.get_context("fork")
+    ready = ctx.Event()
+    wedged = ctx.Process(target=_wedged_child, args=(ready,))
+    killed = ctx.Process(target=_sigkills_self, args=(0.05,))
+    flag = engine._SigtermFlag()
+    flag.set()
+    wedged.start()
+    killed.start()
+    try:
+        assert ready.wait(30)
+        start = time.monotonic()
+        with pytest.raises(
+            RuntimeError, match=f"pid={killed.pid} exitcode={-signal.SIGKILL}"
+        ):
+            engine._wait_for_scheduler_procs([wedged, killed], sigterm_received=flag)
+        assert time.monotonic() - start < 3.0
+        assert wedged.is_alive()
+    finally:
+        for proc in (wedged, killed):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "exitcodes,should_raise",
+    [
+        ([0, 0], False),
+        ([0, 1], True),
+    ],
+)
+def test_wait_for_scheduler_procs_clean_and_mixed_peer_exits(exitcodes, should_raise):
+    """All-zero exits return cleanly; a clean peer exit never masks a crash."""
+    ctx = mp.get_context("fork")
+    procs = [ctx.Process(target=_exits_with, args=(0.05, code)) for code in exitcodes]
+    for proc in procs:
+        proc.start()
+    flag = engine._SigtermFlag()
+    try:
+        if should_raise:
+            with pytest.raises(RuntimeError, match="Scheduler process exited non-zero"):
+                engine._wait_for_scheduler_procs(procs, sigterm_received=flag)
+        else:
+            engine._wait_for_scheduler_procs(procs, sigterm_received=flag)
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+
+
+def _closes_sentinel_and_stays_alive(ready, release):
+    os.closerange(3, 1 << 16)
+    ready.set()
+    release.wait(60)
+    os._exit(0)
+
+
+def test_wait_for_scheduler_procs_unreapable_ready_sentinel_does_not_block_peer_crash():
+    """A child whose sentinel closed before it is reapable must never block
+    waitpid(pid, 0) or delay reporting a peer crash."""
+    ctx = mp.get_context("fork")
+    ready, release = ctx.Event(), ctx.Event()
+    unreapable = ctx.Process(
+        target=_closes_sentinel_and_stays_alive, args=(ready, release)
+    )
+    crashed = ctx.Process(target=_sigkills_self, args=(0.15,))
+    unreapable.start()
+    crashed.start()
+    flag = engine._SigtermFlag()
+    try:
+        assert ready.wait(30)
+        start = time.monotonic()
+        with pytest.raises(
+            RuntimeError, match=f"pid={crashed.pid} exitcode={-signal.SIGKILL}"
+        ):
+            engine._wait_for_scheduler_procs(
+                [unreapable, crashed], sigterm_received=flag
+            )
+        assert time.monotonic() - start < 3.0
+        assert unreapable.is_alive()
+    finally:
+        release.set()
+        for proc in (unreapable, crashed):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+
+
+def test_wait_for_scheduler_procs_sigterm_during_scan_suppresses_later_nonzero_exit(
+    monkeypatch,
+):
+    """SIGTERM arriving while logging an earlier clean exit in the same scan
+    is sampled fresh before observing a later child's non-zero exit."""
+    ctx = mp.get_context("fork")
+    clean = ctx.Process(target=_exits_with, args=(0.0, 0))
+    later_nonzero = ctx.Process(target=_exits_with, args=(0.0, 1))
+    clean.start()
+    later_nonzero.start()
+    flag = engine._SigtermFlag()
+    orig_info = engine.logger.info
+
+    def _info_triggers_sigterm(msg, *args, **kwargs):
+        flag.set()
+        orig_info(msg, *args, **kwargs)
+
+    monkeypatch.setattr(engine.logger, "info", _info_triggers_sigterm)
+    try:
+        # Ensure both children have exited before the single scan starts.
+        assert multiprocessing.connection.wait([clean.sentinel], timeout=10)
+        assert multiprocessing.connection.wait([later_nonzero.sentinel], timeout=10)
+        while clean.is_alive() or later_nonzero.is_alive():
+            time.sleep(0.01)
+        engine._wait_for_scheduler_procs([clean, later_nonzero], sigterm_received=flag)
+        assert flag.received
+    finally:
+        for proc in (clean, later_nonzero):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+
+
+def test_subprocess_watchdog_ignore_exits_narrows_post_sigterm_suppression(monkeypatch):
+    """SubprocessWatchdog suppresses SIGQUIT on drain-looking exits (-SIGTERM,
+    positive codes) after SIGTERM without exiting its monitor loop, handles
+    exitcode=None safely, and still sends SIGQUIT immediately on fatal signals
+    such as SIGKILL even after SIGTERM."""
+    from sglang.srt.utils import watchdog as watchdog_mod
+
+    class _FakeProc:
+        def __init__(self, pid, exitcode, alive=False):
+            self.pid = pid
+            self.exitcode = exitcode
+            self._alive = alive
+
+        def is_alive(self):
+            return self._alive
+
+    sent = []
+    monkeypatch.setattr(
+        watchdog_mod.os, "kill", lambda pid, sig: sent.append((pid, sig))
+    )
+
+    def _pred(flag):
+        return lambda code: flag.received and watchdog_mod.is_expected_drain_exit(code)
+
+    # Case 1: flag flips to True during error logging for -SIGTERM -> no SIGQUIT,
+    # and _check_processes returns False so the monitor loop stays alive.
+    flag = engine._SigtermFlag()
+    orig_error = watchdog_mod.logger.error
+
+    def _flip_during_log(msg, *args, **kwargs):
+        flag.set()
+        orig_error(msg, *args, **kwargs)
+
+    monkeypatch.setattr(watchdog_mod.logger, "error", _flip_during_log)
+    wd_suppressed = watchdog_mod.SubprocessWatchdog(
+        [_FakeProc(12345, -signal.SIGTERM), _FakeProc(12346, None)],
+        ["scheduler_0", "scheduler_1"],
+        ignore_exits=_pred(flag),
+    )
+    assert wd_suppressed._check_processes() is False
+    assert flag.received
+    assert sent == []
+
+    # Case 2: after SIGTERM, a suppressed drain exit followed by a sibling dying
+    # with -SIGKILL must still trigger SIGQUIT.
+    monkeypatch.setattr(watchdog_mod.logger, "error", orig_error)
+    wd_post_term_crash = watchdog_mod.SubprocessWatchdog(
+        [_FakeProc(12345, -signal.SIGTERM), _FakeProc(12346, -signal.SIGKILL)],
+        ["scheduler_0", "scheduler_1"],
+        ignore_exits=_pred(flag),
+    )
+    assert wd_post_term_crash._check_processes() is True
+    assert sent == [(os.getpid(), signal.SIGQUIT)]
+
+    # Case 3: flag remains False -> sends SIGQUIT on -SIGTERM as before.
+    sent.clear()
+    unset = engine._SigtermFlag()
+    wd_crash = watchdog_mod.SubprocessWatchdog(
+        [_FakeProc(12345, -signal.SIGTERM)],
+        ["scheduler_0"],
+        ignore_exits=_pred(unset),
+    )
+    assert wd_crash._check_processes() is True
+    assert sent == [(os.getpid(), signal.SIGQUIT)]
+
+
+def test_follower_sigterm_handler_wiring_suppresses_nonzero_exit(
+    restore_sigterm, monkeypatch
+):
+    """End-to-end check of the real follower SIGTERM wiring: delivering SIGTERM
+    through _install_follower_sigterm_handler -> _block_until_follower_schedulers_exit
+    -> _make_block_until_scheduler_exits suppresses raising on a non-zero child
+    exit."""
+
+    @contextlib.contextmanager
+    def _noop_sidecar(_node_hosts_listener):
+        yield
+
+    monkeypatch.setattr(engine, "rust_server_sidecar", _noop_sidecar)
+    ctx = mp.get_context("fork")
+
+    calls = []
+    flag = engine._install_follower_sigterm_handler(
+        lambda signum, _frame: calls.append(signum)
+    )
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert calls == [signal.SIGTERM]
+    assert flag.received
+
+    crashed = ctx.Process(target=_exits_with, args=(0.05, 1))
+    crashed.start()
+    try:
+        result = engine.SchedulerInitResult(
+            scheduler_infos=[],
+            block_until_scheduler_exits=engine._make_block_until_scheduler_exits(
+                [crashed], prelaunch_dp_schedulers=False
+            ),
+            scheduler_procs=[crashed],
+            rust_listener_procs=[],
+        )
+        engine._block_until_follower_schedulers_exit(
+            result,
+            [crashed],
+            _shutdown_name(),
+            False,
+            sigterm_received=flag,
+        )
+        assert crashed.exitcode == 1
+    finally:
+        if crashed.is_alive():
+            crashed.kill()
+        crashed.join(timeout=5)
 
 
 if __name__ == "__main__":
