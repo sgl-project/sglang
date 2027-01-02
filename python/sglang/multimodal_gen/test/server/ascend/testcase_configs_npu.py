@@ -360,12 +360,18 @@ STARTUP_OVERHEAD_SECONDS = 120.0
 DEFAULT_STANDALONE_EST_TIME_SECONDS = 300.0
 
 STANDALONE_FILES = {
+    "1-npu": [
+        "ascend/test_anima_dit_npu.py",
+    ],
     "2-npu": [
         "ascend/test_glm_image_distributed.py",
     ],
 }
 
 STANDALONE_FILE_EST_TIMES = {
+    "1-npu": {
+        "ascend/test_anima_dit_npu.py": 120.0,
+    },
     "2-npu": {
         "ascend/test_glm_image_distributed.py": 900.0,
     },
