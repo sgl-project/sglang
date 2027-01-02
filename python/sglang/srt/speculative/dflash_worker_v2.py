@@ -43,6 +43,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -105,6 +106,12 @@ from sglang.srt.speculative.dflash_draft_ring import (
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_lm_head_quant import (
+    DFlashDraftLmHeadCache,
+    prepare_dflash_draft_lm_head,
+    project_dflash_draft_lm_head,
+    refresh_dflash_draft_lm_head,
+)
 from sglang.srt.speculative.dflash_sparse_verify import (
     DFlashSparseVerify,
     SparseSupport,
@@ -227,6 +234,43 @@ def _unit_scale_on_hip(scale):
     return 1.0 if scale is None and is_hip() else scale
 
 
+def _prepare_draft_lm_head(
+    lm_head: torch.nn.Module,
+    dtype: Optional[str],
+    *,
+    num_org: Optional[int] = None,
+    memory_saver_adapter=None,
+) -> Optional[DFlashDraftLmHeadCache]:
+    if dtype is None:
+        return None
+    if isinstance(lm_head, VocabParallelEmbedding):
+        resolved_num_org = (
+            int(lm_head.org_vocab_size)
+            if lm_head.tp_size == 1
+            else int(lm_head.shard_indices.num_org_elements)
+        )
+        is_quantized = bool(
+            should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+        )
+    else:
+        weight = None
+        for name, param in lm_head.named_parameters(recurse=False):
+            if name == "weight":
+                weight = param
+                break
+        resolved_num_org = int(weight.shape[0]) if weight is not None else 0
+        is_quantized = False
+    if num_org is not None:
+        resolved_num_org = num_org
+    return prepare_dflash_draft_lm_head(
+        lm_head,
+        dtype,
+        num_org=resolved_num_org,
+        is_quantized=is_quantized,
+        memory_saver_adapter=memory_saver_adapter,
+    )
+
+
 class _DflashDraftSampler:
     """Capture-safe greedy argmax over a dense LM head, run inside the draft
     cuda graph so draft sampling is captured and counted in fwd_occupancy.
@@ -240,9 +284,18 @@ class _DflashDraftSampler:
     """
 
     def __init__(
-        self, *, weight, block_size, num_org, org_vocab_start, max_bs, tp_group=None
+        self,
+        *,
+        weight,
+        block_size,
+        num_org,
+        org_vocab_start,
+        max_bs,
+        tp_group=None,
+        quant_lm_head: Optional[DFlashDraftLmHeadCache] = None,
     ):
         self.weight = weight
+        self.quant_lm_head = quant_lm_head
         self.block_size = int(block_size)
         self.num_org = int(num_org)
         self.org_vocab_start = int(org_vocab_start)
@@ -284,7 +337,11 @@ class _DflashDraftSampler:
         if hs.dtype != self.weight.dtype:
             hs = hs.to(self.weight.dtype)
         n = hs.shape[0]
-        logits = torch.matmul(hs, self.weight[: self.num_org].T)
+        logits = project_dflash_draft_lm_head(
+            hs, self.quant_lm_head, num_org=self.num_org
+        )
+        if logits is None:
+            logits = torch.matmul(hs, self.weight[: self.num_org].T)
         if self.tp_size == 1:
             tokens = torch.argmax(logits, dim=-1).to(torch.long)
             if self.org_vocab_start:
@@ -867,6 +924,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         )
         self._lilicorr_anchor: Optional[torch.Tensor] = None
+        self._draft_lm_head_dtype: Optional[str] = (
+            get_spec().speculative_dflash_lm_head_dtype
+        )
+        self._lilicorr_lm_head_cache: Optional[DFlashDraftLmHeadCache] = None
+        self._draft_lm_head_caches: List[
+            Tuple[torch.nn.Module, DFlashDraftLmHeadCache]
+        ] = []
         draft_config = parse_dflash_draft_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config
         )
@@ -1469,6 +1533,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                     and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
                 ):
                     self._install_draft_l2_prefetch()
+            if self._draft_sampler is None and self._draft_lm_head_dtype is not None:
+                lm_head = self._sampling_lm_head
+                if self.selector is not None:
+                    if (
+                        self._selector_reads_draft_lm_head_cache()
+                        and self.draft_model.lm_head is None
+                    ):
+                        self.draft_model.lm_head = lm_head
+                        self.draft_model.draft_lm_head_cache = (
+                            self._build_draft_lm_head_cache(lm_head)
+                        )
+                elif self.lilicorr is not None and self._lilicorr_lm_head_cache is None:
+                    self._lilicorr_lm_head_cache = self._build_draft_lm_head_cache(
+                        lm_head
+                    )
             self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
@@ -1739,6 +1818,42 @@ class DFlashWorkerV2(BaseSpecWorker):
             return sampler.runtime_sampler
         return sampler
 
+    def _selector_reads_draft_lm_head_cache(self) -> bool:
+        """Whether the selector draft projects through a quantized lm_head copy. When
+        --speculative-dflash-lm-head-dtype is set but it does not, warn and build none."""
+        from sglang.srt.models.dflash import DFlash2DraftModel
+
+        if self._fused_select is not None:
+            reason = "DFlash2 fused selection is enabled"
+        elif not isinstance(self.draft_model, DFlash2DraftModel):
+            # Only DFlash2 drafts read the cache in compute_candidates (not DSpine).
+            reason = f"{type(self.draft_model).__name__} does not read it"
+        elif self.draft_model.hot_head_weight is not None:
+            reason = "--speculative-token-map projects through its hot-vocab rows"
+        else:
+            return True
+        if self._draft_lm_head_dtype is not None and self._target_tp_rank == 0:
+            logger.warning(
+                "Ignoring --speculative-dflash-lm-head-dtype=%s because %s.",
+                self._draft_lm_head_dtype,
+                reason,
+            )
+        return False
+
+    def _build_draft_lm_head_cache(
+        self, lm_head: torch.nn.Module, *, num_org: Optional[int] = None
+    ) -> Optional[DFlashDraftLmHeadCache]:
+        cache = _prepare_draft_lm_head(
+            lm_head,
+            self._draft_lm_head_dtype,
+            num_org=num_org,
+            memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+        )
+        if cache is not None:
+            # Re-quantized from this head by refresh_weight_copies.
+            self._draft_lm_head_caches.append((lm_head, cache))
+        return cache
+
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
             if self._target_tp_rank == 0:
@@ -1790,7 +1905,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._megakernel_dflash_runtime is not None:
                 sampler = self._megakernel_dflash_runtime.draft_sampler(lm_head)
                 if sampler is not None:
+                    if (
+                        self._draft_lm_head_dtype is not None
+                        and self._target_tp_rank == 0
+                    ):
+                        logger.warning(
+                            "Ignoring --speculative-dflash-lm-head-dtype=%s because "
+                            "the bound DFLASH runtime provides its own draft sampler.",
+                            self._draft_lm_head_dtype,
+                        )
                     return _BoundRuntimeDraftSampler(sampler)
+            if self._selector_reads_draft_lm_head_cache():
+                self.draft_model.draft_lm_head_cache = self._build_draft_lm_head_cache(
+                    lm_head
+                )
             if self._target_tp_rank == 0:
                 logger.info(
                     "DFLASH selector decode folded into the draft cuda graph "
@@ -1810,6 +1938,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.lilicorr is not None:
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
+            self._lilicorr_lm_head_cache = self._build_draft_lm_head_cache(lm_head)
             return build_lilicorr_draft_sampler(
                 sampling_enabled=self._lilicorr_sampling_enabled,
                 sampling_params_table=sampling_params_table,
@@ -1818,6 +1947,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 embed_tokens=target_input_embeddings(target_model),
                 lm_head=lm_head,
                 block_size=self.block_size,
+                quant_cache=self._lilicorr_lm_head_cache,
             )
         if self.corrector is not None:
             if self._target_tp_rank == 0:
@@ -1891,6 +2021,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH draft greedy head folded into the draft cuda graph (tp=%d).",
                 tp_group.world_size,
             )
+        quant_lm_head = self._build_draft_lm_head_cache(lm_head, num_org=num_org)
         return _DflashDraftSampler(
             weight=lm_head.weight,
             block_size=self.block_size,
@@ -1898,6 +2029,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             org_vocab_start=org_vocab_start,
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
+            quant_lm_head=quant_lm_head,
         )
 
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
@@ -2439,9 +2571,11 @@ class DFlashWorkerV2(BaseSpecWorker):
     @in_draft_model_scope
     def refresh_weight_copies(self) -> None:
         """Re-copy derived weights after an online weight update (the hot-vocab
-        lm_head rows of --speculative-token-map)."""
+        lm_head rows of --speculative-token-map, the quantized draft lm_head)."""
         if hasattr(self.draft_model, "refresh_hot_vocab"):
             self.draft_model.refresh_hot_vocab()
+        for lm_head, cache in self._draft_lm_head_caches:
+            refresh_dflash_draft_lm_head(cache, lm_head)
 
     @in_draft_model_scope
     def _bind_hot_vocab(self) -> None:
@@ -4500,6 +4634,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         anchor=self._lilicorr_anchor,
                         sampling_info=batch.sampling_info,
                         sampling_enabled=self._lilicorr_sampling_enabled,
+                        quant_cache=self._lilicorr_lm_head_cache,
                     )
                 )
             if lilicorr_q_rows is not None and not batch.sampling_info.facts.all_greedy:

@@ -77,7 +77,11 @@ def quantize_nvfp4(
     rows, cols = weight.shape
     if cols % _BLOCK:
         raise ValueError(f"NVFP4 needs K % {_BLOCK} == 0, got K={cols}.")
-    amax = weight.abs().amax().float()
+    # Chunked, so the scratch is a chunk rather than a full-size abs copy of the head.
+    amax = weight[:chunk_rows].abs().amax()
+    for start in range(chunk_rows, rows, chunk_rows):
+        amax = torch.maximum(amax, weight[start : start + chunk_rows].abs().amax())
+    amax = amax.float()
     global_scale = torch.where(
         amax > 0, amax / (_E4M3_MAX * _FP4_MAX), torch.ones_like(amax)
     )
@@ -122,7 +126,7 @@ class Nvfp4DraftLmHeadMethod(QuantizeMethodBase):
         )
 
 
-def _marlin_nvfp4(weight: torch.Tensor) -> nn.Module:
+def marlin_nvfp4(weight: torch.Tensor) -> nn.Module:
     """Quantize `weight` and repack it into the NVFP4 Marlin layout."""
     packed, block_scales, global_scale = quantize_nvfp4(weight)
     layer = nn.Module()
@@ -152,7 +156,7 @@ def make_nvfp4_draft_lm_head(
     # The target's quant config (e.g. FP8) does not describe this NVFP4 copy.
     head.quant_config = None
     with derived_weights_region(memory_saver_adapter):
-        marlin = _marlin_nvfp4(weight)
+        marlin = marlin_nvfp4(weight)
     for name in _MARLIN_PARAMS:
         setattr(head, name, getattr(marlin, name))
     head.workspace = marlin.workspace
@@ -179,7 +183,7 @@ def refresh_nvfp4_draft_lm_head(head: nn.Module, weight: torch.Tensor) -> None:
             f"Draft lm_head refresh got shape {tuple(weight.shape)}, expected "
             f"{(head.output_size_per_partition, head.input_size_per_partition)}."
         )
-    marlin = _marlin_nvfp4(weight)
+    marlin = marlin_nvfp4(weight)
     for name in _MARLIN_PARAMS:
         getattr(head, name).data.copy_(getattr(marlin, name).data)
 
