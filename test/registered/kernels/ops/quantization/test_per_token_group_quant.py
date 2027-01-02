@@ -564,32 +564,28 @@ def test_fp32_silu_post_quant(group_size, hidden, swiglu_limit):
             assert mismatch.item() < 1e-4
 
 
-@pytest.mark.parametrize("counts_kind", ["all_zero", "one_hot", "uneven", "full"])
-@pytest.mark.parametrize("transposed", [False, True])
-def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind):
-    """The masked kernel's grid is capped at the resident CTAs, so one CTA may walk
-    several real rows of masked_m. Every real row must match the contig kernel
-    byte for byte, and no padded row may be written."""
+def _assert_masked_post_quant_matches_contig(
+    *,
+    experts: int,
+    capacity: int,
+    hidden: int,
+    counts: list[int],
+    topk: int,
+    transposed: bool,
+    seed: int,
+    group_size: int = 128,
+):
     from sglang.kernels.ops.activation.silu_and_mul_clamp import (
         silu_and_mul_contig_post_quant,
     )
     from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
 
-    group_size, hidden, experts, topk = 128, 2048, 8, 8
     scale_ue8m0 = transposed
-    # 4x the resident CTAs at hidden 2048 (256 threads, at most 8 CTAs per SM).
-    capacity = 4 * torch.cuda.get_device_properties(0).multi_processor_count
-    counts = {
-        "all_zero": [0] * experts,
-        "one_hot": [0, 0, 0, 0, 0, capacity, 0, 0],
-        "uneven": [0, capacity, 1, 0, 0, capacity - 1, 37, 2],
-        "full": [capacity] * experts,
-    }[counts_kind]
     masked_m = torch.tensor(counts, device="cuda", dtype=torch.int32)
     groups = hidden // group_size
     rows = experts * capacity
 
-    torch.manual_seed(7)
+    torch.manual_seed(seed)
     x = torch.randn(experts, capacity, 2 * hidden, device="cuda").bfloat16() * 5
 
     sentinel = 0x5A5A5A5A
@@ -642,6 +638,91 @@ def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind)
         else:
             assert torch.equal(scale[expert, :count], scale_ref[expert, :count])
             assert (scale[expert, count:] == sentinel).all()
+
+
+@pytest.mark.parametrize("counts_kind", ["all_zero", "one_hot", "uneven", "full"])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind):
+    """The masked kernel's grid is capped at the resident CTAs, so one CTA may walk
+    several real rows of masked_m. Every real row must match the contig kernel
+    byte for byte, and no padded row may be written."""
+    experts, topk = 8, 8
+    # 4x the resident CTAs at hidden 2048 (256 threads, at most 8 CTAs per SM).
+    capacity = 4 * torch.cuda.get_device_properties(0).multi_processor_count
+    counts = {
+        "all_zero": [0] * experts,
+        "one_hot": [0, 0, 0, 0, 0, capacity, 0, 0],
+        "uneven": [0, capacity, 1, 0, 0, capacity - 1, 37, 2],
+        "full": [capacity] * experts,
+    }[counts_kind]
+    _assert_masked_post_quant_matches_contig(
+        experts=experts,
+        capacity=capacity,
+        hidden=2048,
+        counts=counts,
+        topk=topk,
+        transposed=transposed,
+        seed=7,
+    )
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_masked_post_quant_capped_slab_exceeds_capacity_times_topk(transposed):
+    """When slab capacity T is capped below the total batch token count (e.g.
+    SGLANG_OPT_DG_MASKED_M_CAP=1), sum(masked_m) can exceed T * topk whenever
+    num_experts > topk. Every active row up to E * T must still be written."""
+    experts, topk, capacity = 16, 2, 64
+    # Total active rows (537) exceeds capacity * topk (128).
+    counts = [64, 63, 0, 50, 64, 1, 37, 42, 64, 15, 0, 33, 29, 64, 7, 4]
+    assert sum(counts) > capacity * topk
+    _assert_masked_post_quant_matches_contig(
+        experts=experts,
+        capacity=capacity,
+        hidden=1024,
+        counts=counts,
+        topk=topk,
+        transposed=transposed,
+        seed=19,
+    )
+
+
+@pytest.mark.parametrize("empty_dim", ["tokens", "experts"])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_masked_post_quant_empty_slab_is_noop(transposed, empty_dim):
+    """Empty masked slabs (T=0 or E=0) must return cleanly instead of launching
+    a zero-block CUDA grid."""
+    from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
+
+    group_size, hidden = 128, 1024
+    groups = hidden // group_size
+    experts = 0 if empty_dim == "experts" else 4
+    capacity = 0 if empty_dim == "tokens" else 8
+
+    x = torch.empty(experts, capacity, 2 * hidden, device="cuda", dtype=torch.bfloat16)
+    q = torch.empty(experts, capacity, hidden, device="cuda", dtype=fp8_dtype)
+    if transposed:
+        scale = torch.empty(
+            experts, groups // 4, capacity, device="cuda", dtype=torch.int32
+        )
+    else:
+        scale = torch.empty(
+            experts, capacity, groups, device="cuda", dtype=torch.float32
+        )
+    masked_m = torch.zeros(experts, device="cuda", dtype=torch.int32)
+
+    silu_and_mul_masked_post_quant(
+        x,
+        q,
+        scale,
+        group_size,
+        masked_m,
+        scale_ue8m0=transposed,
+        topk=2,
+        transposed=transposed,
+    )
+    torch.cuda.synchronize()
+    assert q.numel() == 0
+    assert scale.numel() == 0
 
 
 @pytest.mark.parametrize("hidden", [1536, 4096])

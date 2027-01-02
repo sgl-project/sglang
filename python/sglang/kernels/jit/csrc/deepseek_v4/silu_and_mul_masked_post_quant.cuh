@@ -32,7 +32,7 @@ struct SiluMulQuantVarlenParams {
   int64_t hidden_dim;
   uint32_t num_tokens;
   uint32_t num_experts;
-  uint32_t max_rows;  // num_tokens * topk; rows past it are left unwritten
+  uint32_t max_rows;  // num_experts * num_tokens; physical row capacity of the [E, T] slab
 };
 
 constexpr uint32_t kMaxExperts = 256;
@@ -192,7 +192,7 @@ silu_mul_quant_varlen_row(const SiluMulQuantVarlenParams& params, const uint32_t
   }
 }
 
-// Persistent: the host sizes the grid to the resident CTAs, not to num_tokens * topk,
+// Persistent: the host sizes the grid to the resident CTAs, not to num_experts * num_tokens,
 // because masked_m lives on the device and most of the padded capacity is empty.
 template <uint32_t kGroupSize, bool kScaleUE8M0, bool kTransposed, bool kSwizzle, bool kUsePDL, bool kApplySwigluLimit>
 __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
@@ -279,7 +279,7 @@ struct SiluAndMulMaskedPostQuantKernel {
       const tvm::ffi::TensorView output,
       const tvm::ffi::TensorView output_scale,
       const tvm::ffi::TensorView masked_m,
-      const uint32_t topk,
+      [[maybe_unused]] const uint32_t topk,
       const bool transposed,
       const double swiglu_limit) {
     using namespace host;
@@ -325,9 +325,19 @@ struct SiluAndMulMaskedPostQuantKernel {
     const auto hidden_dim = N.unwrap();
 
     RuntimeCheck(D.unwrap() == 2 * hidden_dim, "invalid dimension");
+    RuntimeCheck(hidden_dim > 0, "hidden_dim must be positive");
     RuntimeCheck(hidden_dim % kGroupSize == 0);
     RuntimeCheck(num_experts <= kMaxExperts, "num_experts exceeds maximum (256)");
     RuntimeCheck(num_groups * kGroupSize == hidden_dim, "invalid num_groups");
+    const auto max_rows_u64 = static_cast<uint64_t>(E.unwrap()) * static_cast<uint64_t>(T.unwrap());
+    RuntimeCheck(max_rows_u64 <= UINT32_MAX, "num_experts * num_tokens exceeds uint32_t");
+    const auto max_rows = static_cast<uint32_t>(max_rows_u64);
+
+    const auto num_threads = static_cast<uint32_t>(hidden_dim / 8);
+    RuntimeCheck(num_threads % device::kWarpThreads == 0);
+    RuntimeCheck(num_threads <= kMaxThreads, "hidden_dim / 8 exceeds 1024 threads");
+    RuntimeCheck(num_threads >= num_experts);
+    if (max_rows == 0) return;
 
     const auto params = SiluMulQuantVarlenParams{
         .input = static_cast<const bf16_t*>(input.data_ptr()),
@@ -338,13 +348,9 @@ struct SiluAndMulMaskedPostQuantKernel {
         .hidden_dim = hidden_dim,
         .num_tokens = num_tokens,
         .num_experts = num_experts,
-        .max_rows = num_tokens * topk,
+        .max_rows = max_rows,
     };
 
-    const auto num_threads = static_cast<uint32_t>(hidden_dim / 8);
-    RuntimeCheck(num_threads % device::kWarpThreads == 0);
-    RuntimeCheck(num_threads <= kMaxThreads, "hidden_dim / 8 exceeds 1024 threads");
-    RuntimeCheck(num_threads >= num_experts);
     const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
     const auto num_blocks = transposed ? num_sm * blocks_per_sm<kernel_transposed>(num_threads)
                                        : num_sm * blocks_per_sm<kernel_normal>(num_threads);
