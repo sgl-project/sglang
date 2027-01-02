@@ -72,6 +72,9 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.communication import (
+    muse_spark_registered_all_reduce as registered_all_reduce,
+)
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -705,6 +708,8 @@ class MuseSpark1xAttention(nn.Module):
             prefix=add_prefix("o_proj", prefix),
             parallel_group="attn_tp",
         )
+        # the TP group's registered all-reduce buffers (post_load_weights), None off the registered path
+        self.registered_ar = None
         self.rotary_emb = (
             get_rope(
                 self.head_dim,
@@ -898,6 +903,17 @@ class MuseSpark1xAttention(nn.Module):
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
             return output
+        if (
+            reduce
+            and self.registered_ar is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            reduced = self.registered_ar.linear(self.o_proj, output)
+            if reduced is not None:
+                return reduced
         output, _ = self.o_proj(output, skip_all_reduce=not reduce)
         return output
 
@@ -2664,6 +2680,14 @@ class MuseSparkTextForCausalLM(nn.Module):
         ]
         for moe in moe_layers:
             router_pooler.prepare_joint_router_pooler(moe)
+        registered_all_reduce.attach(
+            owner="muse_attention",
+            targets=[
+                (layer.self_attn, layer.self_attn.o_proj) for layer in self.model.layers
+            ],
+            hidden=self.config.hidden_size,
+            device=next(self.parameters()).device,
+        )
         # Before the A4W4 copies replace the stored expert layout, which the TP expert slices are cut from.
         tlx_decode_moe.prepare(self)
         if _TLX_ROUTER_GEMM or _TLX_MOE_ROUTING:

@@ -2746,6 +2746,9 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
     # Target-verify rows counted before the re-placement on the verify load.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
+    # Decode / verify all-reduces (target attention output, draft o_proj / down_proj) on IPC-registered buffers when
+    # the aiter communicator copies captured inputs in; no effect in its register-for-capture mode.
+    SGLANG_ROCM_MUSE_AR_REGISTERED = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================
