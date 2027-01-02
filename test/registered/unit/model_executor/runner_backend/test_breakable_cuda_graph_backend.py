@@ -8,12 +8,22 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.distributed.parallel_state import _recv_buffer, _split_tensor_dict
+from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
+    DSAMetadataManagementMixin,
+)
+from sglang.srt.layers.attention.dsa.utils import shard_q_row_bounds
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import (
     breakable_cuda_graph_backend as backend_module,
 )
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -179,6 +189,119 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
             backend.cleanup()
         recapture_out = capture_native(4, 4)
         self.assertTrue(torch.equal(recapture_out, torch.full((4, 2), 3.0)))
+
+    def test_shard_q_replay_after_replicated_prefill_capture(self):
+        """A longer prefix can move this rank's last row past the TP slice."""
+        for impl in ("prims_ts", "trtllm"):
+            with self.subTest(impl=impl):
+                self._check_shard_q_replay(impl)
+
+    def _check_shard_q_replay(self, impl):
+        backend = _make_backend()
+        dsa = DSAMetadataManagementMixin()
+        dsa._prims_ts_prefill_shard_q = impl == "prims_ts"
+        dsa._trtllm_prefill_shard_q = impl == "trtllm"
+        dsa._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
+        key = ShapeKey(size=4096)
+
+        def bounds_for(prefix):
+            return shard_q_row_bounds(
+                torch.tensor([prefix + key.size]),
+                [key.size],
+                key.size,
+                parts=2,
+                top_k=2048,
+                try_even=dsa._trtllm_prefill_shard_q,
+            )
+
+        dsa.forward_metadata = SimpleNamespace(shard_q_bounds=bounds_for(0))
+        self.assertIsNone(dsa.forward_metadata.shard_q_bounds)
+
+        def forward():
+            proxy = PPProxyTensors(
+                {
+                    "hidden_states": torch.zeros(key.size, 2),
+                    "topk_indices": torch.zeros(key.size, 2, dtype=torch.int32),
+                }
+            )
+            if dsa.pp_topk_is_rank_local(ForwardMode.EXTEND, key.size):
+                proxy.mark_no_all_gather("topk_indices")
+            return proxy
+
+        # The cold batch is replicated. Replay refreshes attention metadata
+        # but reuses the captured proxy for the same token bucket.
+        with backend.replay_session():
+            self._capture(backend, SimpleNamespace(enabled=False), key, forward)
+            bounds = bounds_for(16384)
+            self.assertIsNotNone(bounds)
+            self.assertGreater(bounds[1], key.size // 2)
+            dsa.forward_metadata = SimpleNamespace(shard_q_bounds=bounds)
+            with mock.patch.object(backend._graphs[key], "replay"):
+                proxy = backend.replay(key, static_forward_batch=None)
+
+        metadata, _ = _split_tensor_dict(proxy.tensors, proxy.no_all_gather_keys)
+        tp = SimpleNamespace(world_size=2, rank_in_group=0)
+        received = {k: _recv_buffer(v, tp) for k, v in metadata}
+        self.assertEqual(received["topk_indices"].shape, proxy["topk_indices"].shape)
+        self.assertEqual(
+            received["hidden_states"].numel(), proxy["hidden_states"].numel() // 2
+        )
+
+    def test_proxy_send_policy_is_per_shape_with_shared_storage(self):
+        for mode in ("native", "debug_eager", "save"):
+            with self.subTest(mode=mode):
+                self._capture_proxy_shapes(mode)
+
+    def _capture_proxy_shapes(self, mode):
+        backend = _make_backend()
+        backend._debug_eager = mode == "debug_eager"
+        foundry = SimpleNamespace(
+            enabled=mode == "save",
+            capture_one_breakable=lambda **kwargs: kwargs["capture"](
+                segment_graph_factory=mock.Mock()
+            ),
+        )
+
+        def forward(rows, keys):
+            topk = torch.arange(rows * 2).reshape(rows, 2)
+            tensors = {"topk_indices": topk, "hidden_states": topk[: rows // 2]}
+            return PPProxyTensors(tensors, keys), [
+                PPProxyTensors({"topk_indices": topk + 1}, keys),
+                None,
+            ]
+
+        large, small = ShapeKey(size=4), ShapeKey(size=2)
+        keys = ("topk_indices",)
+        with mock.patch.object(backend_module, "eager_on_graph", lambda fn: fn):
+            self._capture(backend, foundry, large, lambda: forward(4, ()))
+            buffer = backend._shared_output_buffer
+            captures_before_small = len(_FakeSegmentCapture.calls)
+
+            def small_forward():
+                # Debug-eager uses warmup metadata. Native and SAVE use capture.
+                capturing = len(_FakeSegmentCapture.calls) > captures_before_small
+                use_keys = not capturing if mode == "debug_eager" else capturing
+                return forward(2, keys if use_keys else ())
+
+            self._capture(backend, foundry, small, small_forward)
+
+        self.assertIs(backend._shared_output_buffer, buffer)
+        for shape, expected_keys in ((large, ()), (small, keys)):
+            proxy, nested = backend._outputs[shape]
+            self.assertEqual(proxy.no_all_gather_keys, expected_keys)
+            self.assertEqual(nested[0].no_all_gather_keys, expected_keys)
+            self.assertIsNone(nested[1])
+            self.assertEqual(proxy["hidden_states"].shape, (shape.size // 2, 2))
+            self.assertEqual(
+                proxy["topk_indices"].data_ptr(), buffer[0]["topk_indices"].data_ptr()
+            )
+            self.assertEqual(
+                nested[0]["topk_indices"].data_ptr(),
+                buffer[1][0]["topk_indices"].data_ptr(),
+            )
+            expected = torch.arange(shape.size * 2).reshape(shape.size, 2)
+            torch.testing.assert_close(proxy["topk_indices"], expected)
+            torch.testing.assert_close(nested[0]["topk_indices"], expected + 1)
 
 
 if __name__ == "__main__":

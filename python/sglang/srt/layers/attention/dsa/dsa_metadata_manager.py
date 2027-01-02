@@ -1,4 +1,4 @@
-"""DSA metadata fusion selection and MTP replay reuse."""
+"""DSA metadata management for PP, kernel fusion and MTP replay."""
 
 from __future__ import annotations
 
@@ -28,6 +28,13 @@ _is_hip = is_hip()
 logger = logging.getLogger(__name__)
 
 
+# A full-KV prims_ts prefill below this many rows keeps every row on every rank:
+# the q / output all-to-alls cost more than the replicated top-k reads.
+# Measured break-even on SM107 DCP8, 12 heads per rank, top-k 2048.
+PRIMS_TS_SHARD_Q_MIN_ROWS = 2048
+TRTLLM_SHARD_Q_MIN_ROWS = 512
+
+
 def kpool_metadata_fusion_supported(kpool, page_size, topk):
     return (
         kpool > 1 and page_size == 64 and page_size % kpool == 0 and topk % kpool == 0
@@ -36,6 +43,20 @@ def kpool_metadata_fusion_supported(kpool, page_size, topk):
 
 class DSAMetadataManagementMixin:
     experimental_kpool_metadata_fusion = False
+
+    def pp_topk_is_rank_local(self, forward_mode: ForwardMode, num_tokens: int) -> bool:
+        if not forward_mode.is_extend_without_speculative():
+            return False
+        if self._is_in_breakable_cuda_graph():
+            # A cached prefix can change the bounds on replay, but the bucket
+            # still caps the number of new query rows.
+            return (
+                self._trtllm_prefill_shard_q and num_tokens >= TRTLLM_SHARD_Q_MIN_ROWS
+            ) or (
+                self._prims_ts_prefill_shard_q
+                and num_tokens >= PRIMS_TS_SHARD_Q_MIN_ROWS
+            )
+        return self.forward_metadata.shard_q_bounds is not None
 
     def _init_kpool_metadata_fusion(self):
         supported = kpool_metadata_fusion_supported(

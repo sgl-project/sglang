@@ -48,7 +48,9 @@ class TestPPCommOverlap(CustomTestCase):
         sent and the order of host waits and sends."""
         ops, sent = [], []
 
-        def send_tensor_dict(tensor_dict, all_gather_group, async_send):
+        def send_tensor_dict(
+            tensor_dict, all_gather_group, async_send, no_all_gather_keys
+        ):
             ops.append("send")
             sent.append(dict(tensor_dict))
             return []

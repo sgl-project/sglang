@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Collection, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -1691,6 +1691,7 @@ class SchedulerPPMixin:
         async_send: bool = True,
         msg_type: str = "default",
         ready_event: Optional[torch.Event] = None,
+        no_all_gather_keys: Optional[Collection[str]] = None,
     ):
         # Warn once if using default untyped messages
         if msg_type == "default":
@@ -1724,6 +1725,7 @@ class SchedulerPPMixin:
                         else self.attn_tp_group
                     ),
                     async_send=async_send,
+                    no_all_gather_keys=no_all_gather_keys,
                 )
             )
         return p2p_work
@@ -1731,12 +1733,14 @@ class SchedulerPPMixin:
     def _pp_send_proxy_to_next_stage(
         self: Scheduler, result: GenerationBatchResult
     ) -> None:
+        proxy = result.pp_hidden_states_proxy_tensors
         with torch.profiler.record_function("send_proxy_dict_to_next_stage"):
             self.send_proxy_work = self._pp_send_dict_to_next_stage(
-                result.pp_hidden_states_proxy_tensors.tensors,
+                proxy.tensors,
                 async_send=True,
                 msg_type="proxy",
                 ready_event=self.launch_event,
+                no_all_gather_keys=proxy.no_all_gather_keys,
             )
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
 
@@ -2711,7 +2715,7 @@ class SchedulerPPMixin:
             # Attach to a private wrapper, never the graph's cached output.
             proxy = result.pp_hidden_states_proxy_tensors
             result.pp_hidden_states_proxy_tensors = PPProxyTensors(
-                {**proxy.tensors, **metadata}
+                {**proxy.tensors, **metadata}, proxy.no_all_gather_keys
             )
 
     def get_rids(
