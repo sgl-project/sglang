@@ -582,8 +582,8 @@ def _checkpoint_requests_fp8_kv_cache(model_config) -> bool:
     return False
 
 
-def _intel_xpu_kv_cache_is_unquantized(cfg: Any, model_config) -> bool:
-    """Whether the KV pool lands in the compute dtype, which intel_xpu requires.
+def _kv_cache_is_unquantized(cfg: Any, model_config) -> bool:
+    """Whether the KV pool lands in the compute dtype, as intel_xpu requires.
 
     forward_extend hardcodes k_descale/v_descale to None and passes q uncast, so
     the kernel's quantized-KV branch is unreachable from prefill and raises on an
@@ -739,7 +739,7 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
         return False
     if model_config.dtype not in limits.dtypes:
         return False
-    if not _intel_xpu_kv_cache_is_unquantized(cfg, model_config):
+    if not _kv_cache_is_unquantized(cfg, model_config):
         return False
     # SplitDecodeKernelRunner::initialize sizes V/O from params.d instead of
     # params.dv, writing out of bounds when the two differ.

@@ -3,10 +3,15 @@
 import logging
 from typing import Any, Dict
 
+import torch
+
 from sglang.srt.arg_groups.model_override_base import (
+    _kv_cache_is_unquantized,
     _register_for,
     is_attention_backend_not_set,
+    is_no_spec_infer_or_topk_one,
     model_config_of,
+    resolved_view,
     resolving_view,
 )
 from sglang.srt.platforms import current_platform
@@ -51,6 +56,24 @@ def _gemma4_default_attention_backend(is_diffusion: bool) -> str:
     return "trtllm_mha" if get_platform().is_sm100 else "triton"
 
 
+def _gemma4_hopper_fa3_prefill(server_args: Any) -> bool:
+    """Whether fa3 serves Gemma 4 prefill on Hopper: a BF16 model with an
+    unquantized KV pool, outside embedding launches."""
+    # The generic Hopper MHA fa3 rule; SAIL keeps triton, as it was not measured.
+    if not (
+        get_platform().is_hopper_with_cuda_12_3
+        and is_no_spec_infer_or_topk_one(resolved_view(server_args))
+    ):
+        return False
+    cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    return (
+        not cfg.is_embedding
+        and model_config.dtype == torch.bfloat16
+        and _kv_cache_is_unquantized(cfg, model_config)
+    )
+
+
 @_register_for(
     "Gemma4ForConditionalGeneration",
     "Gemma4ForCausalLM",
@@ -70,6 +93,13 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
             f"Use {default_attention_backend} as default attention backend for Gemma4"
         )
         overrides["attention_backend"] = default_attention_backend
+        if (
+            default_attention_backend == "triton"
+            and not is_diffusion
+            and _gemma4_hopper_fa3_prefill(server_args)
+        ):
+            logger.info("Use fa3 as default prefill attention backend for Gemma4")
+            overrides["prefill_attention_backend"] = "fa3"
     # If only one split backend is set, keep the other side on a
     # Gemma4-compatible fallback instead of letting generic backend selection
     # choose an unsupported backend later.
