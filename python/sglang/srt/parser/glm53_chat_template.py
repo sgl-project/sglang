@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from functools import cached_property
 from typing import Any, Optional
 
 _UNDEFINED = object()
@@ -132,7 +133,35 @@ def _tool_to_json(tool: Any) -> str:
     return "{" + ", ".join(fields) + "}"
 
 
-def _tool_references_to_response(refs: Any, tools: Any) -> str:
+class _ToolIndex:
+    def __init__(self, tools: list[Any]):
+        self._tools = tools
+        self._searched = False
+
+    @cached_property
+    def _by_name(self) -> dict[str, list[Any]]:
+        by_name: dict[str, list[Any]] = {}
+        for tool in self._tools:
+            tool = _unwrap_tool(tool)
+            name = _get(tool, "name")
+            if isinstance(name, str):
+                by_name.setdefault(name, []).append(tool)
+        return by_name
+
+    def matches(self, name: Any) -> list[Any]:
+        # A single reference costs one scan, with no index allocation.
+        if self._searched and isinstance(name, str):
+            return self._by_name.get(name, [])
+        self._searched = True
+        # Jinja compares even unhashable names, and Undefined matches Undefined.
+        return [
+            tool
+            for tool in map(_unwrap_tool, self._tools)
+            if _get(tool, "name") == name
+        ]
+
+
+def _tool_references_to_response(refs: Any, tools: Optional[_ToolIndex]) -> str:
     # The template defines this macro under `{%- if tools -%}`, so rendering a
     # tool_reference without tools called an undefined macro.
     if not tools:
@@ -142,13 +171,8 @@ def _tool_references_to_response(refs: Any, tools: Any) -> str:
         )
     parts = ["<tool_response><tools>\n"]
     for ref in refs:
-        ref_name = _get(ref, "name")
-        for tool in tools:
-            tool = _unwrap_tool(tool)
-            # Undefined equals Undefined in Jinja, so a reference without a
-            # name matches every tool without one, as it does here.
-            if _get(tool, "name") == ref_name:
-                parts.append(_tool_to_json(tool) + "\n")
+        for tool in tools.matches(_get(ref, "name")):
+            parts.append(_tool_to_json(tool) + "\n")
     parts.append("</tools></tool_response>")
     return "".join(parts)
 
@@ -335,6 +359,7 @@ def _render(
                 parts.append(_tool_to_json(tool) + "\n")
         parts.append(_TOOLS_SUFFIX)
 
+    tool_index = _ToolIndex(tools) if tools else None
     last_user_index = -1
     for index, message in enumerate(messages):
         if _get(message, "role") == "user":
@@ -383,7 +408,7 @@ def _render(
                     end += 1
                 parts.append("<|observation|>")
                 parts.append(
-                    _render_tool_block(messages, index, end, tools, multimodal)
+                    _render_tool_block(messages, index, end, tool_index, multimodal)
                 )
                 index = end
         elif role == "system":
