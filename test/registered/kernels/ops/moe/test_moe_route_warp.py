@@ -515,5 +515,41 @@ def test_dispatch(config: str) -> None:
     assert torch.equal(i, ri) and torch.equal(w, rw)
 
 
+@pytest.mark.parametrize("map_dtype", [torch.int32, torch.int64])
+def test_expert_map_and_packed_out(map_dtype: torch.dtype) -> None:
+    scores, bias = _inputs("deepseek_v4", 128, seed=17)
+    num_experts = scores.shape[1]
+    g = torch.Generator(device=DEVICE).manual_seed(23)
+    expert_map = torch.randperm(num_experts, device=DEVICE, generator=g).to(map_dtype)
+    kwargs = _kwargs("deepseek_v4")
+    num_non_padded = torch.tensor([100], dtype=torch.int32, device=DEVICE)
+
+    w_ref, i_ref = moe_route_warp(
+        scores, bias, num_token_non_padded=num_non_padded, **kwargs
+    )
+    expected_i = torch.where(
+        i_ref >= 0, expert_map[i_ref.clamp(min=0)].to(torch.int32), -1
+    )
+    w_bits = w_ref.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+    expected_packed = torch.where(
+        expected_i >= 0,
+        (expected_i << 16) | w_bits,
+        torch.tensor(-0x10000, dtype=torch.int32, device=DEVICE),
+    )
+
+    packed = torch.empty_like(i_ref)
+    w, i = moe_route_warp(
+        scores,
+        bias,
+        num_token_non_padded=num_non_padded,
+        packed_out=packed,
+        expert_map=expert_map,
+        **kwargs,
+    )
+    assert torch.equal(w, w_ref)
+    assert torch.equal(i, expected_i)
+    assert torch.equal(packed, expected_packed)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

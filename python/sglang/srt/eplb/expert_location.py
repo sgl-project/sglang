@@ -319,6 +319,17 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map != -1, dim=-1
         )
 
+        if (
+            get_exec().moe.ep_dispatch_algorithm == "static"
+            and get_exec().moe.moe_a2a_backend == "none"
+            and not torch.all(logical_to_all_physical_map_num_valid == 1)
+        ):
+            raise ValueError(
+                "--ep-dispatch-algorithm static with --moe-a2a-backend none "
+                "requires a 1-to-1 bijection (no redundant expert replicas). "
+                "Use --ep-dispatch-algorithm dynamic when redundant experts are present."
+            )
+
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map.cpu(),

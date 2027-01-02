@@ -718,6 +718,39 @@ class TestPrepareServerArgs(CustomTestCase):
             with self.subTest(mode=mode):
                 handle_eplb_and_dispatch(make_args(mode))
 
+    def test_eplb_dispatch_without_a2a(self):
+        def make_args(redundant, algorithm=None):
+            return ServerArgs(
+                model_path="dummy",
+                tp_size=8,
+                ep_size=8,
+                moe_a2a_backend="none",
+                init_expert_location="/tmp/placement.pt",
+                ep_num_redundant_experts=redundant,
+                ep_dispatch_algorithm=algorithm,
+            )
+
+        for redundant, algorithm, expected in (
+            (0, None, "static"),
+            (0, "static", "static"),
+            (8, None, "dynamic"),
+        ):
+            with self.subTest(redundant=redundant, algorithm=algorithm):
+                args = make_args(redundant, algorithm)
+                handle_eplb_and_dispatch(args)
+                self.assertEqual(
+                    resolution_result(args, "ep_dispatch_algorithm"), expected
+                )
+
+        for redundant, algorithm in ((0, "lp"), (8, "static")):
+            with (
+                self.subTest(redundant=redundant, algorithm=algorithm),
+                self.assertRaisesRegex(
+                    ValueError, "Use --ep-dispatch-algorithm dynamic"
+                ),
+            ):
+                handle_eplb_and_dispatch(make_args(redundant, algorithm))
+
     def test_instanttensor_requires_cuda_device(self):
         for device in ("cpu", "xpu", "npu", "musa", "hpu", "mps"):
             with (
