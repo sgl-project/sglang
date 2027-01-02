@@ -166,16 +166,18 @@ class TorchNativeLoRABackend(BaseLoRABackend):
         max_bs_in_cuda_graph: int,
         num_tokens_per_req: int,
     ):
+        # In graph mode prepare_lora_batch writes one segment per token
+        # (weight_indices repeated by seq lens, seg_lens of ones), so the
+        # buffers must cover max_bs * num_tokens_per_req entries, not max_bs.
+        max_tokens = max_bs_in_cuda_graph * num_tokens_per_req
         with torch.device(self.device):
             self.cuda_graph_batch_info = TorchNativeLoRABatchInfo(
                 use_cuda_graph=True,
                 bs=max_bs_in_cuda_graph,
                 num_segments=self.max_device_loras,
-                seg_lens=torch.full(
-                    (max_bs_in_cuda_graph,), num_tokens_per_req, dtype=torch.int32
-                ),
-                seg_indptr=torch.zeros(max_bs_in_cuda_graph + 1, dtype=torch.int32),
-                weight_indices=torch.zeros(max_bs_in_cuda_graph, dtype=torch.int32),
+                seg_lens=torch.ones(max_tokens, dtype=torch.int32),
+                seg_indptr=torch.zeros(max_tokens + 1, dtype=torch.int32),
+                weight_indices=torch.zeros(max_tokens, dtype=torch.int32),
                 lora_ranks=torch.zeros(self.max_device_loras, dtype=torch.int32),
                 scalings=torch.zeros(self.max_device_loras, dtype=torch.float),
                 permutation=None,
@@ -185,9 +187,9 @@ class TorchNativeLoRABackend(BaseLoRABackend):
             # Initialize seg_indptr for CUDA graph as they remain constant
             # across batches.
             torch.cumsum(
-                self.cuda_graph_batch_info.seg_lens[:max_bs_in_cuda_graph],
+                self.cuda_graph_batch_info.seg_lens,
                 dim=0,
-                out=self.cuda_graph_batch_info.seg_indptr[1 : max_bs_in_cuda_graph + 1],
+                out=self.cuda_graph_batch_info.seg_indptr[1:],
             )
 
     def prepare_lora_batch(
