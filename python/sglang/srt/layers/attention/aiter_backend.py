@@ -5565,6 +5565,20 @@ class AiterAttnBackend(AttentionBackend):
                     # signature num_query_heads_16/num_queries_per_kv_1). GQA head
                     # mapping here is identical to the proven decode path.
 
+                    # aiter's gfx950 Gluon kernel needs Q and KV in one dtype; with
+                    # a bf16 Q and an FP8 cache this falls back to the Triton kernel,
+                    # which at page size 1 walks the KV one token per tile. Quantize
+                    # Q as forward_decode does, except on Muse full layers with
+                    # SGLANG_ROCM_MUSE_VERIFY_FP8=0, which keeps exact BF16.
+                    q_descale = None
+                    keep_bf16_q = (
+                        self.use_muse_verify
+                        and not self.muse_verify_fp8
+                        and window_size == (-1, -1)
+                    )
+                    if self.kv_cache_dtype == fp8_dtype and not keep_bf16_q:
+                        q_unified, q_descale = self._quantize_q_fp8(q_unified)
+
                     unified_attention(
                         q=q_unified,
                         k=k_unified,
@@ -5579,7 +5593,7 @@ class AiterAttnBackend(AttentionBackend):
                         window_size=window_size,
                         block_table=page_table,
                         softcap=layer.logit_cap,
-                        q_descale=None,
+                        q_descale=q_descale,
                         k_descale=k_descale,
                         v_descale=v_descale,
                         sinks=sinks,
@@ -5690,6 +5704,11 @@ class AiterAttnBackend(AttentionBackend):
                     )
                 ):
                     return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+                # The asm kernel above takes bf16 Q; unified_attention wants Q in
+                # the KV dtype, as in target_verify.
+                q_descale = None
+                if self.kv_cache_dtype == fp8_dtype:
+                    q, q_descale = self._quantize_q_fp8(q)
                 unified_attention(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
@@ -5708,7 +5727,7 @@ class AiterAttnBackend(AttentionBackend):
                     window_size=de_window,
                     block_table=pt,
                     softcap=layer.logit_cap,
-                    q_descale=None,
+                    q_descale=q_descale,
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,
