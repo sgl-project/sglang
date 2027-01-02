@@ -443,13 +443,18 @@ class PrefillAdder:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
+    def _at_prefill_request_limit(self) -> bool:
+        limit = self.prefill_max_requests
+        return limit is not None and len(self.can_run_list) >= limit
+
     @capacity_decision
     def budget_state(self):
         no_token = self.chunked_req_waits or not self.memory_budget.admits_more()
         if no_token:
             return AddReqResult.NO_TOKEN
 
-        if self.rem_input_tokens <= 0:
+        # End the pass before the scheduler matches the next request's prefix.
+        if self.rem_input_tokens <= 0 or self._at_prefill_request_limit():
             return AddReqResult.OTHER
 
         if self.rem_block_tokens is not None:
