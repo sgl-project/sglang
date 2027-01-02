@@ -26,6 +26,7 @@ struct ConvParamsBase {
     index_t out_l_stride;
 
     int conv_state_len;
+    int conv_state_batch_size;
     index_t conv_state_batch_stride;
     index_t conv_state_c_stride;
     index_t conv_state_l_stride;
