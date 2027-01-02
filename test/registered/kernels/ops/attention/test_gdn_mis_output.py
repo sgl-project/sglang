@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -744,6 +745,103 @@ class TestGDNMISOutput(CustomTestCase):
 
         torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
         torch.testing.assert_close(dirty_state, zero_state, rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_causal_conv1d_src_start_loc_and_readonly_parity(self):
+        torch.manual_seed(7)
+        dim, width = 384, 4
+        # Two packed requests with delimiters:
+        # req0: query len 2 (< state_len=3), items len 1 and 20 (> BLOCK_M=16)
+        # req1: query len 19 (> BLOCK_M=16), items len 2 and 18
+        total_tokens = (2 + 1 + 1 + 1 + 20 + 1) + (19 + 1 + 2 + 1 + 18 + 1)
+        packed = torch.randn(total_tokens, dim, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(dim, width, device="cuda", dtype=torch.bfloat16) * 0.3
+        conv_states_ref = (
+            torch.full((4, width - 1, dim), 9.5, device="cuda", dtype=torch.bfloat16)
+        ).transpose(-1, -2)
+        conv_states_got = conv_states_ref.clone()
+
+        # Query pass: inplace_update=True, has_initial_state=False with dirty conv_states
+        q_starts = [0, 26]
+        q_lens = [2, 19]
+        q_indices = torch.tensor(
+            list(range(0, 2)) + list(range(26, 45)), device="cuda", dtype=torch.int64
+        )
+        q_cu = torch.tensor([0, 2, 21], device="cuda", dtype=torch.int32)
+        q_src = torch.tensor(q_starts, device="cuda", dtype=torch.int32)
+        q_slots = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
+        q_has_init = torch.zeros(2, device="cuda", dtype=torch.bool)
+
+        ref_q = causal_conv1d_fn(
+            packed[q_indices].transpose(0, 1),
+            weight,
+            None,
+            conv_states=conv_states_ref,
+            has_initial_state=q_has_init,
+            cache_indices=q_slots,
+            query_start_loc=q_cu,
+            seq_lens_cpu=q_lens,
+            activation="silu",
+        )
+        got_q = causal_conv1d_fn(
+            packed.transpose(0, 1),
+            weight,
+            None,
+            conv_states=conv_states_got,
+            has_initial_state=q_has_init,
+            cache_indices=q_slots,
+            query_start_loc=q_cu,
+            seq_lens_cpu=q_lens,
+            activation="silu",
+            inplace_update=True,
+            src_start_loc=q_src,
+            out_num_tokens=q_indices.numel(),
+        )
+        torch.testing.assert_close(got_q, ref_q, rtol=0, atol=0)
+        torch.testing.assert_close(conv_states_got, conv_states_ref, rtol=0, atol=0)
+
+        # Item pass: inplace_update=False, shared conv_states slots untouched
+        i_starts = [3, 5, 46, 49]
+        i_lens = [1, 20, 2, 18]
+        i_indices = torch.tensor(
+            [t for s, l in zip(i_starts, i_lens) for t in range(s, s + l)],
+            device="cuda",
+            dtype=torch.int64,
+        )
+        i_cu = torch.tensor([0, 1, 21, 23, 41], device="cuda", dtype=torch.int32)
+        i_src = torch.tensor(i_starts, device="cuda", dtype=torch.int32)
+        i_slots = torch.tensor([1, 1, 3, 3], device="cuda", dtype=torch.int32)
+        i_has_init = torch.ones(4, device="cuda", dtype=torch.bool)
+        conv_before_items = conv_states_got.clone()
+
+        item_conv_clone = conv_states_ref[i_slots]
+        ref_i = causal_conv1d_fn(
+            packed[i_indices].transpose(0, 1),
+            weight,
+            None,
+            conv_states=item_conv_clone,
+            has_initial_state=i_has_init,
+            cache_indices=torch.arange(4, device="cuda", dtype=torch.int32),
+            query_start_loc=i_cu,
+            seq_lens_cpu=i_lens,
+            activation="silu",
+        )
+        got_i = causal_conv1d_fn(
+            packed.transpose(0, 1),
+            weight,
+            None,
+            conv_states=conv_states_got,
+            has_initial_state=i_has_init,
+            cache_indices=i_slots,
+            query_start_loc=i_cu,
+            seq_lens_cpu=i_lens,
+            activation="silu",
+            inplace_update=False,
+            src_start_loc=i_src,
+            out_num_tokens=i_indices.numel(),
+        )
+        torch.testing.assert_close(got_i, ref_i, rtol=0, atol=0)
+        torch.testing.assert_close(conv_states_got, conv_before_items, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

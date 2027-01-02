@@ -905,6 +905,7 @@ class CausalConv1dOp(BaseFusedOp):
             and not output_split_size
             and kwargs.get("inplace_update", True)
             and kwargs.get("src_start_loc") is None
+            and kwargs.get("out_num_tokens") is None
             and (conv_states is None or conv_states.is_contiguous())
             and _flydsl_beats_triton(x)
             and not is_batch_invariant_mode_enabled()
