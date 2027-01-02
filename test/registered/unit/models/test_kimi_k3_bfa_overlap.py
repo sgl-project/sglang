@@ -158,6 +158,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
         gate_weight = torch.randn_like(qkv_weight)
         project = torch.nn.functional.linear
         owner = SimpleNamespace(
+            _stage1_parts=None,
             _gate_alt_stream=torch.cuda.Stream(),
             _gate_bs_limit=128,
             g_proj=lambda value: (project(value, gate_weight), None),
