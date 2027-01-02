@@ -15,6 +15,9 @@ _MAX_K = 4096  # 16 x K bytes of activation slab in shared memory
 # MiniMax M3.1 projections, M <= 8 only (8 x K bytes of slab). Measured against
 # DeepGEMM on H200: this K pays up to this N, N=9856 is slower.
 _WIDE_K = 6144
+# SM90-only wide-K decode shapes (M <= 8, N <= _WIDE_K_MAX_N):
+# 5120 (DeepSeek-V4.1/Qwen), 7168 (DeepSeek-V3/R1), 8192 (Llama-70B/Qwen-72B).
+_SM90_WIDE_KS = (5120, 7168, 8192)
 _WIDE_K_MAX_N = 8192
 _MAX_SIDE_N = 8  # side projection columns, one extra block each
 
@@ -158,14 +161,14 @@ def use_hopper_fp8_block_gemv(
     if not (
         1 <= m <= _MAX_M
         and (block_size is None or tuple(block_size) == (128, 128))
-        and (128 <= k <= _MAX_K or k in (5120, _WIDE_K))
+        and (128 <= k <= _MAX_K or k == _WIDE_K or k in _SM90_WIDE_KS)
         # An odd K block count above one can neither split across warps nor unroll the
         # loads; DeepGEMM wins there on H200 (K=384: GEMV takes 1.1x-1.4x the time).
         and (k == 128 or k % 256 == 0)
         and n >= 16
     ):
         return False
-    if k in (5120, _WIDE_K) and not (m <= 8 and n <= _WIDE_K_MAX_N):
+    if (k == _WIDE_K or k in _SM90_WIDE_KS) and not (m <= 8 and n <= _WIDE_K_MAX_N):
         return False
     # Past M=8 a second column group doubles MMA work; it wins only for small N.
     if m > 8 and n > 1536:
@@ -175,7 +178,7 @@ def use_hopper_fp8_block_gemv(
     if not torch.cuda.is_available():
         return True
     dev_idx = _resolve_device_index(device)
-    if k == 5120 and not _is_sm90(dev_idx):
+    if k in _SM90_WIDE_KS and not _is_sm90(dev_idx):
         return False
     return _fits_smem(8 if m <= 8 else 16, n, k, dev_idx)
 

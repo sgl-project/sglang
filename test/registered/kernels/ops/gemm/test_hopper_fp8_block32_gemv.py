@@ -231,16 +231,18 @@ def test_hopper_fp8_gemv_predicates(monkeypatch):
     assert not use_hopper_fp8_block32_gemv(8, 5120, 6144, [32, 32])
     assert not use_hopper_fp8_block32_gemv(8, 8, 512, [32, 32])
 
-    # Block-128 GEMV K=5120 support (SM90 only, M<=8, N<=8192).
-    assert use_hopper_fp8_block_gemv(1, 4096, 5120, [128, 128])
-    assert use_hopper_fp8_block_gemv(8, 8192, 5120, [128, 128])
-    assert not use_hopper_fp8_block_gemv(9, 4096, 5120, [128, 128])
-    assert not use_hopper_fp8_block_gemv(4, 10240, 5120, [128, 128])
+    # Block-128 GEMV SM90 wide-K support (5120/7168/8192, SM90 only, M<=8, N<=8192).
+    for wide_k in (5120, 7168, 8192):
+        assert use_hopper_fp8_block_gemv(1, 4096, wide_k, [128, 128])
+        assert use_hopper_fp8_block_gemv(8, 8192, wide_k, [128, 128])
+        assert not use_hopper_fp8_block_gemv(9, 4096, wide_k, [128, 128])
+        assert not use_hopper_fp8_block_gemv(4, 10240, wide_k, [128, 128])
 
-    # K=5120 stays off on non-SM90 (e.g. SM89 auto decode).
+    # SM90 wide-K shapes stay off on non-SM90 (e.g. SM89 auto decode).
     if torch.cuda.is_available():
         monkeypatch.setattr(block128_mod, "_is_sm90", lambda _idx: False)
-        assert not use_hopper_fp8_block_gemv(4, 7168, 5120, [128, 128])
+        for wide_k in (5120, 7168, 8192):
+            assert not use_hopper_fp8_block_gemv(4, 7168, wide_k, [128, 128])
 
 
 def test_hopper_fp8_gemv_respects_deterministic_mode(monkeypatch):
@@ -260,10 +262,10 @@ def test_hopper_fp8_gemv_respects_deterministic_mode(monkeypatch):
 
 
 @pytest.mark.usefixtures("cuda_sm90")
+@pytest.mark.parametrize("k", [5120, 7168, 8192])
 @pytest.mark.parametrize("m", [1, 8])
-@pytest.mark.parametrize("n", [2048, 5120])
-def test_hopper_fp8_block128_gemv_k5120_parity(m, n):
-    k = 5120
+@pytest.mark.parametrize("n", [2048, 4608])
+def test_hopper_fp8_block128_gemv_wide_k_parity(k, m, n):
     g = torch.Generator(device="cuda").manual_seed(m * 71 + n)
     xq = (2.0 * torch.randn((m, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
     wq = (2.0 * torch.randn((n, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
