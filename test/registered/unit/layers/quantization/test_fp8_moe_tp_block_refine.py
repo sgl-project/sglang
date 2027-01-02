@@ -128,7 +128,7 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             yield
 
     @staticmethod
-    def _build():
+    def _build(*, per_tensor=False):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
         return FusedMoE(
@@ -139,7 +139,8 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             top_k=TOPK,
             params_dtype=torch.bfloat16,
             quant_config=Fp8Config(
-                is_checkpoint_fp8_serialized=True, weight_block_size=[BLOCK, BLOCK]
+                is_checkpoint_fp8_serialized=True,
+                weight_block_size=None if per_tensor else [BLOCK, BLOCK],
             ),
             prefix="model.layers.0.mlp.experts",
         )
@@ -255,6 +256,40 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             check_quantized_moe_compatibility(
                 model_config=model_config, tp_size=TP, moe_ep_size=1, moe_dp_size=1
             )
+
+    @unittest.skipUnless(
+        deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0, "needs DeepGEMM with UE8M0 scales"
+    )
+    def test_deep_gemm_per_tensor_scales(self):
+        """Non-power-of-two expert scales must give the same weights and packed
+        scales as block quantization of the dequantized projections."""
+        from sglang.srt.layers.quantization.fp8_utils import (
+            quant_weight_ue8m0,
+            transform_scale_ue8m0,
+        )
+
+        with self._runtime(MoeRunnerBackend.DEEP_GEMM, tp_size=1, tp_rank=0):
+            layer = self._build(per_tensor=True).cuda()
+            scales = (torch.arange(E, dtype=torch.float32) + 1.5) / 128
+            layer.w13_weight.fill_(1)
+            layer.w2_weight.fill_(1)
+            layer.w13_weight_scale.copy_(scales[:, None])
+            layer.w2_weight_scale.copy_(scales.flip(0))
+            method = layer.quant_method
+            method.process_weights_after_loading(layer)
+            info = method.get_deep_gemm_quant_info(layer)
+
+            for weight, packed, scale in (
+                (info.w13_weight, info.w13_scale, scales),
+                (info.w2_weight, info.w2_scale, scales.flip(0)),
+            ):
+                dequant = scale[:, None, None].expand_as(weight).bfloat16()
+                expected, sf = quant_weight_ue8m0(dequant, [BLOCK, BLOCK])
+                expected_sf = transform_scale_ue8m0(sf, mn=weight.shape[1])
+                torch.testing.assert_close(packed, expected_sf, check_stride=True)
+                self.assertTrue(
+                    torch.equal(weight.view(torch.uint8), expected.view(torch.uint8))
+                )
 
     @unittest.skipUnless(
         deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0, "needs DeepGEMM with UE8M0 scales"
