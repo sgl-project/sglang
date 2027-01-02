@@ -2072,7 +2072,9 @@ def pre_permute_deepep_v2_to_deep_gemm(
             activation_scale_block_size=dispatch_output.activation_scale_block_size,
         )
 
-    all_tokens = int(psum_num_recv_tokens_per_expert[-1].item())
+    all_tokens = deepep_v2_total_expanded or int(
+        psum_num_recv_tokens_per_expert[-1].item()
+    )
     K = hidden_states.shape[1]
     scale_block_size = dispatch_output.activation_scale_block_size
     running_state["all_tokens"] = all_tokens
