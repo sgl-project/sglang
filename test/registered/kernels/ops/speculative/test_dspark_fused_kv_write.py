@@ -4,14 +4,26 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
 from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
     fused_kv_norm_rope_write,
+    supports_fused_kv_write_dtype,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPoolMXFP8,
+    _set_kv_buffer_prefix_valid_impl_fp8,
+)
+from sglang.srt.models.dflash import DFlashAttention
+from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.test.test_utils import CustomTestCase
 
 DEVICE = torch.device("cuda")
@@ -94,6 +106,340 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
 
     def test_full_rope_interleaved(self):
         self._run(rotary_dim=HEAD_DIM, is_neox_style=False)
+
+    def test_fp8_matches_prefix_valid_quantized_store(self):
+        fp8_dtypes = [
+            dtype
+            for dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            if supports_fused_kv_write_dtype(dtype, DEVICE)
+        ]
+        if not fp8_dtypes:
+            self.skipTest("FP8 fused KV writes are enabled on ROCm only")
+        inputs = _fp8_case_inputs()
+        for fp8_dtype in fp8_dtypes:
+            for k_scales, v_scales, scale_is_tensor in _FP8_SCALE_CASES:
+                with self.subTest(
+                    fp8_dtype=fp8_dtype, k_scales=k_scales, tensor=scale_is_tensor
+                ):
+                    self._check_fp8_case(
+                        inputs,
+                        fp8_dtype=fp8_dtype,
+                        k_scales=k_scales,
+                        v_scales=v_scales,
+                        scale_is_tensor=scale_is_tensor,
+                    )
+
+    def _check_fp8_case(
+        self, inputs, *, fp8_dtype, k_scales, v_scales, scale_is_tensor
+    ):
+        fp8_max = float(torch.finfo(fp8_dtype).max)
+        k_bufs, v_bufs = _fp8_pools(fp8_dtype)
+        ref_k_bufs, ref_v_bufs = _fp8_pools(fp8_dtype)
+        fused_kv_norm_rope_write(
+            inputs.kv,
+            _ptr_meta(k_bufs, v_bufs),
+            torch.stack([1.0 + n.weight.float() for n in inputs.norms]),
+            inputs.rope.cos_sin_cache,
+            inputs.positions,
+            inputs.locs,
+            LAYERS,
+            KV,
+            HEAD_DIM,
+            EPS,
+            commit_lens=inputs.commit_lens,
+            locs_row_width=FP8_WIDTH,
+            is_neox_style=True,
+            rotary_dim=HEAD_DIM,
+            kv_cache_dtype=fp8_dtype,
+            k_scales=torch.tensor(k_scales, device=DEVICE),
+            v_scales=torch.tensor(v_scales, device=DEVICE),
+            k_scale_is_tensor=scale_is_tensor,
+            v_scale_is_tensor=scale_is_tensor,
+        )
+        committed = inputs.committed
+        for layer in range(LAYERS):
+            k, v = _ref_layer_kv(inputs, layer)
+            _set_kv_buffer_prefix_valid_impl_fp8(
+                k,
+                v,
+                ref_k_bufs[layer],
+                ref_v_bufs[layer],
+                k_scales[layer],
+                v_scales[layer],
+                inputs.locs.view(FP8_BS, FP8_WIDTH),
+                inputs.commit_lens,
+                row_dim=KV,
+                k_scale_is_tensor=scale_is_tensor,
+                v_scale_is_tensor=scale_is_tensor,
+            )
+            got_k = k_bufs[layer][inputs.locs]
+            got_v = v_bufs[layer][inputs.locs]
+            ref_v = ref_v_bufs[layer][inputs.locs]
+            # V is not transformed before quant, so FP8 bytes must match bit-exactly.
+            self.assertTrue(
+                torch.equal(
+                    got_v[committed].view(torch.uint8),
+                    ref_v[committed].view(torch.uint8),
+                )
+            )
+            self.assertEqual(got_k[~committed].float().abs().sum().item(), 0)
+            self.assertEqual(got_v[~committed].float().abs().sum().item(), 0)
+
+            k_scaled = k[committed].float() / k_scales[layer]
+            got_k = got_k[committed].float()
+            # Out of range by a clear margin: both paths must clamp to +-FP8 max.
+            # Clamp removal is invisible on MI355X (the HW cast saturates); this pins +-max.
+            saturated = k_scaled.abs() > fp8_max * 1.125
+            if k_scales[layer] < 0.01:
+                self.assertTrue(saturated.any())
+            torch.testing.assert_close(
+                got_k[saturated], k_scaled[saturated].sign() * fp8_max
+            )
+            # Both paths round K to BF16 before quantizing, in a different op
+            # order: allow one BF16 step of the largest K plus one E4M3 step.
+            in_range = ~saturated
+            torch.testing.assert_close(
+                got_k[in_range],
+                ref_k_bufs[layer][inputs.locs][committed][in_range].float(),
+                atol=k_scaled[in_range].abs().max().item() * 2**-8,
+                rtol=2**-3,
+            )
+            v_scaled = v[committed].float() / v_scales[layer]
+            v_saturated = v_scaled.abs() > fp8_max * 1.125
+            if layer == 0:
+                self.assertTrue(v_saturated.any())
+            torch.testing.assert_close(
+                got_v[committed].float()[v_saturated],
+                v_scaled[v_saturated].sign() * fp8_max,
+            )
+
+
+# (k_scales, v_scales, scale_is_tensor) per layer. A 0.004 K scale pushes
+# post-norm K (RMSNorm removes input magnitude) past the FP8 max.
+_FP8_SCALE_CASES = (
+    ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], False),
+    ([0.3, 0.004, 0.7], [0.7, 1.3, 0.3], False),
+    ([0.3, 0.004, 0.7], [0.7, 1.3, 0.3], True),
+)
+FP8_BS, FP8_WIDTH = 3, 7
+
+
+def _fp8_case_inputs():
+    g = torch.Generator(device=DEVICE).manual_seed(1337)
+    rows = FP8_BS * FP8_WIDTH
+    norms = [GemmaRMSNorm(HEAD_DIM, eps=EPS).to(DEVICE) for _ in range(LAYERS)]
+    for norm in norms:
+        norm.weight.data.normal_(0, 0.1, generator=g)
+    kv = 5.0 * torch.randn(
+        rows, LAYERS * 2 * KV, device=DEVICE, dtype=torch.bfloat16, generator=g
+    )
+    # Layer 0 V, head 0: past the FP8 max at any scale used here.
+    kv[0, KV : KV + HEAD_DIM] = -1000.0
+    kv[1, KV : KV + HEAD_DIM] = 1000.0
+    commit_lens = torch.tensor([FP8_WIDTH, 3, 0], device=DEVICE, dtype=torch.int32)
+    return SimpleNamespace(
+        rope=get_rope(
+            HEAD_DIM,
+            rotary_dim=HEAD_DIM,
+            max_position=MAX_POS,
+            base=10_000_000,
+            is_neox_style=True,
+        ).to(DEVICE),
+        norms=norms,
+        kv=kv,
+        positions=torch.randint(0, MAX_POS, (rows,), device=DEVICE, generator=g),
+        locs=torch.randperm(POOL, device=DEVICE, generator=g)[:rows],
+        commit_lens=commit_lens,
+        committed=(
+            torch.arange(FP8_WIDTH, device=DEVICE)[None] < commit_lens[:, None]
+        ).reshape(-1),
+    )
+
+
+def _fp8_pools(dtype):
+    k_bufs = [
+        torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=dtype)
+        for _ in range(LAYERS)
+    ]
+    return k_bufs, [torch.zeros_like(k) for k in k_bufs]
+
+
+def _ptr_meta(k_bufs, v_bufs):
+    return torch.tensor(
+        [
+            [k.data_ptr(), v.data_ptr(), k.stride(0), v.stride(0)]
+            for k, v in zip(k_bufs, v_bufs)
+        ],
+        device=DEVICE,
+        dtype=torch.int64,
+    )
+
+
+def _ref_layer_kv(inputs, layer):
+    """Unfused BF16 normed+roped K and raw V of one layer, [rows, HEADS, HEAD_DIM]."""
+    rows = inputs.kv.shape[0]
+    view = inputs.kv.view(rows, LAYERS, 2, HEADS, HEAD_DIM)
+    k = inputs.norms[layer].forward_native(view[:, layer, 0].reshape(-1, HEAD_DIM))
+    _, k = inputs.rope.forward_native(
+        inputs.positions, torch.zeros_like(k.view(rows, KV)), k.view(rows, KV)
+    )
+    return k.view(rows, HEADS, HEAD_DIM), view[:, layer, 1]
+
+
+def _radix_attn(*, k_scale=None, v_scale=None, k_scale_float=None, v_scale_float=None):
+    return SimpleNamespace(
+        layer_id=0,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        k_scale_float=k_scale_float,
+        v_scale_float=v_scale_float,
+    )
+
+
+def _pool(*, view, k_buf, v_buf):
+    return SimpleNamespace(
+        layer_router=SimpleNamespace(
+            layer=lambda lid: SimpleNamespace(owner=True, view=view),
+            read=lambda lid: SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf),
+        )
+    )
+
+
+def _draft(*, attn, norm):
+    return SimpleNamespace(
+        layers=[SimpleNamespace(self_attn=attn)],
+        _fused_k_norm_weights=lambda: [1.0 + norm.weight.float()],
+        _stacked_ctx_kv_cache=False,
+    )
+
+
+class TestFusedKvWriteLayout(CustomTestCase):
+    def setUp(self):
+        self.rope = get_rope(
+            HEAD_DIM,
+            rotary_dim=HEAD_DIM,
+            max_position=MAX_POS,
+            base=10_000_000,
+            is_neox_style=True,
+        ).to(DEVICE)
+        self.norm = GemmaRMSNorm(HEAD_DIM, eps=EPS).to(DEVICE)
+        self.bf16_k = torch.zeros(
+            POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16
+        )
+        self.bf16_v = torch.zeros_like(self.bf16_k)
+
+    def _dflash_draft(self, *, v_scale):
+        attn = Mock(spec=DFlashAttention)
+        attn.head_dim = HEAD_DIM
+        attn.kv_size = KV
+        attn.q_size = KV
+        attn.v_scale = v_scale
+        attn.rotary_emb = self.rope
+        attn.k_norm = self.norm
+        attn.qkv_proj = SimpleNamespace(
+            weight=torch.zeros(3 * KV, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16),
+            bias=None,
+            quant_method=UnquantizedLinearMethod(),
+        )
+        attn.attn = _radix_attn()
+        return _draft(attn=attn, norm=self.norm)
+
+    def test_v_scaled_dflash_attention_skips_fused_and_stacked_paths(self):
+        """Both fast paths store unscaled V, so a pre-scaled V must use kv_proj_only."""
+        with envs.SGLANG_DSPARK_STACKED_CTX_KV.override(True):
+            self._check_v_scaled_dflash_attention()
+
+    def _check_v_scaled_dflash_attention(self):
+        bf16_pool = _pool(view=object(), k_buf=self.bf16_k, v_buf=self.bf16_v)
+        unscaled = self._dflash_draft(v_scale=None)
+        self.assertIsNotNone(
+            DSparkDraftMixin._fused_kv_write_layout(
+                unscaled, bf16_pool, project=lambda x: x
+            )
+        )
+        self.assertIsNotNone(DSparkDraftMixin._stacked_ctx_kv_params(unscaled))
+
+        v_scaled = self._dflash_draft(v_scale=2.0)
+        self.assertIsNone(
+            DSparkDraftMixin._fused_kv_write_layout(
+                v_scaled, bf16_pool, project=lambda x: x
+            )
+        )
+        self.assertIsNone(DSparkDraftMixin._stacked_ctx_kv_params(v_scaled))
+
+    def _plain_attn(self, radix_attn):
+        # DSparkMiniMaxAttention-like: no outer DFlash v_scale attribute.
+        return SimpleNamespace(
+            head_dim=HEAD_DIM,
+            kv_size=KV,
+            rotary_emb=self.rope,
+            k_norm=self.norm,
+            attn=radix_attn,
+        )
+
+    def _fp8_bufs(self):
+        if not supports_fused_kv_write_dtype(torch.float8_e4m3fn, DEVICE):
+            self.skipTest("FP8 fused KV writes are enabled on ROCm only")
+        k = torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.float8_e4m3fn)
+        return k, torch.zeros_like(k)
+
+    def _layout(self, draft, pool):
+        return DSparkDraftMixin._fused_kv_write_layout(draft, pool, project=lambda x: x)
+
+    def test_bf16_pool_ignores_layer_scales(self):
+        """A bf16 pool stores K/V unscaled, so even an unresolvable device scale is fine."""
+        device_scale = torch.tensor(0.5, device=DEVICE)
+        draft = _draft(
+            attn=self._plain_attn(_radix_attn(k_scale=device_scale)), norm=self.norm
+        )
+        pool = _pool(view=object(), k_buf=self.bf16_k, v_buf=self.bf16_v)
+        bundle = self._layout(draft, pool)
+        self.assertIsNotNone(bundle)
+        self.assertEqual(bundle.kv_cache_dtype, torch.bfloat16)
+        self.assertIsNone(bundle.k_scales)
+
+    def test_plain_fp8_pool_resolves_host_and_device_scales(self):
+        fp8_k, fp8_v = self._fp8_bufs()
+        radix = _radix_attn(
+            k_scale=torch.tensor(0.5, device=DEVICE), k_scale_float=0.5, v_scale=2.0
+        )
+        draft = _draft(attn=self._plain_attn(radix), norm=self.norm)
+        view = Mock(spec=MHAView, is_mxfp8=False, is_quantized_kv_cache=False)
+        bundle = self._layout(draft, _pool(view=view, k_buf=fp8_k, v_buf=fp8_v))
+        self.assertIsNotNone(bundle)
+        self.assertEqual(bundle.kv_cache_dtype, torch.float8_e4m3fn)
+        self.assertEqual(bundle.k_scales.tolist(), [0.5])
+        self.assertEqual(bundle.v_scales.tolist(), [2.0])
+        self.assertTrue(bundle.k_scale_is_tensor)
+        self.assertFalse(bundle.v_scale_is_tensor)
+
+    def test_fp8_pool_rejects_views_with_scale_sidecars(self):
+        fp8_k, fp8_v = self._fp8_bufs()
+        draft = _draft(attn=self._plain_attn(_radix_attn()), norm=self.norm)
+        for name, view in (
+            (
+                "mxfp8_view",
+                Mock(spec=MHAView, is_mxfp8=True, is_quantized_kv_cache=False),
+            ),
+            (
+                "quantized_view",
+                Mock(spec=MHAView, is_mxfp8=False, is_quantized_kv_cache=True),
+            ),
+            ("legacy_mxfp8_pool", Mock(spec=MHATokenToKVPoolMXFP8)),
+            ("unknown_view", object()),
+        ):
+            with self.subTest(view=name):
+                pool = _pool(view=view, k_buf=fp8_k, v_buf=fp8_v)
+                self.assertIsNone(self._layout(draft, pool))
+
+    def test_fp8_pool_rejects_device_scale_without_host_value(self):
+        fp8_k, fp8_v = self._fp8_bufs()
+        radix = _radix_attn(k_scale=torch.tensor(0.5, device=DEVICE))
+        draft = _draft(attn=self._plain_attn(radix), norm=self.norm)
+        view = Mock(spec=MHAView, is_mxfp8=False, is_quantized_kv_cache=False)
+        self.assertIsNone(
+            self._layout(draft, _pool(view=view, k_buf=fp8_k, v_buf=fp8_v))
+        )
 
 
 if __name__ == "__main__":
