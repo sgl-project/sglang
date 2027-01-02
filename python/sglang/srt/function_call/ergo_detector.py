@@ -19,7 +19,13 @@ class ErgoDetector(BaseFormatDetector):
         if p is None:
             raise ValueError("Ergo tokenizer has no CONTROL pieces; completion only.")
         eos = tokenizer.eos_token_id
-        allowed = {p.reasoning_open_id, p.function_open_id, p.close_id, eos}
+        allowed = {
+            p.reasoning_open_id,
+            p.reasoning_close_id,
+            p.function_open_id,
+            p.close_id,
+            eos,
+        }
         self._text_excluded_ids = sorted(set(tokenizer.all_special_ids) - allowed)
 
     def _no_text(self, *_, **__):
