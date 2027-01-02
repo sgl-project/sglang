@@ -128,6 +128,7 @@ class SpecTpSync:
         self._tp_group = tp_group
         # Parsed even on a single rank so a typo fails on every deployment.
         sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
+        self._configured_sites = sites
         self._sites = sites if tp_group.world_size > 1 else frozenset()
         if (
             envs.SGLANG_SPEC_TP_SYNC.is_set()
@@ -153,8 +154,9 @@ class SpecTpSync:
         return values
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
-        """Free GPU memory, reduced to the group minimum when ``site`` is on."""
-        distributed = self.enabled(site) and group.world_size > 1
+        """Free GPU memory, reduced to the group minimum when ``site`` is configured."""
+        # tp_group is a singleton under attn_tp=1 while group can span full TP.
+        distributed = site in self._configured_sites and group.world_size > 1
         return get_available_gpu_memory(
             device,
             gpu_id,
@@ -163,8 +165,8 @@ class SpecTpSync:
         )
 
     def group_all(self, site: SpecTpSyncSite, flag: bool, *, group) -> bool:
-        """``flag``, False when it is False on any rank of the group and ``site`` is on."""
-        if not self.enabled(site) or group.world_size <= 1:
+        """``flag``, False when it is False on any rank of the group and ``site`` is configured."""
+        if site not in self._configured_sites or group.world_size <= 1:
             return flag
         tensor = torch.tensor(int(flag), dtype=torch.int32)
         torch.distributed.all_reduce(
