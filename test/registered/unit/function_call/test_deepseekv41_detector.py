@@ -1,5 +1,6 @@
 """Unit tests for DeepSeekV41Detector (spaced DSML tags) -- no server, no model loading."""
 
+import itertools
 import json
 import unittest
 from typing import get_args
@@ -8,6 +9,7 @@ import xgrammar as xgr
 from xgrammar.structural_tag import JSONSchemaFormat
 from xgrammar.testing import _is_grammar_accept_string
 
+from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
@@ -219,6 +221,128 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
                     "[true, null, 2]", "invalid"
                 ),
             )
+        )
+
+    def _served_grammar(self, parameters):
+        """The grammar the backend compiles for one strict tool."""
+        tool = function_tool(name="f", parameters=parameters, strict=True)
+        _, tag = FunctionCallParser([tool], "deepseekv41").get_structure_constraint(
+            "required"
+        )
+        tag = json.loads(tag if isinstance(tag, str) else tag.model_dump_json())
+        XGrammarGrammarBackend._sanitize_structural_format(tag["format"])
+        return xgr.Grammar.from_structural_tag(json.dumps(tag))
+
+    def test_optional_parameters_stay_reachable_in_any_order(self):
+        values = {"n": 42, "b": True, "s1": "alpha", "s2": "beta"}
+        types = {"n": "integer", "b": "boolean", "s1": "string", "s2": "string"}
+
+        def accepts(grammar, keys):
+            output = self._render({key: values[key] for key in keys}, name="f")
+            return _is_grammar_accept_string(grammar, output)
+
+        for required in ([], ["s1"], ["s1", "s2"]):
+            grammar = self._served_grammar(
+                {
+                    "type": "object",
+                    "properties": {key: {"type": types[key]} for key in types},
+                    "required": required,
+                    "additionalProperties": False,
+                }
+            )
+            for size in range(len(types) + 1):
+                for keys in itertools.permutations(types, size):
+                    written = [key for key in keys if key in required]
+                    with self.subTest(required=required, keys=keys):
+                        self.assertEqual(accepts(grammar, keys), written == required)
+
+    def test_optional_object_parameters_are_still_checked(self):
+        cfg = {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": False,
+        }
+        schemas = {
+            "object": (cfg, "%s"),
+            "array": ({"type": "array", "items": cfg}, "[%s]"),
+            "nullable": ({"anyOf": [cfg, {"type": "null"}]}, "%s"),
+        }
+        for name, (schema, wrap) in schemas.items():
+            for required in ([], ["q"]):
+                grammar = self._served_grammar(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "q": {"type": "string"},
+                            "n": {"type": "integer"},
+                            "cfg": schema,
+                        },
+                        "required": required,
+                        "additionalProperties": False,
+                    }
+                )
+                for value, valid in (
+                    ('{"a": 1}', True),
+                    ('{"a": 1, "b": 2}', True),
+                    ('{"b": 2}', False),
+                    ('{"a": 1, "a": 2}', False),
+                ):
+                    for keys in itertools.permutations(("q", "n", "cfg")):
+                        with self.subTest(name=name, required=required, keys=keys):
+                            values = {"q": "x", "n": 1, "cfg": 0}
+                            output = self._render(
+                                {k: values[k] for k in keys}, name="f"
+                            )
+                            output = output.replace(">0<", f">{wrap % value}<")
+                            self.assertEqual(
+                                _is_grammar_accept_string(grammar, output), valid
+                            )
+
+    def test_call_without_parameters(self):
+        """The rendered call has a blank line where the parameters would be."""
+        output = self._render({}, name="f")
+        item = {"type": "object", "properties": {"a": {"type": "integer"}}}
+        for schema in ({"type": "integer"}, item):
+            for required in ([], ["x"]):
+                with self.subTest(schema=schema, required=required):
+                    grammar = self._served_grammar(
+                        {
+                            "type": "object",
+                            "properties": {"x": schema, "y": schema},
+                            "required": required,
+                        }
+                    )
+                    self.assertEqual(
+                        _is_grammar_accept_string(grammar, output), not required
+                    )
+
+    def test_split_object_keeps_references_and_rejects_repeated_required(self):
+        grammar = self._served_grammar(
+            {
+                "type": "object",
+                "properties": {
+                    "child": {"$ref": "#/properties/node"},
+                    "node": {"$ref": "#/$defs/Node"},
+                },
+                "required": ["node"],
+                "additionalProperties": False,
+                "$defs": {
+                    "Node": {
+                        "type": "object",
+                        "properties": {"id": {"type": "integer"}},
+                        "required": ["id"],
+                        "additionalProperties": False,
+                    }
+                },
+            }
+        )
+        good = self._render({"node": {"id": 1}, "child": {"id": 2}}, name="f")
+        self.assertTrue(_is_grammar_accept_string(grammar, good))
+        bad = self._render({"node": {"id": 1}, "child": {"id": "x"}}, name="f")
+        self.assertFalse(_is_grammar_accept_string(grammar, bad))
+        self.assertFalse(
+            _is_grammar_accept_string(grammar, good.replace('"child"', '"node"'))
         )
 
     def test_dsv41_root_ref_structural_tag_accepts_json_nested_child(self):

@@ -47,6 +47,7 @@ from sglang.srt.constrained.json_schema_validation import (
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
 from sglang.srt.function_call.glm4_moe_detector import glm47_thinking_grammar_prefix
+from sglang.srt.function_call.utils import localize_root_refs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -356,6 +357,91 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
         )
 
 
+_DSML_XML_STYLES = ("deepseek_xml", "deepseek_v4_1_xml")
+_SPLITTABLE_SCHEMA_KEYS = frozenset(
+    {
+        "$defs",
+        "$schema",
+        "additionalProperties",
+        "definitions",
+        "description",
+        "properties",
+        "required",
+        "title",
+        "type",
+    }
+)
+
+
+def _is_scalar_schema(schema: object) -> bool:
+    """Whether the schema surely admits no JSON object or array."""
+    if not isinstance(schema, dict) or "$ref" in schema:
+        return False
+    if "type" not in schema:
+        branches = schema.get("anyOf")
+        return isinstance(branches, list) and all(map(_is_scalar_schema, branches))
+    types = schema["type"]
+    types = types if isinstance(types, list) else [types]
+    return {"string", "integer", "number", "boolean", "null"}.issuperset(types)
+
+
+def _free_optional_dsml_parameters(fmt: Dict) -> None:
+    """Let optional parameters come before, between and after the required ones.
+
+    XGrammar takes the properties of an object in schema order, so a parameter the
+    model skipped can no longer be written. The required parameters keep that order,
+    which loses none of them.
+    """
+    schema = fmt.get("json_schema")
+    if (
+        fmt.get("style") not in _DSML_XML_STYLES
+        or fmt.get("any_order")
+        or not isinstance(schema, dict)
+        or not _SPLITTABLE_SCHEMA_KEYS.issuperset(schema)
+        or schema.get("type", "object") != "object"
+        or schema.get("additionalProperties") not in (None, False)
+    ):
+        return
+    # Splitting the object would break references into its own structure.
+    schema = localize_root_refs(schema, schema)
+    properties = schema.get("properties")
+    required = schema.get("required") or []
+    if (
+        not isinstance(properties, dict)
+        or not isinstance(required, list)
+        or not all(isinstance(key, str) and key in properties for key in required)
+    ):
+        return
+    if len(properties) < 2 or properties.keys() <= set(required):
+        return
+
+    def part(names: List[str], any_order: bool = False) -> Dict:
+        part_schema = {
+            **schema,
+            "properties": {name: properties[name] for name in names},
+            "required": [] if any_order else names,
+            "additionalProperties": False,
+        }
+        return {**fmt, "any_order": any_order, "json_schema": part_schema}
+
+    # NOTE: in xgrammar 0.2.9, any_order=True admits calls without a required
+    # parameter (mlc-ai/xgrammar#1126 is not in a release yet) and drops the checks
+    # on required and repeated keys of nested JSON objects. So it only covers the
+    # optional scalars, which keeps the grammar small.
+    optional = [name for name in properties if name not in required]
+    scalars = [name for name in optional if _is_scalar_schema(properties[name])]
+    gap = part(scalars, any_order=True)
+    if len(scalars) < len(optional):
+        nested = [part([name]) for name in optional if name not in scalars]
+        gap = {"type": "star", "content": {"type": "or", "elements": [gap, *nested]}}
+    elements = [gap]
+    for name in properties:
+        if name in required:
+            elements += [part([name]), gap]
+    fmt.clear()
+    fmt.update(type="sequence", elements=elements)
+
+
 class XGrammarGrammarBackend(BaseGrammarBackend):
     def __init__(
         self,
@@ -495,7 +581,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
 
     @staticmethod
     def _sanitize_structural_format(structural_format):
-        """Recursively replace missing json_schema fields with an empty schema."""
+        """Prepare every json_schema format in the tag for compilation, in place."""
         if not isinstance(structural_format, dict):
             return
 
@@ -503,6 +589,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         if fmt_type in {"json_schema", "qwen_xml_parameter"}:
             if structural_format.get("json_schema") is None:
                 structural_format["json_schema"] = {}
+            _free_optional_dsml_parameters(structural_format)
 
         if fmt_type == "tag":
             XGrammarGrammarBackend._sanitize_structural_format(
