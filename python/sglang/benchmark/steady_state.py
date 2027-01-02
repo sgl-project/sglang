@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -103,14 +105,41 @@ def find_steady_state_window(
     )
 
 
-def _token_timestamps(output: RequestFuncOutput) -> List[float]:
+def _count_chunks_in_window(
+    output: RequestFuncOutput,
+    window: ConcurrencyWindow,
+    tokens_per_chunk: float,
+    tokens_per_second: np.ndarray | None,
+) -> int:
+    offset = output.ttft
     # The fallback length may be a request cap, not a reported token count.
     if output.ttft == 0.0 and not output.itl and output.output_len_reported:
-        return [output.start_time + output.latency]
-    timestamps = [output.start_time + output.ttft]
-    for inter_token_latency in output.itl:
-        timestamps.append(timestamps[-1] + inter_token_latency)
-    return timestamps
+        offset = output.latency
+    first = output.start_time + offset
+
+    # Avoid NumPy setup for short streams and usage-only responses.
+    if len(output.itl) < 64:
+        count = 0
+        for timestamp in accumulate(output.itl, initial=first):
+            if window.start <= timestamp <= window.end:
+                count += 1
+                if tokens_per_second is not None:
+                    bucket = max(0, math.ceil(timestamp - window.start) - 1)
+                    tokens_per_second[bucket] += tokens_per_chunk
+        return count
+
+    # Start the cumulative sum at the absolute timestamp to preserve rounding.
+    times = np.empty(len(output.itl) + 1)
+    times[0] = first
+    times[1:] = output.itl
+    np.cumsum(times, out=times)
+    selected = times[(times >= window.start) & (times <= window.end)]
+    if tokens_per_second is not None:
+        # Exact second boundaries belong to the preceding bucket.
+        buckets = np.ceil(selected - window.start).astype(np.intp) - 1
+        np.maximum(buckets, 0, out=buckets)
+        np.add.at(tokens_per_second, buckets, tokens_per_chunk)
+    return len(selected)
 
 
 def _output_tokens_in_window(
@@ -118,10 +147,11 @@ def _output_tokens_in_window(
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
     window: ConcurrencyWindow,
-) -> Tuple[float, float, List[Tuple[float, float]]]:
+    *,
+    tokens_per_second: np.ndarray | None = None,
+) -> tuple[float, float]:
     output_tokens = 0.0
     retokenized_tokens = 0.0
-    token_events: List[Tuple[float, float]] = []
 
     for output, output_len, retokenized_len in zip(
         outputs, output_lens, retokenized_output_lens
@@ -129,22 +159,18 @@ def _output_tokens_in_window(
         if not output.success or output.latency <= 0:
             continue
 
-        timestamps = _token_timestamps(output)
-        timestamps_in_window = [
-            timestamp
-            for timestamp in timestamps
-            if window.start <= timestamp <= window.end
-        ]
-        fraction_in_window = len(timestamps_in_window) / len(timestamps)
+        chunk_count = 1 + len(output.itl)
+        chunks_in_window = _count_chunks_in_window(
+            output,
+            window,
+            tokens_per_chunk=output_len / chunk_count,
+            tokens_per_second=tokens_per_second,
+        )
+        fraction_in_window = chunks_in_window / chunk_count
         output_tokens += output_len * fraction_in_window
         retokenized_tokens += retokenized_len * fraction_in_window
 
-        event_weight = output_len / len(timestamps)
-        token_events.extend(
-            (timestamp, event_weight) for timestamp in timestamps_in_window
-        )
-
-    return output_tokens, retokenized_tokens, token_events
+    return output_tokens, retokenized_tokens
 
 
 def calculate_steady_state_metrics(
@@ -181,11 +207,13 @@ def calculate_steady_state_metrics(
     retokenized_output_lens = [
         retokenize_output_len(output, tokenizer) for output in outputs
     ]
-    total_output, total_output_retokenized, token_events = _output_tokens_in_window(
+    tokens_per_second = np.zeros(math.ceil(window.duration))
+    total_output, total_output_retokenized = _output_tokens_in_window(
         outputs,
         output_lens,
         retokenized_output_lens,
         window,
+        tokens_per_second=tokens_per_second,
     )
 
     successful = [output for output in outputs if output.success and output.latency > 0]
@@ -201,17 +229,6 @@ def calculate_steady_state_metrics(
         )
         for output in successful
     )
-
-    duration_seconds = max(1, int(np.ceil(window.duration)))
-    tokens_per_second = np.zeros(duration_seconds)
-    for token_time, token_weight in token_events:
-        elapsed = max(0.0, token_time - window.start)
-        # A token exactly on a second boundary belongs to the second that just
-        # ended. In particular, a token at window.end must not be folded into
-        # a bucket that already contains the preceding second's tokens.
-        bucket = max(0, int(np.ceil(elapsed)) - 1)
-        bucket = min(bucket, duration_seconds - 1)
-        tokens_per_second[bucket] += token_weight
 
     return SteadyStateMetrics(
         concurrency_ratio=concurrency_ratio,
@@ -245,7 +262,7 @@ def steady_state_output_throughput(
         stacklevel=2,
     )
     window = find_steady_state_window(outputs, concurrency_ratio)
-    output_tokens, retokenized_tokens, _ = _output_tokens_in_window(
+    output_tokens, retokenized_tokens = _output_tokens_in_window(
         outputs, output_lens, retokenized_output_lens, window
     )
     return (
