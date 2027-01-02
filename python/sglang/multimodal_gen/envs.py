@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_SYNC_STAGE_PROFILING: bool
     SGLANG_PERF_LOG_DIR: str | None
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool
+    SGLANG_AUTO_RESIDENCY_CACHE: bool
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool
@@ -384,6 +385,9 @@ _register_str("SGLANG_PERF_LOG_DIR")
 # under `--performance-mode auto` with server warmup. Set to disable the
 # promotion without giving up the rest of the auto performance policy.
 _register_bool("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY")
+# Enable the disk cache for auto-residency warmup calibration measurements.
+# Set to 0/false to force fresh probes without reading or writing cache files.
+_register_bool("SGLANG_AUTO_RESIDENCY_CACHE", "true")
 # Plan slots in the MiniMax-H3 --minimax-h3-adaln-online GPU slab
 # (9.25 MiB per slot-timestep; 64 x width 4 = 2.31 GiB). A request needs
 # up to num_inference_steps slots; the default covers the 50-step

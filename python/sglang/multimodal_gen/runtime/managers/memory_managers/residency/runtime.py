@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 import msgspec
 
@@ -342,7 +342,12 @@ class RuntimeResidencyGovernor:
     before trusting warmed shapes, with 5% budget headroom.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_oom_demotion: Callable[[], None] | None = None,
+    ) -> None:
+        self._on_oom_demotion = on_oom_demotion
         self.records: list[WarmupMemoryRecord] = []
         self.calibrated_budget_bytes = 0
         self.calibrated_residents: frozenset[str] = frozenset()
@@ -509,10 +514,16 @@ class RuntimeResidencyGovernor:
         self._failed_demotion = None
 
     def record_round(
-        self, plan: AutoResidencyPlan, applied: list[AppliedResidencyChange]
+        self,
+        plan: AutoResidencyPlan,
+        applied: list[AppliedResidencyChange],
+        *,
+        from_oom: bool = False,
     ) -> None:
         self.rounds.append(RuntimeRound(plan=plan, applied=applied))
         self._placement_changed()
+        if from_oom and self._on_oom_demotion is not None:
+            self._on_oom_demotion()
 
     def pop_round(self) -> RuntimeRound:
         self._placement_changed()

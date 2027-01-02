@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 
 from tqdm.auto import tqdm
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.nomas import NomasPipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
@@ -436,6 +437,81 @@ async def _warm_replica(
             raise RuntimeError(response.error)
 
 
+def _should_check_calibration_cache(
+    server_args: ServerArgs,
+    warmup_reqs: list[Req],
+    *,
+    rewarm: bool,
+) -> bool:
+    if rewarm or len(warmup_reqs) <= 1 or not envs.SGLANG_AUTO_RESIDENCY_CACHE:
+        return False
+    first_req = warmup_reqs[0]
+    if (
+        not isinstance(first_req, Req)
+        or first_req.metrics is None
+        or not first_req.metrics.auto_residency_calibration
+    ):
+        return False
+    return auto_residency_skip_reason(server_args) is None
+
+
+async def _calibration_cache_hit(
+    forward: Callable[..., Awaitable[OutputBatch]],
+) -> bool:
+    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+        AutoResidencyReq,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+        PLACEMENT_STATUS_CACHE_HIT,
+    )
+
+    try:
+        response = await forward(AutoResidencyReq(action="check_cache"))
+    except Exception as error:
+        logger.warning(
+            "Auto residency calibration cache check failed (%s); "
+            "falling back to full calibration probes.",
+            error,
+        )
+        return False
+    if response.fatal_error is not None:
+        raise RuntimeError(response.error or response.fatal_error)
+    if response.error is not None:
+        logger.warning(
+            "Auto residency calibration cache check returned an error (%s); "
+            "falling back to full calibration probes.",
+            response.error,
+        )
+        return False
+    return _auto_residency_status(response) == PLACEMENT_STATUS_CACHE_HIT
+
+
+async def _warm_all_replicas(
+    server_args: ServerArgs,
+    forward: Callable[..., Awaitable[OutputBatch]],
+    warmup_reqs: list[Req],
+) -> None:
+    # let every replica finish before judging, so a failed one does not
+    # leave its siblings warming in the background of live traffic
+    results = await asyncio.gather(
+        *(
+            _warm_replica(server_args, forward, replica, warmup_reqs)
+            for replica in range(len(server_args.scheduler_endpoints))
+        ),
+        return_exceptions=True,
+    )
+    # Only a worker's probe OOM is recoverable. Never hide a different
+    # replica's fatal error behind the first replica's OOM.
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(
+            result, AutoResidencyProbeOOM
+        ):
+            raise result
+    for result in results:
+        if isinstance(result, AutoResidencyProbeOOM):
+            raise result
+
+
 async def run_async_client_warmup(
     server_args: ServerArgs,
     forward: Callable[..., Awaitable[OutputBatch]],
@@ -466,25 +542,14 @@ async def run_async_client_warmup(
             rewarm=rewarm,
             step_limit=step_limit,
         )
-        # let every replica finish before judging, so a failed one does not
-        # leave its siblings warming in the background of live traffic
-        results = await asyncio.gather(
-            *(
-                _warm_replica(server_args, forward, replica, warmup_reqs)
-                for replica in range(len(server_args.scheduler_endpoints))
-            ),
-            return_exceptions=True,
-        )
-        # Only a worker's probe OOM is recoverable. Never hide a different
-        # replica's fatal error behind the first replica's OOM.
-        for result in results:
-            if isinstance(result, BaseException) and not isinstance(
-                result, AutoResidencyProbeOOM
-            ):
-                raise result
-        for result in results:
-            if isinstance(result, AutoResidencyProbeOOM):
-                raise result
+        if _should_check_calibration_cache(server_args, warmup_reqs, rewarm=rewarm):
+            await _warm_all_replicas(server_args, forward, warmup_reqs[:1])
+            if check_backend is not None:
+                check_backend()
+            if not await _calibration_cache_hit(forward):
+                await _warm_all_replicas(server_args, forward, warmup_reqs[1:])
+        else:
+            await _warm_all_replicas(server_args, forward, warmup_reqs)
     except Exception:
         if check_backend is not None:
             check_backend()
@@ -645,6 +710,10 @@ class SchedulerWarmupMixin:
             )
 
         if progress_n >= self._warmup_progress_bar.total:
+            self._finish_warmup_progress_bar()
+
+    def _finish_warmup_progress_bar(self) -> None:
+        if self._warmup_progress_bar is not None:
             self._warmup_progress_bar.close()
             self._warmup_progress_bar = None
 
