@@ -238,6 +238,16 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         function_name = self._buffer[name_start:name_end]
+        if tools and self._drops_undefined_tool(function_name, tools):
+            # detect_and_parse drops an invoke to an undeclared name via
+            # parse_base_json; skip the invoke whole instead of streaming it.
+            invoke_end = self._buffer.find(self.INVOKE_SUFFIX, name_end)
+            if invoke_end == -1:
+                return False
+            logger.warning(f"Invalid function name: {function_name}")
+            self._buffer = self._buffer[invoke_end + len(self.INVOKE_SUFFIX) :]
+            return True
+
         self._buffer = self._buffer[name_end + len('">') :]
         self._current_function_name = function_name
         self._current_function_schema = self._get_function_parameters_schema(
