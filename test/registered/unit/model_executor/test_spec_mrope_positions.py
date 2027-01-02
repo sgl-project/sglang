@@ -17,7 +17,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 _CPU = types.SimpleNamespace(device=torch.device("cpu"))
 
 
-def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
+def _mrope_positions(*, positions, mm_inputs, verify_lens=None, seq_positions=None):
     layout = (
         None
         if verify_lens is None
@@ -37,7 +37,9 @@ def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
         multimodal_inputs=mm_inputs,
         spec_info=types.SimpleNamespace(positions=positions),
     )
-    ForwardBatch.compute_spec_mrope_positions(forward_batch, _CPU, batch)
+    ForwardBatch.compute_spec_mrope_positions(
+        forward_batch, _CPU, batch, seq_positions=seq_positions
+    )
     return forward_batch.mrope_positions
 
 
@@ -63,6 +65,36 @@ def test_multimodal_ragged_verify_adds_each_requests_delta():
     )
     expected = torch.tensor([6, 7, 20, 39, 40, 41, 0, 0])
     assert (mrope == expected).all()
+
+
+def test_explicit_seq_positions_preserves_ragged_verify_layout():
+    positions = torch.tensor([10, 11, 12, 20])
+    mrope = _mrope_positions(
+        positions=positions,
+        seq_positions=positions,
+        mm_inputs=[_image(-4), _image(5)],
+        verify_lens=[3, 1],
+    )
+    assert torch.equal(mrope, torch.tensor([[6, 7, 8, 25]] * 3))
+    from sglang.srt.model_executor.forward_batch_info import draft_input_position_shift
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    try:
+        for algo, exp in (
+            (SpeculativeAlgorithm.EAGLE, 1),
+            (SpeculativeAlgorithm.FROZEN_KV_MTP, 0),
+            (SpeculativeAlgorithm.EAGLE3, 0),
+        ):
+            mr = types.SimpleNamespace(is_draft_worker=True, spec_algorithm=algo)
+            assert draft_input_position_shift(mr, ForwardMode.DECODE) == exp
+    finally:
+        reset_context()
+    fake_mr = types.SimpleNamespace(spec_algorithm=types.SimpleNamespace(is_standalone=lambda: False))  # fmt: skip
+    assert draft_input_position_shift(fake_mr, ForwardMode.DRAFT_EXTEND_V2) == 0
+    assert draft_input_position_shift(types.SimpleNamespace(is_draft_worker=True, spec_algorithm=SpeculativeAlgorithm.EAGLE), ForwardMode.DRAFT_EXTEND_V2) == 1  # fmt: skip
 
 
 if __name__ == "__main__":

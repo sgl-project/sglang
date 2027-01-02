@@ -822,6 +822,23 @@ class EncoderPreprocessor:
                 second_per_grid_ts, dtype=torch.float32
             )
             processor_input["second_per_grid_ts"] = second_per_grid_ts_tensor
+        elif "glm" in self.model_type:
+            metas = video_processor_kwargs.get("video_metadata")
+            if metas is None and "_dp_meta" in video_processor_kwargs:
+                metas = [video_processor_kwargs["_dp_meta"]]
+            if metas is not None:
+                step = getattr(self.video_processor, "temporal_patch_size", 2) or 2
+                processor_input["video_timestamps"] = [
+                    [
+                        idx / (m.get("fps") or 24)
+                        for idx in list(
+                            m.get("frames_indices")
+                            if "frames_indices" in m
+                            else m.get("global_indices", ())
+                        )[::step]
+                    ]
+                    for m in metas
+                ]
 
         return processor_input
 

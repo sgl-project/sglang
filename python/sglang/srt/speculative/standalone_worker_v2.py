@@ -21,12 +21,10 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
         )
 
     def _init_dsa_index_share_state(self) -> None:
+        hf_config = self.draft_runner.model_config.hf_config
         self.index_share_for_mtp_iteration = (
-            getattr(
-                self.draft_runner.model_config.hf_config,
-                "index_share_for_mtp_iteration",
-                False,
-            )
+            getattr(hf_config, "index_share_for_mtp_iteration", False)
+            and not getattr(hf_config, "dsa_draft_attends_to_own_chain", False)
             and self.topk == 1
         )
         self.dsa_seed_topk_width = None

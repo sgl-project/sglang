@@ -79,6 +79,7 @@ class Glm5NextTextConfig(PretrainedConfig):
     model_type = "glm5_next_text"
     base_config_key = "text_config"
     keys_to_ignore_at_inference = ["past_key_values"]
+    dsa_draft_attends_to_own_chain = True
 
     def __init__(
         self,
@@ -281,6 +282,7 @@ class Glm5NextVisionConfig(GlmOcrVisionConfig):
 
 class Glm5NextConfig(PretrainedConfig):
     model_type = "glm5_next"
+    dsa_draft_attends_to_own_chain = True
     sub_configs = {
         "vision_config": Glm5NextVisionConfig,
         "text_config": Glm5NextTextConfig,

@@ -2371,6 +2371,41 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertIsNone(processed.tool_call_constraint)
 
+    def test_glm47_grammar_uses_resolved_template_thinking(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.tool_call_parser = "glm47"
+        named = ToolChoice(function=ToolChoiceFuncName(name="probe"))
+        on = ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True)
+        off = ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=False)  # fmt: skip
+        ps = {"type": "object", "properties": {}, "additionalProperties": False}
+        call = "<tool_call>probe</tool_call>"
+        for p_name, cfg, kw, ch, st, en in (
+            ("glm45", on, {"enable_thinking": False}, "auto", False, False),
+            ("glm45", on, {}, "auto", False, True),
+            ("glm45", off, {}, "required", True, False),
+            (None, on, {}, named, False, True),
+        ):
+            self.chat.reasoning_parser = p_name
+            self.chat._reasoning_detector = ReasoningParser(p_name).detector if p_name else None  # fmt: skip
+            self.template_manager.reasoning_config = cfg
+            t = Tool(function=Function(name="probe", parameters=ps, strict=st))
+            req = ChatCompletionRequest(
+                model="x", messages=[{"role": "user", "content": "x"}],
+                tools=[t], tool_choice=ch, chat_template_kwargs=kw,
+            )  # fmt: skip
+            res = self.chat._process_messages(req, is_multimodal=False)
+            self.assertEqual(res.require_reasoning, bool(p_name) and en)
+            kind, cst = res.tool_call_constraint
+            if st:
+                ok = _is_grammar_accept_string(Grammar.from_structural_tag(cst), call)
+                self.assertEqual((kind, ok), ("structural_tag", True))
+            else:
+                g = Grammar.from_ebnf(cst)
+                got = [_is_grammar_accept_string(g, s) for s in ("Plan</think>" + call, call)]  # fmt: skip
+                self.assertEqual(got, [en, not en])
+
     def test_glm47_full_assistant_opt_out_preserves_required_fallback(self):
         self.chat.tool_call_parser = "glm47"
         tool = {

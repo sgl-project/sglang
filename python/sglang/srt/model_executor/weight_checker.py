@@ -69,8 +69,10 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "inv_freq",
     "freqs_cis",
     "expert_mask_gpu",
-    # MRotaryEmbedding's int64 rotary-lane -> position-axis map
+    # MRotaryEmbedding's int64 rotary-lane -> position-axis / row-lookup maps
     "axis_map",
+    "_row_axes",
+    "_row_lanes",
 )
 
 

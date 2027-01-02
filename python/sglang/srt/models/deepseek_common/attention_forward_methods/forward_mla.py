@@ -39,6 +39,7 @@ from sglang.srt.layers.dcp.layout import (
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm
+from sglang.srt.layers.rotary_embedding.mrope import is_mrope_rotary_emb
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1431,7 +1432,10 @@ class DeepseekMLAForwardMixin:
         """
         Check if we should skip rope and do fused rope+quantize for TRTLLM MLA decode in fp8_e4m3 path.
         """
-        if self.rotary_emb is None:
+        # Fused FP8 RoPE+quantize (mla_rope_quantize_fp8) only accepts 1-D
+        # linear positions; multimodal M-RoPE and its position delta require
+        # eager RoPE before backend quantization.
+        if self.rotary_emb is None or is_mrope_rotary_emb(self.rotary_emb):
             return False
         if self.current_attention_backend == "dsa":
             return (
@@ -1440,8 +1444,7 @@ class DeepseekMLAForwardMixin:
             ) and get_attn_backend().kv_cache_dtype == torch.float8_e4m3fn
 
         return (
-            self.rotary_emb is not None
-            and self.current_attention_backend in ("trtllm_mla", "cutedsl_mla")
+            self.current_attention_backend in ("trtllm_mla", "cutedsl_mla")
             and (
                 forward_batch.forward_mode.is_decode_or_idle()
                 or forward_batch.forward_mode.is_target_verify()

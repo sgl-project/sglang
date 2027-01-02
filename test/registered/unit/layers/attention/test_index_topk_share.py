@@ -164,5 +164,72 @@ def test_invalid_ragged_indices_are_not_clamped(invalid, path):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
 
 
+@pytest.mark.parametrize("flattened", [True, False])
+def test_cp_interleave_ragged_seed_translates_before_gather_and_empty_shard(flattened):
+    from types import MethodType
+
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)
+    gm = Mock(return_value=TopkTransformMethod.RAGGED)
+
+    def _mk(t, lens):
+        fl = (torch.cat([t[i, :n] for i, n in enumerate(lens)]) if lens else i32([])) if flattened else None  # fmt: skip
+        md = SimpleNamespace(page_table_1=t, page_table_1_flattened=fl, indexer_seq_lens_cpu=i32(lens))  # fmt: skip
+        b = SimpleNamespace(use_fused_topk=True, get_topk_transform_method=gm, forward_metadata=md)  # fmt: skip
+        b.resolve = lambda _: b
+        b.prepare_mtp_seed_indices = MethodType(DeepseekSparseAttnBackend.prepare_mtp_seed_indices, b)  # fmt: skip
+        return b
+
+    bs = [_mk(i32([[10, 11, 0], [30, 31, 32]]), [2, 3]), _mk(i32([[20, 21, 22, 23, 24], [30, 31, 32, 0, 0]]), [5, 3])]  # fmt: skip
+    ls = [i32([[1, 0, -1], [4, 2, -1], [-1, -1, -1]]), i32([[4, 0, -1], [7, 5, -1], [-1, -1, -1]])]  # fmt: skip
+    tr = [b.prepare_mtp_seed_indices(x, ForwardMode.EXTEND) for b, x in zip(bs, ls)]
+    for r, (b, lk) in enumerate(zip(bs, ls)):
+        cap, sent = torch.full((4, 3), -99, dtype=torch.int32), []
+        si = SimpleNamespace(dsa_seed_topk_capture=cap, dsa_seed_topk_select=i32([0, 1, 3]).long())  # fmt: skip
+        fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND, reuse_dsa_topk_indices=False, spec_info=si)  # fmt: skip
+        g = lambda x, _f, r=r: sent.append(x.clone()) or torch.stack([x[:2] if i == r else tr[i][:2] for i in (0, 1)], 1).reshape(4, -1)  # fmt: skip
+        with patch.object(index_topk_share, "get_attn_backend", lambda: b), patch.object(index_topk_share, "is_cp_active", lambda _: True), patch.object(index_topk_share, "cp_gather_after_forward", g):  # fmt: skip
+            st = IndexTopKShareState.from_mtp_carry(fb)
+            st.update(lk)
+            assert not sent
+            st.publish()
+        torch.testing.assert_close(sent[0], tr[r])
+        torch.testing.assert_close(cap[:-1], i32([[11, 10, -1], [24, 20, -1], [32, 30, -1]]))  # fmt: skip
+    eb, pad = _mk(torch.empty((0, 0), dtype=torch.int32), []), torch.full((2, 3), -1, dtype=torch.int32)  # fmt: skip
+    assert eb.prepare_mtp_seed_indices(torch.empty((0, 3), dtype=torch.int32), ForwardMode.EXTEND).shape == (0, 3)  # fmt: skip
+    torch.testing.assert_close(eb.prepare_mtp_seed_indices(pad, ForwardMode.EXTEND), pad)  # fmt: skip
+    with pytest.raises(IndexError):
+        eb.prepare_mtp_seed_indices(i32([[0, -1, -1]]), ForwardMode.EXTEND)
+
+
+def test_own_chain_draft_disables_mtp_seed_reuse_across_page_boundary():
+    from sglang.srt.configs.glm5_next import Glm5NextConfig
+    from sglang.srt.disaggregation.utils import get_dsa_seed_metadata_dim
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.speculative import eagle_draft_extend
+    from sglang.srt.speculative.standalone_worker_v2 import StandaloneWorkerV2
+
+    cfg = Glm5NextConfig(index_topk=65, index_share_for_mtp_iteration=True, index_kpool=1)  # fmt: skip
+    cfg.architectures = ["Glm5NextForConditionalGenerationNextN"]
+    dr, sw = SimpleNamespace(model_config=SimpleNamespace(hf_config=cfg)), SimpleNamespace(topk=1)  # fmt: skip
+    sw.draft_runner = dr
+    with patch.object(eagle_draft_extend, "_is_mlu", False):
+        st = eagle_draft_extend.init_dsa_index_share_state(dr, topk=1)
+    StandaloneWorkerV2._init_dsa_index_share_state(sw)
+    assert (st.enabled, st.seed_from_draft_extend, st.seed_topk_width, get_dsa_seed_metadata_dim(cfg), sw.index_share_for_mtp_iteration) == (False, False, None, 0, False)  # fmt: skip
+    fb = _batch(reuse=False, carried=torch.cat((torch.arange(64, dtype=torch.int32), torch.tensor([-1], dtype=torch.int32))).view(1, 65))  # fmt: skip
+    with IndexTopKShareState.mtp_iteration(fb, enabled=st.enabled, keep_carry_seed=st.seed_from_draft_extend):  # fmt: skip
+        assert IndexTopKShareState.from_mtp_carry(fb).topk_indices is None
+    seq65, pt1 = torch.tensor([65], dtype=torch.int32), torch.arange(128, dtype=torch.int32).view(1, 128)  # fmt: skip
+    amd = SimpleNamespace(real_page_table=pt1, page_table_1=pt1, dsa_seqlens_expanded=seq65, cu_seqlens_q=None, topk_indices_offset=None)  # fmt: skip
+    im = DSAIndexerMetadata(amd, TopkTransformMethod.PAGED, DSATopKBackend("torch"), force_unfused_topk=True)  # fmt: skip
+    lg = torch.arange(128, dtype=torch.float32).view(1, 128)
+    lg[0, 65:] = float("-inf")
+    with envs.SGLANG_DSA_FUSE_TOPK.override(False):
+        eager, graph = im.topk_transform(lg, 65), im.topk_transform(lg, 65, ke_offset=seq65, row_slice=slice(0, 1))  # fmt: skip
+    assert torch.equal(eager, graph) and set(eager[0].tolist()) == set(range(65))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

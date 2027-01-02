@@ -29,7 +29,7 @@ def inputs(lengths, requests):
     )
 
 
-def make_backend(mode, seq, req, *, fusion=True, index_kpool=POOL, drop_wide=False):
+def make_backend(mode, seq, req, *, fusion=True, index_kpool=POOL, drop_wide=False, draft_decode_len=0):  # fmt: skip
     backend = object.__new__(DeepseekSparseAttnBackend)
     backend.device = torch.device("cuda")
     backend.device_sm_major = torch.cuda.get_device_capability()[0]
@@ -41,6 +41,7 @@ def make_backend(mode, seq, req, *, fusion=True, index_kpool=POOL, drop_wide=Fal
     backend.dsa_index_topk = TOPK
     backend.dsa_index_kpool = index_kpool
     backend.speculative_num_draft_tokens = NEXT_N
+    backend.draft_decode_len = draft_decode_len
     backend.dsa_drop_wide_page_table = drop_wide
     backend.dsa_decode_impl = "fa3"
     backend.dsa_prefill_impl = "fa3"
@@ -104,6 +105,10 @@ def tensor_buffers(metadata):
         value = getattr(metadata, field.name)
         if isinstance(value, torch.Tensor):
             result[field.name] = value
+        elif isinstance(value, tuple):
+            for idx, elem in enumerate(value):
+                if isinstance(elem, torch.Tensor):
+                    result[f"{field.name}.{idx}"] = elem
     if metadata.kpool_write_plan is not None:
         for field in fields(metadata.kpool_write_plan):
             value = getattr(metadata.kpool_write_plan, field.name)
@@ -121,6 +126,12 @@ def addresses(metadata):
 def _topk_v2_plan_lengths(metadata, name):
     if name == "topk_v2_plan":
         return metadata.dsa_seqlens_expanded
+    if name.startswith("topk_v2_chunk_plans."):
+        idx = int(name.split(".", 1)[1])
+        plans = metadata.topk_v2_chunk_plans
+        start = sum(p.shape[0] - 1 for p in plans[:idx])
+        rows = plans[idx].shape[0] - 1
+        return metadata.dsa_seqlens_expanded[start : start + rows]
     if name == "pooled_topk_v2_plan":
         return metadata.pooled_cache_seqlens_int32
     if name == "kpool.pool_topk_v2_plan":

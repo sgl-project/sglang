@@ -623,6 +623,16 @@ def _stream(parser_name: str, chunks: List[str]):
 
 
 class TestStreamingChunkBoundaries(CustomTestCase):
+    def test_glm47_eos_does_not_repeat_or_expose_active_calls(self):
+        first = SAMPLES["glm47"].calls[0]
+        for text in ("hello", "hello <", first, first[:20], first[:-14]):
+            parser = FunctionCallParser(TOOLS, "glm47")
+            normal, calls = parser.parse_stream_chunk(text)
+            tail, end_calls = parser.parse_stream_end()
+            self.assertEqual(normal + tail, text if "<tool_call>" not in text else "")
+            self.assertEqual(end_calls, [])
+            self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_every_registered_parser_is_covered(self):
         self.assertEqual(
             set(SAMPLES) | set(NOT_COVERED), set(FunctionCallParser.ToolCallParserEnum)

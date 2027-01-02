@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
@@ -86,6 +87,24 @@ def _align_pipeline_layers(layers: list, layer_model) -> list:
     return (
         [None] * start_layer + layers + [None] * (len(layer_model.layers) - end_layer)
     )
+
+
+class _SingleDecoderLayerView:
+    # Expose single-decoder MTP draft blocks as [decoder] during graph capture
+    # without mutating hasattr(model, "layers") for callers outside capture.
+    def __init__(self, model: Any):
+        self._model = model
+        self.layers = [model.decoder]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+
+def _single_decoder_layer_view(layer_model: Any) -> Any:
+    decoder = getattr(layer_model, "decoder", None)
+    if decoder is None or not hasattr(decoder, "self_attn"):
+        return layer_model
+    return _SingleDecoderLayerView(layer_model)
 
 
 def has_standard_gqa_for_all_local_layers(
@@ -715,6 +734,17 @@ def capture_prefill_graph(
     layer_model = language_model
     while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
         layer_model = layer_model.model
+
+    if not hasattr(layer_model, "layers") and role == "draft":
+        # lazy: eagle_draft_extend imports ModelRunner, which imports cuda_graph_setup
+        from sglang.srt.speculative.eagle_draft_extend import (
+            init_dsa_index_share_state,
+        )
+
+        if not init_dsa_index_share_state(
+            model_runner, topk=get_spec().speculative_eagle_topk or 0
+        ).seed_from_draft_extend:
+            layer_model = _single_decoder_layer_view(layer_model)
 
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(

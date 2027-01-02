@@ -188,6 +188,7 @@ from sglang.srt.parser.response_template import (
     tool_close_tokens,
 )
 from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
     detect_inline_system_support,
     is_qwen4_checkpoint,
 )
@@ -3428,12 +3429,16 @@ class OpenAIServingChat(OpenAIServingBase):
                         )
                 if tool_call_constraint is None:
                     if parser.uses_full_assistant_constraint():
-                        enable_thinking = (request.chat_template_kwargs or {}).get(
-                            "enable_thinking"
-                        )
-                        constraint_thinking_mode = (
-                            True if enable_thinking is None else bool(enable_thinking)
-                        )
+                        config = self.template_manager.reasoning_config
+                        if config is None:
+                            en = (request.chat_template_kwargs or {}).get(
+                                "enable_thinking"
+                            )
+                            constraint_thinking_mode = True if en is None else bool(en)
+                        else:
+                            constraint_thinking_mode = self._template_thinking_enabled(
+                                request, config
+                            )
                     else:
                         constraint_thinking_mode = xgrammar_reasoning
                     tool_call_constraint = self._tool_call_constraint(
@@ -5646,6 +5651,12 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             return False
 
+        return self._template_thinking_enabled(request, config)
+
+    @staticmethod
+    def _template_thinking_enabled(
+        request: ChatCompletionRequest, config: ReasoningToggleConfig
+    ) -> bool:
         if config.special_case == "always":
             return True
 

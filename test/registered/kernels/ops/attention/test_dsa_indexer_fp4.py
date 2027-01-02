@@ -118,6 +118,33 @@ class TestDSAIndexerFp4(CustomTestCase):
                 topk_indices, self.batch_size, q_len, self.config["index_topk"]
             )
             self.assertEqual(topk_indices.dtype, torch.int32)
+            if fp4 and forward_mode == ForwardMode.EXTEND:
+                from sglang.srt.layers.attention import mqa_logits_utils as mu
+
+                meta = self.backend.get_indexer_metadata(
+                    self.config["layer_id"], forward_batch
+                )
+                k_raw, k_scale = (
+                    self.model_runner.token_to_kv_pool.get_index_k_scale_buffer(
+                        self.config["layer_id"],
+                        meta.get_indexer_seq_len(),
+                        meta.get_logical_page_table(),
+                        q_len,
+                        q_len,
+                    )
+                )
+                kv = (k_raw, k_scale.view(torch.float32).squeeze(-1))
+                nh, hd = indexer.n_heads, indexer.head_dim
+                q = torch.randn(4, nh, hd, device=self.device, dtype=self.dtype)
+                w = torch.rand(4, nh, device=self.device, dtype=torch.float32)
+                ks = torch.zeros(4, device=self.device, dtype=torch.int32)
+                ref = indexer._mqa_logits(q, kv, w, ks, ks + q_len)
+                ctx = mu.mqa_logits_scratch_pool_ctx(
+                    0, alloc_bytes=1 << 20, cap_bytes=16 << 20, min_bytes=1
+                )
+                got = indexer._mqa_logits(q, kv, w, ks, ks + q_len, alloc_ctx=ctx)
+                torch.testing.assert_close(got, ref, rtol=0, atol=0)
+                self.assertIn(0, mu._MQA_LOGITS_SCRATCH_POOLS)
             torch.testing.assert_close(
                 (topk_indices >= 0).sum(dim=-1),
                 (positions + 1).clamp(max=self.config["index_topk"]),

@@ -10,6 +10,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import Glm4vImageProcessor as HfGlm4vImageProcessor
 from transformers import Glm4vProcessor, Glm4vVideoProcessor, PreTrainedTokenizerFast
 
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import _glm4v_uses_mrope
@@ -18,6 +19,7 @@ from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTok
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
     _merge_glm_video_configs,
+    _pre_resize_frames_for_processor,
     glm_decode_frames_at,
     glm_processor_video_config,
     glm_sample_and_decode_sync,
@@ -103,6 +105,65 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
         (8, 8),
         (10, 10),
     ]
+
+
+def test_glm4v_disagg_and_split_items_rebuild_mrope():
+    hf_p = _tiny_glm4v_hf_processor()
+    tok = hf_p.tokenizer
+    im, vd = hf_p.image_token_id, hf_p.video_token_id
+    ims, ime = tok.convert_tokens_to_ids(["<|begin_of_image|>", "<|end_of_image|>"])
+    vs, ve = hf_p.video_start_id, hf_p.video_end_id
+    p = _processor()
+    p._tokenizer, p.IM_TOKEN_ID, p.VIDEO_TOKEN_ID = tok, im, vd
+    p.IM_START_TOKEN_ID, p.IM_END_TOKEN_ID, p.VIDEO_START_TOKEN_ID, p.VIDEO_END_TOKEN_ID = ims, ime, vs, ve  # fmt: skip
+    p.mm_tokens = MultimodalSpecialTokens(image_token_id=im, video_token_id=im)
+    p.hf_config = SimpleNamespace(
+        image_token_id=im, video_token_id=vd, video_start_token_id=vs, video_end_token_id=ve,
+        rope_scaling={"mrope_section": [8, 12, 12]}, vision_config=SimpleNamespace(spatial_merge_size=2),
+    )  # fmt: skip
+    mm, raw_im, ig6 = {Modality.IMAGE: torch.zeros(6, 8)}, [2, ims, im, ime, 3], torch.tensor([[1, 4, 6]])  # fmt: skip
+    out = p.get_mm_data(raw_im, mm, img_grid_thw=ig6)
+    assert (out.input_ids, out.mrope_position_delta.item()) == ([2, ims, *([im] * 6), ime, 3], -3)  # fmt: skip
+    txt = "describe <|begin_of_video|><|video|><|end_of_video|> the screen"
+    frames = [[np.zeros((56, 56, 3), dtype=np.uint8)] * 4]
+    v_meta = [glm4v_module._glm_video_metadata(10, 2.0, 5.0, [0, 2, 4, 6])]
+    loc = hf_p(text=[txt], videos=frames, video_metadata=v_meta, do_sample_frames=False, return_tensors="pt")  # fmt: skip
+    l_pos, l_del = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
+        loc["input_ids"], p.hf_config, None, loc["video_grid_thw"], None
+    )
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+    from sglang.srt.disaggregation.encoder.server import _build_mm_aux_data
+
+    async def _fake_load(_items):
+        return frames, {"do_sample_frames": False, "return_metadata": True, "video_metadata": v_meta}  # fmt: skip
+
+    enc = SimpleNamespace(model_type="glm4v", video_processor=hf_p.video_processor, preproc_executor=None, _flatten_and_load_videos=_fake_load)  # fmt: skip
+    enc_out = asyncio.run(EncoderPreprocessor._process_video_items(enc, ["vid"], None))
+    aux = _build_mm_aux_data(enc_out, "glm4v")
+    assert aux["video_timestamps"] == [[0.0, 2.0]]
+    dis = p.get_validated_mm_data(
+        tok.encode(txt, add_special_tokens=False), {Modality.VIDEO: torch.zeros(8, 8)},
+        video_grid_thw=enc_out["video_grid_thw"], **aux,
+    )  # fmt: skip
+    assert dis.input_ids == loc["input_ids"][0].tolist()
+    assert torch.equal(dis.mrope_positions, l_pos.squeeze(1)) and torch.equal(dis.mrope_position_delta, l_del)  # fmt: skip
+    p.hf_config.rope_scaling = None
+    assert p.get_mm_data(raw_im, mm, img_grid_thw=ig6).mrope_positions is None
+    p.hf_config.rope_scaling = {"mrope_section": [8, 12, 12]}
+    ig, vg = torch.tensor([[1, 4, 4]], dtype=torch.int32), torch.tensor([[2, 2, 4]], dtype=torch.int32)  # fmt: skip
+    ids = [2, ims, *([im] * 4), ime, vs, *(([3, im, im]) * 2), ve, 4]
+    it = [
+        MultimodalDataItem(modality=m, model_specific_data={k: v})
+        for m, k, v in (
+            (Modality.IMAGE, "image_grid_thw", ig.tolist()),
+            (Modality.VIDEO, "video_grid_thw", vg.numpy()),
+        )  # fmt: skip
+    ]
+    exp, exp_d = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
+        torch.tensor([ids]), p.hf_config, ig, vg, None
+    )
+    pos, delta = p.compute_mrope_positions(ids, it)
+    assert torch.equal(pos, exp.squeeze(1)) and torch.equal(delta, exp_d)
 
 
 def _tiny_glm4v_hf_processor():
@@ -403,6 +464,18 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
     )
+
+
+def test_glm5_video_presize_pads_frames_to_the_canvas():
+    """Glm5NextVideoProcessor pads frames to the patch grid; stretching them moved every pixel."""
+    budget = glm_processor_video_config(_Glm5NextLikeVideoProcessor())[
+        "_presize_budget"
+    ]
+    frames = torch.randint(1, 256, (2, 360, 640, 3), dtype=torch.uint8)
+    out = _pre_resize_frames_for_processor(frames, **budget)
+    assert out.shape == (2, 364, 644, 3)
+    assert torch.equal(out[:, :360, :640], frames)
+    assert not out[:, 360:].any() and not out[:, :, 640:].any()
 
 
 @pytest.mark.parametrize(

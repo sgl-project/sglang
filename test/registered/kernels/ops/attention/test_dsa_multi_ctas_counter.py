@@ -44,6 +44,7 @@ def _make_backend(*, allocate_counter: bool = True):
     backend._flashmla_kv_pad_q_in_place = False
     backend._trtllm_fused_q = False
     backend.hisparse_coordinator = None
+    backend.topk = 0
     backend.speculative_num_draft_tokens = _NUM_DRAFT_TOKENS
     backend.dsa_index_kpool = 1
     backend.use_fused_topk = False

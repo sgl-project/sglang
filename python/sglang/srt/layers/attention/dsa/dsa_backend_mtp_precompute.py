@@ -208,9 +208,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             (rows, max_len), dtype=torch.int32, device=self.device
         )
         if self.physical_page_size > 1:
-            real_cols = (
-                max_len + self.physical_page_size - 1
-            ) // self.physical_page_size
+            real_cols = (max_len + self.real_page_span - 1) // self.real_page_span
             real_page_table = torch.empty(
                 (rows, real_cols), dtype=torch.int32, device=self.device
             )

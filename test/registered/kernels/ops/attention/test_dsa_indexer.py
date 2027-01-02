@@ -175,6 +175,9 @@ class MockIndexerMetadata(BaseIndexerMetadata):
         ke_offset: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[torch.Tensor] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
+        row_slice: Optional[slice] = None,
+        topk_v2_plan: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> torch.Tensor:
         """
         Perform topk selection on the logits.
@@ -1431,6 +1434,7 @@ class TestDSAIndexer(CustomTestCase):
                 backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
                 backend.dsa_shards_index_k = False
                 backend.hisparse_coordinator = None
+                backend.topk = 0
                 backend.speculative_num_draft_tokens = 0
                 backend.use_fused_topk = True
                 backend.dsa_topk_backend = topk_backend

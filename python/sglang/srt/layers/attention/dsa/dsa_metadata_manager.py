@@ -6,6 +6,8 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
+
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -26,6 +28,21 @@ if TYPE_CHECKING:
 _is_hip = is_hip()
 
 logger = logging.getLogger(__name__)
+
+
+def _set_paged_mqa_ctx_lens_2d(
+    metadata: DSAMetadata, seqlens_32_2d: torch.Tensor
+) -> None:
+    dst = metadata.paged_mqa_ctx_lens_2d
+    if dst is None:
+        object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
+    elif not (
+        dst.data_ptr() == seqlens_32_2d.data_ptr()
+        and dst.shape == seqlens_32_2d.shape
+        and dst.stride() == seqlens_32_2d.stride()
+        and dst.dtype == seqlens_32_2d.dtype
+    ):
+        dst.copy_(seqlens_32_2d)
 
 
 def kpool_metadata_fusion_supported(kpool, page_size, topk):
@@ -77,7 +94,6 @@ class DSAMetadataManagementMixin:
         # Track whether fused kernel succeeded
         fused_kernel_succeeded = False
 
-        # Use fused CUDA kernel for all copy operations
         if is_cuda() or _is_hip:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
@@ -204,9 +220,15 @@ class DSAMetadataManagementMixin:
         def _match(a, b) -> bool:
             return (a is None) == (b is None)
 
+        def _match_seq(a, b) -> bool:
+            return _match(a, b) and (a is None or len(a) == len(b))
+
         if not (
             _match(dst.paged_mqa_schedule_metadata, src.paged_mqa_schedule_metadata)
             and _match(dst.topk_v2_plan, src.topk_v2_plan)
+            and dst.paged_mqa_chunk_units == src.paged_mqa_chunk_units
+            and _match_seq(dst.paged_mqa_chunk_schedules, src.paged_mqa_chunk_schedules)
+            and _match_seq(dst.topk_v2_chunk_plans, src.topk_v2_chunk_plans)
             and _match(dst.pooled_cache_seqlens_int32, src.pooled_cache_seqlens_int32)
             and _match(dst.pooled_real_page_table, src.pooled_real_page_table)
             and _match(
@@ -265,17 +287,25 @@ class DSAMetadataManagementMixin:
                 metadata.paged_mqa_schedule_metadata.copy_(
                     src_metadata.paged_mqa_schedule_metadata
                 )
+            if metadata.paged_mqa_chunk_schedules is not None:
+                for dst_s, src_s in zip(
+                    metadata.paged_mqa_chunk_schedules,
+                    src_metadata.paged_mqa_chunk_schedules,
+                ):
+                    dst_s.copy_(src_s)
             if metadata.topk_v2_plan is not None:
                 metadata.topk_v2_plan.copy_(src_metadata.topk_v2_plan)
+            if metadata.topk_v2_chunk_plans is not None:
+                for dst_p, src_p in zip(
+                    metadata.topk_v2_chunk_plans, src_metadata.topk_v2_chunk_plans
+                ):
+                    dst_p.copy_(src_p)
             # Decode: the 2D ctx lens are a (bs, 1) view of this backend's own
             # cache_seqlens_int32 (just refreshed by the base copy above); keep
             # the exact refresh the recompute path performs -- it is a single
             # small view/copy, not part of the duplicated derived work.
             seqlens_32_2d = metadata.cache_seqlens_int32.contiguous().view(bs, 1)
-            if metadata.paged_mqa_ctx_lens_2d is None:
-                object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
-            else:
-                metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
+            _set_paged_mqa_ctx_lens_2d(metadata, seqlens_32_2d)
 
         self._copy_kpool_metadata_from_sibling(metadata, src_metadata)
 

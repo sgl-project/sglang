@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from copy import deepcopy
 from typing import List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from transformers import ProcessorMixin
@@ -154,7 +155,7 @@ def _glm_processor_resize_budget(processor):
         "min_pixels": int(getattr(processor, "min_image_tokens", None) or 0)
         * pixels_per_token,
         "max_pixels": int(max_image_tokens) * pixels_per_token,
-        "resize_mode": getattr(processor, "resize_mode", None) or "resize",
+        "resize_mode": getattr(processor, "resize_mode", None) or "pad",
     }
 
 
@@ -641,26 +642,108 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         if not _glm4v_uses_mrope(self.hf_config):
             return None, None
 
-        image_grid_thw = None
-        video_grid_thw = None
+        image_grids = []
+        video_grids = []
         for item in mm_items:
-            if "image_grid_thw" in item.model_specific_data:
-                image_grid_thw = item.model_specific_data["image_grid_thw"]
-            if "video_grid_thw" in item.model_specific_data:
-                video_grid_thw = item.model_specific_data["video_grid_thw"]
-
-        import torch
+            image_grid = item.model_specific_data.get("image_grid_thw")
+            video_grid = item.model_specific_data.get("video_grid_thw")
+            if image_grid is not None:
+                image_grids.append(
+                    torch.as_tensor(
+                        image_grid,
+                        device=image_grids[0].device if image_grids else None,
+                    )
+                )
+            if video_grid is not None:
+                video_grids.append(
+                    torch.as_tensor(
+                        video_grid,
+                        device=video_grids[0].device if video_grids else None,
+                    )
+                )
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
         attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
+            image_grid_thw=torch.cat(image_grids) if image_grids else None,
+            video_grid_thw=torch.cat(video_grids) if video_grids else None,
             attention_mask=attention_mask,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
+
+    def build_input_ids(
+        self, prompt, img_grid_thw=None, video_grid_thw=None, audio_seq_lens=None
+    ):
+        ids, offsets, mods = super().build_input_ids(
+            prompt,
+            img_grid_thw=img_grid_thw,
+            video_grid_thw=video_grid_thw,
+            audio_seq_lens=audio_seq_lens,
+        )
+        if video_grid_thw is None or Modality.VIDEO not in mods:
+            return ids, offsets, mods
+        merge_area = getattr(self, "spatial_merge_size", 1) ** 2
+        tok = getattr(self, "_tokenizer", None)
+        v_ts = getattr(self, "_disagg_video_timestamps", None)
+        out_ids, out_off, out_mod = [], [], []
+        cur = vid_i = 0
+        for mod, (s, e) in zip(mods, offsets):
+            out_ids.extend(ids[cur:s])
+            if mod != Modality.VIDEO:
+                out_off.append((len(out_ids), len(out_ids) + e - s))
+                out_ids.extend(ids[s : e + 1])
+                out_mod.append(mod)
+            else:
+                g = torch.as_tensor(video_grid_thw[vid_i])
+                nf, fl = int(g[0].item()), int(g[1:].prod().item()) // merge_area
+                ts = (
+                    list(v_ts[vid_i])[:nf]
+                    if v_ts and vid_i < len(v_ts) and v_ts[vid_i] is not None
+                    else []
+                )
+                vid_i += 1
+                while len(ts) < nf:
+                    ts.append(ts[-1] if ts else 0)
+                for t in ts:
+                    out_ids.append(self.IM_START_TOKEN_ID)
+                    st = len(out_ids)
+                    out_ids.extend([self.IM_TOKEN_ID] * fl)
+                    out_off.append((st, len(out_ids) - 1))
+                    out_mod.append(Modality.VIDEO)
+                    out_ids.append(self.IM_END_TOKEN_ID)
+                    if tok is not None:
+                        out_ids.extend(
+                            tok.encode(str(int(t)), add_special_tokens=False)
+                        )
+            cur = e + 1
+        out_ids.extend(ids[cur:])
+        return out_ids, out_off, out_mod
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        self._disagg_video_timestamps = kwargs.get("video_timestamps")
+        try:
+            output = super().get_mm_data(prompt, embeddings, **kwargs)
+        finally:
+            self._disagg_video_timestamps = None
+        output = msgspec.structs.replace(
+            output, video_token_id=self.mm_tokens.video_token_id
+        )
+        if not _glm4v_uses_mrope(self.hf_config):
+            return output
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=kwargs.get("img_grid_thw"),
+            video_grid_thw=kwargs.get("video_grid_thw"),
+            attention_mask=None,
+        )
+        return msgspec.structs.replace(
+            output,
+            mrope_positions=mrope_positions.squeeze(1),
+            mrope_position_delta=mrope_position_delta,
+        )
 
     async def process_mm_data_async(
         self,
