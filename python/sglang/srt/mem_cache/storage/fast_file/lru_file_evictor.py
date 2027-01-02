@@ -119,6 +119,8 @@ class LRUFileEvictor:
         # suffixed_key -> file size in bytes; oldest at the front.
         self._lru: OrderedDict[str, int] = OrderedDict()
         self._pending_writes: set[str] = set()
+        # suffixed_key -> (previously published size or None, target size).
+        self._pending_reservations: dict[str, tuple[Optional[int], int]] = {}
         self._total_bytes = 0
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -249,19 +251,21 @@ class LRUFileEvictor:
             return False
 
         with self._lock:
+            existing_bytes = self._lru.get(suffixed_key, 0)
+            growth_bytes = max(0, value_bytes - existing_bytes)
             if (
                 self.max_size_bytes > 0
-                and self._total_bytes + value_bytes > self.max_size_bytes
+                and self._total_bytes + growth_bytes > self.max_size_bytes
             ):
-                self._evict_to_fit_locked(value_bytes)
-                if self._total_bytes + value_bytes > self.max_size_bytes:
+                self._evict_to_fit_locked(growth_bytes, skip_key=suffixed_key)
+                if self._total_bytes + growth_bytes > self.max_size_bytes:
                     logger.warning(
                         f"HiCacheFastFile: no evictable space for {value_bytes} B "
                         f"under cap {self.max_size_bytes} B; not caching {key}"
                     )
                     return False
             if self.min_free_bytes > 0 and not self._enforce_free_space_locked(
-                value_bytes
+                value_bytes, skip_key=suffixed_key
             ):
                 logger.warning(
                     f"HiCacheFastFile: filesystem hosting {self.file_path!r} would "
@@ -269,28 +273,58 @@ class LRUFileEvictor:
                     f"{value_bytes} B; refusing {key}."
                 )
                 return False
+            existing_pending = self._pending_reservations.get(suffixed_key)
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous
-            self._lru[suffixed_key] = value_bytes
+            published_previous = (
+                existing_pending[0] if existing_pending is not None else previous
+            )
+            reserved_bytes = (
+                max(previous, value_bytes) if previous is not None else value_bytes
+            )
+            self._lru[suffixed_key] = reserved_bytes
             self._pending_writes.add(suffixed_key)
-            self._total_bytes += value_bytes
+            self._pending_reservations[suffixed_key] = (
+                published_previous,
+                value_bytes,
+            )
+            self._total_bytes += reserved_bytes
         return True
 
     def commit(self, suffixed_key: str) -> None:
         if not self._eviction_enabled:
             return
         with self._lock:
+            reservation = self._pending_reservations.pop(suffixed_key, None)
             self._pending_writes.discard(suffixed_key)
+            if reservation is not None:
+                _previous, target_bytes = reservation
+                current = self._lru.pop(suffixed_key, None)
+                if current is not None:
+                    self._total_bytes -= current
+                self._lru[suffixed_key] = target_bytes
+                self._total_bytes += target_bytes
 
     def abort(self, suffixed_key: str) -> None:
         if not self._eviction_enabled:
             return
         with self._lock:
-            size = self._lru.pop(suffixed_key, None)
+            reservation = self._pending_reservations.pop(suffixed_key, None)
+            was_pending = suffixed_key in self._pending_writes
             self._pending_writes.discard(suffixed_key)
-            if size is not None:
-                self._total_bytes -= size
+            if reservation is not None:
+                previous, _target_bytes = reservation
+                size = self._lru.pop(suffixed_key, None)
+                if size is not None:
+                    self._total_bytes -= size
+                if previous is not None:
+                    self._lru[suffixed_key] = previous
+                    self._total_bytes += previous
+            elif was_pending:
+                size = self._lru.pop(suffixed_key, None)
+                if size is not None:
+                    self._total_bytes -= size
 
     def touch(
         self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
@@ -312,6 +346,10 @@ class LRUFileEvictor:
             except OSError:
                 return
         with self._lock:
+            if suffixed_key in self._pending_writes:
+                if suffixed_key in self._lru:
+                    self._lru.move_to_end(suffixed_key, last=True)
+                return
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous
@@ -378,6 +416,7 @@ class LRUFileEvictor:
                             pass
             self._lru = remaining
             self._pending_writes.clear()
+            self._pending_reservations.clear()
             self._total_bytes = sum(remaining.values())
             self._draining = False
             self._foreground_evicted_entries = 0
@@ -426,7 +465,9 @@ class LRUFileEvictor:
             return None
         return st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
 
-    def _enforce_free_space_locked(self, value_bytes: int) -> bool:
+    def _enforce_free_space_locked(
+        self, value_bytes: int, *, skip_key: Optional[str] = None
+    ) -> bool:
         """Evict until writing ``value_bytes`` still leaves ``min_free_bytes``.
 
         Caller holds ``_lock``. Returns False if the floor cannot be met, or
@@ -447,7 +488,8 @@ class LRUFileEvictor:
         free = fs[1]
         before_entries = len(self._lru)
         self._evict_while(
-            lambda reclaimed: (free + reclaimed) - value_bytes < self.min_free_bytes
+            lambda reclaimed: (free + reclaimed) - value_bytes < self.min_free_bytes,
+            skip_key=skip_key,
         )
         self._foreground_evicted_entries += before_entries - len(self._lru)
         fs = self._fs_stats()
@@ -500,17 +542,19 @@ class LRUFileEvictor:
                 "Removed %d stale HiCacheFastFile temp files", removed_temp_files
             )
 
-    def _evict_one_lru_locked(self) -> tuple[str, int]:
+    def _evict_one_lru_locked(
+        self, *, skip_key: Optional[str] = None
+    ) -> tuple[str, int]:
         """Evict the oldest evictable entry. Caller holds ``_lock``.
 
         Returns ``(outcome, freed_bytes)`` with outcome ``evicted``,
-        ``skipped`` (in-flight write, re-pinned at MRU) or ``stop`` (nothing
-        evictable, or unlink failed and the entry stays at LRU).
+        ``skipped`` (in-flight write or ``skip_key``, re-pinned at MRU) or
+        ``stop`` (nothing evictable, or unlink failed and the entry stays at LRU).
         """
         if not self._lru:
             return "stop", 0
         evict_stem, evict_size = self._lru.popitem(last=False)
-        if evict_stem in self._pending_writes:
+        if evict_stem in self._pending_writes or evict_stem == skip_key:
             self._lru[evict_stem] = evict_size
             return "skipped", 0
         tensor_path = os.path.join(self.file_path, f"{evict_stem}.bin")
@@ -529,7 +573,13 @@ class LRUFileEvictor:
         self._total_bytes -= evict_size
         return "evicted", freed
 
-    def _evict_while(self, should_continue, max_entries: Optional[int] = None) -> int:
+    def _evict_while(
+        self,
+        should_continue,
+        max_entries: Optional[int] = None,
+        *,
+        skip_key: Optional[str] = None,
+    ) -> int:
         """Evict oldest entries while ``should_continue(reclaimed_bytes)``.
 
         Bounded so it cannot spin once every remaining entry is an in-flight
@@ -544,7 +594,7 @@ class LRUFileEvictor:
             and should_continue(reclaimed)
             and (max_entries is None or evicted_entries < max_entries)
         ):
-            outcome, freed = self._evict_one_lru_locked()
+            outcome, freed = self._evict_one_lru_locked(skip_key=skip_key)
             if outcome == "stop":
                 break
             if outcome == "skipped":
@@ -555,13 +605,15 @@ class LRUFileEvictor:
             attempts_left = len(self._lru)
         return reclaimed
 
-    def _evict_to_fit_locked(self, needed_bytes: int) -> None:
+    def _evict_to_fit_locked(
+        self, needed_bytes: int, *, skip_key: Optional[str] = None
+    ) -> None:
         """Evict just enough to admit ``needed_bytes`` under the cap."""
         if self.max_size_bytes <= 0:
             return
         target = max(0, self.max_size_bytes - needed_bytes)
         before_entries = len(self._lru)
-        self._evict_while(lambda _: self._total_bytes > target)
+        self._evict_while(lambda _: self._total_bytes > target, skip_key=skip_key)
         self._foreground_evicted_entries += before_entries - len(self._lru)
 
     def _preevict_batch(self) -> int:

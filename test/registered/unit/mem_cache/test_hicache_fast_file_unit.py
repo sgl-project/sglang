@@ -633,6 +633,134 @@ class TestCapEviction(FastFileTestBase):
         self.assertEqual(snapshot["entries"], 1)
         self.assertEqual(snapshot["total_bytes"], 100)
 
+    def test_replacing_wrong_sized_page_at_cap_does_not_evict_healthy_siblings(self):
+        b = self.make_backend(max_size="200")
+        self.assertTrue(b.set("keep", _t(100, fill=9)))
+        self.assertTrue(b.set("a", _t(100, fill=1)))
+        with open(b._page_path(b._get_suffixed_key("a")), "wb") as file:
+            file.write(b"x" * 50)
+
+        self.assertTrue(b.set("a", _t(100, fill=2)))
+
+        keep = b.get("keep", _t(100))
+        replaced = b.get("a", _t(100))
+        self.assertIsNotNone(keep)
+        self.assertIsNotNone(replaced)
+        self.assertTrue(torch.all(keep == 9))
+        self.assertTrue(torch.all(replaced == 2))
+        snapshot = b._evictor.snapshot()
+        self.assertEqual(snapshot["entries"], 2)
+        self.assertEqual(snapshot["total_bytes"], 200)
+        self.assertEqual(snapshot["foreground_evicted_entries"], 0)
+
+    def test_replacing_oldest_key_does_not_self_evict_before_publish(self):
+        with self.subTest("evicts sibling instead of unlinking target"):
+            b = self.make_backend(max_size="100")
+            self.assertTrue(b.set("a", _t(40, fill=1)))
+            self.assertTrue(b.set("b", _t(40, fill=2)))
+            key_a = b._get_suffixed_key("a")
+            key_b = b._get_suffixed_key("b")
+            path_a = b._page_path(key_a)
+
+            self.assertTrue(b._evictor.reserve(key_a, 80, key="a"))
+            self.assertTrue(os.path.exists(path_a))
+            self.assertFalse(os.path.exists(b._page_path(key_b)))
+            snapshot = b._evictor.snapshot()
+            self.assertEqual(snapshot["entries"], 1)
+            self.assertEqual(snapshot["total_bytes"], 80)
+            self.assertEqual(snapshot["foreground_evicted_entries"], 1)
+            b._evictor.commit(key_a)
+
+        with self.subTest("failed growth keeps target intact on disk and in LRU"):
+            b = self.make_backend(max_size="100")
+            self.assertTrue(b.set("a", _t(40, fill=1)))
+            key_a = b._get_suffixed_key("a")
+            key_b = b._get_suffixed_key("b")
+            self.assertTrue(b._evictor.reserve(key_b, 60, key="b"))
+
+            self.assertFalse(b._evictor.reserve(key_a, 70, key="a"))
+            self.assertTrue(os.path.exists(b._page_path(key_a)))
+            self.assertIn(key_a, b._evictor._lru)
+            self.assertEqual(b._evictor._lru[key_a], 40)
+            self.assertEqual(b._evictor.snapshot()["total_bytes"], 100)
+            b._evictor.abort(key_b)
+
+    def test_aborted_replacement_keeps_old_charge_and_enforces_cap(self):
+        with self.subTest(
+            "aborted shrinking replace keeps A charged and evicts A for B"
+        ):
+            b = self.make_backend(
+                max_size="64", evict_high_watermark=1.0, evict_low_watermark=1.0
+            )
+            self.assertTrue(b.set("a", _t(64, fill=1)))
+            key_a = b._get_suffixed_key("a")
+            key_b = b._get_suffixed_key("b")
+            path_a = b._page_path(key_a)
+            path_b = b._page_path(key_b)
+
+            with mock.patch("os.replace", side_effect=OSError("injected")):
+                self.assertFalse(b.set("a", _t(32, fill=2)))
+
+            self.assertTrue(os.path.exists(path_a))
+            self.assertEqual(os.path.getsize(path_a), 64)
+            snapshot = b._evictor.snapshot()
+            self.assertEqual(snapshot["total_bytes"], 64)
+            self.assertEqual(snapshot["entries"], 1)
+            self.assertEqual(snapshot["pending_writes"], 0)
+
+            self.assertTrue(b.set("b", _t(64, fill=3)))
+            self.assertFalse(os.path.exists(path_a))
+            self.assertTrue(os.path.exists(path_b))
+            self.assertEqual(os.path.getsize(path_b), 64)
+            on_disk_bytes = sum(
+                entry.stat().st_size
+                for entry in os.scandir(b.file_path)
+                if entry.name.endswith(".bin")
+            )
+            self.assertEqual(on_disk_bytes, 64)
+            snapshot = b._evictor.snapshot()
+            self.assertEqual(snapshot["total_bytes"], 64)
+            self.assertEqual(snapshot["entries"], 1)
+            self.assertEqual(snapshot["pending_writes"], 0)
+            self.assertEqual(snapshot["foreground_evicted_entries"], 1)
+
+        with self.subTest("shrinking replace retains old charge until commit"):
+            b = self.make_backend(
+                max_size="64", evict_high_watermark=1.0, evict_low_watermark=1.0
+            )
+            self.assertTrue(b.set("a", _t(64, fill=1)))
+            key_a = b._get_suffixed_key("a")
+
+            self.assertTrue(b._evictor.reserve(key_a, 32, key="a"))
+            self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+            self.assertEqual(b._evictor.snapshot()["pending_writes"], 1)
+            self.assertFalse(b.set("b", _t(32, fill=2)))
+
+            b._evictor.commit(key_a)
+            self.assertEqual(b._evictor.snapshot()["total_bytes"], 32)
+            self.assertEqual(b._evictor.snapshot()["pending_writes"], 0)
+            self.assertTrue(b.set("b", _t(32, fill=2)))
+            self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+
+        with self.subTest(
+            "aborted growing replace refunds growth and restores old charge"
+        ):
+            b = self.make_backend(
+                max_size="100", evict_high_watermark=1.0, evict_low_watermark=1.0
+            )
+            self.assertTrue(b.set("a", _t(40, fill=1)))
+            key_a = b._get_suffixed_key("a")
+
+            self.assertTrue(b._evictor.reserve(key_a, 70, key="a"))
+            self.assertEqual(b._evictor.snapshot()["total_bytes"], 70)
+            b._evictor.abort(key_a)
+
+            snapshot = b._evictor.snapshot()
+            self.assertEqual(snapshot["total_bytes"], 40)
+            self.assertEqual(snapshot["entries"], 1)
+            self.assertEqual(snapshot["pending_writes"], 0)
+            self.assertEqual(b._evictor._lru.get(key_a), 40)
+
     def test_transient_read_error_keeps_the_page(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100, fill=4)))
