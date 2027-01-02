@@ -63,18 +63,21 @@ class Qwen2ForRewardModel(nn.Module):
         assert get_embedding, "Qwen2ForRewardModel is only used for embedding"
 
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
-        logits = self.score(hidden_states)
-        pooled_logits = self.pooler(logits, forward_batch).embeddings
-
-        pooled_hidden = None
-        if forward_batch.return_pooled_hidden_states:
-            pooled_hidden = pool_hidden_states(
-                self.pooler.pooling_type, hidden_states, forward_batch
-            )
+        pooled_hidden = pool_hidden_states(
+            self.pooler.pooling_type, hidden_states, forward_batch
+        )
+        if forward_batch.dimensions is None:
+            pooled_logits = self.score(pooled_hidden)
+        else:
+            # Dimension slicing applies to the scores, after the full-width MLP.
+            logits = self.score(hidden_states)
+            pooled_logits = self.pooler(logits, forward_batch).embeddings
 
         return EmbeddingPoolerOutput(
             embeddings=pooled_logits,
-            pooled_hidden_states=pooled_hidden,
+            pooled_hidden_states=(
+                pooled_hidden if forward_batch.return_pooled_hidden_states else None
+            ),
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
