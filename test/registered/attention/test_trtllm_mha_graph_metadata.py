@@ -527,6 +527,7 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
     backend.req_to_token = torch.zeros(4, 1024, dtype=torch.int32)
     backend.use_sliding_window_kv_pool = False
     backend.use_fmha_v2 = False
+    backend.is_nvfp4_kvcache = False
     backend._swa_kv_pool = None
     backend._swa_full_to_swa_mapping = None
     backend.dcp_size = 1
@@ -750,6 +751,23 @@ def test_dcp_hands_no_fused_kv_write_target(dcp_size):
     fb = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=torch.arange(4))
     target = backend.fused_kv_write_target(layer, fb)
     assert (target is None) == (dcp_size > 1)
+
+
+def test_fused_kv_write_target_rejects_bf16_before_cp_scan(monkeypatch):
+    backend = _make_backend_for_hook_test()
+    backend.data_type = torch.bfloat16
+    cp_calls = 0
+
+    def _fail_if_called(_fb):
+        nonlocal cp_calls
+        cp_calls += 1
+        return False
+
+    monkeypatch.setattr(trtllm_mha_backend, "is_cp_active", _fail_if_called)
+    layer = SimpleNamespace(layer_id=0)
+    fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND, out_cache_loc=torch.arange(4))
+    assert backend.fused_kv_write_target(layer, fb, allow_extend=True) is None
+    assert cp_calls == 0
 
 
 @pytest.mark.parametrize("num_rows, capturing", [(4, False), (6, False), (6, True)])

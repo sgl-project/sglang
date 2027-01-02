@@ -13,9 +13,12 @@
 # ==============================================================================
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
+from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -32,8 +35,13 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 
 
-def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
-    """CUDA needs a bfloat16 KV cache; HIP takes bf16/fp16/fp8, including SHUFFLE 5D pools."""
+def enable_fused_set_kv_buffer(
+    forward_batch: ForwardBatch,
+    *,
+    cp_active: Optional[bool] = None,
+    kv_sharded: Optional[bool] = None,
+):
+    """CUDA needs a bfloat16 NHD KV cache; HIP takes bf16/fp16/fp8, including SHUFFLE 5D pools."""
     # The fused RoPE writer cannot localize DCP slots or filter token owners.
     if get_parallel().dcp_enabled:
         return False
@@ -41,8 +49,13 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     return (
         _is_cuda
         and pool.dtype == torch.bfloat16
+        and not getattr(pool, "use_hnd", False)
+        and getattr(pool, "kv_cache_layout", None) in (None, "nhd")
         and pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None
-        and not is_cp_active(forward_batch)
+        and not (
+            get_kv_shard_pool(pool) is not None if kv_sharded is None else kv_sharded
+        )
+        and not (is_cp_active(forward_batch) if cp_active is None else cp_active)
         and getattr(forward_batch, "dcp_kv_mask", None) is None
     ) or (
         _is_hip

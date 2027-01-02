@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.srt.layers.attention.graph_utils import (
     _attention_on_real_rows,
     _zero_padded_tokens,
@@ -107,6 +108,8 @@ class RadixAttention(nn.Module):
         rotary_emb: Optional[nn.Module] = None,
         allow_fused_kv_store: bool = True,
         rope_output_dtype: Optional[torch.dtype] = None,
+        q_norm: Optional[nn.Module] = None,
+        k_norm: Optional[nn.Module] = None,
     ):
         super().__init__()
         self.set_rope(
@@ -114,6 +117,7 @@ class RadixAttention(nn.Module):
             allow_fused_kv_store=allow_fused_kv_store,
             rope_output_dtype=rope_output_dtype,
         )
+        self.set_qk_norm(q_norm, k_norm)
         self.tp_q_head_num = num_heads
         self.tp_k_head_num = num_kv_heads
         self.tp_v_head_num = num_kv_heads
@@ -172,6 +176,18 @@ class RadixAttention(nn.Module):
         self.allow_fused_kv_store = allow_fused_kv_store
         self.rope_output_dtype = rope_output_dtype
 
+    def set_qk_norm(
+        self,
+        q_norm: Optional[nn.Module],
+        k_norm: Optional[nn.Module],
+    ) -> None:
+        """Optional per-head Q/K RMSNorm modules to fuse with RoPE and KV-cache store.
+
+        Unregistered: the owning attention module retains the state_dict entries.
+        """
+        object.__setattr__(self, "q_norm", q_norm)
+        object.__setattr__(self, "k_norm", k_norm)
+
     @property
     def graph_layer_id(self) -> int:
         # Shared KV cache does not make two decoder layers the same graph layer.
@@ -189,16 +205,201 @@ class RadixAttention(nn.Module):
         **kwargs,
     ):
         if positions is not None:
-            # Deferred: the fused-store module imports quantization, which imports this one.
+            # Deferred: fused_set_kv_buffer and cp.utils transitively import quantization -> radix_attention.
             from sglang.srt.layers.attention.fused_set_kv_buffer import (
                 create_fused_set_kv_buffer_arg,
                 enable_fused_set_kv_buffer,
             )
+            from sglang.srt.layers.cp.utils import is_cp_active
 
-            if (
+            if self.q_norm is not None and self.k_norm is not None:
+                from sglang.kernels.ops.attention.qknorm_rope_store import (
+                    apply_qknorm_rope_inplace,
+                    apply_qknorm_rope_inplace_with_kvcache,
+                    apply_qknorm_rope_with_fp8_kvcache,
+                    fused_qknorm_rope_runtime_allowed,
+                )
+                from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
+
+                backend = get_attn_backend()
+                resolve = getattr(backend, "resolve", None)
+                if resolve is not None:
+                    backend = resolve(forward_batch.forward_mode)
+                can_fuse_store = (
+                    self.allow_fused_kv_store
+                    and save_kv_cache
+                    and self.rope_output_dtype is None
+                    and v is not None
+                    and forward_batch.out_cache_loc is not None
+                    and not getattr(backend, "fa_skip_kv_cache", False)
+                    and getattr(backend, "_kv_shard_pool", None) is None
+                    and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                )
+
+                if (
+                    q.is_cuda
+                    and q.dtype in (torch.bfloat16, torch.float16)
+                    and positions.ndim == 1
+                    and fused_qknorm_rope_runtime_allowed(
+                        self.q_norm, self.k_norm, self.rotary_emb
+                    )
+                ):
+                    batch_size = positions.size(0)
+                    q_3d = q.view(batch_size, -1, self.head_dim)
+                    k_3d = k.view(batch_size, -1, self.head_dim)
+                    kv_dim = k_3d.shape[1] * self.head_dim
+                    cp_active: Optional[bool] = None
+                    fused_arg = None
+                    if (
+                        can_fuse_store
+                        and q.dtype == torch.bfloat16
+                        and self.k_scale is None
+                        and self.v_scale is None
+                        and self.qk_head_dim == self.head_dim == self.v_head_dim
+                        and backend.token_to_kv_pool.dtype == torch.bfloat16
+                    ):
+                        cp_active = is_cp_active(forward_batch)
+                        if not cp_active and enable_fused_set_kv_buffer(
+                            forward_batch, cp_active=cp_active, kv_sharded=False
+                        ):
+                            cand = create_fused_set_kv_buffer_arg(
+                                v, self, forward_batch
+                            )
+                            if (
+                                isinstance(cand, FusedSetKVBufferArg)
+                                and cand.k_buffer.shape[1] == kv_dim
+                            ):
+                                fused_arg = cand
+                    if fused_arg is not None:
+                        apply_qknorm_rope_inplace_with_kvcache(
+                            q_3d,
+                            k_3d,
+                            fused_arg.value,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            fused_arg.k_buffer,
+                            fused_arg.v_buffer,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            fused_arg.cache_loc,
+                            eps=self.q_norm.variance_epsilon,
+                            is_neox=self.rotary_emb.is_neox_style,
+                            head_dim=self.head_dim,
+                            write_k_in_place=not forward_batch.forward_mode.is_decode(),
+                        )
+                        save_kv_cache = False
+                    else:
+                        fp8_target = None
+                        get_target = (
+                            getattr(backend, "fused_kv_write_target", None)
+                            if can_fuse_store and not cp_active
+                            else None
+                        )
+                        if (
+                            get_target is not None
+                            and forward_batch.dcp_kv_mask is None
+                            and not (
+                                forward_batch.forward_mode.is_extend()
+                                and (
+                                    (
+                                        self.use_prefill_attention_wrapper
+                                        and is_in_prefill_graph_scope()
+                                        and (
+                                            is_in_breakable_cuda_graph()
+                                            or is_in_full_prefill_graph()
+                                        )
+                                    )
+                                    or padded_extend_real_tokens(
+                                        batch_size, forward_batch
+                                    )
+                                    is not None
+                                )
+                            )
+                        ):
+                            if cp_active is None:
+                                cp_active = is_cp_active(forward_batch)
+                            if not cp_active:
+                                fp8_target = get_target(
+                                    self,
+                                    forward_batch,
+                                    allow_extend=True,
+                                    cp_active=cp_active,
+                                )
+                        if fp8_target is not None:
+                            q = apply_qknorm_rope_with_fp8_kvcache(
+                                q_3d,
+                                k_3d,
+                                v,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                fp8_target.k_cache,
+                                fp8_target.v_cache,
+                                self.rotary_emb.cos_sin_cache,
+                                positions,
+                                fp8_target.cache_loc,
+                                fp8_target.k_scale,
+                                fp8_target.v_scale,
+                                eps=self.q_norm.variance_epsilon,
+                                is_neox=self.rotary_emb.is_neox_style,
+                                head_dim=self.head_dim,
+                                quantize_q=fp8_target.quantize_q,
+                            )
+                            save_kv_cache = False
+                        else:
+                            apply_qknorm_rope_inplace(
+                                q_3d,
+                                k_3d,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                self.rotary_emb.cos_sin_cache,
+                                positions,
+                                eps=self.q_norm.variance_epsilon,
+                                is_neox=self.rotary_emb.is_neox_style,
+                                head_dim=self.head_dim,
+                            )
+                else:
+                    from sglang.srt.layers.qk_norm import apply_qk_norm
+
+                    q, k = apply_qk_norm(
+                        q=q,
+                        k=k,
+                        q_norm=self.q_norm,
+                        k_norm=self.k_norm,
+                        head_dim=self.head_dim,
+                        allow_inplace=fused_qknorm_rope_runtime_allowed(
+                            self.q_norm, self.k_norm
+                        ),
+                    )
+                    if (
+                        q.is_cuda
+                        and can_fuse_store
+                        and k.dtype == torch.bfloat16
+                        and self.k_scale is None
+                        and self.v_scale is None
+                        and not self.rotary_emb._forward_hooks
+                        and positions.dtype == forward_batch.out_cache_loc.dtype
+                        and enable_fused_set_kv_buffer(forward_batch, kv_sharded=False)
+                        and get_fused_op_backend() is None
+                    ):
+                        q, k = self.rotary_emb(
+                            positions,
+                            q,
+                            k,
+                            fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
+                                v, self, forward_batch
+                            ),
+                        )
+                        save_kv_cache = False
+                    else:
+                        q, k = self.rotary_emb(positions, q, k)
+            elif (
                 self.allow_fused_kv_store
+                and save_kv_cache
+                and self.k_scale is None
+                and self.v_scale is None
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
+                and get_fused_op_backend() is None
             ):
                 q, k = self.rotary_emb(
                     positions,

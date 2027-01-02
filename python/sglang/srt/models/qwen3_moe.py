@@ -593,6 +593,27 @@ class Qwen3MoeAttention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.alt_stream = alt_stream
 
+        from sglang.kernels.ops.attention.qknorm_rope_store import (
+            can_use_fused_qknorm_rope_store,
+        )
+
+        self.use_fused_qknorm_rope_store = (
+            _is_cuda
+            and type(self) is Qwen3MoeAttention
+            and not self.use_fused_qk_norm_rope
+            and get_exec().kernel.enable_fused_qk_norm_rope is not False
+            and get_exec().deterministic.rl_on_policy_target is None
+            and can_use_fused_qknorm_rope_store(
+                self.head_dim,
+                self.rotary_emb,
+                self.q_norm,
+                self.k_norm,
+                torch.get_default_dtype(),
+            )
+        )
+        if self.use_fused_qknorm_rope_store:
+            self.attn.set_qk_norm(self.q_norm, self.k_norm)
+
     def op_prepare(self, state):
         state.attn_intermediate_state = self.forward_prepare(
             positions=state.positions,
@@ -708,6 +729,9 @@ class Qwen3MoeAttention(nn.Module):
                     self.rotary_emb.rotary_dim,
                 )
             rope_positions = None
+        elif self.use_fused_qknorm_rope_store and positions.ndim == 1:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            rope_positions = positions
         else:
             # Fallback to non-fused QK Norm & RoPE implementation
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
