@@ -340,6 +340,7 @@ def is_dsa_prefill_cp_interleave():
 # inside a piecewise/breakable CUDA graph. Both fusions are now on by default on
 # this surface (no feature flag); each adds its own extra carve-outs at its call
 # site (e.g. the indexer also excludes DSA prefill context parallelism).
+# HIP uses the same split-op dispatch as CUDA for piecewise and breakable prefill.
 # MLU uses this surface for BCG Indexer dispatch only.
 def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
     return (
