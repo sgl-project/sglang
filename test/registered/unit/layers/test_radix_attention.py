@@ -88,7 +88,8 @@ def test_dense_outputs_padding_and_lse(breakable, return_lse, tokens, flat_q):
             batch,
             SimpleNamespace(forward=attention),
             full_graph=not breakable,
-            raw_num_tokens=tokens,
+            # DP may pad the runner input before breakable replay.
+            raw_num_tokens=q.shape[0] if breakable else tokens,
         ),
         patch(
             "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",

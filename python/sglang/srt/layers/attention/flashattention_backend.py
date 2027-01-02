@@ -60,6 +60,9 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    should_zero_prefill_padding,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -2894,6 +2897,11 @@ class FlashAttentionBackend(AttentionBackend):
                         o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if metadata is self.full_cg_prefill_metadata and should_zero_prefill_padding():
+            # FA leaves the bucket tail unwritten. Per-tensor FP8 quantization
+            # reads it, so use the live query count on every replay.
+            rows = torch.arange(o.shape[0], device=o.device)
+            o.masked_fill_((rows >= metadata.cu_seqlens_q[-1])[:, None], 0)
         if return_lse:
             if extend_lse is None:
                 raise RuntimeError("This extend path does not return an LSE.")

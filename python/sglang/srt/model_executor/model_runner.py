@@ -205,6 +205,7 @@ from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     resolve_elastic_cuda_graph_config,
     sync_elastic_cuda_graph_config,
     validate_elastic_cuda_graph_recapture,
+    validate_elastic_prefill_runner,
 )
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     AttentionAndMoeLayers,
@@ -417,6 +418,7 @@ class ModelRunner:
     execution_config: Optional[ModelExecutionConfig] = None
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    eager_runner: Optional[EagerRunner] = None
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
     elastic_graph_recapture_hook: Optional[Callable[[], None]] = None
@@ -1618,6 +1620,10 @@ class ModelRunner:
         )
         self.eager_runner = capture.eager_runner
         self.prefill_cuda_graph_runner = capture.prefill_runner
+        if get_exec().moe.elastic_ep_reuse_cuda_graph and not defer_decode_capture:
+            validate_elastic_prefill_runner(
+                self.prefill_cuda_graph_runner, self.eager_runner
+            )
         self.decode_cuda_graph_runner = capture.decode_runner
         # Reuse startup decode graphs on a subsequent PD role switch.
         self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
@@ -2728,10 +2734,14 @@ class ModelRunner:
         dp_size = update_dp_attention_for_elastic_ep(
             physical_ep_size=physical_ep_size, physical_ep_rank=physical_ep_rank
         )
-        if self.live_scale is not None and self.live_scale.reuse_graphs:
-            self.eager_runner.num_dp_ranks = get_parallel().num_dp_ranks
-            if self.decode_cuda_graph_runner is not None:
-                self.decode_cuda_graph_runner.num_dp_ranks = get_parallel().num_dp_ranks
+        if get_exec().moe.elastic_ep_reuse_cuda_graph:
+            for runner in (
+                self.eager_runner,
+                self.decode_cuda_graph_runner,
+                self.prefill_cuda_graph_runner,
+            ):
+                if runner is not None:
+                    runner.num_dp_ranks = dp_size
         return dp_size
 
     def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
@@ -2899,18 +2909,17 @@ class ModelRunner:
             )
         drop_elastic_cuda_graph_state(
             decode_runner=self.decode_cuda_graph_runner,
-            eager_runner=self.eager_runner,
+            prefill_runner=self.prefill_cuda_graph_runner,
         )
         self.decode_cuda_graph_runner = None
+        self.prefill_cuda_graph_runner = self.eager_runner
         try:
-            runner = recapture_elastic_cuda_graph(model_runner=self)
-            self.decode_cuda_graph_runner = runner
-            self.decode_cuda_graph_capture_bs = list(runner.capture_bs)
+            recapture_elastic_cuda_graph(model_runner=self)
         finally:
             if self.elastic_graph_recapture_hook is not None:
                 self.elastic_graph_recapture_hook()
         logger.info(
-            "[Elastic EP] decode CUDA graphs rebuilt in %.2f s",
+            "[Elastic EP] prefill/decode CUDA graphs rebuilt in %.2f s",
             time.perf_counter() - tic,
         )
 
