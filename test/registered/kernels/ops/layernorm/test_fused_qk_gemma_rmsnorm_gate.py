@@ -4,7 +4,10 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.layers.qk_norm import fused_qk_gemma_rmsnorm_with_gate
+from sglang.srt.layers.qk_norm import (
+    fused_qk_gemma_rmsnorm,
+    fused_qk_gemma_rmsnorm_with_gate,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -83,6 +86,58 @@ def test_fused_qk_gemma_rmsnorm_with_gate(
     torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(gate_out, gate_ref, atol=0, rtol=0)
+
+
+def _skip_without(gigabytes: float) -> None:
+    free, _ = torch.cuda.mem_get_info()
+    if free < gigabytes * 1e9:
+        pytest.skip(
+            f"needs {gigabytes:.0f} GB of free GPU memory, {free / 1e9:.1f} GB free"
+        )
+
+
+def test_gate_kernel_token_offset_past_int32():
+    """(seq - 1) * 2 * heads * head_dim = 131087 * 16384 passes INT32_MAX: the
+    last token's q, gate and k are read at int64 offsets."""
+    _skip_without(12)
+    seq_len, num_heads, num_kv_heads, head_dim, eps = 131088, 32, 1, 256, 1e-6
+    torch.manual_seed(0)
+    q_gate = torch.randn(seq_len, 2 * num_heads * head_dim, device=DEVICE, dtype=DTYPE)
+    k = torch.randn(seq_len, num_kv_heads * head_dim, device=DEVICE, dtype=DTYPE)
+    q_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+    k_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+
+    q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_with_gate(
+        q_gate, k, q_weight, k_weight, eps, head_dim, num_heads
+    )
+    q_ref, k_ref, gate_ref = reference_qk_gemma_rmsnorm_with_gate(
+        q_gate[-1:], k[-1:], q_weight, k_weight, eps, head_dim, num_heads
+    )
+    torch.testing.assert_close(q_out[-num_heads:], q_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(k_out[-num_kv_heads:], k_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(gate_out[-num_heads:], gate_ref, atol=0, rtol=0)
+
+
+def test_kernel_row_offset_past_int32():
+    """(rows - 1) * head_dim passes INT32_MAX: the last rows of q are read,
+    and of q_out written, at int64 offsets."""
+    _skip_without(12)
+    # 256-wide rows keep the launch under HIP's 2^32 work-item limit.
+    head_dim, eps = 256, 1e-6
+    rows = (1 << 23) + 16
+    torch.manual_seed(0)
+    q = torch.randn(rows, head_dim, device=DEVICE, dtype=DTYPE)
+    k = torch.randn(4, head_dim, device=DEVICE, dtype=DTYPE)
+    q_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+    k_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+
+    q_out, _ = fused_qk_gemma_rmsnorm(q, k, q_weight, k_weight, eps, head_dim)
+    x = q[-4:].float()
+    var = x.pow(2).mean(dim=-1, keepdim=True)
+    expected = (x * (var + eps).rsqrt() * (q_weight.float() + 1.0)).to(DTYPE)
+    torch.testing.assert_close(
+        q_out.view(-1, head_dim)[-4:], expected, atol=1e-2, rtol=1e-2
+    )
 
 
 if __name__ == "__main__":
