@@ -362,6 +362,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         q = l2norm_fwd(q)  # [T, Nk, Dk]
         k = l2norm_fwd(k)  # [T, Nk, Dk]
         g = g.to(torch.float32)  # [T, Nv]
+        initial_state = initial_state.to(q.dtype, copy=False)
         scale = k.shape[-1] ** -0.5
 
         chunk_size = 64
