@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
@@ -1169,6 +1170,26 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    if not math.isfinite(cfg.decode_max_wait_ms) or cfg.decode_max_wait_ms < 0:
+        raise ValueError("--decode-max-wait-ms must be finite and non-negative.")
+    if cfg.decode_max_wait_ms > 0 and (
+        cfg.dp_size != 1
+        or cfg.pp_size != 1
+        or cfg.attn_cp_size != 1
+        or cfg.dcp_size != 1
+        or cfg.dwdp_size > 1
+        or attn_dp_enabled_of(cfg)
+        or cfg.enable_mixed_chunk
+        or cfg.enable_two_batch_overlap
+        or cfg.prefill_decode_interval
+        or cfg.disaggregation_mode != "null"
+        or cfg.dllm_algorithm is not None
+    ):
+        raise ValueError(
+            "--decode-max-wait-ms requires single-DP/PP/CP serving without "
+            "DP attention, mixed chunks, two-batch overlap, a fixed "
+            "prefill/decode interval, disaggregation, or diffusion decoding."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):

@@ -93,6 +93,10 @@ class Schedule(msgspec.Struct):
         int,
         "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
     ] = 0
+    decode_max_wait_ms: A[
+        float,
+        "Defer prefill for one decode round when runnable decoding requests have waited this many milliseconds at scheduler batch boundaries. This is not a hard latency limit. Set to 0 to disable. Requires single-DP/PP/CP serving without DP attention, mixed chunks, two-batch overlap, a fixed prefill/decode interval, disaggregation, or diffusion decoding.",
+    ] = 0.0
     enable_dynamic_chunking: A[
         bool,
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
