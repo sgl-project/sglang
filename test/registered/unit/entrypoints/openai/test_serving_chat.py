@@ -2357,6 +2357,130 @@ class ServingChatTestCase(CustomTestCase):
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertEqual(kwargs["tools"], expected_tools)
 
+    def test_glm47_parameter_constraint_covers_required_reasoning(self):
+        """Do not expose an early stop before the required arguments."""
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "glm45", "tool_call_parser": "glm47"}
+        )
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+        named = ToolChoice(function=ToolChoiceFuncName(name="weather"))
+        call = "<tool_call>weather<arg_key>city</arg_key><arg_value>London</arg_value></tool_call>"
+        explicit = copy.deepcopy(tool)
+        explicit["function"]["strict"] = True
+        explicit["function"]["parameters"]["additionalProperties"] = False
+        relaxed = copy.deepcopy(tool)
+        relaxed["function"]["strict"] = False
+        other = copy.deepcopy(explicit)
+        other["function"]["name"] = "timezone"
+        for level, tools, empty_ok in (
+            (2, [tool], False),
+            (0, [explicit], False),
+            (0, [other, relaxed], True),
+        ):
+            for choice, thinking in (
+                ("required", True),
+                (named, True),
+                ("required", False),
+                ("auto", True),
+                ("required", True),
+            ):
+                with (
+                    self.subTest(
+                        level=level, choice=choice, thinking=thinking, empty_ok=empty_ok
+                    ),
+                    envs.SGLANG_TOOL_STRICT_LEVEL.override(level),
+                ):
+                    req = _user_request(
+                        input_ids=[1, 2, 3],
+                        tools=tools,
+                        tool_choice=choice,
+                        chat_template_kwargs={"enable_thinking": thinking},
+                    )
+                    adapted, _ = chat._convert_to_internal_request(
+                        req, self.fastapi_request
+                    )
+                    params = adapted.sampling_params
+                    forced = choice != "auto"
+                    self.assertIs(
+                        get_request_reasoning_in_grammar(params.get("custom_params")),
+                        thinking and forced,
+                    )
+                    if forced:
+                        tag = Grammar.from_structural_tag(params["structural_tag"])
+                        prefix = "plan</think>" if thinking else ""
+                        self.assertTrue(_is_grammar_accept_string(tag, prefix + call))
+                        self.assertEqual(
+                            _is_grammar_accept_string(
+                                tag, prefix + "<tool_call>weather</tool_call>"
+                            ),
+                            empty_ok,
+                        )
+                        if thinking:
+                            self.assertFalse(_is_grammar_accept_string(tag, "plan"))
+
+    def test_flint_parameter_constraint_preserves_default_thinking(self):
+        """Flint must require arguments and preserve thinking unless explicitly disabled."""
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "flint", "tool_call_parser": "flint"}
+        )
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        tool = copy.deepcopy(_WEATHER_TOOL)
+        tool["function"]["parameters"]["required"] = ["city"]
+        call = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>London</arg_value></tool_call>"
+        for enabled in (None, True, False):
+            with (
+                self.subTest(enabled=enabled),
+                envs.SGLANG_TOOL_STRICT_LEVEL.override(2),
+            ):
+                req = _user_request(
+                    input_ids=[1, 2, 3],
+                    tools=[tool],
+                    tool_choice="required",
+                    chat_template_kwargs=(
+                        {} if enabled is None else {"enable_thinking": enabled}
+                    ),
+                )
+                adapted, _ = chat._convert_to_internal_request(
+                    req, self.fastapi_request
+                )
+                params = adapted.sampling_params
+                tag = Grammar.from_structural_tag(params["structural_tag"])
+                prefix = "<think>plan</think>" if enabled is not False else ""
+                self.assertTrue(_is_grammar_accept_string(tag, prefix + call))
+                self.assertFalse(
+                    _is_grammar_accept_string(
+                        tag, prefix + "<tool_call>get_weather</tool_call>"
+                    )
+                )
+                self.assertIs(
+                    get_request_reasoning_in_grammar(params.get("custom_params")),
+                    enabled is not False,
+                )
+
+    def test_flint_default_preserves_full_assistant_grammar(self):
+        """Flint's forced calls must stay constrained before reasoning ends."""
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "flint", "tool_call_parser": "flint"}
+        )
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        req = _user_request(
+            "hi", input_ids=[1, 2, 3], tools=[_WEATHER_TOOL], tool_choice="required"
+        )
+        with envs.SGLANG_TOOL_STRICT_LEVEL.override(0):
+            processed = chat._process_messages(req, is_multimodal=False)
+        self.assertEqual(processed.tool_call_constraint[0], "full_assistant_ebnf")
+
     def test_glm47_without_tools_has_no_tool_call_constraint(self):
         """A plain GLM47 chat must not get the full-assistant EBNF: its
         terminal state finishes the request even under ignore_eos."""

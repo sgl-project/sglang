@@ -273,10 +273,19 @@ class FunctionCallParser:
                 message or f"Unsupported tool_call_parser: {tool_call_parser}"
             )
 
-        if isinstance(detector, Glm47MoeDetector):
-            detector.use_full_assistant_constraint = (
-                envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
-                and not any(tool.function.strict for tool in tools)
+        self._tag_reasoning_parser: Optional[str] = None
+        self.tag_inherits_full_turn_thinking = False
+        if (
+            isinstance(detector, Glm47MoeDetector)
+            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+        ):
+            (
+                self._tag_reasoning_parser,
+                self.tag_inherits_full_turn_thinking,
+            ) = detector.configure_assistant_constraint(
+                parser=tool_call_parser,
+                tools=tools,
+                force_strict=self._force_strict_parameters(),
             )
         if isinstance(tool_choice, dict):
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
@@ -574,10 +583,13 @@ class FunctionCallParser:
             at_least_one=at_least_one,
         )
 
+    def _force_strict_parameters(self) -> bool:
+        return bool(self.tools) and self.tool_strict_level >= ToolStrictLevel.PARAMETER
+
     def structural_tag_tools(self) -> List[Tool]:
         """The tools as structural tags constrain them: all strict at the
         PARAMETER strict level."""
-        if self.tool_strict_level < ToolStrictLevel.PARAMETER or not self.tools:
+        if not self._force_strict_parameters():
             return self.tools
         return [
             tool.model_copy(
@@ -585,6 +597,16 @@ class FunctionCallParser:
             )
             for tool in self.tools
         ]
+
+    def should_constrain_reasoning_in_tag(
+        self, *, reasoning_parser: Optional[str], tool_choice: Union[ToolChoice, str]
+    ) -> bool:
+        return (
+            self._tag_reasoning_parser is not None
+            and reasoning_parser == self._tag_reasoning_parser
+            and (tool_choice == "required" or isinstance(tool_choice, ToolChoice))
+            and self.detector.supports_structural_tag()
+        )
 
     def constrains_auto_tool_choice(self) -> bool:
         """Whether automatic tool choice takes the tools' structural tag."""

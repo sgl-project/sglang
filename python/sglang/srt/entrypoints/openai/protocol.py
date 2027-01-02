@@ -2766,6 +2766,7 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    tool_constraint_includes_reasoning: bool = False
 
 
 class ToolCallProcessingResult(NamedTuple):
