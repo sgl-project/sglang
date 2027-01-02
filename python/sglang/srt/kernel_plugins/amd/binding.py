@@ -22,6 +22,7 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     BuiltMonokernels,
     Feature,
     MonoSpec,
+    NeedsOneStream,
     NumericsKind,
     Plan,
     ShapeKey,
@@ -332,6 +333,26 @@ def _flag() -> str:
     return FLAG if selection is None else selection[1]
 
 
+def amd_monokernel_enabled() -> bool:
+    """Whether this server runs with --enable-amd-monokernel."""
+    selection = _selection()
+    return selection is not None and selection[1] == FLAG
+
+
+def served_monokernel(server_args: ServerArgs) -> Optional[MonoSpec]:
+    """The spec of the served target under --enable-amd-monokernel, or None."""
+    if not amd_monokernel_enabled():
+        return None
+    hf_config = model_config_of(server_args).hf_config
+    spec, _ = find_spec(
+        backend=_backend(),
+        architectures=hf_config.architectures,
+        isa=device_isa(BACKEND),
+        model_type=getattr(hf_config, "model_type", None),
+    )
+    return spec
+
+
 def _gather_tp(obj: Any) -> list[Any]:
     """Gather a value from every TP rank through the CPU group."""
     group = get_parallel().tp_group
@@ -402,6 +423,17 @@ def is_metadata_unread(
     """Whether the monokernel forward that runs this step never reads the metadata."""
     served, unread = model.__dict__.get("_monokernel_unread_metadata", ((), ()))
     return metadata in unread and shape_key(forward_batch) in served
+
+
+def built_monokernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMonokernels]:
+    """The object the spec built for this model, or None."""
+    return getattr(model, "__dict__", {}).get("_monokernel_built")
+
+
+def monokernel_needs_one_stream(model: torch.nn.Module) -> bool:
+    """Whether another stream's kernel could take a CU that the build's launches need."""
+    built = built_monokernel(model)
+    return isinstance(built, NeedsOneStream) and built.needs_one_stream
 
 
 def install_monokernel_forward(
@@ -713,6 +745,8 @@ def _install_forward(
         return built.forward(Plan(key=key), *args, **kwargs)
 
     model.forward = forward
+    # nn.Module would register a build that is a module as a child.
+    model.__dict__["_monokernel_built"] = built
     # attention backends ask is_metadata_unread before building per-step metadata
     model._monokernel_unread_metadata = (served, spec.unread_metadata)
 

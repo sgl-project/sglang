@@ -35,6 +35,8 @@ import msgspec
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.plugin_kernels.amd.spec import FLAG as AMD_FLAG
+from sglang.kernels.plugin_kernels.amd.spec import MonoSpec
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     ENTRIES,
     GRAPH_VARIANT_RUNNERS,
@@ -54,7 +56,11 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.amd.binding import msa_serves
+from sglang.srt.kernel_plugins.amd.binding import (
+    amd_monokernel_enabled,
+    msa_serves,
+    served_monokernel,
+)
 from sglang.srt.kernel_plugins.megakernel import (
     get_oot_megakernel_selection,
     load_selected_oot_megakernel,
@@ -1340,6 +1346,9 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
             _apply_hooks(spec, HookSource(plugin_name=path, dist_name=None))
         return
     if not megakernel_enabled():
+        spec = served_monokernel(server_args)
+        if spec is not None and spec.register_hooks is not None:
+            _apply_hooks(spec, HookSource(plugin_name=spec.name, dist_name=None))
         return
     archs = model_config_of(server_args).hf_config.architectures
     if msa_serves(archs):
@@ -1350,7 +1359,7 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     _apply_hooks(spec, _plugin_source())
 
 
-def _apply_hooks(spec: MegakernelSpec, source: HookSource) -> None:
+def _apply_hooks(spec: MegakernelSpec | MonoSpec, source: HookSource) -> None:
     before = HookRegistry.hook_counts()
     with HookRegistry.registering_as(source):
         spec.register_hooks()
@@ -2143,7 +2152,9 @@ def _gather_reasons(reasons: list[str]) -> list[str]:
 
 def active_flag() -> str:
     """The flag that selected this server's provider."""
-    return "--model-forward-backend" if model_forward_enabled() else FLAG
+    if model_forward_enabled():
+        return "--model-forward-backend"
+    return AMD_FLAG if amd_monokernel_enabled() else FLAG
 
 
 def _refuse(reasons: list[str]) -> None:

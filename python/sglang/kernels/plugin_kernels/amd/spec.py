@@ -5,7 +5,16 @@ from __future__ import annotations
 
 import enum
 import importlib
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 import msgspec
 
@@ -143,6 +152,14 @@ class BuiltMonokernels(Protocol):
         """
 
 
+@runtime_checkable
+class NeedsOneStream(Protocol):
+    """A build whose launches wait for each other's workgroups, so all of them must be
+    resident: with it set, SGLang keeps its own GPU work on the forward stream."""
+
+    needs_one_stream: bool
+
+
 class MonoSpec(msgspec.Struct, frozen=True):
     """A model-specific plugin contract; build returns its BuiltMonokernels."""
 
@@ -165,6 +182,9 @@ class MonoSpec(msgspec.Struct, frozen=True):
     tokens_per_request: Optional[Callable[[torch.nn.Module], int]] = None
     # per-step metadata the forward never reads; backends skip it on routed steps
     unread_metadata: frozenset[StepMetadata] = frozenset()
+    # the target's spec only, in each model process before its workers and model are
+    # built: registers the spec's hooks on SGLang's own code with HookRegistry
+    register_hooks: Optional[Callable[[], None]] = None
 
     def widths(self, isa: str) -> tuple[int, ...]:
         return self.devices[isa].widths
