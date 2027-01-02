@@ -7,11 +7,15 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_cache_compatibility,
     handle_int8_kv_cache_compatibility,
 )
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
+    handle_mlu_backends,
 )
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_mlu_ci
@@ -65,6 +69,47 @@ class TestMLUAttentionArgs(CustomTestCase):
             handle_mlu_attention_backend_compatibility(
                 ServerArgs(**args, attention_backend="triton")
             )
+
+    @override_platform(is_mlu=True)
+    def test_mlu_kv_cache_transfer_compatibility(self):
+        def check(arch=AttentionArch.MLA, backend="mlu", mode="decode", **options):
+            args = ServerArgs(
+                model_path="dummy",
+                device="mlu",
+                attention_backend=backend,
+                disaggregation_mode=mode,
+                cuda_graph_config=CudaGraphConfig(),
+                **options,
+            )
+            args._model_config = SimpleNamespace(
+                attention_arch=arch,
+                hf_config=SimpleNamespace(),
+                hf_text_config=SimpleNamespace(dtype=torch.bfloat16),
+            )
+            with envs.SGLANG_USE_HND_KVCACHE.override(backend == "mlu"):
+                handle_mlu_backends(args)
+                handle_mlu_attention_backend_compatibility(args)
+            return resolving_view(args).disaggregation_decode_retraction_backup
+
+        for reason, options in (
+            ("HiCache", dict(mode="null", enable_hierarchical_cache=True)),
+            ("offload", dict(disaggregation_decode_enable_offload_kvcache=True)),
+            ("host-pool", dict(disaggregation_decode_retraction_backup="host_pool")),
+            ("INT8", dict(mode="prefill", kv_cache_dtype="int8")),
+            ("HND", dict(arch=AttentionArch.MHA)),
+        ):
+            with (
+                self.subTest(**options),
+                self.assertRaisesRegex(NotImplementedError, reason),
+            ):
+                check(**options)
+
+        for arch, backend in (
+            (AttentionArch.MLA, "mlu"),
+            (AttentionArch.MHA, "triton"),
+        ):
+            with self.subTest(arch=arch, backend=backend):
+                self.assertEqual(check(arch=arch, backend=backend), "cpu_tensor")
 
     @override_platform(is_mlu=True)
     def test_mlu_int8_rejects_lmcache(self):

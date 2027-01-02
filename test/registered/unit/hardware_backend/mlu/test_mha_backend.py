@@ -1,7 +1,6 @@
 """Eager MLU paged GQA, cached prefixes, mixed batches and rejected features."""
 
 import unittest
-from contextlib import ExitStack
 from functools import partial
 from itertools import product
 from types import SimpleNamespace as NS
@@ -34,10 +33,8 @@ register_mlu_ci(est_time=60, suite="extra-test-1-mlu")
 class TestMLUMHABackend(CustomTestCase):
     def setUp(self):
         super().setUp()
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        # These tests construct MHA pools without platform configuration.
-        stack.enter_context(envs.SGLANG_USE_HND_KVCACHE.override(True))
+        # Let the pool choose its default layout regardless of the caller's environment.
+        self.enterContext(envs.SGLANG_USE_HND_KVCACHE.override(""))
         torch.manual_seed(42)
 
     def _create_fixture(
