@@ -160,7 +160,6 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False):
         patch.object(torch.cuda, "current_stream", return_value=object()),
         patch.object(deepseek_v4, "fused_rope_inplace", return_value=None),
         patch.object(deepseek_v4, "_FP8_WO_A_GEMM", False),
-        patch.object(deepseek_v4, "_is_gfx942_supported", False),
         patch.object(deepseek_v4, "_is_gfx95_supported", False),
         patch.object(deepseek_v4, "_is_hip", True),
         # the ROCm model glue is only imported on ROCm; the unified path needs none of it

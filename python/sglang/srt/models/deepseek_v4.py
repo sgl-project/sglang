@@ -262,7 +262,6 @@ from sglang.srt.utils import (
     LazyValue,
     ceil_align,
     is_gfx95_supported,
-    is_gfx942_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
@@ -430,7 +429,6 @@ def _flashinfer_hc_pre(
 
 _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
-_is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 # Store the verify kv from the strided qkv_a slice. TODO: try gfx950/gfx942.
 _VERIFY_KV_STRIDED = _is_gfx1250_supported
@@ -3055,13 +3053,10 @@ class MQALayer(MqaAttentionBase):
                     q_padded = self._zero_padded_q(
                         query_x, kernel_num_heads, attn_backend
                     )
-                elif _is_gfx942_supported:
-                    # Uninitialized padded TP heads inject NaN into attention on gfx942
-                    # (fnuz), so zero-init there; other archs tolerate new_empty and skip
-                    # the per-forward memset.
-                    q_padded = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
                 else:
-                    q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
+                    # Uninitialized padded Q heads can perturb real-head outputs in CUDA
+                    # sparse prefill and introduce NaNs on gfx942 (FNUZ).
+                    q_padded = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
