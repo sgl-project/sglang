@@ -658,6 +658,7 @@ class Scheduler(
     _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
     # Class-level default so stub schedulers built via __new__ keep the merge order.
     sort_running_longest_kv_first: bool = False
+    enable_unified_cache_external_linker: bool = False
 
     @mark_stage(Stage.SCHED_INIT)
     def __init__(
@@ -5087,6 +5088,12 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def _external_prefetch_window(self):
+        if not self.enable_unified_cache_external_linker:
+            return None
+        linker = self.tree_cache.linker
+        return linker.prefetch_window if linker is not None else None
+
     def _add_request_to_queue(
         self,
         req: Req,
@@ -5107,6 +5114,8 @@ class Scheduler(
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
+            req.external_prefetch_pending = False
+            req.external_prefetch_min_hbm_tokens = 0
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:
             # A rejected append cannot borrow the session's row. Waiting for
@@ -5121,7 +5130,15 @@ class Scheduler(
                 return
             if self._abort_on_queued_limit(req):
                 return
-            self._prefetch_kvcache(req)
+            window = self._external_prefetch_window()
+            if window is not None and window.should_defer(
+                queued=len(self.waiting_queue),
+                full=len(self.running_batch.reqs) >= self.get_admission_cap(),
+                no_token=self.prefill_admission_no_token,
+            ):
+                req.external_prefetch_pending = True
+            else:
+                self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
             elif not self.uocr_runtime.enqueue(
@@ -5787,8 +5804,10 @@ class Scheduler(
         # minus the rows promised to beam members, both of running groups and of
         # leaders already admitted to the prefill being built.
         active_batch = running_batch or self.running_batch
+        window = self._external_prefetch_window()
         row_budget = max(
             self.req_to_token_pool.available_size()
+            - (window.extra_rows if window is not None else 0)
             + num_held_rows
             - self.beam_coordinator.pending_member_rows(active_batch)
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
@@ -5913,13 +5932,17 @@ class Scheduler(
                 return None, running_batch
             # The next chunk runs ahead of the verdict; a failed load aborts both.
             chunked_req.prefix_len = chunked_req.kv.kv_committed_len
-        self.prefill_admission_no_token = False
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
+        window = self._external_prefetch_window()
+        # Reset only after grammar-ready requests have used the previous
+        # pass's NO_TOKEN flag to decide whether to defer prefetch.
+        prev_no_token = window is not None and self.prefill_admission_no_token
+        self.prefill_admission_no_token = False
         waiting_held_rows = self._count_waiting_held_rows()
         if not self._prepare_prefill_admission(
             running_batch=running_batch, waiting_held_rows=waiting_held_rows
@@ -5951,6 +5974,28 @@ class Scheduler(
             )
         )
 
+        if window is not None:
+            running_bs = len(running_batch.reqs)
+            candidates = self.schedule_planner.admission_candidates(self.waiting_queue)
+            if waiting_held_rows and not self.enable_priority_preemption:
+                # Filter before truncating the window so a request waiting for
+                # a free row cannot hide a continuation that already owns one.
+                candidates = (
+                    req
+                    for req in candidates
+                    if self._has_prefill_slot(req=req, running_batch=running_batch)
+                )
+            window.dispatch(
+                candidates,
+                allocatable=self.get_num_allocatable_reqs(
+                    running_bs,
+                    running_batch=running_batch,
+                    num_held_rows=waiting_held_rows,
+                ),
+                no_token=prev_no_token,
+                running=running_bs,
+            )
+
         if TEST_RETRACT and len(running_batch.reqs) > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
@@ -5971,6 +6016,10 @@ class Scheduler(
             running_batch=running_batch,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
         )
+        if window is not None:
+            # Prefetch may have consumed KV slots. All ranks need the same
+            # remaining budget before they admit the first request.
+            adder.memory_budget.peer_capacity = window.peer_capacity()
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         share_allows = None
@@ -6022,6 +6071,13 @@ class Scheduler(
         ):
             move([resumed_req], self.prefill_launched_reqs)
 
+        if window is not None:
+            self.prefill_admission_no_token, running_batch.batch_is_full = (
+                window.sync_admission(
+                    self.prefill_admission_no_token, running_batch.batch_is_full
+                )
+            )
+
         return self._finish_prefill_batch(
             adder=adder,
             running_batch=running_batch,
@@ -6046,6 +6102,11 @@ class Scheduler(
             return False
 
         running_bs = len(running_batch.reqs)
+        window = self._external_prefetch_window()
+        if window is not None:
+            # Agree on free rows before a rank can skip the pass and miss
+            # the prefetch collectives that other ranks enter.
+            window.begin_pass(self.req_to_token_pool.available_size())
         # Skipped during a chunked prefill: that pass must proceed regardless.
         if (
             self.min_free_slots_delayer is not None
@@ -6233,6 +6294,16 @@ class Scheduler(
                     continue
                 running_batch.batch_is_full = True
 
+            # A pending prefetch cannot start until a later pass. Preempting
+            # now would release a running request without admitting this one.
+            if (
+                self.enable_unified_cache_external_linker
+                and req.external_prefetch_pending
+            ):
+                if req.external_prefetch_min_hbm_tokens:
+                    self.prefill_admission_no_token = True
+                break
+
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req, self.request_retirer
@@ -6363,13 +6434,17 @@ class Scheduler(
         )
 
     def _has_prefill_slot(
-        self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
+        self,
+        *,
+        req: Req,
+        running_batch: ScheduleBatch,
+        adder: Optional[PrefillAdder] = None,
     ) -> bool:
         running_bs = len(running_batch.reqs)
         candidate_beam_width = (
             req.beam_group.beam_width if req.beam_group is not None else None
         )
-        counted_reqs = adder.counted_reqs
+        counted_reqs = adder.counted_reqs if adder is not None else ()
         num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
         num_held_rows += self._holds_or_borrows_req_row(req)
         return len(counted_reqs) < self.get_num_allocatable_reqs(

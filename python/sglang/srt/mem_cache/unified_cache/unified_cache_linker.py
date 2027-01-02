@@ -65,6 +65,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LinkerTransferPhase,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.prefetch_window import PrefetchWindow
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -234,6 +235,7 @@ class UnifiedCacheLinker(ABC):
     total_prefetch_reqs = 0
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    prefetch_lookahead = 0
     publishes_inserted_kv = False
     supports_peer_hint = False
     supernode_domain: Optional[str] = None
@@ -506,6 +508,11 @@ class UnifiedCacheLinkerWrapper:
                 f"supported: {cache_linker.supported_load_modes}."
             )
         self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
+        self.prefetch_window = (
+            PrefetchWindow(self, cache_linker.prefetch_lookahead)
+            if self.load_mode == "prefetch" and cache_linker.prefetch_lookahead >= 0
+            else None
+        )
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
@@ -894,26 +901,31 @@ class UnifiedCacheLinkerWrapper:
         policy = self.cache.prefetch_stop_policy
         if policy == "wait_complete":
             return False
-        if policy == "timeout":
-            now = time.perf_counter()
-            expired = torch.tensor(
-                state.wait_started is not None
-                and now - state.wait_started > state.timeout_s,
-                dtype=torch.int,
-            )
-            self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
-            if not expired.item():
-                if state.wait_started is None:
-                    state.wait_started = now
-                return False
-        # Consume any fully completed read before stopping. Running reads keep
-        # their private slots until every rank has stopped writing to them.
-        self.check_prefetch_events()
-        state = self.prefetches.get(request)
-        if state is not None and not state.stop_reason:
-            state.stop_reason = "stopped"
-        self._cancel_prefetch(request)
+        if policy == "timeout" and not self._expired_prefetches([request]):
+            return False
+        self._stop_prefetches([request])
         return True
+
+    def _expired_prefetches(
+        self, requests: list[CacheRequestHandle]
+    ) -> list[CacheRequestHandle]:
+        now = time.perf_counter()
+        expired = []
+        for request in requests:
+            state = self.prefetches[request]
+            if state.wait_started is None:
+                state.wait_started = now
+            expired.append(now - state.wait_started > state.timeout_s)
+        votes = self._max_across_ranks(*expired)
+        return [req for req, stop in zip(requests, votes, strict=True) if stop]
+
+    def _stop_prefetches(self, requests: list[CacheRequestHandle]) -> None:
+        if not requests:
+            return
+        # Publish finished reads without allocating unrelated loads mid-admission.
+        self.check_prefetch_events(promote_lookups=False)
+        for request in requests:
+            self._cancel_prefetch(request, reason="stopped")
 
     def _cancel_prefetch(self, request: CacheRequestHandle, reason: str = "") -> None:
         state = self.prefetches.get(request)
@@ -986,13 +998,14 @@ class UnifiedCacheLinkerWrapper:
             completed += 1
         return completed
 
-    def check_prefetch_events(self) -> None:
+    def check_prefetch_events(self, *, promote_lookups: bool = True) -> None:
         has_publications = bool(self.pending_publications)
         lookup_pending = []
         load_pending = []
         for request, state in self.prefetches.items():
             if self.prefetch_async_lookup and state.lookup_future is not None:
-                lookup_pending.append((request, state))
+                if promote_lookups:
+                    lookup_pending.append((request, state))
             else:
                 load_pending.append((request, state))
         if not has_publications and not lookup_pending and not load_pending:

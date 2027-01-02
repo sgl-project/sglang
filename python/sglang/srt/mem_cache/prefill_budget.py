@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.kv.state_storage import StateStorage
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.prefill_match import MatchScope
+    from sglang.srt.mem_cache.unified_cache.prefetch_window import PeerCapacity
     from sglang.srt.session.streaming_session import SessionMatch
 
 
@@ -192,6 +193,7 @@ class PrefillBudget:
 
     # When False, admission skips the FULL spec and passes the host hit length.
     load_back_needs_full_tokens = False
+    peer_capacity: Optional["PeerCapacity"] = None
     # FULL-token conversion for fixed/split policies; joint admission preserves
     # the slot count. State capability is independent of this conversion.
     state_slot_cost = 0
@@ -307,6 +309,8 @@ class PrefillBudget:
             if self.tree_cache.supports_mamba()
             else self.tree_cache.evictable_size()
         )
+        if self.peer_capacity is not None:
+            return self.peer_capacity.token_capacity(evictable) + self._tail_credit()
         global_available_size = self.allocator.available_size()
         if is_cp_sharded_padded():
             global_available_size = from_cp_sharded(global_available_size)
@@ -422,6 +426,11 @@ class PrefillBudget:
     def state_slots_fit(self, state_slots: int) -> bool:
         if not self.has_state_slots:
             return True
+        if self.peer_capacity is not None:
+            return (
+                self.pending_state_slots + state_slots
+                <= self.peer_capacity.state_capacity()
+            )
         available = self._state.slots.schedulable_available_size()
         if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
             available += self.tree_cache.mamba_evictable_size(include_pinned=False)
@@ -432,6 +441,8 @@ class PrefillBudget:
         if not self.has_state_slots or self.prices_by_demand:
             return True
         needed = self.pending_state_slots + state_slots
+        if self.peer_capacity is not None:
+            return self.peer_capacity.prepare_states(needed)
         slots = self._state.slots
         if slots.slots_fit(needed):
             return True
