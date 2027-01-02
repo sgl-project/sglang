@@ -202,6 +202,13 @@ class Magi2BaseDecodingStage(PipelineStage):
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         fps = batch.fps
+        refine = batch.extra.get("magi2_enable_refiner")
+        if refine:
+            # Rounding the half-rate Base grid up can add one latent frame.
+            _, c, t, h, w = batch.raw_latent_shape
+            video = batch.latents.reshape(t, h, w, c).permute(3, 0, 1, 2)
+            batch.latents = video[:, : 1 + (batch.num_frames - 2) // 4]
+            batch.audio_latents = batch.extra.pop("magi2_preview_audio_latents")
         quality = (
             getattr(getattr(batch, "sampling_params", None), "quality", None)
             or "lossless"
@@ -299,6 +306,13 @@ class Magi2BaseDecodingStage(PipelineStage):
                     frames = _video_frames(pixels, fps, bouncer=self._d2h_bouncer)
                     pixels = None
                     audio = ear.decode(batch.audio_latents).float().cpu().numpy()
+                if refine:
+                    # The stride-16 video decoder produces 1088 rows for 1080p.
+                    top = (frames.shape[1] - batch.height) // 2
+                    frames = frames[:, top : top + batch.height]
+                    audio = audio[
+                        ..., : round(batch.num_frames * audio_sample_rate / fps)
+                    ]
         except Exception as exc:
             pixels = None
             stage_exc = exc

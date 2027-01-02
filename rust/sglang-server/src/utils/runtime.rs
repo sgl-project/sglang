@@ -843,6 +843,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::buffers::BufferStore;
     use crate::message::config::{RuntimeConfig, RustServerServerArgs, ServerArgs};
     use crate::message::response::{BatchHeader, frame_decode_batch_cols};
     use sglang_api_types::api::v1 as proto;
@@ -2728,6 +2729,63 @@ mod tests {
         rt.request_shutdown();
         assert!(std::net::TcpStream::connect(http_addr).is_err());
         assert!(std::net::TcpStream::connect(grpc_addr).is_err());
+    }
+
+    /// The other gRPC tests send token ids; text goes through the tokenizer pool first.
+    #[test]
+    fn grpc_text_is_tokenized_by_the_worker_pool() {
+        let dir = std::env::temp_dir().join(format!("runtime-grpc-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tokenizer.json");
+        let tokenizer = serde_json::json!({
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "hi": 1, "there": 2}},
+        });
+        std::fs::write(&file, tokenizer.to_string()).unwrap();
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            skip_tokenizer_init: false,
+            tokenizer_path: file.to_str().unwrap().into(),
+            tokenizer_worker_num: 4,
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime with four tokenizer workers");
+        std::fs::remove_dir_all(&dir).unwrap();
+        take_startup_freeze_gc(&rt);
+
+        let client_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _stream = client_runtime.block_on(async {
+            let request = proto::GenerateRequest {
+                text: Some(proto::StringOrList {
+                    value: Some(proto::string_or_list::Value::One("there hi".into())),
+                }),
+                input_ids: None,
+                ..grpc_ids_request(&[], "text")
+            };
+            let mut client = connect_grpc(grpc_addr).await;
+            client.generate(request).await.expect("Generate RPC")
+        });
+
+        assert!(
+            rt.to_scheduler_rx.wait(std::time::Duration::from_secs(5)),
+            "gRPC text did not reach the scheduler ring"
+        );
+        let requests = rt.to_scheduler_rx.drain(1);
+        let input = requests[0]
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "input_ids")
+            .expect("input token buffer");
+        let BufferStore::Inline(ids) = &input.store else {
+            panic!("expected inline ids, got {input:?}");
+        };
+        assert_eq!(ids.as_bytes(), bytemuck::cast_slice::<i64, u8>(&[2, 1]));
+        rt.request_shutdown();
     }
 
     /// An HTTP attach reaches the scheduler ring; after a successful reply,

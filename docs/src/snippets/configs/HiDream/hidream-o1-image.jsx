@@ -1,6 +1,6 @@
 export const config = {
   modelName: "HiDream-O1-Image",
-  supportedHardware: ["h200", "xeon", "arc_b"],
+  supportedHardware: ["h200", "xeon", "a3", "arc_b"],
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
@@ -38,6 +38,8 @@ export const config = {
       verifiedRecipes: [
         { id: "h200-tp1", hw: "h200", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, default: true },
         { id: "h200-tp2", hw: "h200", nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1 },
+        { id: "a3-tp1", hw: "a3", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+        { id: "a3-tp2", hw: "a3", nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1 },
         { id: "arc_b-tp4", hw: "arc_b", nodes: 1, gpus_per_node: 4, tp_size: 4, ulysses_degree: 1, ring_degree: 1, default: true },
       ],
       autoTopology: (s) => ({ tp_size: s.hw === "xeon" ? 1 : Number(s.gpus_per_node), ulysses_degree: 1, ring_degree: 1 }),
@@ -69,7 +71,7 @@ export const config = {
         && entry.ulysses_degree === topology.ulysses_degree
         && entry.ring_degree === topology.ring_degree);
       const verified = !!recipe && errors.length === 0;
-      const flags = ["--model-path {{MODEL_NAME}}", ...(s.hw === "xeon" ? [] : [`--num-gpus ${Number(s.gpus_per_node)}`])];
+      const flags = ["--model-path {{MODEL_NAME}}", ...(s.hw !== "xeon" && Number(s.gpus_per_node) > 1 ? [`--num-gpus ${Number(s.gpus_per_node)}`] : [])];
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
       return {

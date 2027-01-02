@@ -126,7 +126,16 @@ class Magi2Sm120Experts(torch.nn.Module):
         return q, sf, alpha
 
     def forward(
-        self, x, ids, weights, *, early_step, nonvideo_tail_start, nonvideo_tail_ranges
+        self,
+        x,
+        ids,
+        weights,
+        *,
+        early_step,
+        nonvideo_tail_start,
+        nonvideo_tail_ranges,
+        packed=None,
+        take_head=None,
     ):
         from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
 
@@ -161,7 +170,7 @@ class Magi2Sm120Experts(torch.nn.Module):
         # FlashInfer 0.7.1 reads both FC1 scales' version counters, which
         # inference tensors lack. Keep distinct live slices for all heads so
         # its pointer-keyed scale cache cannot reuse the previous head's alpha.
-        q1_host, s1_host, a1_host, q2_host, s2_host, a2_host = self.host
+        q1_host, s1_host, a1_host, q2_host, s2_host, a2_host = packed or self.host
         with torch.inference_mode(False), torch.no_grad():
             alpha1 = a1_host.to(x.device, non_blocking=True)
             alpha2 = a2_host.to(x.device, non_blocking=True)
@@ -170,14 +179,18 @@ class Magi2Sm120Experts(torch.nn.Module):
         out = torch.empty_like(x)
         for h in range(heads):
             rows = slice(h * 256, (h + 1) * 256)
-            bank = (
-                q1_host[rows].to(x.device, non_blocking=True),
-                s1_host[rows].to(x.device, non_blocking=True),
-                alpha1[rows],
-                q2_host[rows].to(x.device, non_blocking=True),
-                s2_host[rows].to(x.device, non_blocking=True),
-                alpha2[rows],
-            )
+            if take_head is not None:
+                q1, s1, q2, s2 = take_head(h)
+                bank = (q1, s1, alpha1[rows], q2, s2, alpha2[rows])
+            else:
+                bank = (
+                    q1_host[rows].to(x.device, non_blocking=True),
+                    s1_host[rows].to(x.device, non_blocking=True),
+                    alpha1[rows],
+                    q2_host[rows].to(x.device, non_blocking=True),
+                    s2_host[rows].to(x.device, non_blocking=True),
+                    alpha2[rows],
+                )
             a4 = a16 = None
             for sl, bf16 in spans:
                 tokens = x[sl, h].contiguous()

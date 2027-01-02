@@ -51,7 +51,7 @@ class NPUPlatformBase(Platform):
 
     @classmethod
     def is_full_nvlink(cls, physical_device_ids: list[int]) -> bool:
-        logger.exception(
+        logger.warning(
             "NVLink detection not possible, as context support was"
             " not found. Assuming no NVLink available."
         )
@@ -171,11 +171,15 @@ class NPUPlatformBase(Platform):
         paths; "exact" runs the original module path bit-for-bit.
         """
         try:
+            from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae_opt import (
+                maybe_optimize_ltx2_vae,
+            )
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_opt import (
                 maybe_optimize_minimax_h3_vae_npu,
             )
 
             vae = maybe_optimize_minimax_h3_vae_npu(vae)
+            vae = maybe_optimize_ltx2_vae(vae)
         except Exception:
             logger.warning(
                 "Failed to apply NPU VAE optimizations; using the unmodified VAE.",

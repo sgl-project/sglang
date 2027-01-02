@@ -178,11 +178,11 @@ export const config = {
           subtitle: "TP/SP-MoE + PCP / PP3",
           showWhen: (s) => !["950pr", "950dt"].includes(s.hw) && (s.pdMode === "single" || s.pdMode === "multi"),
           disabled: (s) =>
-            ["h100", "tpu7x", "mi355x", "mi350x"].includes(s.hw) ||
+            ["h100", "tpu7x"].includes(s.hw) ||
             (s.hw === "m890" && s.quant === "mxfp4-fp8" && s.pdMode === "multi") ||
             (s.hw === "m890" && s.quant === "fp8" && s.pdMode === "single"),
           disableReason:
-            "Long Context supports Blackwell MXFP8 and NVFP4 (1M), H200 Block-128 FP8 (~256K–320K), single-node M890 MXFP4-FP8 (up to 964K in fp8_e4m3 KV / 578K KV pool in bfloat16 KV), two-node M890 Block-128 FP8 (1M in bfloat16 KV), and 16x Zhenwu 810E W8A8 INT8 (128K BF16 KV pool; tested up to 100K–120K input).",
+            "Long Context supports Blackwell MXFP8 and NVFP4 (1M), H200 Block-128 FP8 (~256K–320K), single-node M890 MXFP4-FP8 (up to 964K in fp8_e4m3 KV / 578K KV pool in bfloat16 KV), two-node M890 Block-128 FP8 (1M in bfloat16 KV), 16x Zhenwu 810E W8A8 INT8 (128K BF16 KV pool; tested up to 100K–120K input), and 8x MI350X / MI355X MXFP8 (TP8 + PCP8 with fp8_e4m3 KV; tested up to 451K input on MI350X).",
         },
       ],
     },
@@ -475,9 +475,15 @@ sgl-eval run ruler2 \\
 
     if (["mi355x", "mi350x"].includes(raw.match.hw)) {
       const tp8 = raw.match.strategy === "low-latency";
+      const pcp8 = raw.match.strategy === "long-context";
       const env = ["SGLANG_USE_AITER=1", "SGLANG_SET_CPU_AFFINITY=0"];
-      if (tp8) {
-        env.push("SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST=1", "OMP_NUM_THREADS=4", "OPENBLAS_NUM_THREADS=1");
+      if (tp8 || pcp8) {
+        env.push(
+          "SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE=1",
+          "SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST=1",
+          "OMP_NUM_THREADS=4",
+          "OPENBLAS_NUM_THREADS=1",
+        );
       }
       return {
         ...raw,
@@ -498,11 +504,20 @@ sgl-eval run ruler2 \\
           "--watchdog-timeout 900",
           ...(tp8
             ? [
-                "--kv-cache-dtype bfloat16",
+                "--kv-cache-dtype fp8_e4m3",
                 "--enable-aiter-allreduce-fusion",
                 "--disable-hybrid-swa-memory",
                 "--mem-fraction-static 0.75",
                 "--context-length 65536",
+              ]
+            : pcp8
+            ? [
+                "--enable-prefill-cp",
+                "--attn-cp-size 8",
+                "--kv-cache-dtype fp8_e4m3",
+                "--disable-hybrid-swa-memory",
+                "--mem-fraction-static 0.75",
+                "--context-length 524288",
               ]
             : [
                 "--ep-size 8",
@@ -2488,6 +2503,16 @@ sgl-eval run ruler2 \\
     },
     {
       match: { hw: "mi350x", quant: "mxfp8", pdMode: "single", strategy: "high-throughput" },
+      nnodes: 1,
+      verified: false,
+    },
+    {
+      match: { hw: "mi355x", quant: "mxfp8", pdMode: "single", strategy: "long-context" },
+      nnodes: 1,
+      verified: false,
+    },
+    {
+      match: { hw: "mi350x", quant: "mxfp8", pdMode: "single", strategy: "long-context" },
       nnodes: 1,
       verified: false,
     },
