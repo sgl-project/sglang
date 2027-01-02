@@ -1060,6 +1060,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
+        self._num_token_non_padded: Optional[torch.Tensor] = (
+            torch.empty((), dtype=torch.int32, device=self.device)
+            if enable_num_token_non_padded()
+            else None
+        )
+        self._num_token_non_padded_value: Optional[int] = None
 
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
         self._use_triton_prepare_block = supports_gpu_triton
@@ -4254,6 +4260,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     seq_lens_cpu[i] = req.kv.kv_allocated_len
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
 
+        draft_num_tokens = bs * draft_block_size
+        if self._num_token_non_padded is not None:
+            if self._num_token_non_padded_value != draft_num_tokens:
+                self._num_token_non_padded.fill_(draft_num_tokens)
+                self._num_token_non_padded_value = draft_num_tokens
+
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
@@ -4268,12 +4280,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
-            num_token_non_padded=(
-                torch.full((), bs * draft_block_size, dtype=torch.int32, device=device)
-                if enable_num_token_non_padded()
-                else None
-            ),
-            global_num_token_non_padded_cpu=bs * draft_block_size,
+            num_token_non_padded=self._num_token_non_padded,
+            global_num_token_non_padded_cpu=draft_num_tokens,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
         # The draft block writes the whole window. A compact draft reads its
