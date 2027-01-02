@@ -138,7 +138,7 @@ class ChatWire(Protocol):
 
 
 class OpenAIChatWire:
-    """OpenAI's shape; stateless, so it is also its own per-response object."""
+    """OpenAI's shape; its per-response object only fixes the response id."""
 
     serialization_context = None
     omit_null_delta = False
@@ -147,7 +147,7 @@ class OpenAIChatWire:
     errors_end_choices = False
 
     def new_response(self, request, *, created):
-        return self
+        return OpenAIChatWireResponse()
 
     def error_body(self, error):
         return None
@@ -183,6 +183,17 @@ class OpenAIChatWire:
 
     def internal_content(self, index, source, *, kind):
         return None
+
+
+class OpenAIChatWireResponse(OpenAIChatWire):
+    def __init__(self):
+        self._id: Optional[str] = None
+
+    def response_id(self, engine_rid):
+        """Fixed by the first rid, since n>1 gives each choice its own rid."""
+        if self._id is None:
+            self._id = engine_rid
+        return self._id
 
 
 OPENAI_CHAT_WIRE = OpenAIChatWire()

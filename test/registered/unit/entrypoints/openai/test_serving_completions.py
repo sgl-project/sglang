@@ -530,6 +530,43 @@ class ServingCompletionTestCase(unittest.TestCase):
         )["spec_tokens_details"]
         self.assertIsInstance(single_details, dict)
 
+    def test_streaming_parallel_sampling_chunks_share_one_id(self):
+        """Every chunk of one n>1 stream carries one id, though each sample has
+        its own engine rid."""
+
+        async def mock_generate(*args, **kwargs):
+            for finish_reason in (None, {"type": "length"}):
+                for index, rid in enumerate(("rid-sample-0", "rid-sample-1")):
+                    yield {
+                        "index": index,
+                        "text": "Hi",
+                        "meta_info": {
+                            "id": rid,
+                            "prompt_tokens": 3,
+                            "completion_tokens": 1,
+                            "finish_reason": finish_reason,
+                        },
+                    }
+
+        self.sc.tokenizer_manager.generate_request = mock_generate
+        req = CompletionRequest(
+            model="x",
+            prompt="Hello world",
+            max_tokens=8,
+            n=2,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        adapted_request, _ = self.sc._convert_to_internal_request(req)
+
+        parsed = [
+            json.loads(chunk[len("data: ") :])
+            for chunk in self._collect_stream(adapted_request, req)
+            if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]"
+        ]
+        self.assertTrue(any(chunk.get("usage") for chunk in parsed))
+        self.assertEqual({chunk["id"] for chunk in parsed}, {"rid-sample-0"})
+
     def test_streaming_cached_tokens_details_emits_sglext(self):
         """Test that streaming completion responses emit cached token details in sglext."""
 
