@@ -359,6 +359,30 @@ class TestSamplingMaskValidation(CustomTestCase):
                 )
                 self.assertEqual(tokenized.sampling_params.top_k == 1, greedy)
 
+    def test_rejects_internal_sampling_flags(self):
+        """A /generate client cannot select the server's control-token grammar."""
+        self.manager.preferred_sampling_params = None
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.model_config.token_id_vocab_size = 32
+        for flags in (
+            {"regex_is_internal": True},
+            {"is_normalized": True},
+            {"is_normalized": True, "regex_is_internal": True},
+        ):
+            req = GenerateReqInput(
+                input_ids=[1], sampling_params={"regex": ".*", **flags}
+            )
+            req.normalize_batch_and_arguments()
+            self.manager.rid_to_state = {
+                req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+            }
+            with (
+                self.subTest(flags=flags),
+                self.assertRaisesRegex(ValueError, "internal"),
+            ):
+                self.manager._create_tokenized_object(req, "", req.input_ids)
+
     def test_max_thinking_tokens_keeps_custom_params_validation(self):
         """Merging thinking_budget into custom_params must not coerce a malformed
         value into an object or fail with a non-400 error."""

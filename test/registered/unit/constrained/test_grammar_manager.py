@@ -21,6 +21,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 from xgrammar import TokenizerInfo
 
 from sglang.srt.constrained import reasoner_grammar_backend
@@ -61,6 +62,8 @@ from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     REQUEST_REASONING_IN_GRAMMAR_KEY,
     REQUEST_REASONING_OPEN_KEY,
+    InternalRegex,
+    SamplingParams,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -123,6 +126,7 @@ def _make_req(
     req = MagicMock(rid=rid, owner_list=None)
     req.sampling_params.json_schema = json_schema
     req.sampling_params.regex = regex
+    req.sampling_params.regex_is_internal = False
     req.sampling_params.ebnf = ebnf
     req.sampling_params.ebnf_full_assistant = False
     req.sampling_params.structural_tag = structural_tag
@@ -255,13 +259,21 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertEqual(req.grammar_key, ("json", '{"type": "object"}'))
 
     def test_regex_cache_miss(self):
+        """The same pattern needs distinct cache entries across the IPC boundary."""
         mgr = self._make_mgr_with_cache_miss()
 
-        req = _make_req(regex="[a-z]+")
-        result = mgr.process_req_with_grammar(req)
-
-        self.assertTrue(result)
-        self.assertEqual(req.grammar_key, ("regex", "[a-z]+"))
+        for regex, key_type in (
+            ("[a-z]+", "regex"),
+            (InternalRegex("[a-z]+"), "internal_regex"),
+        ):
+            params = SamplingParams(regex=regex)
+            params.normalize(tokenizer=None)
+            req = _make_req()
+            req.sampling_params = msgspec.msgpack.decode(
+                msgspec.msgpack.encode(params), type=SamplingParams
+            )
+            self.assertTrue(mgr.process_req_with_grammar(req))
+            self.assertEqual(req.grammar_key, (key_type, "[a-z]+"))
 
     def test_backend_specializes_the_key_from_the_request(self):
         """The backend may pick a grammar variant from the prompt and the thinking

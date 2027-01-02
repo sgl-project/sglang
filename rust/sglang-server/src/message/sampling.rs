@@ -274,6 +274,8 @@ pub struct SamplingParams {
     /// strip that wrapper from its own grammar, so it is a pipeline output only.
     #[serde(skip_deserializing)]
     pub ebnf_full_assistant: bool,
+    #[serde(skip_deserializing)]
+    pub regex_is_internal: bool,
 }
 
 impl Default for SamplingParams {
@@ -318,6 +320,7 @@ impl Default for SamplingParams {
             stop_regex_max_len: 0,
             is_normalized: false,
             ebnf_full_assistant: false,
+            regex_is_internal: false,
         }
     }
 }
@@ -827,6 +830,7 @@ mod tests {
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
+        "regex_is_internal",
     ];
 
     /// Every field reaches the wire, at the position Python expects.
@@ -907,6 +911,7 @@ mod tests {
         assert!(arr[at("stop_strs")].is_array());
         assert_eq!(arr[at("is_normalized")].as_bool(), Some(false));
         assert_eq!(arr[at("ebnf_full_assistant")].as_bool(), Some(false));
+        assert_eq!(arr[at("regex_is_internal")].as_bool(), Some(false));
     }
 
     #[test]
@@ -1034,7 +1039,7 @@ mod tests {
     #[test]
     fn unknown_field_is_rejected() {
         assert!(serde_json::from_str::<SamplingParams>(r#"{"zzz_not_a_field": 1}"#).is_err());
-        // ...while every declared field still parses.
+        assert!(serde_json::from_str::<SamplingParams>(r#"{"regex_is_internal": true}"#).is_err());
         assert!(serde_json::from_str::<SamplingParams>(r#"{"temperature": 0.7}"#).is_ok());
     }
 

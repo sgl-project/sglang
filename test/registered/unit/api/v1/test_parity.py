@@ -242,6 +242,7 @@ DERIVED_SAMPLING_FIELDS = frozenset(
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
+        "regex_is_internal",
     }
 )
 

@@ -225,6 +225,10 @@ def validate_n(n: Any) -> int:
     return n
 
 
+class InternalRegex(str):
+    """Server-generated regex that must match control tokens literally."""
+
+
 class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     """
     The sampling parameters.
@@ -277,6 +281,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     stop_regex_max_len: int = 0  # set by normalize()
     is_normalized: bool = False  # set by normalize()
     ebnf_full_assistant: bool = False
+    regex_is_internal: bool = False
 
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
@@ -510,6 +515,12 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         raise_if_tokenizer_required(
             tokenizer, self.stop_strs, self.stop_regex_strs, self.min_new_tokens
         )
+
+        # MessagePack needs a plain string. Only the first pass has the marker.
+        if not self.is_normalized:
+            self.regex_is_internal = isinstance(self.regex, InternalRegex)
+            if self.regex_is_internal:
+                self.regex = str(self.regex)
 
         # Clear API input aliases after normalizing them into internal fields.
         self.stop = None

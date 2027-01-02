@@ -9,6 +9,7 @@ import tqdm
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.warmups.unlimited_ocr_v2 import unlimited_ocr_v2_warmup
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.sampling.sampling_params import InternalRegex
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -92,7 +93,7 @@ async def whisper_autodetect(
             sampling_params={
                 "max_new_tokens": 4,
                 "temperature": 0,
-                "regex": regex,
+                "regex": InternalRegex(regex),
                 "skip_special_tokens": False,
                 "spaces_between_special_tokens": False,
                 FUSED_AUTODETECT_FLAG: True,
