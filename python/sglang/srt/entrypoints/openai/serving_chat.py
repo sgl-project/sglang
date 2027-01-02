@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding,
     chat_encoding_adapters,
     encoding_dsv32,
+    sid_beam_params,
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
@@ -2794,6 +2795,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 **adapted_request.sampling_params,
             }
         )
+        if request.beam_width is not None:
+            sid_beam_params.apply_beam_params(
+                request, adapted_request, self.tokenizer_manager.model_config
+            )
         return adapted_request, request
 
     def _tool_call_stripped_excludes(self) -> tuple[str, str] | None:
@@ -4757,6 +4762,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
         choices = []
 
+        sequence_scores = None
+        if (request.beam_width or 1) > 1:
+            ret, sequence_scores = sid_beam_params.expand_beam_results(ret)
+
         # Build sglext at response level (from first ret_item, as these are per-request)
         first_ret = ret[0]
         routed_experts = (
@@ -4792,8 +4801,10 @@ class OpenAIServingChat(OpenAIServingBase):
             or spec_tokens_details
             or input_ids is not None
             or output_ids is not None
+            or sequence_scores is not None
         ):
             response_sglext = SglExt(
+                sequence_scores=sequence_scores,
                 routed_experts=routed_experts,
                 cached_tokens_details=cached_tokens_details,
                 spec_tokens_details=spec_tokens_details,

@@ -354,6 +354,21 @@ class PDRoutingFields(BaseModel):
         return {name: getattr(self, name) for name in PDRoutingFields.model_fields}
 
 
+BeamWidth = Annotated[
+    Optional[int],
+    Field(
+        strict=True,
+        ge=1,
+        le=2**63 - 1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Values above 1 enable non-streaming beam search. The model's bundled "
+            "SID trie, if present, constrains decoding. n selects the number of ranked results."
+        ),
+    ),
+]
+
+
 class CompletionRequest(PDRoutingFields):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/completions/create
@@ -386,6 +401,7 @@ class CompletionRequest(PDRoutingFields):
     return_token_ids: bool = False
 
     # Extra parameters for SRT backend only and will be ignored by OpenAI models.
+    beam_width: BeamWidth = None
     top_k: int = -1
     min_p: float = 0.0
     min_tokens: int = 0
@@ -466,6 +482,9 @@ class SglExt(BaseModel):
     )
     input_ids: Optional[List[int]] = None
     output_ids: Optional[List[List[int]]] = None
+    sequence_scores: Optional[List[float]] = Field(
+        default=None, description="Native beam scores in choices index order."
+    )
 
     def split_ids(self) -> Tuple[Optional[SglExt], Optional[SglExt]]:
         """Split set fields into (non_ids, ids); a side with no set fields is None."""
@@ -1144,6 +1163,7 @@ class ChatCompletionRequest(PDRoutingFields):
     )
 
     # Extra parameters for SRT backend only and will be ignored by OpenAI models.
+    beam_width: BeamWidth = None
     top_k: Optional[int] = None
     min_p: Optional[float] = None
     min_tokens: int = 0

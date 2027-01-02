@@ -10,6 +10,7 @@ import meteorjson
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 
+from sglang.srt.entrypoints.openai import sid_beam_params
 from sglang.srt.entrypoints.openai.protocol import (
     CompletionRequest,
     CompletionResponse,
@@ -145,6 +146,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
             mm_processor_kwargs=request.mm_processor_kwargs,
         )
 
+        if request.beam_width is not None:
+            sid_beam_params.apply_beam_params(
+                request, adapted_request, self.tokenizer_manager.model_config
+            )
         return adapted_request, request
 
     def _build_sampling_params(self, request: CompletionRequest) -> dict[str, Any]:
@@ -577,6 +582,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
             echo_prompts = self._prepare_echo_prompts(request)
             echo = True
 
+        sequence_scores = None
+        if (request.beam_width or 1) > 1:
+            ret, sequence_scores = sid_beam_params.expand_beam_results(ret)
+
         # Build sglext at response level (from first ret_item, as these are per-request)
         first_ret = ret[0]
         routed_experts = process_routed_experts_from_ret(first_ret, request)
@@ -596,8 +605,14 @@ class OpenAIServingCompletion(OpenAIServingBase):
             else (spec_details[0] if spec_details else None)
         )
         response_sglext = None
-        if routed_experts or cached_tokens_details or spec_tokens_details:
+        if (
+            routed_experts
+            or cached_tokens_details
+            or spec_tokens_details
+            or sequence_scores is not None
+        ):
             response_sglext = SglExt(
+                sequence_scores=sequence_scores,
                 routed_experts=routed_experts,
                 cached_tokens_details=cached_tokens_details,
                 spec_tokens_details=spec_tokens_details,
