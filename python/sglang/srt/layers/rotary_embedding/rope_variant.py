@@ -445,7 +445,17 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             self.cos_sin_cache.copy_(
                 self._compute_cos_sin_cache(num_positions=self.cos_sin_cache.shape[0])
             )
-        self._aiter_cos_sin = None
+            if self._aiter_cos_sin is None:
+                return
+            source, *tables = self._aiter_cos_sin
+            if source is not self.cos_sin_cache:
+                self._aiter_cos_sin = None
+                return
+            # Captured graphs hold the addresses of the split tables. A warmup can have
+            # built them in inference mode, which is the only one that may write them.
+            with torch.inference_mode():
+                for table, half in zip(tables, source.chunk(2, dim=-1)):
+                    table.copy_(half.reshape(table.shape))
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]

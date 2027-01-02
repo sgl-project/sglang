@@ -70,6 +70,15 @@ class IdentityRotaryEmbedding(nn.Module):
         self.rotary_dim = like.rotary_dim
         self.is_neox_style = like.is_neox_style
 
+    def _ensure_cos_sin_cache_length(self, needed_max_pos: int) -> None:
+        # The fused kernels index the table by position, unchecked.
+        missing = needed_max_pos + 1 - self.cos_sin_cache.shape[0]
+        if missing > 0:
+            row = self.cos_sin_cache[:1]
+            self.cos_sin_cache = torch.cat(
+                [self.cos_sin_cache, row.expand(missing, -1)]
+            )
+
     def forward(self, positions, query, key, *args, **kwargs):
         return query, key
 
@@ -130,7 +139,12 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.ssmax_scaling_s = self._sharded_head_param()
             self.ssmax_scaling_b = self._sharded_head_param()
         if self.indexer is not None:
-            self.indexer.q_input_norm = LayerNorm(
+            norm_cls = LayerNorm
+            if get_platform().is_gfx942:
+                from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
+                    Fp32LayerNormHip as norm_cls,
+                )
+            self.indexer.q_input_norm = norm_cls(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
 

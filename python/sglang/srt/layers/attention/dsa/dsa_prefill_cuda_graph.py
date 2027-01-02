@@ -125,7 +125,7 @@ def pcg_dsa_indexer_prefill_split(
         return
 
     # Same fused Q/K writer as the eager ROCm path, sliced to the unpadded count.
-    if indexer._aiter_fused_fp8_active(forward_batch):
+    if indexer._aiter_fused_fp8_active(forward_batch, positions):
         q_fp8, weights = indexer._aiter_fused_fp8_prepare_and_store(
             x,
             q_lora,
