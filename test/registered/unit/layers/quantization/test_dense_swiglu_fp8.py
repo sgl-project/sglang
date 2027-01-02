@@ -543,6 +543,8 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
             reduce_scatter_tensor=_reduce_scatter_tensor,
             all_reduce=lambda tensor: tensor,
             device_group=None,
+            ca_comm=None,
+            pymscclpp_comm=None,
         )
         cg_cfg = NS(prefill=NS(tc_compiler="none"))
         torch.manual_seed(456)

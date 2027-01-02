@@ -22,6 +22,7 @@ skips the call together); the gated, quantized and Kimi K3 ops need rows.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -32,6 +33,7 @@ from sglang.kernels.jit.utils import (
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
+    parallel_compile,
 )
 from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import empty_mxfp8_swizzled
 
@@ -60,6 +62,91 @@ def _module(
         cuda_files=[f"distributed/fused_all_reduce/push/{pattern}.cuh"],
         cuda_wrappers=[("run", f"host::distributed::push::{fn}<{cpp_args}>")],
     )
+
+
+@cache_once
+def _dispatch_ar_norm_fp8_modules(
+    world_size: int,
+    hidden_size: int,
+    cluster_size: int,
+):
+    """Compile both 1-shot and (for W > 2) 2-shot variants together so crossing the
+    token threshold inside CUDA graph capture never triggers lazy JIT compilation."""
+    variants = [False, True] if world_size > 2 else [False]
+    mods = parallel_compile(
+        functools.partial(
+            _module,
+            "residual_rms_norm_fp8_group_quant",
+            "all_reduce_residual_norm_fp8_group_quant_ue8m0",
+            world_size,
+            hidden_size,
+            cluster_size,
+            two_shot,
+        )
+        for two_shot in variants
+    )
+    return mods[0], mods[-1]
+
+
+def all_reduce_residual_norm_fp8_group_quant_ue8m0(
+    comm: Communicator,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    residual_out: Optional[torch.Tensor] = None,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Blackwell fused ``allreduce(partial) + residual -> RMSNorm -> 1x128 UE8M0 FP8 group quant``
+    emitting DeepGEMM's native TMA-aligned column-major packed ``int32`` scales.
+
+    :returns: ``((output_q, output_s), residual_out)``; ``residual_out`` defaults to ``residual``
+        (updated in place).
+    """
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        create_per_token_group_quant_fp8_output_scale,
+    )
+
+    num_tokens, hidden_size = partial.shape
+    if hidden_size < 256 or hidden_size % 256 != 0:
+        raise ValueError(
+            f"hidden_size must be a positive multiple of 256, got {hidden_size}"
+        )
+    if two_shot and comm.world_size <= 2:
+        raise ValueError("2-shot push requires world_size > 2")
+    output_q = torch.empty(
+        (num_tokens, hidden_size), dtype=torch.float8_e4m3fn, device=partial.device
+    )
+    output_s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=(num_tokens, hidden_size),
+        device=partial.device,
+        group_size=128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    residual_out = residual if residual_out is None else residual_out
+    if num_tokens == 0:
+        return (output_q, output_s), residual_out
+    mod_1s, mod_2s = _dispatch_ar_norm_fp8_modules(
+        comm.world_size,
+        hidden_size,
+        cluster_size,
+    )
+    mod = mod_2s if two_shot else mod_1s
+    mod.run(
+        comm,
+        output_q,
+        output_s,
+        partial,
+        residual,
+        residual_out,
+        norm_weight,
+        float(eps),
+    )
+    return (output_q, output_s), residual_out
 
 
 # MiniMax M3, GLM-5
