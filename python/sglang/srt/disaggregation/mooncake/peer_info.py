@@ -34,6 +34,8 @@ class TransferInfo(msgspec.Struct):
     is_dummy: bool
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
+    # Prompt fingerprint of the transfer's request (Transport Ver 2+ only).
+    prompt_fingerprint: Optional[str] = None
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 

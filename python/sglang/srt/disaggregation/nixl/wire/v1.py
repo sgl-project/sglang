@@ -13,10 +13,12 @@ import msgspec
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.messages import (
+    AbortNotificationV2,
     Inbound,
     WireError,
     WireRegister,
     WireTransfer,
+    WireTransferV2,
 )
 from sglang.srt.disaggregation.nixl.buffers import (
     BufferKeys,
@@ -32,8 +34,18 @@ from sglang.srt.disaggregation.nixl.peer_info import (
 
 # TV2 adds the DSA KV format to the REGISTER export. All message bodies
 # and the TV1 export remain byte-compatible with their original versions.
+# TV3 adds the prompt fingerprint to the shared TRANSFER and ABORT bodies.
 TRANSPORT_VER = 1
-BODIES = {**common_v1.shared_bodies(TRANSPORT_VER), **common_v1.shared_bodies(2)}
+PROMPT_FINGERPRINT_TRANSPORT_VER = 3
+BODIES = {
+    **common_v1.shared_bodies(TRANSPORT_VER),
+    **common_v1.shared_bodies(2),
+    **common_v1.shared_bodies(
+        PROMPT_FINGERPRINT_TRANSPORT_VER,
+        transfer=WireTransferV2,
+        abort=AbortNotificationV2,
+    ),
+}
 
 # The only unified-memory layout version tv1 carries; another needs a new
 # Transport Ver.
@@ -93,7 +105,7 @@ def encode_export(export: NixlExport) -> bytes:
 
 def decode_export(buf: bytes, transport_ver: int = 1) -> NixlExport:
     try:
-        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
+        decoder = _export_v2_decoder if transport_ver >= 2 else _export_decoder
         return decoder.decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
@@ -146,7 +158,7 @@ def encode_register(
             f"REGISTER exports {len(registration.desc.bases)} bases and "
             f"{len(registration.desc.devices)} devices"
         )
-    export_type = NixlExportV2 if transport_ver == 2 else NixlExport
+    export_type = NixlExportV2 if transport_ver >= 2 else NixlExport
     export = export_type(
         agent_name=registration.desc.agent_name,
         agent_metadata=registration.desc.metadata,
@@ -156,7 +168,7 @@ def encode_register(
         num_slots=layout.num_slots,
         state_data_lens=[list(lens) for lens in layout.state_data_lens],
         unified_layout=_encode_unified_layout(layout.unified_layout),
-        **({"dsa_kv_format": layout.dsa_kv_format} if transport_ver == 2 else {}),
+        **({"dsa_kv_format": layout.dsa_kv_format} if transport_ver >= 2 else {}),
     )
     register = WireRegister(
         host=registration.endpoint,
@@ -284,4 +296,9 @@ def parse_transfer(inbound: Inbound, *, agent_name: str) -> TransferInfo:
         dst_state_indices=[state.tolist() for state in indices.state],
         decode_prefix_len=transfer.decode_prefix_len,
         is_dummy=transfer.is_dummy,
+        prompt_fingerprint=(
+            transfer.prompt_fingerprint
+            if isinstance(transfer, WireTransferV2)
+            else None
+        ),
     )

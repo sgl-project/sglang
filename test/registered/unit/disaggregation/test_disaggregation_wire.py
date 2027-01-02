@@ -37,11 +37,13 @@ from sglang.srt.disaggregation.common.header import (
 )
 from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
+    AbortNotificationV2,
     KvStatus,
     StagingReq,
     StagingRsp,
     Watermark,
     WireAuxData,
+    WireTransferV2,
 )
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -4336,7 +4338,12 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                 )
 
         manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
-        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+        for version in (
+            LEGACY_WIRE,
+            self.HV1_TV1,
+            WireVersion(1, 2),
+            WireVersion(1, nixl_v1.PROMPT_FINGERPRINT_TRANSPORT_VER),
+        ):
             with self.subTest(version=version):
                 info = manager._parse_prefill_inbound(
                     manager.build_registration_frames(version=version)
@@ -4624,12 +4631,21 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                     self.assertEqual(manager._peer_agents, {})
 
     def test_tv1_export_is_frozen(self):
-        """NIXL's Transport Ver 1 (tv1) is on the wire: it speaks exactly the
-        shared tv1 bodies, whose schema the Mooncake test pins, plus its own
-        export. Change either with a new Transport Ver."""
+        """NIXL's Transport Vers are on the wire: tv1 and tv2 speak the shared
+        bodies (whose schema the Mooncake test pins), tv2 adds the DSA export,
+        and tv3 adds the prompt-fingerprint TRANSFER and ABORT bodies. Change
+        any with a new Transport Ver."""
         self.assertEqual(
             NixlKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+            {
+                **common_v1.shared_bodies(1),
+                **common_v1.shared_bodies(2),
+                **common_v1.shared_bodies(
+                    nixl_v1.PROMPT_FINGERPRINT_TRANSPORT_VER,
+                    transfer=WireTransferV2,
+                    abort=AbortNotificationV2,
+                ),
+            },
         )
         self.assertEqual(
             {

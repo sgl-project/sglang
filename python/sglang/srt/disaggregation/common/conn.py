@@ -57,6 +57,7 @@ from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AbortNotificationV2,
     AckTarget,
     Bootstrap,
     ChunkReady,
@@ -163,6 +164,10 @@ def _pp_abort_key(bootstrap_room: int) -> str:
 
 def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
+
+
+def room_in_use_reason(bootstrap_room: int) -> str:
+    return f"bootstrap_room {bootstrap_room} is in use by another request"
 
 
 class KVTransferError(Exception):
@@ -413,6 +418,16 @@ class CommonKVManager(BaseKVManager):
     # Sender reports transfer_latency_s (first enqueue -> Success). Otherwise
     # the metric keeps its last-chunk fallback, so dashboards do not move.
     reports_transfer_latency: bool = False
+    # Opt-in per backend: the transfer info carries the prompt fingerprint and
+    # the control plane verifies decode destinations and aborts against the
+    # room's owner.
+    verifies_bootstrap_room_owner: bool = False
+    # First Transport Ver whose TRANSFER and ABORT bodies carry the prompt
+    # fingerprint; None when the backend's wire cannot carry one.
+    prompt_fingerprint_transport_ver: Optional[int] = None
+    # Room -> prompt fingerprint of the live prefill sender that claimed it.
+    # Guarded by _status_lock; created on the first claim.
+    _room_owners: Optional[Dict[int, str]] = None
     # Room -> perf_counter() when its transfer finished (Success with no staging
     # chunk outstanding); None when this manager does not time its transfers.
     _success_times: Optional[Dict[int, float]] = None
@@ -908,6 +923,121 @@ class CommonKVManager(BaseKVManager):
         while len(closed_rooms) > self.MAX_CLOSED_ROOMS:
             closed_rooms.popitem(last=False)
 
+    def _is_foreign_to_room_locked(
+        self, *, bootstrap_room: int, prompt_fingerprint: Optional[str]
+    ) -> bool:
+        owners = self._room_owners
+        if prompt_fingerprint is None or owners is None:
+            return False
+        owner = owners.get(bootstrap_room)
+        return owner is not None and owner != prompt_fingerprint
+
+    def _is_foreign_abort(self, notification: AbortNotification) -> bool:
+        prompt_fingerprint = (
+            notification.prompt_fingerprint
+            if isinstance(notification, AbortNotificationV2)
+            else None
+        )
+        with self._status_lock:
+            return self._is_foreign_to_room_locked(
+                bootstrap_room=notification.room,
+                prompt_fingerprint=prompt_fingerprint,
+            )
+
+    def wire_carries_prompt_fingerprint(self, version: WireVersion) -> bool:
+        """Whether messages in ``version`` carry the room's prompt fingerprint."""
+        return (
+            version.header_ver > 0
+            and self.prompt_fingerprint_transport_ver is not None
+            and version.transport_ver >= self.prompt_fingerprint_transport_ver
+        )
+
+    def claim_bootstrap_room(
+        self, *, bootstrap_room: int, prompt_fingerprint: Optional[str]
+    ) -> bool:
+        """Bind the room to one prefill sender; False while another live sender
+        holds it, even one with the same fingerprint. The claim drops
+        destinations another request filed before it."""
+        if prompt_fingerprint is None or not self.verifies_bootstrap_room_owner:
+            return True
+        rejected: List = []
+        with self._status_lock:
+            owners = self._room_owners
+            if owners is None:
+                owners = self._room_owners = {}
+            if bootstrap_room in owners:
+                return False
+            owners[bootstrap_room] = prompt_fingerprint
+            infos = self.transfer_infos.get(bootstrap_room)
+            if infos:
+                foreign_peers = [
+                    peer
+                    for peer, info in infos.items()
+                    if self._is_foreign_to_room_locked(
+                        bootstrap_room=bootstrap_room,
+                        prompt_fingerprint=info.prompt_fingerprint,
+                    )
+                ]
+                rejected = [infos.pop(peer) for peer in foreign_peers]
+                if rejected and not self._mark_room_ready_if_complete_locked(
+                    bootstrap_room=bootstrap_room,
+                    required_dst_info_num=(
+                        next(iter(infos.values())).required_dst_info_num if infos else 0
+                    ),
+                ):
+                    if not infos:
+                        self.transfer_infos.pop(bootstrap_room, None)
+                    self.req_to_decode_prefix_len.pop(bootstrap_room, None)
+                    # update_status never lowers a status; same lock as its writes.
+                    if (
+                        self.request_status.get(bootstrap_room)
+                        == KVPoll.WaitingForInput
+                    ):
+                        self.request_status[bootstrap_room] = KVPoll.Bootstrapping
+        self._reject_transfer_infos(bootstrap_room=bootstrap_room, infos=rejected)
+        return True
+
+    def _mark_room_ready_if_complete_locked(
+        self, *, bootstrap_room: int, required_dst_info_num: int
+    ) -> bool:
+        infos = self.transfer_infos.get(bootstrap_room)
+        if not infos or len(infos) != required_dst_info_num:
+            return False
+        self._on_transfer_info_ready_locked(bootstrap_room)
+        return True
+
+    def _release_bootstrap_room_locked(
+        self, bootstrap_room: int, prompt_fingerprint: Optional[str]
+    ) -> None:
+        owners = self._room_owners
+        if owners is not None and owners.get(bootstrap_room) == prompt_fingerprint:
+            owners.pop(bootstrap_room, None)
+
+    def _reject_transfer_infos(self, *, bootstrap_room: int, infos: List) -> None:
+        if not infos:
+            return
+        targets: List[Tuple[str, int]] = []
+        for info in infos:
+            target = (info.endpoint, info.dst_port)
+            if not info.is_dummy and target not in targets:
+                targets.append(target)
+        logger.warning(
+            "Rejected decode destinations from %s for bootstrap_room %s: "
+            "their transfer fingerprint differs from the prefill request's",
+            [(info.endpoint, info.dst_port) for info in infos],
+            bootstrap_room,
+        )
+        # The decode may be another request's, or the owner's with other inputs.
+        self.send_kv_status_message(
+            targets=targets,
+            bootstrap_room=bootstrap_room,
+            status=KVPoll.Failed,
+            failure_reason=(
+                f"the prefill request on bootstrap_room {bootstrap_room} has a "
+                "different transfer fingerprint"
+            ),
+        )
+
     def _record_transfer_info(
         self,
         room: int,
@@ -915,10 +1045,21 @@ class CommonKVManager(BaseKVManager):
         info,
         required_dst_info_num: int,
     ) -> Optional[int]:
+        reject = False
         with self._status_lock:
-            return self._record_transfer_info_locked(
-                room, peer_key, info, required_dst_info_num
-            )
+            if self.verifies_bootstrap_room_owner and self._is_foreign_to_room_locked(
+                bootstrap_room=room,
+                prompt_fingerprint=info.prompt_fingerprint,
+            ):
+                reject = True
+            else:
+                prefix_len = self._record_transfer_info_locked(
+                    room, peer_key, info, required_dst_info_num
+                )
+        if reject:
+            self._reject_transfer_infos(bootstrap_room=room, infos=[info])
+            return None
+        return prefix_len
 
     def _record_transfer_info_locked(
         self,
@@ -1549,7 +1690,9 @@ class CommonKVManager(BaseKVManager):
             )
             return True
         if isinstance(body, AbortNotification):
-            self._fail_bootstrap_room(body.room)
+            # Another request's abort leaves the room's own request running.
+            if not self._is_foreign_abort(body):
+                self._fail_bootstrap_room(body.room)
         return False
 
     def _fail_bootstrap_room(self, room: int) -> None:
@@ -3269,6 +3412,10 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _speculative_zero_prefix: bool = False
+    prompt_fingerprint: Optional[str] = None
+    _owns_bootstrap_room: bool = True
+    _holds_room_claim: bool = False
+    _failure_reason: Optional[str] = None
 
     def __init__(
         self,
@@ -3276,9 +3423,11 @@ class CommonKVSender(BaseKVSender):
         bootstrap_addr: str,
         bootstrap_room: int,
         req_has_disagg_prefill_dp_rank: bool = False,
+        prompt_fingerprint: Optional[str] = None,
     ):
         self.kv_mgr = mgr
         self.bootstrap_room = bootstrap_room
+        self.prompt_fingerprint = prompt_fingerprint
         self.aux_index = None
         self.bootstrap_server_url = bootstrap_addr
         self.conclude_state: Optional[KVPoll] = None
@@ -3308,14 +3457,28 @@ class CommonKVSender(BaseKVSender):
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
             self._owns_bootstrap_room = room_state is not None
+            if room_state is None:
+                # Another live sender owns the room, so fail only this one.
+                self._failure_reason = room_in_use_reason(bootstrap_room)
+                self.conclude_state = KVPoll.Failed
+                return
             mgr.update_status(bootstrap_room, KVPoll.Bootstrapping)
-            if room_state is None or room_state.failed:
+            if room_state.failed:
                 mgr.record_failure(
                     bootstrap_room, "Duplicate or cancelled bootstrap room"
                 )
                 mgr.update_status(bootstrap_room, KVPoll.Failed)
                 self.conclude_state = KVPoll.Failed
                 return
+        if not mgr.claim_bootstrap_room(
+            bootstrap_room=bootstrap_room, prompt_fingerprint=prompt_fingerprint
+        ):
+            # Fail alone: the room's state belongs to the request that holds it.
+            self._owns_bootstrap_room = False
+            self._failure_reason = room_in_use_reason(bootstrap_room)
+            self.conclude_state = KVPoll.Failed
+            return
+        self._holds_room_claim = True
         if self.kv_mgr.is_dummy_cp_rank:
             # Non-authoritative CP ranks are dummy participants.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
@@ -3658,10 +3821,10 @@ class CommonKVSender(BaseKVSender):
         return KVPoll.Failed
 
     def clear(self) -> None:
+        if not self._owns_bootstrap_room:
+            return
         notification = None
         if self.kv_mgr.deferred_bootstrap is not None:
-            if not self._owns_bootstrap_room:
-                return
             notification = self.kv_mgr.deferred_bootstrap.close(
                 self.bootstrap_room,
                 self,
@@ -3694,6 +3857,7 @@ class CommonKVSender(BaseKVSender):
             self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
             self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
             self.kv_mgr.pop_success_time(self.bootstrap_room)
+            self._release_room_claim_locked()
         self._retire_sends()
         with self.kv_mgr.failure_lock:
             self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
@@ -3711,8 +3875,12 @@ class CommonKVSender(BaseKVSender):
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
-        with self.kv_mgr.failure_lock:
-            failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
+        failure_reason = self._failure_reason
+        if failure_reason is None:
+            with self.kv_mgr.failure_lock:
+                failure_reason = self.kv_mgr.failure_records.pop(
+                    self.bootstrap_room, None
+                )
         self.clear()
         self.trace_ctx.trace_req_finish()
         raise KVTransferError(
@@ -3726,6 +3894,13 @@ class CommonKVSender(BaseKVSender):
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
+    def _release_room_claim_locked(self) -> None:
+        if self._holds_room_claim:
+            self._holds_room_claim = False
+            self.kv_mgr._release_bootstrap_room_locked(
+                self.bootstrap_room, self.prompt_fingerprint
+            )
+
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
             return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
@@ -3734,7 +3909,7 @@ class CommonKVSender(BaseKVSender):
         return is_abort_failure_reason(reason)
 
     def abort(self):
-        if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
+        if not self._owns_bootstrap_room:
             return
         # A landed transfer stays Success. A nonzero count means a chunk can still
         # fail; with deferred allocation the entry itself means the worker is still
@@ -3778,6 +3953,7 @@ class CommonKVReceiver(BaseKVReceiver):
     # send_metadata's arguments, for _rebind
     _prefill_generation: Optional[int] = None
     _sent_metadata: Optional[Dict] = None
+    prompt_fingerprint: Optional[str] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3792,10 +3968,12 @@ class CommonKVReceiver(BaseKVReceiver):
         mgr: CommonKVManager,
         bootstrap_addr: str,
         bootstrap_room: Optional[int] = None,
+        prompt_fingerprint: Optional[str] = None,
     ):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
+        self.prompt_fingerprint = prompt_fingerprint
         # Serializes the rebootstrap error callback with poll() and clear().
         self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None
@@ -4287,11 +4465,17 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.bootstrap_room, self.bootstrap_infos, self
             )
 
+        version = self.wire_version
+        fingerprint_fields = (
+            {"prompt_fingerprint": self.prompt_fingerprint}
+            if self.kv_mgr.wire_carries_prompt_fingerprint(version)
+            else {}
+        )
         for bootstrap_info in self.bootstrap_infos:
             if self._is_send_cancelled():
                 return
             message = self.kv_mgr.build_transfer_frames(
-                version=self.wire_version,
+                version=version,
                 bootstrap_room=self.bootstrap_room,
                 required_dst_info_num=self.required_dst_info_num,
                 kv_indices=kv_indices,
@@ -4300,6 +4484,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 decode_prefix_len=decode_prefix_len,
                 is_dummy=bootstrap_info["is_dummy"],
                 device_kv_indices=device_kv_indices,
+                **fingerprint_fields,
             )
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -4415,21 +4600,25 @@ class CommonKVReceiver(BaseKVReceiver):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room
             )
+        version = self.wire_version
+        abort_fields = dict(
+            room=self.bootstrap_room,
+            decode_ip=self.kv_mgr.local_ip,
+            decode_port=self.kv_mgr.rank_port,
+            generation=self._abort_generation,
+        )
+        if self.kv_mgr.wire_carries_prompt_fingerprint(version):
+            abort = AbortNotificationV2(
+                **abort_fields, prompt_fingerprint=self.prompt_fingerprint
+            )
+        else:
+            abort = AbortNotification(**abort_fields)
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.
             try:
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
-                    sock.send_multipart(
-                        self.encode_to_prefill(
-                            AbortNotification(
-                                room=self.bootstrap_room,
-                                decode_ip=self.kv_mgr.local_ip,
-                                decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
-                            )
-                        )
-                    )
+                    sock.send_multipart(self.encode_to_prefill(abort))
                 logger.debug(
                     f"Sent abort notification for room {self.bootstrap_room} "
                     f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"

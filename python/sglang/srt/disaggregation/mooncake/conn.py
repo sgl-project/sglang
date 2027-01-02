@@ -58,6 +58,7 @@ from sglang.srt.disaggregation.common.messages import (
     WireRegister,
     WireStagingRsp,
     WireTransfer,
+    WireTransferV2,
     WireWatermark,
 )
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
@@ -291,13 +292,19 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {
+        0: (0, 0),
+        1: (1, mooncake_v1.PROMPT_FINGERPRINT_TRANSPORT_VER),
+    }
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # The transfer info and the ABORT carry the room's prompt fingerprint.
+    verifies_bootstrap_room_owner = True
+    prompt_fingerprint_transport_ver = mooncake_v1.PROMPT_FINGERPRINT_TRANSPORT_VER
 
     def __init__(
         self,
@@ -4069,7 +4076,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         room = notification.room
         status = self.request_status.get(room)
-        room_active = status is not None and status != KVPoll.Success
+        # Another request's abort leaves the room's own request running.
+        room_active = (
+            status is not None
+            and status != KVPoll.Success
+            and not self._is_foreign_abort(notification)
+        )
 
         if self.enable_deferred_decode_kv_release:
             self._handle_deferred_abort_notification(notification, room_active)
@@ -4556,14 +4568,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(
-        self, *, version: WireVersion, bootstrap_room: int, **fields
+        self,
+        *,
+        version: WireVersion,
+        bootstrap_room: int,
+        prompt_fingerprint: Optional[str] = None,
+        **fields,
     ) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_metadata_message(
                 bootstrap_room=bootstrap_room, **fields
             )
         body, blobs = common_v1.encode_transfer(
-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+            room=bootstrap_room,
+            host=self.local_ip,
+            port=self.rank_port,
+            prompt_fingerprint=prompt_fingerprint,
+            body_type=(
+                WireTransferV2
+                if self.wire_carries_prompt_fingerprint(version)
+                else WireTransfer
+            ),
+            **fields,
         )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 

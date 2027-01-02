@@ -102,6 +102,13 @@ class AbortNotification(_Message):
         return AckTarget(self.decode_ip, self.decode_port, self.generation)
 
 
+class AbortNotificationV2(AbortNotification):
+    """Versioned ABORT body of a Transport Ver that carries the room's prompt
+    fingerprint; prefill ignores an ABORT whose fingerprint differs."""
+
+    prompt_fingerprint: Optional[str] = None
+
+
 class AbortAck(_Message):
     """Prefill rank -> decode rank: the aborted room's transfer drained."""
 
@@ -232,6 +239,13 @@ class WireTransfer(_Message):
     state_indices: List[BlobRef] = []
     decode_prefix_len: int = 0
     device_kv_indices: Optional[BlobRef] = None
+
+
+class WireTransferV2(WireTransfer):
+    """Versioned TRANSFER body of a Transport Ver that carries the room's
+    prompt fingerprint; prefill rejects a destination that differs."""
+
+    prompt_fingerprint: Optional[str] = None
 
 
 class WireAuxData(_Message):

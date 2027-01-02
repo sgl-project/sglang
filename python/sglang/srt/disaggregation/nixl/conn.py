@@ -47,6 +47,7 @@ from sglang.srt.disaggregation.common.messages import (
     WireRegister,
     WireStagingRsp,
     WireTransfer,
+    WireTransferV2,
     WireWatermark,
 )
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
@@ -413,8 +414,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
-    supported_versions = {0: (0, 0), 1: (1, 2)}
+    supported_versions = {0: (0, 0), 1: (1, nixl_v1.PROMPT_FINGERPRINT_TRANSPORT_VER)}
     wire_bodies = nixl_v1.BODIES
+    # The transfer info and the ABORT carry the room's prompt fingerprint.
+    verifies_bootstrap_room_owner = True
+    prompt_fingerprint_transport_ver = nixl_v1.PROMPT_FINGERPRINT_TRANSPORT_VER
 
     def __init__(
         self,
@@ -3489,9 +3493,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room
 
+        # Another request's abort leaves the room's own request running.
         room_active = (
             room_to_be_aborted in self.request_status
             and self.check_status(room_to_be_aborted) != KVPoll.Success
+            and not self._is_foreign_abort(notification)
         )
         if room_active:
             self._mark_aborted_by_decode(room_to_be_aborted)
@@ -3759,6 +3765,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         version: WireVersion,
         bootstrap_room: int,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        prompt_fingerprint: Optional[str] = None,
         **fields,
     ) -> List[bytes]:
         # NIXL prefill never reads device KV indices, so neither format sends them.
@@ -3767,7 +3774,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 bootstrap_room=bootstrap_room, **fields
             )
         body, blobs = common_v1.encode_transfer(
-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+            room=bootstrap_room,
+            host=self.local_ip,
+            port=self.rank_port,
+            prompt_fingerprint=prompt_fingerprint,
+            body_type=(
+                WireTransferV2
+                if self.wire_carries_prompt_fingerprint(version)
+                else WireTransfer
+            ),
+            **fields,
         )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 

@@ -13,11 +13,13 @@ import msgspec
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
+    AbortNotificationV2,
     Inbound,
     WireAuxData,
     WireError,
     WireRegister,
     WireTransfer,
+    WireTransferV2,
 )
 from sglang.srt.disaggregation.common.peer import PeerLayout
 from sglang.srt.disaggregation.common.v1 import encode_aux_data as encode_aux_data
@@ -29,10 +31,17 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 
 TRANSPORT_VER = 1
-
+# TV2 adds the prompt fingerprint to the shared TRANSFER and ABORT bodies.
+PROMPT_FINGERPRINT_TRANSPORT_VER = 2
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
+    **common_v1.shared_bodies(
+        PROMPT_FINGERPRINT_TRANSPORT_VER,
+        transfer=WireTransferV2,
+        abort=AbortNotificationV2,
+    ),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    (MsgType.AUX_DATA, PROMPT_FINGERPRINT_TRANSPORT_VER): WireAuxData,
 }
 
 
@@ -169,4 +178,9 @@ def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
         is_dummy=transfer.is_dummy,
         decode_prefix_len=transfer.decode_prefix_len,
         dst_device_kv_indices=indices.device_kv,
+        prompt_fingerprint=(
+            transfer.prompt_fingerprint
+            if isinstance(transfer, WireTransferV2)
+            else None
+        ),
     )

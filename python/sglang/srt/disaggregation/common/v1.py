@@ -53,9 +53,19 @@ SHARED_BODY_TYPES: Dict[MsgType, Type[msgspec.Struct]] = {
 
 def shared_bodies(
     transport_ver: int,
+    *,
+    transfer: Type[msgspec.Struct] = WireTransfer,
+    abort: Type[msgspec.Struct] = AbortNotification,
 ) -> Dict[Tuple[MsgType, int], Type[msgspec.Struct]]:
-    """The shared bodies, keyed as a backend's ``wire_bodies`` is."""
-    return {(t, transport_ver): body for t, body in SHARED_BODY_TYPES.items()}
+    """The shared bodies, keyed as a backend's ``wire_bodies`` is. A Transport
+    Ver that carries the room's prompt fingerprint passes its TRANSFER and
+    ABORT bodies."""
+    bodies = {
+        **SHARED_BODY_TYPES,
+        MsgType.TRANSFER: transfer,
+        MsgType.ABORT: abort,
+    }
+    return {(t, transport_ver): body for t, body in bodies.items()}
 
 
 # ======== REGISTER ========
@@ -120,18 +130,26 @@ def encode_transfer(
     decode_prefix_len: Optional[int],
     is_dummy: bool,
     device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+    prompt_fingerprint: Optional[str] = None,
+    body_type: Type[WireTransfer] = WireTransfer,
 ) -> Tuple[WireTransfer, List[bytes]]:
-    """The TRANSFER body and the blobs it references."""
+    """The TRANSFER body and the blobs it references. ``body_type`` is the
+    TRANSFER body of the negotiated Transport Ver; when it is not the base
+    body, it also carries the room's prompt fingerprint."""
     prefix_len = decode_prefix_len or 0
+    fingerprint = (
+        {} if body_type is WireTransfer else {"prompt_fingerprint": prompt_fingerprint}
+    )
     if is_dummy:
         return (
-            WireTransfer(
+            body_type(
                 room=room,
                 host=host,
                 port=port,
                 required_dst_info_num=required_dst_info_num,
                 is_dummy=True,
                 decode_prefix_len=prefix_len,
+                **fingerprint,
             ),
             [],
         )
@@ -147,7 +165,7 @@ def encode_transfer(
         device_ref = len(blobs)
         blobs.append(int32_blob(device_kv_indices))
     return (
-        WireTransfer(
+        body_type(
             room=room,
             host=host,
             port=port,
@@ -158,6 +176,7 @@ def encode_transfer(
             state_indices=state_refs,
             decode_prefix_len=prefix_len,
             device_kv_indices=device_ref,
+            **fingerprint,
         ),
         blobs,
     )

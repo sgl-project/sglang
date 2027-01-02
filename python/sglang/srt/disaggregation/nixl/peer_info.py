@@ -50,6 +50,8 @@ class TransferInfo(msgspec.Struct):
     dst_state_indices: List[List[int]]
     decode_prefix_len: Optional[int] = None  # for decode radix cache
     is_dummy: bool = False
+    # Prompt fingerprint of the transfer's request (Transport Ver 3+ only).
+    prompt_fingerprint: Optional[str] = None
     # Populated via STAGING_RSP.
     staging: Optional[StagingTransferInfo] = None
 
