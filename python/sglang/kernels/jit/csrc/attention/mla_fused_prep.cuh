@@ -1,8 +1,9 @@
-// Bit-exact fused MLA Q/KV preparation kernels for SM100 / SM103 (Blackwell):
-//   1. fused_mla_qka_rmsnorm_kernel: fuses q_a_layernorm(1024) + kv_a_layernorm(512) into 1 launch
-//      (2 warps/token, 4 tokens/CTA, 32B loads, mixed fma_f32_bf16 matching RMSNormKernel bit-for-bit).
-//   2. fused_mla_rope64_kv512_qpad_kernel: fuses non-NeoX RoPE(64) + set_mla_kv_buffer(512, 64) +
-//      concat_mla_absorb_q(512, 64) into pre-zeroed q_padded[:, :H, :] in 1 launch (0-ULP bit-identical).
+// Bit-exact fused MLA Q/KV preparation kernels for SM90+ (Hopper & Blackwell):
+//   1. fused_mla_qka_rmsnorm_kernel<kQDim, kUsePDL>: fuses q_a_layernorm(1024 or 1536) +
+//      kv_a_layernorm(512) into 1 launch (2 warps/token, 4 tokens/CTA, 16B on SM90 / 32B on SM100+).
+//   2. fused_mla_rope64_kv512_qpad_kernel<kUsePDL>: fuses non-NeoX RoPE(64) +
+//      set_mla_kv_buffer(512, 64) + concat_mla_absorb_q(512, 64) into pre-zeroed
+//      q_padded[:, :H, :] in 1 launch (0-ULP bit-identical).
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -37,12 +38,19 @@ struct FusedMlaQKANormParams {
   float k_eps;
 };
 
-template <bool kUsePDL>
+template <uint32_t kQDim, bool kUsePDL>
 __global__
 __launch_bounds__(256) void fused_mla_qka_rmsnorm_kernel(const FusedMlaQKANormParams __grid_constant__ params) {
   using namespace device;
   using T2 = packed_t<bf16_t>;
-  using vec_t = AlignedVector<T2, 8>;  // 32B = 16 bf16
+  constexpr uint32_t kVecBytes = kMaxVecBytes;  // 16B on SM90, 32B on SM100+
+  constexpr uint32_t kPacks = kVecBytes / sizeof(T2);
+  constexpr uint32_t kElemsPerStep = kWarpThreads * (kVecBytes / sizeof(bf16_t));
+  static_assert(kQDim % kElemsPerStep == 0, "kQDim must be divisible by warp vector step");
+  static_assert(512u % kElemsPerStep == 0, "kKDim=512 must be divisible by warp vector step");
+  constexpr uint32_t kQSteps = kQDim / kElemsPerStep;
+  constexpr uint32_t kKSteps = 512u / kElemsPerStep;
+  using vec_t = AlignedVector<T2, kPacks>;
   constexpr bool kMixedFMA = SGL_ARCH_BLACKWELL_OR_GREATER;
 
   const uint32_t lane = threadIdx.x % kWarpThreads;
@@ -52,113 +60,113 @@ __launch_bounds__(256) void fused_mla_qka_rmsnorm_kernel(const FusedMlaQKANormPa
   if (row >= params.num_tokens) return;
 
   if (!is_k) {
-    // q_a_layernorm: dim = 1024 = 2 * (32 * 16)
-    vec_t w0, w1;
-    w0.load(params.q_weight, lane);
-    w1.load(params.q_weight, 32u + lane);
+    vec_t w[kQSteps];
+#pragma unroll
+    for (uint32_t s = 0; s < kQSteps; ++s) {
+      w[s].load(params.q_weight, s * kWarpThreads + lane);
+    }
 
     PDLWaitPrimary<kUsePDL>();
 
     const auto in_ptr = assume_global(params.q_in + static_cast<int64_t>(row) * params.q_in_stride);
-    vec_t x0, x1;
-    x0.load(in_ptr, lane);
-    x1.load(in_ptr, 32u + lane);
+    vec_t x[kQSteps];
+#pragma unroll
+    for (uint32_t s = 0; s < kQSteps; ++s) {
+      x[s].load(in_ptr, s * kWarpThreads + lane);
+    }
 
     float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      if constexpr (kMixedFMA) {
-        const auto& e = unpack(x0[j]);
-        acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
-        acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
-      } else {
-        const auto v = cast<fp32x2_t>(x0[j]);
-        acc0 = fmaf(v.x, v.x, acc0);
-        acc1 = fmaf(v.y, v.y, acc1);
-      }
-    }
+    for (uint32_t s = 0; s < kQSteps; ++s) {
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      if constexpr (kMixedFMA) {
-        const auto& e = unpack(x1[j]);
-        acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
-        acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
-      } else {
-        const auto v = cast<fp32x2_t>(x1[j]);
-        acc0 = fmaf(v.x, v.x, acc0);
-        acc1 = fmaf(v.y, v.y, acc1);
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        if constexpr (kMixedFMA) {
+          const auto& e = unpack(x[s][j]);
+          acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
+          acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
+        } else {
+          const auto v = cast<fp32x2_t>(x[s][j]);
+          acc0 = fmaf(v.x, v.x, acc0);
+          acc1 = fmaf(v.y, v.y, acc1);
+        }
       }
     }
     const float sum = warp::reduce_sum<32>(acc0 + acc1);
-    const float r = math::rsqrt(sum * (1.0f / 1024.0f) + params.q_eps);
+    const float r = math::rsqrt(sum * (1.0f / static_cast<float>(kQDim)) + params.q_eps);
 
-    const auto out_ptr = assume_global(params.q_out + static_cast<int64_t>(row) * 1024);
-    vec_t out0, out1;
+    const auto out_ptr = assume_global(params.q_out + static_cast<int64_t>(row) * kQDim);
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      if constexpr (kMixedFMA) {
-        const auto& e0 = unpack(x0[j]);
-        const auto& g0 = unpack(w0[j]);
-        out0[j] = cast<T2>(
-            fp32x2_t{math::fma_f32_bf16(e0[0], g0[0], -0.0f) * r, math::fma_f32_bf16(e0[1], g0[1], -0.0f) * r});
-        const auto& e1 = unpack(x1[j]);
-        const auto& g1 = unpack(w1[j]);
-        out1[j] = cast<T2>(
-            fp32x2_t{math::fma_f32_bf16(e1[0], g1[0], -0.0f) * r, math::fma_f32_bf16(e1[1], g1[1], -0.0f) * r});
-      } else {
-        const auto v0 = cast<fp32x2_t>(x0[j]);
-        const auto gw0 = cast<fp32x2_t>(w0[j]);
-        out0[j] = cast<T2>(fp32x2_t{v0.x * gw0.x * r, v0.y * gw0.y * r});
-        const auto v1 = cast<fp32x2_t>(x1[j]);
-        const auto gw1 = cast<fp32x2_t>(w1[j]);
-        out1[j] = cast<T2>(fp32x2_t{v1.x * gw1.x * r, v1.y * gw1.y * r});
+    for (uint32_t s = 0; s < kQSteps; ++s) {
+      vec_t out_v;
+#pragma unroll
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        if constexpr (kMixedFMA) {
+          const auto& e0 = unpack(x[s][j]);
+          const auto& g0 = unpack(w[s][j]);
+          out_v[j] = cast<T2>(
+              fp32x2_t{math::fma_f32_bf16(e0[0], g0[0], -0.0f) * r, math::fma_f32_bf16(e0[1], g0[1], -0.0f) * r});
+        } else {
+          const auto v0 = cast<fp32x2_t>(x[s][j]);
+          const auto gw0 = cast<fp32x2_t>(w[s][j]);
+          out_v[j] = cast<T2>(fp32x2_t{v0.x * gw0.x * r, v0.y * gw0.y * r});
+        }
       }
+      out_v.store(out_ptr, s * kWarpThreads + lane);
     }
-    out0.store(out_ptr, lane);
-    out1.store(out_ptr, 32u + lane);
   } else {
-    // kv_a_layernorm: dim = 512 = 1 * (32 * 16)
-    vec_t w0;
-    w0.load(params.k_weight, lane);
+    vec_t w[kKSteps];
+#pragma unroll
+    for (uint32_t s = 0; s < kKSteps; ++s) {
+      w[s].load(params.k_weight, s * kWarpThreads + lane);
+    }
 
     PDLWaitPrimary<kUsePDL>();
 
     const auto in_ptr = assume_global(params.k_in + static_cast<int64_t>(row) * params.k_in_stride);
-    vec_t x0;
-    x0.load(in_ptr, lane);
+    vec_t x[kKSteps];
+#pragma unroll
+    for (uint32_t s = 0; s < kKSteps; ++s) {
+      x[s].load(in_ptr, s * kWarpThreads + lane);
+    }
 
     float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      if constexpr (kMixedFMA) {
-        const auto& e = unpack(x0[j]);
-        acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
-        acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
-      } else {
-        const auto v = cast<fp32x2_t>(x0[j]);
-        acc0 = fmaf(v.x, v.x, acc0);
-        acc1 = fmaf(v.y, v.y, acc1);
+    for (uint32_t s = 0; s < kKSteps; ++s) {
+#pragma unroll
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        if constexpr (kMixedFMA) {
+          const auto& e = unpack(x[s][j]);
+          acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
+          acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
+        } else {
+          const auto v = cast<fp32x2_t>(x[s][j]);
+          acc0 = fmaf(v.x, v.x, acc0);
+          acc1 = fmaf(v.y, v.y, acc1);
+        }
       }
     }
     const float sum = warp::reduce_sum<32>(acc0 + acc1);
     const float r = math::rsqrt(sum * (1.0f / 512.0f) + params.k_eps);
 
     const auto out_ptr = assume_global(params.k_out + static_cast<int64_t>(row) * 512);
-    vec_t out0;
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      if constexpr (kMixedFMA) {
-        const auto& e0 = unpack(x0[j]);
-        const auto& g0 = unpack(w0[j]);
-        out0[j] = cast<T2>(
-            fp32x2_t{math::fma_f32_bf16(e0[0], g0[0], -0.0f) * r, math::fma_f32_bf16(e0[1], g0[1], -0.0f) * r});
-      } else {
-        const auto v0 = cast<fp32x2_t>(x0[j]);
-        const auto gw0 = cast<fp32x2_t>(w0[j]);
-        out0[j] = cast<T2>(fp32x2_t{v0.x * gw0.x * r, v0.y * gw0.y * r});
+    for (uint32_t s = 0; s < kKSteps; ++s) {
+      vec_t out_v;
+#pragma unroll
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        if constexpr (kMixedFMA) {
+          const auto& e0 = unpack(x[s][j]);
+          const auto& g0 = unpack(w[s][j]);
+          out_v[j] = cast<T2>(
+              fp32x2_t{math::fma_f32_bf16(e0[0], g0[0], -0.0f) * r, math::fma_f32_bf16(e0[1], g0[1], -0.0f) * r});
+        } else {
+          const auto v0 = cast<fp32x2_t>(x[s][j]);
+          const auto gw0 = cast<fp32x2_t>(w[s][j]);
+          out_v[j] = cast<T2>(fp32x2_t{v0.x * gw0.x * r, v0.y * gw0.y * r});
+        }
       }
+      out_v.store(out_ptr, s * kWarpThreads + lane);
     }
-    out0.store(out_ptr, lane);
   }
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -286,8 +294,17 @@ struct MlaFusedPrepKernel {
         .q_eps = q_eps,
         .k_eps = k_eps,
     };
-    LaunchKernel(div_ceil(num_tokens, 4u), 256, q_in.device())
-        .enable_pdl(kUsePDL)(fused_mla_qka_rmsnorm_kernel<kUsePDL>, params);
+    const auto q_dim = q_in.size(1);
+    RuntimeCheck(k_in.size(1) == 512, "Unsupported k_dim for fused_mla_qka_rmsnorm: ", k_in.size(1));
+    if (q_dim == 1024) {
+      LaunchKernel(div_ceil(num_tokens, 4u), 256, q_in.device())
+          .enable_pdl(kUsePDL)(fused_mla_qka_rmsnorm_kernel<1024, kUsePDL>, params);
+    } else if (q_dim == 1536) {
+      LaunchKernel(div_ceil(num_tokens, 4u), 256, q_in.device())
+          .enable_pdl(kUsePDL)(fused_mla_qka_rmsnorm_kernel<1536, kUsePDL>, params);
+    } else {
+      RuntimeCheck(false, "Unsupported q_dim for fused_mla_qka_rmsnorm: ", q_dim);
+    }
   }
 
   static void run_rope_kv_qpad(
