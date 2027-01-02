@@ -183,6 +183,7 @@ class _EagleWorkerHarness:
         self.target_vocab_size = self.model_config.vocab_size
         self.draft_probs_need_vocab_scatter = False
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
+        self._bf16_draft_logits_processor = None
         self.model_runner.forward = model_forward
         self.draft_forward = MethodType(EAGLEWorkerV2.draft_forward, self)
         self._build_verify_draft_probs = MethodType(
