@@ -154,8 +154,10 @@ _EXPORTS: dict[str, str] = {
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
     "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
+    "can_use_zimage_qk_rmsnorm_rope_npu": "norm.zimage_qk_rmsnorm_npu_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
+    "zimage_qk_rmsnorm_rope_npu": "norm.zimage_qk_rmsnorm_npu_triton",
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
@@ -559,6 +561,12 @@ _register(
     "zimage_qk_rmsnorm_rope_native",
     KernelBackend.TRITON,
     op="qk_rmsnorm_rope_native",
+)
+_register(
+    "zimage_qk_rmsnorm_rope_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="zimage_qk_rmsnorm_rope_npu",
 )
 for _symbol in (
     "aten_rms_norm_rocm",

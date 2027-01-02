@@ -185,6 +185,7 @@ Several norms look interchangeable and are not. Start here.
 | `pixel_norm_silu` | Triton | bit-exact: keeps the aten fp32 `mean(dim=1)` reduction and fuses the square, the pointwise finish (`+ eps`, `sqrt`, divide), SiLU and the cast to the conv dtype, writing straight into a channels_last destination | LTX video VAE (`PerChannelRMSNorm` + SiLU, no affine), bf16/fp16/fp32, dense channels_last_3d or contiguous NCDHW input |
 | `rmsnorm_scale` / `rmsnorm_tanh_residual` | Triton | bf16-native statistics | Z-Image (matches its own reference exactly), Ideogram 4 (gated) |
 | `zimage_qk_rmsnorm_native` | Triton | bit-exact | Z-Image per-head QK RMSNorm |
+| `zimage_qk_rmsnorm_rope_npu` | Triton (Ascend NPU) | lossless (native BF16 RMSNorm statistics + FP32 interleaved RoPE, token-looped head-tiled `BLOCK_H=8`) | Z-Image per-head Q/K RMSNorm + interleaved RoPE on strided QKV views (head dim 128), gated by `request_allows_lossless()` |
 | `aten_head_rmsnorm` | Triton | bit-exact vs ROCm aten `rms_norm` (`vectorized_layer_norm_kernel` fold order) | **ROCm only**; bf16 `[..., heads, 128]` views with packed heads (MiniMax-H3 QK norm), optionally fused with the bf16 NeoX `rotary_embedding` that follows |
 | `fused_qk_head_layernorm` | Triton | bit-exact | per-head LN on q/k, `dim_head % 4 == 0`, `<= 128` |
 | `triton_one_pass_rms_norm` | Triton | close | standalone RMSNorm, one pass |
