@@ -107,7 +107,13 @@ async def benchmark(args):
                         n = input_length - len(prefix) - len(suffix)
                         if n < 0:
                             raise ValueError("Input length is too short")
-                        prompts.append(prefix + body[:n] + suffix)
+                        body_repeats, body_remainder = divmod(n, len(body))
+                        prompts.append(
+                            prefix
+                            + body * body_repeats
+                            + body[:body_remainder]
+                            + suffix
+                        )
                     start = time.perf_counter()
                     requests = await asyncio.gather(*(request(p) for p in prompts))
                     trials.append(
