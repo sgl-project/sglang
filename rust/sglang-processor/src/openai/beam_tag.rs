@@ -1,11 +1,11 @@
 //! Beam-1.0 Harmony/XML structural-tag grammars and grammar planning
-//! (`function_call/response_template_structural_tag.py`, `parser/response_template.py`).
+//! (`function_call/response_template_structural_tag.py`, `parser/response_template.py`,
+//! `function_call/utils.py:get_json_schema_constraint`).
 
 use std::collections::HashMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::chat::is_python_truthy;
 use crate::ProcessorError;
 use crate::beam_format::{
     BeamGrammarStart, BeamPrefixState, BeamThinkingClosers, CONTENT_CLOSES, CONTENT_OPEN,
@@ -14,7 +14,7 @@ use crate::beam_format::{
     st_any_text, st_const, st_const_strings, st_json_schema, st_one_of, st_optional, st_sequence,
     st_tag, strict_xml_arguments,
 };
-use crate::py::python_json;
+use crate::py::{py_truthy, python_json};
 
 pub const REASONING_IN_GRAMMAR_KEY: &str = "__sglang_reasoning_in_grammar";
 
@@ -67,7 +67,7 @@ fn build_tool_arg_formats(
     let mut arg_formats = Vec::with_capacity(tools.len());
     for &(_, parameters, strict) in tools {
         let params = parameters
-            .filter(|p| is_python_truthy(p))
+            .filter(|p| py_truthy(p))
             .unwrap_or(&default_params);
         let args = match strict_xml_arguments(params) {
             Ok(Some(fmt)) => fmt,
@@ -237,13 +237,76 @@ pub struct BeamGrammarInput<'a> {
 #[derive(Debug, Default)]
 pub struct BeamGrammarPlan {
     pub structural_tag: Option<String>,
+    pub json_schema: Option<String>,
     pub clear_json_schema: bool,
     pub reasoning_in_grammar: bool,
     pub clear_require_reasoning: bool,
     pub tool_grammar: bool,
     pub grammar_start: Option<BeamGrammarStart>,
     pub constrained: bool,
+    pub json_call_array: bool,
     pub skip_tool_extraction: bool,
+}
+
+fn beam_json_call_array_schema(
+    tools: &[(&str, Option<&Value>, bool)],
+    is_named: bool,
+    parallel_tool_calls: bool,
+) -> Result<String, ProcessorError> {
+    let schemas: Vec<Value> = tools
+        .iter()
+        .map(|(name, params, _)| {
+            let parameters = params
+                .filter(|p| py_truthy(p))
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            json!({
+                "properties": {
+                    "name": {"type": "string", "enum": [name]},
+                    "parameters": parameters,
+                },
+                "required": ["name", "parameters"],
+            })
+        })
+        .collect();
+    let (items, def_keys): (Value, &[&str]) = if is_named {
+        (
+            schemas.into_iter().next().expect("named tool schema"),
+            &["$defs", "definitions"],
+        )
+    } else {
+        (json!({"type": "object", "anyOf": schemas}), &["$defs"])
+    };
+    let mut schema = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": items,
+    });
+    if !parallel_tool_calls {
+        schema["maxItems"] = json!(1);
+    }
+    for &key in def_keys {
+        let mut merged = Map::new();
+        for (_, params, _) in tools {
+            if let Some(defs) = params.and_then(|p| p.get(key)).and_then(Value::as_object) {
+                for (def_name, def_val) in defs {
+                    if let Some(existing) = merged.get(def_name) {
+                        if existing != def_val {
+                            return Err(ProcessorError::InvalidRequest(format!(
+                                "Tool definition '{def_name}' has multiple schemas, which is not supported."
+                            )));
+                        }
+                    } else {
+                        merged.insert(def_name.clone(), def_val.clone());
+                    }
+                }
+            }
+        }
+        if !merged.is_empty() {
+            schema[key] = Value::Object(merged);
+        }
+    }
+    Ok(python_json(&schema, true))
 }
 
 fn plan_forced_tool_grammar(
@@ -284,14 +347,24 @@ fn plan_forced_tool_grammar(
     } else {
         None
     };
-    let Some(tag) = xml_tag else {
-        return Err(ProcessorError::InvalidRequest(
-            "BeamDetector cannot enforce strict tools with forced XML structural tags".into(),
-        ));
-    };
-    plan.structural_tag = Some(tag);
-    plan.tool_grammar = true;
-    plan.reasoning_in_grammar = include_thinking;
+    if let Some(tag) = xml_tag {
+        plan.structural_tag = Some(tag);
+        plan.tool_grammar = true;
+        plan.reasoning_in_grammar = include_thinking;
+    } else {
+        let is_named = matches!(input.tool_choice, BeamToolChoice::Named(_));
+        plan.json_schema = Some(beam_json_call_array_schema(
+            &selected,
+            is_named,
+            input.parallel_tool_calls,
+        )?);
+        plan.json_call_array = true;
+        plan.grammar_start = Some(if input.is_beam_reasoning && input.thinking {
+            BeamGrammarStart::AfterReasoning
+        } else {
+            BeamGrammarStart::FromStart
+        });
+    }
     Ok(())
 }
 
