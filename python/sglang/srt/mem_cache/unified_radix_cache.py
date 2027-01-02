@@ -282,6 +282,13 @@ class _OngoingPrefetch(NamedTuple):
     rotation_base: Optional[int] = None
 
 
+class _BackupReleaseProgress(msgspec.Struct):
+    # Keep the backup alive while id(backup) identifies a partially freed entry.
+    backup: RetractionBackup
+    anchor_released: bool = False
+    next_transfer: int = 0
+
+
 class UnifiedRadixCache(BasePrefixCache):
     @property
     def supports_media_prefix(self):
@@ -498,6 +505,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # flight, each with its copy's finish event; their host slots are
         # returned once the copy has finished.
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
+        self._backup_release_progress: dict[int, _BackupReleaseProgress] = {}
         # Finish events of retraction backup copies that may still run.
         self._backup_copy_events: list = []
         # Stream-fenced write-back acks whose D->H copies may still run.
@@ -2935,10 +2943,20 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _discard_restore_backups(self) -> None:
         """Wait for every pending restore copy and return its host slots."""
-        for finish_event, backup in self._pending_restore_backups:
-            finish_event.synchronize()
-            self.discard_kv_cache_backup(backup)
-        self._pending_restore_backups = []
+        while self._pending_restore_backups:
+            self._release_restore_backup(0)
+        # A failed direct discard (for example, backup construction rollback)
+        # may have no restore event, but reset must still reclaim its remainder.
+        for progress in list(self._backup_release_progress.values()):
+            self.discard_kv_cache_backup(progress.backup)
+
+    def _release_restore_backup(self, index: int) -> None:
+        finish_event, backup = self._pending_restore_backups[index]
+        finish_event.synchronize()
+        self.discard_kv_cache_backup(backup)
+        # Both the entry and its caller's event remain retryable until every
+        # anchor/side allocation has been reclaimed successfully.
+        del self._pending_restore_backups[index]
 
     def _finish_restore(self, kv: ReqKvInfo) -> None:
         """Wait for the copy restoring ``kv``'s row, if any, and return its host
@@ -2948,13 +2966,13 @@ class UnifiedRadixCache(BasePrefixCache):
         event = kv.restore_done_event
         if event is None:
             return
+        for i, (finish_event, _) in enumerate(self._pending_restore_backups):
+            if finish_event is event:
+                self._release_restore_backup(i)
+                kv.restore_done_event = None
+                return
         event.synchronize()
         kv.restore_done_event = None
-        for i, (finish_event, backup) in enumerate(self._pending_restore_backups):
-            if finish_event is event:
-                del self._pending_restore_backups[i]
-                self.discard_kv_cache_backup(backup)
-                return
 
     def backup_kv_cache(self, req: Req) -> Optional[RetractionBackup]:
         """Back up device KV to the host pool; None when it cannot fit after reclaim."""
@@ -2981,40 +2999,25 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id=-1,
             pool_transfers=resolved,
         )
+        events = []
         try:
-            copy_events = self._copy_retraction_backup(
-                operation, num_tokens=req.seqlen - 1
+            fence = self.cache_controller.write_fence_stream
+            assert fence is not None, "retraction backup has no write fence"
+            earlier, last_page = self._split_last_page(
+                operation, num_tokens=req.seqlen - 1, page_size=self.page_size
             )
-        except Exception:
-            self.discard_kv_cache_backup(backup)
-            raise
-        return backup._replace(copy_events=copy_events)
-
-    def _copy_retraction_backup(
-        self, operation: CacheOperation, num_tokens: int
-    ) -> tuple:
-        """Copy a backup to the host, only the page the step in flight writes
-        after that step; returns the copies' finish events unless the host waited."""
-        fence = self.cache_controller.write_fence_stream
-        assert fence is not None, "retraction backup has no write fence"
-        earlier, last_page = self._split_last_page(
-            operation, num_tokens=num_tokens, page_size=self.page_size
-        )
-        completions = []
-        try:
             if earlier is not None:
-                completions.append(self._submit_backup_copy(earlier))
+                events.append(self._submit_backup_copy(earlier).finish_event)
             if last_page is not None:
                 # The decode step a retraction overtakes may still write this page.
                 # Only this copy waits for the forward stream, and on the GPU, so a
                 # non-blocking backup does not hold up preparing the next step.
-                completions.append(self._submit_backup_copy(last_page, fence))
-            events = tuple(completion.finish_event for completion in completions)
+                events.append(self._submit_backup_copy(last_page, fence).finish_event)
             if not self.nonblocking_retraction_backup:
                 # Each completion covers only its own copy: wait for each.
                 for event in events:
                     event.synchronize()
-                return ()
+                return backup
             # The next step and the reuses behind the forward stream follow the copies.
             streams = [fence]
             if self.token_to_kv_pool_allocator.frees_act_at_once:
@@ -3027,11 +3030,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 event for event in self._backup_copy_events if not event.query()
             ]
             self._backup_copy_events.extend(events)
-            return events
-        except Exception:
-            # The caller frees the host slots: wait for the copies already queued.
-            for completion in completions:
-                completion.finish_event.synchronize()
+            return backup._replace(copy_events=tuple(events))
+        except Exception as error:
+            # A failed tail submission can leave the earlier pages in flight.
+            try:
+                self.discard_kv_cache_backup(backup._replace(copy_events=tuple(events)))
+            except Exception as cleanup_error:
+                # Final teardown can bypass reset and its pending discards.
+                self._backup_copy_events.extend(events)
+                raise error from cleanup_error
             raise
 
     @staticmethod
@@ -3172,11 +3179,28 @@ class UnifiedRadixCache(BasePrefixCache):
         self._finish_restore(req.kv)
 
     def discard_kv_cache_backup(self, backup: RetractionBackup) -> None:
-        # The next backup takes freed host slots: the copies into them end first.
-        for event in backup.copy_events:
-            event.synchronize()
-        self.host_pool_group.free(backup.host_indices)
-        self.host_pool_group.release_transfers(backup.pool_transfers)
+        """Release once; retry failures only while release progress is retained.
+
+        Success removes progress, so callers must not submit that backup again.
+        """
+        key = id(backup)
+        progress = self._backup_release_progress.get(key)
+        if progress is None:
+            progress = _BackupReleaseProgress(backup)
+            self._backup_release_progress[key] = progress
+        if not progress.anchor_released:
+            # The next backup takes freed host slots: the copies into them end first.
+            for event in backup.copy_events:
+                event.synchronize()
+            if backup.host_indices is not None:
+                self.host_pool_group.free(backup.host_indices)
+            progress.anchor_released = True
+        transfers = backup.pool_transfers or ()
+        while progress.next_transfer < len(transfers):
+            transfer = transfers[progress.next_transfer]
+            self.host_pool_group.release_transfers([transfer])
+            progress.next_transfer += 1
+        del self._backup_release_progress[key]
 
     # ---- HiCache: Backup / LoadBack ----
 
