@@ -150,8 +150,9 @@ class TestNetworkAddressParseErrors(unittest.TestCase):
             NetworkAddress.parse("127.0.0.1")
 
     def test_bare_ipv6_ambiguous(self):
-        with self.assertRaises(ValueError):
-            NetworkAddress.parse("::1:8000")
+        for address in ("::1:8000", "::1", "2001:db8::1", "fe80::1"):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                NetworkAddress.parse(address)
 
     def test_missing_closing_bracket(self):
         with self.assertRaises(ValueError):
