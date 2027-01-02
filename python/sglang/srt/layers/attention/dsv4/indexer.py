@@ -38,6 +38,7 @@ from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.attention.dsv4.metadata import (
     NonPagedIndexerPlan,
     PagedIndexerMetadata,
+    group_request_rows,
     iter_row_chunks,
 )
 from sglang.srt.layers.attention.mqa_logits_utils import (
@@ -461,6 +462,17 @@ def topk_transform_paged_bf16(
         page_size=page_size,
         end=seq_lens.reshape(-1).to(torch.int32),
         output_idx=out_page_indices,
+    )
+
+
+def c4_logits_group_rows() -> bool:
+    """Whether the C4 logits kernel takes a request's verify rows as one request
+    and so reads its keys once: DeepGEMM's paged kernels with a DeepGEMM
+    schedule, measured on SM100."""
+    return (
+        get_platform().is_sm100
+        and not envs.SGLANG_OPT_USE_TILELANG_INDEXER.get()
+        and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
     )
 
 
@@ -1029,12 +1041,18 @@ class C4IndexerBackendMixin:
                 topk_plan: Optional[torch.Tensor] = None,
             ) -> None:
                 row_q = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
+                row_q, row_lens, row_table = group_request_rows(
+                    row_q,
+                    _c4sl[rows],
+                    page_table[rows],
+                    indexer_metadata.rows_per_request,
+                )
                 logits = fn(
                     row_q,
                     c4_indexer_kv_cache,
                     weights[rows],
-                    _c4sl[rows],
-                    page_table[rows],
+                    row_lens,
+                    row_table,
                     metadata,
                     indexer_metadata.max_compressed_seq_len,
                     False,
