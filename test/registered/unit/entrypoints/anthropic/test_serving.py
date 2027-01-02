@@ -13,6 +13,7 @@ import anthropic.types as sdk  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
 from jinja2 import Environment  # noqa: E402
+from starlette.datastructures import Headers  # noqa: E402
 
 from sglang.srt.entrypoints.anthropic.protocol import (  # noqa: E402
     AnthropicCountTokensRequest,
@@ -1970,6 +1971,211 @@ class TestDetectInlineSystemSupport(unittest.TestCase):
     def test_no_template_not_supported(self):
         self.assertFalse(detect_inline_system_support(None))
         self.assertFalse(detect_inline_system_support(""))
+
+
+class _ThreadChat(_FakeOpenAIServingChat):
+    """Answers every turn with reasoning, text and a tool call, and records what
+    the chat layer was given."""
+
+    CALL = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "f", "arguments": '{"a": 1}'},
+    }
+
+    def __init__(self, finish_reason="tool_calls", arguments='{"a": 1}'):
+        call = {**self.CALL, "function": {"name": "f", "arguments": arguments}}
+        super().__init__(
+            [
+                _chunk({"role": "assistant", "reasoning_content": "think"}),
+                _chunk({"content": "text"}),
+                _tool_chunk(index=0, **call),
+                _chunk({}, finish_reason=finish_reason),
+                "data: [DONE]\n\n",
+            ]
+        )
+        self.finish_reason = finish_reason
+        self.failure = None
+        self.tokenizer_manager.create_abort_task = lambda request: None
+        self.prompts = []
+
+    def _validate_request(self, chat_request):
+        return None
+
+    def _convert_to_internal_request(self, chat_request, raw_request):
+        self.prompts.append(chat_request.model_dump(include={"messages", "tools"}))
+        return SimpleNamespace(rid="r"), chat_request
+
+    async def _chat_completion_response(self, adapted, processed, raw_request):
+        if self.failure:
+            raise self.failure
+        message = {
+            "role": "assistant",
+            "reasoning_content": "think",
+            "content": "text",
+            "tool_calls": [self.CALL],
+        }
+        return _chat_response(
+            message,
+            usage={"prompt_tokens": 1, "completion_tokens": 1},
+            finish_reason=self.finish_reason,
+        )
+
+
+class TestMessageThreads(unittest.TestCase):
+    FIRST = {
+        "role": "user",
+        "content": [
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "aGk="},
+            },
+            {"type": "text", "text": "go"},
+        ],
+    }
+    RESULT = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
+    }
+    LOST = (404, "thread_not_found")
+
+    def _send(self, serving, key="a", beta="message-threads-2026-08-12", **fields):
+        """The status, and the reply id or the error code."""
+        request = AnthropicMessagesRequest.model_validate(
+            {"model": "test-model", "max_tokens": 16, **fields}
+        )
+        headers = {"x-api-key": key}
+        if beta is not None:
+            headers["anthropic-beta"] = beta
+        raw = SimpleNamespace(
+            headers=Headers(headers), body=AsyncMock(return_value=b"{}")
+        )
+
+        async def run():
+            response = await serving.handle_messages(request, raw)
+            if isinstance(response, StreamingResponse):
+                frames = [frame async for frame in response.body_iterator]
+                start = json.loads(frames[0].split("data: ", 1)[1])
+                return response.status_code, start["message"]["id"]
+            body = json.loads(response.body)
+            if response.status_code == 200:
+                return 200, body["id"]
+            details = body["error"].get("details", {})
+            return response.status_code, details.get("error_code")
+
+        return asyncio.run(run())
+
+    def _continue(self, serving, previous, **fields):
+        thread = {"type": "continue", "previous_message_id": previous}
+        fields.setdefault("messages", [self.RESULT])
+        return self._send(serving, thread=thread, **fields)
+
+    def test_continue_gives_the_chat_layer_what_a_full_replay_does(self):
+        setup = {
+            "system": "be brief",
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+        }
+        reply = [
+            {"type": "thinking", "thinking": "think"},
+            {"type": "text", "text": "text"},
+            {"type": "tool_use", "id": "call_1", "name": "f", "input": {"a": 1}},
+        ]
+        history = [self.FIRST, {"role": "assistant", "content": reply}, self.RESULT]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                chat = _ThreadChat()
+                serving = AnthropicServing(chat, thread_cache_mb=1)
+                _, created = self._send(
+                    serving,
+                    messages=[self.FIRST],
+                    stream=stream,
+                    thread={"type": "create"},
+                    **setup,
+                )
+                self.assertEqual(
+                    self._continue(serving, created, stream=stream)[0], 200
+                )
+                self._send(serving, messages=history, stream=stream, **setup)
+                self.assertEqual(chat.prompts[1], chat.prompts[2])
+
+    def test_a_thread_is_private_to_its_client_and_continued_once(self):
+        serving = AnthropicServing(_ThreadChat(), thread_cache_mb=1)
+        _, created = self._send(
+            serving, messages=[self.FIRST], thread={"type": "create"}
+        )
+        self.assertEqual(self._continue(serving, created, key="b"), self.LOST)
+        self.assertEqual(self._continue(serving, created, system="x"), (400, None))
+        self.assertEqual(
+            self._continue(serving, created, tool_choice={"type": "none"}),
+            (400, "thread_fingerprint_mismatch"),
+        )
+        self.assertEqual(self._continue(serving, created)[0], 200)
+        self.assertEqual(
+            self._continue(serving, created), (400, "thread_already_continued")
+        )
+
+    def test_a_cut_off_tool_call_is_not_stored(self):
+        serving = AnthropicServing(_ThreadChat("length"), thread_cache_mb=1)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                _, created = self._send(
+                    serving,
+                    messages=[self.FIRST],
+                    stream=stream,
+                    thread={"type": "create"},
+                )
+                self.assertEqual(self._continue(serving, created), self.LOST)
+
+    def test_a_failed_turn_leaves_the_thread_continuable(self):
+        chat = _ThreadChat()
+        serving = AnthropicServing(chat, thread_cache_mb=1)
+        _, created = self._send(
+            serving, messages=[self.FIRST], thread={"type": "create"}
+        )
+        for failure in (_OVERLOADED, RuntimeError("engine")):
+            chat.failure = failure
+            self.assertGreaterEqual(self._continue(serving, created)[0], 500)
+        chat.failure = None
+        self.assertEqual(self._continue(serving, created)[0], 200)
+
+    def test_a_streamed_tool_call_with_broken_input_is_not_stored(self):
+        chat = _ThreadChat(arguments='{"a": ')
+        serving = AnthropicServing(chat, thread_cache_mb=1)
+        _, created = self._send(
+            serving, messages=[self.FIRST], stream=True, thread={"type": "create"}
+        )
+        self.assertEqual(self._continue(serving, created), self.LOST)
+
+    def test_count_tokens_refuses_thread(self):
+        request = AnthropicCountTokensRequest(
+            model="test-model", messages=[self.RESULT], thread={"type": "continue"}
+        )
+        serving = AnthropicServing(_ThreadChat(), thread_cache_mb=1)
+        response = asyncio.run(serving.handle_count_tokens(request, object()))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("thread", json.loads(response.body)["error"]["message"])
+
+    def test_thread_requires_beta_on_every_turn(self):
+        """Enabling the cache must not retain conversations without client opt-in."""
+        chat = _ThreadChat()
+        serving = AnthropicServing(chat, thread_cache_mb=1)
+        create = {"messages": [self.FIRST], "thread": {"type": "create"}}
+        for beta in (None, "message-threads-2026-08-12-extra"):
+            self.assertEqual(self._send(serving, beta=beta, **create)[0], 400)
+        self.assertEqual(chat.prompts, [])
+
+        betas = "other-beta, message-threads-2026-08-12"
+        status, created = self._send(serving, beta=betas, **create)
+        self.assertEqual(status, 200)
+        self.assertEqual(self._continue(serving, created, beta=None), (400, None))
+        self.assertEqual(self._continue(serving, created, beta=betas)[0], 200)
+
+    def test_no_history_is_kept_unless_enabled(self):
+        serving = AnthropicServing(_ThreadChat())
+        self.assertEqual(
+            self._send(serving, messages=[self.FIRST], thread={"type": "create"}),
+            (400, "thread_unsupported_request"),
+        )
 
 
 if __name__ == "__main__":

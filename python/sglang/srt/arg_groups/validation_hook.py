@@ -177,6 +177,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "return_output_ids",
     # Rust-server generation bypasses the TokenizerManager that records.
     "speculative_token_map_record",
+    # The Rust server does not implement Anthropic message threads.
+    "anthropic_thread_cache_mb",
 )
 
 
@@ -266,6 +268,19 @@ def validate_response_store(server_args: Any) -> None:
             "--enable-response-store is not supported with "
             "--disaggregation-mode=prefill or decode; response storage must "
             "remain disabled in PD mode."
+        )
+
+
+def validate_anthropic_threads(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.anthropic_thread_cache_mb < 0:
+        raise ValueError("--anthropic-thread-cache-mb must be 0 or positive")
+    if cfg.anthropic_thread_cache_mb and (
+        cfg.tokenizer_worker_num > 1 or cfg.disaggregation_mode != "null"
+    ):
+        raise ValueError(
+            "--anthropic-thread-cache-mb needs a single tokenizer worker and no "
+            "prefill-decode disaggregation: each process keeps its own threads."
         )
 
 

@@ -36,6 +36,14 @@ class Serving(msgspec.Struct):
         "requests. Disabled by default; unsupported with prefill-decode "
         "disaggregation. Storage has no TTL or size limit.",
     ] = False
+    anthropic_thread_cache_mb: A[
+        int,
+        "Host memory in MB for Anthropic message threads on /v1/messages, counted "
+        "as request and reply JSON. 0 (default) keeps no history and rejects "
+        "requests carrying thread. Threads stay in one process and expire after "
+        "10 idle minutes; unsupported with prefill-decode disaggregation or more "
+        "than one tokenizer worker.",
+    ] = 0
     tokenizer_path: A[Optional[str], "The path of the tokenizer."] = None
     tokenizer_mode: A[
         str,

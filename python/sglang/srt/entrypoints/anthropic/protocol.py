@@ -437,6 +437,8 @@ class AnthropicCountTokensRequest(BaseModel):
     # Claude 4.7 / SDK-compatibility fields; betas is accepted but ignored.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None
+    # Declared only to be refused: ignoring it would count the new messages alone.
+    thread: Optional[dict[str, Any]] = None
 
 
 class AnthropicCountTokensResponse(BaseModel):
@@ -466,6 +468,9 @@ class AnthropicMessagesRequest(PDRoutingFields):
     # when targeting non-Anthropic backends, so the schema must accept them.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None
+    # Message threads beta. Loosely typed so an unknown variant gets the
+    # thread_unsupported_request error rather than a schema error.
+    thread: Optional[dict[str, Any]] = None
 
     @field_validator("model")
     @classmethod
