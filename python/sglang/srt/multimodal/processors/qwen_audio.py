@@ -137,11 +137,11 @@ class Qwen2AudioMultimodalProcessor(AudioTranscriptionMixin, BaseMultimodalProce
         assert "feature_attention_mask" in ret, (
             "feature_attention_mask not found in processor output"
         )
-        input_lengths = ret["feature_attention_mask"].sum(dim=-1)
-        input_lengths = (input_lengths - 1) // 2 + 1
-        output_lengths = (input_lengths - 2) // 2 + 1
-
-        mm_items[0].audio_feature_lens = output_lengths
+        # Each audio clip of the prompt is an item of its own.
+        for item in mm_items:
+            input_lengths = item.feature_attention_mask.sum(dim=-1)
+            input_lengths = (input_lengths - 1) // 2 + 1
+            item.audio_feature_lens = (input_lengths - 2) // 2 + 1
 
         return MultimodalProcessorOutput(
             mm_items=mm_items,
