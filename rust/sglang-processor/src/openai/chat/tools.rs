@@ -8,6 +8,8 @@ use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
 use crate::openai::tag::deepseek::{Calls, Dsml, deepseek_dsml, deepseek_tool_tag};
+use crate::output::{ToolConstraint, tool_call_array_schema, tool_call_item_schema};
+use crate::py::{py_truthy, python_json};
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -72,16 +74,10 @@ impl Tool {
 
     fn call_schema(&self) -> Value {
         let parameters = match &self.function.parameters {
-            parameters if is_python_truthy(parameters) => parameters.clone(),
+            parameters if py_truthy(parameters) => parameters.clone(),
             _ => json!({"type": "object", "properties": {}}),
         };
-        json!({
-            "properties": {
-                "name": {"type": "string", "enum": [self.function.name]},
-                "parameters": parameters,
-            },
-            "required": ["name", "parameters"],
-        })
+        tool_call_item_schema(&self.function.name, parameters)
     }
 
     fn definitions(&self, key: &str) -> Option<&Map<String, Value>> {
@@ -161,11 +157,6 @@ impl Parsers<'_> {
     }
 }
 
-pub(super) enum ToolConstraint {
-    JsonSchema(Value),
-    StructuralTag(Value),
-}
-
 impl RequestTools {
     pub(super) fn is_auto(&self) -> bool {
         self.choice == ToolChoice::Auto
@@ -232,7 +223,7 @@ impl RequestTools {
             };
             return match constrained {
                 true => Err(Unsupported("invalid_request")),
-                false => Ok(Some(ToolConstraint::JsonSchema(schema))),
+                false => Ok(Some(ToolConstraint::JsonSchema(python_json(&schema, true)))),
             };
         };
         let calls = match &self.choice {
@@ -247,7 +238,7 @@ impl RequestTools {
         };
         match constrained {
             true => Err(Unsupported("tool_choice")),
-            false => Ok(Some(ToolConstraint::StructuralTag(tag))),
+            false => Ok(Some(ToolConstraint::StructuralTag(python_json(&tag, true)))),
         }
     }
 
@@ -296,10 +287,7 @@ impl RequestTools {
             }
             ToolChoice::Auto | ToolChoice::None => return Ok(None),
         };
-        let mut schema = json!({"type": "array", "minItems": 1, "items": items});
-        if !parallel_tool_calls {
-            schema["maxItems"] = json!(1);
-        }
+        let mut schema = tool_call_array_schema(items, Some(parallel_tool_calls));
         for key in definition_keys {
             let definitions = merged_definitions(&chosen, key)?;
             if !definitions.is_empty() {
@@ -342,17 +330,6 @@ fn contains_definitions(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(contains_definitions),
         _ => false,
-    }
-}
-
-fn is_python_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
     }
 }
 
@@ -520,7 +497,7 @@ mod tests {
             json!([]),
             json!({}),
         ] {
-            assert!(!is_python_truthy(&falsy), "{falsy}");
+            assert!(!py_truthy(&falsy), "{falsy}");
         }
         for truthy in [
             json!(true),
@@ -530,7 +507,7 @@ mod tests {
             json!([0]),
             json!({"a": null}),
         ] {
-            assert!(is_python_truthy(&truthy), "{truthy}");
+            assert!(py_truthy(&truthy), "{truthy}");
         }
     }
 

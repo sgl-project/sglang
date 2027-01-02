@@ -1,0 +1,94 @@
+{
+  "parser": "xing4_0",
+  "inputs": [
+    {"chunks": ["only", " reasoning"]},
+    {"chunks": ["plan<tool_call>fn()"]},
+    {"chunks": ["<think>plan</think>ans"]}
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["only", ""], [" reasoning", ""], ["", "only reasoning"]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["", "only reasoning"]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["", "only"], ["", " reasoning"], ["", ""]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", "only"], ["", " reasoning"], ["", ""]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", "<tool_call>fn()"], ["", ""]],
+      "unary": ["plan", "<tool_call>fn()"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["plan", "<tool_call>fn()"], ["", ""]],
+      "unary": ["plan", "<tool_call>fn()"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", "plan<tool_call>fn()"], ["", ""]],
+      "unary": ["", "plan<tool_call>fn()"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", "plan<tool_call>fn()"], ["", ""]],
+      "unary": ["", "plan<tool_call>fn()"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    }
+  ]
+}

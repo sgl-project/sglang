@@ -74,12 +74,13 @@ pub(crate) fn separate_reasoning(
             "missing field `reasoning_parser`".into(),
         ));
     }
-    Ok(split_reasoning::<u32>(
+    split_reasoning::<u32>(
         Some(reasoning_parser),
         &ReasoningOptions::default(),
         text,
         &[],
-    ))
+    )
+    .map_err(|error| CoreError::InvalidArgument(error.to_string()))
 }
 
 #[cfg(test)]

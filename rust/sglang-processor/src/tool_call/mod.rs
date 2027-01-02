@@ -1,15 +1,27 @@
-//! SGLang's tool-call detectors ported from Python (`function_call/`), for the
-//! parser names where Dynamo's parsers split output differently. Free of
-//! Dynamo, like `think`, so `openai` needs no `parser` feature.
+//! SGLang's tool-call detectors ported from Python (`function_call/`) plus
+//! shared synchronous `dynamo-parsers-v2` adapters for `output`, `parser`,
+//! and `openai`.
 
 mod models;
+pub(crate) mod v2;
 
-pub(crate) use self::models::tool_detector;
+pub(crate) use self::models::{
+    supports_tool_parser as supports_native_tool_parser, tool_detector as native_tool_detector,
+};
 
-/// One parsed call: `ToolCallItem`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ToolCallItem {
+/// Whether `tool_parser` is qualified for `/generate` lowering on `openai`.
+#[cfg(feature = "openai")]
+pub(crate) fn supports_openai_tool_parser(tool_parser: &str) -> bool {
+    models::supports_tool_parser(tool_parser) || v2::supports_openai_tool_parser(tool_parser)
+}
+
+/// One parsed tool call or streaming tool-call delta piece (`ToolCallItem`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallItem {
     pub tool_index: i64,
+    /// Parser-provided call id when the wire format carries one (e.g.,
+    /// Kimi-K2); `None` lets the host assign its own id.
+    pub id: Option<String>,
     pub name: String,
     pub parameters: String,
 }

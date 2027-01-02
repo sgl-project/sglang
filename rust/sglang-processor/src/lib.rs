@@ -5,35 +5,37 @@
 //! `dynamo-renderer`, `dynamo-tokenizers`, and Dynamo's parsers. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
-#[cfg(any(feature = "parser", feature = "openai"))]
+#[cfg(feature = "output")]
 mod beam_format;
 #[cfg(any(feature = "render", feature = "openai"))]
 mod chat_protocol;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
-#[cfg(any(feature = "parser", feature = "openai"))]
+#[cfg(feature = "output")]
 mod kimi_k3_format;
 #[cfg(feature = "mm")]
 mod mm;
 mod model_files;
 #[cfg(feature = "openai")]
 pub mod openai;
+#[cfg(feature = "output")]
+pub mod output;
 #[cfg(feature = "parser")]
 mod parser;
-#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
-#[cfg_attr(not(any(feature = "parser", feature = "openai")), allow(dead_code))]
+#[cfg(any(feature = "output", feature = "render"))]
+#[cfg_attr(not(feature = "output"), allow(dead_code))]
 mod py;
 #[cfg(any(feature = "render", feature = "openai"))]
 #[path = "render/reasoning.rs"]
 mod reasoning;
 #[cfg(feature = "render")]
 mod render;
-#[cfg(any(feature = "parser", feature = "openai"))]
+#[cfg(feature = "output")]
 mod think;
 #[cfg(feature = "tokenizer")]
 mod tokenizer;
-#[cfg(any(feature = "parser", feature = "openai"))]
+#[cfg(feature = "output")]
 mod tool_call;
 
 #[cfg(any(feature = "render", feature = "openai"))]
@@ -52,12 +54,18 @@ pub use mm::{
     VideoSampling, frame_indices,
 };
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
+#[cfg(feature = "output")]
+pub use output::{
+    GEMMA4_REASONING_START, OutputDelta, OutputPipeline, OutputPipelineConfig, OutputSegment,
+    OutputStream, ParsedOutput, ReasoningOptions, ToolCallItem, ToolChoiceMode, ToolConstraint,
+    ToolSpec, continuation_in_reasoning, dynamo_tool_parser_name, prompt_starts_in_reasoning,
+    tool_call_id,
+};
 #[cfg(feature = "parser")]
 pub use parser::{
-    ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolCallOptions, ToolConstraint,
-    chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser,
+    ReasoningStreamSplitter, ToolCallOptions, chat_tool_definitions, dynamo_tool_choice,
     parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
+    validate_reasoning_parser,
 };
 #[cfg(all(feature = "render", feature = "tokenizer"))]
 pub use render::kimi_k3_chunks;
@@ -70,12 +78,8 @@ pub use render::{
     has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
     select_chat_formatter,
 };
-#[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
-#[cfg(any(feature = "parser", feature = "openai"))]
-pub use tool_call::tool_call_id;
 
 // Dynamo crates whose types appear in this crate's public API. Hosts use these
 // re-exports so their Dynamo versions always match the processor's.

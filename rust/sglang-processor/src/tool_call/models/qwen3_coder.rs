@@ -8,7 +8,7 @@
 //! literals stay strings, including those `json.dumps` cannot serialize (sets,
 //! bytes, complex numbers), on which Python fails the whole call.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -43,7 +43,7 @@ static FUNCTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) struct Qwen3CoderDetector {
-    tools: Vec<Value>,
+    tools: Arc<[Value]>,
     buffer: String,
     current_tool_id: i64,
     current_tool_param_count: usize,
@@ -53,7 +53,7 @@ pub(super) struct Qwen3CoderDetector {
 }
 
 impl Qwen3CoderDetector {
-    pub(super) fn new(tools: Vec<Value>) -> Self {
+    pub(super) fn new(tools: Arc<[Value]>) -> Self {
         Self {
             tools,
             buffer: String::new(),
@@ -94,6 +94,7 @@ impl Qwen3CoderDetector {
                     });
                 calls.push(ToolCallItem {
                     tool_index: calls.len() as i64,
+                    id: None,
                     name: name.to_owned(),
                     parameters: python_dict(pairs),
                 });
@@ -111,6 +112,7 @@ impl Qwen3CoderDetector {
         let mut pos = 0;
         let item = |tool_index, name: &str, parameters: String| ToolCallItem {
             tool_index,
+            id: None,
             name: name.to_owned(),
             parameters,
         };

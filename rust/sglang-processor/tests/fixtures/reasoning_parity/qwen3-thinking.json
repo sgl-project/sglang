@@ -1,0 +1,62 @@
+{
+  "parser": "qwen3-thinking",
+  "inputs": [{"chunks": ["plan</th", "ink>ans"]}, {"chunks": ["plan<tool_", "call>fn()</tool_call>"]}],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", ""], ["", "<tool_call>fn()</tool_call>"], ["", ""]],
+      "unary": ["plan", "<tool_call>fn()</tool_call>"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan", "<tool_call>fn()</tool_call>"], ["", ""]],
+      "unary": ["plan", "<tool_call>fn()</tool_call>"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["plan", ""], ["", "<tool_call>fn()</tool_call>"], ["", ""]],
+      "unary": ["plan", "<tool_call>fn()</tool_call>"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["plan", "<tool_call>fn()</tool_call>"], ["", ""]],
+      "unary": ["plan", "<tool_call>fn()</tool_call>"]
+    }
+  ]
+}

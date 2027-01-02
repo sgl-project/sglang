@@ -24,10 +24,24 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/reasoning_parity"
 
 
-def split(parser, force, stream, chunks, nonempty=False):
+def split(parser, force, stream, chunks, nonempty=False, previous_content=None):
     # The request fields `ReasoningParser` reads.
     kwargs = {"force_nonempty_content": True} if nonempty else {}
-    request = SimpleNamespace(chat_template_kwargs=kwargs, continue_final_message=False)
+    if previous_content is not None:
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        request = ChatCompletionRequest(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": previous_content},
+            ],
+            continue_final_message=True,
+            chat_template_kwargs=kwargs,
+        )
+    else:
+        request = SimpleNamespace(
+            chat_template_kwargs=kwargs, continue_final_message=False
+        )
     streaming = ReasoningParser(
         parser, stream_reasoning=stream, force_reasoning=force, request=request
     )
@@ -77,6 +91,7 @@ def glm_serving_cases():
                 chat_template=template_source,
                 apply_chat_template=lambda *args, **kwargs: "",
                 get_vocab=lambda: {},
+                eos_token_id=None,
             )
             tokenizer_manager = SimpleNamespace(
                 tokenizer=tokenizer,
@@ -90,6 +105,7 @@ def glm_serving_cases():
                         model_type=checkpoint["config"].get("model_type"),
                         architectures=checkpoint["config"].get("architectures"),
                     ),
+                    hf_eos_token_id=None,
                     vocab_size=None,
                     get_default_sampling_params=lambda: {},
                 ),
@@ -167,7 +183,14 @@ for path in sorted(FIXTURES.glob("*.json")):
             "force": force,
             "stream": stream,
             **({"nonempty": True} if nonempty else {}),
-            **split(fixture["parser"], force, stream, case["chunks"], nonempty),
+            **split(
+                fixture["parser"],
+                force,
+                stream,
+                case["chunks"],
+                nonempty,
+                case.get("previous_content"),
+            ),
         }
         for index, case in enumerate(fixture["inputs"])
         for force in (True, False)
