@@ -329,7 +329,11 @@ async def _build_encoded_preview_payload(
                         frame,
                         width=width,
                         height=height,
-                        quality=int(transport_quality or WEBP_DEFAULT_QUALITY),
+                        quality=int(
+                            WEBP_DEFAULT_QUALITY
+                            if transport_quality is None
+                            else transport_quality
+                        ),
                         preview_max_width=preview_max_width,
                     )
                     for frame in transport_frames
@@ -346,7 +350,11 @@ async def _build_encoded_preview_payload(
                         frame,
                         width=width,
                         height=height,
-                        quality=int(transport_quality or JPEG_DEFAULT_QUALITY),
+                        quality=int(
+                            JPEG_DEFAULT_QUALITY
+                            if transport_quality is None
+                            else transport_quality
+                        ),
                         preview_max_width=preview_max_width,
                     )
                     for frame in transport_frames
