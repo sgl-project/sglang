@@ -63,6 +63,69 @@ class TestXpuMemory(unittest.TestCase):
                         clear_cache.assert_not_called()
 
 
+class TestNvmlFreeMemory(unittest.TestCase):
+    def test_reads_nvml_by_uuid_or_falls_back_to_the_cuda_query(self):
+        cuda = importlib.import_module("sglang.multimodal_gen.runtime.platforms.cuda")
+        pynvml = cuda.pynvml
+        mig_off = (0, 0)
+        mig_on = (pynvml.NVML_DEVICE_MIG_ENABLE, pynvml.NVML_DEVICE_MIG_ENABLE)
+        not_supported = pynvml.NVMLError(pynvml.NVML_ERROR_NOT_SUPPORTED)
+        unknown = pynvml.NVMLError(pynvml.NVML_ERROR_UNKNOWN)
+        cases = (
+            # name, integrated, mig mode, memory info error, expected GiB
+            ("nvml", False, mig_off, None, 30.0),
+            ("mig_query_not_supported", False, not_supported, None, 30.0),
+            ("mig_enabled", False, mig_on, None, 12.0),
+            ("nvml_error", False, mig_off, unknown, 12.0),
+            ("integrated", True, mig_off, None, 12.0),
+        )
+        for name, integrated, mig_mode, memory_error, expected_gib in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(cuda, "_device_is_integrated", return_value=integrated),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(uuid="abc"),
+                ),
+                patch.object(pynvml, "nvmlInit"),
+                patch.object(pynvml, "nvmlShutdown"),
+                patch.object(
+                    pynvml, "nvmlDeviceGetHandleByUUID", return_value="handle"
+                ) as by_uuid,
+                patch.object(
+                    pynvml,
+                    "nvmlDeviceGetMigMode",
+                    **(
+                        {"side_effect": mig_mode}
+                        if isinstance(mig_mode, Exception)
+                        else {"return_value": mig_mode}
+                    ),
+                ),
+                patch.object(
+                    pynvml,
+                    "nvmlDeviceGetMemoryInfo",
+                    return_value=SimpleNamespace(free=30 << 30),
+                    side_effect=memory_error,
+                ),
+                patch.object(
+                    cuda.NvmlCudaPlatform, "get_available_gpu_memory", return_value=12.0
+                ) as cuda_query,
+            ):
+                platform = cuda.NvmlCudaPlatform()
+                self.assertEqual(
+                    platform.get_available_gpu_memory_without_context(1), expected_gib
+                )
+                if integrated:
+                    by_uuid.assert_not_called()
+                else:
+                    by_uuid.assert_called_once_with("GPU-abc")
+                if expected_gib == 30.0:
+                    cuda_query.assert_not_called()
+                else:
+                    cuda_query.assert_called_once_with(device_id=1, empty_cache=False)
+
+
 def _entry_point(name: str, result: str | None, dist: str | None = None):
     entry_point = MagicMock(name=f"entry_point_{name}")
     entry_point.name = name

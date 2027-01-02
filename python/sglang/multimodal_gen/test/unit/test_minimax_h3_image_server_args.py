@@ -64,6 +64,11 @@ def make_server(monkeypatch, tmp_path):
         platform = platform_cls(memory_gib, shared_memory=shared_memory)
         monkeypatch.setattr(args_module, "current_platform", platform)
         monkeypatch.setattr(auto_tune_module, "current_platform", platform)
+        monkeypatch.setattr(
+            auto_tune_module,
+            "physical_host_memory_available_bytes",
+            lambda: int(memory_gib * 1024**3),
+        )
         monkeypatch.setattr(image_config, "current_platform", platform)
         monkeypatch.setattr(video_config, "current_platform", platform)
         monkeypatch.setattr(
@@ -377,3 +382,73 @@ def test_video_config_auto_offloads_auxiliary_components_layerwise(make_server):
     assert {"text_encoder", "image_encoder", "vae"}.issubset(
         args.layerwise_offload_components
     )
+
+
+def test_image_auto_overflow_streams_dit_and_encoder_layerwise_on_24g(
+    make_server, monkeypatch
+):
+    """On a 24 GiB card, MiniMax-H3-Image streams overflowing DiT and encoder
+    layerwise while keeping the small VAE resident and opting into auto residency."""
+    gib = 1024**3
+    sizes = {
+        "transformer": (int(61.73 * gib) // 2, int(61.73 * gib)),
+        "text_encoder": (int(48.0 * gib) // 2, int(48.0 * gib)),
+        "video_vae": (int(1.5 * gib) // 4, int(1.5 * gib)),
+    }
+    monkeypatch.setattr(
+        auto_tune_module, "checkpoint_component_sizes", lambda *_a, **_kw: sizes
+    )
+    monkeypatch.setattr(
+        auto_tune_module,
+        "dit_parameter_count",
+        lambda *_a, **_kw: sizes["transformer"][0],
+    )
+    args = make_server(23.2, performance_mode="auto")
+    assert args.residency_mode("transformer") == "layerwise-offload"
+    assert args.residency_mode("text_encoder") == "layerwise-offload"
+    assert args.residency_mode("video_vae") == "resident"
+    assert args.pipeline_config.supports_auto_residency is True
+
+
+def test_image_gb10_speed_enables_online_adaln_and_keeps_dit_resident(make_server):
+    """GB10 unified-memory speed launches auto-enable online AdaLN for H3-Image."""
+    args = make_server(
+        114.0,
+        device_names=["NVIDIA GB10"],
+        shared_memory=True,
+        performance_mode="speed",
+    )
+    assert args.minimax_h3_adaln_online is True
+    assert args.residency_mode("transformer") == "resident"
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+def test_image_admin_api_key_disables_auto_online_adaln_on_h200_speed(
+    make_server, monkeypatch, use_env
+):
+    """--admin-api-key and SGLANG_ADMIN_API_KEY keep adaln_proj resident for
+    H3 Image so /update_weights_from_tensor stays functional."""
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    extra = {}
+    if use_env:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "sk-image-admin")
+    else:
+        extra["admin_api_key"] = "sk-image-admin"
+
+    args = make_server(
+        140.0,
+        device_names=["NVIDIA H200"],
+        performance_mode="speed",
+        **extra,
+    )
+    assert args.minimax_h3_adaln_online is False
+    assert args.pipeline_config.auto_resident_weight_savings_gb(args) == 0.0
+
+    explicit = make_server(
+        140.0,
+        device_names=["NVIDIA H200"],
+        performance_mode="speed",
+        minimax_h3_adaln_online=True,
+        **extra,
+    )
+    assert explicit.minimax_h3_adaln_online is True

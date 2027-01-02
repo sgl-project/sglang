@@ -35,9 +35,10 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to generate a launch command for Llama 3.1 collection of models.
 
-import { Llama31Deployment } from "/src/snippets/autoregressive/llama31-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/meta-llama/llama31.jsx";
 
-<Llama31Deployment />
+<Deployment config={config} />
 ### 3.2 Configuration Tips
 
 **Speculative Decoding (NVIDIA GPUs):**

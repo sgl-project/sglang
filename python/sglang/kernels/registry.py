@@ -78,24 +78,24 @@ def register_kernel(spec: KernelSpec) -> KernelSpec:
     return registry.register(spec)
 
 
-def _register_op(
+def register_op(
     op: str,
     backend: KernelBackend,
+    capabilities: frozenset[CapabilityRequirement] = frozenset(),
     *,
     module: str | None = None,
-    capabilities: frozenset[CapabilityRequirement] = frozenset(),
+    target: str | None = None,
 ) -> KernelSpec:
-    """Register a group-local function whose name matches the operator.
+    """Register a function in its operator group, or an explicit import target.
 
-    For group.name the target is sglang.kernels.ops.group.<module>:name.
-    Use an explicit KernelSpec for aliases, bound methods and external targets.
+    For group.name, module defaults to name. Aliases, bound methods and
+    external implementations supply the full module:attribute as target.
     """
-    group, name = op.split(".", 1)
+    if target is None:
+        group, name = op.split(".", 1)
+        target = f"sglang.kernels.ops.{group}.{module or name}:{name}"
+    elif module is not None:
+        raise ValueError("Specify either module or target")
     return register_kernel(
-        KernelSpec(
-            op=op,
-            backend=backend,
-            target=f"sglang.kernels.ops.{group}.{module or name}:{name}",
-            capabilities=capabilities,
-        )
+        KernelSpec(op=op, backend=backend, target=target, capabilities=capabilities)
     )

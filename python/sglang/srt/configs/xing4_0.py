@@ -6,6 +6,8 @@ from typing import Dict, List
 
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
+
 logger = logging.getLogger(__name__)
 
 
@@ -75,3 +77,9 @@ class Xing4_0Config(PretrainedConfig):
     mhc_h_res_clamp_max: float = 30.0
 
     num_nextn_predict_layers: int = 0
+
+
+# Bundles a DeepSeek-V3-compatible MTP head (layer index == num_hidden_layers).
+register_draft_model_arch(
+    "Xing4_0ForCausalLM", "DeepseekV3ForCausalLMNextN", single_nextn_layer=True
+)

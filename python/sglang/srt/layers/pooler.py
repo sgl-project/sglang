@@ -66,6 +66,14 @@ def pool_hidden_states(
         return hidden_states[first_token_flat_indices]
     elif pooling_type == PoolingType.MEAN:
         prompt_lens = forward_batch.extend_seq_lens
+        if hidden_states.is_cuda and torch.version.hip is None:
+            from sglang.kernels.ops.embeddings.mean_pool import (
+                can_use_packed_mean_pool,
+                packed_mean_pool,
+            )
+
+            if can_use_packed_mean_pool(hidden_states, prompt_lens):
+                return packed_mean_pool(hidden_states, prompt_lens)
         end_indices = torch.cumsum(prompt_lens, dim=0) - 1
         # fp32: a fp16/bf16 batch-wide cumsum swamps short requests after long ones.
         cumulative_hidden_states = torch.cumsum(

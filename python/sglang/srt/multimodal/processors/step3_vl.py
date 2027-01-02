@@ -15,6 +15,7 @@ from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.step3_vl import Step3VLForConditionalGeneration
 from sglang.srt.models.step3_vl_10b import StepVLForConditionalGeneration
 from sglang.srt.models.step3p7 import Step3p7ForConditionalGeneration
+from sglang.srt.models.step5 import Step5ForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -233,7 +234,7 @@ class ImagePatcher:
     ) -> Step3Image:
         if isinstance(img, Image.Image):
             return img.crop((j, i, j + tw, i + th))
-        return img[:, i : i + th, j : j + tw].contiguous()
+        return F.crop(img, i, j, th, tw).contiguous()
 
     def __call__(
         self, img: Step3Image
@@ -424,7 +425,6 @@ class Step3VLProcessor:
 
         if len(images) == 0:
             image_inputs = {}
-            text_inputs = self.tokenizer(text)
         else:
             splitted_images_data = self._split_images(images)
             pixel_values_lst = []
@@ -470,8 +470,11 @@ class Step3VLProcessor:
                 self.replace_placeholder(t, self.image_token, image_repl_str_lst)
                 for t in text
             ]
-            text_inputs = self.tokenizer(text)
 
+        tokenizer_kwargs = {}
+        if "add_special_tokens" in kwargs:
+            tokenizer_kwargs["add_special_tokens"] = kwargs["add_special_tokens"]
+        text_inputs = self.tokenizer(text, **tokenizer_kwargs)
         return BatchFeature(
             {
                 **text_inputs,
@@ -489,7 +492,9 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         Step3VLForConditionalGeneration,
         StepVLForConditionalGeneration,
         Step3p7ForConditionalGeneration,
+        Step5ForConditionalGeneration,
     ]
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # TODO, check _processor is tokenizer or processor.
@@ -511,10 +516,11 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        if request_obj.video_data:
+            raise ValueError("Step3VLImageProcessor does not support video inputs.")
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
-            video_data=request_obj.video_data,
             multimodal_tokens=self.mm_tokens,
         )
 
