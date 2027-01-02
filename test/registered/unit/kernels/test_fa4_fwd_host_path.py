@@ -66,5 +66,38 @@ def test_persistent_cache_memory_hit_skips_storage(tmp_path, monkeypatch):
     assert ("key",) in cache
 
 
+@pytest.mark.parametrize(
+    "total_mblocks, num_sms, num_n_blocks, max_splits, expected",
+    [
+        # Very short KV spans (<= 4 tiles) or empty batch never split.
+        (0, 78, 64, 128, 1),
+        (32, 78, 4, 128, 1),
+        # Single-wave fill when total_mblocks * 2 <= num_sms (even at <= 32 KV tiles).
+        (32, 78, 32, 128, 2),
+        (16, 78, 64, 128, 4),
+        # Partial-wave occupancy on H20 (78 SMs) and H100 (132 SMs): split to fill waves.
+        (48, 78, 64, 128, 3),
+        (96, 78, 64, 128, 3),
+        (80, 132, 64, 128, 3),
+        # Near-full wave stays unsplit (avoids combine overhead).
+        (64, 78, 64, 128, 1),
+        (128, 132, 64, 128, 1),
+    ],
+)
+def test_num_splits_heuristic_sm90_decode(
+    total_mblocks, num_sms, num_n_blocks, max_splits, expected
+):
+    from sglang.kernels.ops.attention.flash_attn.cute.config import (
+        num_splits_heuristic_sm90_decode,
+    )
+
+    assert (
+        num_splits_heuristic_sm90_decode(
+            total_mblocks, num_sms, num_n_blocks, max_splits
+        )
+        == expected
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
