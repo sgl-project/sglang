@@ -136,7 +136,8 @@ def _uses_svdquant(nunchaku_config) -> bool:
     return True
 
 
-def _common_auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+    """Return why args cannot use warmup-calibrated residency."""
     if envs.SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY:
         return "disabled via SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY"
     if server_args.performance_mode != "auto":
@@ -177,14 +178,9 @@ def _common_auto_residency_args_skip_reason(server_args: ServerArgs) -> str | No
     return None
 
 
-def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
-    """Return why args cannot use warmup-calibrated residency."""
-    return _common_auto_residency_args_skip_reason(server_args)
-
-
 def runtime_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
     """Return why args cannot adjust residency between serving requests."""
-    reason = _common_auto_residency_args_skip_reason(server_args)
+    reason = auto_residency_args_skip_reason(server_args)
     if reason is not None:
         return reason
     replica_gpus = max(1, server_args.num_gpus // max(1, server_args.dp_size or 1))

@@ -2,9 +2,7 @@
 """Unit tests for warmup-calibrated auto residency adjustment."""
 
 import itertools
-from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,11 +12,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime import platforms as platforms_mod
-from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
-    host as host_memory_budget_mod,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
 )
@@ -54,7 +47,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply impo
     rollback_residency_changes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
-    current_placement_reserve_shortfall_bytes,
+    current_placement_reserve_deficit_bytes,
     plan_auto_residency,
     rank_candidates_by_h2d_savings,
 )
@@ -72,7 +65,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     _layerwise_policy_targets,
     _layerwise_resident_targets,
     collect_residency_targets,
-    component_resident_size_bytes,
     component_runtime_weight_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
@@ -111,8 +103,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
-from sglang.multimodal_gen.runtime.server_args import server_args as server_args_mod
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
     AUTO_RESIDENCY_TIMING_STEPS,
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
@@ -120,78 +110,24 @@ from sglang.multimodal_gen.runtime.warmup.request_builder import (
     _resolve_warmup_num_frames,
     build_warmup_reqs,
 )
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    StubResidencyServerArgs as _StubResidencyArgs,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_record,
+    patch_shared_memory_pool_platform,
+)
 
 
 @pytest.fixture(autouse=True)
 def _discrete_host_for_planner_tests():
     # Pin discrete-GPU assumptions when this suite runs on unified-memory hosts.
-    # Patch each unique current_platform instance via patch.object so neither an
-    # earlier instance patch on pytest <9.2 nor a replaced module reference can
-    # shadow this override, and teardown never pollutes instance __dict__.
-    seen: set[int] = set()
-    with ExitStack() as stack:
-        for module in (
-            platforms_mod,
-            gpu_worker_mod,
-            targets_module,
-            host_memory_budget_mod,
-            layerwise_manager_module,
-            server_args_mod,
-            auto_tune_mod,
-        ):
-            plat = module.current_platform
-            if id(plat) in seen:
-                continue
-            seen.add(id(plat))
-            stack.enter_context(
-                patch.object(plat, "device_shares_host_memory", return_value=False)
-            )
+    with patch_shared_memory_pool_platform(False):
         yield
 
 
-def _record(
-    *,
-    width=832,
-    height=480,
-    num_frames=17,
-    baseline_gib=10,
-    peak_gib=12,
-    peak_reserved_gib=None,
-    succeeded=True,
-    num_inference_steps=1,
-    total_duration_ms=0.0,
-    stage_duration_ms=None,
-    step_duration_ms=(),
-    step_duration_ms_by_stage=None,
-    stage_iterations=None,
-    phase_active_components=None,
-    phase_used_components=None,
-    phase_full_weight_transition_components=None,
-    layerwise_layer_uses=None,
-    layerwise_layer_uses_by_stage=None,
-) -> WarmupMemoryRecord:
-    return WarmupMemoryRecord(
-        width=width,
-        height=height,
-        num_frames=num_frames,
-        baseline_allocated_bytes=baseline_gib * GIB_BYTES,
-        peak_allocated_bytes=peak_gib * GIB_BYTES,
-        succeeded=succeeded,
-        peak_reserved_bytes=int((peak_reserved_gib or peak_gib) * GIB_BYTES),
-        num_inference_steps=num_inference_steps,
-        total_duration_ms=total_duration_ms,
-        stage_duration_ms=stage_duration_ms or {},
-        step_duration_ms=step_duration_ms,
-        step_duration_ms_by_stage=step_duration_ms_by_stage or {},
-        stage_iterations=stage_iterations or {},
-        phase_active_components=phase_active_components or {},
-        phase_used_components=phase_used_components or {},
-        phase_full_weight_transition_components=(
-            phase_full_weight_transition_components or {}
-        ),
-        layerwise_layer_uses=layerwise_layer_uses or {},
-        layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage or {},
-    )
+def _record(**kwargs) -> WarmupMemoryRecord:
+    return make_warmup_record(default_reserved_to_peak=True, **kwargs)
 
 
 def _debug_messages(monkeypatch) -> list[str]:
@@ -336,27 +272,6 @@ class TestEstimateDefaultWorkloadTiming:
             "CustomDenoisingStage": 3_000_000_000,
         }
         assert request_ns == 5_600_000_000
-
-    def test_uses_each_stage_iteration_target(self):
-        record = _record(
-            num_inference_steps=4,
-            total_duration_ms=1_100,
-            stage_duration_ms={"ShapeDenoisingStage": 500, "PaintStage": 600},
-            step_duration_ms_by_stage={"ShapeDenoisingStage": (200, 100, 100, 100)},
-            stage_iterations={"ShapeDenoisingStage": (4, 50), "PaintStage": (4, 30)},
-            phase_active_components={
-                "0:ShapeDenoisingStage:use:hy3dshape_model": ("hy3dshape_model",),
-                "1:PaintStage:use:paint_transformer": ("paint_transformer",),
-            },
-        )
-
-        request_ns, stage_ns, _ = self._timing(record, 50)
-
-        assert stage_ns == {
-            "ShapeDenoisingStage": 5_000_000_000,
-            "PaintStage": 4_500_000_000,
-        }
-        assert request_ns == 9_500_000_000
 
     def test_prefetch_phase_does_not_claim_stage_latency(self):
         record = _record(
@@ -715,30 +630,6 @@ class TestEstimateLayerwiseLayerUses:
         assert uses["custom_encoder"]["layers"] == (2, 2)
         assert uses["custom_refiner"]["blocks"] == (10, 10)
 
-    def test_scales_each_stage_calls_with_its_own_iteration_target(self):
-        per_stage = {"transformer": {"blocks": (4, 4), "one_shot": (1, 1)}}
-        record = _record(
-            num_inference_steps=4,
-            phase_used_components={
-                "0:ShapeStage:use:transformer": ("transformer",),
-                "1:PaintStage:use:transformer": ("transformer",),
-            },
-            stage_iterations={"ShapeStage": (4, 50), "PaintStage": (4, 30)},
-            layerwise_layer_uses={
-                "transformer": {"blocks": (9, 9), "one_shot": (2, 2)}
-            },
-            layerwise_layer_uses_by_stage={
-                "ShapeStage": per_stage,
-                "PaintStage": per_stage,
-            },
-        )
-
-        uses = self._uses(record, 50)
-
-        # one untracked one-shot call + 50 shape calls + 30 paint calls
-        assert uses["transformer"]["blocks"] == (81, 81)
-        assert uses["transformer"]["one_shot"] == (2, 2)
-
     def test_fits_calls_over_two_step_counts_at_one_shape(self, monkeypatch):
         messages = _debug_messages(monkeypatch)
         records = [
@@ -814,19 +705,20 @@ def _single_step_count_records():
                 "transformer": {"blocks": (7, 6), "token_refiner": (1, 1)}
             },
         ),
-        # A smaller shape at 4 steps with declared per-stage iterations.
+        # A smaller shape at 4 steps with per-stage layerwise counts.
         _record(
             width=512,
             height=512,
             num_frames=1,
             num_inference_steps=4,
             total_duration_ms=500,
-            stage_duration_ms={"PaintStage": 300, "DecodingStage": 100},
-            stage_iterations={"PaintStage": (4, 30)},
-            phase_used_components={"0:PaintStage:use:paint_dit": ("paint_dit",)},
+            stage_duration_ms={"PaintDenoisingStage": 300, "DecodingStage": 100},
+            phase_used_components={
+                "0:PaintDenoisingStage:use:paint_dit": ("paint_dit",)
+            },
             layerwise_layer_uses={"paint_dit": {"blocks": (9, 9), "head": (2, 2)}},
             layerwise_layer_uses_by_stage={
-                "PaintStage": {"paint_dit": {"blocks": (4, 4), "head": (1, 1)}}
+                "PaintDenoisingStage": {"paint_dit": {"blocks": (4, 4), "head": (1, 1)}}
             },
         ),
     ]
@@ -853,7 +745,7 @@ _MAIN_TIMING_AT = {
             {
                 "transformer": {"blocks": (175, 150), "token_refiner": (1, 1)},
                 "custom_refiner": {"blocks": (4,)},
-                "paint_dit": {"blocks": (35, 35), "head": (2, 2)},
+                "paint_dit": {"blocks": (55, 55), "head": (2, 2)},
             },
         ),
         (
@@ -1025,14 +917,10 @@ class TestEstimateDefaultWorkloadPeak:
         # 16 GiB tight card where baseline component-offload already dips
         # 0.4 GiB into the 1.5 GiB reserve (observed_reserved=14.0 GiB vs
         # budget=15.1 GiB). Switching to snapshot-offload adds zero VRAM and
-        # must validate unless validation worsens the baseline shortfall or
-        # violates a frozen per-phase allocation limit (even by less than the
-        # tolerated reserve deficit).
-        phase_limits_gib = {"encode": 9.0, "denoise": 12.95}
-        for val_reserved_gib, val_encode_gib, expected_status in [
-            (14.0, 9.0, PLACEMENT_STATUS_VALIDATED),
-            (14.3, 9.0, PLACEMENT_STATUS_ROLLED_BACK),
-            (14.0, 9.3, PLACEMENT_STATUS_ROLLED_BACK),
+        # must validate unless validation worsens the baseline shortfall.
+        for val_reserved_gib, expected_status in [
+            (14.0, PLACEMENT_STATUS_VALIDATED),
+            (14.3, PLACEMENT_STATUS_ROLLED_BACK),
         ]:
             mod = torch.nn.Linear(4, 4, bias=False)
             server_args = _StubResidencyArgs(
@@ -1062,7 +950,6 @@ class TestEstimateDefaultWorkloadPeak:
                 host_pin_capacity_gib=20,
                 phase_peaks_gib={"encode": 9.0, "denoise": 12.95},
                 phase_components={"encode": (), "denoise": ("transformer",)},
-                phase_allocation_limits_gib=phase_limits_gib,
                 candidates=[current, snap],
                 estimated_request_duration_ns=4_000_000_000,
                 candidate_latency_savings_ns={
@@ -1075,9 +962,8 @@ class TestEstimateDefaultWorkloadPeak:
                 estimated_gib=12.95,
                 observed_reserved_gib=val_reserved_gib,
                 target_workload_measured=True,
-                phase_peaks_gib={"encode": val_encode_gib, "denoise": 12.95},
+                phase_peaks_gib={"encode": 9.0, "denoise": 12.95},
                 phase_components={"encode": (), "denoise": ("transformer",)},
-                phase_allocation_limits_gib=phase_limits_gib,
                 candidates=[],
             )
             reports = iter([apply_report, val_report])
@@ -1430,8 +1316,6 @@ def _report(
     budget_gib: float = 100,
     estimated_gib: float | None = 50,
     planning_headroom_correction_gib: int = 0,
-    peak_allocation_limit_gib: float | None = None,
-    phase_allocation_limits_gib: dict[str, float] | None = None,
     observed_reserved_gib: float = 0,
     candidates: list[ResidencyTarget] | None = None,
     skip_reason: str | None = None,
@@ -1452,7 +1336,6 @@ def _report(
     measured_request_duration_ns: int = 0,
     candidate_latency_savings_ns: dict[str, int] | None = None,
     warmup_oom: bool = False,
-    require_feasible_placement: bool = False,
 ) -> RankResidencyReport:
     return RankResidencyReport(
         rank=rank,
@@ -1463,15 +1346,6 @@ def _report(
         planning_headroom_correction_bytes=(
             planning_headroom_correction_gib * GIB_BYTES
         ),
-        peak_allocation_limit_bytes=(
-            None
-            if peak_allocation_limit_gib is None
-            else int(peak_allocation_limit_gib * GIB_BYTES)
-        ),
-        phase_allocation_limit_bytes={
-            name: int(value * GIB_BYTES)
-            for name, value in (phase_allocation_limits_gib or {}).items()
-        },
         target_workload_measured=target_workload_measured,
         observed_reserved_bytes=observed_reserved_gib * GIB_BYTES,
         estimated_peak_bytes_by_phase={
@@ -1506,7 +1380,6 @@ def _report(
         candidate_latency_savings_ns=candidate_latency_savings_ns or {},
         candidates=candidates if candidates is not None else [_candidate("vae")],
         warmup_oom=warmup_oom,
-        require_feasible_placement=require_feasible_placement,
         skip_reason=skip_reason,
     )
 
@@ -1639,144 +1512,6 @@ class TestResolveMeasuredDefaultWorkload:
 
 
 class TestPlanAutoResidency:
-    def test_smaller_phase_with_tighter_frozen_limit_remains_binding(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=180,
-                    estimated_gib=50,
-                    peak_allocation_limit_gib=50,
-                    phase_allocation_limits_gib={"encode": 50, "wide": 30, "tight": 20},
-                    phase_peaks_gib={"encode": 50, "wide": 29, "tight": 20},
-                    phase_components={
-                        "encode": ("encoder",),
-                        "wide": ("transformer",),
-                        "tight": ("transformer",),
-                    },
-                    candidates=[_candidate("encoder", weight_gib=1)],
-                )
-            ]
-        )
-        assert not plan.changes
-        assert plan.resource_budget_bytes["gpu:rank0:tight"] == 0
-
-    @pytest.mark.parametrize("suffix", ["", ":layout:0"])
-    def test_encoding_headroom_cannot_increase_a_cached_denoising_request(self, suffix):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=180,
-                    estimated_gib=30,
-                    peak_allocation_limit_gib=30,
-                    phase_allocation_limits_gib={"denoise": 20, "encode": 30},
-                    phase_peaks_gib={f"denoise{suffix}": 20, "encode": 30},
-                    phase_components={
-                        f"denoise{suffix}": ("transformer",),
-                        "encode": ("encoder",),
-                    },
-                    candidates=[_candidate("encoder", weight_gib=5)],
-                )
-            ]
-        )
-        assert not plan.changes
-
-    @pytest.mark.parametrize(
-        "report,expected_gib",
-        [
-            # A phase limit binds below the global allocation limit.
-            *(
-                (
-                    dict(
-                        estimated_gib=30,
-                        peak_allocation_limit_gib=30,
-                        phase_allocation_limits_gib={"denoise": 20},
-                        phase_peaks_gib={f"denoise{suffix}": 25},
-                    ),
-                    5,
-                )
-                for suffix in ("", ":layout:0")
-            ),
-            # The allocated limit is checked apart from the reserved pool.
-            *(
-                (
-                    dict(
-                        estimated_gib=allocated_gib,
-                        peak_allocation_limit_gib=20,
-                        observed_reserved_gib=30,
-                        target_workload_measured=True,
-                    ),
-                    expected_gib,
-                )
-                for allocated_gib, expected_gib in ((20, 0), (21, 1))
-            ),
-        ],
-    )
-    def test_validation_enforces_allocation_limits(self, report, expected_gib):
-        shortfall = current_placement_reserve_shortfall_bytes(
-            [_report(budget_gib=180, **report)]
-        )
-        assert shortfall == expected_gib * GIB_BYTES
-
-    @pytest.mark.parametrize(
-        "peak_gib,limit_gib,expected", [(30, 30, False), (20, 30, True)]
-    )
-    def test_allocated_peak_budget_limits_resident_promotions(
-        self, peak_gib, limit_gib, expected
-    ):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=180,
-                    estimated_gib=limit_gib,
-                    peak_allocation_limit_gib=limit_gib,
-                    phase_peaks_gib={"denoise": peak_gib, "encode": limit_gib},
-                    phase_components={
-                        "denoise": ("transformer",),
-                        "encode": ("encoder",),
-                    },
-                    candidates=[_candidate("encoder", weight_gib=5)],
-                )
-            ]
-        )
-        assert bool(plan.changes) is expected
-
-    def test_allocated_peak_budget_must_fit_every_rank(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    rank=rank,
-                    budget_gib=180,
-                    estimated_gib=peak,
-                    peak_allocation_limit_gib=30,
-                    candidates=[_candidate("encoder", weight_gib=5)],
-                )
-                for rank, peak in [(0, 10), (1, 30)]
-            ]
-        )
-        assert not plan.changes
-
-    def test_allocated_peak_budget_also_limits_materialization(self):
-        candidate = _target(
-            "encoder",
-            mode=COMPONENT_OFFLOAD,
-            target=RESIDENT,
-            resident_gib=5,
-            h2d_gib=5,
-            device_transition_delta_gib=5,
-        )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=180,
-                    estimated_gib=10,
-                    peak_allocation_limit_gib=20,
-                    device_transition_allocated_gib=19,
-                    candidates=[candidate],
-                )
-            ]
-        )
-        assert not plan.changes
-
     def test_rank_skip_reason_propagates(self):
         plan = plan_auto_residency(
             reports=[_report(), _report(rank=1, skip_reason="no measurements")]
@@ -2103,7 +1838,7 @@ class TestPlanAutoResidency:
             phase_peaks_gib={"decode": 28},
         )
 
-        assert current_placement_reserve_shortfall_bytes([report]) == GIB_BYTES
+        assert current_placement_reserve_deficit_bytes([report]) == GIB_BYTES
 
     def test_validation_preserves_reserve_beyond_allocator_mapped_footprint(self):
         report = _report(
@@ -2113,7 +1848,7 @@ class TestPlanAutoResidency:
             target_workload_measured=True,
         )
 
-        assert current_placement_reserve_shortfall_bytes([report]) == 2 * GIB_BYTES
+        assert current_placement_reserve_deficit_bytes([report]) == 2 * GIB_BYTES
 
     def test_unobserved_later_component_gets_a_conservative_phase(self):
         first_transformer = _candidate("first_transformer", weight_gib=26, h2d_gib=100)
@@ -2433,7 +2168,7 @@ class TestPlanAutoResidency:
         offload = _target(
             target=COMPONENT_OFFLOAD,
             layers=(0,),
-            concurrent_prefetch_device_delta_gib=-10,
+            active_device_delta_gib=-10,
         )
 
         plan = _plan(
@@ -2788,7 +2523,7 @@ class TestPlanAutoResidency:
             warmup_oom=True,
         )
 
-        assert current_placement_reserve_shortfall_bytes([report]) == 2 * GIB_BYTES
+        assert current_placement_reserve_deficit_bytes([report]) == 2 * GIB_BYTES
 
 
 class _FakeLayerwiseManager:
@@ -3005,20 +2740,6 @@ def _expected_frontier_modes(*modes: str) -> set[str]:
 
 
 class TestSizeAccounting:
-    def test_component_offload_counts_params_and_buffers(self):
-        module = nn.Linear(8, 8)
-        module.register_buffer("stats", torch.zeros(4))
-        expected = sum(t.numel() * t.element_size() for t in module.parameters()) + sum(
-            t.numel() * t.element_size() for t in module.buffers()
-        )
-        assert component_resident_size_bytes(module, COMPONENT_OFFLOAD) == expected
-
-    def test_layerwise_counts_manager_cpu_buffers_not_placeholders(self):
-        cpu_weights = {"layers.0.w": torch.zeros(1024), "layers.1.w": torch.zeros(1024)}
-        module = _FakeLayerwiseDit([_FakeLayerwiseManager(cpu_weights)])
-        expected = sum(t.numel() * t.element_size() for t in cpu_weights.values())
-        assert component_resident_size_bytes(module, LAYERWISE_OFFLOAD) == expected
-
     def test_layerwise_runtime_floor_uses_only_the_streaming_window(self):
         manager = _FakeLayerwiseManager(
             {
@@ -3057,15 +2778,16 @@ class TestCollectResidencyTargets:
     @pytest.mark.parametrize("lifetime", ["forward", "permanent"])
     @pytest.mark.parametrize("policy", ["leading", "strided"])
     def test_lazy_frontier_uses_real_server_args_tuning(self, lifetime, policy):
-        args = ServerArgs.__new__(ServerArgs)
-        args.layerwise_prefetch_size = {"transformer": "1"}
-        args.layerwise_resident_layers = None
-        args.layerwise_residency_policy = {"transformer": policy}
-        args.layerwise_residency_lifetime = {"transformer": lifetime}
-        args.dit_offload_prefetch_size = 0.0
-        args.dit_layerwise_resident_layers = 0.0
-        args.dit_layerwise_residency_policy = "leading"
-        args.dit_layerwise_residency_lifetime = "forward"
+        args = ServerArgs(
+            model_path="offline/test-model",
+            layerwise_prefetch_size={"transformer": "1"},
+            layerwise_residency_policy={"transformer": policy},
+            layerwise_residency_lifetime={"transformer": lifetime},
+            dit_offload_prefetch_size=0.0,
+            dit_layerwise_resident_layers=0.0,
+            dit_layerwise_residency_policy="leading",
+            dit_layerwise_residency_lifetime="forward",
+        )
 
         candidates = self._collect(
             "transformer",
@@ -3604,9 +3326,6 @@ class TestCollectResidencyTargets:
             resident.device_transition_delta_bytes
             == resident.target_device_weight_bytes
         )
-        assert (
-            resident.concurrent_prefetch_delta() == resident.active_device_delta_bytes
-        )
 
     def test_virtual_layerwise_prefetch_is_runtime_not_transition_memory(self):
         module = _FakeLazyLayerwiseDit(num_layers=3)
@@ -3627,9 +3346,6 @@ class TestCollectResidencyTargets:
         )
         assert streamed.device_transition_delta_bytes == 0
         assert streamed.active_device_delta_bytes < 0
-        assert (
-            streamed.concurrent_prefetch_delta() == streamed.active_device_delta_bytes
-        )
 
     def test_lazy_layerwise_frontier_keeps_buffers_out_of_managed_weights(self):
         module = _FakeLazyLayerwiseDit(num_layers=2)
@@ -3675,10 +3391,6 @@ class TestCollectResidencyTargets:
         candidates = self._collect("transformer", module, LAYERWISE_OFFLOAD)
         resident = next(
             candidate for candidate in candidates if candidate.permanent_residency
-        )
-        component = _targets_of(candidates, COMPONENT_OFFLOAD)[0]
-        assert (
-            component.concurrent_prefetch_delta() == component.active_device_delta_bytes
         )
         assert (
             resident.device_transition_delta_bytes
@@ -4006,29 +3718,6 @@ class TestCandidateRanking:
         assert [candidate.component_name for candidate in plan.changes] == [
             candidate.component_name for candidate in ranked
         ]
-
-
-class _StubResidencyArgs:
-    """Duck-typed stand-in for the ServerArgs hooks that apply and rollback use."""
-
-    def __init__(self, host_pin_budget=None):
-        self.auto_modes: dict[str, str] = {}
-        self._host_pin_budget = host_pin_budget
-
-    def auto_residency_mode(self, component_name):
-        return self.auto_modes.get(component_name)
-
-    def residency_mode(self, component_name):
-        return self.auto_modes.get(component_name, COMPONENT_OFFLOAD)
-
-    def set_auto_residency_mode(self, component_name, mode):
-        self.auto_modes[component_name] = mode
-
-    def clear_auto_residency_mode(self, component_name):
-        self.auto_modes.pop(component_name, None)
-
-    def host_pin_budget(self):
-        return self._host_pin_budget
 
 
 def _apply(args, modules, *changes, rank=None, **plan_fields):

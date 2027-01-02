@@ -50,7 +50,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
     ProgressiveDenoisingStage,
 )
-from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     auto_residency_args_skip_reason,
     runtime_residency_args_skip_reason,
@@ -58,6 +57,13 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_VIDEO_STEPS,
     build_warmup_reqs,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_fake_device_module,
+    make_warmup_record,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    patch_cuda_auto_residency_gate as _set_cuda_env,
 )
 
 SHAPE = (1024, 1024, 1)
@@ -86,16 +92,16 @@ def _record(
     phase_active: dict[str, tuple[str, ...]] | None = None,
     phase_used: dict[str, tuple[str, ...]] | None = None,
 ) -> WarmupMemoryRecord:
-    return WarmupMemoryRecord(
+    return make_warmup_record(
         width=side,
         height=side if height is None else height,
         num_frames=num_frames,
-        baseline_allocated_bytes=_gib(baseline_gib),
-        peak_allocated_bytes=_gib(peak_gib),
+        baseline_gib=baseline_gib,
+        peak_gib=peak_gib,
         succeeded=succeeded,
-        phase_peak_allocated_bytes=phase_peaks or {},
-        phase_active_components=phase_active or {},
-        phase_used_components=phase_used or {},
+        phase_peak_allocated_bytes=phase_peaks,
+        phase_active_components=phase_active,
+        phase_used_components=phase_used,
     )
 
 
@@ -181,17 +187,6 @@ def _args(**overrides) -> SimpleNamespace:
     )
 
 
-def _set_cuda_env(monkeypatch, *, is_cuda: bool = True, **env: str) -> None:
-    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
-    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    # Scope the CUDA patch to auto_tune so lazy imports stay on the real platform.
-    monkeypatch.setattr(
-        auto_tune_module, "current_platform", SimpleNamespace(is_cuda=lambda: is_cuda)
-    )
-
-
 def _fake_device(
     *,
     max_allocated_gib: float = 14.0,
@@ -199,14 +194,12 @@ def _fake_device(
     free_gib: float = 20.0,
     reserved_gib: float = 2.0,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
-        empty_cache=mock.Mock(),
-        synchronize=mock.Mock(),
-        reset_peak_memory_stats=mock.Mock(),
-        max_memory_allocated=lambda: _gib(max_allocated_gib),
-        memory_allocated=lambda: _gib(live_allocated_gib),
-        memory_reserved=lambda: _gib(reserved_gib),
-        mem_get_info=lambda: (_gib(free_gib), _gib(24.0)),
+    return make_fake_device_module(
+        free_bytes=_gib(free_gib),
+        total_bytes=_gib(24.0),
+        reserved_bytes=_gib(reserved_gib),
+        allocated_bytes=_gib(live_allocated_gib),
+        max_allocated_bytes=_gib(max_allocated_gib),
     )
 
 
@@ -312,8 +305,6 @@ def _shrunken_report(**overrides) -> RankResidencyReport:
             "transformer": _gib(10),
             "text_encoder": _gib(7),
         },
-        peak_allocation_limit_bytes=_gib(13),
-        phase_allocation_limit_bytes={"denoise": _gib(13)},
         planning_headroom_correction_bytes=_gib(1),
         candidates=candidates,
     )
@@ -577,11 +568,7 @@ class TestShrunkenBudgetPlanning:
             _shrunken_report(),
             calibrated_residents=frozenset({"transformer"}),
         )
-        assert (
-            prepared.enforce_measured_budget and not prepared.require_feasible_placement
-        )
-        assert prepared.peak_allocation_limit_bytes is None
-        assert prepared.phase_allocation_limit_bytes == {}
+        assert prepared.enforce_measured_budget
         assert prepared.active_components_by_phase == {
             "text": ("text_encoder", "transformer"),
             "denoise": ("transformer",),
@@ -1198,7 +1185,6 @@ class TestRuntimeResidencyWorker:
             reason="t",
         )
         assert seen[0].enforce_measured_budget
-        assert seen[0].peak_allocation_limit_bytes is None
         assert seen[0].estimated_peak_bytes_by_phase["denoise"] == _gib(15)
         assert invalidated == [["transformer"]]
         assert w._runtime_residency.rounds[0].applied == applied
@@ -1434,15 +1420,13 @@ class TestRuntimeResidencyWorker:
         )
 
         peak_box = {"allocated": _gib(9.0), "reserved": _gib(10.0)}
-        device = SimpleNamespace(
-            empty_cache=mock.Mock(),
-            synchronize=mock.Mock(),
-            reset_peak_memory_stats=mock.Mock(),
-            max_memory_allocated=lambda: peak_box["allocated"],
-            max_memory_reserved=lambda: peak_box["reserved"],
-            memory_allocated=lambda: _gib(1.0),
-            memory_reserved=lambda: _gib(2.0),
-            mem_get_info=lambda: (_gib(22.0), _gib(24.0)),
+        device = make_fake_device_module(
+            free_bytes=_gib(22.0),
+            total_bytes=_gib(24.0),
+            reserved_bytes=_gib(2.0),
+            allocated_bytes=_gib(1.0),
+            max_allocated_bytes=lambda: peak_box["allocated"],
+            max_reserved_bytes=lambda: peak_box["reserved"],
         )
         monkeypatch.setattr(torch, "get_device_module", lambda: device)
 
@@ -1487,7 +1471,6 @@ class TestRuntimeResidencyWorker:
                     int(req.num_inference_steps),
                 ),
                 baseline_allocated_bytes=_gib(1.0),
-                baseline_reserved_bytes=_gib(2.0),
                 succeeded=succeeded,
                 budget_bytes=_gib(24.0),
             )

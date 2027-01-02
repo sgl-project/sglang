@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
@@ -39,11 +39,7 @@ logger = init_logger(__name__)
 def rank_candidates_by_h2d_savings(
     candidates: Iterable[ResidencyTarget],
 ) -> list[ResidencyTarget]:
-    """Biggest per-request H2D savings first; name breaks ties deterministically.
-
-    Shared by the placement plan and the post-request residency hint so both
-    use the same benefit ordering.
-    """
+    """Biggest per-request H2D savings first; name breaks ties deterministically."""
     return sorted(
         candidates,
         key=lambda candidate: (
@@ -127,62 +123,9 @@ def current_placement_reserve_deficit_bytes(
     return max(0, max(shortfalls, default=0))
 
 
-def current_placement_allocation_limit_shortfall_bytes(
-    reports: Iterable[RankResidencyReport],
-) -> int:
-    """Return the largest violation of frozen peak or per-phase allocation limits."""
-    shortfalls = []
-    for report in reports:
-        if report.estimated_peak_bytes is None:
-            continue
-        measured_peak = max(
-            [
-                report.estimated_peak_bytes,
-                *report.estimated_peak_bytes_by_phase.values(),
-            ]
-        )
-        if report.peak_allocation_limit_bytes is not None:
-            shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
-        for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
-            phase_limit = report.phase_allocation_limit_bytes.get(
-                _phase_base_name(phase_name)
-            )
-            if phase_limit is not None:
-                shortfalls.append(phase_peak - phase_limit)
-    return max(0, max(shortfalls, default=0))
-
-
-def current_placement_reserve_shortfall_bytes(
-    reports: Iterable[RankResidencyReport],
-) -> int:
-    """Return the largest allocation or reserve deficit of the measured placement.
-
-    This checks the placement that just executed without regenerating a
-    candidate frontier or running the optimizer. It is therefore suitable for
-    the single post-adjustment validation pass.
-    """
-    reports = list(reports)
-    return max(
-        current_placement_reserve_deficit_bytes(reports),
-        current_placement_allocation_limit_shortfall_bytes(reports),
-    )
-
-
-def _phase_base_name(phase_name: str) -> str:
-    return phase_name.split(":layout:", 1)[0]
-
-
-def _phase_allocation_limit(report: RankResidencyReport, phase_name: str) -> int | None:
-    return report.phase_allocation_limit_bytes.get(
-        _phase_base_name(phase_name), report.peak_allocation_limit_bytes
-    )
-
-
 def _binding_phase_constraints(
     report: RankResidencyReport,
     candidate_component_names: set[str],
-    *,
-    reserve_bytes: int,
 ) -> list[
     tuple[
         str,
@@ -197,11 +140,9 @@ def _binding_phase_constraints(
     """Keep the binding measured and conservative unobserved phases.
 
     Every candidate has the same device delta in phases with the same active
-    component set, so only the phase with the least remaining budget binds;
-    removing the others reduces the exact optimizer's resource dimension
-    without changing its feasible placements. The remaining budget includes a
-    frozen allocation limit, so a smaller peak can still bind. A short
-    calibration may not reach a later
+    component set, so only the phase with the largest peak binds; removing the
+    others reduces the exact optimizer's resource dimension without changing
+    its feasible placements. A short calibration may not reach a later
     timestep-routed component (for example the second DiT in a two-stage
     denoiser), so give each unobserved candidate a synthetic phase at the
     measured request peak. This prevents permanent residents from being
@@ -221,13 +162,6 @@ def _binding_phase_constraints(
     )
     current_device_bytes = dict(report.current_device_weight_bytes_by_component)
     current_active_bytes = dict(report.current_active_weight_bytes_by_component)
-
-    def tightness(phase_name: str, peak: int) -> tuple[int, str]:
-        limit = report.budget_bytes - reserve_bytes
-        allocation_limit = _phase_allocation_limit(report, phase_name)
-        if allocation_limit is not None:
-            limit = min(limit, allocation_limit)
-        return peak - limit, phase_name
 
     for candidate in report.candidates:
         if (
@@ -316,7 +250,7 @@ def _binding_phase_constraints(
         measured = tuple(sorted(measured_components & candidate_component_names))
         layout = (present, measured, used, prefetched, full_weight_transitions)
         current = binding.get(layout)
-        if current is None or tightness(phase_name, phase_peak) > tightness(*current):
+        if current is None or (phase_peak, phase_name) > (current[1], current[0]):
             binding[layout] = (phase_name, phase_peak)
     observed_components = {
         component_name
@@ -336,7 +270,7 @@ def _binding_phase_constraints(
     )
     synthetic_components = (
         candidate_component_names
-        if report.warmup_oom or report.require_feasible_placement
+        if report.warmup_oom
         else candidate_component_names - observed_components
     )
     for component_name in sorted(synthetic_components):
@@ -360,7 +294,7 @@ def _binding_phase_constraints(
             ),
         )
         current = binding.get(layout)
-        if current is None or tightness(*synthetic)[0] > tightness(*current)[0]:
+        if current is None or synthetic[1] > current[1]:
             binding[layout] = synthetic
     return [
         (
@@ -398,47 +332,35 @@ def _consensus_candidates(
     merged = []
     for option_key in sorted(common_keys):
         rank_candidates = [candidate_map[option_key] for candidate_map in per_rank_maps]
-        modes = {candidate.residency_mode for candidate in rank_candidates}
-        if len(modes) != 1:
-            continue
-        component_names = {candidate.component_name for candidate in rank_candidates}
-        targets = {
-            candidate.target_layerwise_resident_layers for candidate in rank_candidates
-        }
-        policy_targets = {
-            candidate.target_layerwise_residency_policies
-            for candidate in rank_candidates
-        }
-        pinned_targets = {
-            candidate.target_layerwise_pinned_layers for candidate in rank_candidates
-        }
-        permanent = {candidate.permanent_residency for candidate in rank_candidates}
-        target_modes = {
-            candidate.target_residency_mode for candidate in rank_candidates
-        }
-        current = {candidate.current_placement for candidate in rank_candidates}
-        if (
-            len(component_names) != 1
-            or len(targets) != 1
-            or len(policy_targets) != 1
-            or len(pinned_targets) != 1
-            or len(permanent) != 1
-            or len(target_modes) != 1
-            or len(current) != 1
-        ):
-            continue
-        concurrent_prefetch_delta = None
-        if any(
-            candidate.concurrent_prefetch_device_delta_bytes is not None
-            for candidate in rank_candidates
-        ):
-            concurrent_prefetch_delta = max(
-                candidate.concurrent_prefetch_delta() for candidate in rank_candidates
+        identities = {
+            (
+                candidate.component_name,
+                candidate.residency_mode,
+                candidate.target_layerwise_resident_layers,
+                candidate.target_layerwise_residency_policies,
+                candidate.target_layerwise_pinned_layers,
+                candidate.permanent_residency,
+                candidate.target_residency_mode,
+                candidate.current_placement,
             )
+            for candidate in rank_candidates
+        }
+        if len(identities) != 1:
+            continue
+        (
+            component_name,
+            residency_mode,
+            target_layers,
+            target_policies,
+            target_pinned,
+            permanent_residency,
+            target_residency_mode,
+            current_placement,
+        ) = identities.pop()
         merged.append(
             ResidencyTarget(
-                component_name=component_names.pop(),
-                residency_mode=modes.pop(),
+                component_name=component_name,
+                residency_mode=residency_mode,
                 target_resident_weight_bytes=max(
                     candidate.target_resident_weight_bytes
                     for candidate in rank_candidates
@@ -446,9 +368,9 @@ def _consensus_candidates(
                 h2d_bytes_per_request=min(
                     candidate.h2d_bytes_per_request for candidate in rank_candidates
                 ),
-                target_layerwise_resident_layers=targets.pop(),
-                target_layerwise_residency_policies=policy_targets.pop(),
-                target_layerwise_pinned_layers=pinned_targets.pop(),
+                target_layerwise_resident_layers=target_layers,
+                target_layerwise_residency_policies=target_policies,
+                target_layerwise_pinned_layers=target_pinned,
                 pinned_host_delta_bytes=max(
                     candidate.pinned_host_delta_bytes for candidate in rank_candidates
                 ),
@@ -466,7 +388,7 @@ def _consensus_candidates(
                     candidate.device_transition_delta_bytes
                     for candidate in rank_candidates
                 ),
-                permanent_residency=permanent.pop(),
+                permanent_residency=permanent_residency,
                 active_device_delta_bytes=max(
                     candidate.active_device_delta_bytes for candidate in rank_candidates
                 ),
@@ -474,13 +396,12 @@ def _consensus_candidates(
                     candidate.present_device_delta_bytes
                     for candidate in rank_candidates
                 ),
-                concurrent_prefetch_device_delta_bytes=concurrent_prefetch_delta,
                 inactive_device_delta_bytes=max(
                     candidate.inactive_device_delta_bytes
                     for candidate in rank_candidates
                 ),
-                target_residency_mode=target_modes.pop(),
-                current_placement=current.pop(),
+                target_residency_mode=target_residency_mode,
+                current_placement=current_placement,
                 target_device_weight_bytes=max(
                     candidate.target_device_weight_bytes
                     for candidate in rank_candidates
@@ -561,14 +482,8 @@ def candidate_phase_device_delta_bytes(
         # on the device. Layerwise offload must materialize every layer for the
         # same update, including non-resident ones.
         return full_device_weight_bytes
-    if name in used_components:
+    if name in used_components or name in prefetched_components:
         return candidate.active_device_delta_bytes
-    if name in prefetched_components:
-        return (
-            candidate.concurrent_prefetch_delta()
-            if used_components
-            else candidate.active_device_delta_bytes
-        )
     if name in present_components:
         return candidate.present_device_delta_bytes
     if candidate.permanent_residency:
@@ -584,6 +499,253 @@ def candidate_phase_device_delta_bytes(
             - candidate.released_cache_bytes
         )
     return candidate.inactive_device_delta_bytes
+
+
+def _deltas_mib(
+    values: Mapping[str, int], *, nonzero_only: bool = False
+) -> dict[str, int]:
+    return {
+        name: round(value / 1024**2)
+        for name, value in values.items()
+        if not nonzero_only or value
+    }
+
+
+def _build_resource_budgets(
+    *,
+    reports: list[RankResidencyReport],
+    candidates: list[ResidencyTarget],
+    phase_constraints: Mapping[
+        int,
+        list[
+            tuple[
+                str,
+                int,
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+            ]
+        ],
+    ],
+    reserves_by_rank: Mapping[int, int],
+) -> tuple[dict[str, int], bool, bool]:
+    resource_budgets: dict[str, int] = {}
+    for report in reports:
+        enforce_rank_feasibility = report.warmup_oom or report.enforce_measured_budget
+        for resource_name, phase_peak, _, _, _, _, _ in phase_constraints[report.rank]:
+            # The measured placement has already completed warmup. A negative
+            # reserve headroom therefore means "do not grow this phase", not
+            # that the current zero-delta placement is infeasible. An OOM
+            # placement preserves the negative shortfall so the complete
+            # target-state solve releases enough memory before retrying.
+            available = (
+                report.budget_bytes
+                - phase_peak
+                - reserves_by_rank[report.rank]
+                - report.planning_headroom_correction_bytes
+            )
+            resource_budgets[resource_name] = (
+                available if enforce_rank_feasibility else max(0, available)
+            )
+    has_device_transition_options = any(
+        candidate.device_transition_delta_bytes != 0 for candidate in candidates
+    )
+    if has_device_transition_options:
+        for report in reports:
+            transition_limit = report.budget_bytes - reserves_by_rank[report.rank]
+            resource_budgets[f"gpu:rank{report.rank}:placement-transition"] = max(
+                0, transition_limit - report.device_transition_allocated_bytes
+            )
+    has_host_resources = any(
+        candidate.pinned_host_delta_bytes != 0
+        or candidate.host_unpin_scratch_bytes != 0
+        or candidate.host_pin_scratch_bytes != 0
+        or candidate.host_materialize_scratch_bytes != 0
+        for candidate in candidates
+    )
+    if has_host_resources:
+        reports_by_node: dict[int, list[RankResidencyReport]] = {}
+        for report in reports:
+            reports_by_node.setdefault(report.node_rank, []).append(report)
+        for node_rank, node_reports in reports_by_node.items():
+            prefix = f"node{node_rank}"
+            resource_budgets[f"hostpin:{prefix}"] = max(
+                0,
+                sum(report.host_pin_capacity_bytes for report in node_reports)
+                - sum(report.pinned_host_bytes for report in node_reports),
+            )
+            transition_headroom = sum(
+                report.host_transition_headroom_bytes for report in node_reports
+            )
+            resource_budgets[f"hostram:{prefix}:unpin"] = transition_headroom
+            resource_budgets[f"hostram:{prefix}:pin"] = transition_headroom
+            resource_budgets[f"hostram:{prefix}:materialize"] = transition_headroom
+    return resource_budgets, has_device_transition_options, has_host_resources
+
+
+def _build_placement_options(
+    *,
+    reports: list[RankResidencyReport],
+    candidates: list[ResidencyTarget],
+    report_candidates: list[dict[str, ResidencyTarget]],
+    phase_constraints: Mapping[
+        int,
+        list[
+            tuple[
+                str,
+                int,
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+            ]
+        ],
+    ],
+    has_device_transition_options: bool,
+    has_host_resources: bool,
+) -> tuple[list[PlacementOption], bool]:
+    current_report_candidates = [
+        {
+            candidate.component_name: candidate
+            for candidate in report.candidates
+            if candidate.current_placement
+        }
+        for report in reports
+    ]
+    full_device_weight_bytes_by_component = [
+        {
+            component_name: max(
+                candidate.target_device_weight_bytes
+                for candidate in report.candidates
+                if candidate.component_name == component_name
+            )
+            for component_name in {
+                candidate.component_name for candidate in report.candidates
+            }
+        }
+        for report in reports
+    ]
+    # Request timing is produced by the output rank. Other SPMD ranks still
+    # contribute their VRAM and HostPin constraints, but their empty metrics
+    # must not discard the replica's measured latency utility and fall back to
+    # the much more aggressive transfer-byte ordering.
+    timed_reports = [
+        report
+        for report in reports
+        if report.estimated_request_duration_ns > 0
+        and report.candidate_latency_savings_ns
+    ]
+    use_latency_utility = bool(timed_reports)
+    options = []
+    for candidate in candidates:
+        resource_deltas: dict[str, int] = {}
+        for (
+            report,
+            rank_candidates,
+            current_rank_candidates,
+            rank_full_device_weight_bytes,
+        ) in zip(
+            reports,
+            report_candidates,
+            current_report_candidates,
+            full_device_weight_bytes_by_component,
+        ):
+            rank_candidate = rank_candidates[candidate.option_key()]
+            current_rank_candidate = current_rank_candidates.get(
+                candidate.component_name
+            )
+            for (
+                resource_name,
+                _,
+                present_components,
+                measured_components,
+                used_components,
+                prefetched_components,
+                full_weight_transition_components,
+            ) in phase_constraints[report.rank]:
+                resource_deltas[resource_name] = candidate_phase_device_delta_bytes(
+                    rank_candidate,
+                    present_components=present_components,
+                    measured_components=measured_components,
+                    used_components=used_components,
+                    prefetched_components=prefetched_components,
+                    full_weight_transition_components=full_weight_transition_components,
+                    current_mode=(
+                        current_rank_candidate.target_mode()
+                        if current_rank_candidate is not None
+                        else None
+                    ),
+                    full_device_weight_bytes=rank_full_device_weight_bytes[
+                        candidate.component_name
+                    ],
+                )
+            if has_device_transition_options:
+                resource_deltas[f"gpu:rank{report.rank}:placement-transition"] = (
+                    rank_candidate.device_transition_delta_bytes
+                )
+            if has_host_resources:
+                prefix = f"node{report.node_rank}"
+                for resource_name, delta in (
+                    (f"hostpin:{prefix}", rank_candidate.pinned_host_delta_bytes),
+                    (
+                        f"hostram:{prefix}:unpin",
+                        rank_candidate.host_unpin_scratch_bytes,
+                    ),
+                    (f"hostram:{prefix}:pin", rank_candidate.host_pin_scratch_bytes),
+                    (
+                        f"hostram:{prefix}:materialize",
+                        rank_candidate.host_materialize_scratch_bytes,
+                    ),
+                ):
+                    resource_deltas[resource_name] = (
+                        resource_deltas.get(resource_name, 0) + delta
+                    )
+            if (
+                report.host_shares_device_pool
+                and rank_candidate.pinned_host_delta_bytes
+            ):
+                # Shared pool: pinned host bytes draw from the same memory as
+                # every device phase of this rank.
+                rank_prefix = f"gpu:rank{report.rank}:"
+                for resource_name in list(resource_deltas):
+                    if resource_name.startswith(rank_prefix):
+                        resource_deltas[resource_name] += (
+                            rank_candidate.pinned_host_delta_bytes
+                        )
+        estimated_latency_savings = (
+            min(
+                report.candidate_latency_savings_ns.get(candidate.option_key(), 0)
+                for report in timed_reports
+            )
+            if use_latency_utility
+            else candidate.h2d_bytes_per_request
+        )
+        options.append(
+            PlacementOption(
+                group_key=candidate.component_name,
+                option_key=candidate.option_key(),
+                resource_delta_bytes=resource_deltas,
+                estimated_latency_savings=estimated_latency_savings,
+                preference_cost=(
+                    (
+                        0
+                        if candidate.current_placement
+                        or candidate.target_residency_mode == candidate.residency_mode
+                        else 1
+                    ),
+                    _layerwise_policy_preference_cost(candidate),
+                    candidate.target_device_weight_bytes
+                    or max(0, candidate.target_resident_weight_bytes),
+                    -estimated_latency_savings,
+                    candidate.target_pinned_host_bytes
+                    or max(0, candidate.pinned_host_delta_bytes),
+                ),
+            )
+        )
+    return options, use_latency_utility
 
 
 def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyPlan:
@@ -635,252 +797,45 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
 
     candidate_component_names = {candidate.component_name for candidate in candidates}
     phase_constraints = {
-        report.rank: _binding_phase_constraints(
-            report,
-            candidate_component_names,
-            reserve_bytes=reserves_by_rank[report.rank],
-        )
+        report.rank: _binding_phase_constraints(report, candidate_component_names)
         for report in reports
     }
     current_placement_reserve_shortfall = max(
-        [
-            current_placement_reserve_shortfall,
-            *(
-                max(
-                    (
-                        phase_peak + reserves_by_rank[report.rank] - report.budget_bytes
-                        for _, phase_peak, _, _, _, _, _ in phase_constraints[
-                            report.rank
-                        ]
-                    ),
-                    default=0,
-                )
-                for report in reports
-            ),
-        ]
+        0,
+        current_placement_reserve_shortfall,
+        *(
+            max(
+                (
+                    phase_peak + reserves_by_rank[report.rank] - report.budget_bytes
+                    for _, phase_peak, _, _, _, _, _ in phase_constraints[report.rank]
+                ),
+                default=0,
+            )
+            for report in reports
+        ),
     )
-    current_placement_reserve_shortfall = max(0, current_placement_reserve_shortfall)
-    resource_budgets: dict[str, int] = {}
-    for report in reports:
-        for resource_name, phase_peak, _, _, _, _, _ in phase_constraints[report.rank]:
-            # The measured placement has already completed warmup. A negative
-            # reserve headroom therefore means "do not grow this phase", not
-            # that the current zero-delta placement is infeasible.
-            available = (
-                report.budget_bytes
-                - phase_peak
-                - reserves_by_rank[report.rank]
-                - report.planning_headroom_correction_bytes
-            )
-            allocation_limit = _phase_allocation_limit(
-                report, resource_name.removeprefix(f"gpu:rank{report.rank}:")
-            )
-            if allocation_limit is not None:
-                available = min(
-                    available,
-                    allocation_limit
-                    - phase_peak
-                    - report.planning_headroom_correction_bytes,
-                )
-            # A successful measured placement remains a feasible zero-delta
-            # baseline even when it consumed the reserve. An OOM placement is
-            # different: preserving the negative shortfall forces the complete
-            # target-state solve to release enough memory before retrying.
-            enforce_rank_feasibility = (
-                report.warmup_oom
-                or report.require_feasible_placement
-                or report.enforce_measured_budget
-            )
-            resource_budgets[resource_name] = (
-                available if enforce_rank_feasibility else max(0, available)
-            )
-    has_device_transition_options = any(
-        candidate.device_transition_delta_bytes != 0 for candidate in candidates
+    resource_budgets, has_device_transition_options, has_host_resources = (
+        _build_resource_budgets(
+            reports=reports,
+            candidates=candidates,
+            phase_constraints=phase_constraints,
+            reserves_by_rank=reserves_by_rank,
+        )
     )
-    if has_device_transition_options:
-        for report in reports:
-            transition_limit = report.budget_bytes - reserves_by_rank[report.rank]
-            if report.peak_allocation_limit_bytes is not None:
-                transition_limit = min(
-                    transition_limit, report.peak_allocation_limit_bytes
-                )
-            resource_budgets[f"gpu:rank{report.rank}:placement-transition"] = max(
-                0, transition_limit - report.device_transition_allocated_bytes
-            )
-    has_host_resources = any(
-        candidate.pinned_host_delta_bytes != 0
-        or candidate.host_unpin_scratch_bytes != 0
-        or candidate.host_pin_scratch_bytes != 0
-        or candidate.host_materialize_scratch_bytes != 0
-        for candidate in candidates
-    )
-    if has_host_resources:
-        reports_by_node: dict[int, list[RankResidencyReport]] = {}
-        for report in reports:
-            reports_by_node.setdefault(report.node_rank, []).append(report)
-        for node_rank, node_reports in reports_by_node.items():
-            prefix = f"node{node_rank}"
-            resource_budgets[f"hostpin:{prefix}"] = max(
-                0,
-                sum(report.host_pin_capacity_bytes for report in node_reports)
-                - sum(report.pinned_host_bytes for report in node_reports),
-            )
-            transition_headroom = sum(
-                report.host_transition_headroom_bytes for report in node_reports
-            )
-            resource_budgets[f"hostram:{prefix}:unpin"] = transition_headroom
-            resource_budgets[f"hostram:{prefix}:pin"] = transition_headroom
-            resource_budgets[f"hostram:{prefix}:materialize"] = transition_headroom
-
     candidate_by_key = {candidate.option_key(): candidate for candidate in candidates}
     report_candidates = [
         {candidate.option_key(): candidate for candidate in report.candidates}
         for report in reports
     ]
-    current_report_candidates = [
-        {
-            candidate.component_name: candidate
-            for candidate in report.candidates
-            if candidate.current_placement
-        }
-        for report in reports
-    ]
-    full_device_weight_bytes_by_component = [
-        {
-            component_name: max(
-                candidate.target_device_weight_bytes
-                for candidate in report.candidates
-                if candidate.component_name == component_name
-            )
-            for component_name in {
-                candidate.component_name for candidate in report.candidates
-            }
-        }
-        for report in reports
-    ]
-    # Request timing is produced by the output rank. Other SPMD ranks still
-    # contribute their VRAM and HostPin constraints, but their empty metrics
-    # must not discard the replica's measured latency utility and fall back to
-    # the much more aggressive transfer-byte ordering.
-    timed_reports = [
-        report
-        for report in reports
-        if report.estimated_request_duration_ns > 0
-        and report.candidate_latency_savings_ns
-    ]
-    use_latency_utility = bool(timed_reports)
     option_build_started = time.perf_counter()
-    options = []
-    for candidate in candidates:
-        resource_deltas: dict[str, int] = {}
-        for (
-            report,
-            rank_candidates,
-            current_rank_candidates,
-            rank_full_device_weight_bytes,
-        ) in zip(
-            reports,
-            report_candidates,
-            current_report_candidates,
-            full_device_weight_bytes_by_component,
-        ):
-            rank_candidate = rank_candidates[candidate.option_key()]
-            current_rank_candidate = current_rank_candidates.get(
-                candidate.component_name
-            )
-            for (
-                resource_name,
-                _,
-                present_components,
-                measured_components,
-                used_components,
-                prefetched_components,
-                full_weight_transition_components,
-            ) in phase_constraints[report.rank]:
-                resource_deltas[resource_name] = candidate_phase_device_delta_bytes(
-                    rank_candidate,
-                    present_components=present_components,
-                    measured_components=measured_components,
-                    used_components=used_components,
-                    prefetched_components=prefetched_components,
-                    full_weight_transition_components=full_weight_transition_components,
-                    current_mode=(
-                        current_rank_candidate.target_mode()
-                        if current_rank_candidate is not None
-                        else None
-                    ),
-                    full_device_weight_bytes=rank_full_device_weight_bytes[
-                        candidate.component_name
-                    ],
-                )
-            if has_device_transition_options:
-                resource_deltas[f"gpu:rank{report.rank}:placement-transition"] = (
-                    rank_candidate.device_transition_delta_bytes
-                )
-            if has_host_resources:
-                prefix = f"node{report.node_rank}"
-                host_resource = f"hostpin:{prefix}"
-                resource_deltas[host_resource] = (
-                    resource_deltas.get(host_resource, 0)
-                    + rank_candidate.pinned_host_delta_bytes
-                )
-                unpin_resource = f"hostram:{prefix}:unpin"
-                resource_deltas[unpin_resource] = (
-                    resource_deltas.get(unpin_resource, 0)
-                    + rank_candidate.host_unpin_scratch_bytes
-                )
-                pin_resource = f"hostram:{prefix}:pin"
-                resource_deltas[pin_resource] = (
-                    resource_deltas.get(pin_resource, 0)
-                    + rank_candidate.host_pin_scratch_bytes
-                )
-                materialize_resource = f"hostram:{prefix}:materialize"
-                resource_deltas[materialize_resource] = (
-                    resource_deltas.get(materialize_resource, 0)
-                    + rank_candidate.host_materialize_scratch_bytes
-                )
-            if (
-                report.host_shares_device_pool
-                and rank_candidate.pinned_host_delta_bytes
-            ):
-                # Shared pool: pinned host bytes draw from the same memory as
-                # every device phase of this rank.
-                rank_prefix = f"gpu:rank{report.rank}:"
-                for resource_name in list(resource_deltas):
-                    if resource_name.startswith(rank_prefix):
-                        resource_deltas[resource_name] += (
-                            rank_candidate.pinned_host_delta_bytes
-                        )
-        estimated_latency_savings = (
-            min(
-                report.candidate_latency_savings_ns.get(candidate.option_key(), 0)
-                for report in timed_reports
-            )
-            if use_latency_utility
-            else candidate.h2d_bytes_per_request
-        )
-        options.append(
-            PlacementOption(
-                group_key=candidate.component_name,
-                option_key=candidate.option_key(),
-                resource_delta_bytes=resource_deltas,
-                estimated_latency_savings=estimated_latency_savings,
-                preference_cost=(
-                    (
-                        0
-                        if candidate.current_placement
-                        or candidate.target_residency_mode == candidate.residency_mode
-                        else 1
-                    ),
-                    _layerwise_policy_preference_cost(candidate),
-                    candidate.target_device_weight_bytes
-                    or max(0, candidate.target_resident_weight_bytes),
-                    -estimated_latency_savings,
-                    candidate.target_pinned_host_bytes
-                    or max(0, candidate.pinned_host_delta_bytes),
-                ),
-            )
-        )
+    options, use_latency_utility = _build_placement_options(
+        reports=reports,
+        candidates=candidates,
+        report_candidates=report_candidates,
+        phase_constraints=phase_constraints,
+        has_device_transition_options=has_device_transition_options,
+        has_host_resources=has_host_resources,
+    )
 
     candidates_by_component: dict[str, list[ResidencyTarget]] = {}
     for candidate in candidates:
@@ -900,7 +855,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
     if any(report.host_shares_device_pool for report in reports):
         logger.info(
             "Auto residency options (shared pool): budgets_mib=%s",
-            {name: round(value / 1024**2) for name, value in resource_budgets.items()},
+            _deltas_mib(resource_budgets),
         )
         for option in options:
             savings = option.estimated_latency_savings
@@ -912,11 +867,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                     if use_latency_utility
                     else f"{savings / 1024**3:.1f}GiB-h2d"
                 ),
-                {
-                    name: round(value / 1024**2)
-                    for name, value in option.resource_delta_bytes.items()
-                    if value
-                },
+                _deltas_mib(option.resource_delta_bytes, nonzero_only=True),
             )
     solve_started = time.perf_counter()
     try:
@@ -941,13 +892,11 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         ]
         logger.debug(
             "Auto residency infeasible budgets_mib=%s diagnostic_options=%s",
-            {name: round(value / 1024**2) for name, value in resource_budgets.items()},
+            _deltas_mib(resource_budgets),
             {
-                option.option_key: {
-                    name: round(value / 1024**2)
-                    for name, value in option.resource_delta_bytes.items()
-                    if value
-                }
+                option.option_key: _deltas_mib(
+                    option.resource_delta_bytes, nonzero_only=True
+                )
                 for option in diagnostic_options
             },
         )
@@ -962,11 +911,11 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         "Auto residency joint solve completed in %.3fs",
         time.perf_counter() - solve_started,
     )
-    changed_candidates = []
-    for selection in placement.selections:
-        candidate = candidate_by_key[selection.option_key]
-        if not candidate.current_placement:
-            changed_candidates.append(candidate)
+    changed_candidates = [
+        candidate
+        for selection in placement.selections
+        if not (candidate := candidate_by_key[selection.option_key]).current_placement
+    ]
     changes = rank_candidates_by_h2d_savings(changed_candidates)
     host_pin_targets = {}
     if has_host_resources:
