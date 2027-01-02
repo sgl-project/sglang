@@ -553,6 +553,37 @@ def validate_cuda_graph_config(server_args: Any):
             )
 
 
+def validate_full_prefill_attention_backend(server_args: Any) -> None:
+    """Reject full prefill CUDA graphs on Triton outside HIP/dLLM paths.
+
+    Runs after attention backends, unified-memory fallback, and dLLM setup
+    have resolved. Non-HIP Triton lacks an EXTEND branch in
+    ``_apply_cuda_graph_metadata`` and crashes during capture.
+    """
+    cfg = resolving_view(server_args)
+    if (
+        cfg.cuda_graph_config is None
+        or cfg.cuda_graph_config.prefill.backend != Backend.FULL
+    ):
+        return
+    if cfg.dllm_algorithm is not None:
+        return
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().is_hip:
+        return
+    prefill_attention_backend, _ = attention_backends_of(resolved_view(server_args))
+    if prefill_attention_backend != "triton":
+        return
+    raise ValueError(
+        "--cuda-graph-backend-prefill full is not supported with the "
+        "'triton' prefill attention backend on this platform. Use "
+        "--cuda-graph-backend-prefill breakable (or disabled), or select "
+        "a prefill attention backend that supports full prefill CUDA graphs "
+        "(for example, flashinfer, fa3, or fa4)."
+    )
+
+
 def _resolve_max_context_size(
     *, requested_size: Any, page_size: int, model_context_len: Optional[int]
 ) -> int:
