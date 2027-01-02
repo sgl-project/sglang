@@ -121,7 +121,7 @@ def get_model_config(
         "KimiVLForConditionalGeneration",
         "MistralLarge3ForCausalLM",
     ]:
-        E = (config.n_routed_experts // ep_size) + (
+        shared = (
             0
             if disable_shared_experts_fusion
             or architecture
@@ -135,9 +135,8 @@ def get_model_config(
             ]
             else 1
         )
-        topk = config.num_experts_per_tok + (
-            0 if disable_shared_experts_fusion or topk_ids_dir is None else 1
-        )
+        E = config.n_routed_experts // ep_size + shared
+        topk = config.num_experts_per_tok + (shared if topk_ids_dir is not None else 0)
         intermediate_size = config.moe_intermediate_size
     elif architecture == "Llama4ForConditionalGeneration":
         E = config.num_local_experts // ep_size + (

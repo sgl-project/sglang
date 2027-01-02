@@ -23,6 +23,7 @@ from common_utils import (
     get_model_config,
     sort_config,
 )
+from ep_replay import EPReplay, load_samples
 from ray.experimental.tqdm_ray import tqdm
 
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import clear_b_tma_desc_cache
@@ -36,7 +37,6 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config impor
     get_config_file_name,
 )
 from sglang.srt.layers.moe.topk import TopKConfig, select_experts
-from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils import (
     get_device,
@@ -126,21 +126,6 @@ class KernelWrapper:
         return time_cost
 
 
-def load_topk_ids(topk_ids_dir, i: int):
-    model_config = get_model_config(
-        get_model().model_path,
-        tp_size=get_parallel().tp_size,
-        ep_size=get_parallel().ep_size,
-    )
-    num_layers = model_config["num_layers"]
-    dense_layers = model_config["dense_layers"]
-    moe_layers = num_layers - dense_layers
-    return torch.load(
-        f"{topk_ids_dir}/topk_ids_layer{i % moe_layers + dense_layers}_idx{i // moe_layers}.pt",
-        weights_only=True,
-    )
-
-
 def benchmark_config(
     config: BenchmarkConfig,
     num_tokens: int,
@@ -161,6 +146,7 @@ def benchmark_config(
     tune_round: str = "both",
     down_use_tma_map: dict = None,
     is_gated: bool = True,
+    local_routes: bool = False,
 ) -> float:
     ncu_enable = os.getenv("NCU_ENABLE", "0") == "1"
     if ncu_enable:
@@ -269,19 +255,24 @@ def benchmark_config(
         w1 = w1.to(torch.float8_e4m3fnuz if _is_hip else torch.float8_e4m3fn)
         w2 = w2.to(torch.float8_e4m3fnuz if _is_hip else torch.float8_e4m3fn)
 
-    input_gating = torch.randn(num_tokens, num_experts, dtype=torch.float32)
+    # Some EP ranks own fewer experts than the global top-k width.
+    gate_width = max(topk, num_experts) if local_routes else num_experts
+    input_gating = torch.randn(num_tokens, gate_width, dtype=torch.float32)
     topk_config = TopKConfig(
         top_k=topk,
         renormalize=True,
     )
     topk_output_ = select_experts(hidden_states, input_gating, topk_config)
+    initial_ids = (
+        topk_ids_list[0][:num_tokens] if local_routes else topk_output_.topk_ids
+    )
     sorted_token_ids_, expert_ids_, num_tokens_post_padded_ = moe_align_block_size(
-        topk_output_.topk_ids, config["BLOCK_SIZE_M"], num_experts
+        initial_ids, config["BLOCK_SIZE_M"], num_experts
     )
     inner_iter = 10 if not ncu_enable else 1
     moe_inputs = [
         MoeInputs(
-            topk_output_.topk_ids.clone(),
+            initial_ids.clone(),
             sorted_token_ids_.clone(),
             expert_ids_.clone(),
             num_tokens_post_padded_.clone(),
@@ -315,8 +306,8 @@ def benchmark_config(
     def prepare(i: int, inner_iter):  # update inputs according to topk_ids
         for k in range(inner_iter):
             topk_ids = topk_ids_list[i * inner_iter + k]
-            # With EP, saved topk_ids are global expert indices; remap to local.
-            if ep_size > 1:
+            # Retain the original folded workload when no rank was requested.
+            if ep_size > 1 and not local_routes:
                 topk_ids = (topk_ids // ep_size).to(
                     device=moe_inputs[k].topk_ids.device,
                     dtype=moe_inputs[k].topk_ids.dtype,
@@ -377,7 +368,7 @@ def benchmark_config(
             block_shape=block_shape,
             b_use_tma=False,
             c_sorted=c_sorted,
-            filter_expert=False,
+            filter_expert=local_routes,
             use_cuda_graph=use_cuda_graph,
             inner_iter=inner_iter,
         )
@@ -405,7 +396,7 @@ def benchmark_config(
                 block_shape=block_shape,
                 b_use_tma=True,
                 c_sorted=c_sorted,
-                filter_expert=False,
+                filter_expert=local_routes,
                 use_cuda_graph=use_cuda_graph,
                 inner_iter=inner_iter,
             )
@@ -435,7 +426,7 @@ def benchmark_config(
             block_shape=block_shape,
             a_use_tma=False,
             b_use_tma=False,
-            filter_expert=False,
+            filter_expert=local_routes,
             use_cuda_graph=use_cuda_graph,
             inner_iter=inner_iter,
         )
@@ -462,7 +453,7 @@ def benchmark_config(
             block_shape=block_shape,
             a_use_tma=True,
             b_use_tma=True,
-            filter_expert=False,
+            filter_expert=local_routes,
             use_cuda_graph=use_cuda_graph,
             inner_iter=inner_iter,
         )
@@ -552,7 +543,10 @@ class BestConfigTrace:
 
 
 class BenchmarkWorker:
-    def __init__(self, seed: int, server_args: ServerArgs) -> None:
+    def __init__(
+        self, seed: int, server_args: ServerArgs, replay: EPReplay | None = None
+    ) -> None:
+        self.replay = replay
         torch.set_default_device(get_device())
         device_module.manual_seed_all(0)
         self.seed = seed
@@ -581,7 +575,9 @@ class BenchmarkWorker:
         is_gated: bool = True,
     ) -> Tuple[Dict[str, int], float]:
         device_module.manual_seed_all(0)
-        topk_ids_list = [load_topk_ids(topk_ids_dir, i) for i in range(100)]
+        topk_ids_list = load_samples(
+            topk_ids_dir, num_tokens, topk, get_device(), self.replay
+        )
         with (
             device_module.device(self.device_id)
             if _is_xpu or _is_hip
@@ -605,6 +601,7 @@ class BenchmarkWorker:
                     topk_ids_list,
                     block_shape,
                     ep_size=ep_size,
+                    local_routes=self.replay is not None,
                     is_gated=is_gated,
                     enable_up_tma=True,
                     tune_round="down",
@@ -625,6 +622,7 @@ class BenchmarkWorker:
                     topk_ids_list,
                     block_shape,
                     ep_size=ep_size,
+                    local_routes=self.replay is not None,
                     is_gated=is_gated,
                     enable_up_tma=True,
                     tune_round="up",
@@ -647,6 +645,7 @@ class BenchmarkWorker:
                     topk_ids_list,
                     block_shape,
                     ep_size=ep_size,
+                    local_routes=self.replay is not None,
                     is_gated=is_gated,
                     enable_up_tma=False,
                     tune_round="both",
@@ -672,7 +671,9 @@ class BenchmarkWorker:
         enable_up_tma: bool = False,
         is_gated: bool = True,
     ) -> Dict[str, int]:
-        topk_ids_list = [load_topk_ids(topk_ids_dir, i) for i in range(100)]
+        topk_ids_list = load_samples(
+            topk_ids_dir, num_tokens, topk, get_device(), self.replay
+        )
 
         if not enable_up_tma:
             # Default path: single round, up c_sorted=False, no up TMA.
@@ -702,6 +703,7 @@ class BenchmarkWorker:
                             topk_ids_list,
                             block_shape,
                             ep_size=ep_size,
+                            local_routes=self.replay is not None,
                             is_gated=is_gated,
                             num_iters=100,
                             enable_up_tma=False,
@@ -746,6 +748,7 @@ class BenchmarkWorker:
                             topk_ids_list,
                             block_shape,
                             ep_size=ep_size,
+                            local_routes=self.replay is not None,
                             is_gated=is_gated,
                             num_iters=100,
                             enable_up_tma=True,
@@ -790,6 +793,7 @@ class BenchmarkWorker:
                             topk_ids_list,
                             block_shape,
                             ep_size=ep_size,
+                            local_routes=self.replay is not None,
                             is_gated=is_gated,
                             num_iters=100,
                             enable_up_tma=True,
@@ -845,7 +849,9 @@ class BenchmarkWorker:
         for i, file in enumerate(cmp_config_files):
             print(f"config {i}: {file}")
 
-        topk_ids_list = [load_topk_ids(topk_ids_dir, i) for i in range(100)]
+        topk_ids_list = load_samples(
+            topk_ids_dir, max(num_tokens), topk, get_device(), self.replay
+        )
         device_module.manual_seed_all(0)
         with (
             device_module.device(self.device_id)
@@ -875,6 +881,7 @@ class BenchmarkWorker:
                         topk_ids_list,
                         block_shape,
                         ep_size=ep_size,
+                        local_routes=self.replay is not None,
                         is_gated=is_gated,
                     )
                     kernel_times.append(kernel_time)
@@ -949,6 +956,17 @@ def main(args: argparse.Namespace):
     use_int4_w4a16 = args.dtype == "int4_w4a16"
 
     topk_ids_dir = args.topk_ids_dir
+    replay = None
+    if args.ep_rank is not None:
+        routed = get_model_config(
+            args.model, args.tp_size, args.ep_size, disable_shared_experts_fusion=True
+        )
+        local_routed = routed["num_experts"]
+        if E - local_routed != topk - routed["topk"]:
+            raise ValueError(
+                "Shared-expert count and saved top-k configuration disagree"
+            )
+        replay = EPReplay(args.ep_rank, args.ep_size, local_routed, E - local_routed)
     if args.batch_size is None:
         batch_sizes = get_default_batch_sizes()
         batch_sizes.reverse()
@@ -956,7 +974,7 @@ def main(args: argparse.Namespace):
         batch_sizes = [args.batch_size]
 
     if args.cmp_configs is not None:
-        worker = BenchmarkWorker(args.seed, server_args)
+        worker = BenchmarkWorker(args.seed, server_args, replay)
         worker.cmp_configs(
             batch_sizes,
             E,
@@ -977,7 +995,7 @@ def main(args: argparse.Namespace):
         return
 
     if len(batch_sizes) == 1:
-        worker = BenchmarkWorker(args.seed, server_args)
+        worker = BenchmarkWorker(args.seed, server_args, replay)
         if args.tune:
             search_space = get_configs_compute_bound()
             worker.tune(
@@ -1034,7 +1052,7 @@ def main(args: argparse.Namespace):
     ray.init()
     num_gpus = int(ray.available_resources()["GPU"])
     workers = [
-        ray.remote(num_gpus=1)(BenchmarkWorker).remote(args.seed, server_args)
+        ray.remote(num_gpus=1)(BenchmarkWorker).remote(args.seed, server_args, replay)
         for _ in range(num_gpus)
     ]
 
@@ -1162,6 +1180,13 @@ if __name__ == "__main__":
     parser.add_argument("--disable-shared-experts-fusion", action="store_true")
     parser.add_argument("--configs", type=int, nargs="+", required=False)
     parser.add_argument("--topk-ids-dir", type=str, required=True)
+    parser.add_argument(
+        "--ep-rank",
+        type=int,
+        default=None,
+        help="Replay one EP rank with contiguous expert placement and -1 for nonlocal slots. "
+        "Omit for the original folded workload.",
+    )
     parser.add_argument("--cmp-configs", type=str, nargs="+", required=False)
     parser.add_argument(
         "--enable-tune-up-tma",
