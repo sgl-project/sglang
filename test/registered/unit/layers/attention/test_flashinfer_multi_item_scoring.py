@@ -72,7 +72,7 @@ class TestFlashInferMultiItemScoringPositions(CustomTestCase):
         )
 
     def test_empty_query_preserves_logical_positions_and_safe_rotary_indices(self):
-        """Only MRoPE cache indices are clamped; logical delimiters stay masked."""
+        """Clamp rotary indices at 0 for empty queries while delimiters stay masked."""
         for has_mrope in (False, True):
             with self.subTest(has_mrope=has_mrope):
                 batch = _make_forward_batch(
@@ -88,7 +88,10 @@ class TestFlashInferMultiItemScoringPositions(CustomTestCase):
 
                 params = _make_backend()._process_multi_item_scoring(batch)
 
-                self.assertEqual(batch.positions.tolist(), [-1, 0, 1, -1, 0, -1])
+                # Scalar positions are clamped at 0 as well so BOS-less non-MRoPE
+                # models do not index FlashInfer rope.cuh with -1; delimiter masking
+                # relies on token_pos_in_items_ptr below.
+                self.assertEqual(batch.positions.tolist(), [0, 0, 1, 0, 0, 0])
                 if has_mrope:
                     self.assertEqual(
                         batch.mrope_positions.tolist(), [[0, 0, 1, 0, 0, 0]] * 3
