@@ -1423,6 +1423,8 @@ class TestRuntimeResidencyWorker:
             ),
         ]
         w._auto_residency = SimpleNamespace(
+            last_round_records=[],
+            discard_pending_cache_hit=lambda: None,
             apply_round=lambda _records, *, validate_only: OutputBatch(
                 output={"status": PLACEMENT_STATUS_ADJUSTED}
             ),
