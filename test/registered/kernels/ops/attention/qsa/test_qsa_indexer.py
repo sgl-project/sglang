@@ -244,6 +244,97 @@ def _selected_score_multisets(logits, block_indices):
     return out
 
 
+def test_grouped_cuda_verify_dispatch():
+    from sglang.srt.layers.attention.qsa.mqa import _use_grouped_cuda_verify
+
+    fp8 = torch.float8_e4m3fn
+    assert _use_grouped_cuda_verify((9, 0), fp8, 128)
+    assert not _use_grouped_cuda_verify((9, 0), torch.bfloat16, 128)
+    assert not _use_grouped_cuda_verify((9, 0), fp8, 4)
+    assert not _use_grouped_cuda_verify((10, 0), fp8, 128)
+    for dtype in (fp8, torch.bfloat16):
+        assert _use_grouped_cuda_verify((10, 7), dtype, 64)
+        assert _use_grouped_cuda_verify((10, 7), dtype, 380)
+        assert not _use_grouped_cuda_verify((10, 7), dtype, 384)
+
+
+@pytest.mark.parametrize("min_scored_len", [0, 512])
+def test_sm90_fp8_shared_verify(monkeypatch, min_scored_len):
+    """Check the real grouped dispatch with padded heads and ragged verify rows."""
+    from sglang.srt.layers.attention.qsa import mqa
+
+    if (
+        not torch.cuda.is_available()
+        or not mqa.HAS_TILELANG
+        or torch.cuda.get_device_capability() != (9, 0)
+    ):
+        pytest.skip("Requires Hopper and TileLang")
+
+    grouped = mqa._tilelang_qsa_mqa_decode_grouped_kernel
+    calls = []
+
+    def track(**kwargs):
+        calls.append(kwargs)
+        return grouped(**kwargs)
+
+    monkeypatch.setattr(mqa, "_tilelang_qsa_mqa_decode_grouped_kernel", track)
+    torch.manual_seed(42)
+    rows, pages, page_size = 128, 65, 16
+    dtype = torch.float8_e4m3fn
+    q = torch.randn(rows, 8, HEAD_DIM, device="cuda")
+    q[:, NUM_Q_HEADS:] = 0
+    q = q.to(dtype)
+    cache = torch.randn(512, page_size, 1, HEAD_DIM, device="cuda").to(dtype)
+    table = (
+        torch.stack(
+            [torch.randperm(512, device="cuda")[:pages] for _ in range(rows // 4)]
+        )
+        .repeat_interleave(4, dim=0)
+        .int()
+    )
+    lengths = torch.tensor(
+        [511, 512, 512, 513, 1023, 1024, 1024, 1025, 0, 0, 0, 0, 832, 832, 832, 833],
+        device="cuda",
+        dtype=torch.int32,
+    ).repeat(rows // 16)
+    width = page_size * pages
+
+    def score(group_size):
+        return mqa.qsa_mqa_decode(
+            q,
+            cache,
+            table,
+            lengths,
+            width,
+            rows_per_request=group_size,
+            num_query_heads=NUM_Q_HEADS,
+            min_scored_len=min_scored_len,
+        )
+
+    ref = score(1)
+    assert not calls
+    out = score(4)
+    assert len(calls) == 1
+    # Short rows bypass scoring when top-k already covers the entire row.
+    valid = (torch.arange(width, device="cuda") < lengths[:, None]) & (
+        lengths[:, None] > min_scored_len
+    )
+    torch.testing.assert_close(out[valid], ref[valid], rtol=2e-3, atol=2e-3)
+    # Equal scores at the selection boundary can yield different block IDs.
+    from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
+
+    starts = torch.zeros_like(lengths)
+    scored = lengths > 512
+    selections = [
+        _selected_score_multisets(
+            ref[scored], qsa_fast_topk(x, starts, lengths, topk=512)[scored]
+        )
+        for x in (ref, out)
+    ]
+    for a, b in zip(*selections):
+        torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_tilelang_mqa_matches_torch_reference(dtype):
     """TileLang scoring vs the fp32 torch reference on the same operands. The
