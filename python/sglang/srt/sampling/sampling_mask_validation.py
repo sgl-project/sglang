@@ -76,14 +76,12 @@ def _validate_support_bound(
 ) -> Optional[str]:
     top_k = sampling_params.top_k
     finite_top_k = top_k != TOP_K_ALL and 1 <= top_k <= max_tokens
-    top_p_only = (
-        top_k == TOP_K_ALL and sampling_params.top_p < 1 and sampling_params.min_p == 0
-    )
-    if finite_top_k or top_p_only:
+    filtered = sampling_params.top_p < 1 or sampling_params.min_p > 0
+    if finite_top_k or (top_k == TOP_K_ALL and filtered):
         return None
     return (
         f"return_sampling_mask requires 1 <= top_k <= {max_tokens} "
-        "(--sampling-mask-max-tokens) or top-p-only sampling (top_p < 1, min_p = 0, "
-        f"top_k unset or -1); got top_k={-1 if top_k == TOP_K_ALL else top_k}, "
+        "(--sampling-mask-max-tokens) or top_k=-1 with top_p < 1 or min_p > 0; "
+        f"got top_k={-1 if top_k == TOP_K_ALL else top_k}, "
         f"top_p={sampling_params.top_p}, min_p={sampling_params.min_p}."
     )
