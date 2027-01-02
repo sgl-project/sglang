@@ -14,6 +14,7 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
+    FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
@@ -24,6 +25,7 @@ from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_IMAGE_SM90_TAIL_ATTN,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
@@ -34,6 +36,9 @@ from sglang.kernels.ops.diffusion import (
 from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
     can_use_linear_gelu_static,
 )
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    MiniMaxH3DiTArchConfig,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -42,6 +47,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
 )
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
 )
@@ -78,6 +84,7 @@ _ADAPTER_SAFE_FUSIONS = {
     SANA_VIDEO2_SOFTMAX_ATTENTION: "runs on the projections' outputs",
     VIDU_S3_FUSED_OPS: "norm, modulation, SwiGLU+quantize, and QK-RoPE on projections' outputs; no linear weights",
     VIDU_S3_REFINER_SAGE_ATTENTION: "runs on the projections' outputs",
+    QWEN_IMAGE_SM90_TAIL_ATTN: "runs on the projections' outputs (QKV epilogue + FA3 varlen); no linear weights",
 }
 
 
@@ -101,10 +108,27 @@ def _qwen_image_added_qkv():
     )
 
 
+def _minimax_h3_swiglu_mlp():
+    arch = MiniMaxH3DiTArchConfig(
+        hidden_size=DIM,
+        ffn_hidden_size=2 * DIM,
+        num_attention_heads=2,
+        attention_head_dim=DIM // 2,
+    )
+    site = MiniMaxH3MLP(arch, quant_config=None, prefix="")
+    return site, ("fc1",), lambda site, x: site(x.reshape(-1, DIM)).view_as(x)
+
+
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
 _LORA_SITES = [
     pytest.param(
         FUSED_LINEAR_GELU, _wan_gelu_mlp, id="linear_gelu", marks=requires_cuda
+    ),
+    pytest.param(
+        FUSED_LINEAR_SWIGLU,
+        _minimax_h3_swiglu_mlp,
+        id="linear_swiglu",
+        marks=requires_cuda,
     ),
     pytest.param(QWEN_IMAGE_ADDED_QKV, _qwen_image_added_qkv, id="qwen_added_qkv"),
 ]

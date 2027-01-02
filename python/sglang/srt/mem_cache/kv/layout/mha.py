@@ -1,6 +1,7 @@
 """The MHA layout: per-layer K and V rows in one token-major entry, and the
 typed view that reads and stores them over a band of a `KVArena`."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
@@ -759,6 +760,17 @@ class DraftMHAView(MHAView):
     the target's physical token ids in the host sub-pool's space; the host's
     unit moves carry the draft bytes, so the draft has no transfer or copy of
     its own. Its methods take the draft's model layer ids."""
+
+    @property
+    def backing_owner(self):
+        return self._arena
+
+    @property
+    def post_capture_active(self) -> bool:
+        return self._arena.backed_after_capture
+
+    def backed_prefix_view(self, num_tokens: int):
+        return nullcontext()
 
     def __init__(
         self,

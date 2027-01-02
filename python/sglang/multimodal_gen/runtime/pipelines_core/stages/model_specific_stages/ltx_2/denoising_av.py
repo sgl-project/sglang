@@ -1,15 +1,23 @@
+import weakref
+
 import torch
+from torch.distributed.tensor import DTensor
 
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import is_ltx23_native_variant
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_world_size,
+    get_sp_world_size,
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_sequence_parallel_group,
+    use_sequence_parallel_group,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     clone_scheduler_runtime,
@@ -136,30 +144,63 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             sampler_name=sampler_name,
         )
         self.distilled_sigmas = torch.tensor(distilled_sigmas)
+        self._fsdp_shard_width_cache: (
+            tuple[weakref.ref[torch.nn.Module], int | None] | None
+        ) = None
+
+    def _refinement_component_name(self) -> str:
+        pipeline = self.pipeline() if self.pipeline else None
+        if pipeline is not None and "transformer_2" not in pipeline.modules:
+            return "transformer"
+        return "transformer_2"
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
     ) -> list[ComponentUse]:
         stage_name = self._component_stage_name(stage_name)
-        component_name = "transformer_2"
-        pipeline = self.pipeline() if self.pipeline else None
-        if pipeline is not None and "transformer_2" not in pipeline.modules:
-            component_name = "transformer"
         return [
             ComponentUse(
                 stage_name=stage_name,
-                component_name=component_name,
+                component_name=self._refinement_component_name(),
                 phase="stage2",
                 memory_intensive=True,
             )
         ]
 
+    def _fsdp_shard_width(self, transformer: torch.nn.Module) -> int | None:
+        cached = self._fsdp_shard_width_cache
+        if cached is not None and cached[0]() is transformer:
+            return cached[1]
+        shard_width: int | None = None
+        for param in transformer.parameters():
+            if isinstance(param, DTensor):
+                shard_width = param.device_mesh.size(-1)
+                break
+        self._fsdp_shard_width_cache = (weakref.ref(transformer), shard_width)
+        return shard_width
+
+    def _fsdp_shards_across_cfg_ranks(self) -> bool:
+        if self.transformer is not None and is_fsdp_managed_module(self.transformer):
+            sp_size = get_sp_world_size() if model_parallel_is_initialized() else 1
+            shard_width = self._fsdp_shard_width(self.transformer)
+            return True if shard_width is None else sp_size % shard_width != 0
+        return (
+            self.server_args.should_use_fsdp_for_component(
+                self._refinement_component_name()
+            )
+            and self.server_args.sp_degree % self.server_args.hsdp_shard_dim != 0
+        )
+
     @property
     def parallelism_type(self) -> StageParallelismType:
         # stage 2 is distilled and runs without CFG, so under CFG parallel the
         # main rank runs it and sends the result only when the decoder uses
-        # every rank
+        # every rank. When FSDP shards the DiT across CFG ranks, every rank in
+        # the shard group must enter the stage in lockstep to avoid deadlocking
+        # FSDP's all-gather.
         if self.server_args.enable_cfg_parallel:
+            if self._fsdp_shards_across_cfg_ranks():
+                return StageParallelismType.REPLICATED
             if (
                 model_parallel_is_initialized()
                 and get_decode_parallel_world_size() > 1
@@ -170,14 +211,71 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             return StageParallelismType.MAIN_RANK_ONLY
         return StageParallelismType.REPLICATED
 
+    def _heads_support_cfg_sp(self, cfg_sp_group) -> bool:
+        if (
+            self.server_args.kv_gather_degree > 1
+            and self.server_args.ulysses_degree == 1
+        ):
+            return True
+        num_heads = self.server_args._dit_num_attention_heads()
+        if num_heads <= 0:
+            return True
+        local_heads = num_heads // self.server_args.tp_size
+        return local_heads % cfg_sp_group.ulysses_world_size == 0
+
+    def _will_shard_audio_for_folded_sp(
+        self, audio_latents: object, cfg_sp_group
+    ) -> bool:
+        pipeline_config = self.server_args.pipeline_config
+        if not is_ltx23_native_variant(pipeline_config.vae_config.arch_config):
+            return False
+        if self._should_use_ltx23_legacy_one_stage(self.server_args):
+            return False
+        with use_sequence_parallel_group(cfg_sp_group):
+            return pipeline_config.can_shard_audio_latents_for_sp(audio_latents)
+
+    def _ring_fold_avoids_padding_mask(self, reqs: list[Req], cfg_sp_group) -> bool:
+        # USPAttention's masked path rejects explicit padding masks under ring > 1;
+        # skip folding onto ring if either video frames or SP-sharded audio tokens
+        # would pad.
+        if cfg_sp_group.ring_world_size <= 1:
+            return True
+        if self._should_use_ltx23_legacy_one_stage(self.server_args):
+            return True
+        folded_sp = cfg_sp_group.world_size
+        pipeline_config = self.server_args.pipeline_config
+        for req in reqs:
+            audio_latents = req.audio_latents
+            if (
+                self._will_shard_audio_for_folded_sp(audio_latents, cfg_sp_group)
+                and int(audio_latents.shape[1]) % folded_sp != 0
+            ):
+                return False
+            latents = req.latents
+            if isinstance(latents, torch.Tensor) and latents.ndim == 3:
+                if req.height is None or req.width is None:
+                    return False
+                try:
+                    latent_frames, _ = (
+                        pipeline_config._infer_video_latent_frames_and_tokens_per_frame(
+                            req, int(latents.shape[1])
+                        )
+                    )
+                except ValueError:
+                    return False
+                if latent_frames % folded_sp != 0:
+                    return False
+        return True
+
     def parallelism_type_for(self, batch: Req | list[Req]) -> StageParallelismType:
-        # stage 1 leaves the same latents on every CFG rank, so pure-CFG ranks
-        # can shard stage 2 as one Ulysses group once it is long enough.
+        # stage 1 leaves the same latents on every CFG rank, so CFG ranks can
+        # fold with SP into one sequence-parallel group once it is long enough.
         # Blackwell only amortizes the additional dispatch under CUDA graphs.
         cfg_sp_group = get_cfg_sequence_parallel_group()
         if (
             self.server_args.enable_cfg_parallel
             and cfg_sp_group is not None
+            and self._heads_support_cfg_sp(cfg_sp_group)
             and (
                 current_platform.is_hopper()
                 or (
@@ -189,7 +287,10 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             reqs = batch if isinstance(batch, list) else [batch]
             # packed stage-2 video latents [B, S, C], the same shape on every rank
             tokens = min(req.latents.shape[1] for req in reqs)
-            if tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK:
+            if (
+                tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK
+                and self._ring_fold_avoids_padding_mask(reqs, cfg_sp_group)
+            ):
                 return StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
         return self.parallelism_type
 

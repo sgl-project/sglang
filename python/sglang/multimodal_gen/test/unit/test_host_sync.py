@@ -13,8 +13,8 @@ from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.layers import layernorm
 from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPABackend
@@ -241,6 +241,7 @@ def _run_request(device, wrap_device_tensor=lambda t: t, guard=nullcontext()):
     stage = DenoisingStage.__new__(DenoisingStage)
     stage.server_args = server_args
     stage.transformer = transformer
+    stage.transformer_2 = None
     stage.attn_backend = SDPABackend
     stage._extra_func_kwarg_names_cache = {}
     stage._manage_dit_use_site = Mock()

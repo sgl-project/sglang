@@ -15,7 +15,7 @@
 export const config = {
   modelName: "Qwen3.8-27B",
 
-  supportedHardware: ["h200", "rtxpro6000", "rtx5090", "dgx-spark", "gb300", "xeon", "arc_b"],
+  supportedHardware: ["h200", "rtxpro6000", "rtx5090", "dgx-spark", "gb300", "xeon", "arc_b", "mi355x"],
 
   // RTX PRO 6000 and RTX 5090 (SM120 / Blackwell Desktop) are workstation and
   // consumer cards, not datacenter GPUs, so they are not in the shared catalog.
@@ -63,6 +63,10 @@ export const config = {
       // to bf16 here rather than fp8_e4m3; the cells pin fp8_e4m3 explicitly,
       // which makes the launch command and the KV pool identical either way.
       { id: "nvfp4-nvidia",    label: "NVFP4-NVIDIA"    },
+      // AMD's Quark export for CDNA4 (MI355X): MXFP4 W4A4 language model,
+      // vision encoder kept in bf16. OCP MXFP4, not NVFP4 -- only the
+      // mi355x cell serves it.
+      { id: "mxfp4",           label: "MXFP4"           },
     ] },
     { id: "nodes", title: "Nodes", options: [
       { id: "single", label: "Single Node" },
@@ -140,12 +144,16 @@ export const config = {
           // EAGLE. No --min-free-slots-delay: at --max-running-requests 1 it
           // is a strict no-op, and its real semantic (disable the delayer)
           // would silently bite anyone raising concurrency to 8+.
-          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
+          // Off on MI355X: the row pins a FlashInfer draft attention backend,
+          // which ROCm does not ship.
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" || sel.hw === "mi355x" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon"
             ? "Xeon only supports no speculative decoding"
             : sel.hw === "arc_b"
             ? "Speculative decoding is not enabled for this BMG recipe"
+            : sel.hw === "mi355x"
+            ? "DSpark's FlashInfer draft attention backend is not available on ROCm"
             : "On the 32GB RTX 5090 the DSpark draft model only fits on top of the NVFP4 weights",
           stripPrefixes: (sel) =>
             sel.hw === "rtx5090"
@@ -350,6 +358,7 @@ export const config = {
     "default|nvfp4-bf16-head": "RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead",
     "default|nvfp4-fp4-head":  "RadixArk/Qwen3.8-27B-NVFP4",
     "default|nvfp4-nvidia":    "nvidia/Qwen3.8-27B-NVFP4",
+    "default|mxfp4":           "amd/Qwen3.8-27B-Quark-AWQ-MXFP4",
   },
 
   placeholders: {
@@ -400,6 +409,9 @@ export const config = {
     rtx5090: "lmsysorg/sglang:latest",
     "dgx-spark": "lmsysorg/sglang:latest",
     gb300:   "lmsysorg/sglang:latest",
+    // ROCm (gfx950) build; the generic image is CUDA-only. The MI355X cell
+    // was validated on this tag.
+    mi355x:  "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261210",
   },
 
   github: {
@@ -442,6 +454,8 @@ export const config = {
           flags: ["--speculative-algorithm EAGLE", "--speculative-num-steps 3",
                   "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4"] },
         { id: "dspark",  label: "DSpark",
+          disable: { hw: ["mi355x"] },
+          disableReason: "DSpark's FlashInfer draft attention backend is not available on ROCm",
           // Same three flags as the Deploy panel's DSPARK option, so the two
           // paths compose identical commands.
           flags: ["--speculative-algorithm DSPARK",
@@ -464,7 +478,7 @@ export const config = {
         // FlashInfer build whose prefill `plan` predates `uniform_q_len`
         // (<= 0.6.15.post1).
         id: "attnBackend", title: "Attention Backend",
-        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b" && b.hw !== "mi355x",
         stripPrefixes: ["--attention-backend"],
         options: [
           { id: "flashinfer", label: "FlashInfer (default)",
@@ -1109,6 +1123,37 @@ export const config = {
         "--linear-attn-prefill-backend intel_xpu",
         "--tp 2",
         "--mem-fraction-static 0.8",
+        "--reasoning-parser qwen3",
+        "--tool-call-parser qwen3_coder",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      // MI355X 288GB, AMD Quark MXFP4 (W4A4 language model, bf16 vision
+      // encoder). SGLANG_USE_AITER selects the AITER MXFP4 GEMM, attention,
+      // norm and rope kernels; the ROCm image sets it, a bare-pip host does
+      // not. The breakable prefill CUDA graph is set explicitly because HIP
+      // leaves it off (cuda_graph_config.default_prefill_backend): +7.5% image
+      // request throughput, text unchanged, identical greedy answers. The
+      // defaults score 0.972 on the full GSM8K; EAGLE and the lazy-radix +
+      // bfloat16-state overlay boot and serve. DFLASH2 is not exercised here.
+      match: { hw: "mi355x", variant: "default", quant: "mxfp4", nodes: "single" },
+      verified: true,
+      verificationStatus: (sel) =>
+        sel.spec === "dflash" ? "in-progress" : "verified",
+      env: [
+        "SGLANG_USE_AITER=1",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--quantization quark",
+        "--kv-cache-dtype fp8_e4m3",
+        "--mem-fraction-static 0.9",
+        "--attention-backend aiter",
+        "--chunked-prefill-size 16384",
+        "--cuda-graph-backend-prefill breakable",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
         "--host {{HOST_IP}}",

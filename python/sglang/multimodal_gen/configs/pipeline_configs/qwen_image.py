@@ -7,6 +7,7 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models import DiTConfig, EncoderConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.qwenimage import (
     QwenImageDitConfig,
@@ -19,6 +20,7 @@ from sglang.multimodal_gen.configs.models.vaes.base import (
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import QwenImageVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     ImagePipelineConfig,
+    hidden_states_only,
     maybe_unpad_latents,
     pack_latents_2x2,
     pad_text_embeddings_with_mask,
@@ -29,7 +31,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
     PromptToSampleBatchExpander,
 )
@@ -83,6 +84,7 @@ def qwen_image_postprocess_text(
     return conditioning.prompt_embeds
 
 
+@hidden_states_only
 def qwen_image_edit_postprocess_text(outputs, _text_inputs):
     return qwen_image_postprocess_text(outputs, _text_inputs, drop_idx=64)
 

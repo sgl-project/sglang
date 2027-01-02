@@ -1,6 +1,5 @@
-"""TLX split-K main loop of the fused Muse Spark projections (gfx950), the TLX side of the
-``SGLANG_USE_TLX_SPLITK_LOOP`` A/B (``splitk_tile.triton_splitk_partial`` is the Triton side; both give the same
-bits).
+"""TLX split-K main loop of the fused Muse Spark projections (gfx950).
+Produces the same bits as ``splitk_tile.triton_splitk_partial``.
 
 One program's split-K partial of a ``BM x BN`` tile of ``X [M, K] @ W[N, K].T``: the A rows and the K-contiguous
 ``nn.Linear`` weight stream through ``NB`` padded, swizzled LDS buffers with direct-to-LDS buffer loads

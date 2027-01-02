@@ -7,6 +7,7 @@ diffusion test run. Shared media lives in sglang.media_input and
 sglang.kernels.ops.mm; the srt modules below hold what has not moved yet.
 """
 
+import functools
 import sys
 
 import pytest
@@ -36,7 +37,8 @@ def _is_media(module: str) -> bool:
     return any(under(module, package) for package in SHARED_PACKAGES + UNMOVED_MEDIA)
 
 
-def _reached_media_modules() -> set:
+@functools.lru_cache(maxsize=1)
+def _reached_media_modules() -> frozenset:
     """Media modules multimodal_gen imports, closed over their own media imports
     and the packages whose __init__ those imports run; get_kernel("mm.*") reaches
     the mm kernel package."""
@@ -55,7 +57,7 @@ def _reached_media_modules() -> set:
         deps = {d for d in imported_modules(module) if _is_media(d)}
         frontier |= {m for m in parents | deps if _is_media(m) and m in paths}
         frontier -= reached
-    return reached
+    return frozenset(reached)
 
 
 def test_multimodal_gen_reaches_media_only_through_shared_media():
