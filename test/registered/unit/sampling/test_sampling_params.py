@@ -223,6 +223,20 @@ class TestSamplingParamsVerify(CustomTestCase):
             ):
                 self._make(custom_params={"doc": value}).verify(self.VOCAB_SIZE)
 
+    def test_custom_params_non_finite_float_rejected(self):
+        """NaN/inf pass msgspec.convert but are not valid JSON values."""
+        for value in (
+            {"a": float("nan")},
+            {"a": float("inf")},
+            {"a": [1, float("nan")]},
+            {"a": {"b": float("inf")}},
+        ):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "custom_params"),
+            ):
+                self._make(custom_params=value).verify(self.VOCAB_SIZE)
+
     def test_reserved_uncommitted_output_ids_param_raises(self):
         """__uncommitted_output_ids__ is set by the engine on speculative verify
         and overlap decode rows; a client value must be rejected at admission."""
