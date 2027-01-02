@@ -515,7 +515,7 @@ async def benchmark(
         "tag": args.tag,
         "backend": args.backend,
         "dataset_name": args.dataset_name,
-        "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
+        "request_rate": _reported_request_rate(args),
         "max_concurrency": args.max_concurrency,
         **dataset_specific_args(args),
         # Information
@@ -629,6 +629,12 @@ def _latency_rows(
     ]
 
 
+def _reported_request_rate(args: TrafficArgs) -> Union[float, str]:
+    if args.dataset_name == "mooncake" or args.use_trace_timestamps:
+        return "trace"
+    return args.request_rate
+
+
 def print_traffic_result(
     args: TrafficArgs,
     metrics: BenchmarkMetrics,
@@ -643,7 +649,7 @@ def print_traffic_result(
         ("Backend:", args.backend, ""),
         (
             "Traffic request rate:",
-            "trace" if args.use_trace_timestamps else args.request_rate,
+            _reported_request_rate(args),
             "",
         ),
         (
