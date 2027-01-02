@@ -312,10 +312,19 @@ def _halo_memory_format(reference: torch.Tensor) -> torch.memory_format:
     return torch.contiguous_format
 
 
+def _halo_p2p_memory_format(reference: torch.Tensor) -> torch.memory_format:
+    # CPU tensors are communicated through the Gloo backend (the only CPU
+    # backend used here), whose P2P ops reject channels-last buffers with
+    # "input tensor has to be contiguous". Other devices keep their layout.
+    if reference.device.type == "cpu":
+        return torch.contiguous_format
+    return _halo_memory_format(reference)
+
+
 def _ensure_recv_buf(
     recv_buf: torch.Tensor | None, reference: torch.Tensor
 ) -> torch.Tensor:
-    memory_format = _halo_memory_format(reference)
+    memory_format = _halo_p2p_memory_format(reference)
     if (
         recv_buf is None
         or recv_buf.shape != reference.shape
@@ -361,13 +370,15 @@ def halo_exchange(
 
     if rank > 0:
         prev_rank = group_ranks[rank - 1]
-        top_row = top_row_ref.contiguous(memory_format=_halo_memory_format(top_row_ref))
+        top_row = top_row_ref.contiguous(
+            memory_format=_halo_p2p_memory_format(top_row_ref)
+        )
         p2p_ops.append(dist.P2POp(dist.irecv, recv_top_buf, prev_rank, group))
         p2p_ops.append(dist.P2POp(dist.isend, top_row, prev_rank, group))
     if rank < world_size - 1:
         next_rank = group_ranks[rank + 1]
         bottom_row = bottom_row_ref.contiguous(
-            memory_format=_halo_memory_format(bottom_row_ref)
+            memory_format=_halo_p2p_memory_format(bottom_row_ref)
         )
         p2p_ops.append(dist.P2POp(dist.isend, bottom_row, next_rank, group))
         p2p_ops.append(dist.P2POp(dist.irecv, recv_bottom_buf, next_rank, group))
@@ -398,8 +409,16 @@ def halo_exchange(
             )
         )
 
+    top_halo, bottom_halo = recv_top_buf, recv_bottom_buf
+    if x.device.type == "cpu":
+        # Restore x's layout on the small halo slices so the concat (and the
+        # following conv) keeps x's memory format. CPU only; other devices are
+        # unchanged.
+        x_format = _halo_memory_format(x)
+        top_halo = recv_top_buf.contiguous(memory_format=x_format)
+        bottom_halo = recv_bottom_buf.contiguous(memory_format=x_format)
     return (
-        torch.concat([recv_top_buf, x, recv_bottom_buf], dim=-2),
+        torch.concat([top_halo, x, bottom_halo], dim=-2),
         recv_top_buf,
         recv_bottom_buf,
     )
@@ -428,7 +447,7 @@ def fill_halo_rows_(
     bottom_rows = x[..., -2 * halo : -halo, :]
     recv_top_buf = _ensure_recv_buf(recv_top_buf, top_rows)
     recv_bottom_buf = _ensure_recv_buf(recv_bottom_buf, bottom_rows)
-    memory_format = _halo_memory_format(top_rows)
+    memory_format = _halo_p2p_memory_format(top_rows)
     p2p_ops = []
     if rank > 0:
         prev_rank = group_ranks[rank - 1]
