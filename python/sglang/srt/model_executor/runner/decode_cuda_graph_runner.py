@@ -2081,6 +2081,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (raw_bs == bs or (self._padded_glue and 0 < raw_bs < bs))
             and not self.enable_two_batch_overlap
             and self.model_runner.lora_manager is None
+            and (
+                not self._target_metadata_glue
+                or (
+                    forward_batch.forward_mode.is_target_verify()
+                    and (
+                        not self._npu_dspark_early_verify_metadata()
+                        or self._metadata_glue.is_captured(glue_key)
+                    )
+                )
+            )
         )
         if early_staged:
             # The side stream already replayed the glue graph for this step's inputs.
@@ -2168,9 +2178,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 
+    def _npu_dspark_early_verify_metadata(self) -> bool:
+        """Opt-in Ascend NPU static DSpark target verify metadata overlap."""
+        return (
+            envs.SGLANG_NPU_DSV41_EARLY_VERIFY_METADATA.get()
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not self.model_runner.is_draft_worker
+            and self.model_runner.spec_algorithm.is_dspark()
+            and not self.ragged_verify_mode
+            and torch.device(self.model_runner.device).type == "npu"
+            and get_parallel().pp_size == 1
+            and not self.enable_two_batch_overlap
+            and self.model_runner.lora_manager is None
+        )
+
     def _prepares_verify_metadata_ahead(self) -> bool:
-        """DFlash target verify metadata prepared ahead, from facts fixed before
+        """Target verify metadata prepared ahead, from facts fixed before
         the buffers are shared."""
+        if self._npu_dspark_early_verify_metadata():
+            return True
         return (
             self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not self.model_runner.is_draft_worker
@@ -2273,12 +2299,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _glues_target_verify_metadata(self) -> bool:
-        """Whether this DFlash target verify runner's metadata prep runs through the
-        glue graph: only when the backend declares the prep capturable."""
+        """Whether this DFlash (or opt-in NPU DSpark) target verify runner's metadata
+        prep runs through the glue graph: only when the backend declares the prep
+        capturable."""
         if (
             self.model_runner.is_draft_worker
             or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
-            or not self.model_runner.spec_algorithm.is_dflash()
+        ):
+            return False
+        spec = self.model_runner.spec_algorithm
+        if not spec.is_dflash() and not (
+            spec.is_dspark() and self._npu_dspark_early_verify_metadata()
         ):
             return False
         success, fail_reason = (

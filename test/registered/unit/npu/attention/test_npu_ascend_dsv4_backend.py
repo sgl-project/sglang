@@ -1167,5 +1167,88 @@ class TestMirrorlessReplayWidthHint(CustomTestCase):
         self.assertEqual(self._swa_refresh_copied_width(None), 8)
 
 
+class TestTargetVerifyMetadataGlue(CustomTestCase):
+    @staticmethod
+    def _make_glue_backend(**overrides):
+        attrs = dict(
+            page_size=4,
+            is_draft_worker=False,
+            needs_cpu_seq_lens=False,
+            _dsv4_has_low_ratio=False,
+            _is_dspark_algorithm=False,
+            _target_metadata_glue=False,
+            graph_metadata={},
+        )
+        attrs.update(overrides)
+        return SimpleNamespace(**attrs)
+
+    def test_page_tables_follow_device_lengths_across_page_boundaries(self):
+        backend = self._make_glue_backend(
+            _target_metadata_glue=True,
+            _dsv4_graph_tokens_per_req=2,
+            is_hybrid_swa=True,
+            req_to_token=torch.arange(36).reshape(3, 12),
+            full_to_swa_index_mapping=torch.arange(36) + 4,
+        )
+        fm = SimpleNamespace(
+            block_tables=torch.empty((2, 3), dtype=torch.int32),
+            block_tables_swa=torch.empty((2, 3), dtype=torch.int32),
+        )
+        batch = SimpleNamespace(
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([2, 0], dtype=torch.int32),
+            max_seq_len_host=1,
+        )
+        for length, expected, swa in (
+            (2, [3, 0, 0], [4, 0, 0]),
+            (7, [3, 4, 5], [4, 5, 6]),
+            (3, [3, 4, 0], [4, 5, 0]),
+        ):
+            batch.seq_lens[0] = length
+            DeepseekV4AscendAttnBackend._stage_verify_page_tables(backend, fm, batch)
+            self.assertEqual(fm.block_tables.tolist(), [expected, [0, 0, 0]])
+            self.assertEqual(fm.block_tables_swa.tolist(), [swa, [0, 0, 0]])
+
+    def test_page_tables_skip_swa_when_mapping_is_absent(self):
+        backend = self._make_glue_backend(
+            _target_metadata_glue=True,
+            _dsv4_graph_tokens_per_req=2,
+            is_hybrid_swa=True,
+            req_to_token=torch.arange(36).reshape(3, 12),
+            full_to_swa_index_mapping=None,
+        )
+        fm = SimpleNamespace(
+            block_tables=torch.empty((2, 3), dtype=torch.int32),
+            block_tables_swa=None,
+        )
+        batch = SimpleNamespace(
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([7, 0], dtype=torch.int32),
+            max_seq_len_host=1,
+        )
+        DeepseekV4AscendAttnBackend._stage_verify_page_tables(backend, fm, batch)
+        self.assertEqual(fm.block_tables.tolist(), [[3, 4, 5], [0, 0, 0]])
+        self.assertIsNone(fm.block_tables_swa)
+
+    def test_qli_receives_zero_for_inactive_rows(self):
+        captured = {}
+        backend = self._make_glue_backend(
+            _target_metadata_glue=True,
+            _dsv4_has_low_ratio=True,
+            forward_metadata=None,
+            _dsv41_attention_kernel_metadata=lambda *a, **kw: None,
+            _dsv41_index_kernel_metadata=lambda *a, **kw: captured.update(kw),
+        )
+        fm = SimpleNamespace(
+            actual_seq_lengths_kv=torch.tensor([9, 1], dtype=torch.int32),
+            seqused=torch.tensor([2, 0], dtype=torch.int32),
+        )
+        DeepseekV4AscendAttnBackend._refresh_graph_kernel_metadata(
+            backend, SimpleNamespace(fm=fm, forward_batch=None)
+        )
+        self.assertEqual(captured["kv_lens"].tolist(), [9, 0])
+        self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [9, 1])
+
+
 if __name__ == "__main__":
     unittest.main()
