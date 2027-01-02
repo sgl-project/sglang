@@ -226,6 +226,64 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_reasoning_gate_starts_where_the_prompt_ends(self):
+        """With thinking on, a prompt that already closed the thinking block must not
+        leave the scheduler waiting for `</think>`: it would never apply the grammar."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        user = {"role": "user", "content": "hi"}
+        answer = {"role": "assistant", "content": "Hello"}
+        thought = {"role": "assistant", "content": "", "reasoning_content": "Hmm"}
+        part = {"type": "thinking", "thinking": "Hmm"}
+        thought_part = {"role": "assistant", "content": [part]}
+        answer_parts = {
+            "role": "assistant",
+            "content": [part, {"type": "text", "text": "Hello"}],
+        }
+        for name, expected, fields in (
+            ("new turn", True, {"messages": [user]}),
+            ("action task", True, {"messages": [user], "task": "action"}),
+            ("title task", False, {"messages": [user], "task": "title"}),
+            (
+                "continued answer",
+                False,
+                {"messages": [user, answer], "continue_final_message": True},
+            ),
+            (
+                "continued answer sent as input_ids",
+                False,
+                {
+                    "messages": [user, answer],
+                    "continue_final_message": True,
+                    "input_ids": [1, 2, 3],
+                },
+            ),
+            (
+                "continued reasoning",
+                True,
+                {"messages": [user, thought], "continue_final_message": True},
+            ),
+            (
+                "continued thinking part",
+                True,
+                {"messages": [user, thought_part], "continue_final_message": True},
+            ),
+            (
+                "continued answer after a thinking part",
+                False,
+                {"messages": [user, answer_parts], "continue_final_message": True},
+            ),
+            ("resent answer", True, {"messages": [user, answer]}),
+        ):
+            with self.subTest(name):
+                request = ChatCompletionRequest(
+                    chat_template_kwargs={"thinking": True}, **fields
+                )
+                self.assertIsNone(chat._validate_request(request))
+                generated, _ = chat._convert_to_internal_request(request)
+                self.assertEqual(generated.require_reasoning, expected)
+
     def test_chat_recipe_honors_unknown_tool_forwarding(self):
         """An unlisted call must obey the serving flag even with token-level parsing."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest

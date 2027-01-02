@@ -3535,9 +3535,11 @@ class OpenAIServingChat(OpenAIServingBase):
         result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
         # A continued or pre-tokenized prompt may have closed its think block already;
         # the scheduler would then hold the grammar for a </think> that never comes.
-        # Only Qwen4 fills this state today; None keeps the thinking setting.
+        # Qwen4 records that state in _inline_reasoning_open, None for other models.
         result.require_reasoning = (
-            thinking_mode and request._inline_reasoning_open is not False
+            thinking_mode
+            and not request._prompt_closed_reasoning
+            and request._inline_reasoning_open is not False
         )
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
