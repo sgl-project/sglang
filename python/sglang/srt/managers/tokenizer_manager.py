@@ -3346,6 +3346,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         preacquired_shm_lease: Optional[ShmBudgetLease] = None,
         force_inline_shm: bool = False,
         in_shm_batch: bool = False,
+        warmup_routed_dp_rank: bool = False,
     ):
         prepared_mm_items = []
         prepared_embeds = []
@@ -3450,6 +3451,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
+            if (
+                warmup_routed_dp_rank
+                and (rank := getattr(tokenized_obj, "routed_dp_rank", None)) is not None
+                and self._is_dp_rank_unavailable_for_warmup_pin(rank)
+            ):
+                tokenized_obj.routed_dp_rank = None
+                if (
+                    state is not None
+                    and getattr(state.obj, "routed_dp_rank", None) is not None
+                ):
+                    state.obj.routed_dp_rank = None
             tokenized_obj.encode_ipc_fields()
             if state is not None:
                 # Counted as sent from here (``_dispatch_to_scheduler``).
@@ -3653,6 +3665,43 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 f"routed_dp_rank={obj.routed_dp_rank} out of range [0, {num_dp_ranks})"
             )
+
+    def _is_dp_rank_unavailable_for_warmup_pin(self, dp_rank: int) -> bool:
+        """Return whether a warmup-derived DP pin cannot be safely dispatched."""
+        return (
+            dp_rank < 0
+            or dp_rank >= getattr(self, "elastic_worker_count", 1)
+            or dp_rank in getattr(self, "_elastic_shrink_retiring", ())
+        )
+
+    def _resolve_parallel_sample_dp_rank(
+        self,
+        tokenized_obj: TokenizedGenerateReqInput,
+        warmup_out: object,
+    ) -> int | None:
+        """Return the DP rank that warmed the prefix cache for n > 1 samples."""
+        existing_rank = getattr(tokenized_obj, "routed_dp_rank", None)
+        if existing_rank is not None:
+            return existing_rank
+        num_dp_ranks = getattr(self, "elastic_worker_count", 1)
+        if num_dp_ranks <= 1:
+            return None
+        try:
+            if get_memory().disable_radix_cache:
+                return None
+        except (ValueError, RuntimeError):
+            pass
+        if not isinstance(warmup_out, dict):
+            return None
+        meta_info = warmup_out.get("meta_info")
+        if not isinstance(meta_info, dict):
+            return None
+        dp_rank = meta_info.get("dp_rank")
+        if not isinstance(dp_rank, int) or isinstance(dp_rank, bool):
+            return None
+        if self._is_dp_rank_unavailable_for_warmup_pin(dp_rank):
+            return None
+        return dp_rank
 
     async def _await_elastic_shrink_gate(self, obj) -> None:
         """Hold only requests pinned to a leaving slot; the DPC skips draining slots."""
@@ -4028,9 +4077,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
         state: ReqState,
         request: Optional[fastapi.Request],
+        *,
+        warmup_routed_dp_rank: bool = False,
     ):
+        send_kwargs = {"warmup_routed_dp_rank": True} if warmup_routed_dp_rank else {}
         await self._send_with_disconnect_monitor(
-            self._send_one_request(tokenized_obj), tmp_obj, request
+            self._send_one_request(tokenized_obj, **send_kwargs), tmp_obj, request
         )
         async for response in self._wait_one_response(tmp_obj, request, state=state):
             yield response
@@ -4272,6 +4324,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Cache the common prefix for parallel sampling
+            warmup_dp_ranks: list[int | None] = [None] * batch_size
             for i in range(batch_size):
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release
@@ -4304,7 +4357,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await self._send_with_disconnect_monitor(
                     self._send_one_request(tokenized_obj), tmp_obj, request
                 )
-                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
+                warmup_out = await self._wait_one_response(
+                    tmp_obj, request, state=state
+                ).__anext__()
+                warmup_dp_ranks[i] = self._resolve_parallel_sample_dp_rank(
+                    tokenized_objs[i], warmup_out
+                )
 
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
@@ -4318,9 +4376,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sample_requests = []
             for i in range(batch_size):
                 samples = []
+                sample_dp_rank = warmup_dp_ranks[i]
                 for sample_index in range(obj.parallel_sample_num):
                     tmp_obj = copy.copy(objs[i])
                     tokenized_obj = copy.copy(tokenized_objs[i])
+                    if sample_dp_rank is not None:
+                        tmp_obj.routed_dp_rank = sample_dp_rank
+                        tokenized_obj.routed_dp_rank = sample_dp_rank
                     tokenized_obj.sampling_params = (
                         tokenized_obj.sampling_params.for_sample(sample_index)
                     )
@@ -4354,16 +4416,37 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state.lora_released = False
 
             for i, samples in enumerate(sample_requests):
+                warmup_pin = (
+                    warmup_dp_ranks[i]
+                    if getattr(tokenized_objs[i], "routed_dp_rank", None) is None
+                    else None
+                )
                 for tmp_obj, tokenized_obj, state in samples:
+                    is_warmup_pin = warmup_pin is not None
+                    if is_warmup_pin and self._is_dp_rank_unavailable_for_warmup_pin(
+                        warmup_pin
+                    ):
+                        tmp_obj.routed_dp_rank = None
+                        tokenized_obj.routed_dp_rank = None
+                        is_warmup_pin = False
+                    send_kwargs = (
+                        {"warmup_routed_dp_rank": True} if is_warmup_pin else {}
+                    )
                     if is_stream and self.shm_feature_writer is not None:
                         generators.append(
                             self._send_and_wait_one_response(
-                                tmp_obj, tokenized_obj, state, request
+                                tmp_obj,
+                                tokenized_obj,
+                                state,
+                                request,
+                                **send_kwargs,
                             )
                         )
                     else:
                         await self._send_with_disconnect_monitor(
-                            self._send_one_request(tokenized_obj), tmp_obj, request
+                            self._send_one_request(tokenized_obj, **send_kwargs),
+                            tmp_obj,
+                            request,
                         )
                         generators.append(
                             self._wait_one_response(tmp_obj, request, state=state)

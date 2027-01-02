@@ -16,6 +16,7 @@ Covers:
 
 import asyncio
 import contextlib
+import copy
 import itertools
 import pickle
 import sys
@@ -44,6 +45,9 @@ from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
 from sglang.srt.managers import io_struct, mm_utils  # noqa: E402
+from sglang.srt.managers.data_parallel_controller import (  # noqa: E402
+    DPRoutingUnavailable,
+)
 from sglang.srt.managers.io_struct import (  # noqa: E402
     AbortReq,
     BatchEmbeddingOutput,
@@ -3554,6 +3558,479 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
+
+
+class _FakeDPRouter:
+    """Minimal round-robin DP router enforcing DataParallelController active/draining rules."""
+
+    def __init__(self, num_dp_ranks: int):
+        self.active_workers = list(range(num_dp_ranks))
+        self.draining_slots: set[int] = set()
+        self.round_robin_counter = 0
+        self.dispatched: list[tuple[int, TokenizedGenerateReqInput]] = []
+        self.rid_to_rank: dict[str, int] = {}
+
+    def route(self, req: TokenizedGenerateReqInput, **_kwargs) -> int:
+        if req.routed_dp_rank is not None:
+            rank = req.routed_dp_rank
+            if (
+                rank < 0
+                or rank not in self.active_workers
+                or rank in self.draining_slots
+            ):
+                raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
+        else:
+            routable = [r for r in self.active_workers if r not in self.draining_slots]
+            if not routable:
+                raise DPRoutingUnavailable(
+                    "No active DP workers are available for routing."
+                )
+            rank = routable[self.round_robin_counter % len(routable)]
+            self.round_robin_counter = (self.round_robin_counter + 1) % len(routable)
+        self.dispatched.append((rank, copy.copy(req)))
+        self.rid_to_rank[req.rid] = rank
+        return rank
+
+
+class TestDPParallelSamplingRouting(CustomTestCase):
+    """Parallel sampling (n > 1) routes follow-up samples to the warmup DP rank
+    through the real _send_one_request / _dispatch_to_scheduler path, while
+    clearing stale warmup-derived pins across elastic shrink."""
+
+    def _make_dp_tm(
+        self,
+        num_dp_ranks: int,
+        router: _FakeDPRouter,
+        *,
+        shm_feature_writer=None,
+        prepare_for_dispatch_async=None,
+    ) -> TokenizerManager:
+        tm = _make_tm_for_generate(self)
+        tm.elastic_worker_count = num_dp_ranks
+        tm._elastic_shrink_retiring = set()
+        tm.tokenizer_ipc_name = None
+        tm.shm_feature_writer = shm_feature_writer
+        tm.unsent_to_ranks = None
+        tm.pushed_to_ranks = PushedToRanks(num_dp_ranks=num_dp_ranks)
+        tm.cuda_vmm_feature_transport = SimpleNamespace(
+            prepare_for_dispatch_async=(
+                prepare_for_dispatch_async or AsyncMock(return_value=[])
+            ),
+            cancel_for_dispatch=Mock(),
+        )
+        tm.positional_embeds_transport = SimpleNamespace(
+            prepare_for_dispatch=Mock(return_value=[]),
+            cancel_for_dispatch=Mock(),
+        )
+        tm.send_to_scheduler = SimpleNamespace(send_pyobj=router.route)
+
+        async def _tokenize(objs):
+            return [
+                TokenizedGenerateReqInput(
+                    rid=o.rid,
+                    input_text=o.text or "",
+                    input_ids=list(o.input_ids),
+                    mm_inputs=None,
+                    token_type_ids=None,
+                    sampling_params=SamplingParams(
+                        n=o.sampling_params.get("n", 1),
+                        max_new_tokens=o.sampling_params.get("max_new_tokens", 8),
+                    ),
+                    return_logprob=False,
+                    logprob_start_len=-1,
+                    top_logprobs_num=0,
+                    token_ids_logprob=None,
+                    stream=o.stream,
+                    input_embeds=None,
+                    routed_dp_rank=o.routed_dp_rank,
+                    time_stats=APIServerReqTimeStats(),
+                )
+                for o in objs
+            ]
+
+        tm._tokenize_batch_requests_concurrent = _tokenize
+        return tm
+
+    def _run_batch(
+        self,
+        tm: TokenizerManager,
+        router: _FakeDPRouter,
+        obj: GenerateReqInput,
+        *,
+        disable_radix_cache: bool = False,
+        on_after_warmup=None,
+        on_after_sample_send=None,
+    ):
+        obj.normalize_batch_and_arguments()
+        start_idx = len(router.dispatched)
+        sample_send_count = 0
+        warmup_done_count = 0
+        state_obj_pins: dict[str, int | None] = {}
+        orig_route = router.route
+
+        def _route_and_hook(req: TokenizedGenerateReqInput, **_kwargs) -> int:
+            nonlocal sample_send_count
+            rank = orig_route(req)
+            if req.sampling_params.max_new_tokens > 0:
+                if on_after_sample_send is not None:
+                    on_after_sample_send(sample_send_count, req)
+                sample_send_count += 1
+            return rank
+
+        tm.send_to_scheduler = SimpleNamespace(send_pyobj=_route_and_hook)
+
+        async def _wait_one(req_obj, request=None, *, state=None):
+            nonlocal warmup_done_count
+            rank = router.rid_to_rank[req_obj.rid]
+            if state is not None:
+                state_obj_pins[req_obj.rid] = getattr(state.obj, "routed_dp_rank", None)
+                state.finished = True
+            tm.rid_to_state.pop(req_obj.rid, None)
+            if on_after_warmup is not None and warmup_done_count < obj.batch_size:
+                on_after_warmup(warmup_done_count, rank)
+            warmup_done_count += 1
+            yield {"text": "", "meta_info": {"id": req_obj.rid, "dp_rank": rank}}
+
+        tm._wait_one_response = _wait_one
+
+        async def _drive():
+            states = {}
+            rids = obj.rid if isinstance(obj.rid, list) else [obj.rid]
+            for idx, rid in enumerate(rids):
+                sub_obj = obj[idx] if isinstance(obj.rid, list) else obj
+                tm._init_req_state(sub_obj)
+                states[rid] = tm.rid_to_state[rid]
+            gen = tm._handle_batch_request(obj, None, states)
+            try:
+                if obj.stream:
+                    return [item async for item in gen]
+                return await anext(gen)
+            finally:
+                await gen.aclose()
+
+        mem = SimpleNamespace(disable_radix_cache=disable_radix_cache)
+        with (
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+            patch("sglang.srt.managers.tokenizer_manager.get_memory", return_value=mem),
+        ):
+            outputs = asyncio.run(_drive())
+        return outputs, router.dispatched[start_idx:], state_obj_pins
+
+    def test_n_gt_1_samples_route_to_warmup_dp_rank(self):
+        router = _FakeDPRouter(num_dp_ranks=2)
+        tm = self._make_dp_tm(num_dp_ranks=2, router=router)
+
+        # Request 1: warmup lands on rank 0 -> all 4 samples must route to rank 0.
+        req1 = GenerateReqInput(
+            input_ids=[1, 2, 3, 4],
+            sampling_params={"n": 4, "max_new_tokens": 8},
+        )
+        outputs1, dispatched1, _ = self._run_batch(tm, router, req1)
+        self.assertEqual(len(outputs1), 4)
+        warmup1_rank, warmup1_req = dispatched1[0]
+        self.assertEqual(warmup1_req.sampling_params.max_new_tokens, 0)
+        self.assertEqual(warmup1_rank, 0)
+        self.assertEqual([rank for rank, _ in dispatched1[1:]], [0, 0, 0, 0])
+        self.assertEqual(
+            [req.routed_dp_rank for _, req in dispatched1[1:]], [0, 0, 0, 0]
+        )
+        # PushedToRanks counts the 4 pinned samples (4 tokens each) on rank 0.
+        self.assertEqual(tm.pushed_to_ranks.get(0), (4, 16))
+        self.assertEqual(tm.pushed_to_ranks.get(1), (0, 0))
+
+        # Request 2: round-robin sends warmup to rank 1 -> all 4 samples route to rank 1.
+        req2 = GenerateReqInput(
+            input_ids=[5, 6, 7, 8],
+            sampling_params={"n": 4, "max_new_tokens": 8},
+        )
+        outputs2, dispatched2, _ = self._run_batch(tm, router, req2)
+        self.assertEqual(len(outputs2), 4)
+        warmup2_rank, _ = dispatched2[0]
+        self.assertEqual(warmup2_rank, 1)
+        self.assertEqual([rank for rank, _ in dispatched2[1:]], [1, 1, 1, 1])
+        self.assertEqual(tm.pushed_to_ranks.get(1), (4, 16))
+
+    def test_batch_with_n_gt_1_routes_each_item_to_its_own_warmup_rank(self):
+        router = _FakeDPRouter(num_dp_ranks=2)
+        tm = self._make_dp_tm(num_dp_ranks=2, router=router)
+
+        req = GenerateReqInput(
+            input_ids=[[1, 2, 3], [4, 5, 6]],
+            sampling_params={"n": 3, "max_new_tokens": 8},
+        )
+        outputs, dispatched, _ = self._run_batch(tm, router, req)
+        self.assertEqual(len(outputs), 6)
+        self.assertEqual([rank for rank, _ in dispatched[:2]], [0, 1])
+        self.assertEqual([rank for rank, _ in dispatched[2:5]], [0, 0, 0])
+        self.assertEqual([rank for rank, _ in dispatched[5:8]], [1, 1, 1])
+
+    def test_explicit_routed_dp_rank_is_preserved(self):
+        router = _FakeDPRouter(num_dp_ranks=2)
+        tm = self._make_dp_tm(num_dp_ranks=2, router=router)
+
+        req = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 3, "max_new_tokens": 8},
+            routed_dp_rank=1,
+        )
+        _, dispatched, _ = self._run_batch(tm, router, req)
+        self.assertEqual([rank for rank, _ in dispatched], [1, 1, 1, 1])
+        self.assertEqual([r.routed_dp_rank for _, r in dispatched], [1, 1, 1, 1])
+
+        # Explicit caller pin must NOT be stripped if its rank later shrinks.
+        router2 = _FakeDPRouter(num_dp_ranks=2)
+        tm2 = self._make_dp_tm(num_dp_ranks=2, router=router2)
+
+        def _shrink_after_warmup(_idx, _rank):
+            tm2.elastic_worker_count = 1
+            tm2._elastic_shrink_retiring.clear()
+            router2.active_workers = [0]
+
+        req2 = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 2, "max_new_tokens": 8},
+            routed_dp_rank=1,
+        )
+        with self.assertRaises(DPRoutingUnavailable):
+            self._run_batch(tm2, router2, req2, on_after_warmup=_shrink_after_warmup)
+
+    def test_disable_radix_cache_does_not_pin_samples(self):
+        router = _FakeDPRouter(num_dp_ranks=2)
+        tm = self._make_dp_tm(num_dp_ranks=2, router=router)
+
+        req = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 4, "max_new_tokens": 8},
+        )
+        _, dispatched, _ = self._run_batch(tm, router, req, disable_radix_cache=True)
+        self.assertEqual(
+            [r.routed_dp_rank for _, r in dispatched[1:]], [None, None, None, None]
+        )
+        self.assertEqual({rank for rank, _ in dispatched[1:]}, {0, 1})
+
+    def test_single_dp_rank_does_not_set_routed_dp_rank(self):
+        router = _FakeDPRouter(num_dp_ranks=1)
+        tm = self._make_dp_tm(num_dp_ranks=1, router=router)
+
+        req = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 3, "max_new_tokens": 8},
+        )
+        _, dispatched, _ = self._run_batch(tm, router, req)
+        self.assertEqual(
+            [r.routed_dp_rank for _, r in dispatched[1:]], [None, None, None]
+        )
+
+    def test_retiring_warmup_rank_is_not_pinned(self):
+        # Case 1: rank 0 enters retiring right after warmup completes.
+        router1 = _FakeDPRouter(num_dp_ranks=2)
+        tm1 = self._make_dp_tm(num_dp_ranks=2, router=router1)
+
+        def _retire_after_warmup(_idx, rank):
+            tm1._elastic_shrink_retiring.add(rank)
+            router1.draining_slots.add(rank)
+
+        req1 = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 3, "max_new_tokens": 8},
+        )
+        _, dispatched1, _ = self._run_batch(
+            tm1, router1, req1, on_after_warmup=_retire_after_warmup
+        )
+        self.assertEqual(
+            [r.routed_dp_rank for _, r in dispatched1[1:]], [None, None, None]
+        )
+        self.assertEqual([rank for rank, _ in dispatched1[1:]], [1, 1, 1])
+
+        # Case 2: rank 0 enters retiring mid-fanout (after sample 0 is sent).
+        router2 = _FakeDPRouter(num_dp_ranks=2)
+        tm2 = self._make_dp_tm(num_dp_ranks=2, router=router2)
+
+        def _retire_after_sample0(sample_idx, _tok):
+            if sample_idx == 0:
+                tm2._elastic_shrink_retiring.add(0)
+                router2.draining_slots.add(0)
+
+        req2 = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 3, "max_new_tokens": 8},
+        )
+        _, dispatched2, _ = self._run_batch(
+            tm2, router2, req2, on_after_sample_send=_retire_after_sample0
+        )
+        self.assertEqual(
+            [r.routed_dp_rank for _, r in dispatched2[1:]], [0, None, None]
+        )
+        self.assertEqual([rank for rank, _ in dispatched2[1:]], [0, 1, 1])
+
+    def test_elastic_shrink_completion_clears_stale_warmup_pin(self):
+        """When shrink commits between warmup and sample dispatch, elastic_worker_count
+        drops and _elastic_shrink_retiring is cleared; stale warmup pins >= elastic_worker_count
+        must still be cleared so DPC does not raise DPRoutingUnavailable."""
+        router = _FakeDPRouter(num_dp_ranks=2)
+        router.round_robin_counter = 1  # Item 0 resolves rank 1 before item 1 shrinks.
+        tm = self._make_dp_tm(num_dp_ranks=2, router=router)
+
+        def _commit_shrink_after_second_warmup(warmup_idx, _rank):
+            if warmup_idx == 1:
+                tm.elastic_worker_count = 1
+                tm._elastic_shrink_retiring.clear()
+                router.active_workers = [0]
+                router.draining_slots.clear()
+
+        req = GenerateReqInput(
+            input_ids=[[1, 2, 3], [4, 5, 6]],
+            sampling_params={"n": 2, "max_new_tokens": 8},
+        )
+        outputs, dispatched, state_obj_pins = self._run_batch(
+            tm, router, req, on_after_warmup=_commit_shrink_after_second_warmup
+        )
+        self.assertEqual(len(outputs), 4)
+        # Warmups: item 0 -> rank 1 (resolved while rank 1 is active), item 1 -> rank 0.
+        self.assertEqual([rank for rank, _ in dispatched[:2]], [1, 0])
+        # Item 0 samples clear stale rank-1 pin (even with _elastic_shrink_retiring empty)
+        # and route cleanly to rank 0 without charging rank 1 in PushedToRanks.
+        self.assertEqual([r.routed_dp_rank for _, r in dispatched[2:4]], [None, None])
+        self.assertEqual([rank for rank, _ in dispatched[2:4]], [0, 0])
+        for _, sample_req in dispatched[2:4]:
+            self.assertIsNone(state_obj_pins[sample_req.rid])
+        # Item 1 samples stay unpinned (num_dp_ranks dropped to 1 before item 1 resolved)
+        # and route to rank 0.
+        self.assertEqual([r.routed_dp_rank for _, r in dispatched[4:6]], [None, None])
+        self.assertEqual([rank for rank, _ in dispatched[4:6]], [0, 0])
+        self.assertEqual(tm.pushed_to_ranks.get(1), (0, 0))
+
+    def test_streaming_shm_writer_and_mid_send_await_shrink_clears_warmup_pin(self):
+        """Deferred streaming (_send_and_wait_one_response + shm_feature_writer) and
+        awaits inside _send_one_request must re-check warmup pins synchronously right
+        before encode_ipc_fields() + _dispatch_to_scheduler()."""
+        # Case 1: streaming + shm_feature_writer where all generators are built
+        # synchronously before any sample is sent, and shrink commits during
+        # shm_feature_writer.write() on sample 1.
+        router1 = _FakeDPRouter(num_dp_ranks=2)
+        router1.round_robin_counter = 1  # Warmup lands on rank 1.
+        writer_sample_calls = 0
+
+        class _ShmWriterWithShrink:
+            async def write(self, tokenized_obj, **_kwargs):
+                nonlocal writer_sample_calls
+                await asyncio.sleep(0)
+                if tokenized_obj.sampling_params.max_new_tokens > 0:
+                    writer_sample_calls += 1
+                    if writer_sample_calls == 2:
+                        # Shrink commits while sample 1 is awaiting shm_feature_writer.write.
+                        tm1.elastic_worker_count = 1
+                        tm1._elastic_shrink_retiring.clear()
+                        router1.active_workers = [0]
+                return None
+
+        tm1 = self._make_dp_tm(
+            num_dp_ranks=2, router=router1, shm_feature_writer=_ShmWriterWithShrink()
+        )
+        req1 = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 3, "max_new_tokens": 8},
+            stream=True,
+        )
+        outputs1, dispatched1, state_obj_pins1 = self._run_batch(tm1, router1, req1)
+        self.assertEqual(len(outputs1), 3)
+        self.assertEqual(dispatched1[0][0], 1)
+        # First sample dispatched before shrink stays pinned to rank 1; the two
+        # samples dispatched after shrink clear both tokenized_obj and state.obj pins.
+        sample_dispatches1 = dispatched1[1:]
+        self.assertEqual(
+            [r.routed_dp_rank for _, r in sample_dispatches1], [1, None, None]
+        )
+        self.assertEqual([rank for rank, _ in sample_dispatches1], [1, 0, 0])
+        for _, sample_req in sample_dispatches1[1:]:
+            self.assertIsNone(state_obj_pins1[sample_req.rid])
+        self.assertEqual(tm1.pushed_to_ranks.get(1), (1, 3))
+
+        # Case 2: non-streaming shrink starting/committing during an await inside
+        # _send_one_request (prepare_for_dispatch_async) before _dispatch_to_scheduler.
+        router2 = _FakeDPRouter(num_dp_ranks=2)
+        router2.round_robin_counter = 1  # Warmup lands on rank 1.
+        prepare_calls = 0
+
+        async def _prepare_with_shrink(_mm_inputs):
+            nonlocal prepare_calls
+            prepare_calls += 1
+            await asyncio.sleep(0)
+            if prepare_calls == 2:
+                # Sample 0 is inside _send_one_request when rank 1 enters retiring.
+                tm2._elastic_shrink_retiring.add(1)
+                router2.draining_slots.add(1)
+            return []
+
+        tm2 = self._make_dp_tm(
+            num_dp_ranks=2,
+            router=router2,
+            prepare_for_dispatch_async=_prepare_with_shrink,
+        )
+        req2 = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"n": 2, "max_new_tokens": 8},
+        )
+        outputs2, dispatched2, state_obj_pins2 = self._run_batch(tm2, router2, req2)
+        self.assertEqual(len(outputs2), 2)
+        self.assertEqual(dispatched2[0][0], 1)
+        self.assertEqual([r.routed_dp_rank for _, r in dispatched2[1:]], [None, None])
+        self.assertEqual([rank for rank, _ in dispatched2[1:]], [0, 0])
+        for _, sample_req in dispatched2[1:]:
+            self.assertIsNone(state_obj_pins2[sample_req.rid])
+        self.assertEqual(tm2.pushed_to_ranks.get(1), (0, 0))
+
+    def test_resolve_parallel_sample_dp_rank_defensive_edge_cases(self):
+        router = _FakeDPRouter(num_dp_ranks=2)
+        tm = self._make_dp_tm(num_dp_ranks=2, router=router)
+        unpinned = SimpleNamespace(routed_dp_rank=None)
+        pinned = SimpleNamespace(routed_dp_rank=1)
+        mem = SimpleNamespace(disable_radix_cache=False)
+
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_memory", return_value=mem
+        ):
+            for bad_out in (
+                None,
+                "not-a-dict",
+                123,
+                [],
+                {},
+                {"meta_info": None},
+                {"meta_info": []},
+                {"meta_info": {}},
+                {"meta_info": {"dp_rank": None}},
+                {"meta_info": {"dp_rank": True}},
+                {"meta_info": {"dp_rank": False}},
+                {"meta_info": {"dp_rank": "0"}},
+                {"meta_info": {"dp_rank": 1.0}},
+                {"meta_info": {"dp_rank": -1}},
+                {"meta_info": {"dp_rank": 2}},
+            ):
+                with self.subTest(bad_out=bad_out):
+                    self.assertIsNone(
+                        tm._resolve_parallel_sample_dp_rank(unpinned, bad_out)
+                    )
+
+            # Valid active rank resolves cleanly.
+            self.assertEqual(
+                tm._resolve_parallel_sample_dp_rank(
+                    unpinned, {"meta_info": {"dp_rank": 1}}
+                ),
+                1,
+            )
+            # Retiring rank returns None.
+            tm._elastic_shrink_retiring.add(1)
+            self.assertIsNone(
+                tm._resolve_parallel_sample_dp_rank(
+                    unpinned, {"meta_info": {"dp_rank": 1}}
+                )
+            )
+            # Explicit caller pin is always preserved regardless of warmup_out.
+            self.assertEqual(
+                tm._resolve_parallel_sample_dp_rank(pinned, None),
+                1,
+            )
 
 
 if __name__ == "__main__":
