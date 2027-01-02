@@ -42,7 +42,6 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_sail_attention_backend_compatibility,
     handle_xpu_attention_backend_compatibility,
 )
-from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -428,6 +427,13 @@ def ssm_state_dtype(server_args: Any) -> str:
         torch.bfloat16: "bfloat16",
         torch.float16: "float16",
     }[dtype]
+
+
+def uses_kda_attention(hf_config: Any) -> bool:
+    # lazy: arg_groups stays torch/model_config-free at import time
+    from sglang.srt.configs import model_config
+
+    return model_config.uses_kda_attention(hf_config)
 
 
 def _uses_kda_backend(server_args: Any) -> bool:

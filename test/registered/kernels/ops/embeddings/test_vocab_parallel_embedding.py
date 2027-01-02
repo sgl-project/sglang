@@ -151,8 +151,8 @@ def test_empty_embedding_skips_all_reduce(use_attn_tp_group):
 
     with (
         patch(
-            "sglang.srt.layers.vocab_parallel_embedding.get_attn_tp_context",
-            return_value=types.SimpleNamespace(input_scattered=False),
+            "sglang.srt.layers.vocab_parallel_embedding.get_forward",
+            return_value=types.SimpleNamespace(attn_input_scattered=False),
         ),
         patch(
             "sglang.srt.layers.vocab_parallel_embedding."

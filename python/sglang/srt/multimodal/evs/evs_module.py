@@ -23,7 +23,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.placeholder_offsets import get_mm_items_offset
 
 from .evs_core import compute_retention_mask, replace_offsets_with_tokens_per_frame
 
@@ -70,9 +70,7 @@ class EVSEmbeddingResult(EmbeddingResult):
         input_ids = torch.tensor(
             input_ids_list, dtype=input_ids.dtype, device=input_ids.device
         )
-        offsets = BaseMultimodalProcessor.get_mm_items_offset(
-            input_ids, filler_token_id
-        )
+        offsets = get_mm_items_offset(input_ids, filler_token_id)
         input_ids = input_ids[extend_prefix_len : extend_prefix_len + extend_seq_len]
         assert len(input_ids) == extend_seq_len, (
             f"Input ids length changed after redistribution, got {len(input_ids)} != {extend_seq_len}"

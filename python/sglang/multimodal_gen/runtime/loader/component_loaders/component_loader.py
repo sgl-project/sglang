@@ -52,6 +52,7 @@ from sglang.multimodal_gen.runtime.loader.weights.hub import (
     get_diffusers_component_config,
     get_hf_config,
     prepare_diffusers_component_path_for_loading,
+    register_srt_configs_if_needed,
 )
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     materialize_weight,
@@ -79,8 +80,13 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
+from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
 
 logger = init_logger(__name__)
+
+# Every loader and pipeline that calls a transformers `from_pretrained` runs
+# after this import.
+apply_all_hf_patches()
 
 
 class ComponentCheckpointUnsupportedError(ValueError):
@@ -327,6 +333,8 @@ class ComponentLoader(ABC):
         self.resolve_component_direct_gpu_loading(server_args, component_name)
         fsdp_requested = server_args.should_use_fsdp_for_component(component_name)
 
+        if transformers_or_diffusers == "transformers":
+            register_srt_configs_if_needed(component_model_path)
         gpu_mem_before_loading = current_platform.get_available_gpu_memory()
         logger.info(
             "Loading %s from %s. avail mem: %.2f GB",

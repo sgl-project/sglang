@@ -394,6 +394,23 @@ def _verify_diffusers_model_complete(path: str) -> bool:
     )
 
 
+def register_srt_configs_if_needed(component_model_path: str) -> None:
+    """Register SGLang's own config classes with transformers when a component
+    declares a model type that transformers does not know."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    def has_unknown_type(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        model_type = node.get("model_type")
+        if isinstance(model_type, str) and model_type not in CONFIG_MAPPING:
+            return True
+        return any(has_unknown_type(value) for value in node.values())
+
+    if has_unknown_type(load_dict(os.path.join(component_model_path, "config.json"))):
+        import sglang.srt.hf_transformers.common  # noqa: F401
+
+
 def get_hf_config(
     component_model_path: str,
     trust_remote_code: bool,
@@ -403,7 +420,7 @@ def get_hf_config(
 ) -> "PretrainedConfig":
     from transformers import AutoConfig
 
-    from sglang.srt.hf_transformers import check_gguf_file
+    from sglang.srt.utils.gguf_reference import check_gguf_file
 
     if check_gguf_file(component_model_path):
         raise NotImplementedError("GGUF models are not supported.")

@@ -26,7 +26,6 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.linear import _resolve_linear_group
 from sglang.srt.layers.parameter import (
     BasevLLMParameter,
@@ -40,7 +39,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, get_compiler_backend, is_cpu, is_npu
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.lazy_compile import lazy_compile
@@ -572,7 +571,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         if (
             output_parallel.numel() > 0
             and self.tp_size > 1
-            and not get_attn_tp_context().input_scattered
+            and not get_forward().attn_input_scattered
         ):
             if self.use_attn_tp_group:
                 output_parallel = attn_tp_all_reduce(output_parallel)

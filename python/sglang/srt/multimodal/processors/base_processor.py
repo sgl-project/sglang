@@ -55,6 +55,7 @@ from sglang.srt.multimodal.multimodal_processor_mixin import (
     _TokenizerGpuRequestGate,
     build_gpu_mm_request_gate,
 )
+from sglang.srt.multimodal.placeholder_offsets import get_mm_items_offset
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
@@ -1356,21 +1357,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             input_ids=input_ids,
         )
 
-    @staticmethod
-    def get_mm_items_offset(
-        input_ids: torch.Tensor, mm_token_id: int
-    ) -> List[Tuple[int, int]]:
-        """
-        Get a set of range for mm_items from input_ids
-        Example:
-            input_ids = [1, 2, 3, 3, 3, 4, 3, 3]
-            mm_token_id = 3
-            return result = [(2,4),(6,7)]
-        """
-        mask = input_ids == mm_token_id
-        start_positions = (mask & ~torch.roll(mask, 1)).nonzero(as_tuple=True)[0]
-        end_positions = (mask & ~torch.roll(mask, -1)).nonzero(as_tuple=True)[0]
-        return list(zip(start_positions.tolist(), end_positions.tolist()))
+    get_mm_items_offset = staticmethod(get_mm_items_offset)
 
     @staticmethod
     def get_mm_items_offset_by_pair(
