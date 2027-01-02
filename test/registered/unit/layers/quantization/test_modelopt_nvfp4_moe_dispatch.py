@@ -65,6 +65,10 @@ class TestNvFp4MoeDispatch(CustomTestCase):
             published_topology(moe_runner_backend="marlin"),
             mock.patch.object(modelopt_quant, "get_platform") as get_platform,
             mock.patch.object(modelopt_quant, "ModelOptNvFp4FusedMoEMethod") as nvfp4,
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8.cutlass_fp8_supported",
+                return_value=True,
+            ),
         ):
             initialize_moe_config()
             self.assertIs(
@@ -133,6 +137,10 @@ class TestNvFp4MoeDispatch(CustomTestCase):
             mock.patch.object(
                 mxfp4_flashinfer_cutlass_moe, "Mxfp4FlashinferCutlassMoEMethod"
             ) as cutlass,
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8.cutlass_fp8_supported",
+                return_value=True,
+            ),
         ):
             initialize_moe_config()
             for arch in ("sm90", "sm120", "sm100"):
