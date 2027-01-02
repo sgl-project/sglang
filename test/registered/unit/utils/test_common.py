@@ -14,7 +14,9 @@ from sglang.srt.multimodal.media_io import _load_image, load_image
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
+    _integrated_gpu_count,
     async_h2d_tensor,
+    get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
@@ -268,6 +270,90 @@ class TestGetDeviceSmViaNvml(CustomTestCase):
         ):
             self.assertIsNone(_get_device_sm_via_nvml())
         self.assertFalse(fake.initialized, "must not query NVML without the mapping")
+
+
+class TestAvailableGpuMemory(CustomTestCase):
+    """Ranks sharing host RAM must respect both host and device headroom."""
+
+    def _available(
+        self,
+        *,
+        host,
+        free,
+        hip="7.2",
+        integrated=(True,),
+        gpu_id=0,
+        allocated=0,
+        nodes=(),
+    ):
+        gib = 1 << 30
+        for probe in (is_hip, _integrated_gpu_count):
+            probe.cache_clear()
+            self.addCleanup(probe.cache_clear)
+        with (
+            mock.patch.object(torch.version, "hip", hip),
+            mock.patch.object(torch, "cuda") as cuda,
+            mock.patch("psutil.virtual_memory") as memory,
+            mock.patch("sglang.srt.utils.device.Path") as kfd,
+        ):
+            cuda.is_available.return_value = True
+            cuda.current_device.return_value = gpu_id
+            cuda.device_count.return_value = len(integrated)
+            cuda.get_device_properties.side_effect = lambda i: mock.Mock(
+                is_integrated=integrated[i], total_memory=128 * gib
+            )
+            cuda.mem_get_info.return_value = (free * gib, 128 * gib)
+            cuda.memory_allocated.return_value = allocated * gib
+            memory.return_value.available = host * gib
+            kfd.return_value.glob.return_value = nodes
+            return get_available_gpu_memory("cuda", gpu_id, empty_cache=False)
+
+    def test_single_soc_includes_reclaimable_cache(self):
+        self.assertEqual(self._available(hip=None, host=110, free=40), 110)
+
+    def test_four_apus_share_host_headroom(self):
+        for hip in (None, "7.2"):
+            with self.subTest(hip=hip):
+                budgets = [
+                    self._available(
+                        hip=hip, integrated=[True] * 4, host=400, free=120, gpu_id=i
+                    )
+                    for i in range(4)
+                ]
+                self.assertEqual(budgets, [100] * 4)
+
+    def test_masked_apu_respects_device_free_without_sysfs(self):
+        denied = mock.Mock()
+        denied.read_text.side_effect = PermissionError
+        self.assertEqual(self._available(host=480, free=120, nodes=[denied]), 120)
+
+    def test_masked_apu_shares_host_with_hidden_peers(self):
+        cpu, apu = mock.Mock(), mock.Mock()
+        cpu.read_text.return_value = "simd_count 0\n"
+        apu.read_text.return_value = "simd_count 912\ndevice_id 29858\n"
+        nodes = [cpu, apu] * 4
+        self.assertEqual(self._available(host=400, free=120, nodes=nodes), 100)
+
+    def test_discrete_peers_do_not_share_host_budget(self):
+        apu, discrete = mock.Mock(), mock.Mock()
+        apu.read_text.return_value = "simd_count 160\ndevice_id 1\n"
+        discrete.read_text.return_value = "simd_count 320\ndevice_id 2\n"
+        budget = self._available(
+            integrated=[True, False], host=96, free=110, nodes=[apu, discrete]
+        )
+        self.assertEqual(budget, 96)
+
+    def test_hip_excludes_live_allocations_when_free_is_inflated(self):
+        for integrated in (True, False):
+            with self.subTest(integrated=integrated):
+                budget = self._available(
+                    integrated=[integrated], host=480, free=144, allocated=32
+                )
+                self.assertEqual(budget, 96)
+
+    def test_discrete_uses_device_memory(self):
+        budget = self._available(hip=None, integrated=[False] * 4, host=32, free=80)
+        self.assertEqual(budget, 80)
 
 
 class TestHipProbes(CustomTestCase):

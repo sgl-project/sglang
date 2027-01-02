@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from ctypes import byref
 from functools import lru_cache
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -458,6 +459,28 @@ def empty_device_cache(device_module: Optional[Any] = None) -> bool:
     return True
 
 
+@lru_cache(maxsize=1)
+def _integrated_gpu_count(num_gpus: int) -> int:
+    visible = sum(
+        torch.cuda.get_device_properties(i).is_integrated for i in range(num_gpus)
+    )
+    if not is_hip():
+        return visible
+
+    # HIP visibility masks can hide sibling MI300A APUs. Only infer peers
+    # on homogeneous nodes to avoid counting discrete GPUs.
+    ids = []
+    try:
+        for path in Path("/sys/class/kfd/kfd/topology/nodes").glob("*/properties"):
+            props = dict(line.split() for line in path.read_text().splitlines())
+            if int(props["simd_count"]) > 0:
+                ids.append(props["device_id"])
+    except (OSError, KeyError, ValueError):
+        logger.debug("KFD topology unavailable, using visible APUs", exc_info=True)
+        return visible
+    return max(visible, len(ids)) if len(set(ids)) == 1 else visible
+
+
 def get_available_gpu_memory(
     device, gpu_id, distributed=False, empty_cache=True, cpu_group=None
 ):
@@ -480,12 +503,9 @@ def get_available_gpu_memory(
         if empty_cache:
             empty_device_cache(torch.cuda)
         props = torch.cuda.get_device_properties(gpu_id)
-        if props.is_integrated:
-            # On these devices, which use sysmem as device mem, torch.cuda.mem_get_info()
-            # only reports "free" memory, which can be lower than what is actually
-            # available due to not including cache memory. So we use the system available
-            # memory metric instead.
-            free_gpu_memory = psutil.virtual_memory().available
+        if props.is_integrated and not is_hip():
+            # Jetson and DGX Spark can reclaim page cache omitted by mem_get_info.
+            free_gpu_memory = math.inf
         else:
             free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
             if is_hip():
@@ -504,6 +524,11 @@ def get_available_gpu_memory(
                     float(free_gpu_memory),
                     max(0.0, float(total_gpu_memory) - used_memory),
                 )
+        if props.is_integrated:
+            # HIP tracks the device pool, but host pressure is node-wide.
+            num_apus = _integrated_gpu_count(num_gpus)
+            host_share = psutil.virtual_memory().available // num_apus
+            free_gpu_memory = min(free_gpu_memory, host_share)
 
     elif device == "mlu":
         num_gpus = torch.mlu.device_count()
