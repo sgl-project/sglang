@@ -2519,8 +2519,20 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
+    def _starts_with_bos(self, token_ids) -> bool:
+        bos_token_id = getattr(self.tokenizer_manager.tokenizer, "bos_token_id", None)
+        return (
+            bool(token_ids)
+            and bos_token_id is not None
+            and token_ids[0] == bos_token_id
+        )
+
     def _text_only_prompt_ids_are_reusable(
-        self, is_multimodal: bool, *, has_media: bool
+        self,
+        is_multimodal: bool,
+        *,
+        has_media: bool,
+        template_ids: Optional[list[int]] = None,
     ) -> bool:
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
@@ -2534,12 +2546,19 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.chat_encoding_spec is None
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
-            and not self._tokenizer_auto_adds_specials
             and not has_media
+            and (
+                not self._tokenizer_auto_adds_specials
+                or (template_ids is not None and self._starts_with_bos(template_ids))
+            )
         )
 
     def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+        self,
+        processed_messages: MessageProcessingResult,
+        is_multimodal: bool,
+        *,
+        allow_template_bos: bool = False,
     ) -> bool:
         has_media = bool(
             processed_messages.image_data
@@ -2547,10 +2566,15 @@ class OpenAIServingChat(OpenAIServingBase):
             or processed_messages.audio_data
             or processed_messages.modalities
         )
+        prompt_ids = processed_messages.prompt_ids
         return (
-            self._text_only_prompt_ids_are_reusable(is_multimodal, has_media=has_media)
-            and isinstance(processed_messages.prompt_ids, list)
-            and bool(processed_messages.prompt_ids)
+            isinstance(prompt_ids, list)
+            and bool(prompt_ids)
+            and self._text_only_prompt_ids_are_reusable(
+                is_multimodal,
+                has_media=has_media,
+                template_ids=prompt_ids if allow_template_bos else None,
+            )
         )
 
     def _needs_prompt_text(
