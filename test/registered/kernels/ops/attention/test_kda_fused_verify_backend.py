@@ -124,10 +124,26 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         fused,
         ring=True,
         verify_backend=LinearAttnKernelBackend.TRITON,
+        slot_pad=0,
     ):
+        def place(pool):
+            """``pool``'s values, its slots ``slot_pad`` NaNs apart (unified memory)."""
+            if not slot_pad:
+                return pool.clone()
+            slot_numel = pool[0, 0].numel()
+            arena = torch.full(
+                (*pool.shape[:2], slot_numel + slot_pad),
+                float("nan"),
+                dtype=pool.dtype,
+                device=pool.device,
+            )
+            view = arena[..., :slot_numel].view(pool.shape)
+            view.copy_(pool)
+            return view
+
         state = MambaPool.SpeculativeState(
-            conv=[template.conv[0].clone()],
-            temporal=template.temporal.clone(),
+            conv=[place(template.conv[0])],
+            temporal=place(template.temporal),
             intermediate_conv_window=[template.intermediate_conv_window[0].clone()],
             intermediate_ssm=(
                 None
@@ -344,6 +360,22 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                 self.assertEqual(backend._fused_chain_verify_fn.call_count, 2)
                 for actual, expected in zip(out, ref):
                     torch.testing.assert_close(actual, expected, **_OUTPUT_TOL)
+
+    def test_snapshot_dispatch_takes_strided_state_slots(self):
+        """A wider slot must preserve dispatch and match packed state."""
+        layers, initial, slots, batch, rounds = self._make_case(batch_size=4)
+        backend, _, state = self._make_backend(
+            initial, slots, 4, fused=True, ring=False, slot_pad=64
+        )
+        self.assertFalse(state.temporal.is_contiguous())
+        reference, _, _ = self._make_backend(initial, slots, 4, fused=False, ring=False)
+        out = self._verify(backend, layers, batch, rounds[0])
+        ref = self._verify(reference, layers, batch, rounds[0])
+        # HIP takes the unfused path for four draft tokens and bf16 conv weights.
+        expected_calls = 0 if torch.version.hip else len(layers)
+        self.assertEqual(backend._fused_chain_verify_fn.call_count, expected_calls)
+        for actual, expected in zip(out, ref):
+            torch.testing.assert_close(actual, expected, **_OUTPUT_TOL)
 
     def test_nv_cutedsl_verify_matches_triton(self):
         """nv_cutedsl verify runs the CuTe kernel and matches Triton verify.
