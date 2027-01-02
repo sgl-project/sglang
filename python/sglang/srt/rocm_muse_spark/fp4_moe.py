@@ -3,13 +3,11 @@
 Muse applies an RMSNorm to each expert's output *before* the top-k weighted sum.
 The fused TRT-LLM MoE kernel folds GEMM2 and that combine together, so the norm
 has nowhere to go. We therefore ask the kernel for its un-combined output
-(``do_finalize=False``) and run a CuTeDSL unpermute -> norm -> weighted-sum
-implementation built on public CUDA Python and CUTLASS APIs.
+(``do_finalize=False``) and use PyTorch to unpermute, normalize and combine it.
 
 Weight allocation and scale processing come from the public ModelOpt quant
 method, with a corrected TRT-LLM weight aligner substituted before
-processing; the GEMMs come from public FlashInfer. The Torch finalize below
-remains as the no-post-norm fallback and reference.
+processing. The GEMMs come from public FlashInfer.
 """
 
 from __future__ import annotations
