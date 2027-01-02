@@ -452,6 +452,11 @@ def _lower_mean(mx, args, kwargs):
     keepdims = _arg(args, kwargs, 2, "keepdim", False)
     dtype = kwargs.get("dtype")
     value = args[0] if dtype is None else args[0].astype(_mlx_dtype(dtype, mx))
+    # ATen accumulates the reduction before rounding to the result dtype.
+    if value.dtype in (mx.float16, mx.bfloat16):
+        return mx.mean(value.astype(mx.float32), axis=axis, keepdims=keepdims).astype(
+            value.dtype
+        )
     return mx.mean(value, axis=axis, keepdims=keepdims)
 
 
@@ -521,12 +526,20 @@ def _lower_sdpa(mx, args, kwargs):
 
 @mlx_lowering("silu", aten=(torch.ops.aten.silu.default,), functions=(F.silu,))
 def _lower_silu(mx, args, kwargs):
-    return mx.sigmoid(args[0]) * args[0]
+    value = args[0]
+    if value.dtype in (mx.float16, mx.bfloat16):
+        wide = value.astype(mx.float32)
+        return (mx.sigmoid(wide) * wide).astype(value.dtype)
+    return mx.sigmoid(value) * value
 
 
 @mlx_lowering("sigmoid", aten=(torch.ops.aten.sigmoid.default,))
 def _lower_sigmoid(mx, args, kwargs):
-    return mx.sigmoid(args[0])
+    value = args[0]
+    # Round the completed sigmoid once, as in the ATen reduced-precision path.
+    if value.dtype in (mx.float16, mx.bfloat16):
+        return mx.sigmoid(value.astype(mx.float32)).astype(value.dtype)
+    return mx.sigmoid(value)
 
 
 @mlx_lowering("relu", aten=(torch.ops.aten.relu.default,))
@@ -600,6 +613,24 @@ def _lower_subtract(mx, args, kwargs):
     return args[0] - args[1] * alpha
 
 
+def _admit_divide(args, kwargs) -> Optional[str]:
+    # Export uses div.Tensor for the literal stream count. Tensor divisors
+    # need ATen's distinct type promotion rules for zero-dimensional tensors.
+    if type(_arg(args, kwargs, 1, "other")) not in (int, float):
+        return "MLX division requires a scalar constant divisor"
+    return None
+
+
+@mlx_lowering("divide", aten=(torch.ops.aten.div.Tensor,), admit=_admit_divide)
+def _lower_divide(mx, args, kwargs):
+    value = args[0]
+    divisor = _arg(args, kwargs, 1, "other")
+    if value.dtype in (mx.float16, mx.bfloat16):
+        # Casting the divisor to the input dtype first can round 257 to 256.
+        return (value.astype(mx.float32) / divisor).astype(value.dtype)
+    return value / divisor
+
+
 @mlx_lowering("chunk", aten=(torch.ops.aten.chunk.default,), methods=("chunk",))
 def _lower_chunk(mx, args, kwargs):
     value, chunks = args[:2]
@@ -654,6 +685,13 @@ def _lower_flatten(mx, args, kwargs):
         flattened *= width
     shape = (*value.shape[:start], flattened, *value.shape[end + 1 :])
     return mx.reshape(value, shape)
+
+
+@mlx_lowering("unflatten", aten=(torch.ops.aten.unflatten.int,))
+def _lower_unflatten(mx, args, kwargs):
+    dim = _arg(args, kwargs, 1, "dim")
+    sizes = _arg(args, kwargs, 2, "sizes")
+    return mx.unflatten(args[0], dim, sizes)
 
 
 @mlx_lowering("index_select", aten=(torch.ops.aten.index_select.default,))
