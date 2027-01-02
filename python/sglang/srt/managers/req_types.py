@@ -270,6 +270,15 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     def is_image(self):
         return self.modality == Modality.IMAGE
 
+    def image_patch_count_from_hw(self) -> Optional[int]:
+        """Read the pre-merge ViT grid stored by DeepSeek-V4.1 on the host."""
+        data = self.model_specific_data
+        h, w = data.get("n_vit_h"), data.get("n_vit_w")
+        # Exact types exclude bools and avoid synchronizing on tensor values.
+        if type(h) is int and type(w) is int and h > 0 and w > 0:
+            return h * w
+        return None
+
     def raw_vit_patch_count(self) -> int:
         if not (self.is_image() or self.is_video()) or (
             self.precomputed_embeddings is not None
@@ -298,6 +307,10 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             ):
                 raise ValueError(f"Invalid {key} for the configured ViT patch budget")
             return sum(math.prod(map(int, row)) for row in grid)
+        if self.is_image():
+            count = self.image_patch_count_from_hw()
+            if count is not None:
+                return count
         raise ValueError(
             f"The configured ViT patch budget requires a patch grid for "
             f"each raw {self.modality.name.lower()} from the processor."
