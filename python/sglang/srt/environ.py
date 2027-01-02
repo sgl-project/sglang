@@ -1582,7 +1582,11 @@ class Envs:
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
-    # can increase memory usage during NPU compiled graph capture.
+    # can increase memory usage during NPU compiled graph capture. It also
+    # regresses small decode batches: on Ascend 910B3 (bf16, heads=16,
+    # head_dim=128, page_size=128) ~16 rows cost ~185 us via the fused op vs
+    # ~67 us for two scatter_nd_update calls, with identical K/V. The fused op
+    # only pays off at large row counts (e.g. long verify batches).
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the
     # Ascend DeepEP library; the MTP draft-build scopes override it to False).
