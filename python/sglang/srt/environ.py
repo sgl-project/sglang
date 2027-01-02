@@ -2708,6 +2708,8 @@ class Envs:
     # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
     # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
+    # Single-kernel fused gfx950 HIP SWA verify (in-WG/cross-WG split-K + RMSNorm + sigmoid gate).
+    SGLANG_ROCM_MUSE_FUSED_SWA_VERIFY = EnvBool(True)
     # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
     # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
     # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.

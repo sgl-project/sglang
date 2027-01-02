@@ -155,6 +155,16 @@ from sglang.kernels.ops.attention.swa_verify_splitkv import (
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     DEFERRAL as _VERIFY_REDUCE_DEFERRAL,
 )
+from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
+    FUSED_NORM_GATE_DONE as _FUSED_NORM_GATE_DONE,
+)
+
+try:
+    from sglang.kernels.ops.attention.muse_swa_verify_fused import (
+        muse_swa_verify_fused,
+    )
+except Exception:
+    muse_swa_verify_fused = None
 
 # The gfx950 FlyDSL kernels stall graph capture on gfx1250, which has its own implementation.
 if is_gfx95_supported():
@@ -365,6 +375,19 @@ def _is_gfx1250_device() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _is_gfx950_device() -> bool:
+    try:
+        return (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).gcnArchName.split(":")[0]
+            == "gfx950"
+        )
+    except Exception:
+        return False
+
+
 def _defer_or_merged(result, v_descale) -> None:
     # A deferred call returns the (partial, maximum, denom) of its merge; the model merges them itself.
     if isinstance(result, tuple):
@@ -389,6 +412,7 @@ def _muse_verify_attention(
     sinks,
     fp8: bool,
     tlx: bool,
+    swa_fused: bool,
 ) -> bool:
     """Muse Spark target verify (8 tokens x GQA 8, head_dim 64, FP8 KV in 16-token
     pages) on the verify kernels; False leaves the call to unified_attention.
@@ -473,6 +497,40 @@ def _muse_verify_attention(
             )  # fmt: skip
             return True
     if sliding_window == 2047 and window_size[1] == 0:
+        if (
+            swa_fused
+            and muse_swa_verify_fused is not None
+            and _is_gfx950_device()
+            and num_kv_heads in (2, 4)
+            and num_seqs * num_kv_heads >= 8
+            and q.stride(-1) == 1
+            and k.stride(-1) == 1
+            and v.stride(-1) == 1
+            and out.stride(-1) == 1
+            and block_table.dtype == torch.int32
+            and block_table.stride(-1) == 1
+        ):
+            seq_k = seqused_k_i32 if seqused_k_i32 is not None else seqused_k
+            if seq_k.dtype in (torch.int32, torch.int64) and seq_k.is_contiguous():
+                fuse_ng = _VERIFY_REDUCE_DEFERRAL.can_fuse_norm_gate()
+                muse_swa_verify_fused(
+                    q,
+                    k,
+                    v,
+                    out,
+                    seq_k,
+                    block_table,
+                    softmax_scale,
+                    k_descale,
+                    v_descale,
+                    window=sliding_window,
+                    gate=_VERIFY_REDUCE_DEFERRAL.gate if fuse_ng else None,
+                    eps=_VERIFY_REDUCE_DEFERRAL.eps if fuse_ng else 1e-5,
+                    apply_norm_gate=fuse_ng,
+                )
+                if fuse_ng:
+                    _VERIFY_REDUCE_DEFERRAL.state = _FUSED_NORM_GATE_DONE
+                return True
         if (
             gqa_verify_flydsl is not None
             and num_kv_heads in (2, 4)
@@ -1344,6 +1402,11 @@ class AiterAttnBackend(AttentionBackend):
             self.use_muse_verify
             and is_gfx95_supported()
             and envs.SGLANG_ROCM_MUSE_VERIFY_TLX.get()
+        )
+        self.muse_verify_swa_fused = (
+            self.use_muse_verify
+            and is_gfx95_supported()
+            and envs.SGLANG_ROCM_MUSE_FUSED_SWA_VERIFY.get()
         )
         self.muse_extend_fp8_q = (
             self.use_muse_attention_paths and envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.get()
@@ -5551,6 +5614,7 @@ class AiterAttnBackend(AttentionBackend):
                             sinks,
                             self.muse_verify_fp8,
                             self.muse_verify_tlx,
+                            self.muse_verify_swa_fused,
                         )
                     ):
                         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
