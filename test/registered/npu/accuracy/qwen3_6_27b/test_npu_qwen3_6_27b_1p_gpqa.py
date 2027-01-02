@@ -91,13 +91,20 @@ class TestNPUQwen3_6_27B_1P_In64k_Out1k_Prefix90_gpqa(TestNpuAccuracyTestCaseBas
     envs = QWEN3_6_27B_64K_PREFIX_ENVS
     other_args = QWEN3_6_27B_64K_PREFIX_OTHER_ARGS
     max_retries = 2
+    # Baseline restored to the ModelScope Qwen3.6-27B GPQA Diamond result (87.8)
+    # to validate the recommended sampling config against it.
     accuracy = 0.878
     datasets = ["gpqa_diamond"]
     few_shot_num = 0
     eval_batch_size = 64
     generation_config = {
-        "max_tokens": 81920,
-        "temperature": 0,
+        "max_tokens": 131072,
+        "temperature": 1,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
         "extra_body": {
             "chat_template_kwargs": {"enable_thinking": True},
         },
