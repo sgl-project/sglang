@@ -13,6 +13,7 @@ from sglang.srt.function_call.base_format_detector import (
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
+    ToolCallParseError,
     _GetInfoFunc,
 )
 from sglang.srt.function_call.glm_xml import (
@@ -20,6 +21,7 @@ from sglang.srt.function_call.glm_xml import (
     ARG_VALUE_END_TAG,
     KEY_START_STATES,
     StreamState,
+    closed_call_error,
     unique_argument_pairs,
 )
 from sglang.srt.function_call.utils import _convert_to_number, safe_literal_eval
@@ -294,6 +296,7 @@ class Glm47MoeDetector(BaseFormatDetector):
     def __init__(self):
         super().__init__()
         self.use_full_assistant_constraint = False
+        self.parse_error: Optional[ToolCallParseError] = None
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         # An unclosed trailing call matches the second branch, with group 1 unset,
@@ -341,6 +344,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         :param tools: List of available tools.
         :return: StreamingParseResult with normal text and parsed tool calls.
         """
+        self.parse_error = None
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
 
@@ -383,7 +387,10 @@ class Glm47MoeDetector(BaseFormatDetector):
 
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": arguments}
-                calls.extend(self.parse_base_json(match_result, tools))
+                parsed = self.parse_base_json(match_result, tools)
+                if parsed:
+                    self.parse_error = self.parse_error or closed_call_error(func_args)
+                calls.extend(parsed)
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
@@ -680,6 +687,7 @@ class Glm47MoeDetector(BaseFormatDetector):
             List of tool call items to add
         """
         calls = []
+        self.parse_error = self.parse_error or closed_call_error(func_args_raw)
 
         if self._buffer_arguments:
             arguments = self._parse_argument_pairs(

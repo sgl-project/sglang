@@ -12,6 +12,7 @@ from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
+    ToolCallParseError,
     _GetInfoFunc,
 )
 from sglang.srt.function_call.glm_xml import (
@@ -19,6 +20,7 @@ from sglang.srt.function_call.glm_xml import (
     ARG_VALUE_END_TAG,
     KEY_START_STATES,
     StreamState,
+    closed_call_error,
     unique_argument_pairs,
 )
 from sglang.srt.function_call.utils import (
@@ -296,6 +298,7 @@ class Glm4MoeDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
+        self.parse_error: Optional[ToolCallParseError] = None
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         # An unclosed trailing call matches the second branch and yields "" (skipped
@@ -360,6 +363,7 @@ class Glm4MoeDetector(BaseFormatDetector):
         :param tools: List of available tools.
         :return: StreamingParseResult with normal text and parsed tool calls.
         """
+        self.parse_error = None
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
         if self.bot_token not in text:
@@ -381,7 +385,10 @@ class Glm4MoeDetector(BaseFormatDetector):
 
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": arguments}
-                calls.extend(self.parse_base_json(match_result, tools))
+                parsed = self.parse_base_json(match_result, tools)
+                if parsed:
+                    self.parse_error = self.parse_error or closed_call_error(func_args)
+                calls.extend(parsed)
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
@@ -751,6 +758,9 @@ class Glm4MoeDetector(BaseFormatDetector):
                             )
 
                     if is_tool_end == self.eot_token:
+                        self.parse_error = self.parse_error or closed_call_error(
+                            func_args_raw
+                        )
                         # The first key opens the object even if its value is missing.
                         suffix = "{}" if self._stream_state == StreamState.INIT else "}"
                         calls.append(
