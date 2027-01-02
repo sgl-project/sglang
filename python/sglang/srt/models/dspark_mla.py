@@ -709,8 +709,8 @@ def _plain_yarn_rope(config) -> DeepseekScalingRotaryEmbedding:
 
 
 class _MistralLarge4DSparkMLP(DFlashMLP):
-    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
-        super().__init__(config, quant_config=quant_config, prefix=prefix)
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
         self._gate_up_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
         self._down_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
 
@@ -776,7 +776,7 @@ class _MistralLarge4DSparkMLADecoderLayer(MistralDSparkMLADecoderLayer):
             **kwargs,
         )
         mlp_prefix = f"{prefix}.mlp" if prefix else ""
-        self.mlp = _MistralLarge4DSparkMLP(
+        self.mlp = _MistralLarge4DSparkMLP.from_config(
             config=config, quant_config=quant_config, prefix=mlp_prefix
         )
 

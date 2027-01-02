@@ -444,6 +444,8 @@ def mistral_large_4_dspark_draft_config(
         {
             "architectures": ["MistralLarge4DSparkModel"],
             "num_hidden_layers": num_layers,
+            # Ignore the target's MoE schedule for the bundled dense draft.
+            "ffn_layer_types": ["dense"] * num_layers,
             "layer_types": ["full_attention" if window is None else "sliding_attention"]
             * num_layers,
             "sliding_window": window,

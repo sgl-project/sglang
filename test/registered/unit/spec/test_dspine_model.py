@@ -44,13 +44,15 @@ class ReferenceAttention(nn.Module):
 
 
 class ReferenceMLP(nn.Linear):
-    def __init__(self, *, config, quant_config, prefix):
-        super().__init__(config.hidden_size, config.hidden_size, bias=False)
+    @classmethod
+    def from_spec(cls, dense, hidden_size, *, quant_config, prefix):
+        return cls(hidden_size, hidden_size, bias=False)
 
 
 def draft():
     config = bridge_config()
     config.is_causal = True
+    config.intermediate_size = config.hidden_size
     with (
         published_topology(),
         patch.object(DSpineDecoderLayer, "attention_cls", ReferenceAttention),
