@@ -178,6 +178,8 @@ class MiniMaxH3VideoModelAdapter:
                 "audio_flow_shift": self._positive_finite_extra(
                     request, "audio_flow_shift"
                 ),
+                "sampler": _parse_extra_value(_extra_value(request, "sampler"))
+                or "euler",
                 "task": canonical_minimax_h3_task(
                     _parse_extra_value(_extra_value(request, "task"))
                 ),

@@ -236,6 +236,157 @@ def test_inplace_target_update_matches_scheduler_math():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "sigmas", [[1.0], [1.0, 1.0, 0.0], [0.5, 0.8, 0.0], [1.0, float("nan")]]
+)
+def test_res_rejects_invalid_schedules(sigmas):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.sampling import (
+        MiniMaxH3RESHistory,
+    )
+
+    with pytest.raises(ValueError):
+        MiniMaxH3RESHistory(sigmas)
+
+
+def test_res_integrates_denoised_estimate_linear_in_log_sigma():
+    """An affine denoised estimate has an independently integrable ODE."""
+    import math
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.sampling import (
+        MiniMaxH3RESHistory,
+    )
+
+    sigmas = [1.0, 0.8, 0.3, 0.1, 0.0]
+    history = MiniMaxH3RESHistory(sigmas)
+    state = torch.tensor([2.0], dtype=torch.float64)
+    a, b = 0.4, 0.7
+    history.update(state, torch.tensor([a], dtype=torch.float64), 0)
+    # Caller supplies the Euler startup update.
+    state.copy_(0.8 * state + 0.2 * a)
+    for step in (1, 2):
+        curr, nxt = sigmas[step : step + 2]
+        d = a + b * math.log(curr)
+        ratio = nxt / curr
+        h = math.log(curr / nxt)
+        expected = ratio * state + (1 - ratio) * d + b * (1 - ratio - h)
+        assert history.update(state, torch.tensor([d], dtype=torch.float64), step)
+        torch.testing.assert_close(state, expected, atol=1e-14, rtol=1e-14)
+    assert not history.update(
+        state, torch.tensor([a + b * math.log(0.1)], dtype=torch.float64), 3
+    )
+    assert history.previous is None
+    with pytest.raises(ValueError, match="once, in order"):
+        history.update(state, state, 3)
+
+
+def test_res_rejects_broadcastable_denoised_shape():
+    """Broadcasting must not silently change a modality's denoised estimate."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.sampling import (
+        MiniMaxH3RESHistory,
+    )
+
+    history = MiniMaxH3RESHistory([1.0, 0.5, 0.0])
+    with pytest.raises(ValueError, match="denoised shapes"):
+        history.update(torch.ones(2, 96), torch.ones(1, 96), 0)
+    assert history.step_index == 0
+    assert history.previous is None
+
+
+@pytest.mark.parametrize(
+    "sampler,rollout,error",
+    [
+        ("unknown", False, "sampler must be"),
+        ("res_multistep", True, "does not support rollout"),
+    ],
+)
+def test_res_sampling_params_reject_unsupported_requests(sampler, rollout, error):
+    from sglang.multimodal_gen.configs.sample.minimax_h3 import (
+        MiniMaxH3SamplingParams,
+    )
+
+    with pytest.raises(ValueError, match=error):
+        params = MiniMaxH3SamplingParams(task="t2va", sampler=sampler, rollout=rollout)
+        params._validate()
+
+
+def test_res_sampler_is_explicitly_lowered_from_video_request():
+    from sglang.multimodal_gen.configs.sample.minimax_h3 import (
+        MiniMaxH3SamplingParams,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
+        VideoGenerationsRequest,
+    )
+
+    assert "sampler" in MiniMaxH3SamplingParams.video_request_extra_fields()
+    for sampler in ("euler", "res_multistep"):
+        request = VideoGenerationsRequest(
+            prompt="a dog on a beach",
+            task="t2va",
+            conditions=[],
+            target={"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5},
+            sampler=sampler,
+        )
+        lowered = MiniMaxH3SamplingParams.lower_video_request_kwargs(request, {})
+        assert lowered["sampler"] == sampler
+    lowered = MiniMaxH3SamplingParams.lower_video_request_kwargs(
+        VideoGenerationsRequest(prompt="a dog on a beach", task="t2va"), {}
+    )
+    assert lowered["sampler"] == "euler"
+
+
+@pytest.mark.parametrize("mode", ["t2va", "fl2va", "ref2va"])
+def test_res_full_loop_preserves_anchors_and_one_forward_per_step(mode):
+    branch = _branch(mode)
+    video = torch.ones(branch.img_pos.numel(), 96)
+    audio = torch.ones(branch.audio_pos.numel(), 32)
+    calls = []
+
+    def forward(_model, _kwargs, step):
+        calls.append(step)
+        return (
+            torch.full((int(branch.update_mask.sum()), 96), 0.2),
+            torch.full((branch.audio_pos.numel(), 32), -0.3),
+        )
+
+    kwargs = {
+        "model": SimpleNamespace(prepare_adaln_plans=lambda _: None),
+        "model_forward": forward,
+        "positive": branch,
+        "initial_video_rows": video,
+        "initial_audio_rows": audio,
+        "keyframe_cond_rows": video[: branch.video_target_start]
+        if branch.video_target_start
+        else None,
+        "audio_ref_rows": audio[: branch.audio_target_start]
+        if branch.audio_target_start
+        else None,
+        "sigmas_video": [1.0, 0.7, 0.2, 0.0],
+        "sigmas_audio": [1.0, 0.8, 0.1, 0.0],
+        "device": torch.device("cpu"),
+        "sampler": "res_multistep",
+    }
+    result = minimax_h3_denoise_loop(**kwargs)
+    assert calls == [0, 1, 2]
+    torch.testing.assert_close(
+        result[0][: branch.video_target_start], video[: branch.video_target_start]
+    )
+    torch.testing.assert_close(
+        result[1][: branch.audio_target_start], audio[: branch.audio_target_start]
+    )
+    # Running again must not reuse the previous request's solver history.
+    repeated = minimax_h3_denoise_loop(**kwargs)
+    for first, second in zip(result, repeated):
+        torch.testing.assert_close(first, second, rtol=0, atol=0)
+    # Two intervals are both endpoints: RES must preserve Euler bit for bit.
+    kwargs["sigmas_video"] = [1.0, 0.2, 0.0]
+    kwargs["sigmas_audio"] = [1.0, 0.1, 0.0]
+    res = minimax_h3_denoise_loop(**kwargs)
+    kwargs["sampler"] = "euler"
+    euler = minimax_h3_denoise_loop(**kwargs)
+    for first, second in zip(res, euler):
+        torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
 def test_local_text_layout_is_a_contiguous_prefix_per_ulysses_rank():
     for mode in ("t2va", "fl2va", "ref2va"):
         branch = _branch(mode)
