@@ -639,6 +639,33 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self.assertEqual(m.device_prefix_len, 0)
         cache.sanity_check()
 
+    @requires(
+        lambda cfg: cfg.components == (ComponentType.FULL,) and cfg.page_size == 4,
+        "three full KV pages",
+    )
+    def test_checkpoint_rebinds_overlap_between_protected_prefix_and_new_tail(self):
+        cache, allocator, pool = build_fixture(self.cfg)
+        ps = self.cfg.page_size
+        tokens = self._make_seq(1, 3)
+        req, own = self._make_inflight_req(cache, allocator, pool, tokens)
+        peer, other = self._make_inflight_req(cache, allocator, pool, tokens[: 2 * ps])
+
+        # The peer publishes page two while the first request holds page one.
+        cache.checkpoint(req, up_to=ps)
+        cache.checkpoint(peer, up_to=2 * ps)
+        cache.checkpoint(req, up_to=3 * ps)
+
+        expected = torch.cat((own[:ps], other[ps:], own[2 * ps :]))
+        self.assertEqual(req.kv.cache_protected_len, 3 * ps)
+        torch.testing.assert_close(
+            pool.req_to_token[req.kv.req_pool_idx, : 3 * ps],
+            expected,
+            check_dtype=False,
+        )
+        cache.unlock(peer.lock)
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
     def test_checkpoint_mid_flight(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
 
