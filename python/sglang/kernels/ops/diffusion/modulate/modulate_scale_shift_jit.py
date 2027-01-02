@@ -93,7 +93,15 @@ def can_use_modulate_scale_shift_cuda(
 def modulate_scale_shift(
     x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor
 ) -> torch.Tensor:
-    """Use the bit-exact CUDA fast path when supported, otherwise eager."""
+    """Use the bit-exact fast path when supported, otherwise eager."""
+    if x.device.type == "npu" and not torch.compiler.is_compiling():
+        from sglang.kernels.ops.diffusion.modulate.modulate_residual_npu_triton import (
+            try_modulate_scale_shift_npu,
+        )
+
+        out = try_modulate_scale_shift_npu(x, scale, shift)
+        if out is not None:
+            return out
     if can_use_modulate_scale_shift_cuda(x, scale, shift):
         return modulate_scale_shift_cuda(x, scale, shift)
     return x * (1 + scale[:, None]) + shift[:, None]

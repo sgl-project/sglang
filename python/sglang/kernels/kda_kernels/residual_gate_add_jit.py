@@ -358,6 +358,18 @@ def residual_gate_add(
     """
     update, peer = split_partials(update)
     if residual.dtype in _BIT_EXACT_DTYPES:
+        if (
+            residual.device.type == "npu"
+            and peer is None
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.diffusion.modulate.modulate_residual_npu_triton import (
+                try_residual_gate_add_npu,
+            )
+
+            out = try_residual_gate_add_npu(residual, update, gate)
+            if out is not None:
+                return out
         mode = _route(residual, update, gate, peer)
         if mode is not None:
             return _residual_gate_add_custom_op(residual, update, gate, mode, peer)
