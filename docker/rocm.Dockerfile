@@ -704,10 +704,18 @@ RUN pip uninstall -y aiter
 # block AITER_COMMIT overrides that predate that rule. The working tree was just
 # produced by a fresh `git clone` above, so there are no real user changes to
 # preserve.
+# The gfx1250 pin predates two unified_attention fixes, ROCm/aiter#10169 and #10198: it
+# crashes on a query-head count or a query-to-KV head ratio that is not a power of 2.
+# Cherry-pick them until a pin bump brings them in.
 # apply fix for v4 fp4 indexer, may be removed in next aiter upgrade
 RUN git clone ${AITER_REPO} \
  && cd aiter \
  && git checkout -f ${AITER_COMMIT} \
+ && if [ "${AITER_COMMIT}" = "e279372e3fbc85aec5c56224e53faf5168d0bb5e" ]; then \
+      git cherry-pick --no-commit \
+        00c519143bff56e85957740d7559d3484f6548d6 \
+        8a8d7bc6afe30bf740c963d9fee399dd42881c95; \
+    fi \
  && sed -i 's/from functools import lru_cache/from functools import cache/' aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py \
  && sed -i 's/@lru_cache(maxsize=32)/@cache/' aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py \
  && git submodule update --init --recursive \
