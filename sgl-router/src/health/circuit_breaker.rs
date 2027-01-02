@@ -167,10 +167,21 @@ impl CircuitBreaker {
         })
     }
 
+    /// Record a successful response.
+    ///
+    /// - **Closed:** clears `consecutive_failures`.
+    /// - **HalfOpen:** closes the breaker and clears `consecutive_failures`.
+    /// - **Open:** no-op. `allow` / `acquire` gate admission, not completion,
+    ///   so an already-in-flight request admitted before the breaker tripped
+    ///   can finish while `Open`; it must not prematurely close the breaker
+    ///   before `cool_down` elapses and a half-open probe succeeds. Use
+    ///   [`reset`](Self::reset) to force an `Open` breaker closed.
     pub fn record_success(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.consecutive_failures = 0;
-        g.state = State::Closed;
+        if matches!(g.state, State::Closed | State::HalfOpen { .. }) {
+            g.consecutive_failures = 0;
+            g.state = State::Closed;
+        }
     }
 
     /// Force the breaker Closed with a clean failure streak, whatever its state.
@@ -411,5 +422,28 @@ mod tests {
             0,
             "backpressure alone must never open the breaker, regardless of volume",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn success_while_open_does_not_close_before_cooldown() {
+        let b = cb(1, 30);
+        let in_flight = b.acquire().unwrap();
+        b.record_failure();
+        assert_eq!(b.snapshot().state_code, 1);
+        assert!(!b.would_allow());
+
+        // Late completion of an in-flight request must not close an Open breaker.
+        b.record_success();
+        in_flight.disarm();
+        assert_eq!(b.snapshot().state_code, 1);
+        assert!(!b.would_allow());
+
+        // Recovery still happens once cooldown elapses and a probe succeeds.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(b.allow());
+        assert_eq!(b.snapshot().state_code, 2);
+        b.record_success();
+        assert_eq!(b.snapshot().state_code, 0);
+        assert!(b.would_allow());
     }
 }
