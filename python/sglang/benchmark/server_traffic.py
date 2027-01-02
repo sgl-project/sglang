@@ -183,7 +183,8 @@ def _normalize_round_messages(turn: Any) -> Optional[List[Dict[str, str]]]:
         and turn
         and all(isinstance(m, dict) and "role" in m and "content" in m for m in turn)
     ):
-        return [{"role": m["role"], "content": m["content"]} for m in turn]
+        fields = ("role", "content", "name", "tool_call_id")
+        return [{key: m[key] for key in fields if key in m} for m in turn]
     return None
 
 
