@@ -159,6 +159,7 @@ Several norms look interchangeable and are not. Start here.
 | `head_rmsnorm_fp32_bitexact` | Triton | ATen-ordered FP32 RMS, learned weight and FP32 output | Vidu S3 refiner Q/K, 128-wide token-major heads, before rotary embedding |
 | `rmsnorm_indexed_scale_bitexact` | Triton | ATen-ordered FP32 RMS and scale, BF16 round before residual | Vidu S3 refiner, 4096-wide rows with shared or per-token scale |
 | `rmsnorm_cast_before_weight_modulate_bitexact` | Triton | ATen-ordered FP32 reduction and exact BF16 modulation | MOSS-Image BSC, width 3072 |
+| `moss_norm_modulate_npu` / `moss_gated_resnorm_modulate_npu` | Triton (Ascend NPU) | lossless (FP32 variance, BF16 cast-before-weight, exact BF16 residual-gate add) | MOSS-Image DiT blocks on Ascend NPU, gated by `request_allows_lossless()` |
 | `fuse_scale_shift_kernel` | Triton | close | contiguous BLC; scalar/row/token modulation plus causal-video `[B, F, 1, C]`, using a static capped power-of-two tile to avoid request-time autotuning |
 | `fused_rmsnorm_scale_shift_bitexact` | Triton | bit-exact vs flashinfer CuTe RMSNorm + aten modulate | bf16, contiguous rows, `H == 64 * threads_per_row` |
 | `fused_scale_residual_rmsnorm_scale_shift_bitexact` | Triton | bit-exact, incl. the preceding residual-gate add | as above |
@@ -215,6 +216,7 @@ tensor copy at each residual site.
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
 | `fused_situ_softcap_mul_bitexact` | Triton | bit-exact vs MOSSImage's nine-op BF16 SiTU chain | CUDA BF16 `[B, S, D]`, dense rows or strided halves of a packed FFN projection; first-use verification in the model wrapper |
+| `moss_situ_softcap_mul_npu` | Triton (Ascend NPU) | lossless (explicit per-op BF16 rounding via `2*sigmoid(2*u)-1`) | Ascend NPU BF16 `[B, S, D]` dense or packed FFN halves for MOSS-Image, gated by `request_allows_lossless()` |
 
 ### RoPE / QK-norm
 
@@ -226,6 +228,7 @@ tensor copy at each residual site.
 | `try_fused_flux2_qkv_epilogue` | KDA (JIT CUDA) | bit-exact vs the selected BF16 chain; applies to FLUX.2 QK RMSNorm + RoPE + joint QKV packing |
 | `try_fused_qwen_qkv_epilogue` | JIT CUDA | bit-exact vs the selected BF16 chain; applies to Qwen-Image QK RMSNorm + RoPE + joint QKV writes on SM90+ |
 | `rmsnorm_cast_before_weight_rope_bitexact` | Triton | ATen-ordered RMSNorm plus exact BF16 rotate-half RoPE, MOSS-Image width 128 |
+| `moss_qk_rmsnorm_rope_npu` | Triton (Ascend NPU) | lossless persistent token-looped head-tiled Q/K RMSNorm (BF16 cast-before-weight) + NeoX rotate-half RoPE on strided QKV views, MOSS-Image width 128, gated by `request_allows_lossless()` |
 | `fused_rope_rotate_half_bitexact` | Triton | separate BF16 rounding after each product and the sum; HiDream-O1-Image reuses it for contiguous Q/K with first-call verification and eager fallback |
 | `fused_rope_rotate_half_fp32` | Triton | paired split-half Q/K RoPE with separately rounded FP32 products and sum before the FP16/BF16 cast; Anima verifies each new signature against eager |
 | `prepare_rmsnorm_rope_rotate_half_fp32` | Triton | Anima SM103 self-attention, BF16 per-head RMSNorm rounded before split-half FP32 RoPE, verified per signature |

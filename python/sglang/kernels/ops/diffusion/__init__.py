@@ -59,12 +59,21 @@ _EXPORTS: dict[str, str] = {
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
+    "can_defer_moss_gated_residual_npu": "norm.moss_image_fusions_npu_triton",
     "can_use_moss_gated_resnorm": "norm.moss_image_fusions_jit",
+    "can_use_moss_gated_resnorm_npu": "norm.moss_image_fusions_npu_triton",
     "can_use_moss_norm_modulate": "norm.moss_image_fusions_jit",
+    "can_use_moss_norm_modulate_npu": "norm.moss_image_fusions_npu_triton",
     "can_use_moss_qk_rmsnorm_rope": "norm.moss_image_fusions_jit",
+    "can_use_moss_qk_rmsnorm_rope_npu": "norm.moss_image_fusions_npu_triton",
+    "can_use_moss_situ_npu": "norm.moss_image_fusions_npu_triton",
+    "moss_gated_resnorm_modulate_npu": "norm.moss_image_fusions_npu_triton",
     "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
+    "moss_norm_modulate_npu": "norm.moss_image_fusions_npu_triton",
     "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
+    "moss_qk_rmsnorm_rope_npu": "norm.moss_image_fusions_npu_triton",
     "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
+    "moss_situ_softcap_mul_npu": "norm.moss_image_fusions_npu_triton",
     "can_use_ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
     "can_use_ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
     "can_use_ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
@@ -710,8 +719,32 @@ _register(
     KernelBackend.JIT,
     op="moss_gated_resnorm_modulate",
 )
+_register(
+    "moss_gated_resnorm_modulate_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="moss_gated_resnorm_modulate",
+)
 _register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
+_register(
+    "moss_norm_modulate_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="moss_norm_modulate",
+)
 _register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
+_register(
+    "moss_qk_rmsnorm_rope_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="moss_qk_rmsnorm_rope",
+)
+_register(
+    "moss_situ_softcap_mul_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="moss_situ_softcap_mul_npu",
+)
 _register("pixel_norm_silu", KernelBackend.TRITON)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (
