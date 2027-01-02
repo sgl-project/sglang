@@ -181,6 +181,13 @@ def _npu_lossless_fusions_enabled() -> bool:
     )
 
 
+def _has_global_forward_hooks() -> bool:
+    return bool(
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+    )
+
+
 def _situ_native(hidden, gate):
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (
         25.0 * torch.tanh(hidden / 25.0)
@@ -243,6 +250,7 @@ def _norm_modulate(norm, x, scale, shift):
     if (
         x.device.type == "npu"
         and _npu_lossless_fusions_enabled()
+        and not _has_global_forward_hooks()
         and type(norm) is _RMSNorm
         and not norm._forward_pre_hooks
         and not norm._forward_hooks
@@ -282,6 +290,7 @@ def _gated_resnorm_modulate(residual, update, gate, norm, scale, shift):
     if (
         residual.device.type == "npu"
         and _npu_lossless_fusions_enabled()
+        and not _has_global_forward_hooks()
         and type(norm) is _RMSNorm
         and not norm._forward_pre_hooks
         and not norm._forward_hooks
@@ -343,6 +352,7 @@ def _qk_norm_rope(q_norm, k_norm, q, k, rope, heads):
     if (
         q4.device.type == "npu"
         and _npu_lossless_fusions_enabled()
+        and not _has_global_forward_hooks()
         and type(q_norm) is _RMSNorm
         and type(k_norm) is _RMSNorm
         and not q_norm._forward_pre_hooks

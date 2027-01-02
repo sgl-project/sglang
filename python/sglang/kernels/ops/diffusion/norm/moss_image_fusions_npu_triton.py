@@ -110,6 +110,8 @@ def _is_plain_npu_tensor(
         return False
     if torch.is_grad_enabled() and t.requires_grad:
         return False
+    if t.is_neg():
+        return False
     if torch_npu is None or torch_npu.get_npu_format(t) not in _NPU_PLAIN_FORMATS:
         return False
     return True

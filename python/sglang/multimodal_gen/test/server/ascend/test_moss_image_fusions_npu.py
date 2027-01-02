@@ -158,6 +158,20 @@ def test_moss_image_npu_deterministic_and_lossless_guards():
     ):
         assert not moss_mod._npu_lossless_fusions_enabled()
 
+    # Global forward hooks must suppress norm-module bypasses.
+    assert not moss_mod._has_global_forward_hooks()
+    h1 = torch.nn.modules.module.register_module_forward_pre_hook(lambda m, inp: None)
+    try:
+        assert moss_mod._has_global_forward_hooks()
+    finally:
+        h1.remove()
+    h2 = torch.nn.modules.module.register_module_forward_hook(lambda m, inp, out: None)
+    try:
+        assert moss_mod._has_global_forward_hooks()
+    finally:
+        h2.remove()
+    assert not moss_mod._has_global_forward_hooks()
+
 
 @pytest.mark.skipif(not HAS_NPU, reason="Ascend NPU required")
 @pytest.mark.parametrize(
@@ -364,6 +378,15 @@ def test_moss_image_npu_guards():
             assert not can_use_moss_qk_rmsnorm_rope_npu(
                 q, q, qw, qw, cs, cs, eps=bad_eps
             )
+
+    # Lazy-negative views rejected (storage pointer holds unnegated values).
+    with torch.no_grad():
+        assert not can_use_moss_situ_npu(x._neg_view(), x)
+        assert not can_use_moss_norm_modulate_npu(x, w.detach()._neg_view(), m, m)
+        assert not can_use_moss_gated_resnorm_npu(x, x, m._neg_view(), w, m, m)
+        assert not can_use_moss_qk_rmsnorm_rope_npu(
+            q, q, qw.detach()._neg_view(), qw, cs, cs
+        )
 
     # FRACTAL_NZ (format 29) rejected
     import torch_npu
