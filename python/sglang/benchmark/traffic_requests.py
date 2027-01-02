@@ -174,6 +174,15 @@ def _combine_openai_chat_content(message: Dict[str, Any]) -> str:
     return reasoning + (message.get("content") or "")
 
 
+def _record_chat_interruption(
+    choice: Dict[str, Any], output: RequestFuncOutput
+) -> None:
+    # An interrupted choice can still be followed by usage and [DONE].
+    reason = choice.get("finish_reason")
+    if reason in ("abort", "server_interrupted") and not output.error:
+        output.error = f"Chat generation interrupted (finish_reason={reason})"
+
+
 def _collect_openai_tool_call_texts(
     message: Dict[str, Any],
     choice_idx: int,
@@ -731,6 +740,7 @@ async def async_request_openai_chat_completions(
                                 "Missing or malformed choices in non-streaming chat response"
                             )
                         for choice in choices:
+                            _record_chat_interruption(choice, output)
                             choice_idx = choice.get("index")
                             choice_idx = 0 if choice_idx is None else choice_idx
                             message = choice.get("message") or {}
@@ -745,7 +755,7 @@ async def async_request_openai_chat_completions(
                         _finalize_generated_texts(
                             generated_chunks, output, tool_names, tool_args
                         )
-                        output.success = True
+                        output.success = not output.error
                         output.latency = time.perf_counter() - st
                         output.ttft = (
                             output.latency
@@ -815,6 +825,7 @@ async def async_request_openai_chat_completions(
                             # `reasoning_content`; count them like content.
                             frame_texts: List[str] = []
                             for choice in choices:
+                                _record_chat_interruption(choice, output)
                                 choice_idx = choice.get("index")
                                 choice_idx = 0 if choice_idx is None else choice_idx
                                 delta = choice.get("delta") or {}
@@ -844,7 +855,7 @@ async def async_request_openai_chat_completions(
                         _finalize_generated_texts(
                             generated_chunks, output, tool_names, tool_args
                         )
-                        output.success = True
+                        output.success = not output.error
                         output.latency = latency
                         output.output_len = output_len
                 else:
