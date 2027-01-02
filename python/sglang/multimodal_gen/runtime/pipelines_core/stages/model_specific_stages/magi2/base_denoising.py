@@ -72,6 +72,30 @@ from sglang.srt.environ import envs as srt_envs
 logger = init_logger(__name__)
 
 
+def _ssa2_partition(
+    grid: list[int], *, valid: int, sparsity: float, device: torch.device
+) -> tuple[int, int] | None:
+    """Return the sparse prefix length and the selected KV128 block count."""
+    video_tokens = math.prod(grid)
+    blocks = video_tokens // 64
+    n = blocks * 64
+    keep64 = blocks - math.floor(sparsity * blocks)
+    if (
+        not current_platform.is_cuda()
+        or device.type != "cuda"
+        or min(grid) < 1
+        or video_tokens > valid
+        or n >= valid
+        or not 12 <= keep64 < blocks
+        or 8 * blocks * blocks >= 2**31
+    ):
+        return None
+    sm = torch.cuda.get_device_capability(device)
+    if sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
+        return None
+    return n, (keep64 + 1) // 2
+
+
 def _generator(seed: int, stream: str, device="cpu") -> torch.Generator:
     digest = hashlib.sha256(f"{seed}:{stream}".encode()).digest()
     return torch.Generator(device).manual_seed(
@@ -996,7 +1020,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             ),
             dim=1,
         )
-        dim = server_args.pipeline_config.dit_config.arch_config.time_channel_dim
+        arch = server_args.pipeline_config.dit_config.arch_config
+        dim = arch.time_channel_dim
         features = sinusoidal_embedding_1d(dim, times.to(video.device) * 1000.0)
         sampler = batch.scheduler
         dt_v_all = dt_a_all = None
@@ -1027,6 +1052,23 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 "quality='exact'; use quality='lossless' or quality='high'."
             )
         self._maybe_enable_cache_dit(len(times), batch)
+        ssa2 = server_args.pipeline_config.ssa2_config
+        partition = None
+        # Only the generated video grid defines the sparse prefix. Visual
+        # references follow it even when grouped into the same modality.
+        if (
+            ssa2 is not None
+            and ssa2[1] < len(times)
+            and batch.sampling_params.quality == "high"
+            and first_frame is None
+            and not rollout
+            and self._ring_size(transformer, server_args) == 1
+            and arch.head_dim == 128
+            and arch.num_attention_heads == 8 * arch.num_query_groups
+        ):
+            partition = _ssa2_partition(
+                grid, valid=valid, sparsity=ssa2[0], device=video.device
+            )
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)
         batch.extra["_magi2_has_video_ref"] = bool(conditions.get("ref_videos"))
@@ -1050,6 +1092,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     if hasattr(transformer, "prepare_step_plan")
                     else None
                 )
+                dense_steps = ssa2[1] if partition is not None else len(times)
                 bcg_runner = (
                     self._maybe_get_bcg_runner(transformer)
                     if self._can_use_bcg(
@@ -1066,8 +1109,16 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 bcg_plan_kwargs = (
                     step_plan.bcg_kwargs() if bcg_runner is not None else None
                 )
+                attention_kwargs = {}
                 for i in range(len(times)):
                     self.check_cancelled(batch)
+                    if i == dense_steps:
+                        # The runner keys graphs by the partition tuple. Block IDs
+                        # remain data-dependent and are recomputed on every replay.
+                        attention_kwargs["ssa2_partition"] = partition
+                        logger.info_once(
+                            "MAGI-2 enabling SSA2 after %d dense steps.", dense_steps
+                        )
                     x[:v, :channels] = video.flatten(1).T
                     x[audio_start:audio_end] = audio
                     time = features[i].index_select(0, time_ids)
@@ -1098,14 +1149,24 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                                 time_features=time,
                                 plan_step_phase=step_phase,
                                 **bcg_plan_kwargs,
+                                **attention_kwargs,
                             )
                         elif step_plan is not None:
                             velocity = transformer(
-                                x, time_features=time, step_plan=step_plan
+                                x,
+                                time_features=time,
+                                step_plan=step_plan,
+                                **attention_kwargs,
                             )
                         else:
                             velocity = transformer(
-                                x, text, coords, modality, time, valid
+                                x,
+                                text,
+                                coords,
+                                modality,
+                                time,
+                                valid,
+                                **attention_kwargs,
                             )
                     deltas = (
                         {"dt_v": dt_v_all[i], "dt_a": dt_a_all[i]}
