@@ -19,6 +19,7 @@ import sys
 import unittest
 import uuid
 from http import HTTPStatus
+from pathlib import Path
 from typing import Optional
 from unittest.mock import Mock, patch
 
@@ -493,6 +494,85 @@ class TestPythonChatTemplateSegments(CustomTestCase):
             "<|assistant|><think>reason</think>answer<|assistant|><think>"
         )
         self.assertEqual(result.prompt_ids[-len(suffix) :], suffix)
+
+
+class TestQwen38ReasoningEffortTiers(CustomTestCase):
+    """A Qwen3.8 checkpoint served with the qwen4 parser gets efforts mapped onto
+    its template's tiers (xhigh, medium, low), not Qwen4's (it rejects "high")."""
+
+    PARITY_FIXTURE = (
+        Path(__file__).resolve().parents[5]
+        / "rust/sglang-processor/tests/fixtures/parity/qwen3.8-flash-next.json"
+    )
+
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(model_path="dummy", default_chat_template_kwargs=None),
+            role="tokenizer",
+        )
+        fixture = json.loads(self.PARITY_FIXTURE.read_text())
+        backend = BackendTokenizer(
+            tokenizer_models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]")
+        )
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        self.tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend, unk_token="[UNK]", eos_token="<|im_end|>"
+        )
+        self.tokenizer.add_special_tokens(
+            {"additional_special_tokens": ["<|im_start|>", "<think>", "</think>"]}
+        )
+        self.tokenizer.chat_template = fixture["chat_template"]
+        tokenizer_manager = _MockTokenizerManager()
+        tokenizer_manager.tokenizer = self.tokenizer
+        tokenizer_manager.server_args.reasoning_parser = "qwen4"
+        tokenizer_manager.model_config.hf_config.model_type = fixture["config"][
+            "model_type"
+        ]
+        template_manager = _MockTemplateManager()
+        template_manager.chat_template_name = None
+        self.chat = OpenAIServingChat(tokenizer_manager, template_manager)
+        self.messages = [{"role": "user", "content": "Hi"}]
+
+    def _prompt(self, **options):
+        rendered = []
+        render = self.tokenizer.apply_chat_template
+
+        def record(*args, **kwargs):
+            rendered.append(render(*args, **kwargs))
+            return rendered[-1]
+
+        request = ChatCompletionRequest(model="m", messages=self.messages, **options)
+        with patch.object(self.tokenizer, "apply_chat_template", side_effect=record):
+            self.chat._process_messages(request, is_multimodal=False)
+        return rendered[-1]
+
+    def test_efforts_map_onto_the_template_tiers(self):
+        xhigh, medium, low = (
+            {"reasoning_effort": tier} for tier in ("xhigh", "medium", "low")
+        )
+        cases = (
+            ({"chat_template_kwargs": {"enable_thinking": True}}, {}),
+            ({"reasoning_effort": "medium"}, medium),
+            ({"chat_template_kwargs": {"reasoning_effort": "medium"}}, medium),
+            ({"reasoning_effort": 0.5}, medium),
+            ({"reasoning_effort": "high"}, xhigh),
+            ({"reasoning_effort": "max"}, xhigh),
+            ({"reasoning_effort": "ultra"}, xhigh),
+            ({"reasoning_effort": "minimal"}, low),
+            ({"reasoning_effort": "none"}, {"enable_thinking": False}),
+        )
+        for options, template_kwargs in cases:
+            with self.subTest(options=options):
+                expected = self.tokenizer.apply_chat_template(
+                    self.messages,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    **template_kwargs,
+                )
+                self.assertEqual(self._prompt(**options), expected)
 
 
 class ServingChatTestCase(CustomTestCase):

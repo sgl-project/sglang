@@ -561,12 +561,17 @@ _QWEN4_REASONING_EFFORTS = {
     "ultra": "xhigh",
     "max": "xhigh",
 }
+# The qwen4 parser also serves Qwen3.8, whose templates take xhigh (their
+# default), medium and low instead of Qwen4's tiers.
+_QWEN38_REASONING_EFFORTS = {
+    **_QWEN4_REASONING_EFFORTS,
+    "medium": "medium",
+    "high": "xhigh",
+}
 
 
-def _qwen4_reasoning_effort(effort) -> str:
-    if isinstance(effort, str) and (
-        mapped := _QWEN4_REASONING_EFFORTS.get(effort.lower())
-    ):
+def _qwen4_reasoning_effort(effort, efforts: dict[str, str]) -> str:
+    if isinstance(effort, str) and (mapped := efforts.get(effort.lower())):
         return mapped
     if (
         isinstance(effort, (int, float))
@@ -575,14 +580,17 @@ def _qwen4_reasoning_effort(effort) -> str:
     ):
         if effort == 0:
             return "off"
-        return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
+        tier = "low" if effort < 1 / 3 else "medium" if effort < 2 / 3 else "xhigh"
+        return efforts[tier]
     raise ValueError(
         f"Unsupported reasoning_effort {effort!r} for Qwen4; expected one of "
-        f"{sorted(_QWEN4_REASONING_EFFORTS)} or a number in [0, 0.99]"
+        f"{sorted(efforts)} or a number in [0, 0.99]"
     )
 
 
-def _qwen4_thinking_kwargs(template_kwargs: dict) -> tuple[bool | None, str | None]:
+def _qwen4_thinking_kwargs(
+    template_kwargs: dict, efforts: dict[str, str]
+) -> tuple[bool | None, str | None]:
     enable = template_kwargs.get("enable_thinking")
     if enable is not None and not isinstance(enable, bool):
         raise ValueError(
@@ -591,7 +599,7 @@ def _qwen4_thinking_kwargs(template_kwargs: dict) -> tuple[bool | None, str | No
     effort = template_kwargs.get("reasoning_effort")
     if effort is None:
         return enable, None
-    effort = _qwen4_reasoning_effort(effort)
+    effort = _qwen4_reasoning_effort(effort, efforts)
     if enable is not None and enable != (effort != "off"):
         raise ValueError(
             "Conflicting thinking settings for Qwen4: "
@@ -601,28 +609,32 @@ def _qwen4_thinking_kwargs(template_kwargs: dict) -> tuple[bool | None, str | No
 
 
 def _normalize_qwen4_request(
-    request: ChatCompletionRequest, default_template_kwargs: dict
+    request: ChatCompletionRequest,
+    default_template_kwargs: dict,
+    efforts: dict[str, str],
 ) -> None:
     """Resolve thinking inputs into Qwen4's template kwargs; explicit kwargs win over defaults."""
     kwargs = dict(request.chat_template_kwargs or {})
     if request._enable_thinking_from_effort:
         kwargs.pop("enable_thinking", None)
-    enable, effort = _qwen4_thinking_kwargs(kwargs)
+    enable, effort = _qwen4_thinking_kwargs(kwargs, efforts)
     if effort is None:
         if request.reasoning_effort is not None:
-            effort = _qwen4_reasoning_effort(request.reasoning_effort)
+            effort = _qwen4_reasoning_effort(request.reasoning_effort, efforts)
         if enable is False:
             effort = "off"
         elif enable is True and effort == "off":
             effort = None
     if effort is None:
-        def_enable, def_effort = _qwen4_thinking_kwargs(default_template_kwargs)
+        def_enable, def_effort = _qwen4_thinking_kwargs(
+            default_template_kwargs, efforts
+        )
         if def_effort is None and def_enable is False:
             def_effort = "off"
         effort = (
             def_effort
             if enable is None
-            else (def_effort if def_effort not in (None, "off") else "high")
+            else (def_effort if def_effort not in (None, "off") else efforts["high"])
         )
     if effort is not None:
         kwargs["reasoning_effort"] = effort
@@ -1460,10 +1472,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self.uses_qwen4_thinking_kwargs = (
             self.is_qwen4_tokenizer
             or self.reasoning_parser == "qwen4"
-            or (
-                hasattr(self.tokenizer_manager.model_config, "hf_config")
-                and is_qwen4_checkpoint(self.tokenizer_manager.model_config.hf_config)
-            )
+            or is_qwen4_checkpoint(self.tokenizer_manager.model_config.hf_config)
         )
 
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
@@ -3571,6 +3580,13 @@ class OpenAIServingChat(OpenAIServingBase):
             result.reasoning_end_token_ids = list(token_ids)
         return result
 
+    def _qwen4_efforts(self) -> dict[str, str]:
+        if self.is_qwen4_tokenizer or is_qwen4_checkpoint(
+            self.tokenizer_manager.model_config.hf_config
+        ):
+            return _QWEN4_REASONING_EFFORTS
+        return _QWEN38_REASONING_EFFORTS
+
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
         """Reject a request-supplied chat_template, then settle the thinking and
         effort that rendering reads; repeating it changes nothing. Every render of
@@ -3591,7 +3607,9 @@ class OpenAIServingChat(OpenAIServingBase):
             _normalize_minimax_m3_request(request)
         if self.uses_qwen4_thinking_kwargs:
             # As for M3: the request's own inputs settle before defaults merge in.
-            _normalize_qwen4_request(request, self.default_chat_template_kwargs)
+            _normalize_qwen4_request(
+                request, self.default_chat_template_kwargs, self._qwen4_efforts()
+            )
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})
             for k, v in self.default_chat_template_kwargs.items():
@@ -3607,7 +3625,9 @@ class OpenAIServingChat(OpenAIServingBase):
             _normalize_minimax_m3_request(request)
         if self.uses_qwen4_thinking_kwargs:
             # The merge copied the resolved effort back onto the request.
-            _normalize_qwen4_request(request, self.default_chat_template_kwargs)
+            _normalize_qwen4_request(
+                request, self.default_chat_template_kwargs, self._qwen4_efforts()
+            )
         if self.is_qwen4_tokenizer and self.reasoning_parser:
             request.skip_special_tokens = False
 
