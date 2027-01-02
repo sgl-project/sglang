@@ -1437,10 +1437,9 @@ class UMBPStore(HiCacheStorage):
         if self.linker_pool_suffixes is not None:
             suffixes = [f"_{suffix}" for suffix in self.linker_pool_suffixes[pool_name]]
         elif pool_name == PoolName.MAMBA:
-            conv_num = len(getattr(host_pool, "conv_buffer", None) or [])
-            suffixes = [f"_{mha_suffix}_conv_{i}" for i in range(conv_num)]
-            if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
-                suffixes = [f"_{mha_suffix}_temporal"] + suffixes
+            suffixes = [
+                f"_{mha_suffix}_{name}" for name in host_pool.page_component_names()
+            ]
         elif components is not None and len(components) == 1:
             suffixes = [f"_{kv_rank_suffix}_{pool_name}"]
         elif components is not None and len(components) == 2:
