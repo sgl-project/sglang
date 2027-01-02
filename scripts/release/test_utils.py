@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import unittest
-from pathlib import Path
 
 from utils import compare_versions, normalize_version, parse_version, validate_version
 
@@ -38,22 +37,22 @@ class TestVersionUtils(unittest.TestCase):
 
     def test_parse_version_stable(self):
         """Test parsing stable version."""
-        self.assertEqual(parse_version("0.5.3"), (0, 5, 3, 0, 0))
-        self.assertEqual(parse_version("1.2.3"), (1, 2, 3, 0, 0))
-        self.assertEqual(parse_version("10.20.30"), (10, 20, 30, 0, 0))
+        self.assertEqual(parse_version("0.5.3"), (0, 5, 3, 1, 0))
+        self.assertEqual(parse_version("1.2.3"), (1, 2, 3, 1, 0))
+        self.assertEqual(parse_version("10.20.30"), (10, 20, 30, 1, 0))
 
     def test_parse_version_rc(self):
         """Test parsing release candidate versions."""
-        self.assertEqual(parse_version("0.5.3rc0"), (0, 5, 3, -1000, 0))
-        self.assertEqual(parse_version("0.5.3rc1"), (0, 5, 3, -999, 0))
-        self.assertEqual(parse_version("0.5.3rc2"), (0, 5, 3, -998, 0))
-        self.assertEqual(parse_version("0.5.3rc10"), (0, 5, 3, -990, 0))
+        self.assertEqual(parse_version("0.5.3rc0"), (0, 5, 3, 0, 0))
+        self.assertEqual(parse_version("0.5.3rc1"), (0, 5, 3, 0, 1))
+        self.assertEqual(parse_version("0.5.3rc2"), (0, 5, 3, 0, 2))
+        self.assertEqual(parse_version("0.5.3rc10"), (0, 5, 3, 0, 10))
 
     def test_parse_version_post(self):
         """Test parsing post-release versions."""
-        self.assertEqual(parse_version("0.5.3.post1"), (0, 5, 3, 0, 1))
-        self.assertEqual(parse_version("0.5.3.post2"), (0, 5, 3, 0, 2))
-        self.assertEqual(parse_version("0.5.3.post10"), (0, 5, 3, 0, 10))
+        self.assertEqual(parse_version("0.5.3.post1"), (0, 5, 3, 2, 1))
+        self.assertEqual(parse_version("0.5.3.post2"), (0, 5, 3, 2, 2))
+        self.assertEqual(parse_version("0.5.3.post10"), (0, 5, 3, 2, 10))
 
     def test_parse_version_invalid(self):
         """Test parsing invalid versions raises error."""
@@ -84,6 +83,18 @@ class TestVersionUtils(unittest.TestCase):
         self.assertEqual(compare_versions("0.5.3rc0", "0.5.3"), -1)
         self.assertEqual(compare_versions("0.5.3rc1", "0.5.3"), -1)
         self.assertEqual(compare_versions("0.5.3", "0.5.3rc0"), 1)
+
+    def test_compare_versions_release_boundaries(self):
+        for earlier, later in [
+            ("0.5.3rc999", "0.5.3rc1000"),
+            ("0.5.3rc1000", "0.5.3"),
+            ("0.5.3rc1001", "0.5.3"),
+            ("0.5.3", "0.5.3.post0"),
+            ("0.5.3.post0", "0.5.3.post1"),
+        ]:
+            with self.subTest(earlier=earlier, later=later):
+                self.assertEqual(compare_versions(earlier, later), -1)
+                self.assertEqual(compare_versions(later, earlier), 1)
 
     def test_compare_versions_post_ordering(self):
         """Test post-release ordering: stable < post1 < post2."""
