@@ -149,6 +149,12 @@ class TrafficArgs(
     random_input_len: int = 1024
     random_output_len: int = 1024
     random_range_ratio: float = 0.0
+    timed_trace_chunk_hash_size: int = 16
+    timed_trace_sec_multiplier: float = 1.0
+    timed_trace_label_timestamp: str = "timestamp"
+    timed_trace_label_input_length: str = "input_length"
+    timed_trace_label_output_length: str = "output_length"
+    timed_trace_label_hash_ids: str = "hash_ids"
     image_count: int = 1
     image_resolution: str = "1080p"
     random_image_count: bool = False
@@ -309,6 +315,45 @@ class TrafficArgs(
             default=cls.random_range_ratio,
             help="Range of sampled ratio of input/output length, "
             "used only for random and image dataset.",
+        )
+        # timed-trace dataset args (Rust client only; defaults mirror the Rust flags)
+        parser.add_argument(
+            "--timed-trace-chunk-hash-size",
+            type=int,
+            default=cls.timed_trace_chunk_hash_size,
+            help="Tokens per hash_ids entry of a timed trace; each hash expands to "
+            "a chunk this long, the last one partial.",
+        )
+        parser.add_argument(
+            "--timed-trace-sec-multiplier",
+            type=float,
+            default=cls.timed_trace_sec_multiplier,
+            help="Multiplies a timed trace's timestamps into seconds "
+            "(0.001 for a trace in milliseconds).",
+        )
+        parser.add_argument(
+            "--timed-trace-label-timestamp",
+            type=str,
+            default=cls.timed_trace_label_timestamp,
+            help="Field name of the timestamp in the timed trace.",
+        )
+        parser.add_argument(
+            "--timed-trace-label-input-length",
+            type=str,
+            default=cls.timed_trace_label_input_length,
+            help="Field name of the input length in the timed trace.",
+        )
+        parser.add_argument(
+            "--timed-trace-label-output-length",
+            type=str,
+            default=cls.timed_trace_label_output_length,
+            help="Field name of the output length in the timed trace.",
+        )
+        parser.add_argument(
+            "--timed-trace-label-hash-ids",
+            type=str,
+            default=cls.timed_trace_label_hash_ids,
+            help="Field name of the hash ids in the timed trace.",
         )
         # image dataset args
         parser.add_argument(

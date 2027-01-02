@@ -704,10 +704,18 @@ RUN pip uninstall -y aiter
 # block AITER_COMMIT overrides that predate that rule. The working tree was just
 # produced by a fresh `git clone` above, so there are no real user changes to
 # preserve.
+# The gfx1250 pin predates two unified_attention fixes, ROCm/aiter#10169 and #10198: it
+# crashes on a query-head count or a query-to-KV head ratio that is not a power of 2.
+# Cherry-pick them until a pin bump brings them in.
 # apply fix for v4 fp4 indexer, may be removed in next aiter upgrade
 RUN git clone ${AITER_REPO} \
  && cd aiter \
  && git checkout -f ${AITER_COMMIT} \
+ && if [ "${AITER_COMMIT}" = "e279372e3fbc85aec5c56224e53faf5168d0bb5e" ]; then \
+      git cherry-pick --no-commit \
+        00c519143bff56e85957740d7559d3484f6548d6 \
+        8a8d7bc6afe30bf740c963d9fee399dd42881c95; \
+    fi \
  && sed -i 's/from functools import lru_cache/from functools import cache/' aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py \
  && sed -i 's/@lru_cache(maxsize=32)/@cache/' aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py \
  && git submodule update --init --recursive \
@@ -1378,6 +1386,12 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
 # After the swap above torch still Requires-Dist the Triton it shipped with
 # (triton-rocm on rocm724), so pip cannot resolve anything that depends on torch.
 RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
+
+# AMD's ROCm 10 index has no triton-kernels wheel, which the gfx942 MXFP4 MoE needs.
+RUN if [ "${GPU_ARCH}" = "gfx942-rocm1000" ]; then \
+        v="$(python3 -c "from importlib.metadata import version; print(version('triton').split('+')[0])")" \
+        && pip install --no-cache-dir --no-deps "git+https://github.com/triton-lang/triton.git@v${v}#subdirectory=python/triton_kernels"; \
+    fi
 
 # -----------------------
 # uTLX (standalone TLX) for sglang's TLX kernels, built with BUILD_UTLX=1 on

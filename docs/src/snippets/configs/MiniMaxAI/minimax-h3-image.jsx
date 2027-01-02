@@ -333,9 +333,12 @@ export const config = (() => {
           (s.mode === "t2i" && ["2048x2048", "4736x3552"].includes(s.size))
           || (s.mode === "edit" && s.size === "4096x4096" && s.references === "one"))))
         && (s.delivery !== "url" || fileUrlWorkload(s));
-      const flags = ["--model-path {{MODEL_NAME}}", "--backend sglang"];
+      const flags = ["--model-path {{MODEL_NAME}}"];
       if (isNpu(s.hw)) flags.push("--attention-backend laser_attn");
-      if (Number(s.gpus_per_node) > 1) flags.push(`--num-gpus ${s.gpus_per_node}`, `--tp-size ${topology.tp_size}`, `--ulysses-degree ${topology.ulysses_degree}`, `--ring-degree ${topology.ring_degree}`);
+      if (Number(s.gpus_per_node) > 1) flags.push(`--num-gpus ${s.gpus_per_node}`);
+      if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
+      if (topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
+      if (topology.ring_degree > 1) flags.push(`--ring-degree ${topology.ring_degree}`);
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
       if (s.execution === "bcg") {
         const [width, height] = s.size.split("x").map(Number);

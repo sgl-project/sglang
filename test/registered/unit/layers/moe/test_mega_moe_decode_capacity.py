@@ -55,6 +55,8 @@ def runtime(monkeypatch):
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(DECODE))
     monkeypatch.setenv("SGLANG_AITER_MEGA_RANK_SYNC", "1")
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_QUANT", "a8w4")
+    # MegaMoEV2 is the gfx950 op; gfx1250 builds MegaMoEGfx1250 instead.
+    monkeypatch.setattr(mega, "_is_gfx1250", False)
     monkeypatch.setattr(mega, "_MEGA_MOE_INSTANCE", {})
     mega._warn_decode_mtpr_merged.cache_clear()
     # CPU-only PyTorch raises from the real query.

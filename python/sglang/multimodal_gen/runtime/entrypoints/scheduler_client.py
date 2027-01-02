@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.ipc.cuda import (
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     PLACEMENT_STATUS_ADJUSTED,
+    PLACEMENT_STATUS_CACHE_MISS,
     PLACEMENT_STATUS_ROLLBACK_FAILED,
     PLACEMENT_STATUS_ROLLED_BACK,
     PLACEMENT_STATUS_VALIDATED,
@@ -285,6 +286,10 @@ def _merge_auto_residency_results(results: list[Any]) -> Any:
     merged = _merge_fanout_results(results)
     if isinstance(merged, OutputBatch) and merged.error is not None:
         return merged
+
+    cache_miss = first_with_status(PLACEMENT_STATUS_CACHE_MISS)
+    if cache_miss is not None:
+        return cache_miss
 
     validated = first_with_status(PLACEMENT_STATUS_VALIDATED)
     return validated if validated is not None else merged
