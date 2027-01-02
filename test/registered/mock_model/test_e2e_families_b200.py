@@ -11,7 +11,7 @@ import unittest
 
 from sglang.srt.kv_canary.perturb.config import TargetGroupKind
 from sglang.srt.utils import is_sm100_supported
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 from sglang.test.mock_model.perturb_e2e_base import MockModelPerturbE2EBase
 from sglang.test.mock_model.utils import (
     MOCK_DSA_MODEL_ARGS,
@@ -21,6 +21,8 @@ from sglang.test.mock_model.utils import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=800, stage="extra-b", runner_config="4-gpu-b200")
+# Dummy weights only. Prefetching the real checkpoints can fill the runner disk.
+declare_models(skip_models=[MOCK_DSA_MODEL_PATH])
 
 # Fingerprint every byte of the rows the labels cover.
 _ALL_REAL_DATA = ("--kv-canary-real-data", "all")

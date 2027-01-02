@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import unittest
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 from sglang.test.mock_model.utils import (
     MOCK_HYBRID_LINEAR_MLA_MODEL_PATH,
     MOCK_HYBRID_LINEAR_MODEL_PATH,
@@ -17,6 +17,14 @@ from sglang.test.mock_model.utils import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small")
+# Dummy weights only. Prefetching the real checkpoints can fill the runner disk.
+declare_models(
+    skip_models=[
+        MOCK_MLA_MODEL_PATH,
+        MOCK_HYBRID_LINEAR_MLA_MODEL_PATH,
+        MOCK_HYBRID_LINEAR_MODEL_PATH,
+    ]
+)
 
 # Size these small pools for 32 × (6144 input + 1024 output) tokens plus
 # headroom. Model defaults can allocate millions of slots and a huge request table.
