@@ -3429,6 +3429,162 @@ class TestVerifyGraphRefresh(CustomTestCase):
             self.assertEqual(attention.call_count, 3)
             self.assertEqual(indexer.call_count, 3)
 
+    @patch.object(dsv4_backend, "is_npu_arch22", return_value=True)
+    @patch.object(dsv4_backend, "is_npu_arch35", return_value=False)
+    def test_arch22_static_verify_replay(self, _arch35, _arch22):
+        """A bucket must use eager schedules if replay leaves any row stale."""
+
+        def schedule(*args, seqused_ori_kv, seqused_cmp_kv, cmp_residual_kv, **kwargs):
+            lengths = (seqused_ori_kv, seqused_cmp_kv, cmp_residual_kv)
+            return torch.cat([x for x in lengths if x is not None])
+
+        with patch.object(
+            dsv4_backend,
+            "_dsv41_a3_ops",
+            return_value=SimpleNamespace(metadata=schedule),
+        ):
+            for probe in (
+                "supported",
+                "unsupported",
+                "stale",
+                "constant",
+                "broadcast",
+                "frozen_odd",
+            ):
+                with self.subTest(probe=probe):
+                    self._check_arch22_verify_replay(probe)
+
+    def test_arch22_smla_eager_probe_errors(self):
+        def probe(error):
+            return dsv4_backend.can_capture_smla_metadata(
+                metadata=SimpleNamespace(
+                    dsv4_max_input_capacity=3,
+                    actual_seq_lengths_kv=torch.ones(2, dtype=torch.int32),
+                ),
+                window_size=128,
+                build_schedules=MagicMock(side_effect=error),
+            )
+
+        self.assertFalse(probe(RuntimeError("unsupported probe length")))
+        with self.assertRaises(torch.OutOfMemoryError):
+            probe(torch.OutOfMemoryError())
+
+    def _check_arch22_verify_replay(self, probe):
+        backend = _low_ratio_backend()
+        backend.device = torch.device("cpu")
+        backend._is_dspark_algorithm = backend._dsv41_device_seq_lens = True
+        backend.is_draft_worker = backend._is_dspark_draft_worker = False
+        backend.is_hybrid_swa = backend._dsv4_has_c4 = False
+        backend._dsv4_graph_tokens_per_req = 3
+        backend._dsv41_smla_capture_by_bs = {}
+        backend._dsv4_state_pools_by_ratio = {}
+        backend._graph_table_high_water = {}
+        in_graph = probe == "supported"
+        backend.req_to_token = torch.arange(768).view(3, 256)
+        backend.token_to_kv_pool.translate_loc_from_full_to_swa = lambda loc: loc
+        for key in ("block_tables", "swa_page_table"):
+            backend.graph_metadata[key] = torch.zeros((2, 2), dtype=torch.int32)
+        _seed_graph_index_page_tables(backend, bs=2, cols=2)
+
+        positions, slots = self._WINDOW
+        # TP padding extends only the flat token axis beyond the six query rows.
+        batch = _verify_batch(
+            positions=positions + [99, 99],
+            out_cache_loc=slots + [999, 999],
+            seq_lens=[6, 5],
+            batch_size=2,
+            draft_token_num=3,
+        )
+        batch.req_pool_indices = torch.tensor([1, 2])
+        batch.ragged_verify_layout = None
+        # Short prefixes and a single SWA window share one scheduling tile.
+        outputs = []
+        schedule = dsv4_backend._dsv41_a3_ops().metadata
+
+        def probe_schedule(*args, **kwargs):
+            lengths = kwargs["seqused_ori_kv"]
+            if probe == "constant" and kwargs["cmp_residual_kv"] is not None:
+                lengths = torch.zeros_like(lengths)
+            output = torch.zeros_like(schedule(*args, **kwargs))
+            output[: lengths.numel()].copy_(lengths // 256)
+            outputs.append((output, lengths.clone() if probe == "stale" else lengths))
+            return output
+
+        def replay_schedules():
+            for output, lengths in outputs:
+                if probe == "broadcast":
+                    lengths = lengths[:1].expand_as(lengths)
+                step = 2 if probe == "frozen_odd" else 1
+                output[: lengths.numel() : step].copy_(lengths[::step] // 256)
+
+        with (
+            patch.object(torch, "npu", create=True) as npu,
+            patch.object(dsv4_backend._dsv41_a3_ops(), "metadata", probe_schedule),
+        ):
+            if probe == "unsupported":
+                npu.graph.side_effect = RuntimeError("capture unsupported")
+            npu.graph.return_value.__enter__.side_effect = outputs.clear
+            npu.NPUGraph.return_value.replay.side_effect = replay_schedules
+            smaller = SimpleNamespace(**vars(batch))
+            smaller.batch_size = 1
+            smaller.seq_lens = batch.seq_lens[:1]
+            backend.init_forward_metadata_out_graph(smaller, in_capture=True)
+            self.assertEqual(
+                backend.forward_metadata.dsv41_verify_smla_in_graph,
+                probe in ("supported", "broadcast", "frozen_odd"),
+            )
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        fm = backend.graph_metadata[2]
+        self.assertEqual(fm.dsv41_verify_smla_in_graph, in_graph)
+        self.assertEqual(npu.NPUGraph.call_count, 2)
+        c1, c2 = fm.c1_loc, fm.c2_loc
+        tables = fm.kernel_metadata.copy()
+        for active, page, kept in (
+            (2, 2, [150, 200, 201]),
+            (1, 4, [150]),
+            (0, 2, []),
+            (2, 2, [150, 200, 201]),
+        ):
+            replay = SimpleNamespace(**vars(batch))
+            replay.actual_forward_mode = (
+                ForwardMode.TARGET_VERIFY if active else ForwardMode.IDLE
+            )
+            replay.num_padding = 2 - active if active else 0
+            replay.out_cache_loc = batch.out_cache_loc[: active * 3]
+            if active == 1:
+                replay.req_pool_indices = batch.req_pool_indices.flip(0)
+            kv = [9 if active else 1, 8 if active == 2 else 1]
+            previous = tables["win_metadata"].clone()
+            old_slots = c1.clone(), c2.clone()
+            backend.init_forward_metadata_out_graph(replay)
+            torch.testing.assert_close((c1, c2), old_slots)
+            expected = previous if in_graph else torch.tensor(kv, dtype=torch.int32)
+            torch.testing.assert_close(tables["win_metadata"], expected)
+            backend.init_forward_metadata_in_graph(batch)
+
+            self.assertEqual(fm.seqused.tolist(), [3] * active + [0] * (2 - active))
+            self.assertEqual(
+                fm.dsv41_live_mask_buf.tolist(),
+                [True] * (active * 3) + [False] * (6 - active * 3),
+            )
+            self.assertEqual(c1.tolist(), slots[: active * 3] + [-1] * (6 - active * 3))
+            self.assertEqual(c2.tolist(), kept + [-1] * (5 - len(kept)))
+            self.assertEqual(
+                fm.positions_cmp_padding_c2.tolist(),
+                [6, 4, 6][: len(kept)] + [0] * (5 - len(kept)),
+            )
+            self.assertEqual(
+                fm.c1_index_page_table[0, :2].tolist(), [page * 2, page * 2 + 1]
+            )
+            self.assertEqual(fm.c2_index_page_table[0, 0].item(), page)
+            self.assertEqual(tables["win_metadata"].tolist(), kv)
+            self.assertEqual(tables["c1a_metadata"].tolist(), kv + kv)
+            self.assertEqual(
+                tables["c2a_metadata"].tolist(),
+                kv + [x // 2 for x in kv] + [x % 2 for x in kv],
+            )
+
     def test_replay_refreshes_the_index_page_tables(self):
         backend = _low_ratio_backend()
         backend.page_size = 128

@@ -46,7 +46,8 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_page_table,
     ring_req_positions,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.dsv4.smla import can_capture_smla_metadata
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     late_layer_num_tokens,
@@ -2470,11 +2471,10 @@ class LowRatioCompressAscendBackendMixin:
         fm = self.forward_metadata
         if not is_npu_arch35():
             out = {}
-            for ratio in (0, *self._dsv41_low_ratios()):
-                key = "win_metadata" if ratio == 0 else f"c{ratio}a_metadata"
-                metadata = self._dsv41_smla_schedule(
-                    forward_batch, ratio, forward_batch.batch_size, fm
-                )
+            for name, metadata in self._iter_dsv41_smla_schedules(
+                forward_batch, forward_batch.batch_size, fm
+            ):
+                key = f"{name}_metadata"
                 buf = fm.kernel_metadata.get(key)
                 if buf is not None:
                     buf.copy_(metadata)
@@ -2593,6 +2593,14 @@ class LowRatioCompressAscendBackendMixin:
             cmp_topk=self._dsv4_index_topk if ratio else 0,
             **self._dsv41_a3_attention_kwargs(forward_batch, ratio, metadata=metadata),
         )
+
+    def _iter_dsv41_smla_schedules(self, forward_batch, batch_size, metadata):
+        for ratio in (0, *self._dsv41_low_ratios()):
+            name = "win" if ratio == 0 else f"c{ratio}a"
+            yield (
+                name,
+                self._dsv41_smla_schedule(forward_batch, ratio, batch_size, metadata),
+            )
 
     def _dsv41_a3_attention_kwargs(self, forward_batch, ratio, *, metadata=None):
         # Unlike MQSMLA, the BF16 A3 kernel derives causal windows and the
@@ -3071,18 +3079,16 @@ class LowRatioCompressAscendBackendMixin:
                 if forward_batch is not None
                 else SimpleNamespace(seq_lens=metadata.actual_seq_lengths_kv)
             )
-            for ratio in (0, *self._dsv41_low_ratios()):
-                attention_type = "win" if ratio == 0 else f"c{ratio}a"
-                key = f"kernel_metadata_{attention_type}"
-                # Warmup/capture uses this table before the first replay
-                # refresh; an all-zero allocation is not a valid schedule.
-                probe = self._dsv41_smla_schedule(probe_batch, ratio, bs, metadata)
+            for name, probe in self._iter_dsv41_smla_schedules(
+                probe_batch, bs, metadata
+            ):
+                key = f"kernel_metadata_{name}"
                 buf = self.graph_metadata.get(key)
                 if buf is None or buf.shape != probe.shape:
                     buf = torch.zeros_like(probe)
                     self.graph_metadata[key] = buf
                 buf.copy_(probe)
-                metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
+                metadata.kernel_metadata[f"{name}_metadata"] = buf
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
         ds41 = _ds41_ops()
@@ -3262,6 +3268,32 @@ class LowRatioCompressAscendBackendMixin:
                 )
             )
 
+    @staticmethod
+    def _refresh_dsv41_verify_kv_lengths(fm) -> None:
+        # SMLA requires at least one KV row even for inactive requests.
+        fm.actual_seq_lengths_kv.copy_(
+            torch.where(fm.start_pos > 0, fm.start_pos + fm.dsv4_max_input_capacity, 1)
+        )
+
+    def _stage_dsv41_verify_inputs(self, fm, forward_batch) -> None:
+        bs = forward_batch.batch_size
+        raw_bs = bs - forward_batch.num_padding
+        if forward_batch.actual_forward_mode.is_idle():
+            raw_bs = 0
+        # Only the replay view knows which requests are padding or DP idle.
+        if raw_bs:
+            fm.start_pos[:raw_bs].copy_(forward_batch.seq_lens[:raw_bs])
+        if raw_bs < bs:
+            fm.start_pos[raw_bs:].zero_()
+        ctx = SimpleNamespace(
+            fm=fm, forward_batch=forward_batch, bs=bs, mirrorless=True
+        )
+        self._refresh_cycle_state_block_table(ctx)
+        self._refresh_graph_swa_metadata_direct(ctx)
+        if not fm.dsv41_verify_smla_in_graph:
+            self._refresh_dsv41_verify_kv_lengths(fm)
+            self._dsv41_attention_kernel_metadata(forward_batch)
+
     def _refresh_graph_dsv41_verify_1d(self, ctx) -> None:
         """Verify-shaped replay refresh for the V4.1 low-ratio metadata.
 
@@ -3299,7 +3331,6 @@ class LowRatioCompressAscendBackendMixin:
         positions: torch.Tensor,
         out_loc: torch.Tensor,
     ) -> None:
-        # Reuse the per-token live mask refreshed by _refresh_graph_seq_metadata.
         row_live = fm.dsv41_live_mask_buf
         for ratio in self._dsv41_low_ratios():
             self._dsv41_fill_ratio_rows(
@@ -3521,6 +3552,7 @@ class DeepseekV4AscendAttnBackend(
         if getattr(model_runner, "is_draft_worker", False):
             self._validate_draft_window_rows()
         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
+        self._dsv41_smla_capture_by_bs: dict[int, bool] = {}
         # Draft workers run their own extend path; only the target trims late layers.
         self.enable_decoder_swa_bounded_replay: bool = (
             get_exec().features.enable_decoder_swa_bounded_replay
@@ -4240,19 +4272,28 @@ class DeepseekV4AscendAttnBackend(
 
         if not verify_in_graph:
             return
-        # The runner stages positions and full-cache slots at fixed addresses.
-        # Replay also refreshes seqused in place, with zero for padding and idle.
+        is_arch35 = is_npu_arch35()
+        if not is_arch35:
+            live = fm.start_pos > 0
+            width = fm.dsv4_max_input_capacity
+            fm.seqused.copy_(live.to(torch.int32) * width)
+            fm.dsv41_live_mask_buf.view(-1, width).copy_(live[:, None])
+            if fm.dsv41_verify_smla_in_graph:
+                self._refresh_dsv41_verify_kv_lengths(fm)
+        # Attention TP may pad the token axis past the fixed query geometry.
+        rows = fm.dsv41_live_mask_buf.numel()
         self._write_dsv41_verify_rows(
             fm,
-            forward_batch.positions.reshape(-1).to(torch.int64),
-            forward_batch.out_cache_loc.reshape(-1).to(torch.int64),
+            forward_batch.positions.reshape(-1)[:rows].to(torch.int64),
+            forward_batch.out_cache_loc.reshape(-1)[:rows].to(torch.int64),
         )
         self._refresh_graph_dsv41_index_page_tables(fm)
-        self._dsv41_attention_kernel_metadata(forward_batch)
-        # The regular KV buffer clamps idle rows to 1. QLI dispatch metadata
-        # needs the unclamped final lengths, including zeros for padded rows.
-        kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
-        self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
+        if is_arch35 or fm.dsv41_verify_smla_in_graph:
+            self._dsv41_attention_kernel_metadata(forward_batch)
+        if is_arch35:
+            # QLI needs the unclamped final lengths, including zeros for padding.
+            kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
+            self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
 
     def _init_dsv4_graph_metadata(
         self,
@@ -4332,7 +4373,7 @@ class DeepseekV4AscendAttnBackend(
             and not self.is_draft_worker
             and forward_mode.is_target_verify()
             and ragged_layout is None
-            and is_npu_arch35()
+            and (is_npu_arch35() or is_npu_arch22())
         )
         metadata.kernel_metadata = {}
         if (
@@ -4412,8 +4453,6 @@ class DeepseekV4AscendAttnBackend(
                 )
 
         if self._dsv4_has_low_ratio:
-            # The live-row mask the captured graphs read; filled per replay by
-            # _refresh_graph_seq_metadata (never traced inside the graph).
             metadata.dsv41_live_mask_buf = torch.zeros(
                 n_tok, dtype=torch.bool, device=device
             )
@@ -4425,6 +4464,16 @@ class DeepseekV4AscendAttnBackend(
                 num_tokens=n_tok,
                 forward_batch=forward_batch,
             )
+            if metadata.dsv41_verify_metadata_in_graph and not is_npu_arch35():
+                if bs not in self._dsv41_smla_capture_by_bs:
+                    self._dsv41_smla_capture_by_bs[bs] = can_capture_smla_metadata(
+                        metadata=metadata,
+                        window_size=self._dsv4_sliding_window_size,
+                        build_schedules=lambda fm: dict(
+                            self._iter_dsv41_smla_schedules(forward_batch, bs, fm)
+                        ),
+                    )
+                metadata.dsv41_verify_smla_in_graph = self._dsv41_smla_capture_by_bs[bs]
 
         metadata.ori_sparse_indices = None
         metadata.ori_topk_length = None
@@ -5214,6 +5263,13 @@ class DeepseekV4AscendAttnBackend(
         if in_capture:
             return
 
+        verify_metadata_in_graph = getattr(
+            metadata, "dsv41_verify_metadata_in_graph", False
+        )
+        if verify_metadata_in_graph and not is_npu_arch35():
+            self._stage_dsv41_verify_inputs(metadata, forward_batch)
+            return
+
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
 
         # Shared: request bank + sequence lengths/masks (both generations).
@@ -5239,9 +5295,6 @@ class DeepseekV4AscendAttnBackend(
 
         # Generation page tables.
         self._refresh_v4_compress_page_tables(ctx)
-        verify_metadata_in_graph = getattr(
-            ctx.fm, "dsv41_verify_metadata_in_graph", False
-        )
         if (
             self._dsv4_has_low_ratio
             and not verify_metadata_in_graph

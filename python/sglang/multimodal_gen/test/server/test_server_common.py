@@ -56,6 +56,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     ScenarioConfig,
     get_model_task_type_for_server_args,
     get_perf_baseline_update_path,
+    inject_case_warmup_sampling_params,
 )
 from sglang.multimodal_gen.test.test_utils import (
     SGL_TEST_FILES_CI_DATA_REVISION,
@@ -241,6 +242,8 @@ def diffusion_server(
 
     for arg in server_args.extras:
         extra_args += f" {arg}"
+
+    extra_args = inject_case_warmup_sampling_params(extra_args, case)
 
     # Build custom environment variables
     env_vars = {}

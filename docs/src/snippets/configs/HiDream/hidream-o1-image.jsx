@@ -71,7 +71,7 @@ export const config = {
         && entry.ulysses_degree === topology.ulysses_degree
         && entry.ring_degree === topology.ring_degree);
       const verified = !!recipe && errors.length === 0;
-      const flags = ["--model-path {{MODEL_NAME}}", ...(s.hw === "xeon" ? [] : [`--num-gpus ${Number(s.gpus_per_node)}`])];
+      const flags = ["--model-path {{MODEL_NAME}}", ...(s.hw !== "xeon" && Number(s.gpus_per_node) > 1 ? [`--num-gpus ${Number(s.gpus_per_node)}`] : [])];
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
       return {

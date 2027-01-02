@@ -26,15 +26,19 @@ if not torch.cuda.is_available():
 
 from sglang.kernels.ops.moe import moe_route_radix4
 
-if not moe_route_radix4.supported_hardware():
-    pytest.skip("The kernel targets gfx942/gfx950.", allow_module_level=True)
+_SUPPORTED = moe_route_radix4.supported_hardware()
+pytestmark = pytest.mark.skipif(
+    not _SUPPORTED,
+    reason="The kernel targets gfx942/gfx950.",
+)
 
 # Deliberately not gated on available(): that reports a kernel which failed to
 # build as merely unavailable, so serving can fall back to aiter, and a file that
 # skipped on it would report a kernel that stopped compiling as a green run. On
 # hardware the kernel targets it has to build, so build it here and let the
 # toolchain error reach the report.
-moe_route_radix4.build()
+if _SUPPORTED:
+    moe_route_radix4.build()
 
 try:
     from aiter import biased_grouped_topk as aiter_biased_grouped_topk

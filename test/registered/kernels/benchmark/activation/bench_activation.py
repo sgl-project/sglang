@@ -10,6 +10,8 @@ from sglang.kernels.ops.activation.activation import gelu_and_mul as gelu_and_mu
 from sglang.kernels.ops.activation.activation import (
     gelu_tanh_and_mul as gelu_tanh_and_mul_jit,
 )
+from sglang.kernels.ops.activation.activation import new_gelu as new_gelu_jit
+from sglang.kernels.ops.activation.activation import quick_gelu as quick_gelu_jit
 from sglang.kernels.ops.activation.activation import relu2 as relu2_jit
 from sglang.kernels.ops.activation.activation import silu_and_mul as silu_and_mul_jit
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -101,12 +103,31 @@ def relu2_torch(input: torch.Tensor) -> torch.Tensor:
     return F.relu(input).pow(2)
 
 
+@torch.compile
+def new_gelu_torch(input: torch.Tensor) -> torch.Tensor:
+    return F.gelu(input, approximate="tanh")
+
+
+@torch.compile
+def quick_gelu_torch(input: torch.Tensor) -> torch.Tensor:
+    return input * torch.sigmoid(1.702 * input)
+
+
+UNARY_OPS = {
+    "relu2": (relu2_jit, relu2_torch),
+    "new_gelu": (new_gelu_jit, new_gelu_torch),
+    "quick_gelu": (quick_gelu_jit, quick_gelu_torch),
+}
+
+
+@marker.parametrize("op_name", ["relu2", "new_gelu", "quick_gelu"])
 @marker.parametrize("dim", [1024, 4096, 6144, 8192], [4096])
 @marker.parametrize("batch_size", [2**x for x in range(0, 15)], [8, 512])
 @marker.benchmark("impl", ["jit", "torch"], gate=["jit"])
-def benchmark_unary(dim: int, batch_size: int, impl: str):
+def benchmark_unary(op_name: str, dim: int, batch_size: int, impl: str):
     x = create_random(batch_size, dim)
-    fn = {"jit": relu2_jit, "torch": relu2_torch}[impl]
+    jit_op, torch_op = UNARY_OPS[op_name]
+    fn = {"jit": jit_op, "torch": torch_op}[impl]
     return marker.do_bench(fn, input_args=(x,))
 
 
