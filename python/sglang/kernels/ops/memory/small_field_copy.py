@@ -83,9 +83,13 @@ def _describe(
                 return None
         else:
             return None
+        # The kernel copies raw storage (or casts ints by pointer), so a neg/conj
+        # view would silently copy the un-negated/un-conjugated bytes.
+        if dst.is_neg() or src.is_neg() or dst.is_conj() or src.is_conj():
+            return None
         if dst.dtype == src.dtype:
             kind = _RAW_KIND.get(dst.element_size())
-            if kind is None or dst.is_neg() or src.is_neg() or dst.is_conj():
+            if kind is None:
                 return None
         else:
             kind = _CAST_KIND.get((dst.dtype, src.dtype))
@@ -110,9 +114,10 @@ class SmallFieldCopyPlan:
     every call (the caller keys one plan per destination layout).
 
     The first call validates every field and keeps the descriptor in a host
-    tensor; later calls only check each source's dtype, shape, strides and device
-    against the first call, refresh the source pointers and hand the descriptor
-    over as one tensor. The C++ overlap check still runs on every call."""
+    tensor; later calls only check each source's dtype, shape, strides, device
+    and view flags against the first call, refresh the source pointers and hand
+    the descriptor over as one tensor. The C++ overlap check still runs on
+    every call."""
 
     def __init__(self, allow_pinned_src: bool = False):
         self._sigs = None
@@ -134,6 +139,10 @@ class SmallFieldCopyPlan:
                     or src.get_device() != device
                     or src.requires_grad
                     or src.is_neg()
+                    or src.is_conj()
+                    # Pinned and pageable host tensors both report device -1;
+                    # only the pinned one's pointer is readable by the kernel.
+                    or (device < 0 and not src.is_pinned())
                 ):
                     break
                 view[_ENTRIES * i] = src.data_ptr()
@@ -177,14 +186,24 @@ def small_field_copy_available() -> bool:
 
 def cached_small_field_copy(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> bool:
     """One-launch copy through a SmallFieldCopyPlan per destination layout (pointer,
-    shape, stride, dtype of every destination; least recently used evicted first);
-    False when a field is not supported or the kernel is unavailable."""
+    shape, stride, dtype and device of every destination; least recently used
+    evicted first); False when a field is not supported or the kernel is
+    unavailable."""
     if len(dsts) > _MAX_FIELDS or not small_field_copy_available():
         return False
     for d in dsts:
-        if d.numel() > _MAX_PLAN_FIELD_NUMEL:
+        # A cached plan skips _describe, so the destination view flags it
+        # rejects must be re-checked before the cache lookup.
+        if (
+            d.numel() > _MAX_PLAN_FIELD_NUMEL
+            or d.requires_grad
+            or d.is_neg()
+            or d.is_conj()
+        ):
             return False
-    key = tuple((d.data_ptr(), d.shape, d.stride(), d.dtype) for d in dsts)
+    key = tuple(
+        (d.data_ptr(), d.shape, d.stride(), d.dtype, d.get_device()) for d in dsts
+    )
     plan = _PLANS.get(key)
     if plan is None:
         if len(_PLANS) >= _MAX_PLANS:
