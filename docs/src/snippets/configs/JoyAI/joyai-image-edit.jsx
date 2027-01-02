@@ -5,6 +5,7 @@ export const config = (() => {
     { hw: "h200", gpus: 1, cfg: false, tp_size: 1, ulysses_degree: 1 },
     { hw: "h200", gpus: 2, cfg: true, tp_size: 1, ulysses_degree: 1 },
     { hw: "h200", gpus: 2, cfg: false, tp_size: 1, ulysses_degree: 2 },
+    { hw: "xeon", gpus: 1, cfg: false, tp_size: 1, ulysses_degree: 1 },
   ];
   const topologyOf = (s) =>
     s.topology_mode === "manual"
@@ -23,13 +24,17 @@ export const config = (() => {
   };
   const config = {
     modelName: "JoyAI-Image-Edit",
-    supportedHardware: ["h200", "h100", "b200"],
+    supportedHardware: ["h200", "h100", "b200", "xeon"],
+    hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" }],
     matchDims: [],
     overlayDims: [],
     commandBuilder: {
       defaultSelection: defaults,
       resource: {
-        limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 2 } },
+        limits: {
+          nodes: { min: 1, max: 1 },
+          gpus_per_node: { min: 1, max: 2, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
+        },
         // Cards show the recommended layouts; Ulysses 2 is matched in resolveDeployment.
         verifiedRecipes: VERIFIED.filter((r) => r.gpus === 1 || r.cfg).map((r) => ({
           ...defaults,
@@ -39,7 +44,7 @@ export const config = (() => {
           tp_size: r.tp_size,
           ulysses_degree: r.ulysses_degree,
           ring_degree: 1,
-          default: r.gpus === defaults.gpus_per_node,
+          default: r.hw === "xeon" || r.gpus === defaults.gpus_per_node,
         })),
         autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
         validateTopology: (s, t) => {
@@ -82,6 +87,7 @@ export const config = (() => {
           nnodes: 1,
           verified,
           flags,
+          env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
           builder: {
             topology,
             topologySummary: summary.join(" / "),
