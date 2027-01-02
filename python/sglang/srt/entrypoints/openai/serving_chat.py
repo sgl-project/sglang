@@ -2705,6 +2705,32 @@ class OpenAIServingChat(OpenAIServingBase):
         img_max_dynamic_patch, vid_max_dynamic_patch = _extract_max_dynamic_patch(
             request
         )
+        mongrel_kv_observed_sys_sha = None
+        if request.mongrel_kv_page is not None or request.mongrel_kv_pages is not None:
+            from sglang.srt.mem_cache.mongrelkv import (
+                compute_chat_system_prompt_sha256,
+                validate_mongrel_kv_request_constraints,
+            )
+
+            validate_mongrel_kv_request_constraints(
+                has_multimodal=bool(
+                    processed_messages.image_data
+                    or processed_messages.video_data
+                    or processed_messages.audio_data
+                ),
+                chat_template_kwargs=request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                thinking=request.thinking,
+                thinking_budget=(
+                    request.custom_params.get("thinking_budget")
+                    if isinstance(request.custom_params, dict)
+                    else None
+                ),
+                require_reasoning=processed_messages.require_reasoning,
+            )
+            mongrel_kv_observed_sys_sha = compute_chat_system_prompt_sha256(
+                request.messages
+            )
         adapted_request = GenerateReqInput(
             **prompt_kwargs,
             image_data=processed_messages.image_data,
@@ -2743,6 +2769,8 @@ class OpenAIServingChat(OpenAIServingBase):
             session_id=request.session_id,
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
+            mongrel_kv_page=request.mongrel_kv_page,
+            mongrel_kv_pages=request.mongrel_kv_pages,
             require_reasoning=processed_messages.require_reasoning,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
@@ -2787,6 +2815,7 @@ class OpenAIServingChat(OpenAIServingBase):
             processed_messages,
             require_reasoning=adapted_request.require_reasoning,
         )
+        adapted_request._mongrel_kv_chat_system_sha256 = mongrel_kv_observed_sys_sha
         # Match the tokenizer manager's effective sampling parameters.
         request._answer_grammar = has_answer_grammar(
             {

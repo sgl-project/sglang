@@ -662,6 +662,36 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     )
     tree_cache.on_release(req, checkpointed=checkpoint)
 
+    if (
+        (mkkv_plan := getattr(req, "mongrel_kv_plan", None)) is not None
+        and getattr(mkkv_plan, "has_hybrid_state", False) is True
+        and req.kv.holds_mamba
+    ):
+        from sglang.srt.mem_cache.mongrelkv import scrub_injected_hybrid_slot
+
+        pool = tree_cache.req_to_token_pool
+        alloc = tree_cache.token_to_kv_pool_allocator
+        logical_mamba = req.kv.mamba_pool_idx.unsqueeze(0)
+        phys_mamba_slot = (
+            int(alloc.state_ids(pool.state_sub_pool).ids(logical_mamba).item())
+            if pool.holds_state_slots
+            else int(req.kv.mamba_pool_idx.item())
+        )
+        req_spaces = alloc.request_id_spaces()
+        phys_req_idx = req.kv.req_pool_idx
+        if req_spaces:
+            req_space = next(iter(req_spaces.values()))
+            req_t = torch.tensor(
+                [req.kv.req_pool_idx], dtype=torch.int64, device=logical_mamba.device
+            )
+            phys_req_idx = int(req_space.ids(req_t).item())
+        scrub_injected_hybrid_slot(
+            req_to_token_pool=pool,
+            mamba_slot_idx=phys_mamba_slot,
+            token_to_kv_pool=alloc.get_kvcache(),
+            req_pool_idx=phys_req_idx,
+        )
+
     kv_storage_of(
         tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
     ).release_row(req)

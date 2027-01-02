@@ -1919,6 +1919,7 @@ class FlashInferIndicesUpdaterDecode:
         self.q_data_type = model_runner.dtype
         self.sliding_window_size = model_runner.sliding_window_size
         self.attn_backend = attn_backend
+        self.req_to_token_pool = model_runner.req_to_token_pool
 
         # Buffers and wrappers
         self.kv_indptr = attn_backend.kv_indptr
@@ -1997,17 +1998,46 @@ class FlashInferIndicesUpdaterDecode:
         assert self.sliding_window_size is not None
         for wrapper_id in range(2):
             if wrapper_id == 0:
-                # Sliding window attention
-                paged_kernel_lens_tmp = torch.clamp(
-                    seq_lens, max=self.sliding_window_size + 1
+                # Sliding window attention (honoring persistent swa_min_pos for sparse MKKV)
+                has_swa_min = bool(
+                    getattr(self.req_to_token_pool, "_has_active_swa_min_pos", False)
+                    and getattr(self.req_to_token_pool, "swa_min_pos", None) is not None
                 )
-                if seq_lens_cpu is not None:
-                    seq_lens_cpu_tmp = torch.clamp(
-                        seq_lens_cpu, max=self.sliding_window_size + 1
+                if has_swa_min:
+                    swa_min_dev = self.req_to_token_pool.swa_min_pos[
+                        req_pool_indices.to(
+                            device=self.req_to_token_pool.swa_min_pos.device,
+                            dtype=torch.int64,
+                        )
+                    ].to(device=seq_lens.device, dtype=seq_lens.dtype)
+                    avail_swa = torch.clamp(seq_lens - swa_min_dev, min=0)
+                    paged_kernel_lens_tmp = torch.clamp(
+                        avail_swa, max=self.sliding_window_size + 1
                     )
-                    paged_kernel_lens_sum_tmp = seq_lens_cpu_tmp.sum().item()
+                    if seq_lens_cpu is not None:
+                        swa_min_cpu = self.req_to_token_pool.swa_min_pos_cpu[
+                            req_pool_indices.detach().cpu().to(dtype=torch.int64)
+                        ].to(dtype=seq_lens_cpu.dtype)
+                        seq_lens_cpu_tmp = torch.clamp(
+                            torch.clamp(seq_lens_cpu - swa_min_cpu, min=0),
+                            max=self.sliding_window_size + 1,
+                        )
+                        paged_kernel_lens_sum_tmp = seq_lens_cpu_tmp.sum().item()
+                    else:
+                        seq_lens_cpu_tmp = None
+                        paged_kernel_lens_sum_tmp = paged_kernel_lens_tmp.sum().item()
                 else:
-                    paged_kernel_lens_sum_tmp = paged_kernel_lens_tmp.sum().item()
+                    paged_kernel_lens_tmp = torch.clamp(
+                        seq_lens, max=self.sliding_window_size + 1
+                    )
+                    if seq_lens_cpu is not None:
+                        seq_lens_cpu_tmp = torch.clamp(
+                            seq_lens_cpu, max=self.sliding_window_size + 1
+                        )
+                        paged_kernel_lens_sum_tmp = seq_lens_cpu_tmp.sum().item()
+                    else:
+                        seq_lens_cpu_tmp = None
+                        paged_kernel_lens_sum_tmp = paged_kernel_lens_tmp.sum().item()
                 kv_start_idx_tmp = seq_lens - paged_kernel_lens_tmp
             else:
                 # Full attention
@@ -2221,6 +2251,7 @@ class FlashInferIndicesUpdaterPrefill:
         self.q_data_type = model_runner.dtype
         self.sliding_window_size = model_runner.sliding_window_size
         self.attn_backend = attn_backend
+        self.req_to_token_pool = model_runner.req_to_token_pool
         # Buffers and wrappers
         self.kv_indptr = attn_backend.kv_indptr
         self.kv_last_page_len = attn_backend.kv_last_page_len
@@ -2366,11 +2397,19 @@ class FlashInferIndicesUpdaterPrefill:
         # target verify or draft extend, planned eagerly or for a graph replay.
         # K for a ragged extend's tokens is written after the paged pass, so
         # that pass reads the prefix alone and masks it itself.
+        swa_min_pos_batch = None
+        if getattr(self.req_to_token_pool, "_has_active_swa_min_pos", False):
+            swa_min_buf = getattr(self.req_to_token_pool, "swa_min_pos", None)
+            if swa_min_buf is not None:
+                swa_min_pos_batch = swa_min_buf[
+                    req_pool_indices.to(device=swa_min_buf.device, dtype=torch.int64)
+                ]
         window = window_read(
             seq_lens=seq_lens,
             prefix_lens=prefix_lens,
             window=sliding_window_size,
             prefix_only=use_ragged,
+            swa_min_pos=swa_min_pos_batch,
         )
         for wrapper_id in range(2):
             swa_paged_custom_mask = None
@@ -2383,7 +2422,11 @@ class FlashInferIndicesUpdaterPrefill:
                         prefix_lens, seq_lens, kv_start_idx
                     )
                 else:
-                    if prefix_is_full_seq and seq_lens_cpu is not None:
+                    if (
+                        swa_min_pos_batch is None
+                        and prefix_is_full_seq
+                        and seq_lens_cpu is not None
+                    ):
                         # prefix_lens is seq_lens, so the trim is min(seq_lens, window);
                         # summing the host mirror avoids draining the stream.
                         paged_kernel_lens_sum = int(

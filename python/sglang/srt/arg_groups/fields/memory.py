@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from typing import (
     Any,
@@ -390,3 +391,109 @@ class Memory(msgspec.Struct):
             "variable."
         ),
     ] = None
+
+    # -------------------------------------------------------------------------
+    # MongrelKV (Mindfall Approach 2 binary KV & hybrid recurrent-state pages)
+    # -------------------------------------------------------------------------
+    enable_mongrel_kv_dir: A[
+        Optional[str],
+        (
+            "Allowlisted directory from which requests may load Mindfall "
+            "Approach 2 binary pages (.mkkv v1/v2, MHSP v1/v2, CHSP v1/v2). "
+            "When unset (default), request-level mongrel_kv_page / "
+            "mongrel_kv_pages fields fail closed and no filesystem reads occur."
+        ),
+    ] = None
+    mongrel_kv_expected_model_fingerprint: A[
+        Optional[str],
+        "Optional SHA-256 hex digest enforced against MongrelKV / MHSP / CHSP model_fingerprint.",
+    ] = None
+    mongrel_kv_expected_tokenizer_fingerprint: A[
+        Optional[str],
+        "Optional SHA-256 hex digest enforced against MongrelKV / MHSP / CHSP tokenizer_fingerprint.",
+    ] = None
+    mongrel_kv_expected_adapter_fingerprint: A[
+        Optional[str],
+        "Optional SHA-256 hex digest enforced against MongrelKV / MHSP / CHSP adapter_fingerprint.",
+    ] = None
+    mongrel_kv_expected_base_fingerprint: A[
+        Optional[str],
+        "Optional SHA-256 hex digest enforced against Mindfall base V/O fingerprint.",
+    ] = None
+    mongrel_kv_expected_system_prompt_sha256: A[
+        Optional[str],
+        "Optional SHA-256 hex digest enforced against MongrelKV page system_prompt_sha256.",
+    ] = None
+    mongrel_kv_strict_fingerprints: A[
+        bool,
+        "Require explicit model and tokenizer fingerprints to be configured and verified for every MongrelKV / MHSP / CHSP page.",
+    ] = False
+    mongrel_kv_hmac_key_file: A[
+        Optional[str],
+        (
+            "Optional path to an owner-only (0600) regular file holding the "
+            "RFC 2104 HMAC-SHA256 secret key used to authenticate sidecar "
+            "MongrelKV manifests. Mutually exclusive with --mongrel-kv-hmac-key-env."
+        ),
+    ] = None
+    mongrel_kv_hmac_key_env: A[
+        Optional[str],
+        (
+            "Optional environment variable name holding the RFC 2104 "
+            "HMAC-SHA256 secret key used to authenticate sidecar MongrelKV "
+            "manifests. Mutually exclusive with --mongrel-kv-hmac-key-file."
+        ),
+    ] = None
+    mongrel_kv_require_manifest: A[
+        bool,
+        "Require a verified sidecar manifest (.manifest.json) for every MongrelKV / MHSP / CHSP page.",
+    ] = False
+    mongrel_kv_require_checksum: A[
+        bool,
+        "Require non-empty content_hash and combined .raw + page checksum binding in every MongrelKV manifest.",
+    ] = False
+    mongrel_kv_expected_is_oscar_rv_folded: A[
+        Optional[bool],
+        Arg(
+            help=(
+                "Optional expected boolean value for manifest.base_fingerprint.is_oscar_rv_folded "
+                "enforced against every MongrelKV page (auto-populated from local "
+                "mindfall_base_fingerprint.json when present)."
+            ),
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = None
+    mongrel_kv_immutable_page_cache: A[
+        bool,
+        (
+            "Opt-in immutable snapshot caching for MongrelKV pages (disabled by default: "
+            "mutable directories use the TOCTOU-safe stat-verified hydrated-first fast path "
+            "and re-read on change; set --mongrel-kv-strict-disk-reverify to force full "
+            "per-request disk re-read and SHA-256/CRC32 re-verification). When enabled "
+            "(unless --mongrel-kv-strict-disk-reverify is set), verified path metadata "
+            "and worker hydrated tensors are reused without stat checks until explicitly "
+            "invalidated."
+        ),
+    ] = False
+    mongrel_kv_strict_disk_reverify: A[
+        bool,
+        (
+            "Force full disk re-read and SHA-256/CRC32 re-verification on every MongrelKV "
+            "request, disabling the stat-verified hydrated-first fast path "
+            "(env: SGLANG_MONGREL_KV_STRICT_DISK_REVERIFY=1 or MONGRELKV_STRICT_DISK_REVERIFY=1)."
+        ),
+    ] = False
+    mongrel_kv_worker_hydrated_cache_mb: A[
+        int,
+        (
+            "Maximum MiB for the tenant-isolated worker GPU hydrated-page cache "
+            "(allocated outside the KV pool; 0 disables)."
+        ),
+    ] = 2048
+    mongrel_kv_staging_slab_mb: A[
+        int,
+        (
+            "Maximum MiB per reusable pinned host/device staging slab in StagingSlabPool "
+            "(0 disables slab retention)."
+        ),
+    ] = 64

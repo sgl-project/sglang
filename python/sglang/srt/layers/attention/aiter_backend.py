@@ -2085,10 +2085,36 @@ class AiterAttnBackend(AttentionBackend):
         # CK convention (window, -1). Match the decode path (`de_window`).
         uni_window = (-1, -1)
         pt = page_table
+        eff_seq_lens = forward_batch.seq_lens
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
             uni_window = (layer.sliding_window_size - 1, 0)
             if swa_page_table is not None:
                 pt = swa_page_table
+            if (
+                getattr(self.req_to_token_pool, "_has_active_swa_min_pos", False)
+                and getattr(self.req_to_token_pool, "swa_min_pos", None) is not None
+                and pt is not None
+            ):
+                rp = forward_batch.req_pool_indices[:bs].to(
+                    device=self.req_to_token_pool.swa_min_pos.device,
+                    dtype=torch.int64,
+                )
+                min_pos = self.req_to_token_pool.swa_min_pos[rp].to(
+                    device=pt.device, dtype=torch.int64
+                )
+                skip_pages = min_pos // self.page_size
+                skip_tokens = skip_pages * self.page_size
+                width = pt.shape[1]
+                col_idx = (
+                    skip_pages[:, None]
+                    + torch.arange(width, device=pt.device, dtype=torch.int64)
+                ).clamp(max=max(width - 1, 0))
+                pt = pt.gather(1, col_idx)
+                eff_seq_lens = torch.clamp(
+                    forward_batch.seq_lens[:bs]
+                    - skip_tokens.to(dtype=forward_batch.seq_lens.dtype),
+                    min=0,
+                )
 
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         q_u = _unified_extend_q(q, layer.tp_q_head_num, layer.qk_head_dim)
@@ -2222,7 +2248,7 @@ class AiterAttnBackend(AttentionBackend):
             v=v_paged,
             out=o,
             cu_seqlens_q=cu_seqlens_q,
-            seqused_k=forward_batch.seq_lens,
+            seqused_k=eff_seq_lens,
             max_seqlen_q=self.forward_metadata.max_q_len,
             max_seqlen_k=pt.shape[1] * self.page_size,
             softmax_scale=layer.scaling,
@@ -6438,6 +6464,7 @@ class AiterAttnBackend(AttentionBackend):
                 bs = forward_batch.batch_size
                 window_size = (-1, -1)
                 page_table = self.forward_metadata.kv_indices
+                eff_decode_seq_lens = forward_batch.seq_lens
 
                 if (
                     layer.sliding_window_size is not None
@@ -6446,6 +6473,36 @@ class AiterAttnBackend(AttentionBackend):
                     window_size = (layer.sliding_window_size - 1, 0)
                     if self.forward_metadata.swa_page_table is not None:
                         page_table = self.forward_metadata.swa_page_table
+                    if (
+                        getattr(
+                            self.req_to_token_pool, "_has_active_swa_min_pos", False
+                        )
+                        and getattr(self.req_to_token_pool, "swa_min_pos", None)
+                        is not None
+                        and page_table is not None
+                    ):
+                        rp = forward_batch.req_pool_indices[:bs].to(
+                            device=self.req_to_token_pool.swa_min_pos.device,
+                            dtype=torch.int64,
+                        )
+                        min_pos = self.req_to_token_pool.swa_min_pos[rp].to(
+                            device=page_table.device, dtype=torch.int64
+                        )
+                        skip_pages = min_pos // self.page_size
+                        skip_tokens = skip_pages * self.page_size
+                        width = page_table.shape[1]
+                        col_idx = (
+                            skip_pages[:, None]
+                            + torch.arange(
+                                width, device=page_table.device, dtype=torch.int64
+                            )
+                        ).clamp(max=max(width - 1, 0))
+                        page_table = page_table.gather(1, col_idx)
+                        eff_decode_seq_lens = torch.clamp(
+                            forward_batch.seq_lens[:bs]
+                            - skip_tokens.to(dtype=forward_batch.seq_lens.dtype),
+                            min=0,
+                        )
 
                 batch_max_kv_len = page_table.shape[1] * self.page_size
                 # q_len==1 decode (incl. EAGLE draft decode steps) via the asm
@@ -6550,7 +6607,7 @@ class AiterAttnBackend(AttentionBackend):
                     ),
                     out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                     cu_seqlens_q=self.forward_metadata.qo_indptr,
-                    seqused_k=forward_batch.seq_lens,
+                    seqused_k=eff_decode_seq_lens,
                     max_seqlen_q=self.forward_metadata.max_q_len,
                     max_seqlen_k=batch_max_kv_len,
                     softmax_scale=layer.scaling,

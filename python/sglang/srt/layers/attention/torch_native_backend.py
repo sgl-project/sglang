@@ -128,6 +128,57 @@ class TorchNativeAttnBackend(AttentionBackend):
                 start_kv = 0
                 end_kv = start_kv + seq_len_kv
             per_req_query = query[:, start_q:end_q, :]
+
+            # get key and value from cache. per_req_tokens contains the kv cache
+            # index for each token in the sequence.
+            req_pool_idx = req_pool_indices[seq_idx]
+            swa_min_pos = 0
+            if (
+                sliding_window_size is not None
+                and sliding_window_size > -1
+                and encoder_lens is None
+                and getattr(self.req_to_token_pool, "_has_active_swa_min_pos", False)
+            ):
+                swa_min_buf = getattr(self.req_to_token_pool, "swa_min_pos", None)
+                if swa_min_buf is not None:
+                    swa_min_pos = int(swa_min_buf[req_pool_idx].item())
+
+            if swa_min_pos > 0:
+                eff_start_kv = min(int(start_kv) + swa_min_pos, int(end_kv))
+                eff_kv_len = int(end_kv) - eff_start_kv
+                per_req_tokens = req_to_token[req_pool_idx, eff_start_kv:end_kv]
+                per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
+                per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
+                if not (
+                    per_req_query.dtype == per_req_key.dtype == per_req_value.dtype
+                ):
+                    per_req_key = per_req_key.to(per_req_query.dtype)
+                    per_req_value = per_req_value.to(per_req_query.dtype)
+                q_offset = max(0, int(prefill_seq_len_q) - eff_start_kv)
+                attn_mask = self._make_sliding_window_mask(
+                    q_len=int(extend_seq_len_q),
+                    kv_len=eff_kv_len,
+                    sliding_window_size=sliding_window_size,
+                    device=per_req_query.device,
+                    query_offset=q_offset,
+                )
+                per_req_out = (
+                    scaled_dot_product_attention(
+                        per_req_query.unsqueeze(0),
+                        per_req_key.unsqueeze(0),
+                        per_req_value.unsqueeze(0),
+                        attn_mask=attn_mask,
+                        enable_gqa=enable_gqa,
+                        scale=scaling,
+                        is_causal=False,
+                    )
+                    .squeeze(0)
+                    .movedim(query.dim() - 2, 0)
+                )
+                output[start_q:end_q, :, :] = per_req_out
+                start_q, start_kv = end_q, end_kv
+                continue
+
             per_req_query_redudant = torch.empty(
                 (per_req_query.shape[0], seq_len_kv, per_req_query.shape[2]),
                 dtype=per_req_query.dtype,
@@ -136,9 +187,6 @@ class TorchNativeAttnBackend(AttentionBackend):
 
             per_req_query_redudant[:, prefill_seq_len_q:, :] = per_req_query
 
-            # get key and value from cache. per_req_tokens contains the kv cache
-            # index for each token in the sequence.
-            req_pool_idx = req_pool_indices[seq_idx]
             per_req_tokens = req_to_token[req_pool_idx, start_kv:end_kv]
             per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
             per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
@@ -240,7 +288,23 @@ class TorchNativeAttnBackend(AttentionBackend):
             # index for each token in the sequence.
 
             req_pool_idx = req_pool_indices[seq_idx]
-            per_req_tokens = req_to_token[req_pool_idx, start_kv:end_kv]
+            eff_start_kv = start_kv
+            if (
+                sliding_window_size is not None
+                and sliding_window_size > -1
+                and encoder_lens is None
+                and getattr(self.req_to_token_pool, "_has_active_swa_min_pos", False)
+            ):
+                swa_min_buf = getattr(self.req_to_token_pool, "swa_min_pos", None)
+                if swa_min_buf is not None:
+                    swa_min_pos = int(swa_min_buf[req_pool_idx].item())
+                    if swa_min_pos > 0:
+                        eff_start_kv = min(
+                            int(start_kv) + swa_min_pos,
+                            max(int(start_kv), int(end_kv) - 1),
+                        )
+            per_req_tokens = req_to_token[req_pool_idx, eff_start_kv:end_kv]
+            eff_seq_len_kv = int(end_kv) - int(eff_start_kv)
             per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
             per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
 
@@ -254,10 +318,10 @@ class TorchNativeAttnBackend(AttentionBackend):
             if sliding_window_size is not None and sliding_window_size > -1:
                 attn_mask = self._make_sliding_window_mask(
                     q_len=seq_len_q,
-                    kv_len=seq_len_kv,
+                    kv_len=eff_seq_len_kv,
                     sliding_window_size=sliding_window_size,
                     device=per_req_query.device,
-                    query_offset=seq_len_kv - seq_len_q,
+                    query_offset=eff_seq_len_kv - seq_len_q,
                 )
                 is_causal = False
 

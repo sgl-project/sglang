@@ -337,6 +337,7 @@ class BaseRunner(ABC):
         if self.pp_size > 1:
             self._warmup_pp_kernels()
         self._warmup_vision_encoder()
+        self._warmup_mongrelkv_and_prefix_prefill()
 
     def _warmup_pp_kernels(self) -> None:
         from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
@@ -432,6 +433,90 @@ class BaseRunner(ABC):
         if mr.is_draft_worker or get_disagg().disaggregation_mode == "decode":
             return
         warmup_vision_encoder(mr.model)
+
+    def _warmup_mongrelkv_and_prefix_prefill(self) -> None:
+        """Pre-compile MongrelKV Triton kernels (Issue 8) and ROCm AITER /
+        Triton prefix-prefill attention shapes (`cached > 0, extend > 1`) with
+        TP/PP consensus (Issue 11) so Req 0/1 incur zero cold-start JIT stall."""
+        mr = self.model_runner
+        if mr.is_draft_worker:
+            return
+        from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
+        from sglang.srt.mem_cache.mongrelkv_kernels import (
+            warmup_mongrelkv_kernels,
+            warmup_prefix_prefill_attention,
+        )
+
+        if getattr(mr, "mongrel_kv_policy", None) is not None:
+            try:
+                warmup_mongrelkv_kernels(
+                    mr.token_to_kv_pool,
+                    include_swa_prep=True,
+                )
+            except Exception as exc:
+                logger.warning("MongrelKV Triton kernel warmup skipped: %s", exc)
+
+        if (
+            get_disagg().disaggregation_mode == "decode"
+            or not mr.is_generation
+            or mr.model_config.is_encoder_decoder
+            or get_parallel().attn_cp_size > 1
+            or get_parallel().enable_kv_cache_sharding
+            or mr.canary_manager is not None
+        ):
+            return
+
+        buffers_holder: list[Any] = [None]
+        max_bs_cap = 2
+        max_q_cap = 1
+
+        def _run_dummy_extend(
+            total_tokens: int, cached_len: int, num_reqs: int
+        ) -> None:
+            nonlocal max_bs_cap, max_q_cap
+            q_per_req = total_tokens // max(1, num_reqs)
+            if q_per_req <= 0:
+                return
+            if (
+                buffers_holder[0] is None
+                or num_reqs > max_bs_cap
+                or q_per_req > max_q_cap
+            ):
+                max_bs_cap = max(max_bs_cap, num_reqs)
+                max_q_cap = max(max_q_cap, q_per_req)
+                buffers_holder[0] = self._alloc_dummy_decode_buffers(
+                    max_bs_cap,
+                    num_tokens_per_req=max_q_cap,
+                    allocate_logits_buffer=False,
+                )
+            mr.forward_stream.wait_stream(torch.cuda.current_stream())
+            with (
+                torch.inference_mode(),
+                torch.cuda.stream(mr.forward_stream),
+                autotune_dummy_run_mode(run_lm_head=False),
+            ):
+                self._dummy_run(
+                    batch_size=num_reqs,
+                    forward_mode_override=ForwardMode.EXTEND,
+                    extend_num_tokens_per_req=q_per_req,
+                    extend_prefix_len_per_req=cached_len,
+                    buffers=buffers_holder[0],
+                    run_ctx=get_forward().scoped(is_extend_in_batch=True),
+                )
+
+        try:
+            executed = warmup_prefix_prefill_attention(
+                mr,
+                run_dummy_extend=_run_dummy_extend,
+            )
+            if executed > 0:
+                torch.cuda.synchronize()
+        except Exception as exc:
+            logger.warning("Prefix-prefill attention warmup skipped: %s", exc)
+        finally:
+            if buffers_holder[0] is not None:
+                buffers_holder[0] = None
+                torch.cuda.empty_cache()
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Allocate flashinfer allreduce workspaces; must run before CG capture
@@ -656,6 +741,7 @@ class BaseRunner(ABC):
         *,
         buffers,
         extend_num_tokens_per_req: Optional[int] = None,
+        extend_prefix_len_per_req: int = 0,
         clone_pp_proxy_tensors: bool = True,
     ):
         """Run a dummy forward pass for warmup/profiling.
@@ -783,16 +869,30 @@ class BaseRunner(ABC):
                 per_req_extend_len = mr.attn_backend.get_cuda_graph_seq_len_fill_value()
             else:
                 per_req_extend_len = extend_num_tokens_per_req
-                seq_lens.fill_(per_req_extend_len)
-                seq_lens_cpu.fill_(per_req_extend_len)
-            extend_prefix_lens_cpu = [0] * batch_size
+                seq_lens.fill_(per_req_extend_len + extend_prefix_len_per_req)
+                seq_lens_cpu.fill_(per_req_extend_len + extend_prefix_len_per_req)
+            if extend_prefix_len_per_req > 0:
+                pos_parts = [
+                    torch.arange(
+                        extend_prefix_len_per_req,
+                        extend_prefix_len_per_req + per_req_extend_len,
+                        dtype=positions.dtype,
+                        device=positions.device,
+                    )
+                    for _ in range(batch_size)
+                ]
+                positions.copy_(torch.cat(pos_parts, dim=0))
+            extend_prefix_lens_cpu = [extend_prefix_len_per_req] * batch_size
             extend_seq_lens_cpu = [per_req_extend_len] * batch_size
             extend_num_tokens = num_tokens
             extend_seq_lens = torch.full(
                 (batch_size,), per_req_extend_len, dtype=torch.int32, device=mr.device
             )
-            extend_prefix_lens = torch.zeros(
-                (batch_size,), dtype=torch.int32, device=mr.device
+            extend_prefix_lens = torch.full(
+                (batch_size,),
+                extend_prefix_len_per_req,
+                dtype=torch.int32,
+                device=mr.device,
             )
             extend_start_loc = torch.arange(
                 0, num_tokens, num_tokens_per_req, dtype=torch.int32, device=mr.device

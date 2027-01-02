@@ -455,6 +455,7 @@ class PrefillBudget:
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
+        extra_window_tokens: int = 0,
     ) -> tuple[bool, int | None]:
         """Return admission feasibility and a memory bound on the requested
         chunk. ``host_hit_tokens`` are the prompt tokens a host hit restores,
@@ -697,8 +698,18 @@ class SWAPrefillBudget(PrefillBudget):
         size = self.allocator.size_swa
         return from_cp_sharded(size) if is_cp_sharded_padded() else size
 
-    def swa_never_fits(self, extend_input_len, max_new_tokens, **kwargs):
-        needed = self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
+    def swa_never_fits(
+        self,
+        extend_input_len,
+        max_new_tokens,
+        *,
+        extra_window_tokens: int = 0,
+        **kwargs,
+    ):
+        needed = (
+            self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
+            + extra_window_tokens
+        )
         size_swa = self._window_capacity()
         if self.req_ring:
             return needed > size_swa
@@ -745,6 +756,7 @@ class SWAPrefillBudget(PrefillBudget):
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
+        extra_window_tokens: int = 0,
     ) -> tuple[bool, int | None]:
         self.block_unschedulable = False
         if not self._future_fits(total_tokens, state_slots, decode_projection):
@@ -755,11 +767,14 @@ class SWAPrefillBudget(PrefillBudget):
                 extend_input_len, prefix_tokens=prefix_tokens
             )
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
-        needed = self.swa_tokens(
-            extend_input_len,
-            max_new_tokens,
-            chunk_limit=chunk_limit,
-            window_host_hit_lengths=window_host_hit_lengths,
+        needed = (
+            self.swa_tokens(
+                extend_input_len,
+                max_new_tokens,
+                chunk_limit=chunk_limit,
+                window_host_hit_lengths=window_host_hit_lengths,
+            )
+            + extra_window_tokens
         )
         post_lock_evictable = self._post_lock_window_evictable
         self._post_lock_window_evictable = None
@@ -775,12 +790,13 @@ class SWAPrefillBudget(PrefillBudget):
             max_new_tokens,
             chunk_limit=chunk_limit,
             window_host_hit_lengths=window_host_hit_lengths,
+            extra_window_tokens=extra_window_tokens,
         ):
             cap = self._chunk_cap(
                 max_new_tokens,
                 window_host_hit_lengths,
                 prefix_tokens=prefix_tokens,
-                remaining_window_tokens=remaining,
+                remaining_window_tokens=max(0, remaining - extra_window_tokens),
             )
             # A retry can change a match, release pages, or restore a
             # smaller host prefix. Only a fresh request at full capacity
@@ -839,12 +855,14 @@ class SWAPrefillBudget(PrefillBudget):
             else write
         )
         storage = self._write_storage_tokens(write)
+        extra_window = write.extra_window_tokens
         window = (
             0
             if self.req_ring and write.is_chunked_continuation
             else self.swa_tokens(
                 storage, write.max_new_tokens, chunk_limit=write.chunk_limit
             )
+            + extra_window
         )
         rest = 0
         if write.commit_unfinished and not self.req_ring:
@@ -853,11 +871,14 @@ class SWAPrefillBudget(PrefillBudget):
                 write.deferred_max_new_tokens,
                 chunk_limit=write.chunk_limit,
             )
-        check = self.swa_tokens(
-            write.extend_input_len,
-            write.max_new_tokens,
-            chunk_limit=write.chunk_limit,
-            window_host_hit_lengths=write.window_host_hit_lengths,
+        check = (
+            self.swa_tokens(
+                write.extend_input_len,
+                write.max_new_tokens,
+                chunk_limit=write.chunk_limit,
+                window_host_hit_lengths=write.window_host_hit_lengths,
+            )
+            + extra_window
         )
 
         def with_window(demand, tokens, extra=0):
@@ -1336,6 +1357,7 @@ class ChainPrefillBudget(PrefillBudget):
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
+        extra_window_tokens: int = 0,
     ) -> tuple[bool, int | None]:
         """Admit the whole request if it fits; otherwise, with chunking, at the
         largest chunk limit at which all of it fits an empty pool, if it fits now.

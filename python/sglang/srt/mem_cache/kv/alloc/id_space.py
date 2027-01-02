@@ -310,6 +310,7 @@ def window_read(
     prefix_lens: torch.Tensor,
     window: int,
     prefix_only: bool,
+    swa_min_pos: Optional[torch.Tensor] = None,
 ) -> WindowRead:
     """The window read of a batch whose requests hold ``seq_lens`` tokens, of
     which ``prefix_lens`` are cached before this forward's queries.
@@ -318,16 +319,24 @@ def window_read(
     keys arrive another way, as in a ragged extend); it keeps the prefix's last
     ``window`` tokens. Otherwise the read covers the cached prefix and the
     queries' keys: the last ``window`` tokens before the first query, through
-    the last token, and the kernel masks each query to its own window."""
+    the last token, and the kernel masks each query to its own window.
+    When ``swa_min_pos`` is given (sparse global-only MKKV requests), no key
+    before ``swa_min_pos[i]`` is included in the SWA window read."""
     if prefix_only:
         start = torch.clamp(prefix_lens - window, min=0)
+        if swa_min_pos is not None:
+            min_p = swa_min_pos.to(device=start.device, dtype=start.dtype)
+            start = torch.minimum(torch.maximum(start, min_p), prefix_lens)
         return WindowRead(
             start=start, lens=prefix_lens - start, window=window, window_left=-1
         )
     lens = torch.minimum(seq_lens, window + seq_lens - prefix_lens)
-    return WindowRead(
-        start=seq_lens - lens, lens=lens, window=window, window_left=window
-    )
+    start = seq_lens - lens
+    if swa_min_pos is not None:
+        min_p = swa_min_pos.to(device=start.device, dtype=start.dtype)
+        start = torch.minimum(torch.maximum(start, min_p), seq_lens)
+        lens = seq_lens - start
+    return WindowRead(start=start, lens=lens, window=window, window_left=window)
 
 
 class ReplicatedTokenIds:

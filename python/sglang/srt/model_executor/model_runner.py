@@ -491,6 +491,29 @@ class ModelRunner:
         self.model_config = model_config
         self.dist_port = nccl_port
         self.server_args = server_args
+        from sglang.srt.mem_cache.mongrelkv import (
+            MongrelKvPolicy,
+            MongrelKvWorkerCache,
+        )
+        from sglang.srt.mem_cache.mongrelkv_kernels import StagingSlabPool
+
+        self.mongrel_kv_policy = MongrelKvPolicy.from_server_args(server_args)
+        self._mongrel_kv_rope_params = None
+        if self.mongrel_kv_policy is not None and not is_draft_worker:
+            self._mongrel_kv_staging_pool: Optional[StagingSlabPool] = StagingSlabPool(
+                max_slab_bytes=self.mongrel_kv_policy.staging_slab_max_bytes
+            )
+            self._mongrel_kv_hydrated_cache: Optional[MongrelKvWorkerCache] = (
+                MongrelKvWorkerCache(
+                    max_entries=self.mongrel_kv_policy.worker_hydrated_cache_max_entries,
+                    max_bytes=self.mongrel_kv_policy.worker_hydrated_cache_max_bytes,
+                )
+                if self.mongrel_kv_policy.worker_hydrated_cache_max_bytes > 0
+                else None
+            )
+        else:
+            self._mongrel_kv_staging_pool = None
+            self._mongrel_kv_hydrated_cache = None
         self.is_draft_worker = is_draft_worker
         self.execution_config = (
             execution_config
@@ -2470,6 +2493,90 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
+    def invalidate_mongrel_kv_caches(self) -> None:
+        """Clear worker hydrated MongrelKV page cache and opt-in scheduler
+        immutable path cache (for explicit page rotation / cache flush)."""
+        from sglang.srt.mem_cache.mongrelkv import invalidate_immutable_page_cache
+
+        if getattr(self, "_mongrel_kv_hydrated_cache", None) is not None:
+            self._mongrel_kv_hydrated_cache.clear()
+        if getattr(self, "mongrel_kv_policy", None) is not None:
+            invalidate_immutable_page_cache(self.mongrel_kv_policy)
+
+    def _apply_mongrel_kv_injections(self, forward_batch: ForwardBatch) -> None:
+        """Apply deferred MongrelKV / MHSP / CHSP injections on the forward stream."""
+        if not forward_batch.mongrel_kv_injections:
+            return
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+        from sglang.srt.mem_cache.mongrelkv import (
+            MongrelKvInjectionError,
+            MongrelKvSecurityError,
+            apply_mongrel_kv_plan,
+            extract_rope_params_from_model,
+        )
+
+        if self.is_draft_worker:
+            raise MongrelKvInjectionError(
+                "MongrelKV injection is unsupported on speculative draft workers"
+            )
+        if self.mongrel_kv_policy is None:
+            raise MongrelKvSecurityError(
+                "MongrelKV injection attempted while --enable-mongrel-kv-dir is disabled"
+            )
+        if self._mongrel_kv_rope_params is None:
+            self._mongrel_kv_rope_params = extract_rope_params_from_model(self.model)
+        pool = self.req_to_token_pool
+        parallel = get_parallel()
+        tp_rank = parallel.tp_rank
+        tp_size = parallel.tp_size
+        for pending in forward_batch.mongrel_kv_injections:
+            logical_slots = pending.slot_indices
+            slot_indices = logical_slots
+            swa_slot_indices = None
+            if self.runner_ids is not None and self.runner_ids.is_translating:
+                virt_dev = logical_slots.to(device=self.device, dtype=torch.int64)
+                slot_indices = self.runner_ids.ids_in(IdSpaceKind.FULL, virt_dev)
+                if self.runner_ids.space(IdSpaceKind.SLIDING_WINDOW) is not None:
+                    swa_slot_indices = self.runner_ids.ids_in(
+                        IdSpaceKind.SLIDING_WINDOW, virt_dev
+                    )
+            mamba_slot_idx = pending.mamba_slot_idx
+            if (
+                mamba_slot_idx is not None
+                and pool.holds_state_slots
+                and self.runner_ids is not None
+            ):
+                slot_t = torch.tensor(
+                    [mamba_slot_idx], dtype=torch.int64, device=self.device
+                )
+                mamba_slot_idx = int(
+                    self.runner_ids.state_ids(pool.state_sub_pool).ids(slot_t).item()
+                )
+            qsa_req_pool_idx = pending.req_pool_idx
+            if pending.plan.has_hybrid_state and self.runner_ids is not None:
+                req_t = torch.tensor(
+                    [pending.req_pool_idx], dtype=torch.int64, device=self.device
+                )
+                qsa_req_pool_idx = int(self.runner_ids.request_ids().ids(req_t).item())
+            apply_mongrel_kv_plan(
+                pending.plan,
+                token_to_kv_pool=self.token_to_kv_pool,
+                req_to_token_pool=pool,
+                req_pool_idx=pending.req_pool_idx,
+                slot_indices=slot_indices,
+                logical_slot_indices=logical_slots,
+                swa_slot_indices=swa_slot_indices,
+                mamba_slot_idx=mamba_slot_idx,
+                qsa_req_pool_idx=qsa_req_pool_idx,
+                policy=self.mongrel_kv_policy,
+                rope_params_by_layer=self._mongrel_kv_rope_params,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                staging_pool=getattr(self, "_mongrel_kv_staging_pool", None),
+                hydrated_cache=getattr(self, "_mongrel_kv_hydrated_cache", None),
+            )
+        forward_batch.mongrel_kv_injections = ()
+
     @_in_model_scope
     def _forward_raw(
         self,
@@ -2534,6 +2641,8 @@ class ModelRunner:
             # Deferred mamba COW/clear on the forward stream, before the extend
             # dispatch below reads the pool.
             self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
+            if forward_batch.mongrel_kv_injections:
+                self._apply_mongrel_kv_injections(forward_batch)
 
             dwdp_mgr = get_global_dwdp_manager()
             if dwdp_mgr is not None:

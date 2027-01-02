@@ -65,6 +65,7 @@ from sglang.srt.managers.req_types import (
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
 )
+from sglang.srt.mem_cache.mongrelkv import MongrelKvRequestPlan
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.mm_utils import batch_single_media_input, has_valid_data
 from sglang.srt.multimodal.modality import Modality
@@ -491,6 +492,17 @@ class GenerateReqInput:
     bidir_prefix_len: Optional[Union[List[StrictInt], StrictInt]] = field(
         default=None, kw_only=True
     )
+    # Opt-in Mindfall Approach 2 binary page(s) (.mkkv / MHSP / CHSP).
+    # Rejected fail-closed unless --enable-mongrel-kv-dir is configured on the server.
+    mongrel_kv_page: Optional[
+        Union[str, Dict[str, Any], List[Optional[Union[str, Dict[str, Any]]]]]
+    ] = field(default=None, kw_only=True)
+    mongrel_kv_pages: Optional[List[Any]] = field(default=None, kw_only=True)
+    # Strictly server-internal chat system prompt SHA-256 (init=False so untrusted
+    # HTTP /generate JSON cannot deserialize or spoof it).
+    _mongrel_kv_chat_system_sha256: Optional[str] = field(
+        default=None, init=False, repr=False
+    )
 
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
@@ -749,6 +761,24 @@ class GenerateReqInput:
         self.kv_hints = (
             decode_kv_hints_envelope(self.kv_hints) if self.kv_hints else None
         )
+        if self.mongrel_kv_page is not None and self.mongrel_kv_pages is not None:
+            raise ValueError(
+                "Specify either 'mongrel_kv_page' or 'mongrel_kv_pages', not both."
+            )
+        if self.mongrel_kv_page is not None and not isinstance(
+            self.mongrel_kv_page, (str, dict)
+        ):
+            raise ValueError(
+                "mongrel_kv_page should be a path string or spec dict for a single request."
+            )
+        if self.mongrel_kv_pages is not None and (
+            not isinstance(self.mongrel_kv_pages, list)
+            or len(self.mongrel_kv_pages) == 0
+            or any(not isinstance(p, (str, dict)) for p in self.mongrel_kv_pages)
+        ):
+            raise ValueError(
+                "mongrel_kv_pages should be a non-empty list of path strings or spec dicts."
+            )
 
     def _normalize_batch_inputs(self):
         """Normalize inputs for a batch of examples, including parallel sampling expansion."""
@@ -781,6 +811,7 @@ class GenerateReqInput:
         self._normalize_extra_key(num)
         self._normalize_cache_salt(num)
         self._normalize_kv_hints(num)
+        self._normalize_mongrel_kv(num)
         self._normalize_bootstrap_params(num)
 
     def _expand_inputs(self):
@@ -1129,6 +1160,53 @@ class GenerateReqInput:
         else:
             raise ValueError("kv_hints should be a list or a dict.")
 
+    def _normalize_mongrel_kv(self, num):
+        """Normalize mongrel_kv_page / mongrel_kv_pages for batch processing."""
+        if self.mongrel_kv_page is not None and self.mongrel_kv_pages is not None:
+            raise ValueError(
+                "Specify either 'mongrel_kv_page' or 'mongrel_kv_pages', not both."
+            )
+        if self.mongrel_kv_page is not None:
+            if isinstance(self.mongrel_kv_page, (str, dict)):
+                self.mongrel_kv_page = [self.mongrel_kv_page] * num
+            elif isinstance(self.mongrel_kv_page, list):
+                if len(self.mongrel_kv_page) != self.batch_size:
+                    raise ValueError(
+                        "The length of mongrel_kv_page should be equal to the batch size."
+                    )
+                if any(
+                    v is not None and not isinstance(v, (str, dict))
+                    for v in self.mongrel_kv_page
+                ):
+                    raise ValueError(
+                        "Each entry in mongrel_kv_page list should be a path string, spec dict, or None."
+                    )
+                self.mongrel_kv_page = self.mongrel_kv_page * self.parallel_sample_num
+            else:
+                raise ValueError("mongrel_kv_page should be a string, dict, or list.")
+        if self.mongrel_kv_pages is not None:
+            if (
+                not isinstance(self.mongrel_kv_pages, list)
+                or len(self.mongrel_kv_pages) == 0
+            ):
+                raise ValueError("mongrel_kv_pages should be a non-empty list.")
+            if all(isinstance(v, (str, dict)) for v in self.mongrel_kv_pages):
+                self.mongrel_kv_pages = [list(self.mongrel_kv_pages)] * num
+            elif len(self.mongrel_kv_pages) == self.batch_size and all(
+                v is None
+                or (
+                    isinstance(v, list)
+                    and len(v) > 0
+                    and all(isinstance(item, (str, dict)) for item in v)
+                )
+                for v in self.mongrel_kv_pages
+            ):
+                self.mongrel_kv_pages = self.mongrel_kv_pages * self.parallel_sample_num
+            else:
+                raise ValueError(
+                    "mongrel_kv_pages should be a list of page specs or a batch-sized list of non-empty page lists."
+                )
+
     def _normalize_bootstrap_params(self, num):
         """Normalize bootstrap parameters for batch processing."""
         # Normalize bootstrap_host
@@ -1279,6 +1357,12 @@ class GenerateReqInput:
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
             cache_salt=(self.cache_salt[i] if self.cache_salt is not None else None),
             kv_hints=(self.kv_hints[i] if self.kv_hints is not None else None),
+            mongrel_kv_page=(
+                self.mongrel_kv_page[i] if self.mongrel_kv_page is not None else None
+            ),
+            mongrel_kv_pages=(
+                self.mongrel_kv_pages[i] if self.mongrel_kv_pages is not None else None
+            ),
             no_logs=self.no_logs,
             custom_labels=self.custom_labels,
             return_bytes=self.return_bytes,
@@ -1297,6 +1381,7 @@ class GenerateReqInput:
                 else None
             ),
         )
+        sub._mongrel_kv_chat_system_sha256 = self._mongrel_kv_chat_system_sha256
         cache[i] = sub
         return sub
 
@@ -1435,6 +1520,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    mongrel_kv_plan: Optional[MongrelKvRequestPlan] = None
 
     def encode_ipc_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)

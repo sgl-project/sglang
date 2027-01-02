@@ -18,6 +18,8 @@ from transformers import (
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
+    _bidir_attention_capabilities,
+    _has_noncausal_attention_fields,
     get_hybrid_layer_ids,
     is_embedding_gemma,
     is_hybrid_swa_model,
@@ -128,6 +130,59 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
             model_type="gemma3_text", use_bidirectional_attention=False
         )
         self.assertFalse(is_embedding_gemma(config))
+
+    def test_gemma4_vision_bidirectional_is_not_full_noncausal(self):
+        """Gemma 4 12B / 26B-A4B / 31B set use_bidirectional_attention='vision'
+        (image spans during prefill only). Pure-text serving must NOT be
+        classified as full-sequence noncausal or EmbeddingGemma."""
+        gemma4_text = SimpleNamespace(
+            model_type="gemma4_text",
+            use_bidirectional_attention="vision",
+            to_dict=lambda: {
+                "model_type": "gemma4_text",
+                "use_bidirectional_attention": "vision",
+                "layer_types": ["sliding_attention", "full_attention"],
+            },
+        )
+        gemma4_top = SimpleNamespace(
+            architectures=["Gemma4ForConditionalGeneration"],
+            model_type="gemma4",
+            to_dict=lambda: {
+                "architectures": ["Gemma4ForConditionalGeneration"],
+                "model_type": "gemma4",
+            },
+        )
+        self.assertFalse(is_embedding_gemma(gemma4_text))
+        self.assertFalse(
+            _has_noncausal_attention_fields(
+                config_fields=gemma4_top.to_dict(),
+                text_fields=gemma4_text.to_dict(),
+            )
+        )
+        has_noncausal, inactive_beam, custom_window = _bidir_attention_capabilities(
+            hf_config=gemma4_top, hf_text_config=gemma4_text
+        )
+        self.assertFalse(has_noncausal)
+        self.assertFalse(inactive_beam)
+        self.assertFalse(custom_window)
+
+        # True boolean bidirectional attention and explicit is_causal=False remain noncausal.
+        self.assertTrue(
+            _has_noncausal_attention_fields(
+                config_fields={"architectures": ["Gemma3TextModel"]},
+                text_fields={"use_bidirectional_attention": True},
+            )
+        )
+        self.assertTrue(
+            _has_noncausal_attention_fields(
+                config_fields={"architectures": ["Qwen3_5ForConditionalGeneration"]},
+                text_fields={"is_causal": False},
+            )
+        )
+        emb_gemma = SimpleNamespace(
+            model_type="gemma3_text", use_bidirectional_attention=True
+        )
+        self.assertTrue(is_embedding_gemma(emb_gemma))
 
 
 class TestDraftModelConfig(CustomTestCase):

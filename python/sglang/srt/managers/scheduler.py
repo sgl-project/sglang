@@ -696,6 +696,9 @@ class Scheduler(
 
         # Parse args
         self.server_args = server_args
+        from sglang.srt.mem_cache.mongrelkv import MongrelKvPolicy
+
+        self.mongrel_kv_policy = MongrelKvPolicy.from_server_args(server_args)
         self.nccl_port = port_args.nccl_port
         self.schedule_policy = get_schedule().schedule_policy
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
@@ -4363,8 +4366,37 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
                 decision_layout=recv_req.decision_layout,
                 filler_seed=recv_req.filler_seed,
+                mongrel_kv_plan=recv_req.mongrel_kv_plan,
+                allow_mongrel_kv_radix_cache=(
+                    self._is_mongrel_kv_radix_eligible(recv_req.mongrel_kv_plan)
+                    if recv_req.mongrel_kv_plan is not None
+                    else False
+                ),
             )
             req.tokenizer = self.tokenizer
+
+            if recv_req.mongrel_kv_plan is not None and self.mongrel_kv_policy is None:
+                error_msg = (
+                    "MongrelKV page injection is disabled; start server with "
+                    "--enable-mongrel-kv-dir"
+                )
+                logger.error(error_msg)
+                prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+                self.request_retirer.retire_unadmitted(req)
+                return
+
+            if (
+                recv_req.mongrel_kv_plan is not None
+                and not self.spec_algorithm.is_none()
+            ):
+                error_msg = (
+                    "MongrelKV page injection is unsupported while speculative "
+                    f"decoding ({self.spec_algorithm.name}) is active"
+                )
+                logger.error(error_msg)
+                prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+                self.request_retirer.retire_unadmitted(req)
+                return
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4698,7 +4730,9 @@ class Scheduler(
         error_msg = validate_input_length(
             req,
             self.max_req_input_len,
-            get_serving().allow_auto_truncate and req.eviction_request is None,
+            get_serving().allow_auto_truncate
+            and req.eviction_request is None
+            and req.mongrel_kv_plan is None,
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )
@@ -7997,6 +8031,15 @@ class Scheduler(
             return UpdateCacheLinkerReqOutput(success=success, message=message)
         return UpdateCacheLinkerReqOutput(success=False, message=message)
 
+    def _is_mongrel_kv_radix_eligible(self, plan) -> bool:
+        from sglang.srt.mem_cache.mongrelkv import is_pure_gqa_mongrel_kv_eligible
+
+        return is_pure_gqa_mongrel_kv_eligible(
+            plan,
+            model_config=self.model_config,
+            tree_cache=self.tree_cache,
+        )
+
     def flush_cache(
         self, empty_cache: bool = True, *, pp_all_idle: bool = False
     ) -> bool:
@@ -8033,6 +8076,16 @@ class Scheduler(
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
             clear_mm_shm_receiver_cache()
+
+            if self.mongrel_kv_policy is not None:
+                from sglang.srt.mem_cache.mongrelkv import (
+                    invalidate_immutable_page_cache,
+                )
+
+                invalidate_immutable_page_cache(self.mongrel_kv_policy)
+                mr = getattr(getattr(self, "tp_worker", None), "model_runner", None)
+                if mr is not None and hasattr(mr, "invalidate_mongrel_kv_caches"):
+                    mr.invalidate_mongrel_kv_caches()
 
             if empty_cache:
                 current_platform.empty_cache()

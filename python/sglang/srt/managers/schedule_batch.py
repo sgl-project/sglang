@@ -83,6 +83,10 @@ from sglang.srt.mem_cache.kv.track_slots import (
     resolve_track_slots,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.mongrelkv import (
+    MongrelKvPendingInjection,
+    slice_mongrel_kv_plan,
+)
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
 from sglang.srt.mem_cache.prefill_match import (
     PendingStateInit,
@@ -523,6 +527,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     state_track_metadata: StateTrackMetadata = EMPTY_TRACKING
     decode_tracking: DecodeTracking | None = None
     pending_state_init: PendingStateInit = PendingStateInit()
+    pending_mongrel_kv_injections: Tuple[MongrelKvPendingInjection, ...] = ()
 
     # Encoder-decoder device tensors (host fields in the host metadata group)
     encoder_lens: Optional[torch.Tensor] = None
@@ -1114,6 +1119,48 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             pool=self.req_to_token_pool,
             allocator=self.token_to_kv_pool_allocator,
         )
+        if any(
+            getattr(req, "mongrel_kv_plan", None) is not None
+            and not getattr(req, "mongrel_kv_injected", False)
+            for req in reqs
+        ):
+            staged_mkkv: List[MongrelKvPendingInjection] = []
+            for req in reqs:
+                if getattr(req, "mongrel_kv_plan", None) is not None and not getattr(
+                    req, "mongrel_kv_injected", False
+                ):
+                    start_pos = getattr(req, "mongrel_kv_inject_start_pos", 0)
+                    if type(start_pos) is not int or start_pos < 0:
+                        start_pos = 0
+                    if getattr(req, "mongrel_kv_prefix_slots", None) is not None:
+                        mamba_slot = (
+                            int(req.kv.mamba_pool_idx.item())
+                            if req.kv.holds_mamba
+                            else None
+                        )
+                        staged_plan = (
+                            slice_mongrel_kv_plan(
+                                req.mongrel_kv_plan, start_token=start_pos
+                            )
+                            if start_pos > 0
+                            else req.mongrel_kv_plan
+                        )
+                        staged_mkkv.append(
+                            MongrelKvPendingInjection(
+                                req_pool_idx=req.kv.req_pool_idx,
+                                slot_indices=req.mongrel_kv_prefix_slots,
+                                mamba_slot_idx=mamba_slot,
+                                plan=staged_plan,
+                            )
+                        )
+                        req.mongrel_kv_injected = True
+                        req.mongrel_kv_prefix_slots = None
+                    elif start_pos >= getattr(req, "mongrel_kv_prefix_len", 0):
+                        # Full HBM RadixCache hit covered the entire MongrelKV prefix.
+                        req.mongrel_kv_injected = True
+            self.pending_mongrel_kv_injections = tuple(staged_mkkv)
+        else:
+            self.pending_mongrel_kv_injections = ()
 
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
@@ -1335,6 +1382,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.replace_positions = None
 
         self.pending_state_init = PendingStateInit()
+        self.pending_mongrel_kv_injections = ()
 
         if not self.spec_algorithm.is_none():
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
@@ -1386,6 +1434,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         reqs_to_exclude: Optional[Union[Req, List[Req]]] = None,
         keep_indices: Optional[List[int]] = None,
     ):
+        # Pending MongrelKV injections are one-shot per extend forward; always clear
+        # them before any early return so completed extend batches cannot retain or
+        # re-apply turn-0 injections onto running decode rows.
+        self.pending_mongrel_kv_injections = ()
         strip_beam_tail(self)
         if keep_indices is None:
             if isinstance(reqs_to_exclude, Req):
@@ -1446,6 +1498,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._clear_tracking()
         self.pending_state_init = PendingStateInit()
+        self.pending_mongrel_kv_injections = ()
         self.return_logprob = any(req.return_logprob for req in self.reqs)
         if self.return_logprob:
             self.top_logprobs_nums = [self.top_logprobs_nums[i] for i in keep_indices]
@@ -1476,6 +1529,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def merge_batch(self, other: ScheduleBatch):
         self._clear_tracking()
+        self.pending_mongrel_kv_injections = ()
         self._merge_rows(other)
 
     def _merge_rows(self, other: ScheduleBatch) -> None:

@@ -195,6 +195,7 @@ def init_full_cg_extend_metadata(backend, forward_batch, in_capture):
             token_to_kv_pool=backend.token_to_kv_pool,
             window_kv_indices=window_kv_indices,
             kind=name,
+            req_to_token_pool=backend.req_to_token_pool,
         )
         window_kv_offsets = window_kv_offsets[:bs]
         window_kv_offsets.copy_(window_kv_start_idx)

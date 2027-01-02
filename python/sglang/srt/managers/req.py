@@ -77,6 +77,11 @@ from sglang.srt.mem_cache.common import (
     match_kv_cache,
     restore_from_cpu,
 )
+from sglang.srt.mem_cache.mongrelkv import (
+    MONGRELKV_CACHE_NAMESPACE,
+    MongrelKvRequestPlan,
+    escape_standard_cache_salt,
+)
 from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
@@ -474,10 +479,38 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
+        mongrel_kv_plan: Optional[MongrelKvRequestPlan] = None,
+        allow_mongrel_kv_radix_cache: bool = False,
     ):
         # Input and output info
         self.rid = rid
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
+        self.mongrel_kv_plan: Optional[MongrelKvRequestPlan] = mongrel_kv_plan
+        self.mongrel_kv_prefix_len: int = (
+            mongrel_kv_plan.total_injected_tokens if mongrel_kv_plan is not None else 0
+        )
+        self.allow_mongrel_kv_radix_cache: bool = bool(
+            allow_mongrel_kv_radix_cache
+            and mongrel_kv_plan is not None
+            and getattr(mongrel_kv_plan, "is_pure_attention_mkkv", False)
+            and not getattr(mongrel_kv_plan, "has_hybrid_state", False)
+        )
+        self.mongrel_kv_inject_start_pos: int = 0
+        self.mongrel_kv_injected: bool = False
+        self.mongrel_kv_prefix_slots: Optional[torch.Tensor] = None
+        if mongrel_kv_plan is not None and mongrel_kv_plan.total_injected_tokens > 0:
+            prefix_zeros = array("q", [0] * mongrel_kv_plan.total_injected_tokens)
+            origin_input_ids = prefix_zeros + (
+                origin_input_ids
+                if isinstance(origin_input_ids, array)
+                else array("q", origin_input_ids)
+            )
+            if origin_input_ids_unpadded:
+                origin_input_ids_unpadded = prefix_zeros + (
+                    origin_input_ids_unpadded
+                    if isinstance(origin_input_ids_unpadded, array)
+                    else array("q", origin_input_ids_unpadded)
+                )
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
             origin_input_ids_unpadded
@@ -808,9 +841,13 @@ class Req(ReqDllmMixin):
         # Prefix excluded from linker offload, in raw tokens before bigram/page alignment.
         self.linker_offload_skip_prefix_len = 0
         # Override embeds give KV that the token ids alone do not determine.
+        # Non-pure-GQA MongrelKV plans (sparse SWA / hybrid MHSP / CHSP) stay
+        # fail-closed out of RadixCache; pure-GQA plans with explicit scheduler
+        # approval reuse salted RadixCache isolation (`mongrelkv:<64-hex>`).
         self.skip_radix_cache_insert = (
             bootstrap_host == FAKE_BOOTSTRAP_HOST
             or positional_embed_overrides is not None
+            or (mongrel_kv_plan is not None and not self.allow_mongrel_kv_radix_cache)
         )
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
@@ -925,12 +962,13 @@ class Req(ReqDllmMixin):
             and self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
+            and self.mongrel_kv_plan is None
             # The replayed payload has no block boundaries, so its KV would be causal.
             and self.bidir_prefix_len < 0
         )
 
     def reprefill_action(self) -> RetractionAction:
-        if self.eviction_request is not None:
+        if self.eviction_request is not None or self.mongrel_kv_plan is not None:
             return RetractionAction.ABORT
         from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
 
@@ -1061,10 +1099,15 @@ class Req(ReqDllmMixin):
         self.bind_multimodal_cache_namespace(cache_page_size=cache_page_size)
 
     def _plain_cache_salt(self) -> Optional[str]:
+        if self.mongrel_kv_plan is not None:
+            return self.mongrel_kv_plan.radix_cache_salt
         # Caller-supplied salts must stay outside the cache-only token domain.
         salt = self._user_cache_salt
-        if salt and salt.startswith((MM_PAGE_NAMESPACE, "sglang-mm-v1:")):
-            return MM_PAGE_NAMESPACE + "user:" + salt
+        if salt:
+            if salt.startswith(MONGRELKV_CACHE_NAMESPACE):
+                return escape_standard_cache_salt(salt)
+            if salt.startswith((MM_PAGE_NAMESPACE, "sglang-mm-v1:")):
+                return MM_PAGE_NAMESPACE + "user:" + salt
         return salt
 
     def cache_key_token_ids(self, token_ids: array) -> array:
@@ -1077,6 +1120,9 @@ class Req(ReqDllmMixin):
         """Bind request or prefix identities for the active cache backend."""
         self.mm_cache_proof = None
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        if self.mongrel_kv_plan is not None:
+            self.cache_salt = self.mongrel_kv_plan.radix_cache_salt
+            return
         items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
@@ -1288,11 +1334,18 @@ class Req(ReqDllmMixin):
         token_ids_to_match = self.full_untruncated_fill_ids
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
-        # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values. A
-        # request whose host load-back keeps being refused recomputes instead.
+        # Disable prefix caching when embed overrides or non-radix-eligible
+        # MongrelKV pages (sparse SWA / MHSP / CHSP) are present: same token IDs
+        # with different override vectors or sparse pages must not share cached
+        # KV values. Pure-GQA MongrelKV plans carry a cryptographic per-plan
+        # `cache_salt` ("mongrelkv:<64-hex>") and safely probe RadixCache for
+        # full hits or partial-overlap slice-injection (Issue 4).
         if (
             self.positional_embed_overrides is not None
+            or (
+                self.mongrel_kv_plan is not None
+                and not self.allow_mongrel_kv_radix_cache
+            )
             or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
         ):
             token_ids_to_match = array("q")
@@ -1316,6 +1369,18 @@ class Req(ReqDllmMixin):
             # A continuing block already owns its KV. A fresh match can still
             # be rejected, so incoming requests advance only on admission.
             self.determine_dllm_phase()
+
+        if self.mongrel_kv_plan is not None and not self.mongrel_kv_injected:
+            if self.allow_mongrel_kv_radix_cache and self.prefix_len > 0:
+                matched = min(self.prefix_len, self.mongrel_kv_prefix_len)
+                self.mongrel_kv_inject_start_pos = matched
+                if self.prefix_len < self.mongrel_kv_prefix_len:
+                    self.prefix_len = self.mongrel_kv_prefix_len
+            else:
+                # Injected prefix slots are owned by the request (cache_protected_len stays 0)
+                # and populated on the forward stream before the live suffix executes.
+                self.mongrel_kv_inject_start_pos = 0
+                self.prefix_len = self.mongrel_kv_prefix_len
 
         if (
             self.is_retracted
