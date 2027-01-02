@@ -1594,6 +1594,7 @@ def test_qsa_prefill_selection_microchunks_rows(monkeypatch):
         token_topk=token_topk,
         compress_ratio=compress_ratio,
         block_topk=token_topk // compress_ratio,
+        use_flashinfer_indexer=False,
     )
     torch.manual_seed(2)
     q = torch.randn(rows, heads, head_dim, dtype=torch.bfloat16)

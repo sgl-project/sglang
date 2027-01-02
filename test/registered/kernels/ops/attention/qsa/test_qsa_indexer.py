@@ -396,7 +396,12 @@ def test_select_prefill_tokens_relative_matches_absolute(
     q, k, starts, ends, width = _packed_prefill_case(
         lengths, rows_per_block, device, torch.bfloat16, seed=5, empty_rows=True
     )
-    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    indexer = SimpleNamespace(
+        token_topk=2048,
+        compress_ratio=RATIO,
+        block_topk=512,
+        use_flashinfer_indexer=False,
+    )
     # Shrink the logits budget so the relative path runs as several row chunks,
     # with chunk boundaries inside requests, as large batches do.
     monkeypatch.setattr(

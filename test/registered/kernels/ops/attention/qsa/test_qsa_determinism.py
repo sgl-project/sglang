@@ -67,7 +67,9 @@ def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
         return logits
 
     monkeypatch.setattr(qsa_indexer_module, "qsa_mqa_decode", mock_mqa_decode)
-    indexer = SimpleNamespace(block_topk=512, index_n_heads=4)
+    indexer = SimpleNamespace(
+        block_topk=512, index_n_heads=4, use_flashinfer_indexer=False
+    )
     lengths = torch.full((16,), 2048, dtype=torch.int32, device="cuda")
     results = [
         QSAIndexer.select_decode_tokens(
