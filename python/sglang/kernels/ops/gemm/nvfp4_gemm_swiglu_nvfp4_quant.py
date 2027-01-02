@@ -2863,10 +2863,22 @@ def nvfp4_gemm_swiglu_nvfp4_quant(
     sf_dtype_cutlass = get_cutlass_dtype(sf_dtype)
     c_dtype_cutlass = get_cutlass_dtype(c_dtype)
 
+    tune_sm103 = minor == 3 and 2048 <= k <= 8192 and n in (1536, 3072, 6144, 12288)
     if m <= 128:
-        mma_tiler_mn, cluster_shape_mn = (128, 128), (1, 2)
+        mma_tiler_mn = (128, 128)
+        # For one row of narrow tiles, multicast costs more than it saves.
+        cluster_shape_mn = (1, 1) if tune_sm103 and n <= 3072 else (1, 2)
     else:
         mma_tiler_mn, cluster_shape_mn = (256, 128), (2, 1)
+        if tune_sm103 and 0 < m % 256 <= 128:
+            # A 2-CTA MMA pads an odd last row of 128x128 tiles. Use 1-CTA
+            # only when dropping that row saves a wave in a short grid.
+            num_sms = torch.cuda.get_device_properties(a.device).multi_processor_count
+            tiles_n = n // 128
+            tiles = ((m + 127) // 128) * tiles_n
+            waves = (tiles + num_sms - 1) // num_sms
+            if waves <= 2 and tiles + tiles_n > waves * num_sms:
+                mma_tiler_mn, cluster_shape_mn = (128, 128), (1, 1)
 
     if not Sm100BlockScaledPersistentDenseGemmKernel.can_implement(
         ab_dtype_cutlass,

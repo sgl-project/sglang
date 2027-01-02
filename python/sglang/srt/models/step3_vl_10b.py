@@ -443,7 +443,7 @@ class StepVLForConditionalGeneration(nn.Module):
             config.vision_config,
             ACT2FN[config.vision_config.hidden_act],
             quant_config=quant_config,
-            prefix=add_prefix(prefix, "vision_model"),
+            prefix=add_prefix("vision_model", prefix),
         )
         self.vit_large_projector = ColumnParallelLinear(
             config.vision_config.width * 4,
@@ -451,13 +451,13 @@ class StepVLForConditionalGeneration(nn.Module):
             bias=config.projector_bias,
             gather_output=True,
             quant_config=quant_config,
-            prefix=add_prefix(prefix, "vit_large_projector"),
+            prefix=add_prefix("vit_large_projector", prefix),
         )
 
         self.language_model = Qwen3ForCausalLM(
             config=config.text_config,
             quant_config=quant_config,
-            prefix=add_prefix(prefix, "language_model"),
+            prefix=add_prefix("language_model", prefix),
         )
 
     def _get_vision_model_output(self, input_tensor: torch.Tensor) -> torch.Tensor:

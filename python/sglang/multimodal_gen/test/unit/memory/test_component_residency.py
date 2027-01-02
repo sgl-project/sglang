@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     strategies as residency_strategies,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    RESIDENT,
     ComponentResidencyError,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
@@ -2232,7 +2233,10 @@ def test_ltx2_two_stage_cleanup_outcome_reaches_the_warmup_record(
     stage = _Stage(use)
     # stage2 is the phase of transformer_2; enter_phase only switches to it
     # when the controller can, and leaves the active phase alone when it cannot
-    controller = SimpleNamespace(_active_phase="stage1")
+    controller = SimpleNamespace(
+        _active_phase="stage1",
+        server_args=SimpleNamespace(residency_mode=lambda _name: RESIDENT),
+    )
     strategy = LTX2TwoStageResidencyStrategy(controller)
     strategy.enter_phase = Mock(
         side_effect=lambda phase: (
