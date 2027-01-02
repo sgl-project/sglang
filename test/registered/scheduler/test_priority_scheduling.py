@@ -4,6 +4,8 @@ import re
 import unittest
 from typing import Any, List, Optional, Tuple
 
+import requests
+
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
@@ -202,6 +204,33 @@ class TestPriorityScheduling(CustomTestCase):
         )
 
         assert e2e_latencies[0] < e2e_latencies[1]
+
+
+class TestPrioritySchedulingZeroQueue(CustomTestCase):
+    def test_rejects_successive_requests_without_an_eviction_candidate(self):
+        process = popen_launch_server(
+            DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
+            DEFAULT_URL_FOR_TEST,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            other_args=[
+                "--enable-priority-scheduling",
+                "--max-queued-requests",
+                "0",
+                # A zero queue limit rejects the warmup generation too.
+                "--skip-server-warmup",
+            ],
+        )
+        self.addCleanup(kill_process_tree, process.pid)
+
+        # The second request verifies that rejecting the first kept the scheduler alive.
+        for priority in (1, 2):
+            response = requests.post(
+                f"{DEFAULT_URL_FOR_TEST}/generate",
+                json={"text": "hello", "priority": priority},
+                timeout=30,
+            )
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertEqual(response.json()["message"], "The request queue is full.")
 
 
 class TestPrioritySchedulingMultipleRunningRequests(CustomTestCase):
