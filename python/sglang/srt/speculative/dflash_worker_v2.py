@@ -415,20 +415,17 @@ def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
 def _walked_confidence(
     estimator,
     *,
-    candidate_ids,
     scores,
-    tokens,
     temperatures,
     greedy_mask,
+    path,
     features_out=None,
     predictions_out=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """(feature, conditional acceptance probability) of each draft token, both
     [bs, block_size - 1]. The feature scores the selector row the walk drew the
     token from, at the request's temperature (1 for a greedy row), never the
-    token itself. The walk is recovered by matching each token against its
-    slot's candidates, which are distinct vocabulary ids (a top-k)."""
-    path = (candidate_ids == tokens.unsqueeze(-1)).int().argmax(dim=-1)
+    token itself."""
     rows = scores[:, 1:].gather(
         2, path[:, :-1, None, None].expand(-1, -1, 1, scores.shape[-1])
     )[:, :, 0]
@@ -525,24 +522,34 @@ class _SelectorDraftSampler:
             return
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
         # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
-            candidate_ids=candidate_ids,
-            scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
-            temperatures=self.temperatures[:bs],
-            greedy_mask=self.greedy_mask[:bs],
-        )
+        if self.acceptance_estimator is not None:
+            tokens, q_rows, path_indices = self.selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=self.uniforms[:bs].uniform_(),
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+                return_path_indices=True,
+            )
+        else:
+            tokens, q_rows = self.selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=self.uniforms[:bs].uniform_(),
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+            )
+            path_indices = None
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
         if self.acceptance_estimator is not None:
             _walked_confidence(
                 self.acceptance_estimator,
-                candidate_ids=candidate_ids,
                 scores=scores,
-                tokens=tokens,
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
+                path=path_indices,
                 features_out=self.feature_out[:bs],
                 predictions_out=self.confidence_out[:bs],
             )
@@ -746,6 +753,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._streaming_session_enabled = bool(get_serving().enable_streaming_session)
         self._draft_probs_buf = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
+        self._cached_mask_embed_key = None
+        self._cached_mask_embed: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
@@ -2440,6 +2449,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     def refresh_weight_copies(self) -> None:
         """Re-copy derived weights after an online weight update (the hot-vocab
         lm_head rows of --speculative-token-map)."""
+        self._cached_mask_embed_key = None
+        self._cached_mask_embed = None
         if hasattr(self.draft_model, "refresh_hot_vocab"):
             self.draft_model.refresh_hot_vocab()
 
@@ -2498,6 +2509,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         uniforms = torch.rand(bs, num_pred, dtype=torch.float32, device=device)
         # bs is the same on every rank, so all ranks take the same branch (the fused kernels sync them).
+        path_indices = None
         if self._fused_select is not None and self._fused_select.fits(bs * num_pred):
             tokens, candidate_ids, q_rows = self._fused_select(
                 pred_hidden=_draft_rows(draft_model, draft_hidden),
@@ -2505,6 +2517,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
                 uniforms=uniforms,
+            )
+        elif self._acceptance_estimator is not None:
+            candidate_ids, scores = _selector_lattice(
+                draft_model, draft_hidden, anchor_token_ids
+            )
+            tokens, q_rows, path_indices = self.selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=uniforms,
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                return_path_indices=True,
             )
         else:
             candidate_ids, scores = _selector_lattice(
@@ -2522,11 +2546,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._acceptance_estimator is not None:
             self._draft_feature, self._draft_confidence = _walked_confidence(
                 self._acceptance_estimator,
-                candidate_ids=candidate_ids,
                 scores=scores,
-                tokens=tokens,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                path=path_indices,
             )
         return tokens.view(bs, num_pred)
 
@@ -4178,11 +4201,22 @@ class DFlashWorkerV2(BaseSpecWorker):
                 anchor_embed = embed_module(anchor_ids)
             if self._noise_embed_scale != 1.0:
                 anchor_embed = anchor_embed * self._noise_embed_scale
-            mask_embeds = (
-                draft_mask_embedding.to(anchor_embed.dtype)
-                .view(1, 1, -1)
-                .expand(bs, draft_block_size - 1, -1)
-            )
+            if draft_mask_embedding.dtype == anchor_embed.dtype:
+                mask = draft_mask_embedding.view(1, 1, -1)
+            else:
+                cache_key = (
+                    draft_mask_embedding.data_ptr(),
+                    None,
+                    anchor_embed.dtype,
+                    1.0,
+                )
+                if self._cached_mask_embed_key != cache_key:
+                    self._cached_mask_embed = draft_mask_embedding.to(
+                        anchor_embed.dtype
+                    ).view(1, 1, -1)
+                    self._cached_mask_embed_key = cache_key
+                mask = self._cached_mask_embed
+            mask_embeds = mask.expand(bs, draft_block_size - 1, -1)
             noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
         else:
             if self._full_embed_gpu is not None:

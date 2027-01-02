@@ -2311,7 +2311,8 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return_path_indices: bool = False,
+    ):
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
         serves greedy and sampling batches alike."""
@@ -2322,6 +2323,7 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                return_path_indices=return_path_indices,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
@@ -2362,6 +2364,8 @@ class CandidateSelector(nn.Module):
         q_rows = torch.where(
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
+        if return_path_indices:
+            return tokens, q_rows, path_indices
         return tokens, q_rows
 
 
