@@ -1140,6 +1140,57 @@ class TestPreallocRequired(CustomTestCase):
                 self.assertEqual(full, 12 + 8)
                 self.assertEqual(windows, {"window_16": 12 + window_reserved})
 
+    def test_effective_reserve_and_admission_cap_remaining_tokens(self):
+        """Reserve and admission growth are capped by remaining output tokens."""
+        from sglang.srt.mem_cache.decode_prealloc import ReceiveStatus, RunningCredit
+
+        memory = DecodePreallocator(None, SimpleNamespace(page_size=1), 16)
+        # Retracted request: 96 prompt tokens, 16 already generated, 24 max_new_tokens
+        # -> fill_len = 111, remaining = 8, effective reserve = 8, admission = 119 <= 128.
+        retracted = SimpleNamespace(
+            origin_input_ids=[0] * 96,
+            output_ids=[1] * 16,
+            sampling_params=SimpleNamespace(max_new_tokens=24),
+        )
+        self.assertEqual(memory._effective_reserve(retracted), 8)
+        self.assertEqual(
+            memory._admission_tokens(
+                retracted,
+                allocated_tokens=111,
+                prefix_len=0,
+                retractable_tokens=0,
+                clip=4096,
+            ),
+            119,
+        )
+        budget = SimpleNamespace(admits=lambda demand: demand.full_tokens <= 128)
+        status = memory.admit_receive(
+            retracted,
+            allocated=111,
+            resident=0,
+            credit=RunningCredit(full=0, windows=None),
+            budget=budget,
+            clip=4096,
+        )
+        self.assertEqual(status, ReceiveStatus.READY)
+
+        # Fresh short request: max_new_tokens=1 caps reserve to 1 (not 16).
+        from sglang.srt.runtime_context import get_context
+
+        short_req = SimpleNamespace(
+            origin_input_ids=[0] * 10,
+            output_ids=[],
+            sampling_params=SimpleNamespace(max_new_tokens=1),
+        )
+        self.assertEqual(memory._effective_reserve(short_req), 1)
+        override = get_context().override_server_args(disable_radix_cache=False)
+        override.install()
+        try:
+            full, _ = memory.required(short_req)
+        finally:
+            override.restore()
+        self.assertEqual(full, 10 + 1)
+
 
 if __name__ == "__main__":
     unittest.main()
