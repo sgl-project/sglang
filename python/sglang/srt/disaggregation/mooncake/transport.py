@@ -97,7 +97,7 @@ class MooncakeTransport(Transport):
         for r in registrations:
             self._registrations[r.key] = (r.ptr, r.length)
 
-    def deregister(self, keys: Sequence[BufferKey]) -> None:
+    def deregister(self, keys: Sequence[BufferKey]) -> int:
         """Unregister `keys`, preserving regions still held by other keys."""
         released_regions = {
             self._registrations.pop(key) for key in keys if key in self._registrations
@@ -108,7 +108,13 @@ class MooncakeTransport(Transport):
             if region[1]
         }
         if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            return self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+        return 0
+
+    def untrack(self, keys: Sequence[BufferKey]) -> None:
+        """Drop `keys` without deregistering their engine regions."""
+        for key in keys:
+            self._registrations.pop(key, None)
 
     def export_buffers(self, keys: Sequence[BufferKey]) -> MooncakeBufferDesc:
         return MooncakeBufferDesc(
