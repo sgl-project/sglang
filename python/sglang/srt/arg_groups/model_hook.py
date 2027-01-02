@@ -163,6 +163,7 @@ def _configure_hip_dsa_topk_v2(hf_config: Any) -> None:
 
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
+    from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
     from sglang.srt.configs.model_config import (
         NONCAUSAL_FULL_ATTENTION,
         _hf_arch,
@@ -346,9 +347,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_glm5_next_spec_backend_defaults(server_args)
 
-    if model_arch in [
-        "DeepseekV4ForCausalLM",
-    ]:
+    if model_arch in DSV4_TARGET_ARCHS:
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             apply_deepseek_v4_defaults,
         )
@@ -560,9 +559,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
             run_post_process_pass(server_args, _deepseek_spec_moe_resolution)
 
-    elif model_arch in [
-        "DeepseekV4ForCausalLM",
-    ]:
+    elif model_arch in DSV4_TARGET_ARCHS:
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             validate_deepseek_v4_cp,
             validate_deepseek_v41_features,

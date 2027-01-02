@@ -4,9 +4,9 @@ ServerArgsAutoTuner tunes the ServerArgs based on the desired performance mode
 
 from __future__ import annotations
 
+import math
 import os
 import sys
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
@@ -17,6 +17,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
@@ -27,10 +28,14 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
     _normalize_component_type,
+    checkpoint_component_config,
     checkpoint_component_sizes,
     dit_parameter_count,
 )
 from sglang.multimodal_gen.runtime.loader.weights.overlay import resolve_model_overlay
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    physical_host_memory_available_bytes,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
@@ -39,6 +44,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     LAYERWISE_OFFLOAD_VAE_GROUP,
     is_dit_component_name,
     layerwise_component_matches_any_selection,
+    layerwise_component_matches_selection,
     normalize_layerwise_offload_components,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
@@ -60,11 +66,27 @@ logger = init_logger(__name__)
 
 # Picked, not measured; what stays free holds activations and the other components.
 AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
+# Keep small VAEs resident in auto when sized weights stay within this VRAM share.
+AUTO_RESIDENT_VAE_MAX_DEVICE_FRACTION = 0.15
 # auto keeps every component resident once the least-free GPU holds all weights this many times
 AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
+# Unified-memory shared pool (GB10, Jetson) keeps every component resident when
+# available memory covers weights with 25% proportional slack and >= 12 GiB headroom.
+SHARED_POOL_ALL_RESIDENT_WEIGHT_MULTIPLE = 1.25
+SHARED_POOL_ALL_RESIDENT_MIN_HEADROOM_GB = 12.0
+# Minimum runtime activation headroom required before speed mode keeps every component resident.
+SPEED_IMAGE_MIN_ACTIVATION_HEADROOM_GB = 6.0
+SPEED_IMAGE_ACTIVATION_HEADROOM_FRACTION = 0.18
+SPEED_VIDEO_SHARDED_ACTIVATION_GB = 9.0
+SPEED_VIDEO_FIXED_OVERHEAD_GB = 2.5
+SPEED_VIDEO_MIN_HEADROOM_FRACTION = 0.10
 # Measured 720p dual-expert video runtime working set above resident weights
 # (~11.3 GiB denoise activations + ~9.0 GiB caching allocator + ~3.7 GiB CUDA/NCCL).
 DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB = 24.0
+DUAL_EXPERT_SPEED_SHARDED_HEADROOM_GB = 20.0
+DUAL_EXPERT_SPEED_FIXED_OVERHEAD_GB = 4.0
+
+_UNSET = object()
 
 
 def _device_capacity_gb(device_id: int) -> float | None:
@@ -153,8 +175,18 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
         return "dynamic batching enabled"
     if not current_platform.is_cuda():
         return "requires CUDA"
-    # nothing applies calibrated placements yet, so warmup skips the probe and step floor
-    return "residency planner not available"
+    return None
+
+
+def runtime_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+    """Return why args cannot adjust residency between serving requests."""
+    reason = auto_residency_args_skip_reason(server_args)
+    if reason is not None:
+        return reason
+    replica_gpus = max(1, server_args.num_gpus // max(1, server_args.dp_size or 1))
+    if replica_gpus > 1:
+        return "requires a single-GPU replica"
+    return None
 
 
 def fixed_loading_residency_components(
@@ -228,6 +260,40 @@ def apply_shared_pool_cpu_allocator_defaults(environ) -> list[str]:
     return applied
 
 
+def proposed_encoder_folding(
+    server_args: ServerArgs,
+    *,
+    tp_size: int,
+    dp_size: int,
+    sp_degree: int,
+) -> tuple[str | None, int]:
+    """Propose an encoder parallel-folding group and its rank count from parallelism."""
+    # one replica = all its GPUs
+    replica_size = (server_args.num_gpus or tp_size) // dp_size
+    if server_args.pipeline_config.task_type == ModelTaskType.S2V:
+        return None, tp_size
+
+    fold_world = dp_size == 1 and not server_args.disagg_mode and replica_size > tp_size
+    # An explicit fold policy is honored for any multi-rank replica —
+    # pure-TP (replica == tp) and dp>1 shapes included. Encoder layout is
+    # independent of the DiT's parallelism; the replica group is simply
+    # "the ranks that share this batch". `auto` keeps its conservative
+    # proposals below and never folds a pure-TP replica.
+    fold_replica = (
+        server_args.encoder_parallel == "fold"
+        and not server_args.disagg_mode
+        and replica_size > 1
+    )
+    if fold_replica:
+        return "replica", replica_size
+    if fold_world:
+        return "world", replica_size
+    if tp_size == 1 and sp_degree > 1:
+        # Preserve prior behavior for dp>1 / disaggregated SP runs.
+        return "sp", sp_degree
+    return None, tp_size
+
+
 class ServerArgsAutoTuner:
     """Auto-tunes the server-arg for the given performance-mode, based on practical deployment experience with different model architectures"""
 
@@ -239,6 +305,8 @@ class ServerArgsAutoTuner:
         self._all_resident: bool | None = None
         # speed whose weights do not all fit places components like auto
         self._speed_plans_like_auto = False
+        self._checkpoint_sizes: object = _UNSET
+        self._checkpoint_configs: dict[str, dict | None] = {}
 
     def _deployment_config(self) -> ModelDeploymentConfig:
         return self.server_args.pipeline_config.get_model_deployment_config()
@@ -693,7 +761,7 @@ class ServerArgsAutoTuner:
             )
         # tensor parallelism shards the DiT's linear layers across the ranks
         all_dits_gb = one_dit_gb + len(extra_dits) * (
-            deployment_config.dit_weight_gb / (args.tp_size or 1)
+            deployment_config.dit_weight_gb / self._effective_weight_tp_size()
         )
         layerwise = (
             normalize_layerwise_offload_components(args.layerwise_offload_components)
@@ -707,6 +775,27 @@ class ServerArgsAutoTuner:
             f" (--model-variant {args.model_variant})" if args.model_variant else ""
         )
         if dit_streams or available_gb < one_dit_gb:
+            if (
+                deployment_config.dit_layerwise_fallback_on_overflow
+                and current_platform.is_cuda()
+            ):
+                if not dit_streams:
+                    existing = list(args.layerwise_offload_components or ())
+                    if LAYERWISE_OFFLOAD_DIT_GROUP not in existing:
+                        existing.insert(0, LAYERWISE_OFFLOAD_DIT_GROUP)
+                    args.layerwise_offload_components = existing
+                    args.dit_cpu_offload = True
+                    self._set_default_dit_offload_prefetch_size()
+                    logger.info(
+                        "Auto memory policy for %s: %.1f GiB free on the least-free "
+                        "selected GPU is below the %.1f GiB needed to hold one DiT "
+                        "whole, so %s stream layer by layer.",
+                        model,
+                        available_gb,
+                        one_dit_gb,
+                        ", ".join(dits),
+                    )
+                return
             reason = (
                 f"{available_gb:.1f} GiB is free on the least-free selected GPU, "
                 f"and the model needs {one_dit_gb:.1f} GiB to keep one DiT "
@@ -971,20 +1060,275 @@ class ServerArgsAutoTuner:
             # Do not merge implicit defaults into that explicit mode.
             return []
 
+        deployment_config = self._deployment_config()
         # `*_cpu_offload` is the component placement knob. If a user explicitly
         # set it to either true or false, keep that component out of default
         # layerwise selection.
         components = [
             component_name
             for component_name, arg_name in DEFAULT_LAYERWISE_COMPONENT_ARG_NAMES
-            if self._deployment_config().auto_auxiliary_layerwise_offload
+            if deployment_config.auto_auxiliary_layerwise_offload
             and args.explicit_residency_mode(component_name) is None
         ]
+        if (
+            LAYERWISE_OFFLOAD_VAE_GROUP in components
+            and self._vae_fits_resident_in_auto()
+        ):
+            components.remove(LAYERWISE_OFFLOAD_VAE_GROUP)
+        if (
+            not deployment_config.auto_auxiliary_layerwise_offload
+            and deployment_config.dit_layerwise_fallback_on_overflow
+        ):
+            components.extend(self._overflowing_auxiliary_layerwise_components())
         components = self._filter_high_memory_resident_components(components)
         if self._should_auto_enable_dit_layerwise_offload():
             components.insert(0, LAYERWISE_OFFLOAD_DIT_GROUP)
             self._set_default_dit_offload_prefetch_size()
         return components
+
+    def _get_checkpoint_component_sizes(self):
+        if self._checkpoint_sizes is _UNSET:
+            args = self.server_args
+            self._checkpoint_sizes = checkpoint_component_sizes(
+                args.model_path,
+                subfolder=self._checkpoint_subfolder(),
+                revision=args.revision,
+                select_vae_weight_files=self._select_vae_weight_files,
+            )
+        return self._checkpoint_sizes
+
+    def _resolved_sp_degree(self) -> int:
+        return self.server_args._resolve_cfg_and_sp_degrees().sp_degree
+
+    def _encoder_config_for_component(self, component_name: str):
+        args = self.server_args
+        if layerwise_component_matches_selection(
+            component_name, LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP
+        ):
+            return args.pipeline_config.image_encoder_config
+        if not layerwise_component_matches_selection(
+            component_name, LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP
+        ):
+            return None
+        from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
+            TextEncoderLoader,
+        )
+
+        try:
+            index = TextEncoderLoader._extract_encoder_index(component_name)
+        except ValueError:
+            return None
+        configs = args.pipeline_config.text_encoder_configs
+        return configs[index] if index < len(configs) else None
+
+    def _get_checkpoint_component_config(self, component_name: str) -> dict | None:
+        if component_name not in self._checkpoint_configs:
+            args = self.server_args
+            self._checkpoint_configs[component_name] = checkpoint_component_config(
+                args.model_path,
+                component_name,
+                subfolder=self._checkpoint_subfolder(),
+                revision=args.revision,
+            )
+        return self._checkpoint_configs[component_name]
+
+    def _uses_diffusers_backend(self) -> bool:
+        args = self.server_args
+        return args.backend == "diffusers" or isinstance(
+            args.pipeline_config, DiffusersGenericPipelineConfig
+        )
+
+    def _effective_weight_tp_size(self) -> int:
+        # Diffusers loads the full pipeline onto each rank without TP sharding.
+        return (
+            1
+            if self._uses_diffusers_backend()
+            else max(1, self.server_args.tp_size or 1)
+        )
+
+    def _resolved_encoder_ranks(self, component_name: str) -> int:
+        if self._uses_diffusers_backend():
+            return 1
+        args = self.server_args
+        resolved = args._resolve_cfg_and_sp_degrees()
+        tp_size = resolved.tp_size
+        mode, fold_group_size = proposed_encoder_folding(
+            args,
+            tp_size=tp_size,
+            dp_size=resolved.dp_size,
+            sp_degree=resolved.sp_degree,
+        )
+        if mode is None or fold_group_size <= tp_size:
+            return tp_size
+        encoder_config = self._encoder_config_for_component(component_name)
+        if encoder_config is None:
+            return tp_size
+        from sglang.multimodal_gen.runtime.models.encoders.base import (
+            resolve_encoder_dims_config,
+            should_keep_encoder_folding,
+        )
+
+        dims_config = resolve_encoder_dims_config(
+            encoder_config,
+            self._get_checkpoint_component_config(component_name),
+        )
+        if should_keep_encoder_folding(
+            dims_config,
+            fold_group_size,
+            policy=args.encoder_parallel,
+            prefer_dp=args.batching_max_size > 1,
+        ):
+            return fold_group_size
+        return tp_size
+
+    def _active_extra_dit_components(
+        self, unloaded: set[str], *, speed: bool
+    ) -> tuple[str, ...]:
+        args = self.server_args
+        return tuple(
+            name
+            for name in args.pipeline_config.extra_dit_components(args)
+            if name not in unloaded
+            and not (
+                speed and args.explicit_residency_mode(name) not in (None, RESIDENT)
+            )
+        )
+
+    def _checkpoint_component_resident_gb(
+        self, sizes, *, speed: bool
+    ) -> dict[str, float]:
+        args = self.server_args
+        tp_size = self._effective_weight_tp_size()
+        encoders = (
+            LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
+            LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
+        )
+        unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
+        # diffusers loads every component of the fallback pipeline in one dtype
+        fallback_dtype = (
+            resolve_precision(args, "dit", precision_attr="dit_precision")
+            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
+            else None
+        )
+        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
+        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
+        per_component_gb: dict[str, float] = {}
+        for name, size in sizes.items():
+            if name in unloaded:
+                continue
+            # an explicit flag already keeps it off the GPU in main's speed
+            if speed and args.explicit_residency_mode(name) not in (None, RESIDENT):
+                continue
+            # loaded in the component's configured precision, else as stored
+            dtype = fallback_dtype or resolve_component_precision(args, name)
+            nbytes = _estimate_component_resident_bytes(
+                size, dtype, native_fp8=native_fp8
+            )
+            # tensor parallelism shards the DiT's linear layers across the ranks
+            if is_dit_component_name(name):
+                nbytes /= tp_size
+            elif layerwise_component_matches_any_selection(name, encoders):
+                nbytes /= self._resolved_encoder_ranks(name)
+            per_component_gb[name] = nbytes / BYTES_PER_GB
+
+        deployment_config = self._deployment_config()
+        for extra_name in self._active_extra_dit_components(unloaded, speed=speed):
+            if extra_name in per_component_gb:
+                continue
+            if deployment_config.dit_weight_gb is not None:
+                per_component_gb[extra_name] = deployment_config.dit_weight_gb / tp_size
+            elif "transformer" in per_component_gb:
+                per_component_gb[extra_name] = per_component_gb["transformer"]
+        return per_component_gb
+
+    def _vae_fits_resident_in_auto(self) -> bool:
+        args = self.server_args
+        if (
+            self._placement_mode() != "auto"
+            or current_platform.is_cpu()
+            or args.component_paths
+            or args.component_weights_paths
+            or resolve_model_overlay(args.model_path) is not None
+        ):
+            return False
+        sizes = self._get_checkpoint_component_sizes()
+        if not sizes:
+            return False
+        available_gb = self._get_min_available_device_memory_gb()
+        if available_gb is None:
+            return False
+        per_component_gb = self._checkpoint_component_resident_gb(sizes, speed=False)
+        vae_weights = [
+            gb
+            for name, gb in per_component_gb.items()
+            if layerwise_component_matches_selection(name, LAYERWISE_OFFLOAD_VAE_GROUP)
+        ]
+        return bool(vae_weights) and (
+            sum(vae_weights) <= available_gb * AUTO_RESIDENT_VAE_MAX_DEVICE_FRACTION
+        )
+
+    def _overflowing_auxiliary_layerwise_components(self) -> list[str]:
+        args = self.server_args
+        if (
+            self._placement_mode() != "auto"
+            or current_platform.is_cpu()
+            or args.quantization is not None
+            or _uses_svdquant(args.nunchaku_config)
+            or args.component_paths
+            or args.component_weights_paths
+            or args.component_quantizations
+            or resolve_model_overlay(args.model_path) is not None
+        ):
+            return []
+        sizes = self._get_checkpoint_component_sizes()
+        if not sizes:
+            return []
+        available_gb = self._get_min_available_device_memory_gb()
+        if available_gb is None:
+            return []
+        per_component_gb = self._checkpoint_component_resident_gb(sizes, speed=False)
+        resident_gb = args.pipeline_config.resident_component_gb(args)
+        overflowing: list[str] = []
+        for group in (
+            LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
+            LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
+        ):
+            if (
+                args.explicit_residency_mode(group) is not None
+                or resident_gb.get(group) == 0.0
+            ):
+                continue
+            group_gb = sum(
+                gb
+                for name, gb in per_component_gb.items()
+                if layerwise_component_matches_selection(name, group)
+            )
+            if group_gb > available_gb * AUTO_DIT_MAX_DEVICE_FRACTION:
+                overflowing.append(group)
+        return overflowing
+
+    def _speed_activation_headroom_gb(self, available_gb: float) -> float:
+        args = self.server_args
+        if args.pipeline_config.task_type.is_video_gen():
+            sp = self._resolved_sp_degree()
+            tp = self._effective_weight_tp_size()
+            return max(
+                SPEED_VIDEO_SHARDED_ACTIVATION_GB / (sp * math.sqrt(tp))
+                + SPEED_VIDEO_FIXED_OVERHEAD_GB,
+                SPEED_VIDEO_MIN_HEADROOM_FRACTION * available_gb,
+            )
+        return max(
+            SPEED_IMAGE_MIN_ACTIVATION_HEADROOM_GB,
+            SPEED_IMAGE_ACTIVATION_HEADROOM_FRACTION * available_gb,
+        )
+
+    def _dual_expert_speed_headroom_gb(self) -> float:
+        sp = self._resolved_sp_degree()
+        tp = self._effective_weight_tp_size()
+        return (
+            DUAL_EXPERT_SPEED_SHARDED_HEADROOM_GB / (sp * math.sqrt(tp))
+            + DUAL_EXPERT_SPEED_FIXED_OVERHEAD_GB
+        )
 
     def _filter_high_memory_resident_components(
         self, components: list[str]
@@ -1026,6 +1370,7 @@ class ServerArgsAutoTuner:
             or not current_platform.enable_dit_layerwise_offload_by_default()
             or envs.SGLANG_CACHE_DIT_ENABLED
             or args.use_fsdp_inference
+            or args.direct_gpu_weight_loading
             or args.explicit_residency_mode("transformer") is not None
             or self._keeps_all_components_resident()
         ):
@@ -1033,6 +1378,13 @@ class ServerArgsAutoTuner:
 
         deployment_config = self._deployment_config()
         if self._placement_mode() in deployment_config.dit_layerwise_offload_modes:
+            if (
+                self._placement_mode() == "auto"
+                and self._effective_weight_tp_size() > 1
+            ):
+                return self._dit_overflows_device_in_auto(
+                    deployment_config, default_if_unsized=True
+                )
             return True
         return self._dit_overflows_device_in_auto(deployment_config)
 
@@ -1075,20 +1427,22 @@ class ServerArgsAutoTuner:
     def _fits_all_components_resident(self) -> bool | None:
         """Memory-rich tier: the least-free GPU holds every weight twice over in
         auto; in speed the smallest GPU can allocate, once, the weights main's
-        speed keeps resident. None when the weights cannot be sized.
+        speed keeps resident. Unified-memory shared pools size both auto and
+        speed against available shared memory with shared-pool headroom. None
+        when the weights cannot be sized.
 
         Sized from checkpoint headers, so overrides, quantization and weights we
         cannot size keep the per-model policy; one request's activations are
-        assumed, so batching and shared host/device pools are excluded too.
-        Components the pipeline config says it does not load are left out.
+        assumed, so batching is excluded too. Components the pipeline config
+        says it does not load are left out.
         """
         args = self.server_args
         speed = args.performance_mode == "speed"
+        shared_memory_pool = current_platform.device_shares_host_memory()
         if (
             args.performance_mode not in ("auto", "speed")
             or current_platform.is_cpu()
             or current_platform.is_mps()
-            or current_platform.device_shares_host_memory()
             or args.batching_max_size > 1
             or not self._quantization_bounded_by_checkpoint_sizes(speed=speed)
             or args.transformer_weights_path is not None
@@ -1107,73 +1461,78 @@ class ServerArgsAutoTuner:
             )
         ):
             return None
-        sizes = checkpoint_component_sizes(
-            args.model_path,
-            subfolder=self._checkpoint_subfolder(),
-            revision=args.revision,
-            select_vae_weight_files=self._select_vae_weight_files,
-        )
+        sizes = self._get_checkpoint_component_sizes()
         if sizes is None:
             return None
-        # speed reads a property of the cards, so the same cards always place
-        # the same way whatever else runs on them
+        # Discrete speed reads card capacity; shared-pool OS and host processes
+        # share the same pool, so both modes size against available shared RAM.
         available_gb = (
             self._get_min_device_capacity_gb()
-            if speed
+            if speed and not shared_memory_pool
             else self._get_min_available_device_memory_gb()
         )
         if available_gb is None:
             return None
-        tp_size = args.tp_size or 1
-        encoder_ranks = 1
-        if speed:
-            from sglang.multimodal_gen.runtime.models.encoders.base import (
-                group_has_measured_topology,
-            )
-
-            replica = max(1, args.num_gpus // max(1, args.dp_size or 1))
-            # TP shards the encoders; the loader folds a (wide) one across the
-            # whole replica only over P2P
-            folds = replica > tp_size and (
-                args.encoder_parallel == "fold"
-                or args.encoder_parallel == "auto"
-                and group_has_measured_topology(SimpleNamespace(world_size=replica))
-            )
-            encoder_ranks = replica if folds else tp_size
-        encoders = [
-            LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
-            LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
-        ]
+        per_component_gb = self._checkpoint_component_resident_gb(sizes, speed=speed)
         unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
-        # diffusers loads every component of the fallback pipeline in one dtype
-        fallback_dtype = (
-            resolve_precision(args, "dit", precision_attr="dit_precision")
-            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
-            else None
+        if any(
+            extra_name not in per_component_gb
+            for extra_name in self._active_extra_dit_components(unloaded, speed=speed)
+        ):
+            return None
+        weight_gb = sum(per_component_gb.values())
+        resident_dit_count = sum(
+            1 for name in per_component_gb if is_dit_component_name(name)
         )
-        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
-        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
-        weight_bytes = 0
-        for name, size in sizes.items():
-            if name in unloaded:
-                continue
-            # an explicit flag already keeps it off the GPU in main's speed
-            if speed and args.explicit_residency_mode(name) not in (None, RESIDENT):
-                continue
-            # loaded in the component's configured precision, else as stored
-            dtype = fallback_dtype or resolve_component_precision(args, name)
-            nbytes = _estimate_component_resident_bytes(
-                size, dtype, native_fp8=native_fp8
+        if resident_dit_count:
+            weight_gb = max(
+                0.0,
+                weight_gb
+                - resident_dit_count
+                * args.pipeline_config.auto_resident_weight_savings_gb(args),
             )
-            # tensor parallelism shards the DiT's linear layers across the ranks
-            if is_dit_component_name(name):
-                nbytes /= tp_size
-            elif layerwise_component_matches_any_selection(name, encoders):
-                nbytes /= encoder_ranks
-            weight_bytes += nbytes
-        weight_gb = weight_bytes / BYTES_PER_GB
+        if shared_memory_pool:
+            required_gb = max(
+                SHARED_POOL_ALL_RESIDENT_WEIGHT_MULTIPLE * weight_gb,
+                weight_gb + SHARED_POOL_ALL_RESIDENT_MIN_HEADROOM_GB,
+            )
+            fits = available_gb >= required_gb
+            if fits or speed:
+                logger.info(
+                    "%s memory policy for %s (shared pool): %.1f GiB of "
+                    "weights per GPU needs %.1f GiB against %.1f GiB "
+                    "available, so %s.",
+                    "Speed" if speed else "Auto",
+                    args.pipeline_config.__class__.__name__,
+                    weight_gb,
+                    required_gb,
+                    available_gb,
+                    (
+                        "every component without an explicit placement stays resident"
+                        if fits
+                        else "components are placed as performance_mode=auto places them"
+                    ),
+                )
+            return fits
         if speed:
-            fits = available_gb >= weight_gb
+            dual_expert_can_swap = (
+                args.pipeline_config.boundary_ratio is not None
+                and "transformer" in per_component_gb
+                and "transformer_2" in per_component_gb
+                and current_platform.is_cuda()
+                and not current_platform.device_shares_host_memory()
+                and not args.enable_breakable_cuda_graph
+                and not args.enable_torch_compile
+                and not args.direct_gpu_weight_loading
+                and args.explicit_residency_mode("transformer") is None
+                and args.explicit_residency_mode("transformer_2") is None
+            )
+            required_gb = (
+                weight_gb
+                if dual_expert_can_swap
+                else weight_gb + self._speed_activation_headroom_gb(available_gb)
+            )
+            fits = available_gb >= required_gb
             logger.info(
                 "Speed memory policy for %s: %.1f GiB of weights per GPU %s the "
                 "%.1f GiB the smallest selected GPU can allocate, so %s.",
@@ -1225,7 +1584,7 @@ class ServerArgsAutoTuner:
             args.performance_mode != "speed"
             or not current_platform.is_cuda()
             or current_platform.device_shares_host_memory()
-            or getattr(args.pipeline_config, "boundary_ratio", None) is None
+            or args.pipeline_config.boundary_ratio is None
             or args.batching_max_size > 1
             or args.quantization is not None
             or args.transformer_weights_path is not None
@@ -1241,58 +1600,14 @@ class ServerArgsAutoTuner:
             or args.comfyui_mode
         ):
             return
-        sizes = checkpoint_component_sizes(
-            args.model_path,
-            subfolder=self._checkpoint_subfolder(),
-            revision=args.revision,
-            select_vae_weight_files=self._select_vae_weight_files,
-        )
+        sizes = self._get_checkpoint_component_sizes()
         if not sizes or "transformer" not in sizes or "transformer_2" not in sizes:
             return
         available_gb = self._get_min_device_capacity_gb()
         if available_gb is None:
             return
 
-        from sglang.multimodal_gen.runtime.models.encoders.base import (
-            group_has_measured_topology,
-        )
-
-        tp_size = args.tp_size or 1
-        replica = max(1, args.num_gpus // max(1, args.dp_size or 1))
-        folds = replica > tp_size and (
-            args.encoder_parallel == "fold"
-            or args.encoder_parallel == "auto"
-            and group_has_measured_topology(SimpleNamespace(world_size=replica))
-        )
-        encoder_ranks = replica if folds else tp_size
-        encoders = [
-            LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
-            LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
-        ]
-        unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
-        fallback_dtype = (
-            resolve_precision(args, "dit", precision_attr="dit_precision")
-            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
-            else None
-        )
-
-        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
-        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
-        per_component_gb: dict[str, float] = {}
-        for name, size in sizes.items():
-            if name in unloaded:
-                continue
-            if args.explicit_residency_mode(name) not in (None, RESIDENT):
-                continue
-            dtype = fallback_dtype or resolve_component_precision(args, name)
-            nbytes = _estimate_component_resident_bytes(
-                size, dtype, native_fp8=native_fp8
-            )
-            if is_dit_component_name(name):
-                nbytes /= tp_size
-            elif layerwise_component_matches_any_selection(name, encoders):
-                nbytes /= encoder_ranks
-            per_component_gb[name] = nbytes / BYTES_PER_GB
+        per_component_gb = self._checkpoint_component_resident_gb(sizes, speed=True)
 
         if (
             "transformer" not in per_component_gb
@@ -1300,13 +1615,15 @@ class ServerArgsAutoTuner:
         ):
             return
 
+        headroom_gb = self._dual_expert_speed_headroom_gb()
         total_gb = sum(per_component_gb.values())
-        if available_gb >= total_gb + DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB:
+        if available_gb >= total_gb + headroom_gb:
             return
 
         can_snapshot_dit = (
             not args.enable_breakable_cuda_graph
             and not args.enable_torch_compile
+            and not args.direct_gpu_weight_loading
             and args.explicit_residency_mode("transformer") is None
             and args.explicit_residency_mode("transformer_2") is None
         )
@@ -1315,21 +1632,39 @@ class ServerArgsAutoTuner:
             dit_2_gb = per_component_gb.get("transformer_2", 0.0)
             other_gb = total_gb - dit_1_gb - dit_2_gb
             one_expert_total_gb = max(dit_1_gb, dit_2_gb) + other_gb
-            if (
-                available_gb
-                >= one_expert_total_gb + DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB
-            ):
+            if available_gb >= one_expert_total_gb + headroom_gb:
                 args.set_default_residency_mode("transformer", SNAPSHOT_OFFLOAD)
                 args.set_default_residency_mode("transformer_2", SNAPSHOT_OFFLOAD)
                 logger.info(
                     "Speed memory policy for %s: %.1f GiB of weights on %.1f GiB "
-                    "GPUs leaves under %.0f GiB of runtime headroom; using "
+                    "GPUs leaves under %.1f GiB of runtime headroom; using "
                     "snapshot-offload for dual experts (transformer, transformer_2) "
                     "so only the active expert occupies VRAM.",
                     args.pipeline_config.__class__.__name__,
                     total_gb,
                     available_gb,
-                    DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB,
+                    headroom_gb,
+                )
+                return
+            if (
+                "text_encoder" in per_component_gb
+                and args.explicit_residency_mode("text_encoder") is None
+                and available_gb
+                >= (one_expert_total_gb - per_component_gb["text_encoder"])
+                + headroom_gb
+            ):
+                args.set_default_residency_mode("transformer", SNAPSHOT_OFFLOAD)
+                args.set_default_residency_mode("transformer_2", SNAPSHOT_OFFLOAD)
+                args.set_default_residency_mode("text_encoder", SNAPSHOT_OFFLOAD)
+                logger.info(
+                    "Speed memory policy for %s: %.1f GiB of weights on %.1f GiB "
+                    "GPUs leaves under %.1f GiB of runtime headroom; using "
+                    "snapshot-offload for dual experts and idle text_encoder so "
+                    "denoise and VAE decode have safe activation headroom.",
+                    args.pipeline_config.__class__.__name__,
+                    total_gb,
+                    available_gb,
+                    headroom_gb,
                 )
                 return
 
@@ -1348,23 +1683,31 @@ class ServerArgsAutoTuner:
                 )
             logger.info(
                 "Speed memory policy for %s: %.1f GiB of resident weights on %.1f GiB "
-                "GPUs leaves under %.0f GiB of runtime headroom; using "
+                "GPUs leaves under %.1f GiB of runtime headroom; using "
                 "snapshot-offload for idle text_encoder (%.1f GiB) so denoise and "
                 "VAE decode have safe activation headroom.",
                 args.pipeline_config.__class__.__name__,
                 total_gb,
                 available_gb,
-                DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB,
+                headroom_gb,
                 per_component_gb["text_encoder"],
             )
 
     def _dit_overflows_device_in_auto(
-        self, deployment_config: ModelDeploymentConfig
+        self,
+        deployment_config: ModelDeploymentConfig,
+        *,
+        default_if_unsized: bool = False,
     ) -> bool:
         args = self.server_args
+        allows_overflow_fallback = (
+            "memory" in deployment_config.dit_layerwise_offload_modes
+            or deployment_config.dit_layerwise_fallback_on_overflow
+            or default_if_unsized
+        )
         if (
             self._placement_mode() != "auto"
-            or "memory" not in deployment_config.dit_layerwise_offload_modes
+            or not allows_overflow_fallback
             or args.transformer_weights_path is not None
             or args.quantization is not None
             or _uses_svdquant(args.nunchaku_config)
@@ -1374,12 +1717,12 @@ class ServerArgsAutoTuner:
             # an overlay's source repo is not in the Diffusers layout
             or resolve_model_overlay(args.model_path) is not None
         ):
-            return False
+            return default_if_unsized
         available_gb = self._get_min_available_device_memory_gb()
-        if (
-            available_gb is None
-            or available_gb
-            >= self._resolve_keep_resident_min_available_gb(deployment_config)
+        if available_gb is None:
+            return default_if_unsized
+        if available_gb >= self._resolve_keep_resident_min_available_gb(
+            deployment_config
         ):
             return False
         self._dit_fit_checked = True
@@ -1389,16 +1732,22 @@ class ServerArgsAutoTuner:
             revision=args.revision,
         )
         if num_params is None:
-            logger.info(
-                "Auto memory policy for %s could not size the DiT, so it keeps its "
-                "declared placement; if it does not fit, pass "
-                "--layerwise-offload-components dit,... or --performance-mode memory.",
-                args.pipeline_config.__class__.__name__,
-            )
-            return False
+            if not default_if_unsized:
+                logger.info(
+                    "Auto memory policy for %s could not size the DiT, so it keeps its "
+                    "declared placement; if it does not fit, pass "
+                    "--layerwise-offload-components dit,... or --performance-mode memory.",
+                    args.pipeline_config.__class__.__name__,
+                )
+            return default_if_unsized
         dtype = resolve_precision(args, "dit", precision_attr="dit_precision")
         # tensor parallelism shards the DiT's linear layers across the ranks
-        dit_gb = num_params * dtype.itemsize / (args.tp_size or 1) / BYTES_PER_GB
+        dit_gb = (
+            num_params
+            * dtype.itemsize
+            / self._effective_weight_tp_size()
+            / BYTES_PER_GB
+        )
         overflows = dit_gb > available_gb * AUTO_DIT_MAX_DEVICE_FRACTION
         logger.info(
             "Auto memory policy for %s: the DiT needs %.1f GiB per GPU in %s, %s "
@@ -1469,10 +1818,19 @@ class ServerArgsAutoTuner:
 
         # Multi-GPU defaults are limited by the least-free selected GPU. A CUDA
         # context created here would stay on every GPU for the server's life.
-        return min(
+        available_gb = min(
             current_platform.get_available_gpu_memory_without_context(device_id)
             for device_id in self._local_device_ids()
         )
+        if current_platform.device_shares_host_memory():
+            # Integrated GPUs read host psutil.virtual_memory().available, which
+            # ignores container cgroup caps; bound startup sizing and fallback
+            # placement by the cgroup-aware host reading.
+            available_gb = min(
+                available_gb,
+                physical_host_memory_available_bytes() / BYTES_PER_GB,
+            )
+        return available_gb
 
     def _get_min_device_capacity_gb(self) -> float | None:
         if current_platform.is_cpu():
@@ -1540,6 +1898,15 @@ class ServerArgsAutoTuner:
         args = self.server_args
         deployment_config = self._deployment_config()
         if not self._supports_high_confidence_fsdp():
+            return False
+        if args.direct_gpu_weight_loading:
+            return False
+        effective_tp = args.tp_size or 1
+        effective_dp = args.dp_size or 1
+        effective_pp = max(1, args.pp_size or 1)
+        if (effective_tp > 1 or effective_dp > 1) and (
+            args.num_gpus // (effective_dp * effective_tp * effective_pp) <= 1
+        ):
             return False
         if envs.SGLANG_CACHE_DIT_ENABLED:
             logger.info("Skipping automatic FSDP defaults because cache-dit is enabled")

@@ -94,3 +94,12 @@ register_op(
     spec.CUDA_ONLY,
     module="peer_page_gather",
 )
+
+for _fn in ("gather_bf16_kv_rows", "gather_bf16_decode_workspace"):
+    register_op(
+        f"kvcache.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="dsv4_bf16_kv_gather",
+    )
+del _fn

@@ -56,7 +56,7 @@ export const config = {
       title: "Encoder",
       scope: "serve",
       default: "auto",
-      options: [{ id: "auto", label: "Auto", flags: ["--encoder-parallel auto"], recommended: true }],
+      options: [{ id: "auto", label: "Auto", recommended: true }],
     },
     {
       id: "execution",
@@ -137,10 +137,13 @@ export const config = {
         && entry.ulysses_degree === topology.ulysses_degree
         && entry.ring_degree === topology.ring_degree);
       const world = Number(s.nodes) * Number(s.gpus_per_node);
-      const flags = ["--model-path {{MODEL_NAME}}", `--num-gpus ${world}`];
+      const flags = ["--model-path {{MODEL_NAME}}"];
+      if (world > 1) flags.push(`--num-gpus ${world}`);
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
-      flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
+      if (topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (topology.ring_degree > 1) flags.push(`--ring-degree ${topology.ring_degree}`);
+      // _deployment.jsx omits --host 127.0.0.1 and --port 30000 at CLI defaults
+      // and re-emits them automatically when customized in the Env modal.
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
       const verified = !!recipe && errors.length === 0;
       return {
@@ -161,10 +164,13 @@ export const config = {
 
   modelNames: { default: "__MODEL_ID__" },
   placeholders: {
+    // Keep 0.0.0.0 when Docker port-mapping (-p) is offered so host curl reaches
+    // the container; shell-only configs (runModes: ["python"]) can default to
+    // 127.0.0.1 so _deployment.jsx omits --host at CLI default.
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },
-    PORT: { target: "command", label: "Bind port", default: "30010" },
+    PORT: { target: "command", label: "Bind port", default: "30000" },
     CURL_HOST: { target: "curl", label: "Server host", default: "localhost" },
-    CURL_PORT: { target: "curl", label: "Server port", default: "30010" },
+    CURL_PORT: { target: "curl", label: "Server port", default: "30000" },
   },
   curl: (s) => `curl -sS -X POST http://{{CURL_HOST}}:{{CURL_PORT}}/__REQUEST_PATH__ \\
   -H 'Content-Type: application/json' \\

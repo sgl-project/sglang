@@ -18,7 +18,7 @@ capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 Choose your hardware in the selector. On NVIDIA, AMD, and TPU7x, the **Docker** tab generates a complete `docker run` command for the host. The **Python** tab provides the command to run inside the matching container.
 
 - **NVIDIA Blackwell and Hopper** use `lmsysorg/sglang:glm-5.4` on `linux/amd64` or `linux/arm64`. The image bundles `sgl-router`, FlashInfer `0.7.8`, `transformers >= 5.26.0`, and `sgl-deep-gemm >= 0.3.0` for Blackwell MegaMoE. When upgrading `sgl-deep-gemm` from `0.2.9` to `0.3.0`, set `SGLANG_DG_CACHE_DIR` to a clean directory to recompile cached JIT artifacts.
-- **AMD Instinct MI350X and MI355X** use `lmsysorg/sglang-rocm:glm-5.4`. Select **Single Node** on an eight-GPU host. Both strategies use AITER and Triton DSA.
+- **AMD Instinct MI350X and MI355X** use `lmsysorg/sglang-rocm:glm-5.4`. Select **Single Node** on an eight-GPU host. All three strategies use AITER and Triton DSA. The MXFP8 low-latency and long-context recipes set `SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE=1`, which converts the dense MXFP8 weights (the attention projections and the dense layers) to block FP8 at load so they run on AITER's block-scale kernels; the MoE experts stay MXFP8.
 - **Google Cloud TPU7x** uses `lmsysorg/sglang-tpu:glm-5.4`. Run the command on both hosts of the `2x2x2` slice with distinct node ranks and the same host 0 address. With a source installation of `sglang-torchtpu` that supports GLM LoopLM, you can also launch directly with `MODEL_PATH=<checkpoint> python3 -m benchmark.tpu.launch_server --config recipe/configs/glm_loop/coloc_c32.py`.
 - **T-HEAD Zhenwu M890 and Zhenwu 810E** use PPU SDK 2.2.2. Pull the image with `docker pull lmsysorg/sglang-ppu:glm-5.4` and launch it with `--privileged --network host --ipc=host --pids-limit=-1`. On Podman, omit `--shm-size` when using host IPC. Mount the [persistent caches](#ppu-caches) and run the **Python** command inside the container.
 
@@ -54,7 +54,7 @@ Choose your hardware, checkpoint, deployment mode, and strategy. NVIDIA and PPU 
 
 - **Low Latency** (`TP8`, `TP4`, `TP16`, or `4D TP4`) — minimizes per-token decode latency (TPOT) for interactive chat, coding, and single-agent reasoning.
 - **High Throughput** (`DEP8`, `DEP4`, `DEP16`, `WideEP16`, or `4D DEP4`) combines DP-Attention and expert parallelism for concurrent requests. On Zhenwu 810E, select DEP16 with DeepEP and EAGLE (3/1/4).
-- **Long Context** uses prefill context parallelism or pipeline parallelism; tested active context depends on hardware HBM and KV dtype (`991K` on Blackwell MXFP8, native `1M` on Blackwell NVFP4, `~256K–320K` on 8x H200 FP8, up to `964K` in `fp8_e4m3` KV or `578K` KV pool in `bfloat16` KV on single-node Zhenwu M890 MXFP4-FP8, `1M` in `1.80M` `bfloat16` KV on two-node M890 FP8 PP3, and up to `100K–120K` input in `128K` `bfloat16` KV on 16x Zhenwu 810E W8A8 INT8).
+- **Long Context** uses prefill context parallelism or pipeline parallelism; tested active context depends on hardware HBM and KV dtype (`991K` on Blackwell MXFP8, native `1M` on Blackwell NVFP4, `~256K–320K` on 8x H200 FP8, up to `964K` in `fp8_e4m3` KV or `578K` KV pool in `bfloat16` KV on single-node Zhenwu M890 MXFP4-FP8, `1M` in `1.80M` `bfloat16` KV on two-node M890 FP8 PP3, up to `100K–120K` input in `128K` `bfloat16` KV on 16x Zhenwu 810E W8A8 INT8, and up to `451K` input in `1.53M` `fp8_e4m3` KV on 8x MI350X MXFP8).
 - **PD Prefill / PD Decode / PD Router** — disaggregated `4P + 4D` serving behind `sgl-router` on 8x B300 (NIXL for MXFP8, Mooncake for NVFP4) and 2x4 GB300 (cross-tray Mooncake RDMA). On 6x8 Zhenwu M890, choose `4P + 1D WideEP16` or `4P + 2D DEP8` over 400G RoCE with Mooncake.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
@@ -63,7 +63,7 @@ import { benchmarks } from "/src/snippets/configs/zai-org/glm-5.4-benchmarks.jsx
 
 <Deployment config={config} benchmarks={benchmarks} agenticLink="agentic-long-context-deployment" />
 
-The selector covers **86 recipes** across 13 hardware choices. **60 Verified** and **26 Not Verified** badges reflect checks for each specific recipe and workload.
+The selector covers **88 recipes** across 13 hardware choices. **60 Verified** and **28 Not Verified** badges reflect checks for each specific recipe and workload.
 
 - **8x B300 and 4x / 2x4 GB300** passed full GSM8K (1,319 questions, 100% natural stop) and P50 throughput and latency checks on a pre-release SGLang build across all 21 MXFP8 recipes. Long Context also passed RULER2 256K and 991K three-needle recall.
 - **NVFP4 on B300 and GB300** adds 21 verified recipes and 17 benchmark cards measured on a pre-release SGLang build (`SGLang pre-release`). The four router selections share the paired workers’ results. Full GSM8K results are available for B300 TP8 and DEP8.
@@ -248,7 +248,7 @@ SGLang's `glm_loop` configuration hooks automatically resolve model-specific set
       <td><strong>AMD Instinct MI350X and MI355X</strong></td>
       <td>Single Node (8 GPUs)</td>
       <td>Supported in the selector (Not Verified)</td>
-      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>.</td>
+      <td>MXFP8 on both GPUs. All three strategies use FP8 E4M3 KV and MTP <code>3/1/4</code>. Select <code>TP8</code> for low latency (65,536 tokens), <code>DEP8</code> for throughput (147,456 tokens), or <code>TP8</code> with prefill context parallelism (<code>PCP8</code>) for long context (524,288 tokens).</td>
     </tr>
   </tbody>
 </table>

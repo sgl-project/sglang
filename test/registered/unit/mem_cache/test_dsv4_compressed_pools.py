@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     build_dspark_swa_page_indices,
     compute_dspark_window_gather,
 )
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     KVAndScore,
@@ -25,6 +26,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
     _num_dsv4_physical_kv_pages,
+    dsv4_main_kv_is_bf16,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -113,6 +115,23 @@ class TestDSV4CompressedPools(CustomTestCase):
         self.assertEqual(info.layout, "uniform_fp8")
         self.assertEqual(info.page_bytes, 64 * 512)
         self.assertTrue(_dsv4_region_page_aligned_only(info))
+
+    def test_bf16_main_kv_rows_are_selected_for_nex_n3_only(self):
+        """ERNIE 5.5 builds this pool too and takes --kv-cache-dtype bfloat16 for
+        its MLA latent cache, so the dtype alone must not switch the shared SWA /
+        c4 / c128 rows to the BF16 format that startup validates for NexN3 only."""
+
+        def selected(arch, dtype):
+            return dsv4_main_kv_is_bf16(
+                kv_cache_dtype=dtype, hf_config=SimpleNamespace(architectures=[arch])
+            )
+
+        with patch("sglang.srt.mem_cache.deepseek_v4_memory_pool._is_cuda", True):
+            self.assertTrue(selected("NexN3ForCausalLM", torch.bfloat16))
+            self.assertFalse(selected("NexN3ForCausalLM", torch.float8_e4m3fn))
+            for arch in (ERNIE5_5_MOE_ARCH, "DeepseekV4ForCausalLM"):
+                with self.subTest(arch=arch):
+                    self.assertFalse(selected(arch, torch.bfloat16))
 
     def test_fp4_indexer_page_views_keep_payload_scale_storage_and_reject_mismatch(
         self,

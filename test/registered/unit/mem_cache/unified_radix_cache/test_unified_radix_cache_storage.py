@@ -750,6 +750,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         l3_interval: int | None = None,
         fork_point: int = 1,
         chunk_steps: int = 0,
+        hint: int | None = None,
     ):
         """Publish a prompt with grid interior points through tail-only L3
         backups; return (SWA keys stored, cold full-prompt hit, cold fork hit,
@@ -775,6 +776,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             req, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, allocated=True
             )
+            req.swa_checkpoint_hint = hint
             if unpublished:
                 req.extend_end = 5 * wp
                 cache.advance_unpublished_req(req)
@@ -810,12 +812,16 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 return match_prefix(cold, seq).device_prefix_len
 
             full = cold_hit(prompt)
-            fork_at = fork_point * interval + yield_pages * page
+            fork_at = hint or fork_point * interval + yield_pages * page
             forked = prompt[: fork_at + wp // 2] + self._make_seq(90_000, 1)
             self.assertGreaterEqual(
                 match_prefix(cache, forked).device_prefix_len, fork_at
             )
             fork = cold_hit(forked)
+        # The three fixtures are throwaway: run their cleanups now so a long
+        # matrix of runs fits a small GPU instead of pinning every fixture
+        # until the test method ends.
+        self.doCleanups()
         return stored, full, fork, interval, len(prompt)
 
     @requires_hicache
@@ -996,6 +1002,28 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 ValueError, "SGLANG_SWA_L3_CHECKPOINT_INTERVAL"
             ):
                 self._l1_only_points_run(l3_interval=invalid)
+
+    @requires_hicache
+    @requires_swa
+    def test_buffer_only_hinted_window_reaches_l3(self):
+        page = self.cfg.page_size
+        wp = (self.cfg.sliding_window_size + page - 1) // page * page
+        for point in (3 * wp, 4 * wp + page):
+            for l3_interval in (None, 0, 64 * wp):
+                for options in (
+                    dict(grid=False),
+                    dict(grid=True),
+                    dict(grid=False, unpublished=True),
+                    dict(grid=True, unpublished=True),
+                ):
+                    with self.subTest(point=point, l3=l3_interval, **options):
+                        _, full, fork, _, n = self._l1_only_points_run(
+                            hint=point, l3_interval=l3_interval, **options
+                        )
+                        self.assertEqual(full, n)
+                        self.assertGreaterEqual(fork, point)
+                        if not options["grid"]:
+                            self.assertEqual(fork, point)
 
     @requires_hicache
     @requires_swa
