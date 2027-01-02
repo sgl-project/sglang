@@ -295,12 +295,15 @@ class BlockAcceptEstimateRecorder:
         prefix_lens: torch.Tensor,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
-        if (
-            self._delayed is not None
-            and torch.cuda.is_available()
-            and torch.cuda.is_current_stream_capturing()
-        ):
-            return
+        if self._delayed is not None:
+            device_mod = (
+                getattr(torch, target_logits.device.type, None)
+                if target_logits.device.type not in ("cpu", "meta")
+                else None
+            )
+            query = getattr(device_mod, "is_current_stream_capturing", None)
+            if callable(query) and query():
+                return
 
         skip_reason = self._skip_reason(
             logits_adjustments_are_noop=logits_adjustments_are_noop,
