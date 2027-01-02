@@ -591,7 +591,8 @@ class Glm4vForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         vision_utils.update_vit_attn_dummy_heads_config(self.config)
         vision_utils.update_vit_mlp_dummy_neurons_config(self.config)
-        if should_skip_vision_tower(config):
+        self.skip_vision_tower = should_skip_vision_tower(config, first_pp_only=True)
+        if self.skip_vision_tower:
             self.visual = None
         else:
             vision_quant_config = resolve_vision_quant_config(

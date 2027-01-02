@@ -454,7 +454,11 @@ def _skipped_vision_weight_prefixes(
         prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
     if (
         not prefixes
-        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or not (
+            model_config.is_lm_only
+            or is_pure_pd_decode()
+            or getattr(model, "skip_vision_tower", False)
+        )
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()

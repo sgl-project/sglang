@@ -127,7 +127,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         projector_hidden_size = getattr(config, "projector_hidden_size", None)
 
         self.vision_tower = None
-        if not should_skip_vision_tower(config):
+        self.skip_vision_tower = should_skip_vision_tower(config, first_pp_only=True)
+        if not self.skip_vision_tower:
             # skip MXFP8 (CLIP head_dim=80 is incompatible with MXFP8 128-wide
             # alignment) and serialized checkpoints whose vision weights stay BF16
             vision_quant_config = resolve_vision_quant_config(quant_config)

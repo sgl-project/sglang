@@ -372,6 +372,14 @@ class TestMiniMaxM3VLLanguageModelOnlyConstruction(CustomTestCase):
             _hf_config(language_model_only=language_model_only)
         )
 
+    def test_later_pipeline_stage_keeps_mrope_without_the_tower(self):
+        pp = SimpleNamespace(world_size=2, is_first_rank=False, is_last_rank=True)
+        with get_parallel().override(pp_size=2, pp_rank=1, pp_group=pp):
+            model = self._build(language_model_only=False)
+
+        self.assertIsNone(model.vision_tower)
+        self.assertTrue(model.is_mrope_enabled)
+
     def test_the_tower_is_not_built_under_the_flag(self):
         model = self._build(language_model_only=True)
 

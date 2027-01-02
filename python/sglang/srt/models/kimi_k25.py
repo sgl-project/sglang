@@ -679,7 +679,8 @@ class KimiK25ForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        if should_skip_vision_tower(config):
+        self.skip_vision_tower = should_skip_vision_tower(config, first_pp_only=True)
+        if self.skip_vision_tower:
             self.vision_tower = None
             self.mm_projector = None
         else:

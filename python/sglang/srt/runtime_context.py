@@ -561,19 +561,32 @@ def is_pure_pd_decode() -> bool:
     return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
 
 
-def should_skip_vision_tower(config: Any = None) -> bool:
+def should_skip_vision_tower(
+    config: Any = None, *, first_pp_only: bool = False
+) -> bool:
     """Whether a VLM should skip constructing and loading its vision tower.
 
     True for ``--language-model-only`` checkpoints and pure PD decode workers
     (which receive prefilled KV cache and never run vision encoding), while
-    keeping ``--encoder-only`` servers intact.
+    keeping ``--encoder-only`` servers intact. Models that encode only at the
+    pipeline input can opt in to skipping the tower on later stages.
     """
     if config is not None and getattr(config, "encoder_only", False):
         return False
     if config is not None and getattr(config, "language_model_only", False):
         return True
     # shortcut: positional NCCL remote_instance loading requires matching seed/client parameter layouts (mismatched or pre-digest seeds fail fast via /weights_checker nccl_param_names_digest before build_group; use transfer_engine for cross-role seeding)
-    return is_pure_pd_decode()
+    if is_pure_pd_decode():
+        return True
+    if not first_pp_only:
+        return False
+
+    # The group may be overridden without a published config, or built later.
+    try:
+        pp_group = get_parallel().pp_group
+    except RuntimeError:
+        return False
+    return not pp_group.is_first_rank
 
 
 class _FlagGroupBase(msgspec.Struct):

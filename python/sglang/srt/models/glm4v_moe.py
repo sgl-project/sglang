@@ -61,7 +61,8 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
             quant_config,
             prefix=add_prefix("language_model", prefix),
         )
-        if should_skip_vision_tower(config):
+        self.skip_vision_tower = should_skip_vision_tower(config, first_pp_only=True)
+        if self.skip_vision_tower:
             self.visual = None
         else:
             vision_quant_config = resolve_vision_quant_config(

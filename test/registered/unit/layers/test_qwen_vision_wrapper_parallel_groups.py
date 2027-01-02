@@ -2,6 +2,7 @@
 
 import unittest
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -77,6 +78,37 @@ class TestQwenVisionWrapperGroups(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
+
+    def test_pipeline_vision_placement_requires_explicit_opt_in(self):
+        """A derived wrapper may still need its tower on a later stage."""
+        from sglang.srt.models import qwen3_vl
+        from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
+
+        class DerivedVL(qwen3_vl.Qwen3VLForConditionalGeneration):
+            pass
+
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", pp_size=3),
+            role="test",
+            ranks=SpawnRanks(world_rank=1),
+        )
+        pp = SimpleNamespace(world_size=3, is_first_rank=False, is_last_rank=False)
+        config = SimpleNamespace(
+            text_config=SimpleNamespace(vocab_size=64, rope_scaling={}),
+            vision_config=SimpleNamespace(deepstack_visual_indexes=[0]),
+        )
+        with (
+            parallel_scope(pp_group=pp),
+            patch.object(qwen3_vl, "Qwen3VLMoeVisionModel", torch.nn.Identity),
+        ):
+            for cls, keep in (
+                (qwen3_vl.Qwen3VLForConditionalGeneration, False),
+                (Qwen3VLMoeForConditionalGeneration, False),
+                (DerivedVL, True),
+            ):
+                model = cls(config, language_model_cls=torch.nn.Identity)
+                self.assertEqual(model.visual is not None, keep, cls.__name__)
+                self.assertEqual(model.get_num_deepstack_embeddings(), 1)
 
     def test_native_projection_math_loaders_and_flags(self):
         for dp in (1, 2):
