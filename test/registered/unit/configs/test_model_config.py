@@ -12,9 +12,12 @@ from transformers import (
     Gemma2Config,
     Gemma3TextConfig,
     LlamaConfig,
+    NomicBertConfig,
     Qwen3_5Config,
 )
 
+from sglang.srt.arg_groups.model_hook import handle_model_capability_adjustments
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -128,6 +131,27 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
             model_type="gemma3_text", use_bidirectional_attention=False
         )
         self.assertFalse(is_embedding_gemma(config))
+
+
+class TestNomicBertConfig(CustomTestCase):
+    def test_full_sequence_embedding(self):
+        """NomicBERT must encode every token even for repeated or chunked inputs."""
+        with TemporaryDirectory() as checkpoint:
+            config = NomicBertConfig(architectures=["NomicBertModel"])
+            config.save_pretrained(checkpoint)
+            for explicit in (False, True):
+                with self.subTest(is_embedding=explicit):
+                    args = ServerArgs(
+                        model_path=checkpoint,
+                        is_embedding=explicit,
+                        chunked_prefill_size=32,
+                    )
+                    self.assertFalse(model_config_of(args).is_generation)
+                    handle_model_capability_adjustments(args)
+                    cfg = resolving_view(args)
+                    self.assertTrue(cfg.is_embedding)
+                    self.assertTrue(cfg.disable_radix_cache)
+                    self.assertEqual(cfg.chunked_prefill_size, -1)
 
 
 class TestDraftModelConfig(CustomTestCase):

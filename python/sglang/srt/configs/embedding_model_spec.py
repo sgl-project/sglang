@@ -7,7 +7,7 @@ Rerank input formatting is selected explicitly by the same resolved spec.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -370,6 +370,16 @@ def resolve_embedding_model_spec(
 
     if is_embedding_gemma:
         return _embedding_gemma_spec()
+
+    if "NomicBertModel" in architecture_set:
+        # NomicBERT attends to and pools only the tokens in the current forward.
+        return replace(
+            _native_embedding_spec(
+                "nomic_bert", EmbeddingExecution.ENCODER_ONLY, PoolingStrategy.MEAN
+            ),
+            safe_disable_radix_cache=True,
+            safe_disable_chunked_prefill=True,
+        )
 
     if (
         "Mistral3ForSequenceClassification" in architecture_set
