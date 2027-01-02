@@ -281,8 +281,8 @@ export const config = (() => {
           },
           {
             id: "radixark",
-            label: "MAGI-2-Ludicrous (LoRA)",
-            subtitle: "RadixArk/MAGI-2-Ludicrous",
+            label: "MAGI-2-Ludicrous-Preview (LoRA)",
+            subtitle: "RadixArk/MAGI-2-Ludicrous-Preview",
             description: "Pluggable 1.14 GiB BF16 LoRA adapter for flexible low-step ODE inference (adjustable num_inference_steps per request; e.g., 6 steps for the initial checkpoint). Supports runtime merge/unmerge.",
             disabled: (s) => s.hw === "ascend950",
             disableReason: "MAGI-2 LoRA adapters are not enabled on Ascend NPU recipes.",
@@ -638,7 +638,7 @@ export const config = (() => {
             errors.push("MAGI-2 LoRA adapters are not enabled on Ascend NPU recipes.");
           }
           if (s.cache !== "off") {
-            errors.push("The magi2_s4/s5/s6 Cache-DiT presets target 16-step sampling; set Cache-DiT to Off when using RadixArk/MAGI-2-Ludicrous.");
+            errors.push("The magi2_s4/s5/s6 Cache-DiT presets target 16-step sampling; set Cache-DiT to Off when using RadixArk/MAGI-2-Ludicrous-Preview.");
           }
         }
         if (s.cache === "s6_joint" && !jointS6(s)) {
@@ -690,7 +690,7 @@ export const config = (() => {
 
         const flags = [
           "--model-path " + modelPathOf(s.checkpoint),
-          ...(s.distill_lora === "radixark" ? ["--lora-path RadixArk/MAGI-2-Ludicrous"] : []),
+          ...(s.distill_lora === "radixark" ? ["--lora-path RadixArk/MAGI-2-Ludicrous-Preview"] : []),
           ...(totalGpus > 1 ? ["--num-gpus " + totalGpus] : []),
           ...(tp > 1 ? ["--tp-size " + tp] : []),
           ...(sp > 1 ? ["--ulysses-degree " + sp] : []),
@@ -823,7 +823,7 @@ export const config = (() => {
           warnings.push("Repeat this request and compare reference fidelity and speech timing before deployment.");
         }
         if (s.distill_lora === "radixark") {
-          warnings.push("Adjust num_inference_steps per request to match your MAGI-2-Ludicrous checkpoint (6 is shown as an example for the initial release; not a fixed default).");
+          warnings.push("Adjust num_inference_steps per request to match your MAGI-2-Ludicrous-Preview checkpoint (6 is shown as an example for the initial release; not a fixed default).");
         }
         if (s.cache === "s6") {
           warnings.push("magi2_s6 skips video at step 6 (speech-onset window); listen carefully to dialogue starts.");
@@ -855,7 +855,7 @@ export const config = (() => {
             topologySummary,
             resolvedSettings: {
               checkpoint: checkpointSummaryOf(s.checkpoint),
-              ...(s.distill_lora === "radixark" ? { lora: "RadixArk/MAGI-2-Ludicrous" } : {}),
+              ...(s.distill_lora === "radixark" ? { lora: "RadixArk/MAGI-2-Ludicrous-Preview" } : {}),
               profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : prefetch ? " + FA + prefetch" : ""),
               quality: s.quality === "auto" ? "Auto (" + q + ")" : q,
             },
