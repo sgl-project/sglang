@@ -101,6 +101,12 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_rocm = current_platform.is_rocm()
+
+if _is_rocm:
+    from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
+        rocm_norm_scale_shift_fp8,
+    )
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -155,9 +161,79 @@ class _WanGELUMLP(MLP):
         if self.fuse_bias_gelu_tanh:
             NVFP4_BIAS_GELU.mark(self)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor | tuple,
+        *,
+        defer_out_bias: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            _is_rocm
+            and type(self.fc_in) is ColumnParallelLinear
+            and type(self.fc_out) is RowParallelLinear
+            and self.fc_in.tp_size == 1
+            and self.fc_out.tp_size == 1
+            and not self.fc_in.skip_bias_add
+            and not self.fc_out.skip_bias_add
+            and getattr(
+                getattr(self.fc_in, "quant_method", None),
+                "use_gfx950_ptpc_fp8",
+                False,
+            )
+            and getattr(
+                getattr(self.fc_out, "quant_method", None),
+                "use_gfx950_ptpc_fp8",
+                False,
+            )
+        ):
+            from sglang.kernels.ops.diffusion.quantization.fused_act_fp8_triton import (
+                gelu_tanh_per_token_fp8,
+            )
+            from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+                _get_gfx950_fly8w_cache,
+                _gfx950_fly8w_gemm,
+            )
+
+            in_cache = _get_gfx950_fly8w_cache(self.fc_in)
+            if in_cache is not None:
+                if isinstance(x, tuple):
+                    qx, sx, out_dtype = x
+                    orig_shape = qx.shape
+                    qx2d = qx.reshape(-1, orig_shape[-1])
+                else:
+                    orig_shape = x.shape
+                    out_dtype = x.dtype
+                    import aiter
+
+                    qx2d, sx = aiter.per_token_quant_hip(
+                        x.reshape(-1, orig_shape[-1]).contiguous(),
+                        quant_dtype=torch.float8_e4m3fn,
+                    )
+                h = _gfx950_fly8w_gemm(qx2d, sx, in_cache[0], in_cache[1], out_dtype)
+                if h is not None:
+                    q_act, s_act, act_dtype = gelu_tanh_per_token_fp8(
+                        h.view(*orig_shape[:-1], h.shape[-1]),
+                        bias=self.fc_in.bias,
+                    )
+                    if defer_out_bias and self.fc_out.bias is not None:
+                        out_cache = _get_gfx950_fly8w_cache(self.fc_out)
+                        if out_cache is not None:
+                            y = _gfx950_fly8w_gemm(
+                                q_act.reshape(-1, q_act.shape[-1]),
+                                s_act,
+                                out_cache[0],
+                                out_cache[1],
+                                act_dtype,
+                            )
+                            if y is not None:
+                                return (
+                                    y.view(*orig_shape[:-1], y.shape[-1]),
+                                    self.fc_out.bias,
+                                )
+                    y = run_wan_linear(self.fc_out, (q_act, s_act, act_dtype))
+                    return (y, None) if defer_out_bias else y
         fast_in = None
-        if FUSED_LINEAR_GELU.is_enabled(self):
+        if not isinstance(x, tuple) and FUSED_LINEAR_GELU.is_enabled(self):
             fast_in = try_sm120_quack_linear_gelu_tanh(self.fc_in, x)
             if fast_in is None and can_use_linear_gelu(self.fc_in, x):
                 fast_in = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
@@ -165,12 +241,30 @@ class _WanGELUMLP(MLP):
             x = fast_in
         else:
             x, bias = self.fc_in(x)
+            if (
+                _is_rocm
+                and bias is None
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and getattr(
+                    getattr(self.fc_out, "quant_method", None),
+                    "use_gfx950_ptpc_fp8",
+                    False,
+                )
+            ):
+                from sglang.kernels.ops.diffusion.quantization.fused_act_fp8_triton import (
+                    gelu_tanh_per_token_fp8,
+                )
+
+                x = run_wan_linear(self.fc_out, gelu_tanh_per_token_fp8(x))
+                return (x, None) if defer_out_bias else x
             x = self._apply_activation(
                 x,
                 bias,
                 use_fused_bias_gelu=NVFP4_BIAS_GELU.is_enabled(self),
             )
-        return run_wan_linear(self.fc_out, x)
+        y = run_wan_linear(self.fc_out, x)
+        return (y, None) if defer_out_bias else y
 
 
 class WanImageEmbedding(torch.nn.Module):
@@ -315,7 +409,9 @@ class WanT2VCrossAttention(WanSelfAttention):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, is_cross_attention=True)
 
-    def forward(self, x, context, context_lens, context_kv=None):
+    def forward(
+        self, x, context, context_lens, context_kv=None, *, defer_out_bias: bool = False
+    ):
         r"""
         Args:
             x(Tensor): Shape [B, L1, C]
@@ -337,7 +433,40 @@ class WanT2VCrossAttention(WanSelfAttention):
 
         # output
         x = x.flatten(2)
-        return run_wan_linear(self.to_out, x)
+        if (
+            defer_out_bias
+            and _is_rocm
+            and type(self.to_out) is RowParallelLinear
+            and self.to_out.tp_size == 1
+            and not self.to_out.skip_bias_add
+            and self.to_out.bias is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and getattr(
+                getattr(self.to_out, "quant_method", None),
+                "use_gfx950_ptpc_fp8",
+                False,
+            )
+        ):
+            import aiter
+
+            from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+                _get_gfx950_fly8w_cache,
+                _gfx950_fly8w_gemm,
+            )
+
+            out_cache = _get_gfx950_fly8w_cache(self.to_out)
+            if out_cache is not None:
+                orig_shape = x.shape
+                qx2d, sx = aiter.per_token_quant_hip(
+                    x.reshape(-1, orig_shape[-1]).contiguous(),
+                    quant_dtype=torch.float8_e4m3fn,
+                )
+                y = _gfx950_fly8w_gemm(qx2d, sx, out_cache[0], out_cache[1], x.dtype)
+                if y is not None:
+                    return y.view(*orig_shape[:-1], y.shape[-1]), self.to_out.bias
+        y = run_wan_linear(self.to_out, x)
+        return (y, None) if defer_out_bias else y
 
     def project_context_kv(
         self, context: torch.Tensor
@@ -780,7 +909,10 @@ class WanTransformerBlock(nn.Module):
             and not layer.quant_method.block_quant
             and not layer.quant_method.use_marlin
             and not layer.quant_method.use_gfx1250_triton_fp8
-            and layer.quant_method.cutlass_fp8_supported
+            and (
+                layer.quant_method.cutlass_fp8_supported
+                or getattr(layer.quant_method, "use_gfx950_ptpc_fp8", False)
+            )
             and getattr(layer, "input_scale", None) is None
             and getattr(layer, "weight_scale", None) is not None
             and layer.weight.ndim == 2
@@ -962,6 +1094,9 @@ class WanTransformerBlock(nn.Module):
                     value, _ = self.to_v(prequant)
                     return query, key, value
             else:
+                from sglang.multimodal_gen.runtime.layers.quantization import (
+                    fp8 as fp8_mod,
+                )
                 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
                     Fp8LinearMethod,
                     online_fp8_takes_prequant,
@@ -973,14 +1108,28 @@ class WanTransformerBlock(nn.Module):
                     and online_fp8_takes_prequant(layer.quant_method, layer)
                     for layer in layers
                 ):
-                    from sglang.kernels.ops.quantization.fp8_kernel import (
-                        sglang_per_token_quant_fp8,
-                    )
-
                     x_2d = norm_hidden_states.reshape(
                         -1, norm_hidden_states.shape[-1]
                     ).contiguous()
-                    qx, sx = sglang_per_token_quant_fp8(x_2d)
+                    if (
+                        current_platform.is_rocm()
+                        and not fp8_mod._is_cuda
+                        and x_2d.is_cuda
+                        and getattr(
+                            layers[0].quant_method, "use_gfx950_ptpc_fp8", False
+                        )
+                    ):
+                        import aiter
+
+                        qx, sx = aiter.per_token_quant_hip(
+                            x_2d, quant_dtype=torch.float8_e4m3fn
+                        )
+                    else:
+                        from sglang.kernels.ops.quantization.fp8_kernel import (
+                            sglang_per_token_quant_fp8,
+                        )
+
+                        qx, sx = sglang_per_token_quant_fp8(x_2d)
                     prequant = (
                         qx.view(norm_hidden_states.shape),
                         sx,
@@ -1012,8 +1161,35 @@ class WanTransformerBlock(nn.Module):
         )
 
     def _project_qkv(
-        self, norm_hidden_states: torch.Tensor
+        self, norm_hidden_states: torch.Tensor | tuple
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if isinstance(norm_hidden_states, tuple):
+            qx, sx, out_dtype = norm_hidden_states
+            if request_allows_lossless() and not self._should_skip_fused_fp8_qkv(qx):
+                fused_q = self._fused_qkv_quantized(qx.device)
+                if (
+                    fused_q is not None
+                    and fused_q[0] == "fp8"
+                    and getattr(self.to_q.quant_method, "use_gfx950_ptpc_fp8", False)
+                ):
+                    from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+                        _apply_gfx950_ptpc_fp8_prequant,
+                    )
+
+                    _, weight, weight_scale, bias = fused_q
+                    qkv = _apply_gfx950_ptpc_fp8_prequant(
+                        qinput=qx,
+                        x_scale=sx,
+                        out_dtype=out_dtype,
+                        weight=weight,
+                        weight_scale=weight_scale,
+                        bias=bias,
+                    )
+                    return qkv.split(self.to_q.weight.shape[1], dim=-1)
+            query, _ = self.to_q(norm_hidden_states)
+            key, _ = self.to_k(norm_hidden_states)
+            value, _ = self.to_v(norm_hidden_states)
+            return query, key, value
         # one GEMM over the packed rows rounds apart from the three projections
         # at some shapes (cuBLAS split-K at small token counts)
         if request_allows_lossless():
@@ -1028,24 +1204,42 @@ class WanTransformerBlock(nn.Module):
                 if fused_q is not None:
                     kind, weight, weight_scale, bias = fused_q
                     if kind == "fp8":
-                        from sglang.srt.layers.quantization.fp8_utils import (
-                            apply_fp8_linear,
-                        )
-
                         x = (
                             norm_hidden_states
                             if norm_hidden_states.is_contiguous()
                             else norm_hidden_states.contiguous()
                         )
-                        qkv = apply_fp8_linear(
-                            input=x,
-                            weight=weight,
-                            weight_scale=weight_scale,
-                            input_scale=None,
-                            bias=bias,
-                            cutlass_fp8_supported=self.to_q.quant_method.cutlass_fp8_supported,
-                            use_per_token_if_dynamic=self.to_q.quant_method.per_channel_serialized,
+                        from sglang.multimodal_gen.runtime.layers.quantization import (
+                            fp8 as fp8_mod,
                         )
+
+                        if (
+                            not fp8_mod._is_cuda
+                            and x.device.type == "cuda"
+                            and getattr(
+                                self.to_q.quant_method, "use_gfx950_ptpc_fp8", False
+                            )
+                        ):
+                            qkv = fp8_mod._apply_gfx950_ptpc_fp8(
+                                x=x,
+                                weight=weight,
+                                weight_scale=weight_scale,
+                                bias=bias,
+                            )
+                        else:
+                            from sglang.srt.layers.quantization.fp8_utils import (
+                                apply_fp8_linear,
+                            )
+
+                            qkv = apply_fp8_linear(
+                                input=x,
+                                weight=weight,
+                                weight_scale=weight_scale,
+                                input_scale=None,
+                                bias=bias,
+                                cutlass_fp8_supported=self.to_q.quant_method.cutlass_fp8_supported,
+                                use_per_token_if_dynamic=self.to_q.quant_method.per_channel_serialized,
+                            )
                         return qkv.split(self.to_q.weight.shape[1], dim=-1)
                     if kind == "mxfp8":
                         from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
@@ -1345,30 +1539,106 @@ class WanTransformerBlock(nn.Module):
         null_shift = null_scale = _get_zero_scalar(
             hidden_states.device, hidden_states.dtype
         )
-        norm_hidden_states, hidden_states = self.self_attn_residual_norm(
-            hidden_states, attn_output, gate_msa, null_shift, null_scale
-        )
-        norm_hidden_states = norm_hidden_states.to(orig_dtype)
-        hidden_states = hidden_states.to(orig_dtype)
-        if text_kv is None:
-            attn_output = self.attn2(
-                norm_hidden_states, context=encoder_hidden_states, context_lens=None
+        _sa_fp8 = None
+        if (
+            _is_rocm
+            and getattr(
+                getattr(self.attn2.to_q, "quant_method", None),
+                "use_gfx950_ptpc_fp8",
+                False,
             )
+            and self.self_attn_residual_norm.norm_type == "layer"
+        ):
+            _sa_fp8 = rocm_norm_scale_shift_fp8(
+                attn_output,
+                getattr(self.self_attn_residual_norm.norm, "weight", None),
+                getattr(self.self_attn_residual_norm.norm, "bias", None),
+                null_scale,
+                null_shift,
+                self.self_attn_residual_norm.eps,
+                residual=hidden_states,
+                gate=gate_msa,
+            )
+        if _sa_fp8 is not None:
+            norm_hidden_states, hidden_states = _sa_fp8
         else:
-            attn_output = self.attn2(
-                norm_hidden_states,
-                context=encoder_hidden_states,
-                context_lens=None,
-                context_kv=text_kv,
+            norm_hidden_states, hidden_states = self.self_attn_residual_norm(
+                hidden_states, attn_output, gate_msa, null_shift, null_scale
             )
-        norm_hidden_states, hidden_states = self.cross_attn_residual_norm(
-            hidden_states, attn_output, 1, c_shift_msa, c_scale_msa
+            norm_hidden_states = norm_hidden_states.to(orig_dtype)
+            hidden_states = hidden_states.to(orig_dtype)
+        _use_ffn_fp8_norm = (
+            _is_rocm
+            and getattr(
+                getattr(self.ffn.fc_in, "quant_method", None),
+                "use_gfx950_ptpc_fp8",
+                False,
+            )
+            and self.cross_attn_residual_norm.norm_type == "layer"
         )
-        norm_hidden_states = norm_hidden_states.to(orig_dtype)
-        hidden_states = hidden_states.to(orig_dtype)
-        ff_output = self.ffn(norm_hidden_states)
+        _defer_ca_bias = _use_ffn_fp8_norm and type(self.attn2) is WanT2VCrossAttention
+        if text_kv is None:
+            if _defer_ca_bias:
+                attn_output, ca_bias = self.attn2(
+                    norm_hidden_states,
+                    context=encoder_hidden_states,
+                    context_lens=None,
+                    defer_out_bias=True,
+                )
+            else:
+                attn_output = self.attn2(
+                    norm_hidden_states, context=encoder_hidden_states, context_lens=None
+                )
+                ca_bias = None
+        else:
+            if _defer_ca_bias:
+                attn_output, ca_bias = self.attn2(
+                    norm_hidden_states,
+                    context=encoder_hidden_states,
+                    context_lens=None,
+                    context_kv=text_kv,
+                    defer_out_bias=True,
+                )
+            else:
+                attn_output = self.attn2(
+                    norm_hidden_states,
+                    context=encoder_hidden_states,
+                    context_lens=None,
+                    context_kv=text_kv,
+                )
+                ca_bias = None
+        _ffn_fp8 = None
+        if _use_ffn_fp8_norm:
+            _ffn_fp8 = rocm_norm_scale_shift_fp8(
+                attn_output,
+                getattr(self.cross_attn_residual_norm.norm, "weight", None),
+                getattr(self.cross_attn_residual_norm.norm, "bias", None),
+                c_scale_msa,
+                c_shift_msa,
+                self.cross_attn_residual_norm.eps,
+                residual=hidden_states,
+                gate=1,
+                x_bias=ca_bias,
+            )
+        if _ffn_fp8 is not None:
+            norm_hidden_states, hidden_states = _ffn_fp8
+        else:
+            if ca_bias is not None:
+                attn_output = attn_output + ca_bias
+            norm_hidden_states, hidden_states = self.cross_attn_residual_norm(
+                hidden_states, attn_output, 1, c_shift_msa, c_scale_msa
+            )
+            norm_hidden_states = norm_hidden_states.to(orig_dtype)
+            hidden_states = hidden_states.to(orig_dtype)
         if defer_ffn_residual:
+            if _is_rocm and type(self.ffn) is _WanGELUMLP:
+                ff_output, ff_bias = self.ffn(norm_hidden_states, defer_out_bias=True)
+                if ff_bias is not None:
+                    return hidden_states, (ff_output, c_gate_msa, ff_bias)
+                return hidden_states, (ff_output, c_gate_msa)
+            ff_output = self.ffn(norm_hidden_states)
             return hidden_states, (ff_output, c_gate_msa)
+        ff_output = self.ffn(norm_hidden_states)
         return self.mlp_residual(ff_output, c_gate_msa, hidden_states).to(orig_dtype)
 
     @property
@@ -1409,13 +1679,66 @@ class WanTransformerBlock(nn.Module):
         assert shift_msa.dtype == torch.float32
 
         # 1. Self-attention
-        if ffn_residual is None:
-            norm_hidden_states = self.norm1(hidden_states, shift_msa, scale_msa)
-        else:
-            ff_output, ff_gate = ffn_residual
-            norm_hidden_states, hidden_states = self.ffn_residual_norm1(
-                hidden_states, ff_output, ff_gate, shift_msa, scale_msa
+        _use_qkv_fp8_norm = (
+            _is_rocm
+            and getattr(
+                getattr(self.to_q, "quant_method", None), "use_gfx950_ptpc_fp8", False
             )
+            and getattr(
+                getattr(self.to_k, "quant_method", None), "use_gfx950_ptpc_fp8", False
+            )
+            and getattr(
+                getattr(self.to_v, "quant_method", None), "use_gfx950_ptpc_fp8", False
+            )
+        )
+        if ffn_residual is None:
+            _n1_fp8 = (
+                rocm_norm_scale_shift_fp8(
+                    hidden_states,
+                    getattr(self.norm1.norm, "weight", None),
+                    getattr(self.norm1.norm, "bias", None),
+                    scale_msa,
+                    shift_msa,
+                    self.norm1.eps,
+                )
+                if (_use_qkv_fp8_norm and self.norm1.norm_type == "layer")
+                else None
+            )
+            if _n1_fp8 is not None:
+                norm_hidden_states = _n1_fp8[0]
+            else:
+                norm_hidden_states = self.norm1(hidden_states, shift_msa, scale_msa)
+        else:
+            if len(ffn_residual) == 3:
+                ff_output, ff_gate, ff_bias = ffn_residual
+            else:
+                ff_output, ff_gate = ffn_residual
+                ff_bias = None
+            _n1_fp8 = (
+                rocm_norm_scale_shift_fp8(
+                    ff_output,
+                    getattr(self.ffn_residual_norm1.norm, "weight", None),
+                    getattr(self.ffn_residual_norm1.norm, "bias", None),
+                    scale_msa,
+                    shift_msa,
+                    self.ffn_residual_norm1.eps,
+                    residual=hidden_states,
+                    gate=ff_gate,
+                    x_bias=ff_bias,
+                )
+                if (_use_qkv_fp8_norm and self.ffn_residual_norm1.norm_type == "layer")
+                else None
+            )
+            if _n1_fp8 is not None:
+                norm_hidden_states, hidden_states = _n1_fp8
+            else:
+                if ff_bias is not None:
+                    ff_output = ff_output + ff_bias
+                norm_hidden_states, hidden_states = self.ffn_residual_norm1(
+                    hidden_states, ff_output, ff_gate, shift_msa, scale_msa
+                )
+                norm_hidden_states = norm_hidden_states.to(orig_dtype)
+                hidden_states = hidden_states.to(orig_dtype)
         query, key, value = self._project_qkv(norm_hidden_states)
         attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
         if attn_output is None:

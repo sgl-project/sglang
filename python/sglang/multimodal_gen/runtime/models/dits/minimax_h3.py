@@ -2501,6 +2501,22 @@ class MiniMaxH3MLP(nn.Module):
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
+        if (
+            current_platform.is_rocm()
+            and hidden.is_cuda
+            and hidden.dtype == _BF16_DTYPE
+            and getattr(
+                getattr(self.fc2, "quant_method", None),
+                "use_gfx950_ptpc_fp8",
+                False,
+            )
+        ):
+            from sglang.kernels.ops.diffusion.quantization.fused_act_fp8_triton import (
+                silu_mul_per_token_fp8,
+            )
+
+            out, _ = self.fc2(silu_mul_per_token_fp8(hidden))
+            return out
         if _accepts_nvfp4_swiglu(self.fc2):
             quantized = try_silu_mul_nvfp4(
                 hidden, self.fc2.input_global_scale_inv, self.fc2.weight_scale_2
@@ -2765,7 +2781,10 @@ class MiniMaxH3DiTBlock(nn.Module):
                     runs=combined_runs,
                 )
         elif pre_msa_hidden is not None:
-            h = pre_msa_hidden
+            if isinstance(pre_msa_hidden, tuple):
+                h, h_prequant = pre_msa_hidden[0], pre_msa_hidden
+            else:
+                h = pre_msa_hidden
         else:
             h = _modulate_rmsnorm_scale_shift(
                 x,
@@ -2797,17 +2816,43 @@ class MiniMaxH3DiTBlock(nn.Module):
         if self._fuses_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
         ):
-            # the gated residual and norm2 in one pass, at the same roundings
-            h = indexed_gate_rmsnorm_scale_shift_(
-                residual,
-                gate_msa,
-                h,
-                self.norm2.weight,
-                shift_mlp,
-                scale_mlp,
-                combined_indices,
-                self.norm2.eps,
+            _rocm_fc1_fp8 = (
+                current_platform.is_rocm()
+                and not peer
+                and residual.shape[0] >= 16384
+                and getattr(
+                    getattr(self.mlp.fc1, "quant_method", None),
+                    "use_gfx950_ptpc_fp8",
+                    False,
+                )
             )
+            if _rocm_fc1_fp8:
+                from sglang.kernels.ops.diffusion.norm.rmsnorm_scale_shift_triton import (
+                    indexed_gate_rmsnorm_scale_shift_fp8_,
+                )
+
+                h = indexed_gate_rmsnorm_scale_shift_fp8_(
+                    residual,
+                    gate_msa,
+                    h,
+                    self.norm2.weight,
+                    shift_mlp,
+                    scale_mlp,
+                    combined_indices,
+                    self.norm2.eps,
+                )
+            else:
+                # the gated residual and norm2 in one pass, at the same roundings
+                h = indexed_gate_rmsnorm_scale_shift_(
+                    residual,
+                    gate_msa,
+                    h,
+                    self.norm2.weight,
+                    shift_mlp,
+                    scale_mlp,
+                    combined_indices,
+                    self.norm2.eps,
+                )
             return self._mlp_gated_residual(
                 residual, gate_mlp, h, combined_indices, peer
             )

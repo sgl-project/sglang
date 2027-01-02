@@ -410,3 +410,87 @@ __all__ = [
     "rmsnorm_indexed_scale_shift",
     "rmsnorm_scale_shift_per_token",
 ]
+
+
+_FP8_MAX_RMS = tl.constexpr(448.0)
+
+
+@triton.jit
+def _indexed_gate_rmsnorm_scale_shift_fp8_kernel(
+    q_ptr,
+    fp8_scale_ptr,
+    x_ptr,
+    other_ptr,
+    gate_ptr,
+    w_ptr,
+    scale_ptr,
+    shift_ptr,
+    idx_ptr,
+    gate_row_stride,
+    mod_row_stride,
+    idx_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE_DIM)
+    mask = cols < DIM
+    index = tl.load(idx_ptr + row * idx_stride)
+
+    x = tl.load(x_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + index * gate_row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    other = tl.load(other_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    x = (x + round_bf16_to_fp32(gate * other)).to(x_ptr.dtype.element_ty)
+    tl.store(x_ptr + row * DIM + cols, x, mask=mask)
+
+    x = x.to(tl.float32)
+    mod_ptr = index * mod_row_stride + cols
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / DIM + EPS)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    shift = tl.load(shift_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    y = (x * rstd * w) * (1.0 + scale) + shift
+    amax = tl.max(tl.where(mask, tl.abs(y), 0.0), axis=0)
+    fp8_s = tl.maximum(amax / _FP8_MAX_RMS, 1e-12)
+    qval = tl.clamp(y / fp8_s, -_FP8_MAX_RMS, _FP8_MAX_RMS).to(tl.float8e4nv)
+    tl.store(q_ptr + row * DIM + cols, qval, mask=mask)
+    tl.store(fp8_scale_ptr + row, fp8_s)
+
+
+def indexed_gate_rmsnorm_scale_shift_fp8_(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.dtype]:
+    """In-place gated residual update on ``x`` + RMSNorm + scale/shift + dynamic per-token FP8 quant."""
+    S, D = x.shape
+    q_out = torch.empty((S, D), dtype=torch.float8_e4m3fn, device=x.device)
+    fp8_scale = torch.empty((S, 1), dtype=torch.float32, device=x.device)
+    with torch.get_device_module().device(x.device):
+        _indexed_gate_rmsnorm_scale_shift_fp8_kernel[(S,)](
+            q_out,
+            fp8_scale,
+            x,
+            other,
+            gate,
+            weight,
+            scale,
+            shift,
+            indices,
+            gate.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            DIM=D,
+            EPS=eps,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(D),
+            num_warps=8,
+        )
+    return q_out, fp8_scale, x.dtype
