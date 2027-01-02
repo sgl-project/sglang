@@ -13,8 +13,10 @@ pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dy
     Some(match tool_parser {
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
-        // Typed argument values follow the tool schemas.
-        "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec())),
+        // Typed argument values follow the tool schemas (`FunctionCallParser.ToolCallParserEnum`).
+        "qwen3_coder" | "step3p5" | "step5" | "nanbeige" => {
+            Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec()))
+        }
         _ => return None,
     })
 }
@@ -36,7 +38,6 @@ mod tests {
                     .unwrap();
             let parser = fixture["parser"].as_str().unwrap();
             let tools = fixture["tools"].as_array().unwrap();
-            let detector = || tool_detector(parser, tools).unwrap();
             // An argument delta has no name: `None` in Python, empty here.
             let calls = |calls: Vec<ToolCallItem>| -> Value {
                 calls
@@ -50,14 +51,14 @@ mod tests {
                     })
                     .collect()
             };
-            for case in fixture["cases"].as_array().unwrap() {
+            let check_case = |name: &str, case: &Value| {
                 let chunks: Vec<&str> = case["chunks"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|c| c.as_str().unwrap())
                     .collect();
-                let mut streaming = detector();
+                let mut streaming = tool_detector(name, tools).unwrap();
                 let steps: Vec<Value> = chunks
                     .iter()
                     .enumerate()
@@ -66,10 +67,22 @@ mod tests {
                         json!([normal, calls(found)])
                     })
                     .collect();
-                let (normal, found) = detector().parse_non_stream(&chunks.concat());
+                let (normal, found) = tool_detector(name, tools)
+                    .unwrap()
+                    .parse_non_stream(&chunks.concat());
                 let got = json!({"steps": steps, "unary": [normal, calls(found)]});
                 let want = json!({"steps": case["steps"], "unary": case["unary"]});
-                assert_eq!(got, want, "{parser} {:?}", chunks);
+                assert_eq!(got, want, "{name} {:?}", chunks);
+            };
+            let cases = fixture["cases"].as_array().unwrap();
+            for case in cases {
+                check_case(parser, case);
+            }
+            if parser == "qwen3_coder" {
+                // Verify each Qwen3-Coder alias forwards `tools` schema typing.
+                for alias in ["step3p5", "step5", "nanbeige"] {
+                    check_case(alias, &cases[4]);
+                }
             }
         }
     }

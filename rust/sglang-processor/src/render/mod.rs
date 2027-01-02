@@ -1021,7 +1021,8 @@ impl ChatFormatter {
             Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
             Some(
                 "qwen" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm" | "glm47" | "hermes"
-                | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "step5" | "minimax-m2",
+                | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "step5" | "nanbeige"
+                | "minimax-m2",
             ) => !is_native_family,
             Some(_) => false,
         }
@@ -1932,6 +1933,7 @@ mod tests {
         assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen"), true));
         assert!(jinja.compatible_with_parsers(Some("glm45"), Some("glm"), true));
         assert!(jinja.compatible_with_parsers(Some("step5"), Some("step5"), true));
+        assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("nanbeige"), true));
         assert!(!jinja.compatible_with_parsers(None, Some("qwen25"), true));
         assert!(!jinja.compatible_with_parsers(None, Some("glm45"), true));
         assert!(!jinja.compatible_with_parsers(None, None, false));

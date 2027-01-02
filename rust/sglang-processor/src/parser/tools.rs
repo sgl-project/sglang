@@ -74,6 +74,7 @@ pub fn dynamo_tool_parser_name(parser: &str) -> &str {
         "glm" => "glm47",
         "minimax-m2" => "minimax_m2",
         "inkling2" => "inkling",
+        "step3p5" | "step5" | "nanbeige" => "qwen3_coder",
         other => other,
     }
 }
@@ -805,6 +806,18 @@ mod tests {
         assert_eq!(dynamo_tool_parser_name("qwen"), "qwen25");
         assert_eq!(dynamo_tool_parser_name("glm"), "glm47");
         assert_eq!(dynamo_tool_parser_name("inkling2"), "inkling");
+        for alias in ["step3p5", "step5", "nanbeige"] {
+            let mapped = dynamo_tool_parser_name(alias);
+            assert_eq!(mapped, "qwen3_coder");
+            assert!(get_tool_parser_map().contains_key(mapped));
+        }
+        let tools = [tool("get_weather", false)];
+        let got = tool_constraint(Some("step3p5"), &ToolChoice::Required, &tools, None).unwrap();
+        assert!(got.is_some());
+        assert_eq!(
+            got,
+            tool_constraint(Some("qwen3_coder"), &ToolChoice::Required, &tools, None).unwrap()
+        );
         assert_eq!(dynamo_tool_parser_name("deepseekv4"), "deepseekv4");
     }
 
