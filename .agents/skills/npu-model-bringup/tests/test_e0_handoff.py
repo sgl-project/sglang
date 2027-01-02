@@ -244,7 +244,7 @@ class HandoffTest(unittest.TestCase):
             schema=E0["SCHEMA"],
             target=self.target,
             container=self.container,
-            mindie={"client": "codex"},
+            mindie={"client": "example"},
         )
         self.config.write_text(json.dumps(config))
 

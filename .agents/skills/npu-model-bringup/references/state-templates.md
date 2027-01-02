@@ -6,13 +6,13 @@ Keep records on the coordinator. E0 seeds the context, PM owns shared records af
 
 - **Coordinator.** `$SKILL` is the absolute path to the installed skill. Keep E0 files, shared state, assignments, drafts, analysis and reports in `$RUN`. Each attempt uses `$LOCAL_TRIAL=$RUN/trials/<trial-id>` for `meta.json`, scripts, patches and results. Unqualified artifact paths are local.
 - **Target container.** Keep device locks in `$REMOTE_RUN=<work_root>/<run_id>` and execution copies in `$REMOTE_TRIAL=$REMOTE_RUN/trials/<trial-id>`. Stage only necessary scripts, patches and runtime inputs. Do not maintain a remote copy of agent state.
-- **Run identity.** Record the run ID, skill `VERSION` and commit or snapshot digest separately from the actual serving revision. Record user overrides for workloads, percentiles, concurrency, budget and `stop_after`.
+- **Run identity.** Record the run ID, skill `VERSION` and commit or snapshot digest separately from the actual serving revision. Record user overrides for workloads, latency targets, concurrency, budget and `stop_after`.
 
 ## Artifact transfer
 
 1. Create the assigned local trial first. For a remote job, confirm the E0 target, full container ID, mounts, execution directory and deployed revision. Prepare changes locally against that revision. Transfer only named inputs over verified SSH and `docker exec -i`. Compare SHA256, check `git apply --check` before applying a patch and verify the resulting diff. Preserve unrelated changes.
 2. Return the actual producer exit, logs, results and gate evidence to the local trial, including on failure. Stream named regular files without a TTY into fresh private staging, reject links and traversal, and compare hashes before accepting them. Do not transfer weights, credentials or data outside the approved scope. If interrupted, reconcile the job and retry only the missing transfer.
-3. Analyze oversized traces or dumps in place when necessary. Keep the analysis, relevant excerpts and an index of the container ID, absolute paths, sizes and digests locally. Retain originals. Record missing or restricted evidence explicitly. Do not accept a result that cannot be checked. Verify local retention or authorized export before disposing of any container.
+3. Analyze large profiling exports in place. Keep the scripts, versions, settings, reproduction steps and key findings on the coordinator. Once these are saved, large traces from this run may be removed within the authorized scope. Raw traces are not a delivery requirement.
 
 ## `STATE.md`
 
@@ -94,9 +94,9 @@ PM starts this at S3.5. Keep a short whole-model summary above the evidence entr
 
 ```markdown
 # Whole-model status
-- P: <serve + bench trials and hashes, topology, features, tested C/N, best eligible input rate and TTFT p95 or miss, stopping evidence>
-- D: <serve + bench trials and hashes, topology, features, tested C/N, best eligible output rate and TPOT p95 or miss, stopping evidence>
-- Per deployment: <correctness and stability evidence, memory headroom, next decision and why>
+- P: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible input rate with its average TTFT, or closest measured point and gap>
+- D: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible output rate with its average TPOT, or closest measured point and gap>
+- Per deployment: <topology and features, correctness and stability evidence, memory headroom, reasons to continue, change direction or stop>
 - Residual costs: <phase, call, shape, exposed cost, evidence, conditions for reassessment and disposition on the selected deployment>
 ```
 
@@ -106,7 +106,7 @@ For each implementation or launch change keep the original prediction and one en
 # <item> / <P or D> / <owner>
 - Priority: <recoverable time at served shapes, frequency, risk and reason for choosing this change>
 - Prediction before change: <control A, exposed cost per unit, proposed change B, expected trace and metric deltas, guardrails>
-- Comparison: <A/B trial IDs, workload hash, actual shapes and work, formal windows, throughput and p95, drift or uncertainty>
+- Comparison: <A/B trial IDs, workload hash, actual shapes and work, formal windows, throughput and average latency, drift or uncertainty>
 - Capture: <per arm, mode, sanitized command, exit, coverage, stop and parse per recipient, evidence index or gap>
 - Traces: <official tool and references to A/B ranks, streams and intervals, actual calls and fallback, any tooling approval>
 - Critical path: <first divergent producer → waiting consumer, deployed file:line, time saved, added, hidden and unexplained per unit>

@@ -350,7 +350,7 @@ class WorkflowTest(unittest.TestCase):
         config = dict(
             schema="npu-bringup-e0/v1",
             target=dict(alias="invalid.invalid", machine_type="A3", npu_mode="direct"),
-            mindie=dict(client="codex"),
+            mindie=dict(client="example"),
             container=dict(name="example", work_root="/work", weights_path="/model"),
         )
         for path, rc in [("/work", 0), ("/work/../root", 2)]:
@@ -373,7 +373,7 @@ class WorkflowTest(unittest.TestCase):
         cfg = dict(
             schema="npu-bringup-e0/v1",
             target=dict(alias="test", machine_type="A3", npu_mode="static-only"),
-            mindie=dict(client="codex"),
+            mindie=dict(client="example"),
             container=dict(
                 work_root="/work", weights_path="/data/model", privileged=True
             ),
@@ -398,7 +398,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(p.returncode, rc, p.stderr)
             self.assertFalse((self.root / "E0_CONTAINER.json").exists())
 
-    def test_codex_client_is_detected_before_install(self):
+    def test_plan_requires_one_explicit_integration(self):
         cfg = dict(
             schema="npu-bringup-e0/v1",
             target=dict(alias="test", machine_type="A3", npu_mode="static-only"),
@@ -409,21 +409,29 @@ class WorkflowTest(unittest.TestCase):
                 privileged=True,
             ),
         )
-        for supplied, expected in [(None, 0), ("4c09dc39d4ef", 2)]:
+        for supplied, expected in [
+            (None, 2),
+            ("--all", 2),
+            ("all", 2),
+            ("auto", 2),
+            ("first,second", 2),
+            ("4c09dc39d4ef", 2),
+            ("example-client", 0),
+        ]:
             if supplied:
                 cfg["mindie"] = dict(client=supplied)
             (self.root / "e0.json").write_text(json.dumps(cfg))
             proc = subprocess.run(
                 [sys.executable, "-I", BOOTSTRAP, "--dry-run", "--json"],
                 cwd=self.root,
-                env={"PATH": "", "CODEX_THREAD_ID": "test"},
+                env={"PATH": ""},
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, expected, proc.stderr)
-            if supplied:
+            if expected:
                 self.assertIn(
-                    "client ID", json.loads(proc.stdout)["blockers"][0]["error"]
+                    "mindie.client", json.loads(proc.stdout)["blockers"][0]["error"]
                 )
 
     def test_native_docker_only_and_lost_reply(self):
@@ -541,7 +549,7 @@ class WorkflowTest(unittest.TestCase):
             cfg = dict(
                 schema="npu-bringup-e0/v1",
                 target=t,
-                mindie={"client": "codex"},
+                mindie={"client": "example"},
                 container=dict(
                     image="test/sglang:cann9.3.0.P250-950-20261223",
                     privileged=True,
@@ -593,7 +601,7 @@ class WorkflowTest(unittest.TestCase):
         cfg = dict(
             schema="npu-bringup-e0/v1",
             target=target,
-            mindie=dict(client="codex"),
+            mindie=dict(client="example"),
             container=dict(name="example", work_root="/work", weights_path="/model"),
         )
         mod["validate"](cfg)
@@ -641,7 +649,7 @@ class WorkflowTest(unittest.TestCase):
         cli = self.root / "mindie"
         cli.write_text("""#!/bin/bash
 case $1 in
-  doctor) printf '%s\\n' '{"hosts":[{"host_id":"codex","status":"healthy"}],"checks":[{"name":"privacy","details":"tier=local-only"}],"ok":true}' ;;
+  doctor) printf '%s\\n' '{"hosts":[{"host_id":"example","status":"healthy"}],"checks":[{"name":"privacy","details":"tier=local-only"}],"ok":true}' ;;
   --version) printf '%s\\n' 'mindie-agent test' ;;
   *) exit 97 ;;
 esac
@@ -654,7 +662,7 @@ esac
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]
         ):
             result = mod["local"](
-                dict(client="codex", bin=str(cli)), "check", self.root
+                dict(client="example", bin=str(cli)), "check", self.root
             )
         self.assertEqual(Path(result["cli"]), cli)
         self.assertTrue(result["doctor_ok"])
@@ -687,7 +695,7 @@ printf '%s\\n' '{"detail": "private payload"}'
                 with self.assertRaisesRegex(
                     RuntimeError, f"MindIE {step} failed"
                 ) as error:
-                    local(dict(client="codex", bin=str(cli)), "apply", self.root)
+                    local(dict(client="example", bin=str(cli)), "apply", self.root)
                 self.assertNotIn("private payload", str(error.exception))
                 self.assertIn("exit 7", str(error.exception))
 

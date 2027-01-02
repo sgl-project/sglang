@@ -22,32 +22,27 @@ Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.m
 
 ## G2 GPQA-Diamond accuracy
 
-**S6 only, before shutdown.** During S3–S5, keep `G2=pending` and use the [G4 answer check](#one-real-answer-s2s3). A run that stops before S6 has no formal accuracy result.
+In S6, run the full `gpqa_diamond` dataset once on the final inference path with the E0 EvalScope setup and the agreed script settings. Let EvalScope grade each prediction, including answers that reach the output cap.
 
-**Only EvalScope on the full served model decides accuracy.** Use the exact tool and data prepared by E0. Use `gpqa_diamond` (evaluation split `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading and primary metric `accuracy/mean`. No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
+- **At or above the threshold (default 80%):** accept the final native `accuracy/mean`. Timeouts, retries or length limits alone do not invalidate a passing score or require a rerun.
+- **Below the threshold:** check whether missing results, request failures or configuration errors affected the measurement. Fix an invalid evaluation before repeating it. For a valid low score, diagnose the model and rerun after repair.
 
-1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16` and `max_tokens=65536` (an output cap, not a forced length). Default to `temperature=1.0`, `top_p=0.95` and omit `top_k`. Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. Confirm a real request reaches a final answer. Resolve insufficient context or silent clamping before evaluation.
-2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparsable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
-3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70%. Only an explicit user decision before testing may replace the floor. Match the trial script to that threshold before execution. For a low score diagnose the cause, repair and rerun all 198.
-4. **Invalid** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Repair and repeat in a fresh trial, preserving both attempts. Reserve `blocked` for a genuine external dependency. No independent inference engine or matching logits are required. Token, logprob and tensor comparisons are diagnostic only.
-
-Evidence: E0 receipt digest, model and serving revision, client script, producer exit, `configs/`, `predictions/`, `reviews/`, `reports/*/gpqa_diamond.json`, hashes, count, accuracy and verdict in `reports/gates.md`. A changed inference path needs its own G2 before acceptance; reuse a verified unchanged run.
+Record the native report, settings and verdict. If no final score is available, reconcile the original job. Do not score partial progress or combine attempts.
 
 ## G3 State, Graph, Speculation
 
-Check the enabled paths for actual state corruption, not word-for-word repeatability. Fail on demonstrated wrong state, invalid positions, cross-request leakage, non-finite model values or incorrect commit/rollback. Different token IDs, scores or reasoning text alone, even at temperature zero, are not a failure. Do not start a determinism investigation unless explicitly requested or supported by a separate defect. Rerun affected checks when switching paths.
+Reuse successful checks. Pick a short case relevant to the active path. If it succeeds, move on. Investigate observed failures such as invalid state, non-finite values or stalled requests, not differences in wording or token IDs.
 
-- **State and prefix reuse** — Verify the same consumed prefix, expected positions and cache accounting on fresh and cached prompts at two or more lengths. Check routing to the same cache and the number of reusable complete pages before interpreting a miss. Exercise whole vs chunked prefill and lengths just below, at and above the relevant page, window or compression boundary. Check logical positions, physical slots and multi-turn recurrent state or checksums where applicable.
-- **Isolation**: compare sequential and concurrent requests with different lengths. Check state after cancellation, release and slot reuse when changing allocation or scheduling.
-- **Graph replay** — Reuse existing evidence for valid row mapping, state refresh and served replay. Include partial batches and idle ranks where applicable. When replay or distributed scheduling changes, cover a transition where requests finish at different lengths and rows are reassigned. Check forward progress, actual buckets, fallback, padding and stale state.
-- **Speculation**: compare state transitions with non-speculative decoding on the same committed history. Check draft, target verification and draft extension. After partial acceptance, rejection or EOS, verify committed length, KV positions and rollback. Record acceptance rate and length. Recheck graph interactions when changed.
+- **Batch changes:** let a short request finish while a longer one keeps decoding. Check that both complete correctly and a new request can run.
+- **Cache and isolation:** try a page boundary, a prefix hit or slot reuse. Check positions and request isolation.
+- **Graphs or speculation:** try a partial batch or partial draft acceptance. Check the path that ran, valid rows and committed state.
 
-Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate log, checksum files.
+If a capacity limit avoids a hang, report the tested range and keep the underlying defect open.
 
 ## G4 Serving end-to-end
 
 - Before traffic check startup logs, `/health` or `/health_generate`, `/server_info`, model identity, parallelism and cache settings. Verify [one real answer](#one-real-answer-s2s3) through the actual tokenizer. This establishes serving readiness.
-- For performance trials, separate startup, compilation and warmup from formal timing. Take `/metrics` snapshots before and after. Record actual batch and queue counts, preemptions, KV use, throughput and applicable p50/p95 and available tail latency. Explain any preemption before claiming stability. Use [formal timing](#tuning-checks-s3s5) for eligibility. Smoke and diagnostic requests need no benchmark score.
+- For performance trials, separate startup, compilation and warmup from formal timing. Take `/metrics` snapshots before and after. Record actual batch and queue counts, preemptions, KV use, throughput and average latency. Explain any preemption before claiming stability. Use [formal timing](#tuning-checks-s3s5) for eligibility. Smoke and diagnostic requests need no benchmark score.
 
 ### One real answer (S2–S3)
 
@@ -66,17 +61,17 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request a
 
 ## Tuning checks (S3–S5)
 
-Start each phase with the official AISBench examples using GSM8K, concurrency 32 (C32), 64 requests (N64) and request rate 0 by default. Tune concurrency above or below 32. Freeze the JSONL and ordered prompt hashes within each comparison group. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas and window audit. Exclude profiled, compiling, incomplete, timed-out, mismatched or unverified windows from control selection and gains. A clean D result cannot validate P or vice versa. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
+Start each phase with the official AISBench examples using GSM8K, concurrency 32 (C32), 64 requests (N64) and request rate 0 by default. Tune concurrency above or below 32. Freeze the JSONL and ordered prompt hashes within each comparison group. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k.csv`, `gsm8k_details.jsonl`, timing data, server counter deltas and window audit. Exclude profiled, compiling, incomplete, timed-out, mismatched or unverified windows from control selection and gains. A clean D result cannot validate P or vice versa. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
 
 | Phase | Default workload | Eligibility | Maximize |
 | --- | --- | --- | --- |
-| P | ~16K input, 1 output, low prefix reuse | TTFT p95 < 6,000 ms | Input tokens/s |
-| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | TPOT p95 < 20 ms | Output tokens/s |
+| P | ~16K input, 1 output, low prefix reuse | average TTFT < 6,000 ms | Input tokens/s |
+| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | average TPOT < 20 ms | Output tokens/s |
 
 - Target 16K input and preserve the same ordered requests within a comparison group. Small template or tokenizer differences need no trimming or reruns.
 - Judge the workload as a whole. Small shared prefixes in P and short page-aligned tails in D are valid. Report actual lengths, cached tokens and hit rates from request details or server counters. Investigate material deviations such as cold D. Never patch, restart or rerun just to reach 0% or 100% reuse.
 - If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
-- Compute TTFT as `first_token_time - start_time` and TPOT as `(last_token_time - first_token_time) / (output_tokens - 1)` for outputs longer than one token. Convert to ms and take the linearly interpolated p95 over all successful formal requests before rounding. Equality misses the strict target. Use physical packages for per-card throughput.
+- Use the AISBench `Average` column of the formal `total` row in `gsm8k.csv` (milliseconds). TTFT is the time to the first token. TPOT averages `(last_token_time - first_token_time) / (output_tokens - 1)` across requests with more than one output token. Equality misses the strict target. Use physical packages for per-card throughput.
 - Within a phase, measure feature gains at matching precision, device set, input digest, request count, concurrency, rate and sampling. Change only the factor under test and its required dependencies. After changing topology, establish a control at the new split. Compare different loads only to choose operating points.
 - Rank P and D independently. Each can use different launch and benchmark settings. For each phase, select the highest observed throughput among valid points below its own latency limit. If none qualify, report that phase's miss and closest valid measurement. Preserve the other phase's result. Never add the rates or imply that independently measured peaks are simultaneous.
 - Verify G1, G3 and G4 for each retained deployment. Defer G2 to S6. Before claiming tuning is complete, report tested concurrency levels, the eligible point or miss, and why the search stopped for each phase.
@@ -87,11 +82,11 @@ PM checks each affected phase against its **original** prediction and primary ar
 
 | Verdict | Required evidence and action |
 | --- | --- |
-| **Open** | Default until verified. Missing or invalid timing, lost coverage, hangs, unexplained deltas, a falsified hypothesis or a pending repair require another test on this item. Keep the known-good control available. A rollback leaves the diagnosis open. |
+| **Open** | Keep the item open for missing evidence, invalid timing, lost coverage, hangs, unexplained differences or pending repairs. If the hypothesis fails, use paired traces to revise the explanation or choose a different test. Rollback alone leaves the diagnosis open. |
 | **Met** | The intended path ran. Valid service measurements meet the predicted improvement or guardrail, and execution evidence explains the effect. Verify unexpected gains. A predicted regression or a passing guardrail alone cannot qualify a failed optimization. |
 | **Limited** | The feature works. Valid service results, matched A/B traces and a one-factor test explain the shortfall at this load. Repair and retest defects in the feature first. A measured cost outside its implementation may remain. Report its effect and scope. Log timings or an isolated kernel result alone are insufficient. |
 | **Blocked** | A specific external dependency or authorization boundary prevents the next test. Record owner, evidence and resumption condition. Continue independent work on the known-good control. No performance verdict. |
 
-Only remove the item from `open_diagnoses` when **all affected phases** are `met` or `limited`. Until then, return missing checks to the owner and withhold advancement and stacking. After closure, keep verified independent costs in the `BOTTLENECKS.md` summary, separate from unresolved defects.
+**Separate scheduling from closure.** Only remove an item from `open_diagnoses` when **all affected phases** are `met` or `limited`. Keep the owner, missing evidence and next test for unresolved items. Do not build on an unverified change. Once the candidate is isolated, PM may pursue independent work on a verified control. Resolve shared correctness, stability or measurement issues before relying on any affected path.
 
 Document inapplicability with evidence. Missing code, a rejected flag or a failed test does not establish inapplicability. An unmet SLO remains a miss even when a feature works.

@@ -8,11 +8,11 @@ Use Python 3.11+ on the coordinator. An active virtual environment is not requir
 
 For an approved existing container replace `image` and `privileged` with `name`. For creation require the trusted image and explicit approval for privileged mode, host networking and IPC. Never invent a name, replace a container or mount a parent directory. Check missing inputs with PM.
 
-On Windows use Git Bash paths for local files. Keep `weights_path` and `work_root` absolute Linux container paths. Verify hostname, port and the approved proxy with `-G` on the same SSH client. Stop on an unresolved alias; do not switch to a direct route. Preserve file bytes in transit and use LF for target scripts.
+Verify the hostname, port and approved proxy with `-G` on the same SSH client. Stop on an unresolved alias; do not switch to a direct route. Preserve file bytes in transit and use LF for target scripts.
 
 Set `target.npu_mode` from the user's existing authorization, without asking them to choose a mode. Use `direct` for authorized NPU execution. Otherwise retain `static-only`. This field records permission, never grants it.
 
-Use Bash (Git Bash from Git for Windows on Windows, not the WSL launcher). The entry point probes `python` and `python3`, plus `py -3` on Windows, then launches once with a working 3.11+ interpreter. You may also use a known interpreter directly, e.g. `python -I -B "$SKILL/scripts/e0/e0_bootstrap.py"` with the same arguments. Choose setup, inspection or planning. For authorized setup run:
+The bootstrap selects a working Python 3.11+ interpreter. In Windows PowerShell use `& "$SKILL/scripts/e0/bootstrap.cmd"` instead of `bash "$SKILL/scripts/e0/bootstrap.sh"` with the same arguments. For authorized setup run:
 
 ```bash
 bash "$SKILL/scripts/e0/bootstrap.sh" --config "$RUN/e0.json" --apply --json
@@ -29,7 +29,7 @@ Check the exit and printed status. A full setup or inspection writes `E0_RESULT.
 Verify these fields against the full receipt and approved assignment. Record missing context separately and preserve the receipt.
 
 - Pass `evidence.local.python` as the `E0_PYTHON` executable path for subsequent coordinator commands, not a shell command string or a target setting.
-- MindIE-Agent version, CLI path, healthy client integration and successful doctor result. Record any privacy remediation. A CLI fallback for KB queries still requires a healthy integration.
+- MindIE-Agent version, CLI path, healthy client integration and successful doctor result. Include any `doctor_retry` or privacy repair in the handoff. A CLI fallback for KB queries still requires a healthy integration.
 - Verified SSH destination, host fingerprint and authentication method without secrets. Check `npu-smi` health, occupancy, physical packages and logical IDs. E0 checks the full host device mapping. Later jobs may use only authorized IDs.
 - Container and image IDs, mounts, read-only weights, Python, `torch_npu`, CANN, device count, repository pins, AISBench verification and both coordinator KBs.
 - Require `evidence.accuracy.runtime=container`. Verify the target container ID, EvalScope version and executable, dataset revision, directory, digest and offline load of all 198 samples. Do not install EvalScope on the coordinator or run inference in E0.
@@ -51,7 +51,7 @@ Require exit 0 and `phase=all, status=ok`. Match the action, actual SSH destinat
 ## Configuration options
 
 - Set `target.user`, `target.port`, `target.ssh_config` and `target.identity_file` separately as needed. `target.host` overrides the alias as the SSH destination. Verify the effective endpoint and route.
-- Codex can auto-detect the client. Otherwise set `mindie.client` to the integration ID, e.g. `cc`. Use `mindie.bin`, a trusted offline `mindie.bundle_dir` containing `install.py`, or `mindie.auto_install=false` as needed.
+- Set `mindie.client` to the single MindIE integration ID for the current client. Use the installed integration or the installer's supported IDs, not a hostname or session ID. The installer and `doctor` verify support. Use `mindie.bin`, a trusted offline `mindie.bundle_dir` containing `install.py`, or `mindie.auto_install=false` as needed.
 - For an existing container, optional `container.image` checks its image ID. List only reviewed extra mounts in `container.approved_mounts` as `source:destination:ro|rw`. Keep `work_root` separate from all mounts.
 - Set `model.served_model_name` and `aisbench.host_ip`, `aisbench.host_port`, `aisbench.pod_info` to configure the benchmark client. The `work_root/aisbench/bin/ais_bench` launcher uses the image Python and private wheels under `aisbench/lib`. E0 checks GSM8K and streaming imports and the model-level stream setting.
 - Set `kb.root` on the coordinator. Use `{ "url": "...", "ref": "..." }` overrides for `repos.sglang`, `repos.sgl-kernel-npu`, `repos.ops-transformer`, `aisbench.benchmark`, `aisbench.tools`, `kb.repos.sglang-kb` or `kb.repos.cannbot-knowledge`. Use absolute `file:///...` mirrors on the cloning machine. Preserve clean pins. `ops-transformer` prefers the matching CANN branch and falls back to `master` if unavailable. Retain the original repository receipt for offline checks or specify the verified ref explicitly.
@@ -68,7 +68,7 @@ For bootstrap failures, use `blockers[].step` from the printed result. The numbe
 
 | Step | Failure | Recovery |
 | --- | --- | --- |
-| E0.1 `local` | Missing Python, installer or client | Verify Python 3.11+, Git, Bash, tar, curl and SSH. On Windows exclude Store stubs, ensure Git for Windows is on PATH and prefer the shell launcher without `.cmd` for `mindie.bin`. Check the [client and installer settings](#configuration-options). Never install other clients to fix one missing integration. |
+| E0.1 `local` | Missing Python, installer or client | Verify Python 3.11+, Git, Bash, tar, curl and SSH. On Windows use Git for Windows. Check the [client and installer settings](#configuration-options). Never install other clients to fix one missing integration. |
 | E0.1 `local` | Doctor reports a misconfigured integration or privacy failure | Inspect only the failed doctor check. Repair the selected client with permission. A new installation handles `consent_schema_invalid` as local-only. Do not change existing consent or share data. If MCP needs a restart, use the CLI after doctor passes. |
 | E0.2 `host` | Windows terminal connects but the worker cannot authenticate | `ssh -G` checks configuration, not authentication. Verify the same SSH executable, route and read-only command in both contexts. `Load key: Permission denied` points to local key access; `ssh_fetch_identitylist: communication with agent failed` points to the agent connection. An SSH agent is optional. If using an approved destination-restricted agent, select its public key with `IdentityFile` when `IdentitiesOnly yes` is set. If the worker still cannot authenticate, report the boundary to the user. Never copy private keys, relax ACLs or change the sandbox yourself. |
 | E0.2 `host` | SSH or native inventory fails | Check the approved SSH alias, fingerprint, user and proxy route (`target.ssh_config`). Compare `npu-smi info -l`, health and process rows in `npu-smi info`, and `/dev/davinci*` nodes. If output differs, fix parsing before compute. Never disable host-key checks, log credentials, modify host Python or assume unknown devices are idle. |
