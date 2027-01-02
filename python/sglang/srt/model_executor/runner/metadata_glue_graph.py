@@ -138,16 +138,19 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
-        if self._capture_stream is None:
-            self._capture_stream = torch.cuda.Stream(
-                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
-            )
-        graph = torch.cuda.CUDAGraph()
+        is_npu = torch.device(self.device).type == "npu"
         try:
+            if self._capture_stream is None:
+                if is_npu:
+                    self._capture_stream = torch.npu.Stream()
+                else:
+                    prio = envs.SGLANG_PLB_STREAM_PRIORITY.get()
+                    self._capture_stream = torch.cuda.Stream(priority=prio)
+            graph = torch.npu.NPUGraph() if is_npu else torch.cuda.CUDAGraph()
+            capture = torch.npu.graph if is_npu else torch.cuda.graph
             # captured while serving: other threads may use CUDA meanwhile
-            with torch.cuda.graph(
-                graph, stream=self._capture_stream, capture_error_mode="thread_local"
-            ):
+            capture_kwargs = {} if is_npu else {"capture_error_mode": "thread_local"}
+            with capture(graph, stream=self._capture_stream, **capture_kwargs):
                 attn_backend.init_forward_metadata_out_graph(fb_view)
         except Exception:
             if self.strict:

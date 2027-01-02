@@ -87,6 +87,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _dsv41_is_capturing() -> bool:
+    """Whether the current NPU stream is inside a graph capture."""
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        try:
+            return torch.npu.is_current_stream_capturing()
+        except Exception:
+            return False
+    return False
+
+
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
 # stored unquantized, so the kernels need both dimensions spelled out.
 _NPU_ARCH35_KV_ROPE_HEAD_DIM = 64
@@ -3387,6 +3397,8 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _draft_glue_failed = False
+    _draft_glue_skip_logged = False
     _dsv41_device_seq_lens = False
 
     def __new__(cls, model_runner=None, *args, **kwargs):
@@ -4188,6 +4200,25 @@ class DeepseekV4AscendAttnBackend(
                 device=device,
             )
 
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
+
+    def glue_draft_metadata(self) -> str:
+        """Accept draft metadata glue-graph capture for arch35 V4.1 static DSpark."""
+        for bad, why in (
+            (not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE.get(), "disabled by env"),
+            (not is_npu_arch35(), "not arch35"),
+            (not self._dsv4_is_v41_model, "not a V4.1 model"),
+            (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
+            (self._draft_swa_ring_size is None, "no draft SWA ring"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (get_parallel().attn_cp_size != 1, "context parallelism"),
+            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
+        ):
+            if bad:
+                return why
+        return ""
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -4443,12 +4474,41 @@ class DeepseekV4AscendAttnBackend(
             metadata.ori_win_left = self._dsv4_sliding_window_size + tokens_per_req - 1
             metadata.ori_win_right = 0
 
+        metadata.draft_metadata_plan = (
+            self._build_draft_metadata_plan(metadata, tokens_per_req)
+            if envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
+            and forward_mode.is_target_verify()
+            and ragged_layout is None
+            and not self.glue_draft_metadata()
+            else None
+        )
+
         if self._is_dsv41_a3_dspark_draft:
             metadata.kernel_metadata["c1a_metadata"].copy_(
                 self._dsv41_a3_draft_kernel_metadata(bs, metadata=metadata)
             )
 
         self.graph_metadata[metadata_key] = metadata
+
+    def _build_draft_metadata_plan(self, metadata, draft_width: int):
+        """Bind static config and fixed output buffers for fused draft glue."""
+        from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+            DraftMetadataPlan,
+        )
+
+        return DraftMetadataPlan(
+            start_pos=metadata.start_pos,
+            seqused=metadata.seqused,
+            actual_kv=metadata.actual_seq_lengths_kv,
+            sparse_indices=metadata.ori_sparse_indices,
+            sparse_lengths=metadata.ori_topk_length,
+            swa_loc=metadata.swa_loc,
+            page_table=metadata.swa_page_table,
+            window=int(self._dsv4_sliding_window_size),
+            draft_width=int(draft_width),
+            ring=int(self._draft_swa_ring_size),
+            page_size=int(self.page_size),
+        )
 
     def _copy_page_table_into_graph(self, key: str, src: torch.Tensor) -> None:
         # Graph page tables live in buffers shared across bs buckets (each
@@ -4544,8 +4604,11 @@ class DeepseekV4AscendAttnBackend(
         raw_bs = bs - num_padding
         # A5 V4.1 derives lengths from the device, even when a mixed
         # batch supplies a CPU mirror. V4 compressors still use host lengths.
+        is_capturing_glue = _dsv41_is_capturing()
         seq_lens_cpu = (
-            None if self._dsv41_device_seq_lens else forward_batch.seq_lens_cpu
+            None
+            if self._dsv41_device_seq_lens or is_capturing_glue
+            else forward_batch.seq_lens_cpu
         )
         # Mirrorless replay: no host mirror; live/final derivations stay on
         # device and the ctx *_cpu fields may hold device tensors.
@@ -4584,8 +4647,14 @@ class DeepseekV4AscendAttnBackend(
                 live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
                 final_seq_lens_cpu = live_seq_lens_cpu
             elif graph_mode.is_target_verify():
-                live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
-                live_seq_lens_cpu[:raw_bs] = raw_seq_lens[:raw_bs]
+                if is_capturing_glue or raw_bs == bs:
+                    # Padded replay slots already carry seq_lens == 0 from
+                    # buffer_registry.fill_from; avoid baking capture-time
+                    # raw_bs into a padded MetadataGlueGraph keyed by bs.
+                    live_seq_lens_cpu = raw_seq_lens
+                else:
+                    live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
+                    live_seq_lens_cpu[:raw_bs] = raw_seq_lens[:raw_bs]
                 if ragged_layout is not None:
                     verify_lens = _unpadded_device_verify_lens()
                     effective_verify_lens_cpu = verify_lens
@@ -4708,6 +4777,7 @@ class DeepseekV4AscendAttnBackend(
             runtime_mode=runtime_mode,
             is_idle_replay=is_idle_replay,
             mirrorless=mirrorless,
+            is_capturing_glue=is_capturing_glue,
             has_compress=has_compress,
             bs=bs,
             raw_bs=raw_bs,
@@ -5083,12 +5153,19 @@ class DeepseekV4AscendAttnBackend(
             topk_dst.zero_()
             return
 
-        # The graph replay view leaves ``out_cache_loc`` unpadded, so metadata is
-        # built for real requests only.
+        # Cover the full padded bucket whenever draft glue is active (capture,
+        # warmup, or strict eager parity) so padded rows stay identical and
+        # capture-time raw_bs is not baked in; padded slots carry seq_lens == 0.
+        active_rows = (
+            ctx.bs
+            if getattr(ctx, "is_capturing_glue", False)
+            or not self.glue_draft_metadata()
+            else ctx.raw_bs
+        )
         src, src_len = self._build_dspark_sparse_metadata(
-            seq_lens=ctx.live_seq_lens[: ctx.raw_bs],
+            seq_lens=ctx.live_seq_lens[:active_rows],
             block_size=ctx.tokens_per_bs,
-            req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
+            req_pool_indices=ctx.forward_batch.req_pool_indices[:active_rows],
         )
         src = src.unsqueeze(1)
         if (
@@ -5111,7 +5188,7 @@ class DeepseekV4AscendAttnBackend(
 
         if self._draft_swa_ring_size is not None:
             table = self._draft_ring_page_table(
-                req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
+                req_pool_indices=ctx.forward_batch.req_pool_indices[:active_rows]
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
@@ -5152,10 +5229,14 @@ class DeepseekV4AscendAttnBackend(
         in_capture: bool,
     ) -> None:
         metadata = self.graph_metadata[metadata_key]
+        # Draft SWA ring workers carry no compression ratios and refresh
+        # swa_page_table directly from the fixed per-request ring table, so
+        # neither block_tables nor block_tables_swa is read during replay.
+        need_block_tables = self._draft_swa_ring_size is None
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens_cpu = None
-        if not self._dsv41_device_seq_lens:
+        if need_block_tables and not self._dsv41_device_seq_lens:
             seq_lens_cpu = (
                 forward_batch.seq_lens.cpu()
                 if in_capture
@@ -5175,7 +5256,7 @@ class DeepseekV4AscendAttnBackend(
             elif forward_mode.is_decode_or_idle() and spec_info is not None:
                 max_len += self.speculative_step_id + 1
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
-        else:
+        elif need_block_tables:
             # Mirrorless: bound by the scheduler's max_seq_len_host hint
             # (+1 page overlap-lag slack) when available, else the full
             # captured width.
@@ -5191,7 +5272,11 @@ class DeepseekV4AscendAttnBackend(
             )
             max_len = min(max_len, max_seq_pages * self.page_size)
 
-        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+        if (
+            need_block_tables
+            and self.is_hybrid_swa
+            and self.full_to_swa_index_mapping is not None
+        ):
             full_page_locs = self.req_to_token[
                 req_pool_indices[:bs],
                 0 : max_len : self.page_size,
@@ -5202,11 +5287,12 @@ class DeepseekV4AscendAttnBackend(
             metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
             metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
 
-        metadata.block_tables[:bs, :max_seq_pages].copy_(
-            self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
-            // self.page_size
-        )
-        metadata.block_tables[:bs, max_seq_pages:].fill_(0)
+        if need_block_tables:
+            metadata.block_tables[:bs, :max_seq_pages].copy_(
+                self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
+                // self.page_size
+            )
+            metadata.block_tables[:bs, max_seq_pages:].fill_(0)
 
         self.forward_metadata = metadata
         self.graph_mode = True
@@ -5215,6 +5301,10 @@ class DeepseekV4AscendAttnBackend(
             return
 
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
+        if self._draft_metadata_glue_enabled(ctx) and self._refresh_draft_metadata_glue(
+            ctx
+        ):
+            return
 
         # Shared: request bank + sequence lengths/masks (both generations).
         self._refresh_cycle_state_block_table(ctx)
@@ -5264,6 +5354,70 @@ class DeepseekV4AscendAttnBackend(
             self._refresh_graph_kernel_metadata(ctx)
 
         self.forward_metadata = ctx.fm
+
+    def _draft_metadata_glue_enabled(self, ctx) -> bool:
+        """Whether this replay can use the fused draft metadata launch."""
+        if (
+            not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
+            or self._draft_glue_failed
+            or not self._is_dspark_draft_worker
+            or not ctx.graph_mode.is_target_verify()
+            or ctx.is_idle_replay
+        ):
+            return False
+
+        why = self.glue_draft_metadata()
+        if not why:
+            positions = getattr(ctx.forward_batch, "positions", None)
+            if ctx.ragged_layout is not None:
+                why = "ragged verify layout"
+            elif getattr(ctx.fm, "draft_metadata_plan", None) is None:
+                why = "no draft metadata plan"
+            elif positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs:
+                why = "positions shape mismatch"
+        if why:
+            if not self._draft_glue_skip_logged:
+                self._draft_glue_skip_logged = True
+                logger.warning(
+                    "SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED=1 skipped (%s); "
+                    "falling back to the unfused PyTorch metadata chain.",
+                    why,
+                )
+            return False
+        return True
+
+    def _refresh_draft_metadata_glue(self, ctx) -> bool:
+        """One fused launch for the draft replay metadata."""
+        fm = ctx.fm
+        fb = ctx.forward_batch
+        final_lens = ctx.final_seq_lens_cpu.to(device=ctx.device, dtype=torch.int32)
+        try:
+            from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+                build_draft_metadata,
+            )
+
+            build_draft_metadata(
+                plan=fm.draft_metadata_plan,
+                positions=fb.positions.reshape(-1),
+                seq_lens=ctx.live_seq_lens,
+                final_lens=final_lens,
+                req_pool=fb.req_pool_indices.reshape(-1),
+                num_reqs=ctx.bs,
+                valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
+            )
+        except Exception:
+            if _dsv41_is_capturing() or envs.SGLANG_IS_IN_CI.get():
+                raise
+            self._draft_glue_failed = True
+            logger.warning(
+                "DSV4.1 fused draft metadata glue is unavailable on this NPU; "
+                "falling back to the PyTorch chain for the rest of the process.",
+                exc_info=True,
+            )
+            return False
+
+        self._refresh_graph_kernel_metadata(ctx)
+        return True
 
     @override
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
