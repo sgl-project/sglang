@@ -253,6 +253,7 @@ def _bootstrap_scheduler_process(
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
 
+    _hash_triton_early()
     if spec.gpu_setup is not None:
         gpu_ready.result()
 
@@ -280,6 +281,16 @@ def _bootstrap_scheduler_process(
         # there, which falls back to Diffusers or reports the failure.
         logging.getLogger(__name__).warning("Worker %d: %s", spec.rank, error)
         sys.exit(PIPELINE_IMPORT_FAILED_EXIT_CODE)
+
+
+def _hash_triton_early() -> None:
+    # The key of every cached kernel contains a hash of the compiler library, which
+    # has 500 MB. Triton computes it once per process, without the GIL, so a thread
+    # does it while the model loads, before the first request needs it.
+    # Triton 3.2 to 3.4 keep the function elsewhere.
+    triton_key = getattr(sys.modules.get("triton.runtime.cache"), "triton_key", None)
+    if triton_key is not None:
+        threading.Thread(target=triton_key, name="triton-key", daemon=True).start()
 
 
 def _preload_mindiesd(server_args: ServerArgs) -> None:
