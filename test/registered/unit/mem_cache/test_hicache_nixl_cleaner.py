@@ -186,6 +186,20 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         cleaner.start()
         self.assertIsNone(cleaner._thread)
 
+    def test_restart_after_stop_runs_again(self):
+        """stop() sets the stop event; a later start() must clear it to run."""
+        cleaner = HiCacheL3Cleaner(self.base_dirs, tp_rank=0, interval_sec=0.01)
+        cleaner._tick = lambda: False
+        cleaner.start()
+        self.assertTrue(cleaner._thread.is_alive())
+        cleaner.stop()
+        cleaner.start()
+        try:
+            self.assertTrue(cleaner._thread.is_alive())
+            self.assertFalse(cleaner._stop.is_set())
+        finally:
+            cleaner.stop()
+
 
 class TestNixlPluginSelection(CustomTestCase):
     _PLUGIN_ENV = "SGLANG_HICACHE_NIXL_BACKEND_PLUGIN"

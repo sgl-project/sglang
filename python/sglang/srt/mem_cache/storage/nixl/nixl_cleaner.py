@@ -127,6 +127,8 @@ class HiCacheL3Cleaner:
             return
         if self._thread is not None and self._thread.is_alive():
             return
+        # A previous stop() set the event; clear it so a restarted cleaner runs.
+        self._stop.clear()
         self._thread = threading.Thread(
             target=self._loop, name="hicache-l3-cleaner", daemon=True
         )
