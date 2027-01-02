@@ -77,6 +77,7 @@ def _use_blackwell_dequant_path(
             return False
     return True
 
+
 # v4 KV cache layout (see kvcache.dsv4_main_kv_store._set_k_and_s_triton_kernel):
 #   per-token: 448 fp8 nope + 64 bf16 rope (= 576 contiguous bytes) +
 #              7 ue8m0 scales padded to 8 bytes.
@@ -354,7 +355,9 @@ def gather_dequant_requant_fp8_paged_dsv4(
         and (out.data_ptr() % 16) == 0
         and (out.stride(0) % 16) == 0
     ):
-        _jit_dsv4_dequant_k_cache_module(is_arch_support_pdl()).gather_dequant_requant_v4(
+        _jit_dsv4_dequant_k_cache_module(
+            is_arch_support_pdl()
+        ).gather_dequant_requant_v4(
             out.squeeze(1).view(torch.uint8),
             quant_k_cache_u8,
             page_table_1_flattened,
