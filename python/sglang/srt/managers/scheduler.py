@@ -7162,6 +7162,18 @@ class Scheduler(
                     kwargs["pp_loras"] = {
                         req.lora_id for req in self._get_all_pp_reqs()
                     }
+                elif (
+                    self.enable_lora
+                    and self.spec_algorithm.is_none()
+                    and batch.forward_mode.is_extend()
+                    and not self.enable_lora_overlap_loading
+                    and not self.running_batch.is_empty()
+                ):
+                    kwargs["pp_loras"] = {
+                        req.lora_id
+                        for req in self.running_batch.reqs
+                        if not req.finished()
+                    }
                 self.resolve_forward_inputs(batch, self.future_map)
                 batch_result = self.active_worker.forward_batch_generation(
                     batch, **kwargs
