@@ -324,7 +324,11 @@ def disable_prefill_cuda_graph_for_deepseek_trtllm_mla(server_args: Any):
 def apply_deepep_adjustments(server_args: Any):
     """Config adjustments required by the DeepEP a2a backend."""
     cfg = resolving_view(server_args)
-    if resolved_view(server_args).moe_a2a_backend != "deepep":
+    view = resolved_view(server_args)
+    if (
+        view.moe_a2a_backend != "deepep"
+        and view.speculative_moe_a2a_backend != "deepep"
+    ):
         return
 
     # Non-multiple-of-8 prefill buckets can hang DeepEP a2a capture under
@@ -332,8 +336,11 @@ def apply_deepep_adjustments(server_args: Any):
     if cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE:
         bs = cfg.cuda_graph_config.prefill.bs
         if bs is None:
-            # 2048 = documented prefill default; max_bs unresolved here.
-            max_bs = cfg.cuda_graph_config.prefill.max_bs or 2048
+            max_bs = cfg.cuda_graph_config.prefill.max_bs
+            if max_bs is None:
+                # Defer until handle_gpu_memory_settings resolves prefill.max_bs
+                # and synthesizes prefill.bs, which then re-invokes this hook.
+                return
             bs = generate_prefill_cuda_graph_batch_sizes(max_bs)
         aligned = sorted({((b + 7) // 8) * 8 for b in bs})
         if aligned != sorted(bs):
