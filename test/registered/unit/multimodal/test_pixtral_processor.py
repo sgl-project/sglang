@@ -16,6 +16,7 @@ from transformers import PixtralProcessor as HFPixtralProcessor
 from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_schedule import _get_precomputed_embedding
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, pad_mm_tokens
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -23,7 +24,14 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.models.llava import LlavaForConditionalGeneration
+from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
+from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultiModalProcessorOutput,
+    MultimodalSpecialTokens,
+)
 from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
 )
@@ -276,6 +284,67 @@ class TestPixtralProcessor(CustomTestCase):
         self.assertEqual(appended.match(key_for(["green", "blue"])), 1)
         processor.hf_config.architectures = ["PixtralVisionModel"]
         self.assertFalse(processor.supports_causal_media_prefix)
+
+    def _precomputed_items(self, input_ids, embedding):
+        processor = self._make_processor()
+        processor._processor = MagicMock()
+        processor._tokenizer = MagicMock()
+        items, _, _ = processor.process_and_combine_mm_data(
+            base_output=BaseMultiModalProcessorOutput(
+                input_text="",
+                input_ids=input_ids,
+                images=[{"feature": embedding, "format": "precomputed_embedding"}],
+            ),
+            mm_tokens=MultimodalSpecialTokens(image_token_id=7),
+        )
+        return items
+
+    def test_precomputed_embedding_reaches_pixtral_scheduler(self) -> None:
+        embedding = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+
+        items = self._precomputed_items(input_ids=[7, 7, 0], embedding=embedding)
+        result = _get_precomputed_embedding(
+            items=items,
+            items_size=[0, 1],
+            prefix_length=[0],
+            extend_length=[2],
+            items_offset_list=[[(0, 1)]],
+        )
+
+        self.assertIsNotNone(result)
+        torch.testing.assert_close(result, embedding, rtol=0, atol=0)
+
+    def test_pixtral_models_return_precomputed_embedding_without_vision_tower(
+        self,
+    ) -> None:
+        # A batch that also holds a raw multi-image request sends this item to the encoder.
+        embedding = torch.arange(16, dtype=torch.float32).reshape(1, 4, 4)
+        items = self._precomputed_items(
+            input_ids=[7, 7, 0, 7, 7, 0], embedding=embedding
+        )
+        tower = MagicMock(device=torch.device("cpu"))
+        models = {
+            "pixtral": (
+                PixtralForConditionalGeneration,
+                SimpleNamespace(vision_encoder=tower),
+            ),
+            "llava": (
+                LlavaForConditionalGeneration,
+                SimpleNamespace(vision_tower=tower),
+            ),
+            "mistral3": (
+                Mistral3ForConditionalGeneration,
+                SimpleNamespace(vision_tower=tower),
+            ),
+        }
+
+        for name, (model_cls, model) in models.items():
+            with self.subTest(model=name):
+                result = model_cls.get_image_feature(model, items)
+                torch.testing.assert_close(
+                    result, embedding.reshape(4, 4), rtol=0, atol=0
+                )
+        tower.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models.llama import LlamaForCausalLM
 from sglang.srt.models.llava import LlavaForConditionalGeneration
+from sglang.srt.multimodal.modality import MultimodalInputFormat
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,14 @@ class Mistral3ForConditionalGeneration(LlavaForConditionalGeneration):
         Returns:
             torch.Tensor: features from image inputs, concatenated
         """
+        if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
+            # The scheduler moves only item.feature to the device before this call.
+            embeddings = [item.precomputed_embeddings for item in items]
+            flat = [
+                embedding.reshape(-1, embedding.shape[-1]) for embedding in embeddings
+            ]
+            return torch.cat(flat).to(self.vision_tower.device)
+
         # Requesting hidden states materialises one tensor per layer (~1.8 GiB per
         # 1540px image); the plain forward returns the same tensor as the last entry.
         last_layer_only = self.vision_feature_layer == -1

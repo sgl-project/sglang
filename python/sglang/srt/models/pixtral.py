@@ -54,6 +54,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
+from sglang.srt.multimodal.modality import MultimodalInputFormat
 
 PATCH_MERGE = "patch_merge"
 
@@ -244,6 +245,14 @@ class PixtralForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
+            # The scheduler moves only item.feature to the device before this call.
+            embeddings = [item.precomputed_embeddings for item in items]
+            flat = [
+                embedding.reshape(-1, embedding.shape[-1]) for embedding in embeddings
+            ]
+            return torch.cat(flat).to(self.vision_encoder.device)
+
         images = [item.feature for item in items]
         # Process images through vision encoder
         image_features = self.vision_encoder(images)

@@ -13,6 +13,7 @@ import torch
 
 from sglang.srt.models.llava import LlavaForConditionalGeneration
 from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
+from sglang.srt.multimodal.modality import MultimodalInputFormat
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=28, suite="base-a-test-cpu")
@@ -60,7 +61,11 @@ def _model(vision_feature_layer):
 
 def _items(n):
     return [
-        SimpleNamespace(feature=torch.zeros(1, 3, 4, 4), image_sizes=[(4, 4)])
+        SimpleNamespace(
+            format=MultimodalInputFormat.NORMAL,
+            feature=torch.zeros(1, 3, 4, 4),
+            image_sizes=[(4, 4)],
+        )
         for _ in range(n)
     ]
 
