@@ -33,7 +33,10 @@ from sglang.srt.configs.bailing_hybrid import (
     is_bailing_multi_gate_enabled,
 )
 from sglang.srt.configs.draft_model_config import configure_draft_model
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    resolve_embedding_model_spec,
+    uses_deberta_classifier,
+)
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
@@ -2851,6 +2854,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
+        or uses_deberta_classifier(model_architectures)
         or "XLMRobertaModel" in model_architectures
         or "XLMRobertaForSequenceClassification" in model_architectures
         or "Gemma2ForSequenceClassification" in model_architectures

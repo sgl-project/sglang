@@ -2924,6 +2924,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     hidden_size=self.model_config.hidden_size,
                 )
 
+            # Plain inputs can share a DeBERTa batch with query/document pairs.
+            if (
+                token_type_ids is None
+                and self.model_config.embedding_model_spec.family == "deberta_v2"
+                and self.model_config.hf_config.type_vocab_size > 0
+            ):
+                token_type_ids = [0] * len(input_ids_arr)
+
             tokenized_obj = TokenizedEmbeddingReqInput(
                 input_text=input_text,
                 input_ids=input_ids_arr,
