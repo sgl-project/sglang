@@ -9,6 +9,7 @@ import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_modu
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.dp_attention import note_rank_barrier_in_prefill_graph
 from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.managers.scheduler_components.dp_attn import (
     _local_prefill_cuda_graph_vote,
 )
@@ -18,7 +19,9 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_flags
+from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -415,6 +418,136 @@ class TestMaterializesDummyExtendNoHostSync(CustomTestCase):
         self.assertEqual(batch.extend_prefix_lens_cpu, [0])
         self.assertEqual(batch.global_num_token_non_padded.item(), 0)
         self.assertEqual(batch.global_num_token_non_padded_cpu, 0)
+
+
+class TestPrefillGraphEagerAttentionTail(CustomTestCase):
+    ROWS, WIDTH = 16, 2
+
+    @staticmethod
+    def _poison(rows, width):
+        v = torch.tensor([float("nan"), float("inf"), 1e30])
+        return v.repeat((rows * width + 2) // 3)[: rows * width].view(rows, width)
+
+    @staticmethod
+    def _expected(rows, width):
+        return torch.arange(1.0, rows + 1).unsqueeze(1).expand(rows, width)
+
+    def _batch(self, tokens, cp_metadata=None):
+        return SimpleNamespace(
+            global_num_token_non_padded_cpu=tokens,
+            mha_return_lse=False,
+            _attn_output=None,
+            out_cache_loc=torch.arange(self.ROWS),
+            positions=torch.arange(self.ROWS),
+            attn_cp_metadata=cp_metadata,
+        )
+
+    def _run(self, batch, *, raw, zero_tail=True, idx_w=None):
+        out = self._poison(self.ROWS, self.WIDTH)
+        idx = None if idx_w is None else self._poison(self.ROWS, idx_w)
+        seen = []
+
+        def forward(q, k, v, layer, fb, save_kv_cache, **kwargs):
+            seen.append(len(fb.out_cache_loc))
+            res = self._expected(q.shape[0], self.WIDTH).to(q.dtype)
+            if idx_w is None:
+                return res
+            return self._expected(q.shape[0], idx_w).to(q.dtype), res
+
+        q, kv = (
+            torch.zeros((self.ROWS, self.WIDTH)),
+            torch.zeros((self.ROWS, 1, self.WIDTH)),
+        )
+        scope = prefill_graph_scope(
+            full_graph=False, raw_num_tokens=raw, zero_padded_tail=zero_tail
+        )
+        patch = mock.patch(
+            "sglang.srt.layers.radix_attention.get_attn_backend",
+            return_value=SimpleNamespace(forward=forward),
+        )
+        with set_forward_batch(batch), scope, patch:
+            RadixAttention(1, self.WIDTH, 1.0, 1, 0)._eager_attention(
+                q, kv, kv, out, True, idx_output=idx
+            )
+        return out, idx, seen
+
+    def _check_tail(self, buf, keep):
+        torch.testing.assert_close(
+            buf[:keep], self._expected(keep, buf.shape[1]), rtol=0, atol=0
+        )
+        self.assertEqual(int(torch.count_nonzero(buf[keep:])), 0)
+
+    def test_tail_zeroing_bounds_and_dual_output(self):
+        for raw, keep in ((None, 5), (self.ROWS, 5), (4, 4)):
+            with self.subTest(raw=raw):
+                batch = self._batch(5)
+                out, idx, seen = self._run(batch, raw=raw, idx_w=3)
+                self.assertEqual((seen, len(batch.out_cache_loc)), ([5], self.ROWS))
+                self._check_tail(out, keep)
+                self._check_tail(idx, keep)
+
+    def test_cp_local_rows_bound_tail(self):
+        with get_parallel().override(attn_cp_rank=0, attn_cp_size=2):
+            cp = SimpleNamespace(per_rank_logical_token=[3, 3], graph_num_tokens=8)
+            out, _, seen = self._run(self._batch(6, cp), raw=self.ROWS)
+        self.assertEqual(seen, [6])
+        self._check_tail(out, 3)
+
+    def test_zero_padded_tail_toggle(self):
+        out, idx, _ = self._run(self._batch(5), raw=self.ROWS, zero_tail=False, idx_w=3)
+        torch.testing.assert_close(
+            out[:5], self._expected(5, self.WIDTH), rtol=0, atol=0
+        )
+        for buf, w in ((out, self.WIDTH), (idx, 3)):
+            torch.testing.assert_close(
+                buf[5:], self._poison(self.ROWS, w)[5:], rtol=0, atol=0, equal_nan=True
+            )
+
+    def test_dp_padded_load_batch_zeroes_unwritten_tail(self):
+        slots = {
+            k: SimpleNamespace(slice_for=lambda _b, n: torch.arange(n))
+            for k in ("input_ids", "positions", "out_cache_loc")
+        }
+        runner = TestPrefillCudaGraphPadding()._make_runner()
+        runner.enable_cp_bcg_capture = runner.capture_return_pooled_hidden_states = (
+            False
+        )
+        runner._is_breakable_backend = True
+        runner._prefill_static_buffers = runner.static_draft_hidden_states = None
+        runner._next_token_logits_buffer = lambda _r: None
+        runner._prefill_logits_buffer_rows = lambda _b: 1
+        runner._prepare_forward_metadata_for_replay = lambda *_a: None
+        runner.model_runner = SimpleNamespace(
+            attn_tp_sequence_sharded=lambda _: False,
+            prepare_dummy_forward_batch=lambda fb: fb,
+            runner_ids=None,
+        )
+        runner.buffer_registry = SimpleNamespace(
+            fill_from=lambda *_a, **_kw: None,
+            has_slot=slots.__contains__,
+            get_slot=slots.__getitem__,
+        )
+        ids = torch.arange(self.ROWS)
+        dp_batch = forward_batch_info.ForwardBatch(
+            ForwardMode.EXTEND,
+            1,
+            ids,
+            torch.zeros(1, dtype=torch.int64),
+            torch.tensor([9], dtype=torch.int32),
+            ids,
+            9,
+            positions=ids,
+            global_num_token_non_padded_cpu=9,
+            iteration_ids=SimpleNamespace(bind_replay=lambda *_a, **_kw: None),
+        )
+        static_batch, _ = runner.load_batch(dp_batch)
+        self.assertEqual(
+            (runner.raw_num_tokens, static_batch.global_num_token_non_padded_cpu),
+            (self.ROWS, 9),
+        )
+        out, _, seen = self._run(static_batch, raw=runner.raw_num_tokens)
+        self.assertEqual(seen, [9])
+        self._check_tail(out, 9)
 
 
 if __name__ == "__main__":

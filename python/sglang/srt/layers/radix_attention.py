@@ -334,6 +334,8 @@ class RadixAttention(nn.Module):
                 output[:n].view(result.shape).copy_(result)
             raw = get_prefill_raw_num_tokens()
             raw = attention_output_tokens(forward_batch, raw)
+            if n is not None:
+                raw = n if raw is None else min(raw, n)
             _zero_padded_tokens(output, raw)
             if idx_output is not None:
                 _zero_padded_tokens(idx_output, raw)
