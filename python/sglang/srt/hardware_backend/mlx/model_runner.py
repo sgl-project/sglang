@@ -515,6 +515,7 @@ class MlxModelRunner:
             str(model_dir),
             tokenizer_config={"trust_remote_code": self.trust_remote_code},
             return_config=True,
+            trust_remote_code=self.trust_remote_code,
         )
         self.model, _tokenizer, config = loaded
 

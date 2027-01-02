@@ -13,10 +13,10 @@
 # ==============================================================================
 """Pre-execution gate for checkpoint-shipped model code on the MLX backend.
 
-mlx-lm's loader executes ``config.json``'s ``model_file`` unconditionally:
-``mlx_lm.utils.load_model`` imports that Python file straight out of the
-checkpoint directory, and ``mlx_lm.load()`` exposes no ``trust_remote_code``
-parameter to refuse it. The gate therefore lives on the SGLang side:
+``mlx_lm.load()`` (mlx-lm >= 0.32.0) imports ``config.json``'s ``model_file``
+when called with ``trust_remote_code=True``, without checking that the path
+stays inside the checkpoint directory. SGLang forwards ``--trust-remote-code``
+to it, and gates the checkpoint first:
 
 1. Resolve the model path (local directory or HF repo id + revision) to a
    local directory exactly once, with mlx-lm's own resolver.
