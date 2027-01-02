@@ -5,7 +5,13 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import is_hip_runtime
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    is_hip_runtime,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.quantization.fp8_bytes import (
     e4m3_from_byte,
@@ -16,6 +22,61 @@ from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to
 from sglang.srt.utils import is_gfx95_supported
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+
+
+@cache_once
+def _jit_dsv4_dequant_k_cache_module(use_pdl: bool):
+    args = make_cpp_args(use_pdl)
+    return load_jit(
+        "dsv4_dequant_k_cache",
+        *args,
+        cuda_files=["deepseek_v4/dequant_k_cache.cuh"],
+        cuda_wrappers=[
+            (
+                "dequant_v41_fp4",
+                f"deepseek_v4::dequant_kv::DequantKCacheDsv4Kernel<{args}>::dequant_v41_fp4",
+            ),
+            (
+                "dequant_v4",
+                f"deepseek_v4::dequant_kv::DequantKCacheDsv4Kernel<{args}>::dequant_v4",
+            ),
+            (
+                "gather_dequant_requant_v4",
+                f"deepseek_v4::dequant_kv::DequantKCacheDsv4Kernel<{args}>::gather_dequant_requant_v4",
+            ),
+        ],
+    )
+
+
+def _use_blackwell_dequant_path(
+    cache_u8: torch.Tensor,
+    page_table: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    min_align_bytes: int = 16,
+) -> bool:
+    if (
+        fp8_loads_from_bytes()
+        or is_hip_runtime()
+        or not cache_u8.is_cuda
+        or not page_table.is_contiguous()
+        or out.stride(-1) != 1
+        or (cache_u8.shape[-1] % min_align_bytes) != 0
+        or (cache_u8.data_ptr() % min_align_bytes) != 0
+        or (out.data_ptr() % 16) != 0
+        or ((out.stride(0) * out.element_size()) % 16) != 0
+    ):
+        return False
+    major, _ = torch.cuda.get_device_capability(cache_u8.device)
+    if major < 10:
+        return False
+    cuda_ver = torch.version.cuda
+    if cuda_ver is not None:
+        parts = cuda_ver.split(".")
+        if len(parts) >= 2 and (int(parts[0]), int(parts[1])) < (12, 9):
+            return False
+    return True
+
 
 # v4 KV cache layout (see kvcache.dsv4_main_kv_store._set_k_and_s_triton_kernel):
 #   per-token: 448 fp8 nope + 64 bf16 rope (= 576 contiguous bytes) +
@@ -87,6 +148,20 @@ def dequantize_k_cache_paged_dsv4(
     else:
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
         assert out.dtype == torch.bfloat16
+
+    if num_tokens == 0:
+        return out
+
+    if _use_blackwell_dequant_path(
+        quant_k_cache_u8, page_table_1_flattened, out, min_align_bytes=32
+    ):
+        _jit_dsv4_dequant_k_cache_module(is_arch_support_pdl()).dequant_v4(
+            out.squeeze(1),
+            quant_k_cache_u8,
+            page_table_1_flattened,
+            page_size,
+        )
+        return out
 
     tokens_per_prog = 4
     _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](
@@ -165,12 +240,26 @@ def dequantize_k_cache_paged_v41(
     if num_tokens == 0:
         return out
 
+    data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
+    if layout.encoding is KVLayout.V41_FP4 and _use_blackwell_dequant_path(
+        quant_k_cache_u8, page_table_1_flattened, out, min_align_bytes=8
+    ):
+        _jit_dsv4_dequant_k_cache_module(is_arch_support_pdl()).dequant_v41_fp4(
+            out.squeeze(1),
+            quant_k_cache_u8,
+            page_table_1_flattened,
+            page_size,
+            data_stride,
+            scale_base,
+            scale_stride,
+        )
+        return out
+
     kernel = (
         _dequantize_k_cache_paged_v41_fp8_kernel
         if layout.encoding is KVLayout.V41
         else _dequantize_k_cache_paged_v41_fp4_kernel
     )
-    data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
     tokens_per_program = 8
     kernel[(triton.cdiv(num_tokens, tokens_per_program),)](
         out,
@@ -225,8 +314,28 @@ def gather_dequant_requant_fp8_paged_dsv4(
     buf_bf16 = quant_k_cache_u8.view(torch.bfloat16).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
+    use_bw = (
+        not fp8_loads_from_bytes()
+        and not is_hip_runtime()
+        and quant_k_cache_u8.is_cuda
+        and page_table_1_flattened.is_contiguous()
+        and fp8_dtype == torch.float8_e4m3fn
+        and (bytes_per_page % 32) == 0
+        and (quant_k_cache_u8.data_ptr() % 32) == 0
+    )
+    if use_bw:
+        major, _ = torch.cuda.get_device_capability(quant_k_cache_u8.device)
+        cuda_ver = torch.version.cuda
+        ver_ok = True
+        if cuda_ver is not None:
+            parts = cuda_ver.split(".")
+            if len(parts) >= 2 and (int(parts[0]), int(parts[1])) < (12, 9):
+                ver_ok = False
+        use_bw = major >= 10 and ver_ok
+
     if out is None:
-        out = torch.zeros(
+        alloc = torch.empty if use_bw else torch.zeros
+        out = alloc(
             (total_rows, 1, DIM_NOPE + DIM_ROPE),
             dtype=fp8_dtype,
             device=quant_k_cache.device,
@@ -234,9 +343,30 @@ def gather_dequant_requant_fp8_paged_dsv4(
     else:
         assert out.shape == (total_rows, 1, DIM_NOPE + DIM_ROPE)
         assert out.dtype == fp8_dtype
-        if extra_rows:
+        if not use_bw and extra_rows:
             out[num_tokens:].zero_()
 
+    if total_rows == 0:
+        return out
+
+    if (
+        use_bw
+        and out.stride(-1) == 1
+        and (out.data_ptr() % 16) == 0
+        and (out.stride(0) % 16) == 0
+    ):
+        _jit_dsv4_dequant_k_cache_module(
+            is_arch_support_pdl()
+        ).gather_dequant_requant_v4(
+            out.squeeze(1).view(torch.uint8),
+            quant_k_cache_u8,
+            page_table_1_flattened,
+            page_size,
+        )
+        return out
+
+    if extra_rows and out is not None and use_bw:
+        out[num_tokens:].zero_()
     if num_tokens == 0:
         return out
 
