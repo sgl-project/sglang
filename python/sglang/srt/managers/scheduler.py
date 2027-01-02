@@ -8965,6 +8965,9 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # Stop during Scheduler() must not close the init pipe; keep handlers saved
+    # by connectors/allocators callable, then ignore SIGINT after initialization.
+    signal.signal(signal.SIGINT, lambda sig, frame: None)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.

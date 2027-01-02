@@ -3022,11 +3022,15 @@ def _shutdown_schedulers_after_http_workers(
     *,
     router: MultiTokenizerRouter,
     subprocess_watchdog: Optional[SubprocessWatchdog],
+    weight_cache_daemon_procs: Optional[List] = None,
 ) -> None:
     if subprocess_watchdog is not None:
         subprocess_watchdog.stop()
     router.dispatch_to_scheduler(ShutdownReq())
     wait_for_schedulers_to_exit()
+    # Stop daemons before the SIGKILL sweep so their handlers unlink the
+    # .sock/.ready files; keep them alive until the schedulers have exited.
+    Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
     kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
 
 
@@ -3330,6 +3334,7 @@ def _setup_and_run_http_server(
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
     reserved_metrics_socket: Optional[socket.socket] = None,
+    weight_cache_daemon_procs: Optional[List] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3566,7 +3571,9 @@ def _setup_and_run_http_server(
             # _shutdown_schedulers_after_http_workers sweeps descendant processes.
             metrics_stack.close()
             _shutdown_schedulers_after_http_workers(
-                router=tokenizer_manager, subprocess_watchdog=subprocess_watchdog
+                router=tokenizer_manager,
+                subprocess_watchdog=subprocess_watchdog,
+                weight_cache_daemon_procs=weight_cache_daemon_procs,
             )
     finally:
         try:
@@ -3683,6 +3690,7 @@ def launch_server(
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
                 reserved_metrics_socket=reserved_metrics_socket,
+                weight_cache_daemon_procs=_weight_cache_daemon_procs,
             )
     finally:
         if reserved_socket is not None:

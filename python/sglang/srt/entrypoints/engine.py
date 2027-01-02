@@ -475,12 +475,22 @@ class Engine(EngineScoreMixin, EngineBase):
 
     @classmethod
     def _stop_subprocesses(cls, scheduler_init_result, watchdog, daemon_procs):
-        if watchdog is not None:
-            watchdog.stop()
-        if scheduler_init_result is not None:
-            for pid in scheduler_init_result.all_child_pids:
-                kill_process_tree(pid)
-        cls._terminate_weight_cache_daemons(daemon_procs)
+        # A rank failing a collective while another is killed sends SIGQUIT to
+        # this process; during rollback that notice is expected.
+        restore_sigquit = threading.current_thread() is threading.main_thread()
+        previous_sigquit = signal.getsignal(signal.SIGQUIT) if restore_sigquit else None
+        if restore_sigquit:
+            signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+        try:
+            if watchdog is not None:
+                watchdog.stop()
+            if scheduler_init_result is not None:
+                for pid in scheduler_init_result.all_child_pids:
+                    kill_process_tree(pid)
+            cls._terminate_weight_cache_daemons(daemon_procs)
+        finally:
+            if restore_sigquit:
+                signal.signal(signal.SIGQUIT, previous_sigquit)
 
     def generate(
         self,
