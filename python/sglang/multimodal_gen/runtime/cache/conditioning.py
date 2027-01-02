@@ -16,7 +16,6 @@ from typing import Callable
 import numpy as np
 import torch
 import torch.distributed as dist
-from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from PIL import Image
 
 from sglang.multimodal_gen.runtime.distributed import (
@@ -45,7 +44,7 @@ _cross_request_cache: ContextVar[bool] = ContextVar(
 )
 _prefer_cache: ContextVar[bool] = ContextVar("prefer_conditioning_cache", default=False)
 _stage_encoder: ContextVar[object | None] = ContextVar("stage_encoder", default=None)
-_container_types: set[type] = {DiagonalGaussianDistribution}
+_container_types: set[type] = set()
 _live_caches = weakref.WeakSet()
 _weights_epoch = 0
 
@@ -71,6 +70,14 @@ def register_conditioning_container(cls):
     """Opt in a tensor-only posterior container whose fields can be copied."""
     _container_types.add(cls)
     return cls
+
+
+def _is_conditioning_container(cls):
+    # Matched by name because its module imports every model of diffusers.
+    return cls in _container_types or (
+        cls.__name__ == "DiagonalGaussianDistribution"
+        and cls.__module__ == "diffusers.models.autoencoders.vae"
+    )
 
 
 class Uncacheable(TypeError):
@@ -424,7 +431,7 @@ def _map_output(value, tensor_fn, *, restore=False):
                 for field in fields(value)
             }
         )
-    if type(value) in _container_types:
+    if _is_conditioning_container(type(value)):
         result = copy.copy(value)
         for name, item in vars(value).items():
             setattr(result, name, _map_output(item, tensor_fn, restore=restore))

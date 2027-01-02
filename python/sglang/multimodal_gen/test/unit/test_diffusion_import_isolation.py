@@ -69,6 +69,7 @@ import sglang.multimodal_gen.runtime.managers.gpu_worker
 import sglang.multimodal_gen.runtime.managers.scheduler
 import sglang.multimodal_gen.runtime.models.encoders.qwen3
 loaded = {
+    "cache_dit",
     "sglang.srt.layers.layer_boundary",
     "sglang.srt.layers.quantization.auto_round",
     "torch._inductor.compile_fx",
