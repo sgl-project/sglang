@@ -87,12 +87,12 @@ def select_dp_return(
     remains. ``reduce_scatterv`` is whether the parallel configuration allows
     the reduce-scatterv; a batch gathered with the variable-length all-gather
     takes it too, as that gather's inverse, when ``may_reduce_scatterv``.
-    Whether the reduce-scatter is usable follows the DP group, which an
-    elastic scale-up changes, so it is read for each batch."""
-    if reduce_scatterv or (
-        may_reduce_scatterv and dp_gather_is_variable(forward_batch)
-    ):
-        return dp_reduce_scatterv
+    Equal MAX_LEN rows take the fixed-size reduce-scatter in preference to a
+    configured reduce-scatterv. Whether the reduce-scatter is usable follows
+    the DP group, which an elastic scale-up changes, so it is read for each
+    batch."""
+    # A variable all_gatherv is never MAX_LEN-padded; the equal-row
+    # reduce-scatter preference does not shadow its scatterv inverse.
     padding = forward_batch.dp_padding_mode
     if (
         may_reduce_scatter
@@ -101,6 +101,10 @@ def select_dp_return(
         and can_use_dp_reduce_scatter()
     ):
         return dp_reduce_scatter
+    if reduce_scatterv or (
+        may_reduce_scatterv and dp_gather_is_variable(forward_batch)
+    ):
+        return dp_reduce_scatterv
     return None
 
 
