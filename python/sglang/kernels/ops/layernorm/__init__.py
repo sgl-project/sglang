@@ -68,6 +68,14 @@ register_op(
     target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
 )
 
+# gfx950 only; its supported() is the runtime gate.
+register_op(
+    "layernorm.mhc_post_pre_norm",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="mhc_post_pre_norm_gfx950",
+)
+
 register_op(
     "layernorm.mhc_mix_sinkhorn_sm103",
     KernelBackend.JIT,
