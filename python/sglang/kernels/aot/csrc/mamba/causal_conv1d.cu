@@ -181,11 +181,13 @@ void causal_conv1d_fwd(const at::Tensor &x, const at::Tensor &weight,
         TORCH_CHECK(conv_states_.scalar_type() == input_type);
         TORCH_CHECK(conv_states_.is_cuda());
         params.conv_states_ptr = conv_states_.data_ptr();
+        params.conv_state_batch_size = conv_states_.size(0);
         params.conv_states_batch_stride = conv_states_.stride(0);
         params.conv_states_c_stride = conv_states_.stride(-2);
         params.conv_states_l_stride = conv_states_.stride(-1);
     } else {
         params.conv_states_ptr = nullptr;
+        params.conv_state_batch_size = 0;
     }
 
     // Otherwise the kernel will be launched from cuda:0 device
@@ -248,6 +250,7 @@ void causal_conv1d_update(const at::Tensor &x,
                         silu_activation,
                         pad_slot_id);
     params.conv_state_ptr = conv_state.data_ptr();
+    params.conv_state_batch_size = conv_state.size(0);
     params.conv_state_len = conv_state_len;
     // All stride are in elements, not bytes.
     params.conv_state_batch_stride = conv_state.stride(0);
@@ -353,8 +356,11 @@ void causal_conv1d_fwd_kernel(ConvParamsBase params) {
     int* cache_indices = params.cache_indices_ptr == nullptr ? nullptr
         : reinterpret_cast<int *>(params.cache_indices_ptr);
     int cache_index = cache_indices == nullptr ? batch_id : cache_indices[batch_id];
-    // cache_index == params.pad_slot_id is defined as padding, so we exit early
-    if (cache_index == params.pad_slot_id){
+    // Out-of-range ids are skipped like padding; indexing the pool with them
+    // would write past its end.
+    if (cache_index == params.pad_slot_id
+        || (params.conv_states_ptr != nullptr
+            && (cache_index < 0 || cache_index >= params.conv_state_batch_size))) {
         return;
     }
     input_t *conv_states = params.conv_states_ptr == nullptr ? nullptr
@@ -574,8 +580,11 @@ void causal_conv1d_update_kernel(ConvParamsBase params) {
     const int conv_state_batch_coord = params.conv_state_indices_ptr == nullptr
         ? batch_id
         : params.conv_state_indices_ptr[batch_id];
-    // conv_state_batch_coord == params.pad_slot_id is defined as padding so we exit early
-    if (conv_state_batch_coord == params.pad_slot_id){
+    // conv_state_batch_coord == params.pad_slot_id is defined as padding so we exit early.
+    // Out-of-range ids are skipped too; otherwise the state row would be out of bounds.
+    if (conv_state_batch_coord == params.pad_slot_id
+        || conv_state_batch_coord < 0
+        || conv_state_batch_coord >= params.conv_state_batch_size) {
         return;
     }
     input_t *conv_state = reinterpret_cast<input_t *>(params.conv_state_ptr)

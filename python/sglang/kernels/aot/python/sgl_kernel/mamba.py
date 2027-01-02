@@ -3,6 +3,27 @@ from typing import Optional
 import torch
 
 
+def _validate_conv_state_indices(
+    indices: Optional[torch.Tensor],
+    conv_states: Optional[torch.Tensor],
+    pad_slot_id: int,
+    name: str,
+) -> None:
+    # pad_slot_id is the only accepted out-of-range value; reading the ids on
+    # the host synchronizes once per public call, outside the device loop.
+    if indices is None or conv_states is None:
+        return
+    num_states = conv_states.shape[0]
+    values = indices.detach().to(device="cpu", dtype=torch.int64)
+    invalid = (values != pad_slot_id) & ((values < 0) | (values >= num_states))
+    if bool(invalid.any()):
+        first = int(values[invalid][0].item())
+        raise RuntimeError(
+            f"{name} out of range: {first} not in [0, {num_states}) "
+            f"and not pad_slot_id={pad_slot_id}"
+        )
+
+
 # mamba
 def causal_conv1d_fwd(
     x: torch.Tensor,
@@ -15,6 +36,9 @@ def causal_conv1d_fwd(
     silu_activation: bool,
     pad_slot_id: int,
 ):
+    _validate_conv_state_indices(
+        cache_indices, conv_states, pad_slot_id, "cache_indices"
+    )
     torch.ops.sgl_kernel.causal_conv1d_fwd(
         x,
         weight,
@@ -38,6 +62,9 @@ def causal_conv1d_update(
     conv_state_indices: Optional[torch.Tensor],
     pad_slot_id: int,
 ):
+    _validate_conv_state_indices(
+        conv_state_indices, conv_state, pad_slot_id, "conv_state_indices"
+    )
     torch.ops.sgl_kernel.causal_conv1d_update(
         x,
         conv_state,
