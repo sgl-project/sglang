@@ -33,10 +33,27 @@ from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import 
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.realtime.session import (
+    ActionUpdate,
+    BaseRealtimeState,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+class Motubrain2State(BaseRealtimeState):
+    """CPU snapshots of the action prefix and generator state."""
+
+    def __init__(self):
+        self.values: dict[str, np.ndarray] = {}
+
+    def fork(self) -> Motubrain2State:
+        # predict replaces entries and treats the previous arrays as read-only.
+        candidate = Motubrain2State()
+        candidate.values = self.values.copy()
+        return candidate
 
 
 class Motubrain2ActionStage(PipelineStage):
@@ -70,6 +87,18 @@ class Motubrain2ActionStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         request = batch.extra["motubrain2"]
         options = request["options"]
+        worker_state = None
+        connection_state = request.get("connection_state")
+        if batch.extra.get("action_session"):
+            if connection_state is not None or batch.session is None:
+                raise RuntimeError("Invalid Motubrain2 session binding")
+            # Invalid observations return an error payload, not OutputBatch.error.
+            batch.session.action_update = ActionUpdate.KEEP
+            worker_state = batch.session.get_or_create_state(Motubrain2State)
+            connection_state = worker_state.values
+        elif connection_state is not None:
+            # The frontend retains the previous socket state until the reply.
+            connection_state = connection_state.copy()
         config = server_args.pipeline_config
         timings = {}
         payload = {
@@ -189,11 +218,6 @@ class Motubrain2ActionStage(PipelineStage):
                 "prefix_len": int(example["video"].shape[0]),
             }
             start = perf_counter()
-            # Each WebSocket owns its state in the frontend. Update a request-local
-            # copy so a failed prediction cannot advance the previous episode.
-            connection_state = request.get("connection_state")
-            if connection_state is not None:
-                connection_state = connection_state.copy()
             decoded, native_outputs = self.model.predict(
                 observation,
                 example,
@@ -203,7 +227,11 @@ class Motubrain2ActionStage(PipelineStage):
             )
             actions = decoded.cpu().numpy()
             timings["action_denoise_ms"] = (perf_counter() - start) * 1000
-            if connection_state is not None:
+            if worker_state is not None:
+                batch.session.action_update = (
+                    ActionUpdate.COMMIT if connection_state else ActionUpdate.DELETE
+                )
+            elif connection_state is not None:
                 payload["_motubrain2_connection_state"] = connection_state
             if native_outputs is not None:
                 payload["decoded_valid"] = native_outputs["decoded_valid"]

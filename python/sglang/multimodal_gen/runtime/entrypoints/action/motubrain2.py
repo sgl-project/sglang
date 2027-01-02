@@ -39,6 +39,12 @@ logger = init_logger(__name__)
 
 router = APIRouter(tags=["actions"])
 router.add_api_route(
+    "/v1/actions/sessions/{session_id:path}",
+    action_api.release_action_session,
+    methods=["DELETE"],
+    status_code=204,
+)
+router.add_api_route(
     "/v1/actions/metadata", action_api.action_metadata_endpoint, methods=["GET"]
 )
 

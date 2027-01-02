@@ -109,7 +109,9 @@ class Motubrain2SamplingParams(ActionSamplingParams):
     seed: int | list[int] | None = field(
         default=None, metadata={"batch_sig_exclude": True}
     )
+    supports_action_sessions = True
     _implicit_seed = False
+    _connection_bound = False
     action_horizon: int | None = None
     action_dim: int | None = None
 
@@ -177,11 +179,22 @@ class Motubrain2SamplingParams(ActionSamplingParams):
         }
         return extra
 
+    def _action_session_id(self, extra: dict[str, Any]) -> str | None:
+        observation = self.observation or {}
+        if isinstance(
+            observation.get("_motubrain2_connection_state"), _ConnectionState
+        ):
+            return None
+        return extra["motubrain2"]["observation"].get("session_id")
+
     def apply_request_extra(self, req: Any) -> None:
+        if self._connection_bound:
+            raise ValueError("Motubrain2 connection state was already bound")
+        super().apply_request_extra(req)
         # Move the trusted state into the worker envelope before serializing the request.
         state = (self.observation or {}).pop("_motubrain2_connection_state", None)
-        super().apply_request_extra(req)
         if isinstance(state, _ConnectionState):
+            self._connection_bound = True
             req.extra["motubrain2"]["connection_state"] = state.values
 
     def _adjust(self, server_args) -> None:

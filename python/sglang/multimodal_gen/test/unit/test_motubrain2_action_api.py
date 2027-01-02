@@ -284,13 +284,25 @@ class NativeOutputValidityTest(unittest.TestCase):
                 self.assertNotIn("connection_state", worker["observation"])
                 self.assertNotIn("_motubrain2_connection_state", worker["observation"])
 
+        # The same ID must not bind a fresh socket to the HTTP worker cache.
+        params = build({**flat, "session_id": "server-session"})
+        req = SimpleNamespace(extra={}, realtime_session_id=None)
+        params.apply_request_extra(req)
+        self.assertEqual(req.realtime_session_id, "action/server-session")
+        self.assertTrue(req.extra["action_session"])
+        self.assertNotIn("connection_state", req.extra["motubrain2"])
+
         state = {}
         params = build(nested, session_id="server-session", connection_state=state)
-        req = SimpleNamespace(extra={})
+        req = SimpleNamespace(extra={}, realtime_session_id=None)
         params.apply_request_extra(req)
+        self.assertIsNone(req.realtime_session_id)
+        self.assertNotIn("action_session", req.extra)
         worker = req.extra["motubrain2"]
         self.assertIs(worker["connection_state"], state)
         self.assertEqual(worker["observation"]["session_id"], "server-session")
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            params.apply_request_extra(SimpleNamespace(extra={}))
         self.assertNotIn("_motubrain2_connection_state", params.observation)
         self.assertNotIn("_motubrain2_connection_state", worker["observation"])
 

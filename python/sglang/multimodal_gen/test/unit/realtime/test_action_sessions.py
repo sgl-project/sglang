@@ -8,6 +8,7 @@ import torch
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.praxis import PraxisSamplingParams
 from sglang.multimodal_gen.runtime.realtime.session import (
+    ActionUpdate,
     BaseRealtimeState,
     RealtimeSessionCache,
 )
@@ -84,3 +85,29 @@ def test_only_opted_in_policies_bind_sessions():
     PraxisSamplingParams(observation={"session_id": "a"}).apply_request_extra(item)
     assert item.realtime_session_id == "action/a"
     assert item.extra["action_session"]
+
+
+def test_keep_preserves_lru_and_rejected_batch_preserves_deleted_session():
+    cache = RealtimeSessionCache(max_sessions=2)
+    a, b, c, d = map(req, "abcd")
+    for item in (a, b, c, d):
+        cache.attach(item)
+    cache.commit_actions([a, b])
+    cache.attach(a)
+    a.session.action_update = ActionUpdate.KEEP
+    cache.commit_actions([a])
+    cache.commit_actions([c])
+    assert not cache.release("action/a")
+    cache.attach(b)
+    b.session.action_update = ActionUpdate.DELETE
+    with pytest.raises(ValueError, match="Duplicate"):
+        cache.commit_actions([b, b])
+    a.session.action_update = ActionUpdate.COMMIT
+    with pytest.raises(ValueError, match="budget"):
+        cache.commit_actions([b, a, c, d])
+    assert cache.release("action/b")
+    cache.attach(c)
+    c.session.action_update = ActionUpdate.DELETE
+    cache.commit_actions([c, d])
+    assert not cache.release("action/c")
+    assert cache.release("action/d")

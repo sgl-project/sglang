@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import copy
+from enum import Enum
 from typing import Any
 
 import torch
@@ -50,10 +51,18 @@ class BaseRealtimeState:
         pass
 
 
+class ActionUpdate(Enum):
+    KEEP = "keep"
+    COMMIT = "commit"
+    DELETE = "delete"
+
+
 class RealtimeSession:
     """reusable state container across realtime request chunks"""
 
     def __init__(self) -> None:
+        # Explicit commit_actions callers publish by default, as before.
+        self.action_update = ActionUpdate.COMMIT
         self._states: dict[type[BaseRealtimeState], BaseRealtimeState] = {}
 
     @staticmethod
@@ -116,11 +125,14 @@ class RealtimeSessionCache:
                 e,
             )
 
-    def release(self, session_id: str) -> bool:
+    def _remove_session(self, session_id: str) -> bool:
         self._sizes.pop(session_id, None)
         session = self._sessions.pop(session_id, None)
-        released = session is not None
         self._dispose_session(session_id, session)
+        return session is not None
+
+    def release(self, session_id: str) -> bool:
+        released = self._remove_session(session_id)
         logger.info(
             "Realtime session release: session_id=%s released=%s",
             session_id,
@@ -161,12 +173,23 @@ class RealtimeSessionCache:
     def commit_actions(self, requests):
         """Admit the entire batch before replacing any session or evicting a peer."""
         entries = {}
+        seen = set()
+        deletions = []
         for req in requests:
             session_id = req.realtime_session_id
             if not session_id or not req.extra.get("action_session"):
                 continue
-            if session_id in entries:
+            if session_id in seen:
                 raise ValueError("Duplicate action session in batch")
+            seen.add(session_id)
+            update = req.session.action_update
+            if update is ActionUpdate.KEEP:
+                continue
+            if update is ActionUpdate.DELETE:
+                deletions.append(session_id)
+                continue
+            if update is not ActionUpdate.COMMIT:
+                raise ValueError("Invalid action session update")
             size = req.session.resident_bytes() if self.max_bytes is not None else 0
             entries[session_id] = (req.session, size)
         if len(entries) > self.max_sessions or (
@@ -175,6 +198,8 @@ class RealtimeSessionCache:
         ):
             raise ValueError("Action batch exceeds the retained session budget")
 
+        for session_id in deletions:
+            self._remove_session(session_id)
         for session_id, (session, size) in entries.items():
             self._sessions[session_id] = session
             self._sizes[session_id] = size
