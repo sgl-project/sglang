@@ -46,7 +46,8 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     restoring_prefill_attention_breaks,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -183,6 +184,60 @@ def _three_token_extend(runner, **fields):
 
 
 class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
+    def test_text_only_policy_follows_model_and_speculative_decoding(self):
+        """A Qwen breakable runner refuses multimodal batches only when
+        speculative decoding is on. NGRAM has no draft model and keeps
+        refusing. Mistral refuses them either way."""
+        qwen = ("qwen4_exp", "Qwen4ExpForConditionalGeneration")
+        mistral = ("mistral_large_5", "MistralLarge5ForConditionalGeneration")
+        for (model_type, architecture), spec_algorithm, text_only in (
+            (qwen, SpeculativeAlgorithm.NONE, False),
+            (qwen, SpeculativeAlgorithm.EAGLE, True),
+            (qwen, SpeculativeAlgorithm.NGRAM, True),
+            (mistral, SpeculativeAlgorithm.NONE, True),
+        ):
+            with self.subTest(model_type=model_type, spec_algorithm=spec_algorithm):
+                model_runner = SimpleNamespace(
+                    attn_backend=SimpleNamespace(dllm_attention=None),
+                    model=SimpleNamespace(),
+                    model_config=SimpleNamespace(
+                        is_multimodal=True,
+                        hf_config=SimpleNamespace(
+                            model_type=model_type, architectures=[architecture]
+                        ),
+                    ),
+                    lora_manager=None,
+                    is_generation=True,
+                    is_draft_worker=False,
+                    spec_algorithm=spec_algorithm,
+                )
+                runners = []
+                with (
+                    get_context().override_server_args(
+                        cuda_graph_config=SimpleNamespace(
+                            prefill=SimpleNamespace(backend=Backend.BREAKABLE, bs=[4])
+                        ),
+                    ),
+                    get_parallel().override(attn_dp_enabled=False),
+                    # The base constructor hands over the runner being built.
+                    patch.object(
+                        runner_module.BaseCudaGraphRunner,
+                        "__init__",
+                        autospec=True,
+                        side_effect=lambda runner, _: runners.append(runner),
+                    ),
+                    patch.object(
+                        runner_module,
+                        "get_prefill_num_tokens_to_capture",
+                        side_effect=RuntimeError("policy flags are set"),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "policy flags are set"),
+                ):
+                    PrefillCudaGraphRunner(model_runner)
+
+                (runner,) = runners
+                self.assertEqual(runner._text_only_bcg, text_only)
+
     def test_dummy_batch_sharding_tracks_forward_token_width(self):
         """Warmup must use the runner's SP policy, including embedding widths."""
 

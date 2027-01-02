@@ -534,7 +534,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._is_breakable_backend
             and model_runner.model_config.hf_config.model_type == "mistral_large_5"
         )
-        self._text_only_bcg = qwen_bcg or mistral5_bcg
+        # Qwen replays them only without speculative decoding: its draft runner
+        # is text-only and, under DP attention, follows the target's vote.
+        self._text_only_bcg = mistral5_bcg or (
+            qwen_bcg and model_runner.spec_algorithm.is_speculative()
+        )
         self._qwen_bcg_hc_sidechannel = qwen_bcg and not model_runner.is_draft_worker
         self._qwen_bcg_mtp_draft = qwen_bcg and model_runner.is_draft_worker
         self.prefer_eager_mixed_prefill = (
