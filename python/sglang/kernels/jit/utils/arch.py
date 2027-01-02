@@ -187,12 +187,16 @@ def get_default_target_flags(
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
         if with_device:
             # Must match the --offload-arch that toolchain.target_flags emits.
-            if "gfx942" in rocm_gcn_arch_name():
+            gcn_arch = rocm_gcn_arch_name().split(":")[0]
+            if gcn_arch == "gfx942":
                 flags.append("-DHIP_FP8_TYPE_FNUZ=1")
             else:
                 flags.append("-DHIP_FP8_TYPE_E4M3=1")
+            if gcn_arch == "gfx950":
+                # Use the same native FP8 types in both hipcc passes.
+                flags.append("-DSGL_HIP_FP8_TYPES=1")
             # The headers default to wave64; gfx1250 is wave32.
-            if "gfx1250" in rocm_gcn_arch_name():
+            if gcn_arch == "gfx1250":
                 flags.append("-DSGL_ROCM_WARP_SIZE=32")
         return flags
     if is_musa_runtime():

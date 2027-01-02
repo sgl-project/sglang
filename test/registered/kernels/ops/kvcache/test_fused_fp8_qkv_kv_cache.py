@@ -2,10 +2,12 @@ import pytest
 import torch
 
 from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import fused_fp8_qkv_kv_cache
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+# This test needs native e4m3 on gfx950.
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 FP8 = torch.float8_e4m3fn
 

@@ -9,7 +9,9 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#ifndef USE_ROCM
 #include <cuda_fp8.h>
+#endif
 #include <type_traits>
 
 namespace sglang {

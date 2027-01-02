@@ -4,14 +4,13 @@
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <bit>
 #include <cstdint>
 #ifndef USE_ROCM
 #include <cuda_fp8.h>
 #elif defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__)
-// Only on the arches that take the hardware branch below. hip_fp8.h is what defines
-// HIP_FP8_TYPE_FNUZ, and nothing else in this include tree pulls it in, so gating on
-// those macros instead would also flip the software cast's arch constants on gfx942 --
-// it picks fn today because the macro is not visible there.
+// Only enable the hardware conversion on these OCP targets. The HIP header can
+// define HIP_FP8_TYPE_FNUZ, which the software conversion also reads.
 #include <hip/hip_fp8.h>
 #define SGL_ROCM_FP8_HW_CVT 1
 #endif
@@ -66,7 +65,7 @@ SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
   const fp32x2_t v{
       kPreserveNaN && isnan(x) ? x : fmaxf(fminf(x, kFP8E4M3Max), -kFP8E4M3Max),
       kPreserveNaN && isnan(y) ? y : fmaxf(fminf(y, kFP8E4M3Max), -kFP8E4M3Max)};
-  return __hip_cvt_float2_to_fp8x2(v, __HIP_NOSAT, __HIP_E4M3);
+  return std::bit_cast<fp8x2_e4m3_t>(__hip_cvt_float2_to_fp8x2(v, __HIP_NOSAT, __HIP_E4M3));
 }
 #else
 // Software float -> FP8 E4M3 conversion for the archs the branch above skips: gfx942,
@@ -146,12 +145,12 @@ SGL_DEVICE uint8_t cvt_float_to_fp8_e4m3(float val) {
   return sign | (static_cast<uint8_t>(exp8) << 3) | mant3;
 }
 
-// Pack two fp32 values into a single fp8x2_e4m3 (uint16_t on HIP).
+// Pack two fp32 values into a single fp8x2_e4m3.
 template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
   uint8_t x8 = cvt_float_to_fp8_e4m3<kPreserveNaN>(x);
   uint8_t y8 = cvt_float_to_fp8_e4m3<kPreserveNaN>(y);
-  return static_cast<uint16_t>(x8) | (static_cast<uint16_t>(y8) << 8);
+  return std::bit_cast<fp8x2_e4m3_t>(static_cast<uint16_t>(x8 | (y8 << 8)));
 }
 #endif  // SGL_ROCM_FP8_HW_CVT
 #endif
