@@ -1020,6 +1020,16 @@ class TokenizerManagerScoreMixin:
                     f"(1 for multi-item scoring, else len(items))."
                 )
 
+        if self.tokenizer is None and (
+            isinstance(query, str)
+            or isinstance(items, str)
+            or any(isinstance(item, str) for item in items)
+        ):
+            raise ValueError(
+                "Scoring text requires a tokenizer. With --skip-tokenizer-init, "
+                "provide query and items as token IDs."
+            )
+
         # Check if multi-item scoring is enabled
         use_multi_item_scoring = get_exec().features.enable_mis
 
