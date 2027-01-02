@@ -294,7 +294,9 @@ def _expected_output(solver, expected_global_counts: torch.Tensor) -> torch.Tens
     counts. Uses the solver's own `_solve` so we match implementation
     quirks (regularization, on-device clamp normalization, etc.).
     """
-    return solver._solve(expected_global_counts.float().cuda())
+    # _solve -> prep_lp_inputs consumes the same int32 counts the EP
+    # all-reduce produces (solve() step 2 all-reduces int32 directly).
+    return solver._solve(expected_global_counts.to(torch.int32).cuda())
 
 
 def _check_solver_with_empty_rank(rank: int, world_size: int, device: torch.device):

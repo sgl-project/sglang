@@ -1,5 +1,7 @@
 """Pure-torch references for the LPLB CUDA kernels (testing only)."""
 
+from typing import Optional
+
 import torch
 
 
@@ -104,6 +106,11 @@ def dispatch_probability_torch_reference(
         f"random_vals must be shape ({n},), got {tuple(random_vals.shape)}"
     )
 
+    # Router padding sentinel passes through unchanged (see the CUDA
+    # kernel's logical_id < 0 guard); it must not index log2phy_map.
+    is_padding = flat_ids < 0
+    flat_ids = torch.where(is_padding, torch.zeros_like(flat_ids), flat_ids)
+
     # Gather per-row probabilities and physical maps.
     probs = log2phy_prob[flat_ids]  # (N, max_copies), float32
     maps = log2phy_map[flat_ids]  # (N, max_copies), same int dtype as input
@@ -122,4 +129,37 @@ def dispatch_probability_torch_reference(
     chosen = (cum <= u).sum(dim=-1).clamp(max=max_copies - 1)  # (N,)
 
     out = maps.gather(1, chosen.unsqueeze(-1)).squeeze(-1)
+    out = torch.where(is_padding, torch.full_like(out, -1), out)
     return out.view(original_shape).to(topk_ids.dtype)
+
+
+def count_local_logical_experts_reference(
+    topk_ids: torch.Tensor,
+    num_logical: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Per-logical-expert token counts from router output, padded rows dropped.
+
+    Pure-torch oracle for the fused ``lplb_lp_count`` kernel: rows past
+    ``num_token_non_padded`` (they may hold stale in-range ids) and negative
+    ids (the -1 padding sentinel) are rerouted to a dummy tail slot of a
+    ``(num_logical + 1)`` buffer whose tail is sliced off. Static shapes,
+    device-only ops, no host sync.
+    """
+    ids = topk_ids.to(torch.int64)
+    if num_token_non_padded is not None:
+        rows = torch.arange(
+            ids.shape[0], dtype=num_token_non_padded.dtype, device=ids.device
+        )
+        ids = ids.masked_fill((rows >= num_token_non_padded).unsqueeze(1), -1)
+    ids = torch.where(ids >= 0, ids, num_logical)
+    local_counts = torch.zeros(
+        num_logical + 1, dtype=torch.int32, device=topk_ids.device
+    )
+    flat_ids = ids.reshape(-1)
+    local_counts.scatter_add_(
+        0,
+        flat_ids,
+        torch.ones_like(flat_ids, dtype=torch.int32),
+    )
+    return local_counts[:num_logical]
