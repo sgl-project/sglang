@@ -3271,8 +3271,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     (
                         i,
                         decode_req,
-                        requires_host_drain
-                        or (deferrable and decode_req.kv_receiver.abort_notified),
+                        self._should_defer_release(
+                            decode_req,
+                            requires_host_drain=requires_host_drain,
+                            deferrable=deferrable,
+                        ),
                     )
                 )
                 indices_to_remove.add(i)
@@ -3392,6 +3395,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 )
         self.num_host_staged_landed = num_host_staged_landed
         return transferred_reqs, outcomes
+
+    def _should_defer_release(
+        self,
+        decode_req: DecodeRequest,
+        *,
+        requires_host_drain: bool,
+        deferrable: bool,
+    ) -> bool:
+        return requires_host_drain or (
+            deferrable and decode_req.kv_receiver.abort_notified
+        )
 
     def _defer_release(self, decode_req: DecodeRequest) -> None:
         # The timeout runs from the first sight of the failure, so a page move

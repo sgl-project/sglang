@@ -5,9 +5,7 @@ export const config = (() => {
       : "Qwen/Qwen-Image";
   const plan = (s) => {
     const flags = ["--model-path " + modelOf(s)];
-    if (s.hw === "a2") flags.push("--num-gpus 1");
-    else if (s.hw === "a3") flags.push("--tp-size 1", "--sp-degree 2", "--num-gpus 2");
-    else if (s.hw !== "xeon") flags.push("--ulysses-degree=1", "--ring-degree=1");
+    if (s.hw === "a3") flags.push("--sp-degree 2", "--num-gpus 2");
     return {
       flags,
       gpus: s.hw === "a3" ? 2 : 1,

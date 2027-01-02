@@ -1032,6 +1032,7 @@ class _GraftReq:
         self.last_node = None
         self.priority = 0
         self.kv_rotation_base = None
+        self.swa_checkpoint_hint = None
         self.lock = None
         self.finished_reason = None
         self.finished_len = None
