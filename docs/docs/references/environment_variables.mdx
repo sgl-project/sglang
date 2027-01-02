@@ -403,9 +403,10 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_MOONCAKE_SEND_AUX_TCP` | Send Mooncake AUX data over TCP. | `false` |
 | `SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING` | Spread one decode's rooms over all Mooncake transfer queues (#42163). Off by default: a dead decode then stalls only one transfer worker for one `MC_TRANSFER_TIMEOUT`. On: higher transfer throughput, but a single dead decode stalls every transfer worker on the prefill rank for about one timeout. | `false` |
 | `SGLANG_ENABLE_FAILED_SESSION_PROBE` | Periodically probe blacklisted Mooncake sessions and un-blacklist the ones that answer. Probes run on their own thread, off the KV transfer path. | `true` |
+| `SGLANG_ENABLE_FAILED_SESSION_REPAIR` | On prefill, enable the probe loop and require classic Mooncake with `refresh_session` (0.3.15 or a build with that API). Refresh and probe success let one room try the failed peer. Recovery requires a real KV write on the final chunk and successful room completion. Control checks retry with backoff. An uncached peer cannot refresh. A failed trial stays isolated until a new registration. | `false` |
 | `SGLANG_FAILED_SESSION_PROBE_INTERVAL_S` | How often (seconds) the probe loop runs, and the first retry interval of a failing session. | `30.0` |
 | `SGLANG_FAILED_SESSION_PROBE_MAX_INTERVAL_S` | Cap (seconds) on a session's probe interval, which doubles after each failed probe. | `300.0` |
-| `SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S` | Drop a blacklisted Mooncake session that no request has targeted for this many seconds, e.g. the old session id of a restarted decode. | `600.0` |
+| `SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S` | Drop a blacklisted Mooncake session that no request has targeted for this many seconds, e.g. the old session id of a restarted decode. Ignored during session repair. | `600.0` |
 | `MOONCAKE_MASTER` | Address of the Mooncake master. | Not set |
 | `MOONCAKE_CLIENT` | Mooncake client identifier. | Not set |
 | `MOONCAKE_LOCAL_HOSTNAME` | Local hostname advertised to Mooncake. | `localhost` |

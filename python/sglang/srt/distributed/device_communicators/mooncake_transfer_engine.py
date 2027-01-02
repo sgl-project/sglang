@@ -131,6 +131,13 @@ class MooncakeTransferEngine(KVTransferEngine):
             ) from e
 
         self.engine = TransferEngine()
+        # The classic binding also exposes the method under its TENT shim,
+        # where it returns ERR_NOT_IMPLEMENTED. Match isTransferEngineEnvEnabled.
+        if hasattr(self.engine, "refresh_session") and all(
+            os.environ.get(key) in (None, "0", "false", "off", "no")
+            for key in ("MC_USE_TENT", "MC_USE_TEV1")
+        ):
+            self.refresh_session = self.engine.refresh_session
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,

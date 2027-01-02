@@ -54,9 +54,15 @@ class MooncakeTransport(Transport):
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, repair: bool = False):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
+        self._refresh_session = engine.refresh_session if repair else None
+        if repair and self._refresh_session is None:
+            raise RuntimeError(
+                "SGLANG_ENABLE_FAILED_SESSION_REPAIR requires classic Mooncake "
+                "with refresh_session support"
+            )
         # (ptr, length) each key is registered with. Keys sharing a region share
         # one engine registration: double registration fails in the engine.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
@@ -171,7 +177,10 @@ class MooncakeTransport(Transport):
         return handle.result
 
     def send_probe(self, remote: MooncakeRemoteBuffers) -> int:
-        """Lifts the engine's blacklist of a failed peer when it answers."""
+        if self._refresh_session is not None:
+            rc = self._refresh_session(remote.session_id)
+            if rc != 0:
+                return rc
         return self._engine.send_probe(remote.session_id)
 
     def close(self) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 
 class TransferIntent(str, Enum):
@@ -25,6 +25,8 @@ class KVTransferEngine(ABC):
 
     session_id: str
     ib_device: Optional[str]
+    # Classic Mooncake only. A refresh updates a cached descriptor, not liveness.
+    refresh_session: Optional[Callable[[str], int]] = None
 
     @abstractmethod
     def register(self, ptr: int, length: int) -> None: ...

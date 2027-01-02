@@ -89,7 +89,7 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     MooncakeBufferKey,
     copy_ranges,
 )
-from sglang.srt.disaggregation.mooncake.peer import MooncakePeer
+from sglang.srt.disaggregation.mooncake.peer import MooncakePeer, SessionRepairTrial
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -180,7 +180,7 @@ _FLAT_STATE_TYPES = _REPLICATED_STATE_TYPES
 
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
-    "Number of mooncake_session_ids un-blacklisted via probe.",
+    "Number of Mooncake peers recovered by a probe or a transfer trial.",
 )
 
 _UINT64_MASK = (1 << 64) - 1
@@ -201,6 +201,7 @@ class FailedSessionProbe:
     last_requested: float
     next_probe_at: float
     interval: float
+    trial: SessionRepairTrial | None = None
 
 
 class _DcpEntryCopy(msgspec.Struct, frozen=True):
@@ -314,7 +315,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
-        self.transport = MooncakeTransport(engine=self.engine)
+        self.enable_failed_session_repair = (
+            disaggregation_mode == DisaggregationMode.PREFILL
+            and envs.SGLANG_ENABLE_FAILED_SESSION_REPAIR.get()
+        )
+        self.transport = MooncakeTransport(
+            engine=self.engine, repair=self.enable_failed_session_repair
+        )
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
         self._staging_keys: Dict[int, MooncakeBufferKey] = {}
@@ -357,7 +364,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads: List[threading.Thread] = []
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
-        self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
+        self.enable_failed_session_probe = (
+            envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
+            or self.enable_failed_session_repair
+        )
         if self.enable_failed_session_probe:
             self.failed_session_probe_interval = (
                 envs.SGLANG_FAILED_SESSION_PROBE_INTERVAL_S.get()
@@ -947,6 +957,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 result.reason,
             )
             return -1
+        if peer.kv_trial is not None and any(c.ranges[:, 2].any() for c in copies):
+            peer.kv_trial.wrote_kv = True
         return 0
 
     def _send_raw_blocks(self, session_id: str, transfer_blocks) -> int:
@@ -3719,32 +3731,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
+                has_trial = False
                 for peer, req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
-                        # Early exit if the request has failed
+                        trial = None
                         with self.session_lock:
                             layout_rejection = (
                                 peer.layout_rejection
                                 or self.fan_in_rejections.get(peer)
                             )
-                            if (
-                                layout_rejection is not None
-                                or peer in self.failed_peers
-                            ):
+                            failed = peer in self.failed_peers
+                            if failed and layout_rejection is None:
                                 probe = self.failed_peer_probes.get(peer)
                                 if probe is not None:
                                     probe.last_requested = time.monotonic()
-                                self.conclude_failure(
-                                    bootstrap_room=kv_chunk.room,
-                                    failure_reason=layout_rejection
-                                    or (
-                                        "Decode instance could be dead, remote "
-                                        f"mooncake session {peer.session_id} "
-                                        "is not alive"
-                                    ),
-                                )
-                                break
+                                    trial = self._claim_trial(
+                                        probe.trial, kv_chunk.room
+                                    )
+                        if layout_rejection is not None or (failed and trial is None):
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=layout_rejection
+                                or (
+                                    "Decode instance could be dead, remote "
+                                    f"mooncake session {peer.session_id} is not alive"
+                                ),
+                            )
+                            break
+                        if trial is not None:
+                            has_trial = True
 
                         layout = peer.layout
                         try:
@@ -3798,6 +3814,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             layout
                         )
+                        # A nonempty index list can still yield zero copies when
+                        # both sides elide layers. Count only completed KV writes.
+                        kv_peer = peer
+                        if trial is not None and kv_chunk.is_last_chunk:
+                            # A cancelled request can reuse its bootstrap room.
+                            trial.wrote_kv = False
+                            kv_peer = msgspec.structs.replace(peer, kv_trial=trial)
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3824,7 +3847,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             # Synchronous: the pack buffer is free for the next window.
                             for pages, src_page_offset, num_kv_tokens in windows:
                                 ret = self.send_kvcache_dcp(
-                                    peer,
+                                    kv_peer,
                                     kv_chunk.prefill_kv_indices[pages],
                                     chunked_dst_kv_indice,
                                     src_page_offset=src_page_offset,
@@ -3842,7 +3865,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.attn_tp_size == layout.attn_tp_size
                         ):
                             ret = self.send_kvcache(
-                                peer,
+                                kv_peer,
                                 kv_chunk.prefill_kv_indices,
                                 chunked_dst_kv_indice,
                                 executor,
@@ -3850,7 +3873,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
-                                peer=peer,
+                                peer=kv_peer,
                                 prefill_kv_indices=kv_chunk.prefill_kv_indices,
                                 dst_kv_indices=chunked_dst_kv_indice,
                                 executor=executor,
@@ -3873,7 +3896,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 staging_strategy,
                                 kv_chunk,
                                 req,
-                                peer,
+                                kv_peer,
                                 chunked_dst_kv_indice,
                                 executor,
                                 queue,
@@ -3884,7 +3907,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 break
                         else:
                             ret = self.send_kvcache_slice(
-                                peer,
+                                kv_peer,
                                 kv_chunk.prefill_kv_indices,
                                 chunked_dst_kv_indice,
                                 executor,
@@ -3923,22 +3946,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 state_rc = self.maybe_send_extra(
                                     req, kv_chunk.state_indices, executor, peer
                                 )
-                                # Before the Failed check: an ABORT during the
-                                # send also marks the room Failed.
                                 if state_rc != 0:
                                     self._poison_unsettled_send(kv_chunk.room)
-                                if (
+                                aborted = (
                                     self.request_status.get(
                                         kv_chunk.room, KVPoll.Failed
                                     )
                                     == KVPoll.Failed
+                                )
+                                # A failed remote write consumes the trial even
+                                # when an ABORT arrived during the send.
+                                if (
+                                    state_rc != 0
+                                    and state_rc is not StateSendFailure.REQUEST_LOCAL
+                                    and (trial is not None or not aborted)
                                 ):
+                                    with self.session_lock:
+                                        self._blacklist_peer(peer)
+                                if aborted:
                                     break
                                 if state_rc != 0:
-                                    # A request-local failure never reached the peer.
-                                    if state_rc is not StateSendFailure.REQUEST_LOCAL:
-                                        with self.session_lock:
-                                            self._blacklist_peer(peer)
                                     self.conclude_failure(
                                         bootstrap_room=kv_chunk.room,
                                         failure_reason=(
@@ -4032,6 +4059,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     or status == KVPoll.Success
                     or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
                 ):
+                    if has_trial and status == KVPoll.Success:
+                        self._finish_trials(kv_chunk.room, reqs_to_be_processed)
                     self.transfer_infos.pop(kv_chunk.room, None)
                     self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
                     if self.enable_staging:
@@ -4418,6 +4447,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         loop does not probe it."""
         self.peer_failures[peer] = self.peer_failures.get(peer, 0) + 1
         self.failed_peers.add(peer)
+        probe = self.failed_peer_probes.get(peer)
+        if probe is not None and probe.trial is not None:
+            probe.trial.failed = True
+
+    def _claim_trial(
+        self, trial: SessionRepairTrial | None, room: int
+    ) -> SessionRepairTrial | None:
+        """Caller holds session_lock. A cancelled room can still have a write in flight."""
+        if trial is None or trial.failed:
+            return None
+        if trial.room is not None and trial.room != room:
+            if self._staging_outstanding.get(trial.room, 0) or self.request_status.get(
+                trial.room
+            ) not in (None, KVPoll.Failed, KVPoll.Success):
+                return None
+            # The old room ended without a transfer failure or proof of recovery.
+            trial.wrote_kv = False
+        trial.room = room
+        return trial
+
+    def _finish_trials(self, room: int, requests) -> None:
+        with self.session_lock:
+            for peer, _ in requests:
+                probe = self.failed_peer_probes.get(peer)
+                if probe is None or probe.trial is None:
+                    continue
+                trial = probe.trial
+                if trial.room == room and trial.wrote_kv and not trial.failed:
+                    self._unblacklist_peer(peer)
+                    FAILED_SESSION_RECOVERIES.inc()
 
     def _is_current_peer(self, peer: MooncakePeer) -> bool:
         """Caller holds session_lock."""
@@ -4437,9 +4496,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return -1
 
     def _run_one_probe_pass(self) -> None:
-        """Probe due peers with per-peer exponential backoff, and drop peers
-        no request has targeted within the idle timeout: a restarted decode
-        comes back under a new session id, so its old one never re-registers."""
+        """Probe due peers with per-peer backoff. Only probe-only mode can
+        release idle peers without evidence of a successful transfer."""
         now = time.monotonic()
         due = []
         with self.session_lock:
@@ -4459,7 +4517,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         interval=self.failed_session_probe_interval,
                     ),
                 )
-                if now - probe.last_requested >= self.failed_session_idle_timeout:
+                if probe.trial is not None:
+                    continue
+                if (
+                    not self.enable_failed_session_repair
+                    and now - probe.last_requested >= self.failed_session_idle_timeout
+                ):
                     self._unblacklist_peer(peer)
                     logger.info(
                         "Dropped blacklisted session %s: no request for %.0fs",
@@ -4467,10 +4530,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         now - probe.last_requested,
                     )
                 elif now >= probe.next_probe_at:
-                    due.append(peer)
-        for peer in due:
+                    due.append((peer, self.peer_failures.get(peer)))
+        for peer, failures in due:
             rc = self._send_probe(peer)
             with self.session_lock:
+                if self.enable_failed_session_repair:
+                    # Registration or a later failure can race the control RPCs.
+                    if (
+                        not self._is_current_peer(peer)
+                        or self.peer_failures.get(peer) != failures
+                    ):
+                        continue
+                    if rc == 0:
+                        self.failed_peer_probes[peer].trial = SessionRepairTrial()
+                        continue
                 if rc == 0:
                     was_blacklisted = peer in self.failed_peers
                     self._unblacklist_peer(peer)
