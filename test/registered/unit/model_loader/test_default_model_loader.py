@@ -761,6 +761,98 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                     self._load(model, state)
 
 
+class TestSavedKVCacheScales(CustomTestCase):
+    """Attention reads k/v_scale_float, which is not part of a saved state. A loader
+    that copies saved tensors must leave it equal to the saved scale."""
+
+    @staticmethod
+    def _model(k_scale=None, v_scale=None):
+        from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
+
+        model = torch.nn.Module()
+        model.attn = torch.nn.Module()
+        model.attn.quant_method = BaseKVCacheMethod(quant_config=None)
+        model.attn.quant_method.create_weights(model.attn)
+        if k_scale is not None:
+            model.attn.k_scale.fill_(k_scale)
+            model.attn.v_scale.fill_(v_scale)
+            model.attn.quant_method.process_weights_after_loading(model.attn)
+        model.load_weights = lambda weights: model.load_state_dict(dict(weights))
+        return model
+
+    def _check(self, model, k_scale, v_scale):
+        self.assertAlmostEqual(model.attn.k_scale_float, k_scale, places=6)
+        self.assertAlmostEqual(model.attn.v_scale_float, v_scale, places=6)
+
+    def test_sharded_state_load_and_reload(self):
+        from sglang.srt.runtime_context import get_parallel
+
+        loader = loader_mod.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(
+                loader_mod, "_initialize_model", side_effect=lambda *_: self._model()
+            ),
+        ):
+            model_config = SimpleNamespace(
+                model_path=directory,
+                revision=None,
+                dtype=torch.float32,
+                is_lm_only=False,
+            )
+            loader.save_model(self._model(0.05, 0.07), directory)
+            model = loader.load_model(
+                model_config=model_config, device_config=SimpleNamespace(device="cpu")
+            )
+            self._check(model, 0.05, 0.07)
+
+            loader.save_model(self._model(0.2, 0.3), directory)
+            loader.reload_weights(model, model_config)
+            self._check(model, 0.2, 0.3)
+
+    def test_presharded_cache(self):
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_context().override_server_args(model_path=directory, device="cpu"),
+            get_parallel().override(
+                tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, world_group=None
+            ),
+            patch.object(loader_mod, "is_cuda_alike", return_value=False),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(
+                loader_mod, "_initialize_model", side_effect=lambda *_: self._model()
+            ),
+        ):
+            model_config = SimpleNamespace(
+                model_path=directory,
+                revision=None,
+                dtype=torch.float32,
+                quantization="fp8",
+                is_draft_model=False,
+                hf_config=SimpleNamespace(),
+            )
+            safetensors.torch.save_file(
+                {
+                    "attn.k_scale": torch.tensor(0.05),
+                    "attn.v_scale": torch.tensor(0.07),
+                },
+                os.path.join(directory, "model.safetensors"),
+            )
+            for cached in (False, True):
+                with self.subTest(cached=cached):
+                    model = PreshardedModelLoader(
+                        LoadConfig(load_format=LoadFormat.PRESHARDED)
+                    ).load_model(
+                        model_config=model_config,
+                        device_config=SimpleNamespace(device="cpu"),
+                    )
+                    self._check(model, 0.05, 0.07)
+
+
 class TestGGUFConfigIsolation(CustomTestCase):
     """Config isolation for nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB."""
 

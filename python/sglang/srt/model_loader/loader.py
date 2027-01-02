@@ -483,6 +483,15 @@ def _modules_with_quant_method(model: nn.Module):
             yield module, quant_method
 
 
+def _sync_kv_cache_scales(model: nn.Module) -> None:
+    """Call after copying saved tensors into an already processed model."""
+    from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
+
+    for module, quant_method in _modules_with_quant_method(model):
+        if isinstance(quant_method, BaseKVCacheMethod):
+            quant_method.sync_scale_floats(module)
+
+
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
@@ -2140,6 +2149,7 @@ class ShardedStateLoader(BaseModelLoader):
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
+        _sync_kv_cache_scales(model)
         post_load_weights(model)
 
     def reload_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
@@ -3073,6 +3083,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            _sync_kv_cache_scales(model)
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
@@ -4084,6 +4095,7 @@ class RemoteModelLoader(BaseModelLoader):
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
+        _sync_kv_cache_scales(model)
         post_load_weights(model)
 
     def _load_model_from_remote_fs(

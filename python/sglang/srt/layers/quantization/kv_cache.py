@@ -79,5 +79,9 @@ class BaseKVCacheMethod(QuantizeMethodBase):
         # These are used in the final Attention.forward()
         layer.k_scale.copy_(k_scale)
         layer.v_scale.copy_(v_scale)
-        layer.k_scale_float = k_scale
-        layer.v_scale_float = v_scale
+        self.sync_scale_floats(layer)
+
+    def sync_scale_floats(self, layer: torch.nn.Module) -> None:
+        """Attention reads the host copies, so refresh them when the scales change."""
+        layer.k_scale_float = layer.k_scale.item()
+        layer.v_scale_float = layer.v_scale.item()
