@@ -16,6 +16,7 @@ from typing import List, Optional
 import requests
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.auth import bearer_auth_headers
 
 PROFILER_DIR = envs.SGLANG_TORCH_PROFILER_DIR.get()
 
@@ -30,6 +31,7 @@ def run_profile(
     profile_prefix: Optional[str] = None,
     start_step: Optional[int] = None,
     admin_api_key: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> str:
     if output_dir is None:
         output_dir = PROFILER_DIR
@@ -46,7 +48,9 @@ def run_profile(
     # Dump server args.
     file_path = Path(output_dir) / "server_args.json"
     if not file_path.exists():
-        response = requests.get(url + "/server_info")
+        response = requests.get(
+            url + "/server_info", headers=bearer_auth_headers(api_key)
+        )
         response.raise_for_status()
         server_args_data = response.json()
         with open(file_path, "w") as file:
@@ -152,6 +156,13 @@ if __name__ == "__main__":
         help="The server's --admin-api-key, which /start_profile requires (default: SGLANG_ADMIN_API_KEY).",
     )
 
+    parser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help="The server's --api-key for the /server_info request.",
+    )
+
     args = parser.parse_args()
     activities = []
     if args.cpu:
@@ -174,4 +185,5 @@ if __name__ == "__main__":
         profile_prefix=args.profile_prefix,
         merge_profiles=args.merge_profiles,
         admin_api_key=args.admin_api_key,
+        api_key=args.api_key,
     )
