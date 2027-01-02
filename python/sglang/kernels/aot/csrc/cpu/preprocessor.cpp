@@ -58,6 +58,10 @@ inline void normalize(
 }
 
 #if defined(CPU_CAPABILITY_AVX512)
+inline __mmask16 patch_mask(int64_t patch_size) {
+  return static_cast<__mmask16>((1u << patch_size) - 1);
+}
+
 template <>
 inline void normalize<float>(
     float* __restrict__ out,
@@ -70,8 +74,8 @@ inline void normalize<float>(
     int64_t stride_ch,
     int64_t stride_pt,
     int64_t stride_ph) {
-  // we do vectorization on patch_size dim
-  assert(patch_size == 16);
+  // we do vectorization on patch_size dim, masked for patch sizes below 16
+  const __mmask16 mask = patch_mask(patch_size);
 
   // loop last 4 dimensions:
   //  {channel, patch_t(repeated), patch_h, patch_w}
@@ -82,12 +86,12 @@ inline void normalize<float>(
     float* __restrict__ out_ptr = out + c * temporal_patch_size * patch_size * patch_size;
 #pragma GCC unroll 4
     for (int64_t ph = 0; ph < patch_size; ++ph) {
-      __m128i u8 = _mm_loadu_si128((const __m128i*)(input + c * stride_ch + /* pt */ 0 * stride_pt + ph * stride_ph));
+      __m128i u8 = _mm_maskz_loadu_epi8(mask, input + c * stride_ch + /* pt */ 0 * stride_pt + ph * stride_ph);
       __m512 x = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(u8));
       x = _mm512_mul_ps(_mm512_sub_ps(x, vmean), vrstd);
 #pragma GCC unroll 2
       for (int64_t pt = 0; pt < temporal_patch_size; ++pt) {
-        _mm512_storeu_ps(out_ptr + pt * patch_size * patch_size + ph * patch_size, x);
+        _mm512_mask_storeu_ps(out_ptr + pt * patch_size * patch_size + ph * patch_size, mask, x);
       }
     }
   }
@@ -105,8 +109,8 @@ inline void normalize<at::BFloat16>(
     int64_t stride_ch,
     int64_t stride_pt,
     int64_t stride_ph) {
-  // we do vectorization on patch_size dim
-  assert(patch_size == 16);
+  // we do vectorization on patch_size dim, masked for patch sizes below 16
+  const __mmask16 mask = patch_mask(patch_size);
 
   // loop last 4 dimensions:
   //  {channel, patch_t(repeated), patch_h, patch_w}
@@ -117,13 +121,13 @@ inline void normalize<at::BFloat16>(
     at::BFloat16* __restrict__ out_ptr = out + c * temporal_patch_size * patch_size * patch_size;
 #pragma GCC unroll 4
     for (int64_t ph = 0; ph < patch_size; ++ph) {
-      __m128i u8 = _mm_loadu_si128((const __m128i*)(input + c * stride_ch + /* pt */ 0 * stride_pt + ph * stride_ph));
+      __m128i u8 = _mm_maskz_loadu_epi8(mask, input + c * stride_ch + /* pt */ 0 * stride_pt + ph * stride_ph);
       __m512 x = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(u8));
       x = _mm512_mul_ps(_mm512_sub_ps(x, vmean), vrstd);
       __m256i x16 = (__m256i)_mm512_cvtneps_pbh(x);
 #pragma GCC unroll 2
       for (int64_t pt = 0; pt < temporal_patch_size; ++pt) {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr + pt * patch_size * patch_size + ph * patch_size), x16);
+        _mm256_mask_storeu_epi16(out_ptr + pt * patch_size * patch_size + ph * patch_size, mask, x16);
       }
     }
   }
@@ -201,9 +205,9 @@ smart_resize(int64_t height, int64_t width, int64_t factor, int64_t min_pixels, 
 
   TORCH_CHECK(static_cast<double>(mx) / mn <= 200.0, "absolute aspect ratio must be smaller than 200");
 
-  // round to nearest multiple of factor
+  // round to nearest multiple of factor, ties to even like `round` in Python
   auto round_to_factor = [&](int64_t x) {
-    return static_cast<int64_t>(std::round(static_cast<double>(x) / factor)) * factor;
+    return static_cast<int64_t>(std::nearbyint(static_cast<double>(x) / factor)) * factor;
   };
 
   int64_t h_bar = round_to_factor(height);
@@ -285,6 +289,7 @@ std::tuple<at::Tensor, at::Tensor> image_preprocess_cpu(
   TORCH_CHECK(interpolation == "bicubic", "image_preprocess_cpu: support only bicubic mode.");
   TORCH_CHECK(do_rescale && do_normalize, "image_preprocess_cpu: support only do_rescale and do_normalize.");
   TORCH_CHECK(disable_grouping, "image_preprocess_cpu: support only disable_grouping.");
+  TORCH_CHECK(patch_size > 0 && patch_size <= 16, "image_preprocess_cpu: support only patch_size up to 16.");
 
   // support only float32 or bfloat16 as output
   TORCH_CHECK(

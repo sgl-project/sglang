@@ -24,46 +24,48 @@ class CPUQuantAlgo(IntEnum):
     GPTQ = 1
 
 
-def fast_preprocess_cpu(
-    self,
-    images: list["torch.Tensor"],
-    do_resize: bool,
-    size,
-    interpolation,
-    do_rescale: bool,
-    rescale_factor: float,
-    do_normalize: bool,
-    image_mean,
-    image_std,
-    patch_size: int,
-    temporal_patch_size: int,
-    merge_size: int,
-    disable_grouping,
-    return_tensors,
-    **kwargs,
-):
-    pixel_values, image_grid_thw = torch.ops.sgl_kernel.image_preprocess_cpu(
-        images,
-        True,
-        do_resize,
-        size["shortest_edge"],
-        size["longest_edge"],
-        "bicubic",
-        do_rescale,
-        rescale_factor,
-        do_normalize,
-        image_mean,
-        image_std,
-        patch_size,
-        temporal_patch_size,
-        merge_size,
-        True,
-        torch.bfloat16,
-    )
-    return transformers.image_processing_base.BatchFeature(
-        data={"pixel_values": pixel_values, "image_grid_thw": image_grid_thw},
-        tensor_type=return_tensors,
-    )
+def cpu_wrapper_preprocess(func):
+    """Run `Qwen2VLImageProcessor._preprocess` in the CPU kernel, or in func when
+    the kernel does not support the settings."""
+    from torchvision.transforms import InterpolationMode
+    from transformers.image_utils import PILImageResampling
+
+    bicubic = (PILImageResampling.BICUBIC, InterpolationMode.BICUBIC)
+
+    def _preprocess(self, images: list["torch.Tensor"], **kwargs):
+        if not (
+            kwargs["do_resize"]
+            and kwargs["do_rescale"]
+            and kwargs["do_normalize"]
+            and kwargs["resample"] in bicubic
+            and kwargs["patch_size"] <= 16
+            and all(x.dtype == torch.uint8 and x.shape[0] == 3 for x in images)
+        ):
+            return func(self, images, **kwargs)
+        pixel_values, image_grid_thw = torch.ops.sgl_kernel.image_preprocess_cpu(
+            images,
+            True,
+            True,
+            kwargs["size"]["shortest_edge"],
+            kwargs["size"]["longest_edge"],
+            "bicubic",
+            True,
+            kwargs["rescale_factor"],
+            True,
+            kwargs["image_mean"],
+            kwargs["image_std"],
+            kwargs["patch_size"],
+            kwargs["temporal_patch_size"],
+            kwargs["merge_size"],
+            True,
+            torch.bfloat16,
+        )
+        return transformers.image_processing_base.BatchFeature(
+            data={"pixel_values": pixel_values, "image_grid_thw": image_grid_thw},
+            tensor_type=kwargs["return_tensors"],
+        )
+
+    return _preprocess
 
 
 def amx_process_weight_after_loading(weight, is_conv=False, is_conv1d=False):
