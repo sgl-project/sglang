@@ -93,8 +93,16 @@ def _evict_swa_for_device_alloc(cache: UnifiedRadixCache, required_size: int) ->
 
 
 def _evict_mamba_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
     from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
+    state = cache.token_to_kv_pool_allocator.state
+    ckpt_pool = None if state is None else state.ckpt_pool
+    if ckpt_pool is not None:
+        shortfall = max(0, required_size - ckpt_pool.available_size())
+        if shortfall > 0:
+            cache.evict(EvictParams(mamba_num=shortfall))
+        return
     cache.evict_for_alloc(KVDemand(state_slots=required_size))
 
 
@@ -289,18 +297,25 @@ def build_kv_host_pool(
     return host_pool
 
 
-def _pool_host_weight_bytes(kv_pool: Any, *, mamba_dtype: str = "auto") -> float:
+def _pool_host_weight_bytes(
+    kv_pool: Any,
+    *,
+    mamba_dtype: str = "auto",
+    mamba_ckpt_pool: Any = None,
+) -> float:
     size_bytes = kv_pool.host_capacity_bytes
     if size_bytes is None:
         size_bytes = kv_pool.get_kv_size_bytes()
     total = float(sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes)
-    if mamba_dtype == "int8":
+    if mamba_ckpt_pool is not None or mamba_dtype == "int8":
         infos = kv_pool.get_device_pool_infos()
         if (
             len(infos) == 1
             and infos[0].pool_name == PoolName.MAMBA
             and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
         ):
+            if mamba_ckpt_pool is not None:
+                return float(mamba_ckpt_pool.mem_usage_bytes())
             total *= MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
     return total
 
@@ -310,9 +325,12 @@ def _split_hicache_size(
     kv_pools: tuple[Any, ...],
     *,
     mamba_dtype: str = "auto",
+    mamba_ckpt_pool: Any = None,
 ) -> tuple[float, ...]:
     device_pool_sizes = [
-        _pool_host_weight_bytes(kv_pool, mamba_dtype=mamba_dtype)
+        _pool_host_weight_bytes(
+            kv_pool, mamba_dtype=mamba_dtype, mamba_ckpt_pool=mamba_ckpt_pool
+        )
         for kv_pool in kv_pools
     ]
     total_device_pool_size = sum(device_pool_sizes)
@@ -1527,7 +1545,10 @@ def _state_host_layout() -> str:
 
 
 def _mamba_host_sizes(
-    kv_pools: tuple[Any, ...], mamba_pool: Any
+    kv_pools: tuple[Any, ...],
+    mamba_pool: Any,
+    *,
+    mamba_ckpt_pool: Any = None,
 ) -> tuple[float | None, ...]:
     """Host GB of each KV pool, then of the Mamba pool; None or 0 sizes by ratio."""
     memory = get_memory()
@@ -1536,6 +1557,7 @@ def _mamba_host_sizes(
             memory.hicache_size,
             (*kv_pools, mamba_pool),
             mamba_dtype=memory.hicache_mamba_dtype,
+            mamba_ckpt_pool=mamba_ckpt_pool,
         )
     kv_sizes = (
         _split_hicache_size(memory.hicache_size, kv_pools)
@@ -1552,6 +1574,7 @@ def build_mamba_host_pool(
     host_size: float,
     layout: str,
     mtp_draft_device_pools=(),
+    checkpoint_pool: Any = None,
 ):
     draft_buffer_infos = []
     for draft_pool in mtp_draft_device_pools:
@@ -1561,15 +1584,28 @@ def build_mamba_host_pool(
     from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
 
     mamba_dtype = get_memory().hicache_mamba_dtype
+    # L1 INT8 checkpoints default L2/L3 to the same packed INT8 layout to avoid
+    # FP32/BF16 inflation and requantization across tiers.
+    temporal_quant = (
+        "int8"
+        if checkpoint_pool is not None
+        else (None if mamba_dtype == "auto" else mamba_dtype)
+    )
+    device_capacity = (
+        checkpoint_pool.num_slots
+        if checkpoint_pool is not None
+        else _device_capacity_tokens(mamba_pool)
+    )
     return MambaPoolHost(
         pool_info.buffer_info,
         mamba_host_ratio(get_memory().hicache_ratio),
         host_size,
-        device_capacity=_device_capacity_tokens(mamba_pool),
+        device_capacity=device_capacity,
         mtp_draft_buffer_infos=draft_buffer_infos,
         allocator_type=_get_allocator_type(),
         layout=layout,
-        temporal_quant=(None if mamba_dtype == "auto" else mamba_dtype),
+        temporal_quant=temporal_quant,
+        checkpoint_pool=checkpoint_pool,
     )
 
 
@@ -1596,7 +1632,13 @@ def _mamba_entry(
     device_evict_fn: Optional[Callable[[int], Any]],
 ) -> PoolEntry:
     drafts = params.mtp_draft_mamba_pools
-    allocator = params.token_to_kv_pool_allocator.state_slots
+    state = params.token_to_kv_pool_allocator.state
+    ckpt_pool = None if state is None else state.ckpt_pool
+    allocator = (
+        ckpt_pool
+        if ckpt_pool is not None
+        else params.token_to_kv_pool_allocator.state_slots
+    )
     return build_pool_entry(
         name=PoolName.MAMBA,
         host_pool=build_mamba_host_pool(
@@ -1605,6 +1647,7 @@ def _mamba_entry(
             host_size=host_size,
             layout=_state_host_layout(),
             mtp_draft_device_pools=drafts,
+            checkpoint_pool=ckpt_pool,
         ),
         device_pool=mamba_pool,
         layer_mapping=with_packed_draft_layer_mapping(
@@ -1655,7 +1698,11 @@ def build_hybrid_mamba_stack(
         packed_draft_device_pools=params.mtp_draft_device_pools,
     )
     kv_pool = config.root
-    kv_host_size, mamba_host_size = _mamba_host_sizes((kv_pool,), mamba_pool)
+    state = params.token_to_kv_pool_allocator.state
+    mamba_ckpt_pool = None if state is None else state.ckpt_pool
+    kv_host_size, mamba_host_size = _mamba_host_sizes(
+        (kv_pool,), mamba_pool, mamba_ckpt_pool=mamba_ckpt_pool
+    )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
@@ -1724,8 +1771,10 @@ def build_hybrid_mamba_swa_stack(
         + 1
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
+    state = params.token_to_kv_pool_allocator.state
+    mamba_ckpt_pool = None if state is None else state.ckpt_pool
     kv_host_size, swa_host_size, mamba_host_size = _mamba_host_sizes(
-        (full_kv_pool, swa_kv_pool), mamba_pool
+        (full_kv_pool, swa_kv_pool), mamba_pool, mamba_ckpt_pool=mamba_ckpt_pool
     )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,

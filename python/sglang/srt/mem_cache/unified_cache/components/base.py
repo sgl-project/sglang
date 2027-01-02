@@ -7,6 +7,7 @@ from enum import Enum, IntFlag
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
+import msgspec
 import torch
 from numpy import float64
 
@@ -167,12 +168,13 @@ class InternalStateBackup:
     num_tokens: int
 
 
-@dataclasses.dataclass(frozen=True)
-class PrepareLoadBackResult:
+class PrepareLoadBackResult(msgspec.Struct, frozen=True):
     """Outcome of prepare_load_back; default = nothing to prepare."""
 
     # Freshly allocated device mamba slot, recovered on failure.
     allocated_mamba_slot: Optional[torch.Tensor] = None
+    # Anchor node whose restored checkpoint is handed to deferred CoW in int8 mode.
+    node_id: Optional[NodeId] = None
 
 
 class BufferLoadBackContext:

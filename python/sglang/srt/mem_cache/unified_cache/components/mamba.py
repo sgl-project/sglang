@@ -1425,13 +1425,15 @@ class MambaComponent(TreeComponent):
         *,
         req: Optional[Req] = None,
     ) -> PrepareLoadBackResult:
-        if (
-            req is None
-            or req.kv.holds_mamba
-            or not self.tree_core.component_has_host_value_only(
-                node_id, self.component_type
-            )
+        if req is None or not self.tree_core.component_has_host_value_only(
+            node_id, self.component_type
         ):
+            return PrepareLoadBackResult()
+        if self.quantizes_checkpoints:
+            # H2D restores into the node's INT8 checkpoint pool; the request
+            # decodes into its active slot via deferred CoW after wait_for_part.
+            return PrepareLoadBackResult(node_id=node_id)
+        if req.kv.holds_mamba:
             return PrepareLoadBackResult()
         dst = self._alloc_request_state_slot(req)
         assert dst is not None, "Cannot alloc mamba for load_back"
@@ -1447,12 +1449,30 @@ class MambaComponent(TreeComponent):
             req.kv.mamba_pool_idx = dst[0]
         return dst
 
+    def _adopt_loaded_int8_checkpoint(
+        self, req: Req, checkpoint: Optional[torch.Tensor]
+    ) -> None:
+        if checkpoint is None:
+            return
+        if req.kv.holds_mamba:
+            storage, sub_pool = self._state()
+            storage.restart_replay(sub_pool, req.kv.mamba_pool_idx.unsqueeze(0))
+        req.kv.mamba_cow_src_index = checkpoint
+        req.kv.mamba_needs_clear = False
+
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
         if req is None:
             return
         if success:
+            if self.quantizes_checkpoints:
+                if prep.node_id is not None:
+                    checkpoint = self.tree_core.get_component_device_value(
+                        prep.node_id, self.component_type
+                    )
+                    self._adopt_loaded_int8_checkpoint(req, checkpoint)
+                return
             # A host checkpoint may have filled a slot kept from an earlier
             # match. A KV-only load must preserve a pending device copy.
             if req.mamba_host_hit_length > 0 and req.kv.holds_mamba:
@@ -1489,7 +1509,7 @@ class MambaComponent(TreeComponent):
             and node_copy.host_indices.numel() == 1
         ), "Mamba buffer load-back requires one staged checkpoint"
         prep = PrepareLoadBackResult()
-        if not req.kv.holds_mamba:
+        if not self.quantizes_checkpoints and not req.kv.holds_mamba:
             dst = self._alloc_request_state_slot(req)
             if dst is None:
                 return None
@@ -1790,17 +1810,26 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
         self.node_copy = node_copy
         self.prep = prep
         self.load_xfers = (
-            PoolTransfer(
-                name=PoolName.MAMBA,
-                host_indices=node_copy.host_indices,
-                device_indices=req.kv.mamba_pool_idx.unsqueeze(0),
-            ),
+            ()
+            if component.quantizes_checkpoints
+            else (
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=node_copy.host_indices,
+                    device_indices=req.kv.mamba_pool_idx.unsqueeze(0),
+                ),
+            )
         )
 
     def finalize_allocation(self, success: bool) -> None:
         req = self.req
         if not success:
             self.component.finalize_load_back(req, self.prep, success=False)
+            return
+        if self.component.quantizes_checkpoints:
+            self.component._adopt_loaded_int8_checkpoint(
+                req, self.node_copy.device_indices
+            )
             return
         self.component._adopt_loaded_state(req)
 
@@ -1810,7 +1839,17 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
     def get_redundant_device_slots(
         self, insert_result: InsertResult
     ) -> list[tuple[PoolName, torch.Tensor]]:
-        # A SWA-only repair can keep the tail's existing checkpoint.
+        # A SWA-only repair or concurrent restore can keep the tail's existing
+        # checkpoint; repoint deferred CoW before releasing the redundant slot.
         if not insert_result.mamba_exist:
             return []
+        if (
+            self.component.quantizes_checkpoints
+            and insert_result.last_device_node is not None
+        ):
+            existing = self.component.tree_core.get_component_device_value(
+                insert_result.last_device_node, self.component.component_type
+            )
+            if existing is not None:
+                self.req.kv.mamba_cow_src_index = existing
         return [(PoolName.MAMBA, self.node_copy.device_indices)]

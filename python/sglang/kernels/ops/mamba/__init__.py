@@ -130,7 +130,12 @@ for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
     register_op(
         f"mamba.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module="kda_prefill_track"
     )
-for _fn in ("triton_quant_pack_int8", "triton_dequant_unpack_int8"):
+for _fn in (
+    "triton_quant_pack_int8",
+    "triton_dequant_unpack_int8",
+    "triton_pack_int8_ckpt",
+    "triton_unpack_int8_ckpt",
+):
     register_op(
         f"mamba.{_fn}",
         KernelBackend.TRITON,

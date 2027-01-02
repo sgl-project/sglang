@@ -132,7 +132,9 @@ def test_hicache_restores_all_mtp_kv_and_conv_state(
             BaseTokenToKVPoolAllocator,
             SimpleNamespace(
                 swa_attn_allocator=allocator,
-                state=SimpleNamespace(pool=target_mamba, slots=allocator),
+                state=SimpleNamespace(
+                    pool=target_mamba, slots=allocator, ckpt_pool=None
+                ),
                 state_slots=allocator,
             ),
         ),

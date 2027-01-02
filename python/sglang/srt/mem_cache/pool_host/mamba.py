@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import torch
 
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype
 from sglang.srt.mem_cache.mamba_checkpoint_pool import Int8CheckpointStore
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
@@ -87,7 +88,9 @@ class MambaPoolHost(HostKVCache):
     slot_state_device_ptrs: tuple = ()
     temporal_quant: Optional[str] = None
     _use_int8_temporal: bool = False
+    _use_triton_int8_ckpt: bool = False
     _packed_temporal_layer_bytes: int = 0
+    _checkpoint_pool: Any = None
 
     @property
     def _temporal_layer_bytes(self) -> int:
@@ -151,12 +154,22 @@ class MambaPoolHost(HostKVCache):
         layout: str = "layer_first",
         mtp_draft_buffer_infos: Sequence[MambaStateBufferInfo] = (),
         temporal_quant: Optional[str] = None,
+        checkpoint_pool: Optional[Any] = None,
     ):
         buffer_info.validate()
         self.buffer_info = buffer_info
         self.device_pool = None
-        self._buffer_device = buffer_info.temporal.device
+        self._checkpoint_pool = checkpoint_pool
+        self._buffer_device = (
+            checkpoint_pool.temporal.qdata.device
+            if checkpoint_pool is not None
+            else buffer_info.temporal.device
+        )
         self.mtp_draft_buffer_infos = tuple(mtp_draft_buffer_infos)
+        if checkpoint_pool is not None and self.mtp_draft_buffer_infos:
+            raise ValueError(
+                "INT8 Mamba checkpoint HiCache does not support packed MTP draft Mamba pools."
+            )
         self.page_size = 1
 
         assert layout in [
@@ -190,13 +203,19 @@ class MambaPoolHost(HostKVCache):
                 assert target.dtype == draft.dtype
                 assert target.device == draft.device
 
-        self.temporal_device_layers = [
-            layer for info in buffer_infos for layer in info.temporal.unbind(0)
-        ]
-        self.conv_device_layers = [
-            [layer for info in buffer_infos for layer in info.conv[i].unbind(0)]
-            for i in range(len(buffer_info.conv))
-        ]
+        if checkpoint_pool is not None:
+            self.temporal_device_layers = []
+            self.conv_device_layers = [
+                list(conv.unbind(0)) for conv in checkpoint_pool.conv
+            ]
+        else:
+            self.temporal_device_layers = [
+                layer for info in buffer_infos for layer in info.temporal.unbind(0)
+            ]
+            self.conv_device_layers = [
+                [layer for info in buffer_infos for layer in info.conv[i].unbind(0)]
+                for i in range(len(buffer_info.conv))
+            ]
 
         self.conv_state_shapes = [
             conv_state.shape[2:] for conv_state in self.buffer_info.conv
@@ -246,6 +265,33 @@ class MambaPoolHost(HostKVCache):
                     raw_temporal_bytes,
                 )
                 self.temporal_quant = None
+        if self._use_int8_temporal:
+            self.storage_format_tag = (
+                f"mamba-int8-{normalize_dtype(self.temporal_dtype)}"
+            )
+        elif self.temporal_state_elem_size > 0:
+            self.storage_format_tag = f"mamba-{normalize_dtype(self.temporal_dtype)}"
+        self._use_triton_int8_ckpt = False
+        if (
+            checkpoint_pool is not None
+            and self._use_int8_temporal
+            and (_is_cuda or _is_hip)
+        ):
+            from sglang.kernels.ops.mamba.mamba_int8_hicache import (
+                can_use_triton_mamba_int8_ckpt,
+            )
+
+            qdata = checkpoint_pool.temporal.qdata
+            scale = checkpoint_pool.temporal.scale
+            _, d_v, d_k = self.temporal_state_shape
+            self._use_triton_int8_ckpt = (
+                can_use_triton_mamba_int8_ckpt(qdata.device, scale.dtype, d_v)
+                and qdata.stride(2) == d_v * d_k
+                and qdata.stride(3) == d_k
+                and qdata.stride(4) == 1
+                and scale.stride(2) == d_k
+                and scale.stride(4) == 1
+            )
         # Registered side states share the checkpoint slot with conv/temporal,
         # so a host round trip that skips them leaves the previous occupant's rows.
         self.slot_state_device_tensors = [
@@ -303,10 +349,14 @@ class MambaPoolHost(HostKVCache):
             self.temporal_quant or "none",
         )
 
-        self.temporal_device_ptrs = torch.tensor(
-            [layer.data_ptr() for layer in self.temporal_device_layers],
-            dtype=torch.uint64,
-            device=self._buffer_device,
+        self.temporal_device_ptrs = (
+            None
+            if checkpoint_pool is not None
+            else torch.tensor(
+                [layer.data_ptr() for layer in self.temporal_device_layers],
+                dtype=torch.uint64,
+                device=self._buffer_device,
+            )
         )
         self.conv_device_ptrs = [
             torch.tensor(
@@ -753,6 +803,54 @@ class MambaPoolHost(HostKVCache):
         else:
             raise ValueError(f"Unsupported io_backend: {io_backend}")
 
+    def make_host_to_device_layer_loader(self):
+        if self.temporal_state_elem_size == 0 or (
+            self._checkpoint_pool is None and not self._use_int8_temporal
+        ):
+            return super().make_host_to_device_layer_loader()
+
+        prepared_indices: Optional[
+            tuple[Optional[torch.Tensor], Optional[torch.Tensor]]
+        ] = None
+
+        def load(
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend="kernel",
+            *,
+            is_draft: bool = False,
+        ) -> None:
+            nonlocal prepared_indices
+            if prepared_indices is None:
+                num_slots = int(device_indices.numel())
+                if num_slots > 0:
+                    idx_dev = "cpu" if io_backend == "direct" else self._buffer_device
+                    prepared_indices = (
+                        device_indices.to(
+                            device=self._buffer_device,
+                            dtype=torch.long,
+                            non_blocking=True,
+                        ),
+                        torch.arange(num_slots, device=idx_dev, dtype=torch.int64),
+                    )
+                else:
+                    prepared_indices = (None, None)
+            dev_idx, contig_idx = prepared_indices
+            self.load_to_device_per_layer(
+                device_pool,
+                host_indices,
+                device_indices,
+                layer_id,
+                io_backend,
+                is_draft=is_draft,
+                _dev_idx=dev_idx,
+                _contig_idx=contig_idx,
+            )
+
+        return load
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -762,16 +860,17 @@ class MambaPoolHost(HostKVCache):
         io_backend="kernel",
         *,
         is_draft: bool = False,
+        _dev_idx: Optional[torch.Tensor] = None,
+        _contig_idx: Optional[torch.Tensor] = None,
     ):
-        temporal_layers = (
-            self.temporal_device_layers
-            if self.mtp_draft_buffer_infos
-            else self.buffer_info.temporal
-        )
         conv_layers = (
-            self.conv_device_layers
-            if self.mtp_draft_buffer_infos
-            else self.buffer_info.conv
+            self._checkpoint_pool.conv
+            if self._checkpoint_pool is not None
+            else (
+                self.conv_device_layers
+                if self.mtp_draft_buffer_infos
+                else self.buffer_info.conv
+            )
         )
 
         # Side state is not per-layer, so it rides on the first layer's call --
@@ -783,24 +882,41 @@ class MambaPoolHost(HostKVCache):
             )
         # no ssm state on conv-only models: nothing to transfer
         if self.temporal_state_elem_size > 0:
-            if self._use_int8_temporal:
-                self._load_temporal_int8_per_layer(
-                    dst=temporal_layers[layer_id],
+            if self._checkpoint_pool is not None:
+                self._load_temporal_to_int8_ckpt_per_layer(
                     host_indices=host_indices,
                     device_indices=device_indices,
                     layer_id=layer_id,
                     io_backend=io_backend,
+                    dev_idx=_dev_idx,
+                    contig_idx=_contig_idx,
                 )
             else:
-                self._copy_tensor_pf_lf(
-                    src=self.temporal_buffer,
-                    dst=temporal_layers[layer_id],
-                    src_indices=host_indices,
-                    dst_indices=device_indices,
-                    layer_id=layer_id,
-                    num_layers=self.num_mamba_layers,
-                    io_backend=io_backend,
+                temporal_layers = (
+                    self.temporal_device_layers
+                    if self.mtp_draft_buffer_infos
+                    else self.buffer_info.temporal
                 )
+                if self._use_int8_temporal:
+                    self._load_temporal_int8_per_layer(
+                        dst=temporal_layers[layer_id],
+                        host_indices=host_indices,
+                        device_indices=device_indices,
+                        layer_id=layer_id,
+                        io_backend=io_backend,
+                        dev_idx=_dev_idx,
+                        contig_idx=_contig_idx,
+                    )
+                else:
+                    self._copy_tensor_pf_lf(
+                        src=self.temporal_buffer,
+                        dst=temporal_layers[layer_id],
+                        src_indices=host_indices,
+                        dst_indices=device_indices,
+                        layer_id=layer_id,
+                        num_layers=self.num_mamba_layers,
+                        io_backend=io_backend,
+                    )
         for conv_idx in range(len(self.conv_state_shapes)):
             self._copy_tensor_pf_lf(
                 src=self.conv_buffer[conv_idx],
@@ -820,6 +936,8 @@ class MambaPoolHost(HostKVCache):
         device_indices: torch.Tensor,
         layer_id: int,
         io_backend: str,
+        dev_idx: Optional[torch.Tensor] = None,
+        contig_idx: Optional[torch.Tensor] = None,
     ) -> None:
         num_slots = int(device_indices.numel())
         if num_slots == 0:
@@ -829,12 +947,14 @@ class MambaPoolHost(HostKVCache):
             dtype=torch.uint8,
             device=dst.device,
         )
-        idx_dev = "cpu" if io_backend == "direct" else dst.device
+        if contig_idx is None:
+            idx_dev = "cpu" if io_backend == "direct" else dst.device
+            contig_idx = torch.arange(num_slots, device=idx_dev, dtype=torch.int64)
         self._copy_tensor_pf_lf(
             src=self.temporal_buffer,
             dst=packed,
             src_indices=host_indices,
-            dst_indices=torch.arange(num_slots, device=idx_dev, dtype=torch.int64),
+            dst_indices=contig_idx,
             layer_id=layer_id,
             num_layers=self.num_mamba_layers,
             io_backend=io_backend,
@@ -872,10 +992,228 @@ class MambaPoolHost(HostKVCache):
                 .reshape(num_slots, H, 1, d_k)
             )
             deq = Int8CheckpointStore.dequantize(q, scale, self.temporal_dtype)
-        dev_idx = device_indices.to(
-            device=dst.device, dtype=torch.long, non_blocking=True
-        )
+        if dev_idx is None:
+            dev_idx = device_indices.to(
+                device=dst.device, dtype=torch.long, non_blocking=True
+            )
         dst.index_copy_(0, dev_idx, deq)
+
+    def _load_temporal_to_int8_ckpt_per_layer(
+        self,
+        *,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        layer_id: int,
+        io_backend: str,
+        dev_idx: Optional[torch.Tensor] = None,
+        contig_idx: Optional[torch.Tensor] = None,
+    ) -> None:
+        num_slots = int(device_indices.numel())
+        if num_slots == 0:
+            return
+        store = self._checkpoint_pool.temporal
+        dst_q = store.qdata[layer_id]
+        dst_s = store.scale[layer_id]
+        if dev_idx is None:
+            dev_idx = device_indices.to(
+                device=dst_q.device, dtype=torch.long, non_blocking=True
+            )
+        if contig_idx is None:
+            idx_dev = "cpu" if io_backend == "direct" else dst_q.device
+            contig_idx = torch.arange(num_slots, device=idx_dev, dtype=torch.int64)
+        H, d_v, d_k = self.temporal_state_shape
+
+        if self._use_int8_temporal:
+            packed = torch.empty(
+                (num_slots, self._temporal_layer_bytes),
+                dtype=torch.uint8,
+                device=dst_q.device,
+            )
+            self._copy_tensor_pf_lf(
+                src=self.temporal_buffer,
+                dst=packed,
+                src_indices=host_indices,
+                dst_indices=contig_idx,
+                layer_id=layer_id,
+                num_layers=self.num_mamba_layers,
+                io_backend=io_backend,
+            )
+            if self._use_triton_int8_ckpt:
+                from sglang.kernels.ops.mamba.mamba_int8_hicache import (
+                    triton_unpack_int8_ckpt,
+                )
+
+                triton_unpack_int8_ckpt(
+                    packed,
+                    dst_q,
+                    dst_s,
+                    dev_idx,
+                    H=H,
+                    d_v=d_v,
+                    d_k=d_k,
+                    packed_layer_bytes=self._temporal_layer_bytes,
+                    scale_offset=self._scale_offset,
+                )
+            else:
+                q = (
+                    packed[:, : self._qdata_bytes]
+                    .contiguous()
+                    .view(torch.int8)
+                    .reshape(num_slots, H, d_v, d_k)
+                )
+                scale = (
+                    packed[
+                        :, self._scale_offset : self._scale_offset + self._scale_bytes
+                    ]
+                    .contiguous()
+                    .view(dst_s.dtype)
+                    .reshape(num_slots, H, 1, d_k)
+                )
+                dst_q.index_copy_(0, dev_idx, q)
+                dst_s.index_copy_(0, dev_idx, scale)
+            return
+
+        # Uncompressed host fallback (e.g., degenerate d_v == 1).
+        raw = torch.empty(
+            (num_slots, H, d_v, d_k), dtype=self.temporal_dtype, device=dst_q.device
+        )
+        self._copy_tensor_pf_lf(
+            src=self.temporal_buffer,
+            dst=raw,
+            src_indices=host_indices,
+            dst_indices=contig_idx,
+            layer_id=layer_id,
+            num_layers=self.num_mamba_layers,
+            io_backend=io_backend,
+        )
+        q, scale = Int8CheckpointStore.quantize(raw)
+        dst_q.index_copy_(0, dev_idx, q)
+        dst_s.index_copy_(0, dev_idx, scale.to(dst_s.dtype))
+
+    def _backup_temporal_from_int8_ckpt(
+        self,
+        *,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        io_backend: str,
+    ) -> None:
+        num_slots = int(device_indices.numel())
+        if num_slots == 0:
+            return
+        store = self._checkpoint_pool.temporal
+        qdata = store.qdata
+        scale = store.scale
+        dev_idx = device_indices.to(
+            device=qdata.device, dtype=torch.long, non_blocking=True
+        )
+        num_layers = self.num_mamba_layers
+        H, d_v, d_k = self.temporal_state_shape
+
+        if self._use_int8_temporal:
+            slot_bytes = num_layers * self._temporal_layer_bytes
+            chunk_slots = max(1, _INT8_BACKUP_CHUNK_BYTES // max(1, slot_bytes))
+            pack_fn = None
+            if self._use_triton_int8_ckpt:
+                from sglang.kernels.ops.mamba.mamba_int8_hicache import (
+                    triton_pack_int8_ckpt,
+                )
+
+                pack_fn = triton_pack_int8_ckpt
+            for start in range(0, num_slots, chunk_slots):
+                end = min(start + chunk_slots, num_slots)
+                n = end - start
+                c_dev_idx = dev_idx[start:end]
+                packed = torch.empty(
+                    (num_layers, n, self._temporal_layer_bytes),
+                    dtype=torch.uint8,
+                    device=qdata.device,
+                )
+                if pack_fn is not None:
+                    pack_fn(
+                        qdata,
+                        scale,
+                        c_dev_idx,
+                        packed,
+                        H=H,
+                        d_v=d_v,
+                        d_k=d_k,
+                        packed_layer_bytes=self._temporal_layer_bytes,
+                        scale_offset=self._scale_offset,
+                    )
+                else:
+                    q_sel = qdata.index_select(1, c_dev_idx).contiguous()
+                    s_sel = scale.index_select(1, c_dev_idx).contiguous()
+                    packed[:, :, : self._qdata_bytes] = q_sel.view(torch.uint8).reshape(
+                        num_layers, n, self._qdata_bytes
+                    )
+                    packed[
+                        :,
+                        :,
+                        self._scale_offset : self._scale_offset + self._scale_bytes,
+                    ] = s_sel.view(torch.uint8).reshape(
+                        num_layers, n, self._scale_bytes
+                    )
+                packed_ptrs = (
+                    (
+                        torch.arange(
+                            num_layers, device=packed.device, dtype=torch.int64
+                        )
+                        * packed.stride(0)
+                        + packed.data_ptr()
+                    ).view(torch.uint64)
+                    if io_backend == "kernel"
+                    else None
+                )
+                idx_dev = "cpu" if io_backend == "direct" else packed.device
+                self._copy_tensor_all_layers_lf_pf(
+                    src_layers=packed,
+                    dst=self.temporal_buffer,
+                    src_indices=torch.arange(n, device=idx_dev, dtype=torch.int64),
+                    dst_indices=host_indices[start:end],
+                    num_layers=num_layers,
+                    io_backend=io_backend,
+                    staging=self.temporal_staging_buffer,
+                    can_use_jit=self._temporal_can_use_jit,
+                    src_ptrs=packed_ptrs,
+                )
+            return
+
+        # Uncompressed host fallback (e.g., degenerate d_v == 1).
+        raw_slot_bytes = (
+            num_layers * self.temporal_state_elem_size * self.temporal_dtype.itemsize
+        )
+        chunk_slots = max(1, _INT8_BACKUP_CHUNK_BYTES // max(1, raw_slot_bytes))
+        for start in range(0, num_slots, chunk_slots):
+            end = min(start + chunk_slots, num_slots)
+            n = end - start
+            c_dev_idx = dev_idx[start:end]
+            deq = Int8CheckpointStore.dequantize(
+                qdata.index_select(1, c_dev_idx),
+                scale.index_select(1, c_dev_idx),
+                self.temporal_dtype,
+            ).contiguous()
+            deq_ptrs = (
+                (
+                    torch.arange(num_layers, device=deq.device, dtype=torch.int64)
+                    * deq.stride(0)
+                    * deq.element_size()
+                    + deq.data_ptr()
+                ).view(torch.uint64)
+                if io_backend == "kernel"
+                else None
+            )
+            idx_dev = "cpu" if io_backend == "direct" else deq.device
+            self._copy_tensor_all_layers_lf_pf(
+                src_layers=deq,
+                dst=self.temporal_buffer,
+                src_indices=torch.arange(n, device=idx_dev, dtype=torch.int64),
+                dst_indices=host_indices[start:end],
+                num_layers=num_layers,
+                io_backend=io_backend,
+                staging=self.temporal_staging_buffer,
+                can_use_jit=self._temporal_can_use_jit,
+                src_ptrs=deq_ptrs,
+            )
 
     def _backup_temporal_int8(
         self,
@@ -971,15 +1309,14 @@ class MambaPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend="kernel"
     ):
-        temporal_layers = (
-            self.temporal_device_layers
-            if self.mtp_draft_buffer_infos
-            else self.buffer_info.temporal
-        )
         conv_layers = (
-            self.conv_device_layers
-            if self.mtp_draft_buffer_infos
-            else self.buffer_info.conv
+            self._checkpoint_pool.conv
+            if self._checkpoint_pool is not None
+            else (
+                self.conv_device_layers
+                if self.mtp_draft_buffer_infos
+                else self.buffer_info.conv
+            )
         )
         if io_backend == "kernel" and host_indices.device != device_indices.device:
             # The mamba JIT kernel wants both index tensors on the device;
@@ -988,25 +1325,37 @@ class MambaPoolHost(HostKVCache):
             host_indices = host_indices.to(device_indices.device, non_blocking=True)
         # no ssm state on conv-only models: a 0-size batched memcpy errors
         if self.temporal_state_elem_size > 0:
-            if self._use_int8_temporal:
-                self._backup_temporal_int8(
-                    temporal_layers=temporal_layers,
+            if self._checkpoint_pool is not None:
+                self._backup_temporal_from_int8_ckpt(
                     host_indices=host_indices,
                     device_indices=device_indices,
                     io_backend=io_backend,
                 )
             else:
-                self._copy_tensor_all_layers_lf_pf(
-                    src_layers=temporal_layers,
-                    dst=self.temporal_buffer,
-                    src_indices=device_indices,
-                    dst_indices=host_indices,
-                    num_layers=self.num_mamba_layers,
-                    io_backend=io_backend,
-                    staging=self.temporal_staging_buffer,
-                    can_use_jit=self._temporal_can_use_jit,
-                    src_ptrs=self.temporal_device_ptrs,
+                temporal_layers = (
+                    self.temporal_device_layers
+                    if self.mtp_draft_buffer_infos
+                    else self.buffer_info.temporal
                 )
+                if self._use_int8_temporal:
+                    self._backup_temporal_int8(
+                        temporal_layers=temporal_layers,
+                        host_indices=host_indices,
+                        device_indices=device_indices,
+                        io_backend=io_backend,
+                    )
+                else:
+                    self._copy_tensor_all_layers_lf_pf(
+                        src_layers=temporal_layers,
+                        dst=self.temporal_buffer,
+                        src_indices=device_indices,
+                        dst_indices=host_indices,
+                        num_layers=self.num_mamba_layers,
+                        io_backend=io_backend,
+                        staging=self.temporal_staging_buffer,
+                        can_use_jit=self._temporal_can_use_jit,
+                        src_ptrs=self.temporal_device_ptrs,
+                    )
         for conv_idx in range(len(self.conv_state_shapes)):
             self._copy_tensor_all_layers_lf_pf(
                 src_layers=conv_layers[conv_idx],

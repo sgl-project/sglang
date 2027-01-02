@@ -2441,6 +2441,9 @@ class ModelRunner:
                     request_ids=self.runner_ids.request_ids(),
                 )
                 forward_batch.mamba_cow_rows = ()
+            # Both dequantize and state copy read every state layer, including
+            # slots restored from HiCache on the transfer stream.
+            self.token_to_kv_pool.layer_router.wait_for_part(STATE_PART)
             if state.ckpt_pool is not None:
                 # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
                 state.ckpt_pool.load_to_active(
@@ -2451,8 +2454,6 @@ class ModelRunner:
             else:
                 # mamba_pool is a pure PHYSICAL store; translate both COW slot ids.
                 state_ids = self.runner_ids.state_ids(pool.state_sub_pool)
-                # The copy reads every state layer of the source slot.
-                self.token_to_kv_pool.layer_router.wait_for_part(STATE_PART)
                 state.copy(
                     state_ids.ids(forward_batch.mamba_cow_src_indices),
                     state_ids.ids(forward_batch.mamba_cow_dst_indices),
