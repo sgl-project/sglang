@@ -1,6 +1,9 @@
 """CPU checks of the megakernel binding: the view is the running forward's attention
 backend and KV pool, and a source replaced after capture is caught."""
 
+import subprocess
+import sys
+import textwrap
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -435,6 +438,27 @@ class TestWeightRelayout(CustomTestCase):
             mb.MegakernelBinding(model=model).relayout_weights(
                 [mb.WeightRelayout(params=("wk.weight",))]
             )
+
+
+class TestCustomAllReduceViews(CustomTestCase):
+    def test_importing_the_views_does_not_need_tvm_ffi(self):
+        """Importing the custom all-reduce views must not import tvm_ffi: XPU has
+        none, and model_runner imports the megakernel binding on every platform."""
+        script = textwrap.dedent(
+            """
+            import importlib.abc
+            import sys
+
+            class NoTvmFfi(importlib.abc.MetaPathFinder):
+                def find_spec(self, fullname, path=None, target=None):
+                    if fullname.split(".")[0] == "tvm_ffi":
+                        raise ModuleNotFoundError(fullname)
+
+            sys.meta_path.insert(0, NoTvmFfi())
+            import sglang.srt.kernel_plugins.nvidia.collective_binding
+            """
+        )
+        subprocess.run([sys.executable, "-c", script], check=True)
 
 
 if __name__ == "__main__":
