@@ -15,6 +15,7 @@ class TestMonolithicGpuIds(unittest.TestCase):
             nnodes=nnodes,
             node_rank=node_rank,
             gpu_ids=gpu_ids,
+            enable_topology_aware_placement=False,
             stage_role=None,
             ulysses_degree=1,
             numa_node=None,
@@ -52,7 +53,12 @@ class TestMonolithicGpuIds(unittest.TestCase):
     def test_invalid_device_count_fails_before_payload_or_workers_are_created(self):
         for gpu_ids in ([], [6], [6, 2, 3]):
             args = SimpleNamespace(
-                enable_metrics=False, num_gpus=2, nnodes=1, node_rank=0, gpu_ids=gpu_ids
+                enable_metrics=False,
+                num_gpus=2,
+                nnodes=1,
+                node_rank=0,
+                gpu_ids=gpu_ids,
+                enable_topology_aware_placement=False,
             )
             with (
                 self.subTest(gpu_ids=gpu_ids),
