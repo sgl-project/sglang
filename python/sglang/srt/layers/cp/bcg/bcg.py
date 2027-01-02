@@ -77,7 +77,9 @@ def filter_prefill_cp_bcg_capture_num_tokens(
 def _slice_output_rows(output: Any, num_tokens: int) -> Any:
     if output is None:
         return None
-    if torch.is_tensor(output) or isinstance(output, PPProxyTensors):
+    if torch.is_tensor(output):
+        return output if output.shape[0] == num_tokens else output[:num_tokens]
+    if isinstance(output, PPProxyTensors):
         return output[:num_tokens]
     if isinstance(output, tuple):
         return tuple(_slice_output_rows(item, num_tokens) for item in output)
@@ -103,9 +105,13 @@ class PrefillCPBCGInput:
         if cls is PrefillCPBCGInput:
             from sglang.srt.layers.cp.bcg import get_cp_bcg_input_type
 
-            backend, _ = attention_backends_of(
-                resolved_view(runner.model_runner.server_args)
+            backend = getattr(
+                runner.model_runner, "prefill_attention_backend_str", None
             )
+            if backend is None:
+                backend, _ = attention_backends_of(
+                    resolved_view(runner.model_runner.server_args)
+                )
             return get_cp_bcg_input_type(
                 get_cp_strategy_kind(), CPAttentionBackendKind.from_string(backend)
             ).create(runner)
@@ -333,26 +339,34 @@ def execute_prefill_cp_bcg(
         else:
             hidden_states = local_output
 
-        hidden_states = cp_gather_after_forward(
-            hidden_states,
-            static_forward_batch,
-            torch.cuda.current_stream(),
-        )
-        hidden_states = _slice_output_rows(hidden_states, raw_num_tokens)
-        if aux_hidden_states is not None:
+        gather_cp_metadata = getattr(cp_input, "live_cp_metadata", None)
+        saved_cp_metadata = getattr(static_forward_batch, "attn_cp_metadata", None)
+        if gather_cp_metadata is not None:
+            static_forward_batch.attn_cp_metadata = gather_cp_metadata
+        try:
+            hidden_states = cp_gather_after_forward(
+                hidden_states,
+                static_forward_batch,
+                torch.cuda.current_stream(),
+            )
+            hidden_states = _slice_output_rows(hidden_states, raw_num_tokens)
+            if aux_hidden_states is not None:
 
-            def gather_aux(aux):
-                return _slice_output_rows(
-                    cp_gather_after_forward(
-                        aux, static_forward_batch, torch.cuda.current_stream()
-                    ),
-                    raw_num_tokens,
-                )
+                def gather_aux(aux):
+                    return _slice_output_rows(
+                        cp_gather_after_forward(
+                            aux, static_forward_batch, torch.cuda.current_stream()
+                        ),
+                        raw_num_tokens,
+                    )
 
-            if torch.is_tensor(aux_hidden_states):
-                aux_hidden_states = gather_aux(aux_hidden_states)
-            else:
-                aux_hidden_states = [gather_aux(aux) for aux in aux_hidden_states]
+                if torch.is_tensor(aux_hidden_states):
+                    aux_hidden_states = gather_aux(aux_hidden_states)
+                else:
+                    aux_hidden_states = [gather_aux(aux) for aux in aux_hidden_states]
+        finally:
+            if gather_cp_metadata is not None:
+                static_forward_batch.attn_cp_metadata = saved_cp_metadata
 
         # Mirror the DSV4 outer forward and the eager CP runner: the body
         # returns (normalized hidden states, pre-mHC-head hidden states).
