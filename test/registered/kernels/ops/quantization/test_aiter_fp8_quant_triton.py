@@ -6,8 +6,9 @@ import torch
 
 from sglang.srt.utils import is_gfx95_supported
 
-if not is_gfx95_supported():
-    pytest.skip("the aiter fp8 quant epilogues are gfx95-only", allow_module_level=True)
+pytestmark = pytest.mark.skipif(
+    not is_gfx95_supported(), reason="the aiter fp8 quant epilogues are gfx95-only"
+)
 
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import (  # noqa: E402
     silu_and_mul_fp8_per_tensor,

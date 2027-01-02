@@ -53,11 +53,11 @@ export const config = {
     ["winogrande_pct", "WinoGrande (xl dev, 1267)", "%"],
   ],
 
-  // `lmsysorg/sglang:dev` is multi-arch (amd64 + arm64), so GB300 hosts pull
+  // `lmsysorg/sglang-nightly:dev` is multi-arch (amd64 + arm64), so GB300 hosts pull
   // the same tag as H200 hosts.
   dockerImages: {
-    h200: "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
   },
 
   runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),

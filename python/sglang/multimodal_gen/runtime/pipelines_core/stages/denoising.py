@@ -24,6 +24,7 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
+    FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
@@ -34,6 +35,7 @@ from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_IMAGE_SM90_TAIL_ATTN,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
@@ -42,6 +44,11 @@ from sglang.kernels.ops.diffusion import (
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGPolicy,
+    _unwrap,
+    _wrap,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import STA_Mode
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
@@ -81,15 +88,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-    run_two_branch_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGPolicy,
-    _unwrap,
-    _wrap,
-)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
@@ -97,7 +95,11 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     world_group_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
+    run_two_branch_cfg_parallel,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     overlap_stage_outputs,
 )
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
@@ -111,6 +113,9 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import (
     apply_attention_backend_override,
     prepare_attention_backend_override,
     supports_skip_softmax,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
+    set_high_precision_comm,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
@@ -128,14 +133,19 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    is_fsdp_managed_module,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
     streams_layers_every_forward,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    is_fsdp_managed_module,
+)
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
     register_loaded_transformer,
@@ -173,8 +183,6 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context as precision_autocast_context,
 )
@@ -184,7 +192,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_precision,
 )
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     CompiledModuleRegistry,
     apply_inductor_config,
@@ -206,8 +213,10 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
     ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
+    ("lossless", QWEN_IMAGE_SM90_TAIL_ATTN),
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
@@ -805,7 +814,7 @@ class DenoisingStage(PipelineStage):
         self._step_precision = (spec, targets, layers)
 
     def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
-        """Switch attention and FP8 linears to this step's precision."""
+        """Switch attention, FP8 linears, and Ulysses comm to this step's precision."""
         if self._step_precision is None:
             return
         spec, targets, layers = self._step_precision
@@ -818,6 +827,7 @@ class DenoisingStage(PipelineStage):
             apply_attention_backend_override(layer, target)
         self.attn_backend = stage_backend or self._request_attn_backend
         set_high_precision_linear(high and spec.high_precision_linear)
+        set_high_precision_comm(high)
 
     @contextmanager
     def _step_precision_scope(self):
@@ -835,6 +845,7 @@ class DenoisingStage(PipelineStage):
                 )
             self.attn_backend = self._request_attn_backend
             set_high_precision_linear(False)
+            set_high_precision_comm(False)
 
     def _parse_attention_backend_override(
         self, name: str | None
@@ -1182,7 +1193,8 @@ class DenoisingStage(PipelineStage):
                 )
             return
         self._cache_dit_request_overrides = resolve_cache_dit_request_overrides(
-            batch.sampling_params.cache_dit_params
+            batch.sampling_params.cache_dit_params,
+            transformer=self.transformer if requested else None,
         )
         has_separate_cfg = requested and self._cache_dit_has_separate_cfg(batch)
         desired_key = (
@@ -1725,7 +1737,6 @@ class DenoisingStage(PipelineStage):
         current_model, current_guidance_scale = self._select_and_manage_model(
             t_int=t_int,
             boundary_timestep=ctx.boundary_timestep,
-            server_args=server_args,
             batch=batch,
         )
         attn_metadata = self._prepare_step_attn_metadata(
@@ -1822,6 +1833,11 @@ class DenoisingStage(PipelineStage):
 
         # 4. Run the model prediction path, including CFG when enabled.
         with maybe_nvtx_range("predict_noise", use_nvtx):
+            # Model-specific CFG overrides keep their own signatures.
+            modulations = ctx.extra.get("_precomputed_modulations")
+            prediction_kwargs = {}
+            if modulations is not None and step.current_model is self.transformer:
+                prediction_kwargs["precomputed_mod_step"] = modulations[step.step_index]
             noise_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
                 latent_model_input=latent_model_input,
@@ -1836,6 +1852,7 @@ class DenoisingStage(PipelineStage):
                 server_args=server_args,
                 guidance=ctx.guidance,
                 latents=ctx.latents,
+                **prediction_kwargs,
             )
         if server_args.comfyui_mode:
             batch.noise_pred = noise_pred
@@ -2124,7 +2141,6 @@ class DenoisingStage(PipelineStage):
         self,
         t_int: int,
         boundary_timestep: float | None,
-        server_args: ServerArgs,
         batch: Req,
     ):
         if boundary_timestep is None or t_int >= boundary_timestep:
@@ -2235,7 +2251,7 @@ class DenoisingStage(PipelineStage):
         Run the denoising loop.
         """
         ctx = self._prepare_denoising_loop(batch, server_args)
-        init_rollout_env_if_enabled(
+        rollout_env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs=ctx.image_kwargs,
             pos_cond_kwargs=ctx.pos_cond_kwargs,
@@ -2247,6 +2263,12 @@ class DenoisingStage(PipelineStage):
         # collect rollout outputs before finalization gathers or replaces latents
         finalize_rollout_if_enabled(
             batch=batch,
+            env=rollout_env,
+            rotary_emb=(
+                self._get_transformer_attr("rotary_emb")
+                if rollout_env is not None
+                else None
+            ),
             latents=ctx.latents,
             num_inference_steps=len(timesteps_cpu),
             final_timestep=ctx.timesteps.new_zeros(()),
@@ -2290,6 +2312,24 @@ class DenoisingStage(PipelineStage):
             maybe_nvtx_range("denoising_loop", use_nvtx),
             self._step_precision_scope(),
         ):
+            transformer = self.transformer
+            if (
+                self.transformer_2 is None
+                and hasattr(transformer, "precompute_timestep_modulations")
+                and quality_allows(batch.sampling_params.quality, "lossless")
+                and ctx.latents.shape[0] == 1
+                and not self._explicit_dit_layerwise_offload()
+                and not self._dit_streams_when_serving(transformer)
+                and all(
+                    b.kwargs.get("additional_t_cond") is None
+                    for b in ctx.cfg_policy.branches
+                )
+            ):
+                ctx.extra["_precomputed_modulations"] = (
+                    transformer.precompute_timestep_modulations(
+                        ctx.timesteps, dtype=ctx.target_dtype
+                    )
+                )
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
@@ -2337,6 +2377,7 @@ class DenoisingStage(PipelineStage):
                         if not ctx.is_warmup:
                             self.step_profile()
 
+        ctx.extra.pop("_precomputed_modulations", None)
         denoising_end_time = time.time()
 
         if num_timesteps > 0 and not ctx.is_warmup:
@@ -2440,6 +2481,8 @@ class DenoisingStage(PipelineStage):
             and dtype in (torch.float16, torch.bfloat16)
         ):
             kept.add(AttentionBackendEnum.FA)
+            if torch.version.hip is None:
+                kept.update(attention_layer._VARLEN_ATTN_IMPL_BACKENDS)
         return all(
             module.backend in kept
             for module in current_model.modules()
@@ -2497,6 +2540,7 @@ class DenoisingStage(PipelineStage):
         server_args: ServerArgs,
         guidance: torch.Tensor,
         latents: torch.Tensor,
+        precomputed_mod_step: torch.Tensor | None = None,
     ) -> "torch.Tensor | tuple[torch.Tensor, ...]":
         """Run all CFG branch forward passes and combine into the final noise estimate."""
         cfg_scale = server_args.pipeline_config.get_classifier_free_guidance_scale(
@@ -2511,13 +2555,18 @@ class DenoisingStage(PipelineStage):
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
             ):
+                step_kwargs = branch.kwargs
+                if precomputed_mod_step is not None:
+                    step_kwargs = dict(
+                        step_kwargs, precomputed_modulations=precomputed_mod_step
+                    )
                 raw = self._predict_noise(
                     current_model=current_model,
                     latent_model_input=latent_model_input,
                     timestep=timestep,
                     target_dtype=target_dtype,
                     guidance=guidance,
-                    **branch.kwargs,
+                    **step_kwargs,
                 )
             pred_t = _wrap(raw)
             if len(pred_t) == 1:
@@ -2796,11 +2845,7 @@ class DenoisingStage(PipelineStage):
                 attention_backend_config=server_args.attention_backend_config,
                 ring_degree=server_args.ring_degree,
             )
-        elif self.attn_backend.get_enum() in [
-            AttentionBackendEnum.BLOCK_SPARSE_ATTN,
-            AttentionBackendEnum.RAIN_FUSION_ATTN,
-            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
-        ]:
+        elif self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
             sparse_config = server_args.attention_backend_config or {}
             raw_latent_shape = batch.raw_latent_shape
             patch_size = server_args.pipeline_config.dit_config.patch_size
@@ -2814,25 +2859,16 @@ class DenoisingStage(PipelineStage):
                 else:
                     patch_size = (patch_size, patch_size, patch_size)
 
-            if self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
-                metadata_kwargs = dict(sparse_config)
-                metadata_kwargs.update(
-                    current_timestep=i,
-                    num_steps=None if timesteps is None else len(timesteps),
-                    raw_latent_shape=raw_latent_shape,
-                    patch_size=patch_size,
-                )
-                if metadata_kwargs.get("video_spans") is not None:
-                    metadata_kwargs["raw_latent_shape"] = None
-                attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
-            else:
-                attn_metadata = self.attn_metadata_builder.build(
-                    current_timestep=i,
-                    skip_first_steps=sparse_config.get("skip_first_steps", 10),
-                    sparsity=sparse_config.get("sparsity", 0.2),
-                    raw_latent_shape=raw_latent_shape,
-                    patch_size=patch_size,
-                )
+            metadata_kwargs = dict(sparse_config)
+            metadata_kwargs.update(
+                current_timestep=i,
+                num_steps=None if timesteps is None else len(timesteps),
+                raw_latent_shape=raw_latent_shape,
+                patch_size=patch_size,
+            )
+            if metadata_kwargs.get("video_spans") is not None:
+                metadata_kwargs["raw_latent_shape"] = None
+            attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
         else:
             # attn_metadata can be None for SDPA attention backend
             return None
@@ -2931,7 +2967,9 @@ class DenoisingStage(PipelineStage):
         dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
         for runner in self._bcg_runners.values():
             runner.reset(disabled_reason=reason)
-        if dropped:
+        if dropped and reason == "scheduler shutdown":
+            logger.debug("[Diffusion BCG] %s: dropped %d graph(s)", reason, dropped)
+        elif dropped:
             logger.warning(
                 "[Diffusion BCG] %s after capture: dropped %d graph(s); "
                 "requests run eager until restart.",

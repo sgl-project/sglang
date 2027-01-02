@@ -38,9 +38,10 @@ The GLM-4.5V offers models in various sizes and architectures, optimized for dif
 
 **Interactive Command Generator**: Use the interactive configuration generator below to customize your deployment settings. Select your hardware platform, model size, quantization method, and other options to generate the appropriate launch command.
 
-import { GLM45VDeployment } from "/src/snippets/autoregressive/glm-45v-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/zai-org/glm-45v.jsx";
 
-<GLM45VDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 - **TTFT Optimization** : Pass `--mm-feature-transport cuda_ipc` to use CUDA IPC for transferring multimodal features, which significantly improves TTFT. This consumes additional memory and may require adjusting `--mem-fraction-static` and/or `--max-running-requests`. (additional memory is proportional to image size * number of images in current running requests.)
@@ -57,7 +58,7 @@ import { GLM45VDeployment } from "/src/snippets/autoregressive/glm-45v-deploymen
 **Example with full multimodal optimizations:**
 ```bash Command
 SGLANG_VLM_CACHE_SIZE_MB=0 \
-python -m sglang.launch_server \
+sglang serve \
   --mm-feature-transport cuda_ipc \
   --model-path zai-org/GLM-4.5V \
   --host 0.0.0.0 \
@@ -261,7 +262,7 @@ Generated text: A person wearing blue gloves is using a microscope. They are adj
 GLM-4.5V supports thinking mode for enhanced reasoning. Enable thinking mode during deployment:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-4.5V \
   --reasoning-parser glm45 \
   --tp 4 \
@@ -337,7 +338,7 @@ response = client.chat.completions.create(
 GLM-4.5V supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-4.5V \
   --reasoning-parser glm45 \
   --tool-call-parser glm \

@@ -85,7 +85,7 @@ Contributions are welcome, from bug fixes and documentation to model support and
 
 ### Development setup
 
-Start from the `lmsysorg/sglang:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
+Start from the `lmsysorg/sglang-nightly:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
 
 ```bash
 pip install -e "python"

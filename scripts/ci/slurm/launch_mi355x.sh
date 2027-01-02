@@ -152,6 +152,13 @@ emit("MAXTOK", rt.get("max_total_tokens", ""))
 emit("CHUNK", rt["chunked_prefill_size"])
 # swa is DSV4-specific; emit empty when a model omits it so the flag is dropped.
 emit("SWA", rt.get("swa_full_tokens_ratio", ""))
+# --disable-radix-cache used to be hardcoded into both role strings. The default
+# reproduces that, so every recipe that omits the key keeps its argv byte-identical.
+# A HiCache recipe MUST set `disable_radix_cache: false`: server_args
+# _handle_cache_compatibility raises on enable-hierarchical-cache + disable-radix-cache.
+# Only the prefill role is affected in practice -- the PD hook force-disables the
+# radix cache on a decode server anyway unless --disaggregation-decode-enable-radix-cache.
+emit("NORADIX", 1 if rt.get("disable_radix_cache", True) else 0)
 # 1 when the recipe carries a `model:` block (env + server_args written to
 # model_flags.sh); 0 for the DSV4 recipes, which keep the hardcoded DSV4 path.
 emit("HAS_MODEL", 1 if r.get("model") else 0)
@@ -282,8 +289,17 @@ if [[ "$SGLANG_USE_CHECKOUT_RUNTIME" == "1" ]]; then
     mkdir -p "$CHECKOUT_STAGE"
     # See install_checkout_sglang.sh: tar exit 1 is a warning ("file changed as
     # we read it", raised spuriously by NFS attribute caching), 2+ is an error.
+    # .git is ~2 GB of the ~2.2 GB tree and $HOME has a per-user quota. When the
+    # workspace is under $HOME, containers already see it via /host_home, so they
+    # copy .git from there instead of from the stage (setuptools-scm needs tags).
+    CHECKOUT_GIT_EXCLUDE='./.git/config'
+    CHECKOUT_GIT=""
+    if [[ "$GITHUB_WORKSPACE" == "$HOME"/* && -d "$GITHUB_WORKSPACE/.git" ]]; then
+        CHECKOUT_GIT_EXCLUDE='./.git'
+        CHECKOUT_GIT="/host_home/${GITHUB_WORKSPACE#"$HOME"/}/.git"
+    fi
     set +e
-    tar --exclude='__pycache__' --exclude='*.pyc' --exclude='.git/config' \
+    tar --exclude='__pycache__' --exclude='*.pyc' --exclude="$CHECKOUT_GIT_EXCLUDE" \
         -C "$GITHUB_WORKSPACE" -cf - . | tar -C "$CHECKOUT_STAGE" -xf -
     STAGE_TAR_RC=("${PIPESTATUS[@]}")
     set -e
@@ -300,7 +316,7 @@ if [[ "$SGLANG_USE_CHECKOUT_RUNTIME" == "1" ]]; then
         echo "       tar rc were create=${STAGE_TAR_RC[0]} extract=${STAGE_TAR_RC[1]}" >&2
         exit 1
     fi
-    CHECKOUT_DOCKER_ARGS="$CHECKOUT_DOCKER_ARGS -e SGLANG_CHECKOUT_SHA=$CHECKOUT_SHA -v $CHECKOUT_STAGE:/sglang-checkout:ro"
+    CHECKOUT_DOCKER_ARGS="$CHECKOUT_DOCKER_ARGS -e SGLANG_CHECKOUT_SHA=$CHECKOUT_SHA -e SGLANG_CHECKOUT_GIT=$CHECKOUT_GIT -v $CHECKOUT_STAGE:/sglang-checkout:ro"
 else
     echo "SGLANG_USE_CHECKOUT_RUNTIME=0; using sglang package baked into image."
 fi
@@ -544,6 +560,10 @@ KV_FLAG=""
 PREFILL_TAIL="$PREFILL_DPEP$EXTRA_COMMON$(sp "$WECOMMON")$(sp "$PEXTRA")"
 DECODE_TAIL="$DECODE_DPEP$EXTRA_COMMON$(sp "$WECOMMON")$(sp "$DEXTRA")"
 echo "prefill tail:${PREFILL_TAIL:-<none>} | decode tail:${DECODE_TAIL:-<none>} (pep=$PEP pdp=$PDP dep=$DEP ddp=$DDP mtp=$MTP_ENABLED)"
+# Carries its own leading space so that with the default (NORADIX=1) the role
+# strings below render exactly as the previous hardcoded text.
+RADIX_FLAG=""
+[[ "$NORADIX" == "1" ]] && RADIX_FLAG=" --disable-radix-cache"
 
 if [[ "$HAS_MODEL" == "1" ]]; then
     # Generic path (e.g. Kimi): attention + swa from the recipe, model parsers /
@@ -556,12 +576,12 @@ if [[ "$HAS_MODEL" == "1" ]]; then
     [[ -n "$DATTN" ]] && ATTN_FLAGS="$ATTN_FLAGS --decode-attention-backend $DATTN"
     SWA_FLAG=""
     [[ -n "$SWA" ]] && SWA_FLAG=" --swa-full-tokens-ratio $SWA"
-    PREFILL_COMMON_FLAGS="--trust-remote-code --tp $PTP --disable-radix-cache \
+    PREFILL_COMMON_FLAGS="--trust-remote-code --tp $PTP$RADIX_FLAG \
 $ATTN_FLAGS --max-running-requests $PMAXREQ --page-size $PAGE \
 --mem-fraction-static $PMEMFRAC$SWA_FLAG \
 --chunked-prefill-size $PCHUNK \
 --disaggregation-transfer-backend $XFER --disaggregation-ib-device $IB$KV_FLAG$PREFILL_TAIL"
-    DECODE_COMMON_FLAGS="--trust-remote-code --tp $DTP --disable-radix-cache \
+    DECODE_COMMON_FLAGS="--trust-remote-code --tp $DTP$RADIX_FLAG \
 $ATTN_FLAGS --max-running-requests $DMAXREQ --page-size $PAGE \
 --mem-fraction-static $DMEMFRAC$SWA_FLAG \
 --chunked-prefill-size $CHUNK \
@@ -569,13 +589,13 @@ $ATTN_FLAGS --max-running-requests $DMAXREQ --page-size $PAGE \
 else
     # DSV4 path: for EP<=8 recipes (PTP==DTP, no wide_ep) both role strings equal
     # the pre-Kimi launcher's COMMON_FLAGS exactly.
-    PREFILL_COMMON_FLAGS="--trust-remote-code --tp $PTP --disable-radix-cache \
+    PREFILL_COMMON_FLAGS="--trust-remote-code --tp $PTP$RADIX_FLAG \
 --attention-backend $ATTN --max-running-requests $PMAXREQ --page-size $PAGE \
 --mem-fraction-static $PMEMFRAC --swa-full-tokens-ratio $SWA \
 --chunked-prefill-size $PCHUNK --disable-shared-experts-fusion \
 --tool-call-parser deepseekv4 --reasoning-parser deepseek-v4 \
 --disaggregation-transfer-backend $XFER --disaggregation-ib-device $IB$KV_FLAG$PREFILL_TAIL"
-    DECODE_COMMON_FLAGS="--trust-remote-code --tp $DTP --disable-radix-cache \
+    DECODE_COMMON_FLAGS="--trust-remote-code --tp $DTP$RADIX_FLAG \
 --attention-backend $ATTN --max-running-requests $DMAXREQ --page-size $PAGE \
 --mem-fraction-static $DMEMFRAC --swa-full-tokens-ratio $SWA \
 --chunked-prefill-size $CHUNK --disable-shared-experts-fusion \
@@ -704,7 +724,27 @@ if (( _tar_rc[0] > 1 || _tar_rc[1] != 0 )); then
   exit 1
 fi
 
+# When the stage leaves out .git, copy the runner's own (minus config, which the
+# stage never carried) to local disk: git straight on NFS is too slow, version
+# resolution takes ~37 s against setuptools-scm's 40 s timeout.
+if [[ -n "${SGLANG_CHECKOUT_GIT:-}" ]]; then
+  if [[ ! -f "$SGLANG_CHECKOUT_GIT/HEAD" ]]; then
+    echo "[checkout-sglang] ERROR: no git metadata at $SGLANG_CHECKOUT_GIT" >&2
+    exit 1
+  fi
+  rm -rf "$RUNTIME_CHECKOUT/.git"
+  cp -r "$SGLANG_CHECKOUT_GIT" "$RUNTIME_CHECKOUT/.git"
+  rm -f "$RUNTIME_CHECKOUT/.git/config"
+fi
+
 git config --global --add safe.directory "$RUNTIME_CHECKOUT" || true
+if [[ -n "${SGLANG_CHECKOUT_SHA:-}" ]]; then
+  _git_sha="$(git -C "$RUNTIME_CHECKOUT" rev-parse HEAD)"
+  if [[ "$_git_sha" != "$SGLANG_CHECKOUT_SHA" ]]; then
+    echo "[checkout-sglang] ERROR: git HEAD $_git_sha != staged $SGLANG_CHECKOUT_SHA" >&2
+    exit 1
+  fi
+fi
 
 # The ROCm pyproject variant is the one used by AMD CI. Mutate only the private
 # /tmp copy so prefill/decode/bench never race on the read-only checkout mount.
@@ -1848,15 +1888,11 @@ EOF
     # finish; it does not cover a hard SIGKILL or a severed connection.
     spur_cleanup_on_exit() {
         [[ "${SPUR_LEG_JOB_ID:-}" =~ ^[0-9]+$ ]] || return 0
-        local _nodes
-        _nodes=$(scontrol show job "$SPUR_LEG_JOB_ID" 2>/dev/null \
-            | tr ' ' '\n' | sed -n 's/^NodeList=//p' | tr ',' '\n' | grep -vx '(null)' || true)
-        for _n in $_nodes; do
-            echo "[launch] reaping containers on $_n for spur job $SPUR_LEG_JOB_ID" >&2
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
-                'docker rm -f mi355x_prefill mi355x_decode mi355x_bench' \
-                >/dev/null 2>&1 || true
-        done
+        # This usually runs after the job has ended, and Spur keeps reporting
+        # its NodeList, so a node may already be running the next leg's
+        # mi355x_* containers; spur_reap.sh removes only this job's, by the
+        # spur_job_id label, and bounds each node so scancel is not held up.
+        bash "$SCRIPT_DIR/spur_reap.sh" "$SPUR_LEG_JOB_ID" || true
         scancel "$SPUR_LEG_JOB_ID" 2>/dev/null || true
     }
 

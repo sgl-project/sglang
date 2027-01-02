@@ -19,7 +19,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
 def test_default_runner_baseline(monkeypatch, runner):
     monkeypatch.setenv("RUNNER_NAME", runner)
     config = BaselineConfig.load(get_perf_baseline_path("b200"))
-    assert config.scenarios["flux2_modelopt_nvfp4_t2i"].expected_e2e_ms == 1990.84
+    assert config.scenarios["flux2_modelopt_nvfp4_t2i"].expected_e2e_ms == 1400.0
     assert (
         config.scenarios["qwen_image_2512_modelopt_nvfp4_t2i"].expected_e2e_ms
         == 9650.06
@@ -148,7 +148,9 @@ def test_runner_baseline_enforces_e2e_boundary(monkeypatch, runner):
         ("h100-computable-e-gpu-7", "h100-computable-e-"),
     ],
 )
-def test_h100_runner_override_only_raises_listed_metrics(monkeypatch, runner, prefix):
+def test_h100_runner_override_only_raises_listed_metrics(
+    monkeypatch, runner, prefix, capsys
+):
     monkeypatch.delenv("RUNNER_NAME", raising=False)
     path = get_perf_baseline_path("h100")
     default = BaselineConfig.load(path)
@@ -156,6 +158,9 @@ def test_h100_runner_override_only_raises_listed_metrics(monkeypatch, runner, pr
         overrides = json.load(fh)["runner_overrides"][prefix]
     monkeypatch.setenv("RUNNER_NAME", runner)
     pool = BaselineConfig.load(path)
+    assert capsys.readouterr().out == ""
+    assert default.runner_prefix is None
+    assert pool.runner_prefix == prefix
     assert overrides
     for name, scenario in default.scenarios.items():
         expected = {}

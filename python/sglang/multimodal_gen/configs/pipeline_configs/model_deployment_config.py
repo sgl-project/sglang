@@ -12,14 +12,17 @@ OffloadComponentName = Literal["dit", "text_encoder", "image_encoder", "vae"]
 @dataclass(frozen=True)
 class ModelDeploymentConfig:
     dit_layerwise_offload_modes: tuple[Literal["auto", "memory"], ...] = ()
+    # True allows auto mode to fall back to layerwise offload when weights
+    # overflow the card without changing memory-mode placement on larger GPUs.
+    dit_layerwise_fallback_on_overflow: bool = False
     # False: auto-tuning never selects layerwise offload for auxiliary components
     # (encoders, VAE). Explicit choices still go through model validation.
     auto_auxiliary_layerwise_offload: bool = True
     auto_dit_offload_prefetch_size: float | None = None
     keep_resident_min_available_gb: float | None = None
-    # Per-model resident defaults. Auto mode additionally keeps an image DiT
-    # resident above the image workload memory threshold; video DiT placement
-    # stays with the model's FSDP/layerwise policy.
+    # Fallback residency for offline/no-warmup deployments. Eligible server
+    # warmup paths start load-safe and replace these coarse thresholds with a
+    # measured per-phase placement plan before reporting ready.
     keep_resident_components: tuple[OffloadComponentName, ...] = ("vae",)
     # GiB of one DiT's weights as served, before tensor parallelism. Auto mode
     # reserves it on top of keep_resident_min_available_gb for every DiT a

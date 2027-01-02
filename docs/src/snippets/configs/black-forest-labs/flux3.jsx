@@ -6,7 +6,7 @@ const modelOf = (s) => s.variant === "distilled"
   : "black-forest-labs/flux-3-image-klein-base";
 const hardware = [
   { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
-  { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "consumer" },
+  { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "blackwell" },
   { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
 ];
 const hardwareLabels = { rtx5090: "RTX 5090", rtxpro6000: "RTX PRO 6000", h100: "H100", h200: "H200", b200: "B200", b300: "B300", gb200: "GB200", gb300: "GB300", arc_b: "BMG" };
@@ -50,7 +50,7 @@ const measuredProfiles = [
   ...["base", "distilled"].flatMap((variant) =>
     ["exact", "lossless"].map((quality) => ({
       hw: "arc_b", variant, quant: "bf16", mode: "t2i",
-      gpus_per_node: 2, tp_size: 2, attention: "fa", quality,
+      gpus_per_node: 2, tp_size: 2, placement: "auto", attention: "fa", quality,
     }))),
 ].map((recipe, index) => ({
   id: `measured-${index}`, nodes: 1, gpus_per_node: 1,
@@ -82,7 +82,7 @@ return {
     {
       id: "variant",
       title: "Model",
-      scope: "serve",
+      scope: "base",
       description:
         "Base and distilled are self-contained repositories. Base uses CFG; distilled is a flow map without CFG.",
       default: "base",
@@ -133,7 +133,7 @@ return {
       description: "A 1 MP, batch-1 workload fits resident on RTX 5090. Larger references or batches need additional headroom; use auto or offload when necessary.",
       default: "resident",
       options: [
-        { id: "auto", label: "Auto", flags: [] },
+        { id: "auto", label: "Auto", flags: [], recommendedWhen: (s) => s.hw === "arc_b" },
         {
           id: "offload",
           label: "CPU offload",
@@ -146,7 +146,7 @@ return {
           id: "resident",
           label: "GPU resident",
           flags: ["--component-residency all=resident"],
-          recommendedWhen: (s) => s.hw !== "rtx5090" || Number(s.batch_size) === 1,
+          recommendedWhen: (s) => s.hw !== "arc_b" && (s.hw !== "rtx5090" || Number(s.batch_size) === 1),
         },
       ],
     },
@@ -280,7 +280,8 @@ return {
       const errors = resource.validateTopology(s, topology);
       const gpus = Number(s.gpus_per_node) || 1;
       const parallel = [];
-      if (gpus > 1) parallel.push(`--num-gpus ${gpus}`, `--tp-size ${topology.tp_size}`);
+      if (gpus > 1) parallel.push(`--num-gpus ${gpus}`);
+      if (topology.tp_size > 1) parallel.push(`--tp-size ${topology.tp_size}`);
       if (topology.ulysses_degree > 1) parallel.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (s.quant !== "bf16") parallel.push(`--model-variant ${s.quant}`);
       if (Number(s.batch_size) > 1) {
@@ -292,13 +293,14 @@ return {
       const selected = { ...s, ...topology, attention };
       const best = graphRuns.find(({ execution, ...shape }) => matches(shape, selected));
       selected.execution = s.execution === "auto" ? best?.execution || "eager" : s.execution;
-      if (!(s.hw === "arc_b" && s.attention === "auto")) {
+      const defaultAttn = s.hw === "rtx5090" ? "sdpa" : ["h100", "h200"].includes(s.hw) ? "fa" : null;
+      if (!(s.hw === "arc_b" && s.attention === "auto") && !(s.attention === "auto" && attention === defaultAttn)) {
         parallel.push(`--attention-backend ${attention === "sdpa" ? "torch_sdpa" : "fa"}`);
       }
       if (selected.execution === "bcg") {
         const warmup = { quality: s.quality };
         if (s.mode === "i2i") Object.assign(warmup, { flux3_mode: "i2i", image_path: ["{{WARMUP_IMAGE}}"] });
-        parallel.push("--enable-breakable-cuda-graph", "--warmup-mode server",
+        parallel.push("--enable-breakable-cuda-graph",
           "--warmup-resolutions 1024x1024", `--warmup-sampling-params '${JSON.stringify(warmup)}'`);
       }
       const verified = measuredProfiles.some((recipe) => matches(recipe, selected));

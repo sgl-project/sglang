@@ -20,14 +20,14 @@ from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import GenerationResult
-from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     PerformanceLogger,
     RequestMetrics,
 )
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
@@ -190,7 +190,17 @@ def generate_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None
             }
         )
 
-    sampling_params_kwargs.update(sampling_params_cls.get_cli_args(args))
+    cli_sampling_params = sampling_params_cls.get_cli_args(args)
+    config_spectrum_params = sampling_params_kwargs.get("spectrum_params")
+    cli_spectrum_params = cli_sampling_params.get("spectrum_params")
+    if isinstance(config_spectrum_params, dict) and isinstance(
+        cli_spectrum_params, dict
+    ):
+        cli_sampling_params["spectrum_params"] = {
+            **config_spectrum_params,
+            **cli_spectrum_params,
+        }
+    sampling_params_kwargs.update(cli_sampling_params)
     _apply_output_file_path_override(args, sampling_params_kwargs)
     sampling_params_kwargs["request_id"] = generate_request_id()
     if sampling_params_kwargs.get("use_diffusion_decoder", False):

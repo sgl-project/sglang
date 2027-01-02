@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
+from sglang.srt.utils import get_device_sm, is_gfx95_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
@@ -32,6 +32,7 @@ try:
 except ImportError:
     KERNELS_AVAILABLE = False
 
+register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 # backend-specific: the gfx95 TP4 launch config only applies on MI35x.
@@ -51,7 +52,7 @@ def _make_tensors(N, T, H, HV, K, V, device="cuda", seed=2025):
     indices = torch.arange(N, dtype=torch.int32, device=device)
     initial_state = torch.randn(N, HV, K, V, dtype=torch.float, device=device)
     cu_seqlens = torch.arange(0, N * T + 1, T, dtype=torch.int32, device=device)
-    return A_log, dt_bias, a, b, q, k, v, initial_state, indices, cu_seqlens
+    return (A_log, dt_bias, q, k, v, a, b), initial_state, indices, cu_seqlens
 
 
 def run_reference(
@@ -119,6 +120,9 @@ def run_fused_mtp(
     intermediate_state_indices=None,
     cache_steps=None,
     retrieve_parent_token=None,
+    u_states_buffer=None,
+    k_states_buffer=None,
+    g_states_buffer=None,
 ):
     """Fused: fused_sigmoid_gating_delta_rule_update."""
     return fused_sigmoid_gating_delta_rule_update(
@@ -141,6 +145,9 @@ def run_fused_mtp(
         intermediate_state_indices=intermediate_state_indices,
         cache_steps=cache_steps,
         retrieve_parent_token=retrieve_parent_token,
+        u_states_buffer=u_states_buffer,
+        k_states_buffer=k_states_buffer,
+        g_states_buffer=g_states_buffer,
     )
 
 
@@ -151,38 +158,16 @@ def test_fused_gdn_mtp_precision(N: int, T: int):
     """Compare fused MTP output against reference."""
     H, HV, K, V = 16, 32, 128, 128
 
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
 
     state_ref = state.clone()
     state_fused = state.clone()
 
     out_ref = run_reference(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_ref,
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state_ref, indices, cu_seqlens, disable_state_update=True
     )
     out_fused = run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_fused,
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state_fused, indices, cu_seqlens, disable_state_update=True
     )
 
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
@@ -193,35 +178,13 @@ def test_fused_gdn_mtp_precision(N: int, T: int):
 def test_qwen35_tp4_fused_gdn_mtp_precision(N: int):
     """Exercise the gfx950 TP4 launch shape against the reference path."""
     T, H, HV, K, V = 4, 4, 16, 128, 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
 
     out_ref = run_reference(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state.clone(),
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state.clone(), indices, cu_seqlens, disable_state_update=True
     )
     out_fused = run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state.clone(),
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state.clone(), indices, cu_seqlens, disable_state_update=True
     )
 
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
@@ -265,9 +228,7 @@ def test_sm90_verify_launch_is_bit_exact(
 ):
     """The tuned SM90 verify launch matches the BV=32 launch bit for bit."""
     K = V = 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     retrieve_parent_token = None
     if tree:
         # Random draft tree: token i > 0 reads the cached state of an earlier token.
@@ -281,13 +242,7 @@ def test_sm90_verify_launch_is_bit_exact(
         )
         buffer = torch.zeros(N, T, HV, V, K, dtype=torch.float32, device="cuda")
         out = run_fused_mtp(
-            A_log,
-            dt_bias,
-            q,
-            k,
-            v,
-            a,
-            b,
+            *inputs,
             state.clone(),
             indices,
             cu_seqlens,
@@ -307,6 +262,195 @@ def test_sm90_verify_launch_is_bit_exact(
     assert torch.equal(states_tuned, states_default)
 
 
+_requires_sm120 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 120,
+    reason="requires SM120",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm120_verify_launch_config_is_narrow(monkeypatch):
+    assert recurrent_module._is_sm120 == (
+        torch.version.hip is None and get_device_sm() == 120
+    )
+    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm103", "_is_sm107"):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm120", True)
+    # Lossless tuple verify (dense_verify=False): narrow tiles through N<=64.
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(16, 16, 48, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(17, 16, 32, 128, 128, False, True) == (16, 1)
+    assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (16, 1)
+    assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
+    # Dense snapshot / tree verify (dense_verify=True): BV=8 only for small
+    # grids (N*HV <= 64).
+    assert _select_recurrent_launch_config(
+        1, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        2, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        1, 16, 48, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        8, 4, 8, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        9, 4, 8, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        4, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        8, 16, 48, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        32, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
+
+
+@_requires_sm120
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 3, 16, 64])
+@pytest.mark.parametrize("T", [4, 16])
+@pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
+@pytest.mark.parametrize("tree", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_sm120_verify_launch_is_bit_exact(
+    N: int,
+    T: int,
+    H: int,
+    HV: int,
+    tree: bool,
+    state_dtype: torch.dtype,
+):
+    _check_verify_launch(
+        N,
+        T,
+        H,
+        HV,
+        dense_bv=8 if N * HV <= 64 else 32,
+        tuple_bv=8 if N <= 16 else 16,
+        state_dtype=state_dtype,
+        tree=tree,
+    )
+
+
+def _check_verify_launch(
+    N, T, H, HV, *, dense_bv, tuple_bv, state_dtype=torch.float32, tree=False
+):
+    K = V = 128
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
+    state = state.to(state_dtype)
+    retrieve_parent_token = None
+    if tree:
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    def run(*, tuples, expected_bv, baseline=False):
+        def select(*args, **kwargs):
+            if baseline:
+                return 32, 1
+            config = _select_recurrent_launch_config(*args, **kwargs)
+            assert kwargs["dense_verify"] == (not tuples)
+            assert config == (expected_bv, 1)
+            return config
+
+        if tuples:
+            buffers = dict(
+                u_states_buffer=torch.zeros(
+                    N, T, HV, V, dtype=torch.float32, device="cuda"
+                ),
+                k_states_buffer=torch.zeros(
+                    N, T, HV, K, dtype=torch.float32, device="cuda"
+                ),
+                g_states_buffer=torch.zeros(
+                    N, T, HV, dtype=torch.float32, device="cuda"
+                ),
+            )
+        else:
+            buffers = dict(
+                intermediate_states_buffer=torch.zeros(
+                    N, T, HV, V, K, dtype=state_dtype, device="cuda"
+                )
+            )
+        with patch.object(
+            recurrent_module, "_select_recurrent_launch_config", side_effect=select
+        ) as launch:
+            out = run_fused_mtp(
+                *inputs,
+                state.clone(),
+                indices,
+                cu_seqlens,
+                disable_state_update=True,
+                intermediate_state_indices=indices,
+                cache_steps=T,
+                retrieve_parent_token=retrieve_parent_token,
+                **buffers,
+            )
+        launch.assert_called()
+        return (out, *buffers.values())
+
+    def check(tuples, bv):
+        actual = run(tuples=tuples, expected_bv=bv)
+        if not tuples or bv != 32:
+            reference = run(tuples=tuples, expected_bv=bv, baseline=True)
+            for got, expected in zip(actual, reference, strict=True):
+                assert torch.equal(got, expected)
+        return actual[0]
+
+    dense = check(False, dense_bv)
+    if not tree:
+        assert torch.equal(check(True, tuple_bv), dense)
+
+
+_requires_sm103 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 103,
+    reason="requires SM103",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm103_verify_launch_config_is_narrow(monkeypatch):
+    assert recurrent_module._is_sm103 == (
+        torch.version.hip is None and get_device_sm() == 103
+    )
+    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm107", "_is_sm120"):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm103", True)
+
+    def select(n=1, *, dim=128, kda=False, verify=True, **kwargs):
+        return _select_recurrent_launch_config(
+            n, 16, 48, dim, dim, kda, verify, **kwargs
+        )
+
+    for dense, limit in ((False, 8), (True, 64)):
+        for n in (1, limit):
+            assert select(n, dense_verify=dense) == (4, 1)
+        assert select(limit + 1, dense_verify=dense) == (32, 1)
+        assert select(has_tree_mask=True, dense_verify=dense) == (32, 1)
+
+    assert select(16) == (32, 1)
+    assert select(bf16_io_fp32_state=False) == (32, 1)
+    assert select(verify=False) == (32, 1)
+    assert select(kda=True) == (32, 1)
+    assert select(dim=64) == (32, 1)
+
+
+@_requires_sm103
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 3, 8, 16, 64])
+@pytest.mark.parametrize("T", [4, 8, 16])
+@pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
+def test_sm103_verify_launch_is_bit_exact(N: int, T: int, H: int, HV: int):
+    _check_verify_launch(N, T, H, HV, dense_bv=4, tuple_bv=4 if N <= 8 else 32)
+
+
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
 @pytest.mark.parametrize("N", [1, 16, 128])
 def test_mtp_single_step_decode(N: int):
@@ -314,38 +458,16 @@ def test_mtp_single_step_decode(N: int):
     T = 1
     H, HV, K, V = 16, 32, 128, 128
 
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
 
     state_ref = state.clone()
     state_fused = state.clone()
 
     out_ref = run_reference(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_ref,
-        indices,
-        cu_seqlens,
-        disable_state_update=False,
+        *inputs, state_ref, indices, cu_seqlens, disable_state_update=False
     )
     out_fused = run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_fused,
-        indices,
-        cu_seqlens,
-        disable_state_update=False,
+        *inputs, state_fused, indices, cu_seqlens, disable_state_update=False
     )
 
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
@@ -367,21 +489,13 @@ def test_verify_scratch_pitch_uses_allocated_steps():
     N, T, ALLOCATED = 2, 4, 8
     H, HV, K, V = 16, 32, 128, 128
 
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     buffer = torch.full(
         (N + 1, ALLOCATED, HV, V, K), float("nan"), dtype=torch.float32, device="cuda"
     )
 
     run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
+        *inputs,
         state,
         indices,
         cu_seqlens,
@@ -403,9 +517,7 @@ def test_pp_spec_padded_entry_writes_no_request_row():
 
     pool_size, T = 3, 4
     H, HV, K, V = 16, 32, 128, 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        2, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(2, T, H, HV, K, V)
     indices[1] = -1  # the second entry pads the batch
     req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
     # one scratch row per request row (1..pool_size) plus row 0
@@ -418,13 +530,7 @@ def test_pp_spec_padded_entry_writes_no_request_row():
         )
 
     run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
+        *inputs,
         state,
         indices,
         cu_seqlens,
@@ -449,9 +555,7 @@ def test_verify_scratch_in_padded_request_entry():
     N, T, ALLOCATED, units, layer = 3, 4, 5, 6, 1
     H, HV, K, V = 4, 8, 128, 128
     state_bytes = HV * V * K * 4
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     indices[1] = -1  # a padded entry, whose scratch row is the row-0 sink
     rows = torch.tensor([4, 0, 2], dtype=torch.int32, device="cuda")
 
@@ -476,13 +580,7 @@ def test_verify_scratch_in_padded_request_entry():
 
     def verify(buffer):
         run_fused_mtp(
-            A_log,
-            dt_bias,
-            q,
-            k,
-            v,
-            a,
-            b,
+            *inputs,
             state,
             indices,
             cu_seqlens,

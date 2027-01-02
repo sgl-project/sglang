@@ -25,8 +25,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=95, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=135, stage="base-b", runner_config="1-gpu-small-amd")
+register_cuda_ci(est_time=95, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=135, stage="extra-a", runner_config="1-gpu-small-amd")
 
 PROMPTS = [
     "What is the capital of France? Answer in one sentence.",
@@ -187,7 +187,7 @@ class TestEagle3MultiLoRA(CustomTestCase):
 
     def test_speculation_is_active(self):
         self._generate(PROMPTS, [ADAPTERS[0][0]] * len(PROMPTS))
-        info = requests.get(self.base_url + "/get_server_info").json()
+        info = requests.get(self.base_url + "/server_info").json()
         accept_length = info["internal_states"][0]["avg_spec_accept_length"]
         self.assertGreater(
             accept_length,
