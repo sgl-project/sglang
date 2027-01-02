@@ -1358,11 +1358,12 @@ class GroupCoordinator:
             reg_reduce_scatter_tensor(output, input, group_name=self.unique_name)
 
     def _has_aiter_custom_reduce_scatter(self) -> bool:
+        if self._deterministic_collectives_enabled():
+            return False
         ca_comm = self.ca_comm
         return (
             ca_comm is not None
             and not getattr(ca_comm, "disabled", True)
-            and hasattr(ca_comm, "should_custom_ar")
             and hasattr(ca_comm, "reduce_scatter")
         )
 
@@ -1385,12 +1386,20 @@ class GroupCoordinator:
         ):
             return False
         ca_comm = self.ca_comm
-        # input is the full (pre-reduce) buffer; should_custom_ar bounds its size.
-        if not ca_comm.should_custom_ar(input):
+        if (
+            input.shape[0] != output.shape[0] * self.world_size
+            or input.numel() != output.numel() * self.world_size
+        ):
             return False
-        # Equal-chunk only: input rows must split evenly into world_size chunks
-        # matching the per-rank output rows.
-        if input.shape[0] != output.shape[0] * self.world_size:
+        # Newer AITER checks the input pool limit and alignment for the
+        # scatter dimension independently of the all-reduce cutoff.
+        should_custom_rs = getattr(ca_comm, "should_custom_rs", None)
+        if should_custom_rs is not None:
+            if not should_custom_rs(input, 0):
+                return False
+        elif not hasattr(ca_comm, "should_custom_ar") or not ca_comm.should_custom_ar(
+            input
+        ):
             return False
         if getattr(ca_comm, "_IS_CAPTURING", False):
             if torch.cuda.is_current_stream_capturing():
