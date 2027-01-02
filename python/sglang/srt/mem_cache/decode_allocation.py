@@ -366,7 +366,7 @@ def allocate_host_receive(
     num_tokens = ceil_align(seq_len, page_size)
     required_tokens = num_tokens + full_reserve
     if full_pool.available_size() < required_tokens and not tree_cache.disable:
-        tree_cache.evict_host(required_tokens)
+        tree_cache.evict_host(required_tokens - full_pool.available_size())
     if full_pool.available_size() < required_tokens:
         return None
     # Each window receives the tail its own length keeps, as its prefill
@@ -380,7 +380,7 @@ def allocate_host_receive(
         if host_pool.available_size() < required:
             entry = tree_cache.host_pool_group.get_entry(name)
             if entry.host_evict_fn is not None:
-                entry.host_evict_fn(required)
+                entry.host_evict_fn(required - host_pool.available_size())
         if host_pool.available_size() < required:
             return None
     if not _host_receive_keeps_reserve(
