@@ -25,10 +25,66 @@ def fp8_loads_from_bytes() -> bool:
 
 
 @triton.jit
+def e4m3_scaled_from_byte(code):
+    """e4m3fn byte (0-255, any integer dtype) -> float32 ``value * 2**-8``, exact
+    for every code but the two NaNs."""
+    c = code.to(tl.int32)
+    bits = ((c & 0x7F) << 7) | ((c & 0x80) << 8)
+    return bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+
+
+@triton.jit
 def e4m3_from_byte(code):
     """e4m3fn byte (any integer dtype) -> float32, bit-exact with
     ``torch.float8_e4m3fn``; 0x7F and 0xFF are NaN."""
     c = code.to(tl.int32) & 0xFF
-    bits = ((c & 0x7F) << 7) | ((c & 0x80) << 8)
-    value = bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * 256.0
+    value = e4m3_scaled_from_byte(c) * 256.0
     return tl.where((c & 0x7F) == 0x7F, float("nan"), value)
+
+
+@triton.jit
+def block32_scale_codes(s_ptr, row, row_ok, first_k, width, COLS: tl.constexpr):
+    """The ue8m0 codes (int32 [ROWS, COLS // 32]) of ``row``'s [32, 32] block scales
+    over columns [first_k, first_k + COLS) of a ``width``-wide weight.
+
+    ``s_ptr`` is the float32 scale [cdiv(rows, 32), width // 32] read as int32. Every
+    scale is a power of two, so its exponent field is the code; 2**-127 is the
+    subnormal 0x00400000, whose exponent field is 0, also its code.
+    """
+    bits = tl.load(
+        s_ptr
+        + (row // 32)[:, None] * (width // 32)
+        + (first_k // 32 + tl.arange(0, COLS // 32))[None, :],
+        mask=row_ok[:, None],
+        other=127 << 23,
+    )
+    return (bits >> 23) & 0xFF
+
+
+@triton.jit
+def load_fp8_block32(
+    w_ptr,
+    s_ptr,
+    row,
+    row_ok,
+    first_k,
+    width,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    """Rows of an e4m3 weight with [32, 32] power-of-two block scales, decoded to
+    float32 over columns [first_k, first_k + COLS). Masked rows are 0.
+
+    The decode's 2**-8 is folded into the scale: code c is 2**(c - 127), times 2**8
+    is exponent field c + 8 (code 0 lands on 2**-119 the same way), so codes up to
+    246. Each product is the exact float32 of decoding and scaling separately.
+    """
+    code = tl.load(
+        w_ptr + row[:, None] * width + (first_k + tl.arange(0, COLS))[None, :],
+        mask=row_ok[:, None],
+        other=0,
+    )
+    code_s = block32_scale_codes(s_ptr, row, row_ok, first_k, width, COLS)
+    scale = ((code_s + 8) << 23).to(tl.float32, bitcast=True)
+    value = tl.reshape(e4m3_scaled_from_byte(code), (ROWS, COLS // 32, 32))
+    return tl.reshape(value * scale[:, :, None], (ROWS, COLS))
