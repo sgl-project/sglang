@@ -219,6 +219,8 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
                     scheduler.invariant_checker = Mock()
                     scheduler.gc_controller = Mock()
                     scheduler.spec_worker = None
+                    scheduler.head_prefix_lock = None
+                    scheduler.prefill_lookahead = None
                     reply = Mock()
                     wrapper = SchedulerFlushWrapper(
                         flush_cache=lambda s=scheduler: s.flush_cache(
