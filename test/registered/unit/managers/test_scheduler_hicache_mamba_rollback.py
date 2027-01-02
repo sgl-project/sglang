@@ -113,6 +113,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             can_run_list=[],
             counted_reqs=[],
             preempt_list=[],
+            preempt_aborted=[],
             memory_budget=SimpleNamespace(
                 has_state_slots=False, pricing_match=nullcontext
             ),

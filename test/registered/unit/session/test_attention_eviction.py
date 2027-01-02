@@ -1,4 +1,5 @@
 from array import array
+from functools import partial
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
@@ -479,9 +480,14 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
             running_batch=NS(reqs=[built]),
             preempt_list=[],
             priority_scheduling_preemption_threshold=0,
-            memory_budget=NS(remaining_for_preemption=lambda r: 0),
+            memory_budget=NS(
+                remaining_for_preemption=lambda r: 0, prices_by_demand=False
+            ),
             estimator=NS(admitted_decode=lambda r: 4, running_decode=lambda r: 100),
+            _at_prefill_request_limit=lambda: False,
         )
+        for name in ("_preemption_candidates", "_outranks", "_victims_by_tokens"):
+            setattr(adder, name, partial(getattr(PrefillAdder, name), adder))
         assert PrefillAdder.preempt_to_schedule(adder, hi, None) is False
 
     pending = FINISH_ABORT("OOM abort", status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
