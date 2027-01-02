@@ -970,7 +970,10 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
     def test_other_vendors_unchanged(self):
         cases = {
             "amd": (dict(is_xpu=False, is_hip=True), "aiter"),
-            "hopper": (dict(is_xpu=False, is_hopper_with_cuda_12_3=True), "fa3"),
+            "hopper": (
+                dict(is_xpu=False, is_hopper_with_cuda_12_3=True, has_sgl_fa3=True),
+                "fa3",
+            ),
             "cuda with flashinfer": (
                 dict(is_xpu=False, has_flashinfer=True),
                 "flashinfer",
