@@ -1,0 +1,17 @@
+---
+title: "Prefix Cache Isolation"
+description: "Isolate prefix KV caches per request with the cache_salt parameter."
+---
+
+Pass the optional `cache_salt` parameter on generation requests to place a request in a separate prefix KV-cache namespace so identical prompts do not share cached KV blocks.
+
+| Endpoint / API | Type |
+| --- | --- |
+| `/v1/chat/completions`, `/v1/completions` (via `extra_body` in the OpenAI SDK) | `str` or `list[str]` |
+| `/v1/responses`, `/v1/messages` | `str` |
+| `/generate` | `str` or `list[str]` |
+| `Engine.generate`, `Engine.async_generate` (keyword argument) | `str` or `list[str]` |
+
+- Omitting `cache_salt`, passing `null`/`None`, or passing `""` uses the default unsalted namespace. Salted and unsalted requests do not share KV.
+- For batched requests, a `str` applies to the whole batch; a `list[str]` must match the batch size.
+- Applies across RadixAttention, [HiCache](/docs/advanced_features/hicache) storage, [multimodal](/docs/advanced_features/vlm_query) cache namespaces, and `sgl-router` prefix-aware routing. All namespaces share the same KV memory pool and [eviction policy](/docs/advanced_features/radix_eviction_policy).
