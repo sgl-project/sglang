@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import os
 from typing import Optional, Union
@@ -79,6 +80,18 @@ def _load_fa3_kernel_from_sgl_fa3():
         "flash_attn_with_kvcache": flash_attn_with_kvcache,
         "flash_attn_varlen_func": flash_attn_varlen_func,
     }
+
+
+@cache_once
+def is_fa3_available() -> bool:
+    """Whether the FA3 kernels can be loaded; sgl-fa3 has no aarch64 wheel."""
+    if envs.SGLANG_USE_SGL_FA3_KERNEL.get():
+        return importlib.util.find_spec("sgl_fa3") is not None
+    try:
+        _load_fa3_kernels()
+    except Exception:
+        return False
+    return True
 
 
 @cache_once

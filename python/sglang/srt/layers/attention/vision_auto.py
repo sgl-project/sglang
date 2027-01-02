@@ -41,6 +41,7 @@ import msgspec
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.attention.flash_attention_v3 import is_fa3_available
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.measured_choice import (
     Measurement,
@@ -151,7 +152,7 @@ def candidate_backends(*, incumbent: str, head_dim: int) -> list[str]:
     names = ["triton_attn", "sdpa"]
     if major >= 8 and head_dim % 8 == 0 and head_dim <= 256:
         names.append("fa2")
-        if major == 9:
+        if major == 9 and is_fa3_available():
             names.append("fa3")
         if major in (9, 10, 12) and _fa4_available():
             names.append("fa4")

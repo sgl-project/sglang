@@ -136,7 +136,7 @@ def test_kimi_k3_default_backend_follows_shared_cuda_policy(
     monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
     monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: capability)
-    monkeypatch.setattr(kimi_k3_vl, "_is_fa3_available", lambda: True)
+    monkeypatch.setattr(vision, "is_fa3_available", lambda: True)
     monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: True)
     monkeypatch.setattr(
         kimi_k3_vl,
@@ -152,7 +152,7 @@ def test_kimi_k3_hopper_without_fa3_falls_back_to_sdpa(monkeypatch):
     monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
     monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setattr(kimi_k3_vl, "_is_fa3_available", lambda: False)
+    monkeypatch.setattr(vision, "is_fa3_available", lambda: False)
     monkeypatch.setattr(
         kimi_k3_vl,
         "get_context",
@@ -177,23 +177,24 @@ def test_kimi_k3_hopper_without_fa3_falls_back_to_sdpa(monkeypatch):
     assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("auto", "sdpa", False)
 
 
-def test_kimi_k3_is_fa3_available_verifies_community_kernel_load(monkeypatch):
+def test_is_fa3_available_verifies_community_kernel_load(monkeypatch):
     import sglang.kernels.ops.attention.flash_attention_v3 as fa3_mod
 
-    monkeypatch.setattr(kimi_k3_vl.importlib.util, "find_spec", lambda _name: None)
+    is_fa3_available = fa3_mod.is_fa3_available.__wrapped__  # skip the cache
+    monkeypatch.setattr(fa3_mod.importlib.util, "find_spec", lambda _name: None)
     with envs.SGLANG_USE_SGL_FA3_KERNEL.override(True):
-        assert kimi_k3_vl._is_fa3_available() is False
+        assert is_fa3_available() is False
 
     def fail_load():
         raise RuntimeError("offline cache miss")
 
     monkeypatch.setattr(fa3_mod, "_load_fa3_kernels", fail_load)
     with envs.SGLANG_USE_SGL_FA3_KERNEL.override(False):
-        assert kimi_k3_vl._is_fa3_available() is False
+        assert is_fa3_available() is False
 
     monkeypatch.setattr(fa3_mod, "_load_fa3_kernels", lambda: {"ok": True})
     with envs.SGLANG_USE_SGL_FA3_KERNEL.override(False):
-        assert kimi_k3_vl._is_fa3_available() is True
+        assert is_fa3_available() is True
 
 
 def test_kimi_k3_auto_backend_wires_and_runs_multilayer_vision_auto_attention(
@@ -300,7 +301,7 @@ def test_kimi_k3_auto_backend_gates_on_tp_and_dp_and_keeps_sm103_triton(
     monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
     monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: capability)
-    monkeypatch.setattr(kimi_k3_vl, "_is_fa3_available", lambda: True)
+    monkeypatch.setattr(vision, "is_fa3_available", lambda: True)
     monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: True)
     monkeypatch.setattr(
         kimi_k3_vl,
@@ -485,7 +486,7 @@ def test_kimi_k3_deterministic_and_unavailable_fa4_and_explicit_override(monkeyp
         raise AssertionError("explicit override must not probe default FA3/FA4")
 
     monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setattr(kimi_k3_vl, "_is_fa3_available", fail_probe)
+    monkeypatch.setattr(vision, "is_fa3_available", fail_probe)
     monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", fail_probe)
     monkeypatch.setattr(
         kimi_k3_vl, "get_mm", lambda: SimpleNamespace(mm_attention_backend="sdpa")
