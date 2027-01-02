@@ -8,8 +8,8 @@ kernel, one thread-block cluster per request (see
 ``csrc/speculative/corrector_rollout.cuh``).
 
 Coverage: CUDA with thread-block clusters (SM90 and newer); BF16 weights and
-activations, FP32 head; a head dimension that is a multiple of 8 and divides the
-width; any batch. Layout limits, asked with ``corrector_rollout_fits`` (the dispatch
+activations, FP32 head; a head dimension that is a positive multiple of 16 and
+divides the width; any batch. Layout limits, asked with ``corrector_rollout_fits`` (the dispatch
 serves the reference rollout when it says no): rows read as 16-byte vectors (width,
 emb_dim and the state rows' stride hidden_size + width multiples of 8), a cluster with
 a CTA per head, and a per-CTA layout (its window chunk of keys and values for every
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
@@ -33,6 +34,10 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_module(head_dim: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError(
+            "corrector_rollout requires CUDA SM90+ (thread-block clusters)"
+        )
     args = make_cpp_args(head_dim)
     return load_jit(
         "corrector_rollout",
@@ -151,11 +156,12 @@ def corrector_rollout_fits(
     pool: int,
     emb_dim: int,
 ) -> bool:
-    """Whether ``corrector_rollout`` serves this corrector on the current device: rows
-    of 16-byte vectors (width, emb_dim and hidden_size + width multiples of 8), and a
-    cluster with at least one CTA per head whose per-CTA layout fits shared memory."""
-    return bool(
-        _jit_module(head_dim).fits(
-            hidden_size, width, slots, unary_slots, layers, window, pool, emb_dim
-        )
+    """Whether ``corrector_rollout`` serves this corrector on the current device: SM90+
+    CUDA, head_dim a positive multiple of 16, rows of 16-byte vectors (width, emb_dim
+    and hidden_size + width multiples of 8), and a cluster with at least one CTA per
+    head whose per-CTA layout fits shared memory."""
+    if not current_arch().is_sm_at_least(9) or head_dim <= 0 or head_dim % 16 != 0:
+        return False
+    return _jit_module(head_dim).fits(
+        hidden_size, width, slots, unary_slots, layers, window, pool, emb_dim
     )

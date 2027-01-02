@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.common import cache_once
 from sglang.kernels.jit.utils.compile import load_jit
 
@@ -19,6 +20,8 @@ class NoSchedulableClustersError(ValueError):
 
 @cache_once
 def _jit_probe_module() -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("occupancy cluster probe requires CUDA SM90+")
     return load_jit(
         "occupancy_cluster_probe",
         cuda_files=["occupancy/cluster_probe.cuh"],
@@ -28,7 +31,7 @@ def _jit_probe_module() -> Module:
 
 @cache_once
 def _get_max_active_clusters(cluster_size: int, occupancy: int) -> int:
-    return int(_jit_probe_module().get_max_active_clusters(cluster_size, occupancy))
+    return _jit_probe_module().get_max_active_clusters(cluster_size, occupancy)
 
 
 def get_max_active_clusters(cluster_size: int, occupancy: int) -> int:

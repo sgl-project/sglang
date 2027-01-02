@@ -5,6 +5,9 @@
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <algorithm>
+#include <cstdint>
+
 namespace sglang {
 
 __global__ void dummy_probe_kernel() {}
@@ -13,6 +16,8 @@ uint32_t get_max_active_clusters(uint32_t cluster_size, uint32_t num_waves) {
 #if !SGL_ARCH_HOPPER_OR_GREATER
   host::Panic("cluster is not supported on arch before CUDA sm90");
 #else
+  CHECK_HOST(cluster_size > 0 && num_waves > 0) << cluster_size << ' ' << num_waves;
+
   int device;
   int max_threads_per_sm;
   int smem_per_sm;
@@ -41,7 +46,7 @@ uint32_t get_max_active_clusters(uint32_t cluster_size, uint32_t num_waves) {
   });
   const auto block_size = 32 * num_warps;
   const auto probed_occupancy = host::runtime::get_blocks_per_sm(kernel, block_size, smem);
-  CHECK_HOST(probed_occupancy == num_waves);
+  CHECK_HOST(probed_occupancy == num_waves) << probed_occupancy << ' ' << num_waves;
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3{cluster_size};
   config.blockDim = dim3{block_size};

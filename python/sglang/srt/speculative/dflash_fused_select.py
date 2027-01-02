@@ -14,11 +14,12 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.lmhead import lmhead_gemm
 from sglang.kernels.ops.speculative.dflash_select import (
     dflash_local_topk,
+    dflash_select_push_slot_bytes,
     dflash_select_walk,
-    get_dflash_select_workspace_request,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.distributed.device_communicators.symm_workspace import (
+    WorkspaceRequest,
     request_group_workspace,
 )
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
@@ -51,7 +52,7 @@ def _get_fused_select_blocker(
     """Why the fused selection cannot run, or None when it can. Every input is the same on all TP ranks, so the
     ranks agree: the kernels synchronize them every round, and a rank on another path would hang the rest."""
     if not current_arch().is_sm(10):
-        return "requires SM100"
+        return "requires SM10x"
     if not isinstance(lm_head, VocabParallelEmbedding):
         # e.g. a head tied to a plain nn.Embedding (Gemma-4), replicated on every rank
         return "requires a vocab-parallel lm_head"
@@ -92,7 +93,7 @@ def _get_fused_select_blocker(
     if get_model().weight_cache_mode != "off":
         # IPC-shared weights are updated in place by their owner; a merged copy would go stale.
         return "zero-copy IPC weight cache is not supported"
-    if gamma > _MAX_GAMMA:
+    if not (1 <= gamma <= _MAX_GAMMA):
         return f"unsupported gamma {gamma}"
     if final_logit_softcapping is not None:
         return "final_logit_softcapping is not supported"
@@ -234,7 +235,11 @@ def build_fused_select(
     if lm_head.tp_group is None:
         return None, "No TP-group for LMHead"
     lease = request_group_workspace(
-        lm_head.tp_group, get_dflash_select_workspace_request(max_rows, selector.top_k)
+        lm_head.tp_group,
+        WorkspaceRequest(
+            owner="dflash_select",
+            push_slot_bytes=dflash_select_push_slot_bytes(max_rows, selector.top_k),
+        ),
     )
     if lease is None or not lease.has_multicast:
         return (

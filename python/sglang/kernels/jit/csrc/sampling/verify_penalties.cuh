@@ -467,6 +467,8 @@ void apply_verify_penalties(
   const int64_t vocab_size = vocab.unwrap();
   const int64_t width_value = width.unwrap();
   if (num_requests == 0 || width_value == 0) return;
+  CHECK_HOST(vocab_size > 0 && bs.unwrap() > 0 && num_rows.unwrap() > 0)
+      << vocab_size << ' ' << bs.unwrap() << ' ' << num_rows.unwrap();
   CHECK_HOST(vocab_size < (int64_t{1} << 31)) << "apply_verify_penalties: vocab " << vocab_size << " overflows int32";
   CHECK_HOST(num_requests <= 65535) << "apply_verify_penalties: " << num_requests << " requests exceed grid.y";
   // Keeps the shared memory under the 48 KB default.

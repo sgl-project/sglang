@@ -102,13 +102,13 @@ register_op(
     module="dspark.draft_params",
 )
 
-# SM100 only: multicast push-plane publish (K1), clusters and st.async (K2).
+# SM10x only: 32B loads + multicast push-plane publish (K1), clusters and st.async (K2).
 for _fn in ("dflash_local_topk", "dflash_select_walk"):
     register_op(
         f"speculative.{_fn}",
         KernelBackend.JIT,
         module="dflash_select",
-        capabilities=spec.CUDA_SM100_TO_SM103,
+        capabilities=spec.CUDA_SM10X,
     )
 
 # MLA DSpark draft attention: fused QKV RoPE, k_pe broadcast and V zero-pad.

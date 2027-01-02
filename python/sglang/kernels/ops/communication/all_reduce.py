@@ -7,6 +7,7 @@ import torch
 import tvm_ffi
 from tvm_ffi import Module
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     empty_sentinel,
@@ -233,9 +234,8 @@ def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
     wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
     flags = []
-    if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
-        "gfx1250"
-    ):
+    hip = current_arch().hip
+    if hip is not None and hip.gcn_arch.startswith("gfx1250"):
         wrappers.append(("all_reduce_inbox", f"AllReduceKernel<{args}>::run_inbox"))
         wrappers.append(
             ("all_gather_inbox", f"AllReduceKernel<{args}>::run_all_gather_inbox")
@@ -303,10 +303,6 @@ def custom_all_reduce_rmsnorm(
 
     :returns: ``(output, residual_out)``
     """
-    assert algo.is_push(), algo
-    if partials is None:
-        assert algo == AllReduceAlgo.TWO_SHOT_PUSH, "1shot_push needs partials"
-        partials = torch.empty(0, dtype=torch.int64, device=input.device)
     module = get_all_reduce_rmsnorm_module(input.dtype, comm.world_size)
     output = torch.empty_like(input)
     residual_out = torch.empty_like(residual)

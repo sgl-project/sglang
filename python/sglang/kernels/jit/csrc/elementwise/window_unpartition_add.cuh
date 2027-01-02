@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
-#include <sgl_kernel/vec.cuh>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -77,9 +77,10 @@ __global__ void window_unpartition_add_kernel(
  */
 template <int64_t kHidden, bool kUsePDL>
 void window_unpartition_add(
-    tvm::ffi::TensorView output, tvm::ffi::TensorView windows, tvm::ffi::TensorView shortcut, int64_t window_size) {
+    tvm::ffi::TensorView output, tvm::ffi::TensorView windows, tvm::ffi::TensorView shortcut, int32_t window_size) {
   using namespace host;
-  static_assert(kHidden % 8 == 0, "Hidden width must be divisible by eight");
+
+  CHECK_HOST(window_size > 0) << window_size;
 
   auto B = SymbolicSize{"batch"};
   auto H = SymbolicSize{"height"};
@@ -96,47 +97,53 @@ void window_unpartition_add(
   C.set_value(kHidden);
   device.set_options<kDLCUDA>();
 
-  TensorMatcher({B, H, W, C})
+  TensorMatcher({B, H, W, C})  //
       .with_strides({SB, SH, SW, SC})
       .with_dtype<bf16_t>()
       .with_device(device)
       .verify(output)
       .verify(shortcut);
-  TensorMatcher({NW, WS, WS, C}).with_dtype<bf16_t>().with_device(device).verify(windows);
+  TensorMatcher({NW, WS, WS, C})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .verify(windows);
 
-  const auto batch = static_cast<uint32_t>(B.unwrap());
-  const auto height = static_cast<uint32_t>(H.unwrap());
-  const auto width = static_cast<uint32_t>(W.unwrap());
-  const auto ws = static_cast<uint32_t>(WS.unwrap());
+  const auto batch = B.unwrap();
+  const auto height = H.unwrap();
+  const auto width = W.unwrap();
+  const auto ws = WS.unwrap();
   const auto windows_per_row = div_ceil(width, ws);
   const auto windows_per_image = div_ceil(height, ws) * windows_per_row;
-  CHECK_HOST(NW.unwrap() == static_cast<int64_t>(batch) * windows_per_image)
-      << "Unexpected number of windows: " << NW.unwrap();
+  CHECK_HOST(NW.unwrap() == batch * windows_per_image) << NW.unwrap() << ' ' << batch * windows_per_image;
 
-  const bool width_major = SW.unwrap() == 1 && SH.unwrap() == static_cast<int64_t>(width);
-  CHECK_HOST(
-      width_major ||
-      (SC.unwrap() == 1 && SW.unwrap() == kHidden && SH.unwrap() == static_cast<int64_t>(width) * kHidden))
-      << "Unsupported shortcut layout";
+  const auto sb = SB.unwrap();
+  const auto sh = SH.unwrap();
+  const auto sw = SW.unwrap();
+  const auto sc = SC.unwrap();
+  const auto width_major = (width == 1 || sw == 1) && (height == 1 || sh == width) && sc >= height * width &&
+                           (batch == 1 || sb / kHidden >= sc);
+  const auto bhwc = sc == 1 && (width == 1 || sw == kHidden) && (height == 1 || sh == width * kHidden) &&
+                    (batch == 1 || sb >= height * width * kHidden);
+  CHECK_HOST(width_major || bhwc);
 
   constexpr uint32_t kBlockSize = 256;
-  const uint32_t num_elements = batch * height * width * kHidden;
-  const uint32_t num_blocks = div_ceil(num_elements, kBlockSize);
+  const auto num_elements = static_cast<uint32_t>(batch * height * width * kHidden);
+  const auto num_blocks = div_ceil(num_elements, kBlockSize);
   LaunchKernel(num_blocks, kBlockSize, device.unwrap())
       .enable_pdl(kUsePDL)(
           window_unpartition_add_kernel<kHidden, kUsePDL>,
           static_cast<bf16_t*>(output.data_ptr()),
           static_cast<const bf16_t*>(windows.data_ptr()),
           static_cast<const bf16_t*>(shortcut.data_ptr()),
-          batch,
-          height,
-          width,
-          ws,
-          windows_per_row,
-          SB.unwrap(),
-          SH.unwrap(),
-          SW.unwrap(),
-          SC.unwrap(),
+          static_cast<uint32_t>(batch),
+          static_cast<uint32_t>(height),
+          static_cast<uint32_t>(width),
+          static_cast<uint32_t>(ws),
+          static_cast<uint32_t>(windows_per_row),
+          sb,
+          sh,
+          sw,
+          sc,
           width_major);
 }
 

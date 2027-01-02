@@ -40,31 +40,44 @@ inline void build_tree_kernel_efficient(
     int64_t draft_token_num,
     int64_t tree_mask_mode) {
   using namespace host;
-  SymbolicSize batch_size{"batch_size"}, parent_width{"parent_width"};
+  SymbolicSize batch_size{"batch_size"};
   SymbolicDevice device;
   CHECK_HOST(topk > 0 && depth > 0);
   CHECK_HOST(draft_token_num > 0 && draft_token_num <= 1024);
   CHECK_HOST(tree_mask_mode >= 0 && tree_mask_mode <= 2);
-  TensorMatcher({batch_size, parent_width})
-      .with_strides({parent_list.size(1) == 0 ? -1 : parent_list.size(1), 1})
-      .with_dtype<int64_t>()
-      .with_device<kDLGPU>(device)
-      .verify(parent_list);
-  CHECK_HOST(depth == 1 || parent_width.unwrap() == topk * (depth - 1) + 1);
-  TensorMatcher({batch_size, draft_token_num - 1})
+  if (depth == 1) {
+    // Single-step drafts never dereference parent_list; callers pass [bs, 0] or [bs, 1].
+    TensorMatcher({batch_size, -1})  //
+        .with_strides({-1, -1})
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device)
+        .verify(parent_list);
+  } else {
+    TensorMatcher({batch_size, topk * (depth - 1) + 1})  //
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device)
+        .verify(parent_list);
+  }
+  TensorMatcher({batch_size, draft_token_num - 1})  //
       .with_strides({draft_token_num == 1 ? -1 : draft_token_num - 1, 1})
       .with_dtype<int64_t>()
       .with_device(device)
       .verify(selected_index);
-  TensorMatcher({batch_size}).with_dtype<int64_t>().with_device(device).verify(verified_seq_len);
-  TensorMatcher({batch_size, draft_token_num})
+  TensorMatcher({batch_size})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(verified_seq_len);
+  TensorMatcher({batch_size, draft_token_num})  //
       .with_dtype<int64_t>()
       .with_device(device)
       .verify(retrive_index)
       .verify(retrive_next_token)
       .verify(retrive_next_sibling);
   const int64_t bs = batch_size.unwrap();
-  TensorMatcher({bs * draft_token_num}).with_dtype<int64_t>().with_device(device).verify(positions);
+  TensorMatcher({bs * draft_token_num})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(positions);
   // The mask is raw bytes to these kernels, and callers disagree on how they
   // spell that: bool for an inline allocation or the default preallocated
   // buffer, uint8 for the triton backend's, uint{8,16,32} for a bit-packed one.

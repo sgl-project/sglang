@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -9,6 +11,8 @@
 #include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+
+#include <cstdint>
 
 namespace sglang {
 
@@ -127,7 +131,7 @@ struct GroupedGemmaRMSNormKernel {
 
   /**
    * \brief Validate tensors and launch one CTA per (token, group) chunk.
-   * \param input  [M, H] contiguous, H % kGroupSize == 0
+   * \param input  [M, H] contiguous, H > 0, H % kGroupSize == 0
    * \param weight [H]
    * \param output [M, H] contiguous, same shape/dtype/device as input
    * \param eps    RMSNorm epsilon
@@ -146,31 +150,34 @@ struct GroupedGemmaRMSNormKernel {
     TensorMatcher({M, H})  // input
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(device::kMaxVecBytes)
         .verify(input);
     TensorMatcher({H})  // weight
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(device::kMaxVecBytes)
         .verify(weight);
     TensorMatcher({M, H})  // output
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(device::kMaxVecBytes)
         .verify(output);
 
-    const int64_t hidden_size = H.unwrap();
-    CHECK_HOST(hidden_size % kGroupSize == 0) << "grouped_gemma_rmsnorm: hidden_size (" << hidden_size
-                                              << ") must be divisible by group_size (" << kGroupSize << ")";
+    const auto num_tokens = M.unwrap();
+    const auto hidden_size = H.unwrap();
+    CHECK_HOST(hidden_size > 0 && hidden_size % kGroupSize == 0) << hidden_size << ' ' << kGroupSize;
+    if (num_tokens == 0) return;
 
+    const auto num_groups = static_cast<uint32_t>(hidden_size / kGroupSize);
     const auto params = GroupedGemmaRMSNormParams{
         .input = input.data_ptr(),
         .weight = weight.data_ptr(),
         .output = output.data_ptr(),
-        .num_groups = static_cast<uint32_t>(hidden_size / kGroupSize),
+        .num_groups = num_groups,
         .eps = eps,
     };
 
-    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
-    const uint32_t num_blocks = num_tokens * params.num_groups;
-    if (num_blocks == 0) return;
+    const auto num_blocks = static_cast<uint32_t>(num_tokens) * num_groups;
     LaunchKernel(num_blocks, kBlockSize, device.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);
   }

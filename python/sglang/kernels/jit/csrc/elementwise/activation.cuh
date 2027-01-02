@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -12,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace sglang {
 
@@ -250,101 +253,140 @@ struct ActivationKernel {
     return nullptr;
   }
 
+  template <bool kReuseInput>
+  static std::pair<int64_t, int64_t>
+  validate_gated_io(const tvm::ffi::TensorView& input, const tvm::ffi::TensorView& out, host::SymbolicDevice& device_) {
+    using namespace host;
+    auto N = SymbolicSize{"num_tokens"};
+    auto D_in = SymbolicSize{"input_width"};
+    auto D_out = SymbolicSize{"output_width"};
+
+    TensorMatcher({N, D_in})  //
+        .with_dtype<T>()
+        .with_device(device_)
+        .ensure_alignment(device::kMaxVecBytes)
+        .verify(input);
+    if constexpr (kReuseInput) {
+      TensorMatcher({N, D_out})  //
+          .with_strides({D_in, 1})
+          .with_dtype<T>()
+          .with_device(device_)
+          .ensure_alignment(device::kMaxVecBytes)
+          .verify(out);
+    } else {
+      TensorMatcher({N, D_out})  //
+          .with_dtype<T>()
+          .with_device(device_)
+          .ensure_alignment(device::kMaxVecBytes)
+          .verify(out);
+    }
+
+    const auto hidden_size = D_out.unwrap();
+    const auto num_tokens = N.unwrap();
+    CHECK_HOST(hidden_size > 0 && hidden_size * 2 == D_in.unwrap()) << hidden_size << ' ' << D_in.unwrap();
+    CHECK_HOST(hidden_size % kVecSize == 0) << hidden_size << ' ' << kVecSize;
+    if constexpr (kReuseInput) {
+      CHECK_HOST(input.data_ptr() == out.data_ptr());
+    }
+    return {num_tokens, hidden_size};
+  }
+
   template <bool kRoundActivation = false, bool kReuseInput = false, bool kClamp = false>
   static void launch(
       const tvm::ffi::TensorView& input,
       const tvm::ffi::TensorView& out,
       const std::string& type,
-      const int32_t* expert_ids,
-      uint32_t expert_step,
+      const tvm::ffi::TensorView* expert_ids = nullptr,
+      int32_t expert_step = 1,
       float clamp_limit = 0.0f,
-      const int32_t* sorted_token_ids = nullptr,
-      const int32_t* num_tokens_post_padded = nullptr,
-      uint32_t num_valid_tokens = 0) {
+      const tvm::ffi::TensorView* sorted_token_ids = nullptr,
+      const tvm::ffi::TensorView* num_tokens_post_padded = nullptr,
+      int32_t num_valid_tokens = 0) {
     using namespace host;
 
-    auto N = SymbolicSize{"num_tokens"};
-    auto D_in = SymbolicSize{"input_width"};
-    auto D_out = SymbolicSize{"output_width"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    if constexpr (kReuseInput) {
-      TensorMatcher({N, D_out}).with_strides({D_in, 1}).with_dtype<T>().with_device(device_).verify(out);
-    } else {
-      TensorMatcher({N, D_out}).with_dtype<T>().with_device(device_).verify(out);
-    }
-    TensorMatcher({N, D_in})  //
-        .with_dtype<T>()
-        .with_device(device_)
-        .verify(input);
-
-    const auto hidden_size = static_cast<uint32_t>(D_out.unwrap());
-    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto [num_tokens, hidden_size] = validate_gated_io<kReuseInput>(input, out, device_);
     const auto device = device_.unwrap();
-    if (num_tokens == 0) return;
-    RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension");
-    RuntimeCheck(hidden_size % kVecSize == 0, "hidden size must be divisible by vector size");
-    if constexpr (kReuseInput) {
-      RuntimeCheck(input.data_ptr() == out.data_ptr(), "in-place activation output must alias input");
+
+    if (expert_ids != nullptr) {
+      CHECK_HOST(expert_step > 0) << expert_step;
+      TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(*expert_ids);
+      if (num_tokens > 0) {
+        const auto required_expert_ids = div_ceil(num_tokens, expert_step);
+        CHECK_HOST(expert_ids->size(0) >= required_expert_ids) << expert_ids->size(0) << ' ' << required_expert_ids;
+      }
     }
-    // the kernel indexes input vectors in uint32, and there are two per item
-    const auto num_total_items = static_cast<uint64_t>(num_tokens) * (hidden_size / kVecSize);
-    CHECK_HOST(num_total_items * 2 <= std::numeric_limits<uint32_t>::max())
-        << "too many items for 32-bit indexing: " << num_total_items;
-    const auto num_blocks = div_ceil(static_cast<uint32_t>(num_total_items), kBlockSize);
-    const auto params = ActivationParams{
-        .input = input.data_ptr(),
-        .out = kReuseInput ? nullptr : out.data_ptr(),
-        .hidden_dim = hidden_size,
-        .num_tokens = num_tokens,
-        .expert_ids = expert_ids,
-        .expert_step = expert_step,
-        .clamp_limit = clamp_limit,
-        .sorted_token_ids = sorted_token_ids,
-        .num_tokens_post_padded = num_tokens_post_padded,
-        .num_valid_tokens = num_valid_tokens,
-    };
+
+    if (sorted_token_ids != nullptr) {
+      CHECK_HOST(expert_ids != nullptr && num_tokens_post_padded != nullptr);
+      CHECK_HOST(num_valid_tokens >= 0) << num_valid_tokens;
+      TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(*sorted_token_ids);
+      TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(*num_tokens_post_padded);
+      CHECK_HOST(num_tokens_post_padded->size(0) >= 1) << num_tokens_post_padded->size(0);
+      CHECK_HOST(sorted_token_ids->size(0) >= num_tokens) << sorted_token_ids->size(0) << ' ' << num_tokens;
+    }
+
+    kernel_fn_t kernel = nullptr;
     if constexpr (kClamp) {
-      RuntimeCheck(type == "silu" && expert_ids == nullptr, "clamping requires unfiltered SiLU");
-      const auto kernel =
+      CHECK_HOST(type == "silu" && expert_ids == nullptr && sorted_token_ids == nullptr) << type;
+      kernel =
           act_and_mul_kernel<T, ActivationKind::kSiLU, kUsePDL, kFastMath, false, kRoundActivation, kReuseInput, true>;
-      LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
     } else if (sorted_token_ids != nullptr) {
       // Only the plain (non-rounding, out-of-place) path takes the sorted
       // layout; the sorted layout always comes with block-level expert_ids.
       if constexpr (kRoundActivation || kReuseInput) {
         Panic("sorted filtering is not supported for this activation variant");
       } else {
-        const auto kernel = select_kernel<true, false, false, true>(type);
-        LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
+        kernel = select_kernel<true, false, false, true>(type);
       }
     } else if (expert_ids != nullptr) {
-      RuntimeCheck(expert_step > 0, "expert_step must be positive");
-      const auto kernel = select_kernel<true, kRoundActivation, kReuseInput>(type);
-      LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
+      kernel = select_kernel<true, kRoundActivation, kReuseInput>(type);
     } else {
-      const auto kernel = select_kernel<false, kRoundActivation, kReuseInput>(type);
-      LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
+      kernel = select_kernel<false, kRoundActivation, kReuseInput>(type);
     }
+
+    if (num_tokens == 0) return;
+
+    // the kernel indexes input vectors in uint32, and there are two per item
+    const auto num_total_items = static_cast<uint64_t>(num_tokens) * (hidden_size / kVecSize);
+    CHECK_HOST(num_total_items * 2 <= std::numeric_limits<uint32_t>::max()) << num_total_items;
+    const auto num_blocks = div_ceil(static_cast<uint32_t>(num_total_items), kBlockSize);
+    const auto params = ActivationParams{
+        .input = input.data_ptr(),
+        .out = kReuseInput ? nullptr : out.data_ptr(),
+        .hidden_dim = static_cast<uint32_t>(hidden_size),
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .expert_ids = expert_ids != nullptr ? static_cast<const int32_t*>(expert_ids->data_ptr()) : nullptr,
+        .expert_step = static_cast<uint32_t>(expert_step),
+        .clamp_limit = clamp_limit,
+        .sorted_token_ids =
+            sorted_token_ids != nullptr ? static_cast<const int32_t*>(sorted_token_ids->data_ptr()) : nullptr,
+        .num_tokens_post_padded = num_tokens_post_padded != nullptr
+                                      ? static_cast<const int32_t*>(num_tokens_post_padded->data_ptr())
+                                      : nullptr,
+        .num_valid_tokens = static_cast<uint32_t>(num_valid_tokens),
+    };
+    LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
   }
 
   static void run_activation(const tvm::ffi::TensorView input, const tvm::ffi::TensorView out, std::string type) {
-    launch(input, out, type, /*expert_ids=*/nullptr, /*expert_step=*/1);
+    launch(input, out, type);
   }
 
   static void run_activation_with_rounding(
-      const tvm::ffi::TensorView input, const tvm::ffi::TensorView out, std::string type, double clamp_limit) {
-    if (clamp_limit > 0) {
+      const tvm::ffi::TensorView input, const tvm::ffi::TensorView out, std::string type, float clamp_limit) {
+    if (clamp_limit > 0.0f) {
       launch<true, false, true>(input, out, type, /*expert_ids=*/nullptr, /*expert_step=*/1, clamp_limit);
     } else {
-      launch<true>(input, out, type, /*expert_ids=*/nullptr, /*expert_step=*/1);
+      launch<true>(input, out, type);
     }
   }
 
   static void run_activation_with_rounding_input_inplace(
       const tvm::ffi::TensorView input, const tvm::ffi::TensorView out, std::string type) {
-    launch<true, true>(input, out, type, /*expert_ids=*/nullptr, /*expert_step=*/1);
+    launch<true, true>(input, out, type);
   }
 
   static void build_silu_rounding_table(const tvm::ffi::TensorView table) {
@@ -368,43 +410,28 @@ struct ActivationKernel {
     if constexpr (kSiluTableUnsupported) {
       Panic("the SiLU table covers 16-bit types on CUDA only");
     } else {
-      auto N = SymbolicSize{"num_tokens"};
-      auto D_in = SymbolicSize{"input_width"};
-      auto D_out = SymbolicSize{"output_width"};
       auto device_ = SymbolicDevice{};
       device_.set_options<kDLGPU>();
-      if constexpr (kReuseInput) {
-        TensorMatcher({N, D_out}).with_strides({D_in, 1}).with_dtype<T>().with_device(device_).verify(out);
-      } else {
-        TensorMatcher({N, D_out}).with_dtype<T>().with_device(device_).verify(out);
-      }
-      TensorMatcher({N, D_in}).with_dtype<T>().with_device(device_).verify(input);
-      TensorMatcher({kSiluTableSize}).with_dtype<T>().with_device(device_).verify(table);
-      const auto hidden_size = static_cast<uint32_t>(D_out.unwrap());
-      const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+      const auto [num_tokens, hidden_size] = validate_gated_io<kReuseInput>(input, out, device_);
+      TensorMatcher({kSiluTableSize}).with_dtype<T>().with_device(device_).ensure_alignment(16).verify(table);
       const auto device = device_.unwrap();
       if (num_tokens == 0) return;
-      RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension");
-      RuntimeCheck(hidden_size % kVecSize == 0, "hidden size must be divisible by vector size");
-      if constexpr (kReuseInput) {
-        RuntimeCheck(input.data_ptr() == out.data_ptr(), "in-place activation output must alias input");
-      }
+
       // the kernel indexes input vectors in uint32, and there are two per item
       const auto num_items = static_cast<uint64_t>(num_tokens) * (hidden_size / kVecSize);
-      CHECK_HOST(num_items * 2 <= std::numeric_limits<uint32_t>::max())
-          << "too many items for 32-bit indexing: " << num_items;
+      CHECK_HOST(num_items * 2 <= std::numeric_limits<uint32_t>::max()) << num_items;
       constexpr auto kernel = silu_and_mul_rounded_table_kernel<T, kUsePDL, kReuseInput>;
       constexpr std::size_t kSmemBytes = kSiluTableSize * sizeof(T);
       runtime::set_max_dynamic_smem_per_device<kernel>(device, kSmemBytes);
       const auto num_sm = runtime::get_sm_count(device.device_id);
       const auto per_sm = runtime::get_blocks_per_sm(kernel, kSiluTableThreads, kSmemBytes);
       const auto num_blocks = std::min<uint64_t>(
-          static_cast<uint64_t>(num_sm) * std::max(per_sm, 1u), div_ceil(num_items, uint64_t{kSiluTableThreads}));
+          static_cast<uint64_t>(num_sm) * std::max(per_sm, 1u), div_ceil(num_items, kSiluTableThreads));
       const auto params = ActivationParams{
           .input = input.data_ptr(),
           .out = kReuseInput ? nullptr : out.data_ptr(),
-          .hidden_dim = hidden_size,
-          .num_tokens = num_tokens,
+          .hidden_dim = static_cast<uint32_t>(hidden_size),
+          .num_tokens = static_cast<uint32_t>(num_tokens),
       };
       LaunchKernel(static_cast<uint32_t>(num_blocks), kSiluTableThreads, device, kSmemBytes)
           .enable_pdl(kUsePDL)(kernel, params, static_cast<const T*>(table.data_ptr()));
@@ -425,12 +452,9 @@ struct ActivationKernel {
       const tvm::ffi::TensorView input,
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView expert_ids,
-      int64_t expert_step,
+      int32_t expert_step,
       std::string type) {
-    using namespace host;
-    RuntimeCheck(is_type<int32_t>(expert_ids.dtype()), "expert_ids must have dtype int32");
-    RuntimeCheck(expert_step >= 1, "expert_step must be positive");
-    launch(input, out, type, static_cast<const int32_t*>(expert_ids.data_ptr()), static_cast<uint32_t>(expert_step));
+    launch(input, out, type, &expert_ids, expert_step);
   }
 
   /// \brief Gated activation over the sorted, block-padded MoE layout.
@@ -442,30 +466,21 @@ struct ActivationKernel {
       const tvm::ffi::TensorView input,
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView expert_ids,
-      int64_t expert_step,
+      int32_t expert_step,
       const tvm::ffi::TensorView sorted_token_ids,
       const tvm::ffi::TensorView num_tokens_post_padded,
-      int64_t num_valid_tokens,
+      int32_t num_valid_tokens,
       std::string type) {
-    using namespace host;
-    CHECK_HOST(is_type<int32_t>(expert_ids.dtype())) << "expert_ids must have dtype int32";
-    CHECK_HOST(is_type<int32_t>(sorted_token_ids.dtype())) << "sorted_token_ids must have dtype int32";
-    CHECK_HOST(is_type<int32_t>(num_tokens_post_padded.dtype())) << "num_tokens_post_padded must have dtype int32";
-    CHECK_HOST(expert_step >= 1) << "expert_step must be positive, got " << expert_step;
-    CHECK_HOST(sorted_token_ids.numel() >= input.size(0)) << "sorted_token_ids must cover every row";
-    CHECK_HOST(expert_ids.numel() * expert_step >= input.size(0)) << "expert_ids must cover every row";
-    CHECK_HOST(0 <= num_valid_tokens && num_valid_tokens <= std::numeric_limits<int32_t>::max())
-        << "num_valid_tokens out of range: " << num_valid_tokens;
     launch(
         input,
         out,
         type,
-        static_cast<const int32_t*>(expert_ids.data_ptr()),
-        static_cast<uint32_t>(expert_step),
+        &expert_ids,
+        expert_step,
         /*clamp_limit=*/0.0f,
-        static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
-        static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
-        static_cast<uint32_t>(num_valid_tokens));
+        &sorted_token_ids,
+        &num_tokens_post_padded,
+        num_valid_tokens);
   }
 
   template <ActivationKind kAct>
@@ -494,25 +509,24 @@ struct ActivationKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, D})  //
-        .with_dtype<T>()
-        .with_device(device_)
-        .verify(out)
-        .verify(input);
+    TensorMatcher({N, D}).with_dtype<T>().with_device(device_).verify(input).verify(out);
 
-    const auto num_elems = static_cast<int64_t>(N.unwrap()) * D.unwrap();
+    const auto kernel = select_unary_kernel(type);
+    const auto num_elems = N.unwrap() * D.unwrap();
     const auto device = device_.unwrap();
     if (num_elems == 0) return;
-    RuntimeCheck(num_elems % kVecSize == 0, "num elements must be divisible by vector size");
+
+    CHECK_HOST(reinterpret_cast<uintptr_t>(input.data_ptr()) % device::kMaxVecBytes == 0);
+    CHECK_HOST(reinterpret_cast<uintptr_t>(out.data_ptr()) % device::kMaxVecBytes == 0);
+    CHECK_HOST(num_elems % kVecSize == 0) << num_elems << ' ' << kVecSize;
     const auto num_vecs = num_elems / kVecSize;
-    RuntimeCheck(num_vecs <= std::numeric_limits<uint32_t>::max(), "too many items for 32-bit indexing");
-    const auto num_blocks = div_ceil(static_cast<uint32_t>(num_vecs), kBlockSize);
+    CHECK_HOST(num_vecs <= std::numeric_limits<uint32_t>::max()) << num_vecs;
+    const auto num_blocks = static_cast<uint32_t>(div_ceil(num_vecs, kBlockSize));
     const auto params = UnaryActivationParams{
         .input = input.data_ptr(),
         .out = out.data_ptr(),
         .num_vecs = static_cast<uint32_t>(num_vecs),
     };
-    const auto kernel = select_unary_kernel(type);
     LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
   }
 };

@@ -3,8 +3,8 @@
 ``dflash_local_topk`` (K1) publishes one rank's sorted top-K words of each logits row into the TP group's push plane
 (the producer half of a round); ``dflash_select_walk`` (K2) polls every rank's words, merges them, scores the candidate
 lattice, walks it and commits the round (protocol notes in ``csrc/speculative/dflash_select_walk.cuh``). The plane is
-the push plane of the TP group's shared symmetric workspace (``get_dflash_select_workspace_request``), with a multicast
-address. ``dflash_select_reference`` is the torch chain the kernels replace.
+the push plane of the TP group's shared symmetric workspace (``dflash_select_push_slot_bytes`` bytes per slot), with a
+multicast address. ``dflash_select_reference`` is the torch chain the kernels replace.
 """
 
 from __future__ import annotations
@@ -25,31 +25,19 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
     from sglang.kernels.ops.communication.all_reduce import PushPlane
-    from sglang.srt.distributed.device_communicators.symm_workspace import (
-        WorkspaceRequest,
-    )
 
 
 def _get_local_topk_min_blocks(num_rows: int) -> int:
     """The fewest CTAs per SM that keep every row's CTA resident in one wave (a second wave costs 5-8 us after the
     GEMM on GB300, measured in the lm_head GEMM -> K1 chain), at most 2: rows past 2 x the SM count take another wave
     (not tuned). The kernel derives its warp count from the shard width and rejects unsupported widths."""
-    return min(max(-(-num_rows // _get_num_sms()), 1), 2)
-
-
-@cache_once
-def _get_num_sms() -> int:
-    return current_arch().num_sms
-
-
-def _check_arch() -> None:
-    if not current_arch().is_sm(10):
-        raise RuntimeError("dflash_select kernels require SM100 (B200 / B300 / GB300)")
+    return min(max(-(-num_rows // current_arch().num_sms), 1), 2)
 
 
 @cache_once
 def _jit_local_topk_module(k: int, width: int, min_blocks: int) -> Module:
-    _check_arch()
+    if not current_arch().is_sm(10):
+        raise RuntimeError("dflash_local_topk requires CUDA SM10x")
     args = make_cpp_args(k, width, min_blocks, is_arch_support_pdl())
     return load_jit(
         "dflash_local_topk",
@@ -61,7 +49,8 @@ def _jit_local_topk_module(k: int, width: int, min_blocks: int) -> Module:
 
 @cache_once
 def _jit_select_walk_module(k: int, gamma: int) -> Module:
-    _check_arch()
+    if not current_arch().is_sm(10):
+        raise RuntimeError("dflash_select_walk requires CUDA SM10x")
     args = make_cpp_args(k, gamma, is_arch_support_pdl())
     return load_jit(
         "dflash_select_walk",
@@ -71,14 +60,9 @@ def _jit_select_walk_module(k: int, gamma: int) -> Module:
     )
 
 
-def get_dflash_select_workspace_request(max_rows: int, k: int) -> WorkspaceRequest:
-    """The push slot K1 and K2 need on the TP group's symmetric workspace (``request_group_workspace``)."""
-    from sglang.srt.distributed.device_communicators.symm_workspace import (
-        WorkspaceRequest,
-    )
-
-    # One u32 word per candidate.
-    return WorkspaceRequest(owner="dflash_select", push_slot_bytes=max_rows * k * 4)
+def dflash_select_push_slot_bytes(max_rows: int, k: int) -> int:
+    """Bytes per push-plane slot K1 and K2 need (one uint32 word per candidate)."""
+    return max_rows * k * 4
 
 
 def dflash_local_topk(
@@ -133,8 +117,7 @@ def dflash_select_walk(
         tokens,
         candidate_ids,
         q,
-        float(output_multiplier),
-        pred_codebook.shape[0] // plane.world_size,
+        output_multiplier,
     )
     return tokens, candidate_ids, q
 
