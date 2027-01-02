@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_staging import (
     DEFAULT_STAGING_MB,
     LinkerPageStaging,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.lease_refresh import LeaseRefresher
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -215,6 +216,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        refresh_s = extra_config.pop("lease_refresh_interval_s", 0)
+        if type(refresh_s) not in (int, float) or not 0 <= refresh_s < float("inf"):
+            raise ValueError("lease_refresh_interval_s must be finite and nonnegative")
+        if refresh_s and self.load_mode != "prefetch":
+            raise ValueError("lease refresh needs load_mode=prefetch")
         # A rank holding several head groups moves pages through GPU staging:
         # one range per object instead of one per (layer, K/V, token).
         if layout.head_group_num > 1:
@@ -414,6 +420,58 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+        self.refresh_device_hits = bool(refresh_s and self.offload_pools)
+        if self.refresh_device_hits:
+            self.stats.update(
+                lease_calls=0, renewed_keys=0, missing_keys=0, failed_keys=0
+            )
+        self._leases = (
+            LeaseRefresher(refresh_s, self._renew_pages)
+            if self.refresh_device_hits
+            else None
+        )
+
+    def refresh_leases(self, transfers: list[PoolTransfer]) -> None:
+        if self._leases is not None:
+            self._leases.submit(
+                [
+                    (transfer.name, key)
+                    for transfer in transfers
+                    for key in transfer.keys
+                ]
+            )
+
+    def _renew_pages(self, items: list[tuple[PoolName, str]]) -> None:
+        by_pool: dict[PoolName, list[str]] = {}
+        for pool_name, key in items:
+            by_pool.setdefault(pool_name, []).append(key)
+        transfers = [
+            PoolTransfer(name=pool_name, keys=keys)
+            for pool_name, keys in by_pool.items()
+        ]
+        children = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
+        keys: list[str] = []
+        for child in children:
+            if not child.keys or child.name not in self.offload_pools:
+                continue
+            component_keys, _ = self.storage._get_hybrid_page_component_keys(
+                child.keys, child
+            )
+            keys.extend(self.storage._tag_keys(component_keys))
+        if keys:
+            self.stats["lease_calls"] += 1
+            try:
+                results = self.storage._batch_exist(keys)
+            except Exception:
+                self.stats["failed_keys"] += len(keys)
+                raise
+            renewed, missing = results.count(1), results.count(0)
+            self.stats["renewed_keys"] += renewed
+            self.stats["missing_keys"] += missing
+            self.stats["failed_keys"] += len(keys) - renewed - missing
 
     def register_buffers(self) -> None:
         from sglang.srt.mem_cache.memory_pool import KVCache
@@ -1211,6 +1269,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return self.offload_results.get_nowait()
 
     def reset(self) -> None:
+        if self.refresh_device_hits:
+            self._leases.reset()
         self.pending_loads.clear()
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
@@ -1223,6 +1283,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             except Empty:
                 break
         self.layer_done_counter.reset()
+        if self.refresh_device_hits:
+            # A logical page can expand into multiple store keys after dequeue.
+            self.stats["dropped_pages"] = self._leases.dropped_pages
+            logger.info("Mooncake direct linker stats: %s", self.stats)
 
     def close(self) -> None:
         self.reset()
@@ -1235,7 +1299,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_thread.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
-        logger.info("Mooncake direct linker stats: %s", self.stats)
+        if self.refresh_device_hits:
+            self._leases.close()
+        else:
+            logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()
