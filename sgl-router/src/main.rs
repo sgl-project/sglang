@@ -32,11 +32,14 @@ use sgl_router::{
     },
 };
 use std::{
+    io,
+    net::SocketAddr,
+    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    net::TcpListener,
+    net::{lookup_host, TcpListener, TcpSocket},
     signal::unix::{signal, Signal, SignalKind},
     sync::{oneshot, watch},
 };
@@ -183,14 +186,14 @@ async fn start(cli: Cli) -> Result<()> {
 
     // Serve HTTP requests until shutdown, allowing in-flight requests to finish.
     let listen_addr = format!("{}:{}", config.server.host, config.server.port);
-    let listener = TcpListener::bind(&listen_addr)
+    let listener = bind_listener(&listen_addr, config.server.listen_backlog)
         .await
         .with_context(|| format!("bind {listen_addr}"))?;
     tracing::info!("listening on {listen_addr}");
     let grpc_listener = match config.server.grpc_port {
         Some(port) => {
             let grpc_addr = format!("{}:{port}", config.server.host);
-            let listener = TcpListener::bind(&grpc_addr)
+            let listener = bind_listener(&grpc_addr, config.server.listen_backlog)
                 .await
                 .with_context(|| format!("bind {grpc_addr}"))?;
             tracing::info!("serving native gRPC on {grpc_addr}");
@@ -209,6 +212,28 @@ async fn start(cli: Cli) -> Result<()> {
     }
     log_shutdown(&outcome.result, outcome.inflight_drain_secs);
     outcome.result
+}
+
+async fn bind_listener(addr: &str, backlog: NonZeroU32) -> io::Result<TcpListener> {
+    let bind = |addr: SocketAddr| {
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        socket.listen(backlog.get())
+    };
+
+    let mut last_error = None;
+    for addr in lookup_host(addr).await? {
+        match bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses resolved")))
 }
 
 /// Make aws-lc-rs's FIPS module the process-wide rustls provider before any TLS
@@ -653,6 +678,45 @@ fn handle_further_signal(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[tokio::test]
+    async fn bind_listener_applies_requested_backlog() {
+        let requested = NonZeroU32::new(512).unwrap();
+        let listener = bind_listener("127.0.0.1:0", requested).await.unwrap();
+        let local = listener.local_addr().unwrap();
+        assert!(local.is_ipv4());
+
+        // With mio's default backlog of 128, 200 unaccepted connections would stall.
+        if std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|cap| cap >= 256)
+        {
+            let mut clients = Vec::with_capacity(200);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for _ in 0..200 {
+                    clients.push(tokio::net::TcpStream::connect(local).await.unwrap());
+                }
+            })
+            .await
+            .expect("200 unaccepted connections timed out");
+            let (accepted, _) = listener.accept().await.unwrap();
+            drop((accepted, clients));
+        }
+
+        const EAFNOSUPPORT: i32 = 97;
+        match bind_listener("[::1]:0", NonZeroU32::MIN).await {
+            Ok(v6) => assert!(v6.local_addr().unwrap().is_ipv6()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AddrNotAvailable
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::Unsupported
+                ) || err.raw_os_error() == Some(EAFNOSUPPORT) => {}
+            Err(err) => panic!("unexpected IPv6 loopback bind error: {err}"),
+        }
+    }
 
     #[test]
     fn prefix_index_config_preserves_router_limits() {

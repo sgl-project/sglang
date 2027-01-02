@@ -413,6 +413,9 @@ unset fields inherit the CLI flags. See
 
 ### Operations
 
+- **TCP accept queue**: `--listen-backlog N` sets the queue size for each HTTP
+  and native gRPC listener (default `65535`); see
+  [TCP accept queue](REFERENCE.md#tcp-accept-queue).
 - **No tokenizer**: `--no-tokenizer` for load-only policies (`power_of_two`,
   `session_aware`); see [optional tokenizer](REFERENCE.md#optional-tokenizer-for-load-only-routing).
 - **Retries**: `--retry-max-attempts N` resends a request that failed before

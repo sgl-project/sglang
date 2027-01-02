@@ -21,6 +21,7 @@ use crate::config::{
     ServerConfig, SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
     TokenizerBackend, TokenizerConfig, TraceConfig, TraceLevel, DEFAULT_FUSE,
     DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    DEFAULT_LISTEN_BACKLOG,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -136,6 +137,11 @@ pub struct ServerArgs {
     /// engines serve with `--grpc-port`); requests reach engines over their gRPC port.
     #[arg(long)]
     pub grpc_port: Option<u16>,
+
+    /// TCP accept backlog for each HTTP and native gRPC listener.
+    /// Linux caps this at net.core.somaxconn.
+    #[arg(long, default_value_t = DEFAULT_LISTEN_BACKLOG)]
+    pub listen_backlog: NonZeroU32,
 
     /// Require the router to lower OpenAI generation requests to /generate locally.
     /// Reject requests that would otherwise be sent to a worker's OpenAI route.
@@ -852,6 +858,7 @@ impl Cli {
                 host: self.server.host,
                 port: self.server.port,
                 grpc_port: self.server.grpc_port,
+                listen_backlog: self.server.listen_backlog,
                 strict_openai_lowering: self.server.strict_openai_lowering,
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
@@ -1733,6 +1740,21 @@ mod tests {
             assert!(help.contains("Examples:"));
             assert!(help.contains("Worker URLs are optional"));
         }
+    }
+
+    #[test]
+    fn maps_custom_and_rejects_zero_listen_backlog() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://127.0.0.1:30000",
+            "--listen-backlog",
+            "8192",
+        ]))
+        .unwrap();
+        assert_eq!(c.server.listen_backlog.get(), 8_192);
+
+        let err = Cli::try_parse_from(["sgl-router", "--listen-backlog", "0"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]
