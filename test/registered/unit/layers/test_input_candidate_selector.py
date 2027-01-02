@@ -127,6 +127,7 @@ def _schedule_batch(reqs, mode):
             prefix_len=req.prefix_len,
             extend_len=req.extend_len,
             full_untruncated_fill_len=len(req.full_untruncated_fill_ids),
+            input_logprobs_finalized=req.logprob.input_token_logprobs_val is not None,
         )
         for req in batch_reqs
     ]
