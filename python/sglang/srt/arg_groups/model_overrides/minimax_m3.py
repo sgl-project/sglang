@@ -43,9 +43,16 @@ def _resolve_quant_method(hf_config: Any) -> str | None:
     "MiniMaxM3SparseForConditionalGeneration",
 )
 def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
-
     cfg = resolving_view(server_args)
     overrides: dict[str, Any] = {}
+
+    # OperationsStrategy.init_new_tbo has no MiniMaxM3DecoderLayer strategy
+    if cfg.enable_two_batch_overlap:
+        raise ValueError(
+            "--enable-two-batch-overlap is not supported for MiniMax-M3: there is "
+            "no two-batch-overlap operations strategy for MiniMaxM3DecoderLayer. "
+            "Remove --enable-two-batch-overlap."
+        )
 
     quant_method = _resolve_quant_method(hf_config)
     quant_resolved = cfg.quantization
