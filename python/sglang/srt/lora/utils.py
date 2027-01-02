@@ -394,6 +394,7 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
     {
         "qkv_proj",
         "qkvr",
+        "kvqr",
         "q_b_proj",
         "kv_b_proj",
         "o_proj",
@@ -414,6 +415,7 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
     {
         "qkv_proj",
         "qkvr",
+        "kvqr",
         "o_proj",
         "wo_ud",
         "out_proj",
@@ -491,7 +493,7 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             else:
                 raw_names.add(leaf_name)
 
-    normalized = get_normalized_target_modules(raw_names, config)
+    normalized = get_normalized_target_modules(raw_names, config, model)
     result = normalized & _KNOWN_LORA_TARGET_MODULES
 
     # Allow models to declare additional LoRA-compatible modules that

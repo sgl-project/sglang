@@ -260,7 +260,7 @@ def test_fp4_marlin_shared_outer_decode_plan_matches_reference(
         quant_family=family,
         vendor="marlin",
     )[Phase.DECODE]
-    rows = {"sm90": "decode.shared", "sm100": "decode.shared.marlin"}
+    rows = {"sm90": "decode.shared.marlin", "sm100": "decode.shared.marlin"}
     assert selected.name == rows[architecture]
     provider = select_provider_cls(selected.base_gemm_rows, family, "marlin")(
         quant_info
@@ -298,9 +298,18 @@ def test_fp4_marlin_shared_outer_decode_plan_matches_reference(
 
 
 @pytest.mark.parametrize(
-    "phase,limit", [(Phase.PREFILL, 10.0), (Phase.DECODE, 10.0), (Phase.DECODE, 2.0)]
+    "phase,act_kwargs",
+    [
+        (Phase.PREFILL, {"swiglu_limit": 10.0}),
+        (Phase.DECODE, {"swiglu_limit": 10.0}),
+        (Phase.DECODE, {"swiglu_limit": 2.0}),
+        (Phase.PREFILL, {"gate_softcap": 4.0, "up_softcap": 25.0}),
+        (Phase.DECODE, {"gate_softcap": 4.0, "up_softcap": 25.0}),
+        (Phase.PREFILL, {"gate_softcap": 4.0}),
+        (Phase.DECODE, {"up_softcap": 25.0}),
+    ],
 )
-def test_mxfp4_marlin_clamped_swiglu(monkeypatch, phase, limit):
+def test_mxfp4_marlin_clamped_swiglu(monkeypatch, phase, act_kwargs):
     """Exercise fused B+activation in prefill and materialized deltas in decode."""
     _skip_unless_supported()
     device = torch.device("cuda")
@@ -366,8 +375,8 @@ def test_mxfp4_marlin_clamped_swiglu(monkeypatch, phase, limit):
         w13_eff,
         w2_eff,
         tol=1e-2,
-        swiglu_limit=limit,
         check_base_only=True,
+        **act_kwargs,
     )
 
 

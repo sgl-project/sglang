@@ -916,7 +916,7 @@ class LoRAManager:
             target_modules = self.target_modules
         elif target_modules:
             self.target_modules = get_normalized_target_modules(
-                target_modules, self.base_hf_config
+                target_modules, self.base_hf_config, self.base_model
             )
         else:
             self.target_modules = set()
@@ -961,7 +961,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules, self.base_hf_config
+                config.target_modules, self.base_hf_config, self.base_model
             )
 
             if target_modules is not None:

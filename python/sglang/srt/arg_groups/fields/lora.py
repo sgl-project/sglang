@@ -45,8 +45,9 @@ SUPPORTED_LORA_TARGET_MODULES = [
     "gate_up_proj",
     "embed_tokens",
     "lm_head",
-    # Inkling attention projections (merged q/k/v/r and its row-parallel output).
+    # Inkling attention projections (merged q/k/v/r or k/v/q/r and row-parallel output).
     "qkvr",
+    "kvqr",
     "wo_ud",
 ]
 

@@ -349,7 +349,14 @@ class MoeLoraNvFp4QuantInfo(MoeLoraBlockScaledQuantInfo):
         mode = nvfp4_activation_scale_mode(base_layer)
         recipe = None
         if mode == "per_token":
-            recipe = resolve_nvfp4_activation_recipe()
+            recipe = (
+                getattr(
+                    base_layer.quant_method.quant_config,
+                    "nvfp4_activation_recipe",
+                    None,
+                )
+                or resolve_nvfp4_activation_recipe()
+            )
             input_scales = dict(w13_input_scale=None, w2_input_scale=None)
         else:
             input_scales = dict(

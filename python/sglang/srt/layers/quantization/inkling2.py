@@ -133,6 +133,35 @@ class Inkling2QuantConfig(QuantizationConfig):
         return cls(config)
 
     def get_quant_method(self, layer: nn.Module, prefix: str):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        if not isinstance(layer, FusedMoE):
+            return None
+        names = (f"model.{prefix}.w13_weight", f"model.{prefix}.w2_weight")
+        if all(n in self.nvfp4_weights for n in names):
+            from sglang.srt.layers.quantization.modelopt_quant import (
+                ModelOptFp4Config,
+                ModelOptNvFp4FusedMoEMethod,
+            )
+            from sglang.srt.lora.moe.quant_info import NvFp4ActivationRecipe
+
+            cfg = ModelOptFp4Config(
+                is_checkpoint_nvfp4_serialized=True,
+                group_size=16,
+                use_per_token_activation=True,
+            )
+            cfg.nvfp4_activation_recipe = NvFp4ActivationRecipe(
+                e4m3_max=256, err_mode="MAE", err_use_fast_math=False
+            )
+            return ModelOptNvFp4FusedMoEMethod(cfg)
+        if all(n in self.mxfp8_weights for n in names):
+            from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+
+            return Fp8MoEMethod(
+                Fp8Config(is_checkpoint_fp8_serialized=True, use_mxfp8=True)
+            )
+        if any(n in self.nvfp4_weights or n in self.mxfp8_weights for n in names):
+            raise ValueError(f"Mixed expert weight precisions in {prefix}")
         return None
 
     def get_scaled_act_names(self) -> list[str]:

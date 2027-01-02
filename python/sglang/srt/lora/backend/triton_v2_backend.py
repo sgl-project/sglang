@@ -334,14 +334,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
         kind: DenseLoraKind = DenseLoraKind.LINEAR,
         pruned_batch_info: _LmHeadBatchInfo | None = None,
         delta_dtype: torch.dtype | None = None,
+        slice_sources: tuple[int, ...] | None = None,
     ):
         runner = self._runner_for(pruned_batch_info)
+        num_tokens = x.shape[-2] if slice_sources is not None else x.shape[0]
         plan = runner.plan_for(
             kind,
             lora_b.shape[-1],
             0 if kind is DenseLoraKind.EMBEDDING else lora_a.shape[-1],
             offsets[-1],
-            num_tokens=x.shape[0],
+            num_tokens=num_tokens,
         )
         a_fn = None
         if kind is DenseLoraKind.EMBEDDING:
@@ -366,6 +368,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             all_reduce=all_reduce,
             a_fn=a_fn,
             delta_dtype=delta_dtype,
+            slice_sources=slice_sources,
         )
 
     def run_qkv_lora(self, *args, **kwargs):

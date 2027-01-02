@@ -52,6 +52,7 @@ def build_moe_routes(
     workspace: LoraWorkspace,
     requirements: frozenset[RouteRequirement] | None = None,
     out: MoeLoraRoutes | None = None,
+    filter_remote: bool = False,
 ) -> MoeLoraRoutes:
     requirements = plan.route_requirements() if requirements is None else requirements
     if out is None:
@@ -75,6 +76,12 @@ def build_moe_routes(
             view=RouteViewKind.RAW,
         )
 
+    # Remote EP pairs have no local provider row; omit them from aligned routes
+    # whenever act_pairs is not materialized (no pair-major row needs zeroing).
+    valid_groups = (
+        num_local_experts if filter_remote and plan.down_a_uses_provider_rows else None
+    )
+
     def _build_per_expert() -> RouteView:
         return build_route(
             token_lora_mapping,
@@ -85,6 +92,7 @@ def build_moe_routes(
             view=RouteViewKind.ALIGNED,
             workspace=workspace,
             tensor_prefix="route:aligned_per_expert",
+            valid_groups=valid_groups,
         )
 
     def _build_shared() -> None:
@@ -97,6 +105,7 @@ def build_moe_routes(
             view=RouteViewKind.ALIGNED,
             workspace=workspace,
             tensor_prefix="route:aligned_shared_outer",
+            valid_groups=valid_groups,
         )
 
     if (

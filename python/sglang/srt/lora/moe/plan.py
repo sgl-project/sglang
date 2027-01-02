@@ -338,7 +338,6 @@ def _a_default() -> dict[str, int]:
 
 def _b_default() -> dict[str, int]:
     return {
-        "BLOCK_SIZE_M": 16,
         "BLOCK_SIZE_N": 64,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,

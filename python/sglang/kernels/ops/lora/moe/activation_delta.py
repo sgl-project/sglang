@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.kernels.numerics import div_rn_f32
 from sglang.kernels.ops.lora.moe.activation import ActivationFn
@@ -19,10 +20,31 @@ from sglang.kernels.ops.lora.moe.quant_blockscaled import (
     store_quantized_rows,
 )
 
+_IS_HIP = tl.constexpr(torch.version.hip is not None)
+
+
+@triton.jit
+def _tanh_approx(x):
+    if _IS_HIP:
+        return libdevice.tanh(x)
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
 
 @triton.jit
 def apply_activation(
-    gate, up, ACTIVATION_TYPE: tl.constexpr, SWIGLU_LIMIT: tl.constexpr
+    gate,
+    up,
+    ACTIVATION_TYPE: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+    GATE_SOFTCAP: tl.constexpr = None,
+    UP_SOFTCAP: tl.constexpr = None,
 ):
     # Clamp the combined base + LoRA projections before SiLU. Negative gates
     # stay unbounded, whereas the linear up branch is clipped on both sides.
@@ -31,13 +53,21 @@ def apply_activation(
         gate = tl.minimum(gate, SWIGLU_LIMIT)
         up = tl.clamp(up, -SWIGLU_LIMIT, SWIGLU_LIMIT)
     if ACTIVATION_TYPE == "silu":
-        act = gate * tl.sigmoid(gate)
+        # Softcapped SiTU applies sigmoid to the uncapped gate before tanh capping.
+        sig = tl.sigmoid(gate)
+        if GATE_SOFTCAP is not None:
+            tl.static_assert(up is not None and SWIGLU_LIMIT is None)
+            gate = GATE_SOFTCAP * _tanh_approx(gate * (1.0 / GATE_SOFTCAP))
+        act = gate * sig
     elif ACTIVATION_TYPE == "relu2":
         value = tl.maximum(gate, 0.0)
         act = value * value
     else:
         raise ValueError(f"unsupported activation {ACTIVATION_TYPE}")
     if up is not None:
+        if UP_SOFTCAP is not None:
+            tl.static_assert(ACTIVATION_TYPE == "silu" and SWIGLU_LIMIT is None)
+            up = UP_SOFTCAP * _tanh_approx(up * (1.0 / UP_SOFTCAP))
         act = act * up
     return act
 
@@ -86,6 +116,8 @@ def _act_delta_kernel(
     NUM_SLICES: tl.constexpr,
     ACTIVATION_TYPE: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
+    GATE_SOFTCAP: tl.constexpr,
+    UP_SOFTCAP: tl.constexpr,
     GATE_FIRST: tl.constexpr,
     INTERLEAVED: tl.constexpr,
     QUANT_GROUP: tl.constexpr,  # 0 disables the additional FP8 output.
@@ -105,6 +137,8 @@ def _act_delta_kernel(
 
     expert_id = tl.load(topk_ids_ptr + pair_idx)
     valid = (expert_id >= 0) & (expert_id < num_local_experts)
+    if act_lora_in_ptr is None and not valid:
+        return
     dst_row = tl.load(pair_to_row_ptr + pair_idx, mask=valid, other=0).to(tl.int64)
 
     total_inter = NUM_SLICES * inter
@@ -141,7 +175,9 @@ def _act_delta_kernel(
                 u += du
         else:
             u = None
-        act = apply_activation(g, u, ACTIVATION_TYPE, SWIGLU_LIMIT)
+        act = apply_activation(
+            g, u, ACTIVATION_TYPE, SWIGLU_LIMIT, GATE_SOFTCAP, UP_SOFTCAP
+        )
         act_bf16 = act.to(act_out_ptr.dtype.element_ty)
 
         tl.store(act_out_row + offs, act_bf16, mask=mask & valid)
@@ -268,6 +304,8 @@ def act_delta(
     interleaved: bool = False,
     activation: str = "silu",
     swiglu_limit: float | None = None,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
     act_quant: tuple[torch.Tensor, torch.Tensor, int] | BlockScaledRows | None = None,
 ) -> None:
     """Add LoRA deltas, apply activation, and optionally quantize the down input.
@@ -314,6 +352,8 @@ def act_delta(
         NUM_SLICES=num_slices,
         ACTIVATION_TYPE=activation,
         SWIGLU_LIMIT=swiglu_limit,
+        GATE_SOFTCAP=gate_softcap,
+        UP_SOFTCAP=up_softcap,
         GATE_FIRST=gate_first,
         INTERLEAVED=interleaved,
         QUANT_GROUP=group,

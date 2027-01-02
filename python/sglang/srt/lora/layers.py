@@ -1,4 +1,4 @@
-from typing import Dict, Optional, Union
+from typing import Callable, Dict, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -404,15 +404,28 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
 
         return lora_output
 
-    def forward(self, hidden_states: torch.Tensor):
-        def base_fn():
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        base_fn: Optional[Callable[[], torch.Tensor]] = None,
+        delta_dtype: Optional[torch.dtype] = None,
+    ):
+        def _default_base_fn():
             bias = getattr(self.base_layer, "bias", None)
             quant_method = getattr(self.base_layer, "quant_method", None)
             if should_apply_lm_head_quant_method(self.base_layer, quant_method):
                 return quant_method.apply(self.base_layer, hidden_states, bias)
             return F.linear(hidden_states, self.weight, bias=bias)
 
+        base_fn = base_fn or _default_base_fn
+
         if self.lora_active:
+            kwargs = (
+                {"delta_dtype": delta_dtype}
+                if delta_dtype is not None and self.lora_backend.name == "triton_v2"
+                else {}
+            )
             return self.lora_backend.forward_with_base(
                 self,
                 hidden_states,
@@ -423,6 +436,7 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
                 self.lora_offsets,
                 kind=DenseLoraKind.LM_HEAD,
                 pruned_batch_info=self._get_lm_head_batch_info(hidden_states.shape[0]),
+                **kwargs,
             )
         return base_fn()
 
@@ -639,6 +653,33 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             )
         return lora_output
 
+    @property
+    def supports_multi_source_lora(self) -> bool:
+        return self.lora_backend.name == "triton_v2"
+
+    def apply_multi_source_lora(
+        self,
+        xs: torch.Tensor,
+        base_fn: Callable[[], torch.Tensor],
+        slice_sources: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Apply multi-source LoRA delta to a custom base projection.
+
+        ``xs`` has shape ``[num_sources, num_tokens, input_size]`` and
+        ``slice_sources[i]`` selects the source for logical partition ``i``.
+        """
+        return self.lora_backend.forward_with_base(
+            self,
+            xs,
+            base_fn,
+            self.lora_a,
+            self.lora_b,
+            self.output_offset,
+            self.lora_offsets,
+            kind=DenseLoraKind.MULTI_SOURCE,
+            slice_sources=slice_sources,
+        )
+
     def start_lora_a_overlap(self, x: torch.Tensor) -> None:
         if self.lora_backend.supports_lora_a_overlap:
             self.lora_backend.start_lora_a_overlap(
@@ -650,8 +691,13 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
 
     def slice_lora_b_weights(self, B: torch.Tensor):
         local_tp_rank = get_group_rank_size(self.base_layer.tp_group)[0]
-        partition_sizes = self.base_layer.output_partition_sizes
-        output_sizes = self.base_layer.output_sizes
+        n_slices = (
+            self._get_lora_n_slices()
+            if getattr(self, "set_lora", False)
+            else len(self.base_layer.output_partition_sizes)
+        )
+        partition_sizes = self.base_layer.output_partition_sizes[:n_slices]
+        output_sizes = self.base_layer.output_sizes[:n_slices]
         slices = []
         offset = 0
         for full_size, part_size in zip(output_sizes, partition_sizes):

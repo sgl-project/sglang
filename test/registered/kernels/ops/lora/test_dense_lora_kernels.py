@@ -776,5 +776,62 @@ def test_expand_whole_block_loads_drop_poisoned_rank_tails(family, planes):
     torch.testing.assert_close(result, expected.float(), atol=5e-3, rtol=2e-2)
 
 
+@pytest.mark.parametrize(
+    "batch_name,plan_name,slice_sources,fp32_out",
+    [
+        ("prefill", "sorted16", (1, 2, 0, 0, 0, 0), False),
+        ("prefill", "sorted16_splitk4", (1, 2, 0, 0, 0, 0), False),
+        ("prefill", "sorted16_splitk4_planes", (1, 2, 0, 0, 0, 0), False),
+        ("prefill", "per_row", (0, 1, 2, 3, 1, 0), False),
+        ("prefill", "all_slots", (1, 0, 0, 1, 1, 0), False),
+        ("prefill", "overlap_ab_delta", (1, 2, 0, 0, 0, 0), True),
+        ("decode", "sorted16_ov", (1, 2, 0, 0, 0, 0), False),
+        ("decode", "all_slots", (0, 1, 2, 3, 1, 0), True),
+    ],
+)
+def test_multi_source_and_fp32_delta_match_reference(
+    batch_name, plan_name, slice_sources, fp32_out
+):
+    generator = torch.Generator(device=DEVICE).manual_seed(11)
+    offsets = (0, 128, 256, 512, 640, 768, 832)
+    pad_cols = 32
+    a, b, batch_info, token_slots, x0, base = _site_inputs(
+        offsets, generator, batch_name
+    )
+    num_sources = max(slice_sources) + 1
+    xs = torch.randn(
+        num_sources, *x0.shape, generator=generator, device=DEVICE, dtype=DTYPE
+    )
+    pad = torch.randn(
+        x0.shape[0], pad_cols, generator=generator, device=DEVICE, dtype=DTYPE
+    )
+    base_padded = torch.cat((base, pad), dim=-1)
+    phase = Phase.DECODE if batch_name == "decode" else Phase.PREFILL
+    engine = _engine(batch_info, token_slots, phase)
+    plan = PLANS[plan_name]
+
+    ref = base_padded.float().clone()
+    per_source_ref = [
+        _reference(xs[s], a, b, offsets, token_slots) for s in range(num_sources)
+    ]
+    for sl, src in enumerate(slice_sources):
+        lo, hi = offsets[sl], offsets[sl + 1]
+        ref[:, lo:hi] += per_source_ref[src][:, lo:hi]
+
+    out = engine.apply(
+        xs,
+        lambda: (base_padded.float() if fp32_out else base_padded).clone(),
+        plan,
+        a=a,
+        b=b,
+        offsets=offsets,
+        slice_sources=slice_sources,
+        delta_dtype=torch.float32 if fp32_out else None,
+    )
+    assert out.dtype == (torch.float32 if fp32_out else DTYPE)
+    tol = 2e-3 if fp32_out else 2e-2
+    torch.testing.assert_close(out.float(), ref, atol=tol, rtol=tol)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

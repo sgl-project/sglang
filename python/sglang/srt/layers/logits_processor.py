@@ -2059,7 +2059,27 @@ class LogitsProcessor(nn.Module):
         quant_method = getattr(lm_head, "quant_method", None)
         if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
             # This is a LoRA-wrapped module, use its forward method
-            logits = lm_head(hidden_states)
+            if (self.use_fp32_lm_head or self.use_fp32_lm_head_output) and getattr(
+                getattr(lm_head, "lora_backend", None), "name", None
+            ) == "triton_v2":
+                base = lm_head.base_layer
+                bias = getattr(base, "bias", None)
+                eff_bias = bias if embedding_bias is None else embedding_bias
+                add_bias = bias is not None and not should_apply_lm_head_quant_method(
+                    base, getattr(base, "quant_method", None)
+                )
+
+                def _fp32_base():
+                    res = LogitsProcessor._compute_lm_head(
+                        self, hidden_states, base, eff_bias, out=out
+                    )
+                    return res + bias if add_bias else res
+
+                logits = lm_head(
+                    hidden_states, base_fn=_fp32_base, delta_dtype=torch.float32
+                )
+            else:
+                logits = lm_head(hidden_states)
         elif should_apply_lm_head_quant_method(lm_head, quant_method):
             logits = quant_method.apply(lm_head, hidden_states, embedding_bias)
         elif hasattr(lm_head, "weight"):

@@ -127,6 +127,7 @@ def is_dsv41_lora_config(config) -> bool:
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
     base_hf_config=None,
+    base_model=None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
@@ -159,14 +160,19 @@ def get_normalized_target_modules(
         "v_proj": "qkv_proj",
         "gate_proj": "gate_up_proj",
         "up_proj": "gate_up_proj",
+        "w1": "gate_up_proj",
+        "w3": "gate_up_proj",
+        "w2": "down_proj",
         "out_proj": "out_proj",
         "embed_tokens": "embed_tokens",
+        "embed": "embed_tokens",
         "vocab_emb": "embed_tokens",
         "embeddings": "embed_tokens",
         "word_embeddings": "embed_tokens",
         "lm_head": "lm_head",
         "output": "lm_head",
         "unembed_tokens": "lm_head",
+        "unembed": "lm_head",
         "q_a_proj": "fused_qkv_a_proj_with_mqa",
         "kv_a_proj_with_mqa": "fused_qkv_a_proj_with_mqa",
         # DSA indexer projections are qualified with their parent module name
@@ -176,6 +182,12 @@ def get_normalized_target_modules(
         "wk": "indexer.wk",
         "weights_proj": "indexer.weights_proj",
     }
+
+    for fused_name, members in (
+        getattr(base_model, "lora_stacked_modules_mapping", None) or {}
+    ).items():
+        for member in members:
+            params_mapping[member] = fused_name
 
     result = set()
     dsv41 = is_dsv41_lora_config(base_hf_config)

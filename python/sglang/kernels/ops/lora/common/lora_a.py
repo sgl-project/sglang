@@ -19,6 +19,23 @@ from sglang.kernels.ops.lora.common.routing import (
 )
 
 
+@triton.jit
+def _load_source_tile(source_tiles_ptr, pid_n, rank, BLOCK_SIZE_N: tl.constexpr):
+    tile_ptr = source_tiles_ptr + pid_n.to(tl.int64) * 4
+    src_id = tl.load(tile_ptr).to(tl.int64)
+    slice_start = tl.load(tile_ptr + 1)
+    slice_count = tl.load(tile_ptr + 2)
+    n_local_begin = tl.load(tile_ptr + 3) * BLOCK_SIZE_N
+    n_src_live = rank * slice_count
+    n_local = n_local_begin.to(tl.int64) + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+    return (
+        src_id,
+        n_local_begin >= n_src_live,
+        rank.to(tl.int64) * slice_start + n_local,
+        n_local < n_src_live,
+    )
+
+
 @triton.jit(do_not_specialize=["num_input_rows", "num_pairs", "num_m_blocks"])
 def _grouped_lora_a_kernel(
     input_ptr,
@@ -31,8 +48,10 @@ def _grouped_lora_a_kernel(
     block_bucket_ids_ptr,
     num_pairs_post_padded_ptr,
     lora_ranks_ptr,
+    source_tiles_ptr,
     num_input_rows,
     num_pairs,
+    stride_is,
     stride_im,
     stride_ik,
     stride_we,
@@ -61,14 +80,18 @@ def _grouped_lora_a_kernel(
     WINDOWED: tl.constexpr = False,
     OUT_ROW_MAP: tl.constexpr = False,
     OUT_PLANES: tl.constexpr = False,
+    NUM_N_TILES: tl.constexpr = 0,
 ):
-    # Windowed tiles stay inside one stack's rank block.
+    # Windowed tiles stay inside one stack's rank block; multi-source shrink
+    # partitions N tiles by source so each dot reads one source slice.
     pid = tl.program_id(0)
     pid_k = tl.program_id(1)
     if WINDOWED:
         N_BLOCK: tl.constexpr = N // STACK
         TILES_PER_BLOCK: tl.constexpr = (N_BLOCK + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
         num_pid_n = STACK * TILES_PER_BLOCK
+    elif source_tiles_ptr is not None:
+        num_pid_n = NUM_N_TILES
     else:
         num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
     pid_m, pid_n = grouped_tile_coords(pid, num_pid_n, num_m_blocks, GROUP_SIZE_M)
@@ -77,23 +100,37 @@ def _grouped_lora_a_kernel(
     bucket_id = tl.load(block_bucket_ids_ptr + pid_m)
     if bucket_id == -1:
         return
-    if WINDOWED:
-        block = pid_n // TILES_PER_BLOCK
-        n_begin = block * N_BLOCK + (pid_n % TILES_PER_BLOCK) * BLOCK_SIZE_N
-        n_end = (block + 1) * N_BLOCK
-        k_base = (block * K).to(tl.int64)
-    else:
-        n_begin = pid_n * BLOCK_SIZE_N
-        n_end = N
-        k_base = 0
-    if lora_ranks_ptr is not None and not WINDOWED:
-        n_live = (
-            tl.load(lora_ranks_ptr + bucket_id // GROUPS_PER_SLOT).to(tl.int32) * STACK
+    if source_tiles_ptr is not None:
+        rank = tl.load(lora_ranks_ptr + bucket_id // GROUPS_PER_SLOT).to(tl.int32)
+        src_id, skip, n_offsets, n_mask = _load_source_tile(
+            source_tiles_ptr, pid_n, rank, BLOCK_SIZE_N
         )
-        if n_begin >= n_live:
+        if skip:
             return
+        k_base = 0
+        src_ptr = input_ptr + src_id * stride_is
     else:
-        n_live = n_end
+        if WINDOWED:
+            block = pid_n // TILES_PER_BLOCK
+            n_begin = block * N_BLOCK + (pid_n % TILES_PER_BLOCK) * BLOCK_SIZE_N
+            n_end = (block + 1) * N_BLOCK
+            k_base = (block * K).to(tl.int64)
+        else:
+            n_begin = pid_n * BLOCK_SIZE_N
+            n_end = N
+            k_base = 0
+        if lora_ranks_ptr is not None and not WINDOWED:
+            n_live = (
+                tl.load(lora_ranks_ptr + bucket_id // GROUPS_PER_SLOT).to(tl.int32)
+                * STACK
+            )
+            if n_begin >= n_live:
+                return
+        else:
+            n_live = n_end
+        n_offsets = n_begin.to(tl.int64) + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+        n_mask = n_offsets < n_live
+        src_ptr = input_ptr
 
     pair_slots = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
     pair_ids = tl.load(sorted_pair_ids_ptr + pair_slots).to(tl.int64)
@@ -109,8 +146,6 @@ def _grouped_lora_a_kernel(
     else:
         input_rows = pair_ids // WIDTH
     input_mask = pair_mask & (input_rows >= 0) & (input_rows < num_input_rows)
-    n_offsets = n_begin + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
-    n_mask = n_offsets < n_live
     plane = (bucket_id // WEIGHT_DIV).to(tl.int64)
 
     K_PER_SPLIT: tl.constexpr = (K + SPLIT_K - 1) // SPLIT_K
@@ -125,7 +160,7 @@ def _grouped_lora_a_kernel(
         k_offsets = k_begin + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
         k_mask = k_offsets < k_end
         lhs = tl.load(
-            input_ptr
+            src_ptr
             + input_rows[:, None] * stride_im
             + (k_base + k_offsets)[None, :] * stride_ik,
             mask=input_mask[:, None] & k_mask[None, :],
@@ -189,6 +224,73 @@ def _grouped_lora_a_kernel(
                 tl.atomic_xchg(counter_ptr + tile, 0, sem="release", scope="gpu")
 
 
+_SOURCE_TILES: dict[tuple, torch.Tensor] = {}
+
+
+def _source_runs(slice_sources: tuple[int, ...]) -> list[tuple[int, int, int]]:
+    """Group consecutive slices sharing a source into (src_id, start, count)."""
+    runs: list[tuple[int, int, int]] = []
+    for idx, src in enumerate(slice_sources):
+        if runs and runs[-1][0] == src:
+            s, start, count = runs[-1]
+            runs[-1] = (s, start, count + 1)
+        else:
+            runs.append((src, idx, 1))
+    return runs
+
+
+def _resolve_a_tiles(
+    input: torch.Tensor,
+    weight_n: int,
+    stack: int,
+    windowed: bool,
+    lora_ranks: torch.Tensor | None,
+    slice_sources: tuple[int, ...] | None,
+    block_size_n: int,
+) -> tuple[int, int, torch.Tensor | None]:
+    if slice_sources is None:
+        if input.ndim != 2:
+            raise ValueError("3-D multi-source input requires slice_sources")
+        block_size_n, num_n_blocks = shrink_column_tiles(
+            block_size_n, weight_n, stack, windowed
+        )
+        return block_size_n, num_n_blocks, None
+    if (
+        input.ndim != 3
+        or lora_ranks is None
+        or windowed
+        or len(slice_sources) != stack
+        or weight_n % stack != 0
+        or any(
+            type(s) is not int or not (0 <= s < input.shape[0]) for s in slice_sources
+        )
+    ):
+        raise ValueError("invalid multi-source shrink configuration")
+    device = input.device
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    rank_max = weight_n // stack
+    key = (slice_sources, rank_max, block_size_n, device)
+    table = _SOURCE_TILES.get(key)
+    if table is not None:
+        return block_size_n, table.shape[0], table
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"source tile table {key} was first needed inside a CUDA graph "
+                    "capture; run the site eagerly once before capturing"
+                )
+    rows = [
+        (src, start, count, tile)
+        for src, start, count in _source_runs(slice_sources)
+        for tile in range(triton.cdiv(count * rank_max, block_size_n))
+    ]
+    table = torch.tensor(rows, dtype=torch.int32, device=device)
+    _SOURCE_TILES[key] = table
+    return block_size_n, table.shape[0], table
+
+
 def grouped_lora_a(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -205,24 +307,32 @@ def grouped_lora_a(
     weight_div: int = 1,
     windowed: bool = False,
     place_rows: bool = False,
+    slice_sources: tuple[int, ...] | None = None,
 ) -> None:
     """Write the LoRA bridge in pair order or via pair_to_row with place_rows.
 
     A 3-D output adds a slot axis. Weights use bucket // weight_div.
-    lora_ranks limits rank * stack. Windowed mode reads K columns per stack
-    and ignores lora_ranks.
+    lora_ranks limits rank * stack. A 3-D ``input`` [sources, rows, K] with
+    ``slice_sources`` routes slice s from ``input[slice_sources[s]]``.
+    Windowed mode reads K columns per stack and ignores lora_ranks.
     Serial split-K requires zeroed counters. Planes mode leaves reduction to B.
     """
     num_pairs = routing.num_rows
     if num_pairs == 0:
         return
-    if place_rows and (pair_to_row is None or output.shape[-2] < input.shape[0]):
+    if place_rows and (pair_to_row is None or output.shape[-2] < input.shape[-2]):
         raise ValueError(
             "place_rows requires pair_to_row and an output row for each input row"
         )
     planes = output.dim() == 3
-    block_size_n, num_n_blocks = shrink_column_tiles(
-        int(config["BLOCK_SIZE_N"]), weight.shape[1], stack, windowed
+    block_size_n, num_n_blocks, source_tiles = _resolve_a_tiles(
+        input,
+        weight.shape[1],
+        stack,
+        windowed,
+        lora_ranks,
+        slice_sources,
+        int(config["BLOCK_SIZE_N"]),
     )
     split_k = int(config.get("SPLIT_K", 1))
     split_mode = config.get("SPLIT_MODE", "serial")
@@ -247,10 +357,12 @@ def grouped_lora_a(
         routing.block_bucket_ids,
         routing.num_pairs_post_padded,
         lora_ranks,
-        input.shape[0],
+        source_tiles,
+        input.shape[-2],
         num_pairs,
-        input.stride(0),
-        input.stride(1),
+        input.stride(0) if source_tiles is not None else 0,
+        input.stride(-2),
+        input.stride(-1),
         weight.stride(0),
         weight.stride(1),
         weight.stride(2),
@@ -277,15 +389,26 @@ def grouped_lora_a(
         WINDOWED=windowed,
         OUT_ROW_MAP=place_rows,
         OUT_PLANES=planes,
+        NUM_N_TILES=num_n_blocks if source_tiles is not None else 0,
         num_warps=int(config["num_warps"]),
         num_stages=int(config["num_stages"]),
     )
 
 
 def shrink_column_tiles(
-    block_size_n: int, n: int, stack: int, windowed: bool
+    block_size_n: int,
+    n: int,
+    stack: int,
+    windowed: bool,
+    slice_sources: tuple[int, ...] | None = None,
 ) -> tuple[int, int]:
-    """Return (tile width, tile count), keeping windowed rank blocks separate."""
+    """Return (tile width, tile count), keeping windowed or multi-source blocks separate."""
+    if slice_sources is not None:
+        rank_max = n // stack
+        return block_size_n, sum(
+            triton.cdiv(count * rank_max, block_size_n)
+            for _, _, count in _source_runs(slice_sources)
+        )
     if not windowed:
         return block_size_n, triton.cdiv(n, block_size_n)
     n_block = n // stack
@@ -299,7 +422,10 @@ def _per_row_lora_a_kernel(
     weight_ptr,
     group_ids_ptr,
     token_slots_ptr,
+    lora_ranks_ptr,
+    source_tiles_ptr,
     output_ptr,
+    stride_is,
     stride_im,
     stride_ik,
     stride_wg,
@@ -319,7 +445,7 @@ def _per_row_lora_a_kernel(
     STACK: tl.constexpr = 1,
     WINDOWED: tl.constexpr = False,
 ):
-    # One program per (row, column tile). WINDOWED uses the grouped contract.
+    # One program per (row, column tile). WINDOWED and multi-source match grouped.
     pair_id = tl.program_id(0)
     pid_n = tl.program_id(1)
     bucket_id = route_bucket_ids(
@@ -339,25 +465,46 @@ def _per_row_lora_a_kernel(
     pair64 = pair_id.to(tl.int64)
     input_row = pair64 if PAIR_INPUT else pair64 // WIDTH
 
-    if WINDOWED:
-        N_BLOCK: tl.constexpr = N // STACK
-        TILES_PER_BLOCK: tl.constexpr = (N_BLOCK + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
-        block = pid_n // TILES_PER_BLOCK
-        n_begin = block * N_BLOCK + (pid_n % TILES_PER_BLOCK) * BLOCK_SIZE_N
-        n_end = (block + 1) * N_BLOCK
-        k_base = (block * K).to(tl.int64)
-    else:
-        n_begin = pid_n * BLOCK_SIZE_N
-        n_end = N
+    if source_tiles_ptr is not None:
+        rank = tl.load(lora_ranks_ptr + bucket_id // GROUPS_PER_SLOT).to(tl.int32)
+        src_id, skip, n_offsets, n_mask = _load_source_tile(
+            source_tiles_ptr, pid_n, rank, BLOCK_SIZE_N
+        )
+        if skip:
+            return
         k_base = 0
-    n_offsets = n_begin.to(tl.int64) + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
-    n_mask = n_offsets < n_end
+        src_ptr = input_ptr + src_id * stride_is
+    else:
+        if WINDOWED:
+            N_BLOCK: tl.constexpr = N // STACK
+            TILES_PER_BLOCK: tl.constexpr = (N_BLOCK + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
+            block = pid_n // TILES_PER_BLOCK
+            n_begin = block * N_BLOCK + (pid_n % TILES_PER_BLOCK) * BLOCK_SIZE_N
+            n_end = (block + 1) * N_BLOCK
+            k_base = (block * K).to(tl.int64)
+        else:
+            n_begin = pid_n * BLOCK_SIZE_N
+            n_end = N
+            k_base = 0
+        if lora_ranks_ptr is not None and not WINDOWED:
+            n_live = (
+                tl.load(lora_ranks_ptr + bucket_id // GROUPS_PER_SLOT).to(tl.int32)
+                * STACK
+            )
+            if n_begin >= n_live:
+                return
+        else:
+            n_live = n_end
+        n_offsets = n_begin.to(tl.int64) + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+        n_mask = n_offsets < n_live
+        src_ptr = input_ptr
+
     accumulator = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
     for k_begin in range(0, K, BLOCK_SIZE_K):
         k_offsets = k_begin + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
         k_mask = k_offsets < K
         lhs = tl.load(
-            input_ptr + input_row * stride_im + (k_base + k_offsets) * stride_ik,
+            src_ptr + input_row * stride_im + (k_base + k_offsets) * stride_ik,
             mask=k_mask,
             other=0.0,
         )
@@ -386,24 +533,35 @@ def per_row_lora_a(
     *,
     config: Mapping[str, int],
     pair_input: bool = False,
+    lora_ranks: torch.Tensor | None = None,
     stack: int = 1,
     windowed: bool = False,
+    slice_sources: tuple[int, ...] | None = None,
 ) -> None:
     num_pairs = routing.num_rows
     if num_pairs == 0:
         return
 
-    block_size_n, num_n_blocks = shrink_column_tiles(
-        int(config["BLOCK_SIZE_N"]), weight.shape[1], stack, windowed
+    block_size_n, num_n_blocks, source_tiles = _resolve_a_tiles(
+        input,
+        weight.shape[1],
+        stack,
+        windowed,
+        lora_ranks,
+        slice_sources,
+        int(config["BLOCK_SIZE_N"]),
     )
     _per_row_lora_a_kernel[(num_pairs, num_n_blocks)](
         input,
         weight,
         routing.kernel_groups,
         routing.token_slots,
+        lora_ranks,
+        source_tiles,
         output,
-        input.stride(0),
-        input.stride(1),
+        input.stride(0) if source_tiles is not None else 0,
+        input.stride(-2),
+        input.stride(-1),
         weight.stride(0),
         weight.stride(1),
         weight.stride(2),

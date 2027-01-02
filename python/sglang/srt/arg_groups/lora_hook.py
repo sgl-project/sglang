@@ -288,6 +288,18 @@ def check_lora_moe_runner_args(server_args: Any):
         )
     backend = cfg.moe_runner_backend
     if not backend.startswith("lora"):
+        if cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths):
+            from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+
+            archs = getattr(model_config_of(cfg).hf_config, "architectures", None) or ()
+            if any(arch in INKLING2_ARCHS for arch in archs) and (
+                resolve_lora_targets(cfg) & {"all", "gate_up_proj", "down_proj"}
+            ):
+                raise ValueError(
+                    "Inkling 2 MoE LoRA requires --lora-backend triton_v2, a "
+                    "lora_* --moe-runner-backend, and both gate_up_proj and "
+                    "down_proj targets"
+                )
         return
     if not cfg.enable_lora:
         raise ValueError(

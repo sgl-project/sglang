@@ -103,36 +103,33 @@ def _shared_token_delta_tail_kernel(
     h_offsets = pid_h.to(tl.int64) * block_h + tl.arange(0, block_h).to(tl.int64)
     h_mask = h_offsets < hidden
     base_acc = tl.zeros((block_h,), tl.float32)
-    for k in range(top_k):
+    for k in tl.static_range(top_k):
         pair = token * top_k + k
         expert = tl.load(topk_ids_ptr + pair)
-        valid = (expert >= 0) & (expert < num_local_experts)
-        dst = tl.load(pair_to_row_ptr + pair, mask=valid, other=0).to(tl.int64)
-        base = tl.load(
-            down_ptr + dst * stride_dm + h_offsets * stride_dh,
-            mask=valid & h_mask,
-            other=0.0,
-        ).to(tl.float32)
-        weight = tl.load(
-            weights_ptr + token64 * stride_wm + k * stride_wk,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
-        base_acc += weight * base
+        if (expert >= 0) & (expert < num_local_experts):
+            dst = tl.load(pair_to_row_ptr + pair).to(tl.int64)
+            base = tl.load(
+                down_ptr + dst * stride_dm + h_offsets * stride_dh,
+                mask=h_mask,
+                other=0.0,
+            ).to(tl.float32)
+            weight = tl.load(
+                weights_ptr + token64 * stride_wm + k * stride_wk,
+            ).to(tl.float32)
+            base_acc += weight * base
 
     adapter = tl.load(token_lora_mapping_ptr + token)
-    adapter_valid = (adapter >= 0) & (adapter < max_loras)
-    delta = tl.load(
-        token_delta_ptr + token64 * stride_tdm + h_offsets * stride_tdh,
-        mask=adapter_valid & h_mask,
-        other=0.0,
-    ).to(tl.float32)
+    if (adapter >= 0) & (adapter < max_loras):
+        delta = tl.load(
+            token_delta_ptr + token64 * stride_tdm + h_offsets * stride_tdh,
+            mask=h_mask,
+            other=0.0,
+        ).to(tl.float32)
+        base_acc += delta
 
     tl.store(
         output_ptr + token64 * stride_om + h_offsets * stride_oh,
-        (routed_scaling * (base_acc + tl.where(adapter_valid, delta, 0.0))).to(
-            output_ptr.dtype.element_ty
-        ),
+        (routed_scaling * base_acc).to(output_ptr.dtype.element_ty),
         mask=h_mask,
     )
 
@@ -180,41 +177,39 @@ def _shared_one_pass_kernel(
     for k in tl.static_range(top_k):
         pair = token64 * top_k + k
         expert = tl.load(topk_ids_ptr + pair)
-        valid = (expert >= 0) & (expert < num_local_experts)
-        dst = tl.load(pair_to_row_ptr + pair, mask=valid, other=0).to(tl.int64)
-        weight = tl.load(
-            weights_ptr + token64 * stride_wm + k * stride_wk, mask=valid, other=0.0
-        ).to(tl.float32)
-        base = tl.load(
-            down_ptr + dst * stride_dm + h_offsets * stride_dh,
-            mask=valid & h_mask,
-            other=0.0,
-        ).to(tl.float32)
-        rank_row = tl.load(
-            bridge_ptr + pair * stride_xm + r_offsets * stride_xr,
-            mask=valid & r_mask,
-            other=0.0,
-        ).to(tl.float32)
-        base_acc += weight * base
-        rank_acc += weight * rank_row
+        if (expert >= 0) & (expert < num_local_experts):
+            dst = tl.load(pair_to_row_ptr + pair).to(tl.int64)
+            weight = tl.load(weights_ptr + token64 * stride_wm + k * stride_wk).to(
+                tl.float32
+            )
+            base = tl.load(
+                down_ptr + dst * stride_dm + h_offsets * stride_dh,
+                mask=h_mask,
+                other=0.0,
+            ).to(tl.float32)
+            rank_row = tl.load(
+                bridge_ptr + pair * stride_xm + r_offsets * stride_xr,
+                mask=r_mask,
+                other=0.0,
+            ).to(tl.float32)
+            base_acc += weight * base
+            rank_acc += weight * rank_row
 
     adapter = tl.load(token_lora_mapping_ptr + token)
-    adapter_valid = (adapter >= 0) & (adapter < max_loras)
-    safe_adapter = tl.maximum(adapter, 0).to(tl.int64)
-    b = tl.load(
-        b_ptr
-        + safe_adapter * stride_bs
-        + h_offsets[:, None] * stride_bh
-        + r_offsets[None, :] * stride_br,
-        mask=adapter_valid & h_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    )
-    delta = tl.sum(b.to(tl.float32) * rank_acc[None, :], axis=1)
+    if (adapter >= 0) & (adapter < max_loras):
+        safe_adapter = adapter.to(tl.int64)
+        b = tl.load(
+            b_ptr
+            + safe_adapter * stride_bs
+            + h_offsets[:, None] * stride_bh
+            + r_offsets[None, :] * stride_br,
+            mask=h_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+        base_acc += tl.sum(b.to(tl.float32) * rank_acc[None, :], axis=1)
     tl.store(
         output_ptr + token64 * stride_om + h_offsets * stride_oh,
-        (routed_scaling * (base_acc + tl.where(adapter_valid, delta, 0.0))).to(
-            output_ptr.dtype.element_ty
-        ),
+        (routed_scaling * base_acc).to(output_ptr.dtype.element_ty),
         mask=h_mask,
     )
 

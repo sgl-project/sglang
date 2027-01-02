@@ -71,6 +71,9 @@ class StandardDispatchOutput(NamedTuple):
     # either a (q, scale) pair (per-token-group-128 fp8, q rows padded to a
     # multiple of 4) or an ``Mxfp8RoutedInputPreQuant``.
     hidden_states_pre_quant: Optional[Tuple] = None
+    # Optional pre-allocated [num_tokens, hidden_size] output buffer (e.g. a
+    # symmetric-memory all-reduce input view) that runners may write directly.
+    output_tensor: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> DispatchOutputFormat:

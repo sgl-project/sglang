@@ -32,6 +32,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -547,19 +548,17 @@ class Inkling2Attention(nn.Module):
         projected, _ = self.kvqr(x)
         return self._split_qkvr(projected)
 
-    def _can_use_qkvr_fast_path(self) -> bool:
+    def _can_use_qkvr_fast_path(self, kvqr=None) -> bool:
+        kvqr = self.kvqr if kvqr is None else kvqr
         return not (
-            type(self.kvqr) is not MergedColumnParallelLinear
-            or type(self.kvqr.quant_method) is not UnquantizedLinearMethod
-            or type(self.kvqr.weight.data) is not torch.Tensor
-            or (
-                self.kvqr.bias is not None
-                and type(self.kvqr.bias.data) is not torch.Tensor
-            )
-            or self.kvqr.gather_output
-            or self.kvqr.skip_bias_add
-            or self.kvqr._forward_hooks
-            or self.kvqr._forward_pre_hooks
+            type(kvqr) is not MergedColumnParallelLinear
+            or type(kvqr.quant_method) is not UnquantizedLinearMethod
+            or type(kvqr.weight.data) is not torch.Tensor
+            or (kvqr.bias is not None and type(kvqr.bias.data) is not torch.Tensor)
+            or kvqr.gather_output
+            or kvqr.skip_bias_add
+            or kvqr._forward_hooks
+            or kvqr._forward_pre_hooks
             or nn.modules.module._global_forward_hooks
             or nn.modules.module._global_forward_pre_hooks
             or (get_forward().sp_active and self.tp_size > 1)
@@ -600,7 +599,7 @@ class Inkling2Attention(nn.Module):
             and not torch.is_autocast_enabled("cuda")
         )
 
-    def _project_qkvr_3src_sliced(self, *, sources, weight, v_lo, q_lo):
+    def _project_qkvr_3src_sliced(self, *, sources, weight, v_lo, q_lo, bias=None):
         n = weight.shape[0]
         projected = sources.q.new_empty((sources.q.shape[0], n))
         for src, lo, hi in (
@@ -608,20 +607,54 @@ class Inkling2Attention(nn.Module):
             (sources.v, v_lo, q_lo),
             (sources.q, q_lo, n),
         ):
-            torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
+            out = torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
+            if bias is not None:
+                out.add_(bias[lo:hi])
         return projected
 
+    def _project_qkvr_3src_lora(self, sources):
+        kvqr = self.kvqr
+        bl = kvqr.base_layer
+        v_lo = self.split_sizes[QKVR_SHARD_K]
+        q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
+        tokens = sources.q.shape[0]
+        return kvqr.apply_multi_source_lora(
+            _stacked(sources).view(3, tokens, -1),
+            lambda: self._project_qkvr_3src_sliced(
+                sources=sources,
+                weight=bl.weight,
+                bias=bl.bias,
+                v_lo=v_lo,
+                q_lo=q_lo,
+            ),
+            slice_sources=(1, 2, 0, 0, 0, 0),
+        )
+
     def _project_sources(self, sources, forward_mode=None):
+        kvqr = self.kvqr
+        if isinstance(kvqr, BaseLayerWithLoRA):
+            if kvqr.lora_active:
+                if (
+                    sources.q.shape[0] > 0
+                    and not (sources.q is sources.k is sources.v)
+                    and getattr(kvqr, "supports_multi_source_lora", False)
+                    and not kvqr._forward_hooks
+                    and not kvqr._forward_pre_hooks
+                    and self._can_use_qkvr_fast_path(kvqr.base_layer)
+                ):
+                    return self._split_qkvr(self._project_qkvr_3src_lora(sources))
+            elif not kvqr._forward_hooks and not kvqr._forward_pre_hooks:
+                kvqr = kvqr.base_layer
         if (
             sources.q.shape[0] > 0
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
-            and type(self.kvqr) is MergedColumnParallelLinear
+            and type(kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            if get_platform().is_sm120 and self._can_use_qkvr_fast_path(kvqr):
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
-                weight = self.kvqr.weight
-                bias = self.kvqr.bias
+                weight = kvqr.weight
+                bias = kvqr.bias
                 if get_is_capture_mode() and (
                     forward_mode is None
                     or forward_mode.is_decode()
@@ -663,7 +696,7 @@ class Inkling2Attention(nn.Module):
                     return self._split_qkvr(projected)
             q_proj, k_proj, v_proj = (
                 self._split_qkvr(projected)
-                for projected in self.kvqr(_stacked(sources))[0].chunk(3)
+                for projected in kvqr(_stacked(sources))[0].chunk(3)
             )
             q, _, _, r, gate, sinks = q_proj
             return q, k_proj[1], v_proj[2], r, gate, sinks
@@ -828,7 +861,10 @@ class Inkling2Attention(nn.Module):
             else None
         )
         if buffer is not None:
-            self.wo_ud(output, output_tensor=buffer)
+            if type(self.wo_ud) is RowParallelLinear:
+                self.wo_ud(output, output_tensor=buffer)
+            else:
+                buffer.copy_(self.wo_ud(output)[0])
             return oneshot_all_reduce(buffer, parallel.attn_tp_group)
         output, _ = self.wo_ud(output)
         return all_reduce(output, parallel.attn_tp_group, multicast=multicast)

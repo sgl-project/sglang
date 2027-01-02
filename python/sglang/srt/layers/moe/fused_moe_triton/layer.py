@@ -487,6 +487,8 @@ class FusedMoE(torch.nn.Module):
         gemm1_beta: Optional[float] = None,
         gemm1_clamp_limit: Optional[float] = None,
         swiglu_limit: Optional[float] = None,
+        gate_softcap: Optional[float] = None,
+        up_softcap: Optional[float] = None,
         use_weight_loader_fused: bool = False,
         with_bias=False,
         routing_method_type: Optional[RoutingMethodType] = None,
@@ -618,6 +620,8 @@ class FusedMoE(torch.nn.Module):
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
             swiglu_limit=swiglu_limit,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
             is_gated=is_gated,
             routing_method_type=routing_method_type,
             gate_up_interleaved=gate_up_interleaved,
@@ -2042,6 +2046,7 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        output_tensor: Optional[torch.Tensor] = None,
     ):
         if self._use_ascend_fuseep:
             from sglang.srt.hardware_backend.npu.moe.fuseep import forward_fuseep
@@ -2080,11 +2085,17 @@ class FusedMoE(torch.nn.Module):
             else:
                 # Make sure there is torch lib op registration for the whole moe layer
                 return self.forward_impl(
-                    hidden_states, topk_output, pre_quant_input=pre_quant_input
+                    hidden_states,
+                    topk_output,
+                    pre_quant_input=pre_quant_input,
+                    output_tensor=output_tensor,
                 )
         else:
             return self.forward_impl(
-                hidden_states, topk_output, pre_quant_input=pre_quant_input
+                hidden_states,
+                topk_output,
+                pre_quant_input=pre_quant_input,
+                output_tensor=output_tensor,
             )
 
     def forward_impl(
@@ -2092,6 +2103,7 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        output_tensor: Optional[torch.Tensor] = None,
     ):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
@@ -2103,6 +2115,8 @@ class FusedMoE(torch.nn.Module):
         dispatch_output = self._dispatch_with_pre_quant(
             hidden_states, topk_output, pre_quant_input
         )
+        if output_tensor is not None and dispatch_output.format.is_standard():
+            dispatch_output = dispatch_output._replace(output_tensor=output_tensor)
 
         combine_input = self.run_moe_core(
             dispatch_output=dispatch_output,

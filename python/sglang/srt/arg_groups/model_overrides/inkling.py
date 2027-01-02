@@ -69,11 +69,19 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         if get_platform().is_hip:
             _hip.validate(cfg)
         moe_ranks = cfg.tp_size // cfg.moe_dp_size
+        lora_enabled = bool(cfg.enable_lora) or (
+            cfg.enable_lora is None and bool(cfg.lora_paths)
+        )
+        lora_uses_moe_runner = lora_enabled and cfg.moe_runner_backend.startswith(
+            "lora"
+        )
         # On SM100 / SM103 / SM107, quantized experts above the routed-kernel batch
-        # run only on MegaMoE at full speed.
+        # run only on MegaMoE at full speed. Expert LoRA runs routed experts through
+        # Standard dispatch (lora_* runners), which is incompatible with MegaMoE.
         if (
             cfg.moe_a2a_backend == "none"
             and moe_ranks > 1
+            and not lora_uses_moe_runner
             and get_platform().is_cuda
             and get_platform().device_sm in (100, 103, 107)
             and not cfg.encoder_only

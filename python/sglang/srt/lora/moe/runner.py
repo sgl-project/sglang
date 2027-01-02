@@ -155,6 +155,9 @@ class MoeLoraRunner:
         activation: ActivationFn = ActivationFn.SILU,
         is_gated: bool = True,
         swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
+        has_remote_experts: bool = False,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -189,6 +192,9 @@ class MoeLoraRunner:
         self.activation = activation
         self.is_gated = is_gated
         self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
+        self.gate_softcap = float(gate_softcap) if gate_softcap else None
+        self.up_softcap = float(up_softcap) if up_softcap else None
+        self.has_remote_experts = has_remote_experts
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
         # The adapter pools' rank; None serves base-only forwards.
@@ -290,6 +296,13 @@ class MoeLoraRunner:
             activation=activation,
             is_gated=bool(config.is_gated),
             swiglu_limit=config.swiglu_limit,
+            gate_softcap=config.gate_softcap,
+            up_softcap=config.up_softcap,
+            has_remote_experts=(
+                config.num_experts is not None
+                and config.num_local_experts is not None
+                and int(config.num_local_experts) < int(config.num_experts)
+            ),
             workspace=workspace,
         )
         for sel in plans.values():
@@ -354,6 +367,19 @@ class MoeLoraRunner:
             raise NotImplementedError(
                 "Clamped SwiGLU requires gated SiLU with a finite positive "
                 "swiglu_limit and no gemm1_beta"
+            )
+        softcaps = [
+            c for c in (config.gate_softcap, config.up_softcap) if c not in (None, 0)
+        ]
+        if softcaps and (
+            config.activation != ActivationFn.SILU.value
+            or not config.is_gated
+            or limit is not None
+            or config.gemm1_beta is not None
+            or not all(0 < c < math.inf for c in softcaps)
+        ):
+            raise NotImplementedError(
+                "Softcapped SwiGLU requires gated SiLU with positive finite softcaps"
             )
         return family
 
@@ -425,6 +451,7 @@ class MoeLoraRunner:
                 topk_output,
                 batch,
                 num_tokens,
+                output_tensor=dispatch_output.output_tensor,
             )
         return StandardCombineInput(hidden_states=output)
 
@@ -437,6 +464,8 @@ class MoeLoraRunner:
         topk_output,
         batch: MoeLoraBatch,
         num_tokens: int,
+        *,
+        output_tensor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         topk_ids = topk_output.topk_ids
         routes, gate_up, base_gemm_state, gateup_out = self._run_gate_up(
@@ -460,7 +489,8 @@ class MoeLoraRunner:
             batch,
             num_tokens,
         )
-        output = self._allocate_output(
+        output = self._resolve_output(
+            output_tensor,
             num_tokens=num_tokens,
             dtype=hidden_states.dtype,
             device=act_out.device,
@@ -506,7 +536,8 @@ class MoeLoraRunner:
         topk_ids = topk_output.topk_ids
 
         num_tokens = hidden_states.shape[0]
-        output = self._allocate_output(
+        output = self._resolve_output(
+            dispatch_output.output_tensor,
             num_tokens=num_tokens,
             dtype=hidden_states.dtype,
             device=hidden_states.device,
@@ -546,6 +577,8 @@ class MoeLoraRunner:
                 None,
                 activation=self.activation.value,
                 swiglu_limit=self.swiglu_limit,
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
             )
             down_out = provider.down_output(row_state, self.workspace)
             provider.down(row_state, act_out, down_out)
@@ -876,6 +909,7 @@ class MoeLoraRunner:
             block_size=launch_config.routing_block_size,
             workspace=self.workspace,
             out=routes,
+            filter_remote=self.has_remote_experts,
         )
         if (
             plan.route_builder is RouteBuilderFamily.BESIDE_BASE
@@ -1016,12 +1050,16 @@ class MoeLoraRunner:
                 act_pairs,
                 activation=self.activation.value,
                 swiglu_limit=self.swiglu_limit,
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
             )
         else:
             provider.fused_act(
                 base_gemm_state,
                 activation=self.activation.value,
                 swiglu_limit=self.swiglu_limit,
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
                 base_gateup=gateup_out,
                 act_rows=act_out,
                 act_pairs=act_pairs,
@@ -1171,6 +1209,28 @@ class MoeLoraRunner:
             return slots
 
         return self.workspace.route(mapping, ("slots_used",), build)
+
+    def _resolve_output(
+        self,
+        output_tensor: torch.Tensor | None,
+        *,
+        num_tokens: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if (
+            output_tensor is not None
+            and output_tensor.is_contiguous()
+            and output_tensor.shape == (num_tokens, self.hidden_size)
+            and output_tensor.dtype == dtype
+            and output_tensor.device == device
+        ):
+            return output_tensor
+        return self._allocate_output(
+            num_tokens=num_tokens,
+            dtype=dtype,
+            device=device,
+        )
 
     def _allocate_output(
         self,

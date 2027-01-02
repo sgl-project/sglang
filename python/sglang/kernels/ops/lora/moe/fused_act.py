@@ -107,6 +107,8 @@ def _b_act_kernel(
     num_slices: tl.constexpr,
     activation_type: tl.constexpr,
     swiglu_limit: tl.constexpr,
+    gate_softcap: tl.constexpr,
+    up_softcap: tl.constexpr,
     gate_first: tl.constexpr,
     interleaved: tl.constexpr,
     bridge_token_major: tl.constexpr,
@@ -200,7 +202,14 @@ def _b_act_kernel(
         up = base_up + delta_up
     else:
         up = None
-    act = apply_activation(base_gate + delta_gate, up, activation_type, swiglu_limit)
+    act = apply_activation(
+        base_gate + delta_gate,
+        up,
+        activation_type,
+        swiglu_limit,
+        gate_softcap,
+        up_softcap,
+    )
     value = act.to(act_rows_ptr.dtype.element_ty)
     tl.store(
         act_rows_ptr + dst_rows[:, None] * stride_am + w_offsets[None, :] * stride_an,
@@ -262,6 +271,8 @@ def fused_b_act(
     b_gate_up: torch.Tensor,
     bridge_top_k: int = 1,
     swiglu_limit: float | None = None,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
     act_quant: BlockScaledRows | None = None,
 ) -> None:
     """Fuse gate/up LoRA-B and activation.
@@ -320,6 +331,8 @@ def fused_b_act(
         num_slices=slices,
         activation_type=activation,
         swiglu_limit=swiglu_limit,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
         gate_first=gate_first,
         interleaved=interleaved,
         bridge_token_major=bridge_top_k != 1,
