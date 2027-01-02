@@ -169,6 +169,14 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         "Engine-API tensors, which JSON cannot carry; Python fails on a JSON value.",
     ),
+    "prefix_checkpoint_len": (
+        RustServer.KNOWN_GAP,
+        "Python checkpoints the hybrid recurrent state at this prefix token "
+        "boundary; the Rust server drops it and keeps default checkpoint "
+        "placement. Not refused, as the response does not depend on it. "
+        "Known difference: Python 400s a negative or malformed value; "
+        "Rust accepts it.",
+    ),
     "received_time": (
         RustServer.IGNORED_BY_DESIGN,
         "Set by the OpenAI and Anthropic entrypoints from the server's "

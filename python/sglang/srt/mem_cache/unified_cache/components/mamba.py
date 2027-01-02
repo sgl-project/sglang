@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
+from sglang.srt.mem_cache.prefill_checkpoint import aligned_prefix_checkpoint_len
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
@@ -1139,6 +1140,33 @@ class MambaComponent(TreeComponent):
             return None
         return previous_cache_len, pool.get_mamba_ping_pong_other_idx(keep_idx)
 
+    def _aligned_prefix_checkpoint_len(self, req: Req) -> Optional[int]:
+        hint = getattr(req, "prefix_checkpoint_len", None)
+        if hint is None:
+            return None
+        return aligned_prefix_checkpoint_len(hint, self.mamba_checkpoint_grid)
+
+    def _skips_finished_volatile_tail(self, req: Req, checkpoint_len: int) -> bool:
+        """Under level < 3 (without SWA or streaming history), once a targeted
+        prefix checkpoint is already published or matched, skip inserting a
+        deeper volatile-tail state at request finish."""
+        if getattr(req, "prefix_checkpoint_len", None) is None:
+            return False
+        if (
+            self.checkpoints_level >= 3
+            or self.cache.is_swa_enabled
+            or getattr(req, "shares_history", False)
+            or getattr(req, "mamba_branching_seqlen", None) is not None
+        ):
+            return False
+        target_seqlen = self._aligned_prefix_checkpoint_len(req)
+        if target_seqlen is None or checkpoint_len <= target_seqlen:
+            return False
+        return (
+            getattr(req, "prefix_checkpoint_published", False)
+            or req.kv.cache_protected_len >= target_seqlen
+        )
+
     def _defers_checkpoint(
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
@@ -1152,6 +1180,15 @@ class MambaComponent(TreeComponent):
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
         # checkpoints are supported. Session handoff bypasses final insertion,
         # so deferred prompts currently remain private to their session.
+        target_seqlen = self._aligned_prefix_checkpoint_len(req)
+        if (
+            req.mamba_branching_seqlen is None
+            and target_seqlen is not None
+            and checkpoint_len == target_seqlen
+        ):
+            return False
+        if self._skips_finished_volatile_tail(req, checkpoint_len):
+            return True
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         prompt_len = len(req.origin_input_ids)
         if completed_len < prompt_len:
@@ -1216,10 +1253,14 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if self._skips_finished_volatile_tail(req, cache_len):
+                    return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 slot = req.kv.mamba_ping_pong_track_buffer[keep_idx]
             else:
+                if self._skips_finished_volatile_tail(req, cache_len):
+                    return 0
                 keep_idx = None
                 slot = req.kv.mamba_pool_idx
             if self.prompt_only and cache_len > len(req.origin_input_ids):
@@ -1344,6 +1385,16 @@ class MambaComponent(TreeComponent):
         else:
             if insert_params.mamba_checkpoint_deferred:
                 return
+            if insert_result is not None and not insert_params.mamba_checkpoint_dropped:
+                target_seqlen = self._aligned_prefix_checkpoint_len(req)
+                if target_seqlen is not None:
+                    published_len = (
+                        req.kv.mamba_last_track_seqlen
+                        if self.cache.enable_mamba_extra_buffer
+                        else req.kv.cache_protected_len
+                    )
+                    if published_len == target_seqlen:
+                        req.prefix_checkpoint_published = True
             if insert_params.mamba_value is not None and (
                 insert_result is None or insert_result.mamba_exist
             ):
