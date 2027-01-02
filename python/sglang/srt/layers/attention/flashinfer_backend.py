@@ -447,6 +447,14 @@ class FlashInferAttnBackend(AttentionBackend):
         prefill_backend = model_runner.prefill_attention_backend_str
         decode_backend = model_runner.decode_attention_backend_str
         if self.__class__ is FlashInferAttnBackend:
+            # FlashInfer wrappers plan one token per page and read NHD rows.
+            for sub_pool in self.kv_layers.sub_pools():
+                view = self.kv_layers.view(sub_pool.name)
+                if isinstance(view, MHAKVView) and view.kv_cache_layout == "hnd":
+                    raise ValueError(
+                        "The flashinfer attention backend does not support HND KV "
+                        "cache. Unset SGLANG_USE_HND_KVCACHE or use an HND-compatible backend."
+                    )
             if prefill_backend == "flashinfer":
                 self._check_kv_attention_access("prefill", self.prefill_kv_access)
             if decode_backend == "flashinfer":
