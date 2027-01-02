@@ -94,7 +94,17 @@ class DeepSeekV32Detector(BaseFormatDetector):
             r"(?:(?P<self_close>/>)"
             rf"|>(?P<body>.*?)(?P<end>(?:</{invoke}>|$)))"
         )
+        self._invoke_pattern = re.compile(self.invoke_regex, re.DOTALL)
         self.current_tool_id = -1
+        # Offset of an open invoke in self._buffer and how far we have already
+        # scanned for its closing tag. Avoids re-running invoke_regex over the
+        # whole growing buffer on every streaming chunk.
+        self._pending_invoke_start: int | None = None
+        self._pending_scan_pos: int = 0
+
+    def _reset_invoke_scan(self) -> None:
+        self._pending_invoke_start = None
+        self._pending_scan_pos = 0
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a deepseek v32 format tool call."""
@@ -292,6 +302,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
             if not stripped:
                 return StreamingParseResult()
             self._buffer = current_text[len(stripped) :]
+            self._reset_invoke_scan()
             current_text = stripped
             for e_token in [self.eot_token, self.invoke_end_token]:
                 if e_token in current_text:
@@ -305,20 +316,34 @@ class DeepSeekV32Detector(BaseFormatDetector):
         try:
             # Loop to handle multiple consecutive invoke blocks
             while True:
+                # An open invoke can only finish once its closing tag appears in
+                # the newly appended tail; skip the O(n) regex rescan meanwhile.
+                if self._pending_invoke_start is not None:
+                    # Keep one tag-length overlap so a closing tag split across
+                    # chunks is still detected.
+                    scan_from = max(
+                        self._pending_invoke_start,
+                        self._pending_scan_pos - len(self.invoke_end_token) + 1,
+                    )
+                    if self.invoke_end_token not in current_text[scan_from:]:
+                        break
+
                 # Try to match an invoke block (may be partial)
-                invoke_match = re.search(
-                    pattern=self.invoke_regex,
-                    string=current_text,
-                    flags=re.DOTALL,
+                invoke_match = self._invoke_pattern.search(
+                    current_text, self._pending_invoke_start or 0
                 )
                 if not invoke_match:
+                    self._reset_invoke_scan()
                     break
 
                 func_name, invoke_content, is_tool_end = self._unpack_invoke_match(
                     invoke_match
                 )
                 if not is_tool_end:
+                    self._pending_invoke_start = invoke_match.start()
+                    self._pending_scan_pos = len(current_text)
                     break
+                self._reset_invoke_scan()
 
                 # Initialize state on the first complete invoke, malformed or
                 # not: the preamble is released once and the trailing DSML is
@@ -340,6 +365,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     # Fail closed: drop this invoke, keep going for the next one.
                     logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
                     self._buffer = current_text[invoke_match.end() :]
+                    self._reset_invoke_scan()
                     current_text = self._buffer
                     continue
 
@@ -366,6 +392,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
                 # Remove the completed tool call from buffer and check for another.
                 self._buffer = current_text[invoke_match.end() :]
+                self._reset_invoke_scan()
                 current_text = self._buffer
                 self.current_tool_id += 1
 
@@ -377,6 +404,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
             # Fail closed: drop the buffer, keep any prose ahead of the DSML,
             # and never surface DSML as content.
             self._buffer = ""
+            self._reset_invoke_scan()
             if self.current_tool_id == -1:
                 preamble = self._text_before_dsml(current_text)
             return StreamingParseResult(normal_text=preamble, calls=all_calls)
@@ -387,6 +415,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
         buffered = self._buffer
         self._buffer = ""
+        self._reset_invoke_scan()
         if self.current_tool_id != -1:
             return StreamingParseResult()
 
