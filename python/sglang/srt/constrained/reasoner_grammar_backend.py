@@ -761,7 +761,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         self, reasoning: bool
     ) -> Optional[BaseGrammarObject]:
         """Create a grammar object for strict token filtering only (no inner grammar)."""
-        if not self.enable_strict_thinking:
+        if not self.enable_token_filter:
             return None
         return self._make_grammar_object(None, reasoning)
 
