@@ -501,7 +501,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 kv_cache_dtype=draft_dtype,
                 kv_cache_dtype_str=draft_dtype_str,
             )
-            return (draft_kv_size + draft_indexer_size) * dcp_size
+            draft_dcp_scale = sizing_helpers.draft_loc_space_scale(
+                hf_config=kvc.model_config.hf_config,
+                use_mla_backend=kvc.use_mla_backend,
+                dcp_size=dcp_size,
+            )
+            draft_kv_size *= draft_dcp_scale
+            # The draft's index-K is replicated unless index-K shards.
+            draft_indexer_size *= draft_dcp_scale if dsa_shards_index_k() else dcp_size
+            return draft_kv_size + draft_indexer_size
 
         if self.kv_cache_dtype_str == "int8" or draft_dtype_str == "int8":
             draft_kv_size = _dense_draft_cell_size(
