@@ -236,10 +236,6 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
-    "can_use_anima_qk_rmsnorm_rope_npu": "rope.anima_dit_npu_triton",
-    "anima_qk_rmsnorm_rope_npu": "rope.anima_dit_npu_triton",
-    "can_use_anima_gated_resnorm_npu": "rope.anima_dit_npu_triton",
-    "anima_gated_resnorm_npu": "rope.anima_dit_npu_triton",
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
@@ -814,16 +810,6 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
-_register(
-    "anima_qk_rmsnorm_rope_npu",
-    KernelBackend.TRITON,
-    frozenset({CapabilityRequirement.NPU}),
-)
-_register(
-    "anima_gated_resnorm_npu",
-    KernelBackend.TRITON,
-    frozenset({CapabilityRequirement.NPU}),
-)
 
 
 def __getattr__(name: str) -> Any:

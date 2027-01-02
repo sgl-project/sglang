@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Persistent Ascend NPU Triton kernels for Anima (Cosmos Predict2) DiT blocks.
+"""Persistent Ascend NPU Triton kernel for Anima gated residual + LayerNorm + AdaLN.
 
-Provides:
-- ``anima_qk_rmsnorm_rope_npu``: fused Q/K RMSNorm + split-half FP32 RoPE for
-  ``AnimaAttention._norm_rope`` (``D=128``, arbitrary ``B >= 1, H >= 1``).
-- ``anima_gated_resnorm_npu``: fused single-pass ``res = residual + gate * update``
-  (bit-exact) + centered ``LayerNorm(res, eps) * (1 + scale) + shift`` for
-  ``AnimaTransformerBlock`` (``D=2048``, arbitrary ``B >= 1``).
+Computes bit-exact ``res_out = residual + gate * update`` and centered FP32
+``LayerNorm(res_out, eps) * (1 + scale) + shift`` in a single UB-resident pass
+for ``BF16`` / ``FP16`` contiguous ``[B, S, 2048]`` activations (``B >= 1``).
+Applies chip-aware row thresholds (``8192`` on Ascend 950 / ``2048`` on Ascend
+A2) and rejects non-NPU devices, non-plain NPU formats, lazy-negative/conjugate
+views, autograd when grad is enabled, ``torch.compile`` tracing, active
+``__torch_dispatch__`` modes, and un-warmed ACLGraph stream capture.
 """
 
 from __future__ import annotations
@@ -25,8 +26,6 @@ except ImportError:
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _PLAIN_NPU_FORMATS = frozenset({0, 2, 30})
 _MAX_GRID = 65535
-_HEAD_DIM = 128
-_HALF_DIM = 64
 _ANIMA_HIDDEN = 2048
 _A5_MIN_GRES_ROWS = 8192
 _A2_MIN_GRES_ROWS = 2048
@@ -98,7 +97,6 @@ def _is_plain_npu_tensor(
     t: object,
     *,
     allowed_dtypes: tuple[torch.dtype, ...] = _SUPPORTED_DTYPES,
-    require_contiguous: bool = True,
 ) -> bool:
     if type(t) not in (torch.Tensor, torch.nn.Parameter):
         return False
@@ -110,10 +108,7 @@ def _is_plain_npu_tensor(
         return False
     if torch.is_grad_enabled() and t.requires_grad:
         return False
-    if require_contiguous:
-        if not t.is_contiguous():
-            return False
-    elif t.ndim == 0 or t.stride(-1) != 1:
+    if not t.is_contiguous():
         return False
     if torch_npu is None:
         return False
@@ -146,102 +141,6 @@ def _mod_batch_stride(
     if torch_npu is None or int(torch_npu.get_npu_format(t)) not in _PLAIN_NPU_FORMATS:
         return None
     return b_stride
-
-
-@triton.jit(do_not_specialize=["B", "S", "H", "total_tokens"])
-def _anima_qk_rmsnorm_rope_npu_kernel(
-    q_ptr,
-    k_ptr,
-    wq_ptr,
-    wk_ptr,
-    cos_ptr,
-    sin_ptr,
-    oq_ptr,
-    ok_ptr,
-    B,
-    S,
-    H,
-    total_tokens,
-    eps,
-    BH: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    stride_p = tl.num_programs(0)
-    zero64 = tl.full((), 0, tl.int64)
-    s64 = zero64 + S
-    h64 = zero64 + H
-    total64 = zero64 + total_tokens
-    head_stride64 = zero64 + 128
-    tok_stride64 = h64 * head_stride64
-
-    half_offs = tl.arange(0, 64)
-    half_offs64 = zero64 + half_offs
-    h_offs = tl.arange(0, BH)
-    h_offs64 = zero64 + h_offs
-
-    wq1 = tl.load(wq_ptr + half_offs64).to(tl.float32)
-    wq2 = tl.load(wq_ptr + 64 + half_offs64).to(tl.float32)
-    wk1 = tl.load(wk_ptr + half_offs64).to(tl.float32)
-    wk2 = tl.load(wk_ptr + 64 + half_offs64).to(tl.float32)
-
-    tok = zero64 + pid
-    while tok < total64:
-        s_idx = tok % s64
-        cs_base = s_idx * 128
-        c1 = tl.load(cos_ptr + cs_base + half_offs64).to(tl.float32)
-        c2 = tl.load(cos_ptr + cs_base + 64 + half_offs64).to(tl.float32)
-        s1 = tl.load(sin_ptr + cs_base + half_offs64).to(tl.float32)
-        s2 = tl.load(sin_ptr + cs_base + 64 + half_offs64).to(tl.float32)
-
-        tok_base = tok * tok_stride64
-
-        # Loop 1: Q heads (zero-branch persistent loop)
-        hb = zero64
-        while hb < h64:
-            cur_h = hb + h_offs64
-            h_mask = (cur_h < h64)[:, None]
-            base_off = tok_base + cur_h[:, None] * 128 + half_offs64[None, :]
-            q1_raw = tl.load(q_ptr + base_off, mask=h_mask, other=0.0)
-            q2_raw = tl.load(q_ptr + base_off + 64, mask=h_mask, other=0.0)
-            q1 = q1_raw.to(tl.float32)
-            q2 = q2_raw.to(tl.float32)
-            ms = (
-                tl.sum(q1 * q1, axis=1, keep_dims=True)
-                + tl.sum(q2 * q2, axis=1, keep_dims=True)
-            ) * (1.0 / 128.0)
-            rstd = tl.rsqrt(ms + eps)
-            n1 = (q1 * rstd * wq1[None, :]).to(q1_raw.dtype).to(tl.float32)
-            n2 = (q2 * rstd * wq2[None, :]).to(q1_raw.dtype).to(tl.float32)
-            o1 = (n1 * c1[None, :] - n2 * s1[None, :]).to(q1_raw.dtype)
-            o2 = (n2 * c2[None, :] + n1 * s2[None, :]).to(q1_raw.dtype)
-            tl.store(oq_ptr + base_off, o1, mask=h_mask)
-            tl.store(oq_ptr + base_off + 64, o2, mask=h_mask)
-            hb += BH
-
-        # Loop 2: K heads (zero-branch persistent loop)
-        hb = zero64
-        while hb < h64:
-            cur_h = hb + h_offs64
-            h_mask = (cur_h < h64)[:, None]
-            base_off = tok_base + cur_h[:, None] * 128 + half_offs64[None, :]
-            k1_raw = tl.load(k_ptr + base_off, mask=h_mask, other=0.0)
-            k2_raw = tl.load(k_ptr + base_off + 64, mask=h_mask, other=0.0)
-            k1 = k1_raw.to(tl.float32)
-            k2 = k2_raw.to(tl.float32)
-            ms = (
-                tl.sum(k1 * k1, axis=1, keep_dims=True)
-                + tl.sum(k2 * k2, axis=1, keep_dims=True)
-            ) * (1.0 / 128.0)
-            rstd = tl.rsqrt(ms + eps)
-            n1 = (k1 * rstd * wk1[None, :]).to(k1_raw.dtype).to(tl.float32)
-            n2 = (k2 * rstd * wk2[None, :]).to(k1_raw.dtype).to(tl.float32)
-            o1 = (n1 * c1[None, :] - n2 * s1[None, :]).to(k1_raw.dtype)
-            o2 = (n2 * c2[None, :] + n1 * s2[None, :]).to(k1_raw.dtype)
-            tl.store(ok_ptr + base_off, o1, mask=h_mask)
-            tl.store(ok_ptr + base_off + 64, o2, mask=h_mask)
-            hb += BH
-
-        tok += stride_p
 
 
 @triton.jit(
@@ -323,25 +222,6 @@ def _anima_gated_resnorm_2048_npu_kernel(
         task += stride_p
 
 
-def _qk_spec_key(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    wq: torch.Tensor,
-    wk: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    bh: int,
-) -> tuple:
-    dev_idx = _npu_device_index(q.device)
-    return (
-        "anima_qk_rope",
-        dev_idx,
-        q.dtype,
-        bh,
-        tuple(t.data_ptr() % 16 == 0 for t in (q, k, wq, wk, cos, sin)),
-    )
-
-
 def _gres_spec_key(
     res: torch.Tensor,
     upd: torch.Tensor,
@@ -360,120 +240,11 @@ def _gres_spec_key(
     )
 
 
-def _choose_bh(heads: int) -> int:
-    if heads <= 4:
-        return max(1, triton.next_power_of_2(heads))
-    return 8
-
-
 def _choose_gres_block_m(device: torch.device) -> int:
     # 4 * 2048 * 4 B = 32 KiB per FP32 tile: fits comfortably in both Ascend A2
     # (192 KiB UB) and Ascend 950 (248 KiB UB) while amortizing 1D gate/scale/shift
     # loads across 4 rows and avoiding Triton-Ascend BLOCK_M=2 broadcast issues.
     return 4
-
-
-def can_use_anima_qk_rmsnorm_rope_npu(
-    q: object,
-    k: object,
-    w_q: object,
-    w_k: object,
-    cos: object,
-    sin: object,
-    eps: float = 1e-6,
-) -> bool:
-    if (
-        torch.compiler.is_compiling()
-        or _get_current_dispatch_mode() is not None
-        or not _has_npu_triton_backend()
-    ):
-        return False
-    if not isinstance(eps, (int, float)) or isinstance(eps, bool) or eps <= 0:
-        return False
-    if not (
-        isinstance(q, torch.Tensor)
-        and isinstance(k, torch.Tensor)
-        and isinstance(w_q, torch.Tensor)
-        and isinstance(w_k, torch.Tensor)
-        and isinstance(cos, torch.Tensor)
-        and isinstance(sin, torch.Tensor)
-    ):
-        return False
-    if q.ndim != 4 or q.shape[-1] != _HEAD_DIM or any(n <= 0 for n in q.shape):
-        return False
-    if k.shape != q.shape or k.dtype != q.dtype or k.device != q.device:
-        return False
-    if w_q.shape != (_HEAD_DIM,) or w_k.shape != (_HEAD_DIM,):
-        return False
-    if w_q.dtype != q.dtype or w_k.dtype != q.dtype:
-        return False
-    if w_q.device != q.device or w_k.device != q.device:
-        return False
-    if cos.shape != (q.shape[1], _HEAD_DIM) or sin.shape != (q.shape[1], _HEAD_DIM):
-        return False
-    if cos.dtype != torch.float32 or sin.dtype != torch.float32:
-        return False
-    if cos.device != q.device or sin.device != q.device:
-        return False
-    if not (
-        _is_plain_npu_tensor(q)
-        and _is_plain_npu_tensor(k)
-        and _is_plain_npu_tensor(w_q)
-        and _is_plain_npu_tensor(w_k)
-        and _is_plain_npu_tensor(cos, allowed_dtypes=(torch.float32,))
-        and _is_plain_npu_tensor(sin, allowed_dtypes=(torch.float32,))
-    ):
-        return False
-    bh = _choose_bh(q.shape[2])
-    if (
-        _is_stream_capturing(q.device)
-        and _qk_spec_key(q, k, w_q, w_k, cos, sin, bh) not in _WARMED_SPECS
-    ):
-        return False
-    return True
-
-
-def anima_qk_rmsnorm_rope_npu(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    w_q: torch.Tensor,
-    w_k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    eps: float = 1e-6,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if not can_use_anima_qk_rmsnorm_rope_npu(q, k, w_q, w_k, cos, sin, eps=eps):
-        raise ValueError(
-            "Unsupported inputs for Ascend NPU Anima QK RMSNorm+RoPE kernel."
-        )
-    b, s, h, _ = q.shape
-    bh = _choose_bh(h)
-    total_tokens = b * s
-    num_vc = _get_num_vectorcore(q.device)
-    grid = min(total_tokens, max(1, num_vc * 4), _MAX_GRID)
-    out_q = torch.empty_like(q)
-    out_k = torch.empty_like(k)
-    dev_idx = _npu_device_index(q.device)
-    with torch.npu.device(dev_idx):
-        _anima_qk_rmsnorm_rope_npu_kernel[(grid,)](
-            q,
-            k,
-            w_q,
-            w_k,
-            cos,
-            sin,
-            out_q,
-            out_k,
-            b,
-            s,
-            h,
-            total_tokens,
-            float(eps),
-            BH=bh,
-        )
-    if not _is_stream_capturing(q.device):
-        _WARMED_SPECS.add(_qk_spec_key(q, k, w_q, w_k, cos, sin, bh))
-    return out_q, out_k
 
 
 def _validate_anima_gated_resnorm_npu(

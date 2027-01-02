@@ -135,3 +135,10 @@ register_op(
     spec.CUDA_ONLY,
     module="ergo_norm_residual",
 )
+
+register_op(
+    "layernorm.anima_gated_resnorm_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    module="anima_gated_resnorm_npu_triton",
+)

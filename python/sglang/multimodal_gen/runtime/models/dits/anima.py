@@ -377,7 +377,7 @@ class AnimaAttention(nn.Module):
                 or q_norm.variance_epsilon != k_norm.variance_epsilon
             ):
                 return reference()
-            from sglang.kernels.ops.diffusion import (
+            from sglang.kernels.ops.attention.anima_qk_norm_rope_npu_triton import (
                 anima_qk_rmsnorm_rope_npu,
                 can_use_anima_qk_rmsnorm_rope_npu,
             )
@@ -563,7 +563,7 @@ def _residual_then_norm(
             )
         shift, scale = projected[:2]
         next_gate = projected[2] if norm.gated else None
-        from sglang.kernels.ops.diffusion import (
+        from sglang.kernels.ops.layernorm.anima_gated_resnorm_npu_triton import (
             anima_gated_resnorm_npu,
             can_use_anima_gated_resnorm_npu,
         )
