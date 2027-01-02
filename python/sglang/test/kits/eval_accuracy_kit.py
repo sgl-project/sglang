@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -17,11 +18,33 @@ _THRESHOLD_NOT_SET = float("nan")
 
 
 def _check_accept_length(test_case, base_url, threshold=None):
-    """Print speculative accept length; optionally assert it exceeds threshold."""
+    """Print speculative accept length; if a threshold is set, require a present,
+    finite value above it.
+
+    A missing metric means zero speculative forwards ran (the draft never
+    engaged), so with a threshold set that must fail the suite rather than
+    silently skip the gate and let accuracy pass without exercising speculation.
+    """
     try:
-        server_info = requests.get(base_url + "/server_info").json()
-        val = server_info["internal_states"][0]["avg_spec_accept_length"]
-    except (KeyError, IndexError, requests.RequestException):
+        internal = requests.get(base_url + "/server_info").json()["internal_states"][0]
+    except (KeyError, IndexError, requests.RequestException) as e:
+        if threshold is not None:
+            test_case.fail(
+                f"could not read avg_spec_accept_length from /server_info ({e!r}); "
+                "cannot verify the speculative accept-length gate."
+            )
+        return
+    val = internal.get("avg_spec_accept_length")
+    if threshold is not None:
+        test_case.assertIsNotNone(
+            val,
+            "avg_spec_accept_length missing from /server_info: no speculative "
+            "forwards ran, so the accept-length gate cannot be verified.",
+        )
+        test_case.assertTrue(
+            math.isfinite(val), f"avg_spec_accept_length is not finite ({val})."
+        )
+    if val is None:
         return
     print(f"avg_spec_accept_length={val:.4f}")
     dump_metric("avg_spec_accept_length", val)
