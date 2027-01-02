@@ -138,19 +138,21 @@ def copy_engine_refusal(
     disaggregation_mode: str,
     on_cuda: bool,
     attn_tp_size: int,
+    tp_size: int,
     enable_memory_saver: bool,
     enable_pd_role_switch: bool,
 ) -> Optional[str]:
     """Why the configuration keeps the PP transport on NCCL, the same on every
     rank; None when the copy engine may run if every rank can."""
     reasons = (
-        (backend != "copy_engine", "--pp-transport-backend is not copy_engine"),
+        (backend == "nccl", "--pp-transport-backend nccl"),
         (disaggregation_mode != "prefill", "not a PD prefill server"),
         (enable_memory_saver, "--enable-memory-saver"),
         (enable_pd_role_switch, "--enable-pd-role-switch"),
         (not on_cuda, "not on NVIDIA CUDA"),
         # The NCCL path slices a message and all-gathers it over attention TP.
         (attn_tp_size > 1, "attention TP size > 1"),
+        (backend == "auto" and tp_size > 1, "several GPUs per stage under 'auto'"),
     )
     return next((reason for refused, reason in reasons if refused), None)
 

@@ -22,6 +22,8 @@ register_cuda_ci(est_time=624, stage="extra-b", runner_config="8-gpu-h20")
 
 
 class TestDisaggregationPrefillPPDynamicChunkAccuracy(PDDisaggregationServerBase):
+    capture_per_side_logs = True
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -46,9 +48,9 @@ class TestDisaggregationPrefillPPDynamicChunkAccuracy(PDDisaggregationServerBase
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp-size",
-            "2",
+            "1",
             "--pp-size",
-            "2",
+            "4",
             "--disable-overlap-schedule",
             "--enable-dynamic-chunking",
         ]
@@ -58,6 +60,7 @@ class TestDisaggregationPrefillPPDynamicChunkAccuracy(PDDisaggregationServerBase
             cls.prefill_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=prefill_args,
+            return_stdout_stderr=(cls._prefill_stdout_buf, cls._prefill_stderr_buf),
         )
 
     @classmethod
@@ -93,10 +96,11 @@ class TestDisaggregationPrefillPPDynamicChunkAccuracy(PDDisaggregationServerBase
         metrics = run_sgl_eval(args)
         print(f"{metrics=}")
 
-        self.assertGreater(metrics["score"], 0.24)
+        self.assertGreater(metrics["score"], 0.6)
         # Early send is on by default: fail if the path never engaged.
         info = requests.get(self.prefill_url + "/server_info", timeout=30).json()
         self.assertGreater(info["internal_states"][0]["pp_pd_prefill_early_sends"], 0)
+        self.assert_prefill_uses_copy_engine()
         # Wait a little bit so that the memory check happens.
         time.sleep(5)
 
@@ -325,6 +329,7 @@ class TestDisaggregationStagingPrefillPPDecodeLargerTP(PDDisaggregationServerBas
         print(f"{metrics=}")
 
         self.assertGreater(metrics["score"], 0.6)
+        self.assert_prefill_uses_copy_engine()
         # mooncake/conn.py logs this once per process after a staged send; a
         # transfer that skipped staging would go through the slice path instead.
         log = self._prefill_stdout_buf.getvalue() + self._prefill_stderr_buf.getvalue()

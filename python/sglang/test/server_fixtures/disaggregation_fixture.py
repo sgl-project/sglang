@@ -209,6 +209,13 @@ class PDDisaggregationServerBase(CustomTestCase):
             ),
         )
 
+    def assert_prefill_uses_copy_engine(self):
+        log = self._prefill_stdout_buf.getvalue() + self._prefill_stderr_buf.getvalue()
+        # On a fallback this line carries the reason.
+        lines = [line for line in log.splitlines() if "PP transport: " in line]
+        engaged = [line for line in lines if "PP transport: copy_engine" in line]
+        self.assertTrue(lines and engaged == lines, lines)
+
     @classmethod
     def launch_all(cls):
         """Start prefill, decode, wait for health, and launch LB."""
