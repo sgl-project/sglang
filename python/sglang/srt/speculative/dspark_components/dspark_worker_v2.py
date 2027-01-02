@@ -1806,6 +1806,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
             expert_distribution_metrics=target_verify.expert_distribution_metrics,
+            routed_experts_output=target_verify.routed_experts_output,
+            indexer_topk_output=target_verify.indexer_topk_output,
+            kv_weight_version_record=target_verify.kv_weight_version_record,
         )
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):

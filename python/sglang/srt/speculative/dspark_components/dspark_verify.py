@@ -114,6 +114,11 @@ class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
     expert_distribution_metrics: Optional[ExpertDistributionMetrics]
+    # The target forward's per-token captures (R3 routing, indexer top-k, KV weight versions); the scheduler
+    # finalizes them from the step's GenerationBatchResult, so dropping them loses every verified token's rows.
+    routed_experts_output: object = None
+    indexer_topk_output: object = None
+    kv_weight_version_record: object = None
 
 
 def candidate_request_length_bound(
@@ -600,6 +605,9 @@ class TargetVerifyExecutor:
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             expert_distribution_metrics=target_out.expert_distribution_metrics,
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
+            kv_weight_version_record=target_out.kv_weight_version_record,
         )
 
     def commit_hidden(
