@@ -21,7 +21,11 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from triton.language.extra.cuda import libdevice
+
+try:
+    from triton.language.extra.cuda import libdevice
+except ImportError:
+    libdevice = None
 
 
 @triton.jit(
@@ -220,6 +224,28 @@ def vidu_qkv_qk_rmsnorm_rope(
     pre-allocated destination slices (e.g. for zero-cat video+audio or KV prefix
     packing).
     """
+    if qkv.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.rope.vidu_s3_qkv_rope_npu_triton import (
+                vidu_qkv_qk_rmsnorm_rope_npu,
+            )
+
+            return vidu_qkv_qk_rmsnorm_rope_npu(
+                qkv,
+                q_weight,
+                k_weight,
+                cos,
+                sin,
+                widths,
+                round_norm_before_rope=round_norm_before_rope,
+                identity=identity,
+                out_q=out_q,
+                out_k=out_k,
+                out_v=out_v,
+                return_raw_k=return_raw_k,
+                eps=eps,
+            )
+        raise ValueError("vidu_qkv_qk_rmsnorm_rope does not support NPU compile")
     if not qkv.is_cuda or qkv.dtype != torch.bfloat16:
         raise ValueError("vidu_qkv_qk_rmsnorm_rope requires CUDA BF16 qkv")
     if qkv.ndim != 4 or qkv.shape[2] != 3 or qkv.stride(-1) != 1:

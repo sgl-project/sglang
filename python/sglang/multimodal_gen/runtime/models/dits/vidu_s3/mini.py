@@ -22,6 +22,9 @@ from sglang.kernels.ops.attention.vidu_s3_rope import (
 )
 from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
+    can_use_vidu_dense_residual_and_norm_npu,
+    can_use_vidu_dense_rms_affine_npu,
+    can_use_vidu_qkv_qk_rmsnorm_rope_npu,
     vidu_dense_residual_and_norm,
     vidu_dense_rms_affine,
     vidu_qkv_qk_rmsnorm_rope,
@@ -125,11 +128,12 @@ def fused_ops(module: nn.Module, *tensors: Tensor | None) -> bool:
     They read and write BF16 only, so every operand must be BF16: an FP32
     residual or scale would otherwise be rounded where eager promotes.
     """
-    return bool(
-        getattr(module, "_sgl_vidu_s3_fused_ops_enabled", False)
-        and tensors[0].is_cuda
-        and all(t is None or t.dtype == torch.bfloat16 for t in tensors)
-    )
+    first = tensors[0]
+    if first is None or not getattr(module, "_sgl_vidu_s3_fused_ops_enabled", False):
+        return False
+    if not (first.is_cuda or first.device.type == "npu"):
+        return False
+    return all(t is None or t.dtype == torch.bfloat16 for t in tensors)
 
 
 def concat_kv(blocks: list[KV]) -> KV:
@@ -395,12 +399,53 @@ class DenseAttention(nn.Module):
             self.cp_group,
         )
         identity = None if self.r_embed is None else self.r_embed.weight[0]
-        if fused_ops(self, qkv):
+        can_fuse = fused_ops(self, qkv)
+        if can_fuse and not qkv.is_cuda:
+            out_k = (
+                step_kv.key[step_kv.start : step_kv.end]
+                if step_kv is not None
+                else None
+            )
+            out_v = (
+                step_kv.value[step_kv.start : step_kv.end]
+                if step_kv is not None
+                else None
+            )
+            can_fuse = can_use_vidu_qkv_qk_rmsnorm_rope_npu(
+                qkv,
+                self.q_layernorm.weight,
+                self.k_layernorm.weight,
+                video_rope.cos,
+                video_rope.sin,
+                video_rope.widths,
+                round_norm_before_rope=True,
+                identity=identity,
+                out_k=out_k,
+                out_v=out_v,
+                return_raw_k=return_kv,
+            )
+        if can_fuse:
             if step_kv is None:
                 empty = qkv.new_empty(qkv.shape[:2] + qkv.shape[3:])
                 step_kv = self._avatar_step_kv(
                     conditions, history, history_rope, KV(empty, empty), identity
                 )
+                if not qkv.is_cuda:
+                    rows = slice(step_kv.start, step_kv.end)
+                    can_fuse = can_use_vidu_qkv_qk_rmsnorm_rope_npu(
+                        qkv,
+                        self.q_layernorm.weight,
+                        self.k_layernorm.weight,
+                        video_rope.cos,
+                        video_rope.sin,
+                        video_rope.widths,
+                        round_norm_before_rope=True,
+                        identity=identity,
+                        out_k=step_kv.key[rows],
+                        out_v=step_kv.value[rows],
+                        return_raw_k=return_kv,
+                    )
+        if can_fuse:
             q, raw_k = self._fused_qkv(
                 qkv, video_rope, step_kv, identity=identity, raw_k=return_kv
             )
@@ -484,13 +529,49 @@ class DenseAttention(nn.Module):
         xqkv = sequence_to_heads(
             self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group
         )
+        raw_k_needed = return_kv and not cache_sink
         fused = fused_ops(self, xqkv)
+        if fused and not xqkv.is_cuda:
+            out_k = (
+                step_kv.key[step_kv.start : step_kv.end]
+                if step_kv is not None
+                else None
+            )
+            out_v = (
+                step_kv.value[step_kv.start : step_kv.end]
+                if step_kv is not None
+                else None
+            )
+            fused = can_use_vidu_qkv_qk_rmsnorm_rope_npu(
+                xqkv,
+                self.q_layernorm.weight,
+                self.k_layernorm.weight,
+                pos.video.cos,
+                pos.video.sin,
+                pos.video.widths,
+                round_norm_before_rope=True,
+                out_k=out_k,
+                out_v=out_v,
+                return_raw_k=raw_k_needed,
+            )
 
         if source_kv is None:
             nqkv = sequence_to_heads(
                 self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
             )
-            if fused:
+            nqkv_fused = fused_ops(self, nqkv) and (
+                nqkv.is_cuda
+                or can_use_vidu_qkv_qk_rmsnorm_rope_npu(
+                    nqkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    pos.video.cos,
+                    pos.video.sin,
+                    pos.video.widths,
+                    round_norm_before_rope=True,
+                )
+            )
+            if nqkv_fused:
                 nq, nk, nv = vidu_qkv_qk_rmsnorm_rope(
                     nqkv,
                     self.q_layernorm.weight,
@@ -529,10 +610,25 @@ class DenseAttention(nn.Module):
             if step_kv is None:
                 empty = xqkv.new_empty(xqkv.shape[:2] + xqkv.shape[3:])
                 step_kv = build(KV(empty, empty))
+                if not xqkv.is_cuda:
+                    rows = slice(step_kv.start, step_kv.end)
+                    fused = can_use_vidu_qkv_qk_rmsnorm_rope_npu(
+                        xqkv,
+                        self.q_layernorm.weight,
+                        self.k_layernorm.weight,
+                        pos.video.cos,
+                        pos.video.sin,
+                        pos.video.widths,
+                        round_norm_before_rope=True,
+                        out_k=step_kv.key[rows],
+                        out_v=step_kv.value[rows],
+                        return_raw_k=raw_k_needed,
+                    )
             elif source_out is not None:
                 step_kv.key[step_kv.end :].copy_(source_kv.key)
                 step_kv.value[step_kv.end :].copy_(source_kv.value)
-            raw = return_kv and not cache_sink
+        if fused:
+            raw = raw_k_needed
             xq, raw_k = self._fused_qkv(xqkv, pos.video, step_kv, raw_k=raw)
             rows = slice(step_kv.start, step_kv.end)
             if not return_kv:
@@ -614,13 +710,20 @@ class DenseBlock(ViduS3BackboneBlock):
 
     def _scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
         """``[residual +] norm(x) * scale``; the lossless kernel when mounted."""
-        if fused_ops(self, x, scale, residual):
+        if fused_ops(self, x, scale, residual) and (
+            x.is_cuda or can_use_vidu_dense_rms_affine_npu(x, scale, residual)
+        ):
             return vidu_dense_rms_affine(x, scale, residual)
         return self.norm.scaled(x, scale, residual)
 
     def _residual_then_scaled(self, update, gate, residual, next_scale):
         """``r = residual + norm(update) * gate`` and ``norm(r) * next_scale``."""
-        if fused_ops(self, update, gate, residual, next_scale):
+        if fused_ops(self, update, gate, residual, next_scale) and (
+            update.is_cuda
+            or can_use_vidu_dense_residual_and_norm_npu(
+                update, gate, residual, next_scale
+            )
+        ):
             return vidu_dense_residual_and_norm(update, gate, residual, next_scale)
         residual = self.norm.scaled(update, gate, residual)
         return residual, self.norm.scaled(residual, next_scale)

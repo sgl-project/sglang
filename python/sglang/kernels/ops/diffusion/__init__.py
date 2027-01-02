@@ -406,10 +406,19 @@ _EXPORTS: dict[str, str] = {
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
+    "can_use_vidu_refiner_residual_and_norm_npu": "norm.vidu_s3_fused_npu_triton",
+    "can_use_vidu_dense_rms_affine_npu": "norm.vidu_s3_fused_npu_triton",
+    "can_use_vidu_dense_residual_and_norm_npu": "norm.vidu_s3_fused_npu_triton",
+    "can_use_vidu_qkv_qk_rmsnorm_rope_npu": "rope.vidu_s3_qkv_rope_npu_triton",
+    "can_use_vidu_qkv_qk_rmsnorm_rope_npu_args": "rope.vidu_s3_qkv_rope_npu_triton",
     "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_refiner_residual_and_norm_npu": "norm.vidu_s3_fused_npu_triton",
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
+    "vidu_dense_rms_affine_npu": "norm.vidu_s3_fused_npu_triton",
     "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_dense_residual_and_norm_npu": "norm.vidu_s3_fused_npu_triton",
     "vidu_qkv_qk_rmsnorm_rope": "rope.vidu_s3_qkv_rope_triton",
+    "vidu_qkv_qk_rmsnorm_rope_npu": "rope.vidu_s3_qkv_rope_npu_triton",
     "VIDU_S3_REFINER_SAGE_ATTENTION": "sites.vidu_s3_refiner_sage_attention_site",
     "try_vidu_s3_refiner_sage_attention": "sites.vidu_s3_refiner_sage_attention_site",
     "QualityGatedFusion": "sites.quality_gate",
@@ -442,14 +451,18 @@ def _register(
 
 
 # Registry order is explicit. Callers select the backend for multi-backend ops.
+_register("lingbot_vla_rmsnorm", KernelBackend.TRITON)
 for _symbol in (
-    "lingbot_vla_rmsnorm",
     "vidu_refiner_residual_and_norm",
     "vidu_dense_rms_affine",
     "vidu_dense_residual_and_norm",
     "vidu_qkv_qk_rmsnorm_rope",
 ):
-    _register(_symbol, KernelBackend.TRITON)
+    _register(
+        _symbol,
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+    )
 _register(
     "lingbot_vla_routed_experts",
     KernelBackend.TRITON,

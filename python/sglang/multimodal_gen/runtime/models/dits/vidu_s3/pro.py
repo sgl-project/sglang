@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.vidu_s3_rope import (
 )
 from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
+    can_use_vidu_dense_residual_and_norm_npu,
+    can_use_vidu_dense_rms_affine_npu,
     vidu_dense_residual_and_norm,
     vidu_dense_rms_affine,
 )
@@ -673,22 +675,30 @@ class MoEBlock(ViduS3BackboneBlock):
     def _fused(self, *tensors: Tensor | None) -> bool:
         # BF16-only kernels: Pro keeps its video residual in FP32, which they
         # would round, so every operand must be BF16.
-        return bool(
-            getattr(self, "_sgl_vidu_s3_fused_ops_enabled", False)
-            and tensors[0].is_cuda
-            and all(t is None or t.dtype == torch.bfloat16 for t in tensors)
-        )
+        first = tensors[0]
+        if first is None or not getattr(self, "_sgl_vidu_s3_fused_ops_enabled", False):
+            return False
+        if not (first.is_cuda or first.device.type == "npu"):
+            return False
+        return all(t is None or t.dtype == torch.bfloat16 for t in tensors)
 
     def _scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
         """``[residual +] norm(x) * scale``; the lossless kernel when mounted."""
-        if self._fused(x, scale, residual):
+        if self._fused(x, scale, residual) and (
+            x.is_cuda or can_use_vidu_dense_rms_affine_npu(x, scale, residual)
+        ):
             return vidu_dense_rms_affine(x, scale, residual)
         out = self.norm(x) * scale
         return out if residual is None else residual + out
 
     def _residual_then_scaled(self, update, gate, residual, next_scale):
         """``r = residual + norm(update) * gate`` and ``norm(r) * next_scale``."""
-        if self._fused(update, gate, residual, next_scale):
+        if self._fused(update, gate, residual, next_scale) and (
+            update.is_cuda
+            or can_use_vidu_dense_residual_and_norm_npu(
+                update, gate, residual, next_scale
+            )
+        ):
             return vidu_dense_residual_and_norm(update, gate, residual, next_scale)
         residual = residual + self.norm(update) * gate
         return residual, self.norm(residual) * next_scale
