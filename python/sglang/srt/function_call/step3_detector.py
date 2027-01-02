@@ -402,6 +402,13 @@ class Step3Detector(BaseFormatDetector):
         self._current_function_name = ""
         self._current_parameters = {}
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if self._in_tool_block:
+            return StreamingParseResult()
+        text = self._buffer
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
+
     def supports_structural_tag(self) -> bool:
         """Return True if this detector supports structural tag format."""
         return False
