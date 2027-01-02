@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
 )
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    AutoResidencyReq,
     GetDisaggStatsReq,
     ListLorasReq,
     MergeLoraWeightsReq,
@@ -55,6 +56,9 @@ from sglang.multimodal_gen.runtime.ipc.cuda import (
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    PLACEMENT_STATUS_CACHE_HIT,
+)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -235,6 +239,7 @@ class Scheduler(
         self._running = True
 
         self.request_handlers = {
+            AutoResidencyReq: self._handle_auto_residency,
             SetLoraReq: self._handle_set_lora,
             MergeLoraWeightsReq: self._handle_merge_lora,
             UnmergeLoraWeightsReq: self._handle_unmerge_lora,
@@ -313,6 +318,26 @@ class Scheduler(
         return OutputBatch(
             output=stats or {"role": "monolithic", "message": "not in disagg mode"}
         )
+
+    def _handle_auto_residency(self, reqs: List[Any]) -> OutputBatch:
+        req = reqs[0]
+        if not isinstance(self.worker, GPUWorker):
+            return OutputBatch(error="auto residency requires a GPU worker")
+        if req.action == "check_cache":
+            result = self.worker.check_auto_residency_cache()
+            if (
+                isinstance(result.output, dict)
+                and result.output.get("status") == PLACEMENT_STATUS_CACHE_HIT
+            ):
+                self._finish_warmup_progress_bar()
+            return result
+        if req.action == "rollback":
+            return self.worker.rollback_auto_residency()
+        if req.action in ("apply", "validate"):
+            return self.worker.apply_auto_residency(
+                validate_only=req.action == "validate"
+            )
+        return OutputBatch(error=f"Unknown auto residency action: {req.action!r}")
 
     def _handle_set_lora(self, reqs: List[Any]) -> OutputBatch:
         # TODO: return set status

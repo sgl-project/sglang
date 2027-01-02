@@ -7,7 +7,8 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import Any, ClassVar
+from types import FunctionType
+from typing import Any, ClassVar, TypeVar
 
 import numpy as np
 import PIL
@@ -67,6 +68,23 @@ def pack_latents_2x2(latents, batch_size, num_channels_latents, height, width):
 
 def postprocess_text(output: BaseEncoderOutput, _text_inputs) -> torch.tensor:
     raise NotImplementedError
+
+
+_Postprocessor = TypeVar("_Postprocessor", bound=Callable)
+
+
+def hidden_states_only(func: _Postprocessor) -> _Postprocessor:
+    """Declare that a text postprocessor can run without full-sequence logits."""
+    # functools.wraps copies attributes, so bind the opt-in to this exact function.
+    func.__dict__["_hidden_states_only"] = func
+    return func
+
+
+def uses_hidden_states_only(func: Callable) -> bool:
+    return (
+        isinstance(func, FunctionType)
+        and func.__dict__.get("_hidden_states_only") is func
+    )
 
 
 @dataclass(frozen=True)
@@ -154,6 +172,10 @@ class PipelineConfig:
     # False when changing component placement after a calibration request is
     # known to alter the pipeline's numerical path.
     supports_auto_residency: bool = True
+    # Explicit warmup resolutions are often deliberately tiny or atypical.
+    # Only pipelines whose explicit resolution is a representative residency
+    # probe should let it drive the auto-residency planner.
+    calibrate_auto_residency_with_explicit_warmup_resolutions: bool = False
 
     model_path: str = ""
     pipeline_config_path: str | None = None

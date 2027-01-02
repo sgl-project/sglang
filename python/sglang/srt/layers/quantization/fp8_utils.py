@@ -20,6 +20,11 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
     w8a8_block_fp8_matmul_deepgemm,
     w8a8_block_fp8_matmul_triton,
 )
+from sglang.kernels.ops.gemm.hopper_fp8_block32_gemv import (
+    hopper_fp8_block32_gemv_bf16,
+    hopper_fp8_block32_gemv_fp8,
+    use_hopper_fp8_block32_gemv,
+)
 from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv,
@@ -444,6 +449,9 @@ def gemm_nt_f8f8bf16(
 
 
 def use_rowwise_torch_scaled_mm():
+    if _is_gfx1250_supported:
+        # hipBLASLt has no rowwise-scaled FP8 GEMM there; drop once it does.
+        return False
     if _is_hip:
         # The condition to determine if it is on a platform that supports
         # torch._scaled_mm rowwise feature.
@@ -2016,7 +2024,13 @@ def _ue8m0_deepgemm_skips_block32(
 
 
 def _fp8_block_gemv_enabled() -> bool:
-    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
+    if not (get_platform().is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()):
+        return False
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    return not batch_invariant_or_deterministic()
 
 
 def _use_blackwell_fp8_block_gemv(
@@ -2042,11 +2056,10 @@ def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
-    block_size: List[int],
+    block_size: Optional[List[int]] = None,
 ) -> bool:
     return (
-        _fp8_block_gemv_enabled()
-        and input_2d.is_cuda
+        input_2d.is_cuda
         and input_2d.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and weight.dtype == torch.float8_e4m3fn
         and weight_scale.dtype == torch.float32
@@ -2058,6 +2071,25 @@ def _use_fp8_block_gemv(
         and weight_scale.shape
         == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
         and use_hopper_fp8_block_gemv(
+            input_2d.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=input_2d.device,
+        )
+    )
+
+
+def _use_fp8_block32_gemv(
+    input_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: Optional[List[int]] = None,
+) -> bool:
+    return (
+        weight.dtype == torch.float8_e4m3fn
+        and weight_scale.dtype == torch.float32
+        and use_hopper_fp8_block32_gemv(
             input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
         )
     )
@@ -2111,7 +2143,7 @@ def can_use_fused_kda_output_quant(
     ):
         return False
     return _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
-        m, n, k, quant_method.weight_block_size
+        m, n, k, quant_method.weight_block_size, device=weight.device
     )
 
 
@@ -2124,7 +2156,8 @@ def fp8_block_gemv_with_side(
     act_scale_ue8m0: bool = False,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     if not (
-        input_2d.dtype == torch.bfloat16
+        _fp8_block_gemv_enabled()
+        and input_2d.dtype == torch.bfloat16
         and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
         and side_weight.device == input_2d.device
         and use_hopper_fp8_block_gemv_side(side_weight, input_2d.shape[1])
@@ -2199,27 +2232,71 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         return result if output is None else output.copy_(result)
 
     if (
-        input_scale is not None
-        and input_scale.dtype == torch.float32
-        and input_scale.device == input.device
-        and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // block_size[1])
-        and input_scale.is_contiguous()
-        and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
-    ):
-        result = hopper_fp8_block_gemv(input_2d, input_scale, weight, weight_scale)
-        if bias is not None:
-            result += bias
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
-    if input_scale is None and _use_fp8_block_gemv(
-        input_2d, weight, weight_scale, block_size
-    ):
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], scale_ue8m0=act_scale_ue8m0
-        )
-        result = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
-        if bias is not None:
-            result += bias
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+        input_scale is None or input_scale.dtype == torch.float32
+    ) and _fp8_block_gemv_enabled():
+        block_size_tuple = tuple(block_size)
+        if block_size_tuple == (128, 128) and _use_fp8_block_gemv(
+            input_2d, weight, weight_scale
+        ):
+            if (
+                input_scale is not None
+                and input_scale.device == input.device
+                and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // 128)
+                and input_scale.is_contiguous()
+            ):
+                result = hopper_fp8_block_gemv(
+                    input_2d, input_scale, weight, weight_scale, out=gemm_out
+                )
+            elif input_scale is None:
+                q_input, x_scale = sglang_per_token_group_quant_fp8(
+                    input_2d, 128, scale_ue8m0=act_scale_ue8m0
+                )
+                result = hopper_fp8_block_gemv(
+                    q_input, x_scale, weight, weight_scale, out=gemm_out
+                )
+            else:
+                result = None
+            if result is not None:
+                if bias is not None:
+                    result += bias
+                if direct:
+                    return output
+                return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+        elif block_size_tuple == (32, 32) and _use_fp8_block32_gemv(
+            input_2d, weight, weight_scale
+        ):
+            if (
+                input_scale is not None
+                and input_2d.dtype == torch.float8_e4m3fn
+                and input_scale.is_contiguous()
+            ):
+                result = hopper_fp8_block32_gemv_fp8(
+                    input_2d, input_scale, weight, weight_scale, out=gemm_out
+                )
+            elif (
+                input_scale is None
+                and act_scale_ue8m0
+                and input_2d.dtype == torch.bfloat16
+            ):
+                if input_2d.shape[1] <= 1280:
+                    result = hopper_fp8_block32_gemv_bf16(
+                        input_2d, weight, weight_scale, out=gemm_out
+                    )
+                else:
+                    q_input, x_scale = sglang_per_token_group_quant_fp8(
+                        input_2d, 32, scale_ue8m0=True
+                    )
+                    result = hopper_fp8_block32_gemv_fp8(
+                        q_input, x_scale, weight, weight_scale, out=gemm_out
+                    )
+            else:
+                result = None
+            if result is not None:
+                if bias is not None:
+                    result += bias
+                if direct:
+                    return output
+                return _finish(result.view(*input.shape[:-1], weight.shape[0]))
 
     # DeepGEMM accepts a partial final K block when both operands carry ceil(K / 128)
     # scales; its TMA descriptors need 16-byte-aligned base pointers and fp8 row strides.
@@ -2597,6 +2674,15 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
+    partial_gfx942_group = (
+        _use_aiter_gfx942
+        and not use_bp_gemm
+        and block_size[0] == block_size[1] == 128
+        and k % 128 != 0
+    )
+    if partial_gfx942_group:
+        use_triton = True
+
     # decode-sized M on gfx942: the same fusion as the gfx950 block above,
     # with the bits of the quant + CK bpreshuffle GEMM below,
     # so it stands in only where that pair would run
@@ -2617,6 +2703,11 @@ def aiter_w8a8_block_fp8_linear(
     if input_scale is not None:
         q_input = input_2d
         x_scale = input_scale
+        if partial_gfx942_group and x_scale.shape != (
+            input_2d.shape[0],
+            (k + 127) // 128,
+        ):
+            raise ValueError("FP8 activation scales must include the partial K group")
         if use_bp_gemm and not use_triton:
             x_scale = materialize_bpreshuffle_fp8_scale(x_scale)
         # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
@@ -2632,11 +2723,16 @@ def aiter_w8a8_block_fp8_linear(
         emit_bpreshuffle_scale = (
             materialize_bpreshuffle_scale and input_2d.shape[0] >= 2
         )
+        quant_input = input_2d
+        if partial_gfx942_group:
+            quant_input = torch.nn.functional.pad(input_2d, (0, -k % 128))
         q_input, x_scale = aiter_per1x128_quant(
-            input_2d,
+            quant_input,
             quant_dtype=aiter.dtypes.fp8,
             transpose_scale=emit_bpreshuffle_scale,
         )
+        if partial_gfx942_group:
+            q_input = q_input[:, :k].contiguous()
         if emit_bpreshuffle_scale:
             x_scale = view_aiter_fused_rms_transposed_fp8_scale(x_scale)
         elif materialize_bpreshuffle_scale:
@@ -2757,8 +2853,9 @@ def triton_w8a8_block_fp8_linear(
         input_2d = input.view(-1, input.shape[-1])
         output_dtype = input_2d.dtype
         output_shape = [*input.shape[:-1], weight.shape[0]]
-        if act_scale_ue8m0:
+        if act_scale_ue8m0 and not _is_gfx1250_supported:
             # Power-of-two scales in fp32 storage, as ue8m0 checkpoints quantize.
+            # gfx1250 has no ue8m0 group-quant kernel and keeps plain fp32 scales.
             q_input, x_scale = sglang_per_token_group_quant_fp8(
                 input_2d, block_size[1], scale_ue8m0=True
             )
@@ -2769,6 +2866,7 @@ def triton_w8a8_block_fp8_linear(
 
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
+    platform = get_platform()
     if (
         weight_bf16 is not None
         and input_scale is None
@@ -2782,6 +2880,29 @@ def triton_w8a8_block_fp8_linear(
         output = torch.nn.functional.linear(
             dequant_group_fp8_to_bf16(q_input, x_scale), weight_bf16
         )
+    elif (
+        platform.is_cuda
+        and output_dtype == torch.bfloat16
+        and not act_scale_ue8m0
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and use_hopper_fp8_block_gemv(
+            q_input.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=q_input.device,
+        )
+        and platform.device_capability == (8, 9)
+        and weight_scale.dtype == torch.float32
+        and weight_scale.is_contiguous()
+        and weight_scale.shape
+        == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
+        and x_scale.dtype == torch.float32
+        and x_scale.is_contiguous()
+        and x_scale.shape == (q_input.shape[0], weight.shape[1] // 128)
+    ):
+        output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
     else:
         output = w8a8_block_fp8_matmul_triton(
             q_input,
@@ -3619,13 +3740,14 @@ def _apply_fallback_scaled_mm(
     return output.to(dtype=input_dtype)
 
 
-def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
+def use_aiter_bpreshuffle_gemm(output_size: int, input_size: int) -> bool:
     # aiter's CK gemm_a8w8_bpreshuffle instances are GemmSpecialization::Default
     # (pre-shuffled weights are never N-padded) with NPerBlock=64, so any N that
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
-    return _use_aiter_ck and output_size % 64 == 0
+    # AITER shuffle_weight(layout=(16, 16)) requires FP8 K to be a multiple of 32.
+    return _use_aiter_ck and output_size % 64 == 0 and input_size % 32 == 0
 
 
 def _triton_scaled_mm_deterministic(
@@ -3984,7 +4106,7 @@ def apply_fp8_linear(
         # Must agree with the load-time predicate that decides whether the
         # weight was pre-shuffled; an unshuffled weight through the aiter path
         # (or a shuffled one through torch._scaled_mm) silently returns garbage.
-        if use_aiter_bpreshuffle_gemm(weight.shape[1]):
+        if use_aiter_bpreshuffle_gemm(weight.shape[1], weight.shape[0]):
             # gemm_a8w8_bpreshuffle(XQ, WQ, x_scale, w_scale, dtype)
             # XQ -> input tensor, shape = (m, k)
             # WQ -> weight tensor, shape = (n, k), with preshuffe get better perf
@@ -4019,7 +4141,7 @@ def apply_fp8_linear(
                 weight,
                 out_dtype=output_dtype,
                 scale_a=x_scale,
-                scale_b=weight_scale.t(),
+                scale_b=weight_scale.reshape(1, -1),
                 bias=bias,
             )
             return _process_scaled_mm_output(output, input_2d.shape, output_shape)

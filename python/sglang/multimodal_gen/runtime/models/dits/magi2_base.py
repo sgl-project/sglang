@@ -46,6 +46,11 @@ from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    has_active_lora_delta,
+    prepare_magi2_lora_adapter,
+    validate_magi2_non_expert_lora_layers,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
@@ -66,6 +71,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     apply_partial_rope,
     freq_bands,
     magi2_merge_modality_attn_sink_pad,
+    magi2_merge_two_lse_with_sink,
     modality_runs,
     quantize_activation_fp8,
     register_modality_runs,
@@ -532,6 +538,7 @@ def _swiglu_linear(
     rowwise quantization whenever ``linear`` runs in FP8."""
     if (
         linear._can_run_fp8(gate_up)
+        and not has_active_lora_delta(linear)
         and gate_up.is_cuda
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
@@ -594,23 +601,23 @@ def _swiglu_linear(
     return linear(_swiglu(gate_up), ids)
 
 
-def _ordered_cuda(x, *, single_rank_qkv=False):
+def _supports_ordered_cuda(device, *, allow_sm120):
+    if torch.version.cuda is None:
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    return cap[0] in (9, 10) or (allow_sm120 and cap == (12, 0))
+
+
+def _ordered_cuda(x, *, allow_sm120=True):
     return (
         x.is_cuda
-        and torch.version.cuda is not None
         and x.dtype == torch.bfloat16
         and x.size(0) >= 16
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and request_allows("lossless")
         and not request_allows("high")
-        and (
-            torch.cuda.get_device_capability(x.device)[0] in (9, 10)
-            or (
-                single_rank_qkv
-                and torch.cuda.get_device_capability(x.device) == (12, 0)
-            )
-        )
+        and _supports_ordered_cuda(x.device, allow_sm120=allow_sm120)
     )
 
 
@@ -917,7 +924,8 @@ class _HyperConnection(nn.Module):
                 magi2_prenorm_bypass,
             )
 
-            if _rocm_lossless(streams):
+            proj_has_lora = has_active_lora_delta(self.proj)
+            if _rocm_lossless(streams) and not proj_has_lora:
                 if (
                     isinstance(branch, (_Attention, _Dense, _MoE))
                     and streams.shape[1] == 4
@@ -967,8 +975,9 @@ class _HyperConnection(nn.Module):
                 and streams.shape[2] == 6144
                 and streams.dtype == torch.bfloat16
                 and streams.size(0) >= 16
-                and torch.version.cuda is not None
-                and torch.cuda.get_device_capability(streams.device)[0] in (9, 10)
+                and _supports_ordered_cuda(
+                    streams.device, allow_sm120=not request_allows("high")
+                )
                 and (
                     pre_norm.num_modality == 1
                     or (
@@ -986,7 +995,7 @@ class _HyperConnection(nn.Module):
                 if fuse_norm
                 else {}
             )
-            if request_allows("high"):
+            if request_allows("high") and not proj_has_lora:
                 runs = (
                     modality_runs(ids)
                     if self.proj.num_modality > 1
@@ -1034,7 +1043,7 @@ class _HyperConnection(nn.Module):
         ops = gates = None
         if npu_mhc and request_allows("high"):
             ops = magi2_npu.mhc_ops(streams)
-            if ops is not None:
+            if ops is not None and not has_active_lora_delta(self.proj):
                 gates = magi2_npu.try_mhc_projection(
                     ops, streams, self.proj.weight, self.bias
                 )
@@ -1176,6 +1185,62 @@ class _HyperConnection(nn.Module):
         return (torch.bmm(mix.bfloat16().float(), streams.float()) + spread).bfloat16()
 
 
+_SPLIT_KV_CUDA_CAPS = ((9, 0), (10, 0), (10, 3), (11, 0))
+
+
+@lru_cache(maxsize=32)
+def _cuda_device_cap_and_sms(device_index: int) -> tuple[tuple[int, int], int]:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    num_sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    return (int(major), int(minor)), int(num_sms)
+
+
+def _auto_split_kv_num_splits(q: torch.Tensor, k: torch.Tensor) -> int:
+    """Wave-efficient Split-KV selector for short-Q x long-KV CUDA attention.
+
+    Only engages on NVIDIA Hopper/Blackwell (SM90, SM100, SM103, SM110) where
+    FA3/FA4 support ``num_splits > 1`` (explicitly excludes SM120, where FA4
+    only supports ``num_splits=1``).
+    """
+    if not (q.is_cuda and torch.version.hip is None):
+        return 1
+    cap, num_sms = _cuda_device_cap_and_sms(q.device.index)
+    if cap not in _SPLIT_KV_CUDA_CAPS:
+        return 1
+    batch, s_q, h_q, _ = q.shape
+    s_kv = k.size(1)
+    h_kv = k.size(2)
+    if not (0 < s_q <= 2048 and s_kv >= 8192 and h_kv > 0 and num_sms > 0):
+        return 1
+    max_splits = min(64, s_kv // 1024)
+    if max_splits <= 1:
+        return 1
+    gqa = h_q // h_kv
+    if cap[0] in (10, 11) and gqa > 1:
+        # SM100/SM103/SM110 FA4 packs GQA heads along M with tile_m=128, q_stage=2 when packed_q > 128.
+        packed_q = s_q * gqa
+        q_stage = 2 if packed_q > 128 else 1
+        total_mblocks = batch * h_kv * math.ceil(packed_q / (q_stage * 128))
+    else:
+        total_mblocks = batch * h_q * math.ceil(s_q / 128)
+    if total_mblocks <= 0:
+        return 1
+    s_one_wave = num_sms // total_mblocks
+    if s_one_wave >= 1 and s_one_wave * total_mblocks * 100 >= 85 * num_sms:
+        return min(s_one_wave, max_splits)
+    # Multi-wave search when 1 wave leaves >15% of SMs idle.
+    search_cap = min(max_splits, max(16, (3 * num_sms) // total_mblocks))
+    best_s = 1
+    best_cost = float("inf")
+    for s in range(1, search_cap + 1):
+        waves = math.ceil((total_mblocks * s) / num_sms)
+        cost = (waves / s) * (1.0 + 0.015 * (s - 1))
+        if cost < best_cost:
+            best_cost = cost
+            best_s = s
+    return best_s
+
+
 def _merge_two_lse_with_sink(
     o_a: torch.Tensor,
     lse_a: torch.Tensor,
@@ -1192,24 +1257,7 @@ def _merge_two_lse_with_sink(
     Returns:
         ``[1, S_q, H, D]`` merged output with ``sigmoid(lse_tot - sink)`` applied.
     """
-    la = lse_a[0].float()
-    lb = lse_b[0].float()
-    m = torch.maximum(la, lb)
-    m_safe = torch.where(torch.isneginf(m), torch.zeros_like(m), m)
-    wa = torch.exp(la - m_safe)
-    wb = torch.exp(lb - m_safe)
-    denom = wa + wb
-    lse_tot = torch.where(torch.isneginf(m), m, m + torch.log(denom))
-    s_tot = torch.sigmoid(lse_tot - sink.float().view(-1, 1))
-    inv_d = torch.where(denom > 0, s_tot / denom, torch.zeros_like(denom))
-    out = (
-        (
-            wa.transpose(0, 1).unsqueeze(-1) * o_a[0].float()
-            + wb.transpose(0, 1).unsqueeze(-1) * o_b[0].float()
-        )
-        * inv_d.transpose(0, 1).unsqueeze(-1)
-    ).to(o_a.dtype)
-    return out.unsqueeze(0)
+    return magi2_merge_two_lse_with_sink(o_a, lse_a, o_b, lse_b, sink)
 
 
 def _cache_get_or_build(cache: dict | None, key: tuple, build):
@@ -1420,6 +1468,12 @@ class _Attention(nn.Module):
         self.linear_g = Magi2ModalityLinear(c, h, num_modality=modalities).float()
         self.linear_qkv = _linear(c, sum(self.widths), modalities)
         self.linear_proj = _linear(self.widths[0], c, modalities)
+        self.linear_qkv._pre_weight_mutate = lambda: self._set_qkv_q_grouped(False)
+        if self.tp_size > 1:
+            tp_rank = self.tp_group.rank_in_group
+            self.linear_qkv._tp_shard_spec = (self.tp_size, tp_rank, self.widths)
+            self.linear_g._tp_shard_spec = (self.tp_size, tp_rank, (h,))
+            self.linear_proj._tp_shard_spec = (self.tp_size, tp_rank, ())
         self.sinks = nn.Parameter(torch.empty(h, dtype=torch.float32))
         self.impl = None
         # Optional explicit MHA v4 format override ("bf16", "mxfp8", "fp8",
@@ -1474,6 +1528,8 @@ class _Attention(nn.Module):
         ):
             return False
         lin = self.linear_qkv
+        if has_active_lora_delta(lin):
+            return False
         if lin._w_fp8 is not None:
             sub_width = self.widths[0] // 4
             kv_width = self.widths[1] + self.widths[2]
@@ -2641,7 +2697,19 @@ class _Attention(nn.Module):
 
         if q_nv.is_cuda:
             self._ensure_impl(q_nv.dtype, q_nv.size(2), k_vid.size(2))
-            o_v, lse_v = self.impl.forward(q_nv, k_vid, v_vid, return_softmax_lse=True)
+            if isinstance(self.impl, FlashAttentionImpl) and request_allows("lossless"):
+                num_splits = _auto_split_kv_num_splits(q_nv, k_vid)
+                o_v, lse_v = self.impl.forward(
+                    q_nv,
+                    k_vid,
+                    v_vid,
+                    return_softmax_lse=True,
+                    num_splits=num_splits,
+                )
+            else:
+                o_v, lse_v = self.impl.forward(
+                    q_nv, k_vid, v_vid, return_softmax_lse=True
+                )
             o_n, lse_n = self.impl.forward(q_nv, k_nv, v_nv, return_softmax_lse=True)
             return _merge_two_lse_with_sink(o_v, lse_v, o_n, lse_n, sink)
 
@@ -2695,20 +2763,16 @@ class _Attention(nn.Module):
         v_local = v_raw.view(tokens, self.num_kv_heads, self.dim)[
             :, self.rank * h_kv_local : (self.rank + 1) * h_kv_local
         ]
-        q_local = (
-            apply_partial_rope(
-                self.q_norm(q_local, ids, out_dtype=torch.float32)[inv_perm], *rope
-            )
-            .bfloat16()
-            .unsqueeze(0)
-        )
-        k_local = (
-            apply_partial_rope(
-                self.k_norm(k_local, ids, out_dtype=torch.float32)[inv_perm], *rope
-            )
-            .bfloat16()
-            .unsqueeze(0)
-        )
+        q_local = apply_partial_rope(
+            self.q_norm(q_local, ids, out_dtype=torch.float32)[inv_perm],
+            *rope,
+            out_dtype=torch.bfloat16,
+        ).unsqueeze(0)
+        k_local = apply_partial_rope(
+            self.k_norm(k_local, ids, out_dtype=torch.float32)[inv_perm],
+            *rope,
+            out_dtype=torch.bfloat16,
+        ).unsqueeze(0)
         v_local = v_local[inv_perm].unsqueeze(0)
         sink = self.sinks.chunk(self.size)[self.rank]
         out_local = self._attend_nv_with_cached_video_kv(
@@ -3268,6 +3332,7 @@ class _Attention(nn.Module):
             or self.size <= 1
             or self.num_heads % self.size != 0
             or self.num_kv_heads % self.size != 0
+            or has_active_lora_delta(self.linear_qkv)
         ):
             return None
         tokens = x.size(0)
@@ -3403,6 +3468,7 @@ class _Attention(nn.Module):
             unmerge = magi2_unmerge_perm_head_gate_from_sdma
             if (
                 self.linear_proj._can_run_fp8(x)
+                and not has_active_lora_delta(self.linear_proj)
                 and not self.linear_proj._w_bf16_modalities
                 and not self.linear_proj._w8a16_bypass_modalities
                 and (skip_exact_check or verification_key in SDMA_A2A.verified)
@@ -3792,9 +3858,11 @@ class _Attention(nn.Module):
             self.dim == 128
             and self.num_heads * self.tp_size == 64
             and self.num_kv_heads * self.tp_size == 8
-            # Keep SM120 on the tested unpacked QKV layout. The other ordered
-            # reductions and Ulysses packing have separate numerical contracts.
-            and _ordered_cuda(x, single_rank_qkv=self.size == 1)
+            and _ordered_cuda(
+                x,
+                allow_sm120=self.size == 1
+                or (self.tp_size == 1 and not torch.is_autocast_enabled("cuda")),
+            )
         )
         fuse_qkv = can_fuse and (
             ordered
@@ -4026,6 +4094,10 @@ class _Dense(nn.Module):
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=modalities).float()
         self.gate_up_proj = _linear(c, 2 * f, modalities)
         self.down_proj = _linear(f, c, modalities)
+        if self.tp_size > 1:
+            tp_rank = self.tp_group.rank_in_group
+            self.gate_up_proj._tp_shard_spec = (self.tp_size, tp_rank, (f, f))
+            self.down_proj._tp_shard_spec = (self.tp_size, tp_rank, ())
         self.chunk_rows = 0
 
     def forward(self, x, ids):
@@ -4208,6 +4280,7 @@ class _MoE(nn.Module):
 
         return_fp8_routed = (
             self.merge_linear._can_run_fp8(split)
+            and not has_active_lora_delta(self.merge_linear)
             and not self.merge_linear._w_bf16_modalities
             and not self.merge_linear._w8a16_bypass_modalities
         )
@@ -4531,6 +4604,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     """One pre-packed request. Only the narrow velocity rows are gathered."""
 
     layer_names = ["blocks"]
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     _bcg_readonly_inputs = (
         "plan_cos",
         "plan_sin",
@@ -4640,16 +4714,23 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             block.attention._sol_stats = self.sol_attn_stats
             if isinstance(block.mlp, _MoE):
                 block.mlp.moe_mlp.npu_shared_overlap = config.npu_shared_expert_overlap
-        if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8:
-            from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+        if (
+            self.size in (2, 4, 8)
+            and torch.version.cuda is not None
+            and torch.version.hip is None
+            and cfg.moe_num_heads % self.size == 0
+            and (cfg.split_merge_intermediate_size // self.size) % 8 == 0
+        ):
+            from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
 
-            if is_cuda_cap(9, 0):
-                from sglang.kernels.ops.diffusion import Magi2EP8Exchange
-
-                exchange = Magi2EP8Exchange(ep_group)
-                for block in self.blocks:
-                    if isinstance(block.mlp, _MoE):
-                        block.mlp.moe_mlp.direct_ep8 = exchange
+            exchange = Magi2DirectEPExchange(
+                ep_group,
+                num_heads=cfg.moe_num_heads,
+                head_dim=cfg.split_merge_intermediate_size // cfg.moe_num_heads,
+            )
+            for block in self.blocks:
+                if isinstance(block.mlp, _MoE):
+                    block.mlp.moe_mlp.direct_ep = exchange
         self.register_buffer("bands", freq_bands(cfg.rope_bands), persistent=False)
         self.__post_init__()
 
@@ -4684,7 +4765,13 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             raise ValueError(
                 "Restart MAGI-2 with projection prefetch disabled to apply LoRA"
             )
+        validate_magi2_non_expert_lora_layers(layer_names)
         super().validate_lora_layers(layer_names)
+
+    def prepare_lora_adapter(
+        self, adapter: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        return prepare_magi2_lora_adapter(self, adapter)
 
     def park_non_layer_weights(self, *, force: bool = False) -> None:
         if self.projection_pipeline is not None:
