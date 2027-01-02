@@ -1150,6 +1150,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     for req in batch.reqs
                 ]
 
+        lora_ids = [req.lora_id for req in batch.reqs]
+        if batch.beam_tail is not None:
+            # Beam requests never carry an adapter; pad the appended member
+            # rows with None so lora_ids stays aligned with batch_size.
+            lora_ids.extend([None] * (len(batch.seq_lens) - len(lora_ids)))
+
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1231,7 +1237,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
-            lora_ids=[req.lora_id for req in batch.reqs],
+            lora_ids=lora_ids,
             rids=[req.rid for req in batch.reqs],
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
