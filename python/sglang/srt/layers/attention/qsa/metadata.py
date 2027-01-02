@@ -6,7 +6,7 @@ contains only fields and transforms consumed by the indexer.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -77,6 +77,9 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     compress_ratio: int
     block_topk: int
     req_pool_indices: Optional[torch.Tensor] = None
+    # Physical request-unit IDs for pending storage; raw rows remain above.
+    pending_ring_indices: Optional[torch.Tensor] = None
+    pending_ring_padding_unit: Optional[Union[int, torch.Tensor]] = None
     # Parallel per-group arrays for the groups compressed this forward:
     # slot, sequence-local group-end position, and owning metadata row.
     # The first member's token row in this forward's packed tensors is extend only,
@@ -204,7 +207,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
                 f"lengths: table_rows={self.token_slot_table.shape[0]}, "
                 f"rows={num_rows}"
             )
-        compressed_cache = pool.get_qsa_compressed_k_buffer(layer_id).reshape(
+        compressed_cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
             -1,
             pool.qsa_compressed_page_size,
             pool.qsa_index_kv_heads,
@@ -253,10 +256,13 @@ def build_pending_ring_slots(
     compress_ratio: int,
     ring_size: int,
     is_extend: bool,
+    padding_request_id: int | torch.Tensor = 0,
 ) -> torch.Tensor:
     """Pending-ring slot ``req_pool_idx * ring_size + position % ring_size`` per token.
-    On extend, tokens before the pending tail dump into rows [0, ring_size),
-    which no request owns (request slot 0 is never allocated); CUDA-graph safe."""
+    On extend, discarded tokens dump into ``padding_request_id``: unit 0 for
+    static pools, or the translated request padding unit for unified pools to
+    stay off other sub-pools' unit 0. CUDA-graph safe without host sync.
+    """
     rows = token_to_batch_idx.long()[: logical_positions.numel()]
     requests = req_pool_indices.long()[rows]
     positions = logical_positions.long()
@@ -264,7 +270,12 @@ def build_pending_ring_slots(
     if is_extend:
         lengths = sequence_lengths.long()[rows]
         pending = positions >= (lengths // compress_ratio) * compress_ratio
-        slots = torch.where(pending, slots, positions % ring_size)
+        padding = (
+            padding_request_id.to(dtype=torch.int64, device=positions.device)
+            if isinstance(padding_request_id, torch.Tensor)
+            else padding_request_id
+        )
+        slots = torch.where(pending, slots, padding * ring_size + positions % ring_size)
     return slots
 
 

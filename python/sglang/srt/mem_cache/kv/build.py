@@ -6,7 +6,7 @@ token views and one `ChainAllocator` over all of them.
 """
 
 import logging
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import msgspec
 import torch
@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.kv.decl import (
     KV_PART,
     IndexKeyGeometry,
     KVLayerDecl,
+    MHAGeometry,
     MLAGeometry,
     RequestLifetime,
     StateLifetime,
@@ -27,7 +28,10 @@ from sglang.srt.mem_cache.kv.layout.composite import (
     UnitPartGeometry,
 )
 from sglang.srt.mem_cache.kv.layout.index_key import IndexKeyView
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
+from sglang.srt.mem_cache.kv.layout.mha import (
+    CompositeMHAView,
+    MHAView,
+)
 from sglang.srt.mem_cache.kv.layout.mla import (
     LayerMajorMLAView,
     MLASubPoolSpec,
@@ -74,6 +78,9 @@ class UnifiedBuildContext(msgspec.Struct, frozen=True, kw_only=True):
     # Per-rank model KV geometry, including when the owner stores MLA latents.
     head_num: Optional[int] = None
     head_dim: Optional[int] = None
+    # Optional constructor override for models whose routed cache binds extra
+    # composite unit parts or request parts.
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None
     # The request table (every plan) and the state storage (a plan with state).
     max_num_reqs: int = 0
     state_cache_params: Optional[Any] = None
@@ -134,6 +141,15 @@ def _request_parts_of(
         for name, view in sub_pool.spec.part_views(arena).items()
         if name.startswith(prefix)
     }
+
+
+def plan_request_parts(plan: KVStoragePlan, arena: KVArena) -> dict[str, torch.Tensor]:
+    """The plan's state-owned request payloads, keyed by their local names."""
+    return (
+        {}
+        if (state := plan.of_lifetime(StateLifetime)) is None
+        else _request_parts_of(plan, arena, state.name)
+    )
 
 
 def _build_state_storage(
@@ -205,6 +221,14 @@ def _unit_view(
 ):
     """The view a composite sub-pool's part is read through."""
     geometry = part.geometry
+    if isinstance(geometry, MHAGeometry):
+        return CompositeMHAView(
+            arena=arena,
+            spec=sub_pool.spec,
+            geometry=geometry,
+            page_size=plan.page_size,
+            model_layer_ids=part.layer_ids,
+        )
     if isinstance(geometry, UnitPartGeometry):
         return geometry.unit_view(
             arena=arena, spec=sub_pool.spec, part=part, page_size=plan.page_size
@@ -231,17 +255,43 @@ def _unit_view(
     )
 
 
+def bind_unit_part(
+    router,
+    plan: KVStoragePlan,
+    arena: KVArena,
+    *,
+    sub_pool: str,
+    part_name: str,
+    layer_ids: Optional[Sequence[int]] = None,
+) -> None:
+    """Bind one planned unit part, optionally routing it by another layer set."""
+    planned = plan.sub_pool(sub_pool)
+    part = planned.part(part_name)
+    routed_layers = part.layer_ids if layer_ids is None else tuple(layer_ids)
+    if len(routed_layers) != len(part.layer_ids):
+        raise ValueError(
+            f"part {part.name!r}: routed layer count must match planned layer count"
+        )
+    router.bind_part(
+        sub_pool=planned.name,
+        part=part.name,
+        view=_unit_view(part, planned, arena, plan),
+        indices={layer_id: i for i, layer_id in enumerate(routed_layers)},
+    )
+
+
 def _bind_unit_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
     """Routes each composite sub-pool's non-KV parts by part name."""
     for sub_pool in plan.sub_pools:
         for part in sub_pool.parts:
             if part.name == KV_PART:
                 continue
-            router.bind_part(
+            bind_unit_part(
+                router,
+                plan,
+                arena,
                 sub_pool=sub_pool.name,
-                part=part.name,
-                view=_unit_view(part, sub_pool, arena, plan),
-                indices={layer_id: i for i, layer_id in enumerate(part.layer_ids)},
+                part_name=part.name,
             )
 
 
@@ -283,9 +333,8 @@ def build_kv_storage(
     # Without a window, capacity uses the configured cap;
     # window chains use the owner's current arena slots.
     kv_size = sized.full_tokens if window is None else arena.num_entries(owner.name) - 1
-    owner_spec = owner.spec
-    owner_is_mha = isinstance(owner_spec, MHASubPoolSpec)
-    token_to_kv_pool = RoutedKVCache(
+    owner_is_mha = isinstance(owner.geometry, MHAGeometry)
+    cache_args = dict(
         arena=arena,
         owner=owner.name,
         layer_maps=[
@@ -301,8 +350,8 @@ def build_kv_storage(
         end_layer=ctx.end_layer,
         size=kv_size,
         # An MHA owner's heads; an MLA latent records the model's.
-        head_num=owner_spec.head_num if owner_is_mha else ctx.head_num,
-        head_dim=owner_spec.head_dim if owner_is_mha else ctx.head_dim,
+        head_num=owner.geometry.head_num if owner_is_mha else ctx.head_num,
+        head_dim=owner.geometry.head_dim if owner_is_mha else ctx.head_dim,
         bs1_floor_terms=sized.bs1_floor_terms,
         # Backends ask for the sliding-window layers by their role: the
         # target's window.
@@ -314,6 +363,12 @@ def build_kv_storage(
             if isinstance(s.lifetime, WindowLifetime)
         },
     )
+    if ctx.cache_factory is None:
+        token_to_kv_pool = RoutedKVCache(**cache_args)
+    else:
+        token_to_kv_pool = ctx.cache_factory(
+            plan=plan, request_parts=plan_request_parts(plan, arena), **cache_args
+        )
     _bind_unit_parts(token_to_kv_pool.layer_router, plan, arena)
     req_to_token_pool = _build_request_table(plan, ctx, sized)
     state_storage = None
