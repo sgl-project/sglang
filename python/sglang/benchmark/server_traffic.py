@@ -78,6 +78,7 @@ from sglang.benchmark.traffic_requests import (
     get_auth_headers,
     get_server_info,
     server_accept_length,
+    shared_bench_client_session,
     wait_for_endpoint,
 )
 from sglang.benchmark.utils import get_tokenizer, set_ulimit
@@ -236,6 +237,7 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
     return f
 
 
+@shared_bench_client_session()
 async def benchmark(
     api_url: str,
     base_url: str,
