@@ -13,6 +13,7 @@ from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.srt.batch_invariant_ops.flashinfer_support import flashinfer_bi_supported
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
@@ -655,11 +656,15 @@ class SoftmaxTemp:
             )
         # FlashInfer takes float32 only.
         if _flashinfer_softmax is not None and logits.dtype == torch.float32:
-            return cls.flashinfer(
-                logits=logits,
-                temperatures=temperatures,
-                rows_per_request=rows_per_request,
-            )
+            batch_invariant = not is_hip() and _deterministic_inference_enabled()
+            # The default kernels may reduce differently per batch size.
+            if not batch_invariant or _can_use_flashinfer_bi_softmax(logits.device):
+                return cls.flashinfer(
+                    logits=logits,
+                    temperatures=temperatures,
+                    rows_per_request=rows_per_request,
+                    batch_invariant=batch_invariant,
+                )
         return cls.triton(
             logits=logits,
             temperatures=temperatures,
@@ -701,12 +706,30 @@ class SoftmaxTemp:
         logits: torch.Tensor,
         temperatures: torch.Tensor,
         rows_per_request: int,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         return softmax_temp_flashinfer(
             logits=logits,
             temperatures=temperatures,
             rows_per_request=rows_per_request,
+            batch_invariant=batch_invariant,
         )
+
+
+def _can_use_flashinfer_bi_softmax(device: torch.device) -> bool:
+    return (
+        envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and flashinfer_bi_supported(device.index, "softmax")
+    )
+
+
+def _deterministic_inference_enabled() -> bool:
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def softmax_temp(
@@ -916,6 +939,7 @@ def softmax_temp_flashinfer(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     rows_per_request: int,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     if _flashinfer_softmax is None:
         raise RuntimeError(
@@ -931,7 +955,9 @@ def softmax_temp_flashinfer(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     ).contiguous()
     logits_2d = logits.to(torch.float32).contiguous()
-    return _flashinfer_softmax(logits=logits_2d, temperature=temp_per_row)
+    return _flashinfer_softmax(
+        logits=logits_2d, temperature=temp_per_row, batch_invariant=batch_invariant
+    )
 
 
 class MixedAcceptSelectResult(msgspec.Struct):

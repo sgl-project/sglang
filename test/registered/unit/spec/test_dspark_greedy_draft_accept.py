@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import dspark_binding
 from sglang.srt.layers import logits_processor as logits_processor_mod
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
@@ -404,6 +405,43 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
             )
             fi.assert_called_once()
             tr.assert_called_once()
+
+    def test_softmax_temp_deterministic_fp32_never_uses_batch_dependent_flashinfer(
+        self,
+    ):
+        for supported, switch, want in (
+            (True, True, "fi"),
+            (False, True, "tr"),
+            (True, False, "tr"),
+        ):
+            with (
+                self.subTest(supported=supported, switch=switch),
+                envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(switch),
+                mock.patch.object(dspark_accept, "inputs_on_cuda", return_value=True),
+                mock.patch.object(dspark_accept, "is_hip", return_value=False),
+                mock.patch.object(
+                    dspark_accept, "flashinfer_bi_supported", return_value=supported
+                ),
+                mock.patch.object(
+                    dspark_accept,
+                    "_flashinfer_softmax",
+                    side_effect=lambda batch_invariant=False, **_: (
+                        "fi" if batch_invariant else "batch-dependent"
+                    ),
+                ),
+                mock.patch.object(
+                    dspark_accept.SoftmaxTemp, "triton", return_value="tr"
+                ),
+                get_context().override_server_args(enable_deterministic_inference=True),
+            ):
+                self.assertEqual(
+                    dspark_accept.SoftmaxTemp.execute(
+                        logits=torch.zeros(4, 8, dtype=torch.float32),
+                        temperatures=torch.ones(2),
+                        rows_per_request=2,
+                    ),
+                    want,
+                )
 
     def test_gathered_shards_to_float32_crops_to_vocab_size_and_handles_empty(self):
         empty = torch.empty((0, 2, 16), dtype=torch.bfloat16)
