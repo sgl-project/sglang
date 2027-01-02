@@ -27,6 +27,7 @@ import json
 import math
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import aiohttp
@@ -65,25 +66,38 @@ def build_payload(args: argparse.Namespace) -> dict:
     }
 
 
-def validate_response(data: object, documents: int, input_len: int) -> None:
+def validate_response(
+    data: object, *, documents: int, input_len: int, pretokenized: bool
+) -> None:
+    wrapped = False
+    if isinstance(data, dict) and not pretokenized:
+        wrapped = True
+        data = data.get("results")
     if not isinstance(data, list) or len(data) != documents:
         raise ValueError(f"Expected {documents} rerank results, got {str(data)[:500]}")
     indices = set()
-    for item in data:
+    for position, item in enumerate(data):
         if not isinstance(item, dict):
             raise TypeError(f"Invalid rerank result: {item}")
-        index = item.get("index")
-        score = item.get("score")
+        index = position if pretokenized else item.get("index")
+        score = item.get("embedding" if pretokenized else "score")
         if (
-            type(index) is not int
-            or not 0 <= index < documents
-            or index in indices
-            or type(score) not in (int, float)
+            (index is None and not wrapped)
+            or (
+                index is not None
+                and (type(index) is not int or not 0 <= index < documents or index in indices)
+            )
+            or not isinstance(score, (int, float))
+            or isinstance(score, bool)
             or not math.isfinite(score)
         ):
             raise ValueError(f"Invalid rerank result: {item}")
         meta_info = item.get("meta_info")
-        if (
+        if wrapped and meta_info is None:
+            warnings.warn(
+                "Server did not return per-result token counts; prompt length could not be verified."
+            )
+        elif (
             not isinstance(meta_info, dict)
             or meta_info.get("prompt_tokens") != input_len
         ):
@@ -91,7 +105,8 @@ def validate_response(data: object, documents: int, input_len: int) -> None:
                 f"Expected {input_len} server-side prompt tokens per pair, "
                 f"got meta_info={meta_info}"
             )
-        indices.add(index)
+        if index is not None:
+            indices.add(index)
 
 
 async def run_requests(
@@ -106,6 +121,8 @@ async def run_requests(
     requests = iter(range(count))
     latencies: list[float] = []
     errors: list[str] = []
+    pretokenized = "input_ids" in payload
+    documents = len(payload["input_ids" if pretokenized else "documents"])
 
     async def worker() -> None:
         for index in requests:
@@ -116,7 +133,10 @@ async def run_requests(
                     if response.status != 200:
                         raise ValueError(f"HTTP {response.status}: {body[:500]}")
                     validate_response(
-                        json.loads(body), len(payload["documents"]), input_len
+                        json.loads(body),
+                        documents=documents,
+                        input_len=input_len,
+                        pretokenized=pretokenized,
                     )
                 latencies.append(time.perf_counter() - start)
             except (

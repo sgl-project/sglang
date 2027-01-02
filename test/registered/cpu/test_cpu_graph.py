@@ -65,6 +65,8 @@ def _make_cpu_graph_runner():
     runner.disable_padding = False
     runner.prefill_max_num_tokens = 390
     runner.prefill_max_bs = 4
+    runner.prefill_max_seq_len = None
+    runner.prefill_capture_max_seq_len = 512
     runner.prefill_graphs = {390: object()}
     runner.prefill_graphs_bs1 = {}
     runner.prefill_dynamic_graph = None
@@ -176,6 +178,18 @@ class TestCPUGraph(CustomTestCase):
 
     def test_cpu_prefill_backend_defaults_to_disabled(self):
         self.assertEqual(default_prefill_backend(), Backend.DISABLED)
+
+    def test_prefill_compile_without_padding_is_cpu_only(self):
+        options = dict(
+            model_path="dummy",
+            served_model_name="dummy",
+            chunked_prefill_size=-1,
+            disable_cuda_graph_padding=True,
+            enable_torch_compile=True,
+        )
+        ServerArgs(device="cpu", **options).check_server_args()
+        with self.assertRaisesRegex(AssertionError, "disable-cuda-graph-padding"):
+            ServerArgs(device="cuda", **options).check_server_args()
 
     def test_cpu_graph_boundary_patch_is_reentrant_and_restores(self):
         import msgspec.structs
@@ -776,17 +790,112 @@ class TestCPUGraph(CustomTestCase):
         with patch.object(
             cpu_graph_runner_module, "enable_num_token_non_padded", return_value=False
         ):
-            batch = runner._build_prefill_dummy_forward_batch(num_tokens=7, bs=3)
+            batch = runner._build_prefill_dummy_forward_batch(num_tokens=8, bs=3)
 
         self.assertEqual(batch.batch_size, 3)
-        self.assertEqual(batch.extend_num_tokens, 7)
-        self.assertEqual(batch.input_ids.shape, (7,))
-        self.assertEqual(batch.extend_seq_lens.tolist(), [2, 2, 3])
+        self.assertEqual(batch.extend_num_tokens, 8)
+        self.assertEqual(batch.input_ids.shape, (8,))
+        self.assertEqual(batch.extend_seq_lens.tolist(), [2, 2, 4])
         self.assertEqual(batch.extend_start_loc.tolist(), [0, 2, 4])
-        self.assertEqual(batch.positions.tolist(), [0, 1, 0, 1, 0, 1, 2])
+        self.assertEqual(batch.positions.tolist(), [0, 1, 0, 1, 0, 1, 2, 3])
         self.assertEqual(batch.extend_seq_lens.dtype, torch.int32)
         self.assertEqual(batch.extend_start_loc.dtype, torch.int32)
         self.assertIsNone(batch.num_token_non_padded)
+
+    def test_prefill_warmup_respects_sequence_limit(self):
+        """Large token buckets must not overflow a model's position table."""
+        runner = _make_cpu_graph_runner()
+        runner.device = torch.device("cpu")
+        runner.is_generation = False
+        runner.model_runner = SimpleNamespace(spec_algorithm=None)
+        runner.prefill_max_bs = 52
+        runner.capture_num_tokens = [13311]
+        runner.prefill_warmup_bs_values = (2, 4)
+        runner._prefill_graph_model = torch.nn.Identity()
+        runner._prefill_uses_eager_logits_tail = False
+        runner.enable_dynamic_graph = False
+        warmed_batch_sizes = set()
+
+        def verify_warmup(compiled_fn, batch, **kwargs):
+            self.assertEqual(sum(batch.extend_seq_lens_cpu), 13311)
+            self.assertLessEqual(max(batch.extend_seq_lens_cpu), 512)
+            self.assertGreater(min(batch.extend_seq_lens_cpu), 0)
+            if batch.batch_size == 26:
+                self.assertEqual(batch.extend_seq_lens_cpu, [512] * 25 + [511])
+            warmed_batch_sizes.add(batch.batch_size)
+
+        with (
+            patch.object(
+                cpu_graph_runner_module,
+                "enable_num_token_non_padded",
+                return_value=False,
+            ),
+            patch.object(cpu_graph_runner_module, "get_parallel"),
+            patch.object(runner, "_run_prefill_once", side_effect=verify_warmup),
+        ):
+            for replay_limit in (None, 512):
+                with self.subTest(replay_limit=replay_limit):
+                    warmed_batch_sizes.clear()
+                    runner.prefill_max_seq_len = replay_limit
+                    runner.capture_prefill()
+                    self.assertIn(13311, runner.prefill_graphs)
+                    self.assertNotIn(13311, runner.prefill_graphs_bs1)
+                    self.assertEqual(warmed_batch_sizes, {26, 28})
+
+    def test_dynamic_prefill_warmup_for_small_buckets(self):
+        runner = _make_cpu_graph_runner()
+        runner.device = torch.device("cpu")
+        runner.model_runner = SimpleNamespace(spec_algorithm=None)
+        runner.prefill_warmup_bs_values = (2, 4)
+        runner._prefill_graph_model = torch.nn.Identity()
+        runner._prefill_uses_eager_logits_tail = False
+        with (
+            patch.object(
+                cpu_graph_runner_module,
+                "enable_num_token_non_padded",
+                return_value=False,
+            ),
+            patch.object(cpu_graph_runner_module, "get_parallel"),
+            patch.object(runner, "_run_prefill_once") as run_prefill_once,
+        ):
+            for bucket, capacity, expected in (
+                (1, 1, set()),
+                (1, 2, {2}),
+                (1, 3, {2, 3}),
+                (2, 3, {2, 3}),
+                (3, 3, {2, 3}),
+            ):
+                with self.subTest(bucket=bucket, capacity=capacity):
+                    runner.prefill_max_num_tokens = bucket
+                    runner.dynamic_prefill_max_tokens = capacity
+                    runner.prefill_dynamic_batch_template = None
+                    run_prefill_once.reset_mock()
+                    graph = runner._compile_prefill_dynamic_fallback()
+                    self.assertEqual(graph is not None, bool(expected))
+                    self.assertEqual(
+                        runner.prefill_dynamic_batch_template is not None,
+                        bool(expected),
+                    )
+                    self.assertEqual(
+                        {
+                            call.args[1].extend_num_tokens
+                            for call in run_prefill_once.call_args_list
+                        },
+                        expected,
+                    )
+
+    def test_prefill_graph_sequence_limit_includes_cached_prefix(self):
+        runner = _make_cpu_graph_runner()
+        forward_batch = _make_cpu_prefill_forward_batch(num_tokens=390, batch_size=2)
+        forward_batch.extend_prefix_lens_cpu = [62, 0]
+        forward_batch.seq_lens_cpu = torch.tensor([257, 195])
+        self.assertTrue(runner._can_run_prefill_graph(forward_batch))
+
+        runner.prefill_max_seq_len = 256
+        self.assertFalse(runner._can_run_prefill_graph(forward_batch))
+        forward_batch.extend_prefix_lens_cpu = [61, 0]
+        forward_batch.seq_lens_cpu = torch.tensor([256, 195])
+        self.assertTrue(runner._can_run_prefill_graph(forward_batch))
 
     def test_dynamic_decode_axes_use_request_pool_bound(self):
         runner = CPUGraphRunner.__new__(CPUGraphRunner)
@@ -920,13 +1029,22 @@ class TestCPUGraph(CustomTestCase):
         runner = _make_cpu_graph_runner()
         runner.prefill_dynamic_graph_bs1 = object()
         runner.prefill_graphs_bs1 = {128: object()}
-        # 300 tokens cannot pad to 128/256/390 (diff 90 to 390 > 64 and 90/300=30% > 20%)
-        forward_batch = _make_cpu_prefill_forward_batch(num_tokens=300, batch_size=1)
+        # 350 tokens pad to 390, which has no batch-one graph.
+        forward_batch = _make_cpu_prefill_forward_batch(num_tokens=350, batch_size=1)
         self.assertTrue(runner._can_run_prefill_graph(forward_batch))
 
-        # Without dynamic fallback graph, 300 tokens cannot run
         runner.prefill_dynamic_graph_bs1 = None
         self.assertFalse(runner._can_run_prefill_graph(forward_batch))
+        padded_batch = _make_cpu_prefill_forward_batch(num_tokens=120, batch_size=1)
+        self.assertTrue(runner._can_run_prefill_graph(padded_batch))
+
+        runner.is_generation = False
+        self.assertFalse(runner._can_run_prefill_graph(padded_batch))
+        self.assertTrue(
+            runner._can_run_prefill_graph(
+                _make_cpu_prefill_forward_batch(num_tokens=128, batch_size=1)
+            )
+        )
 
     def test_prefill_graph_rejects_tokens_exceeding_dynamic_max_tokens(self):
         runner = _make_cpu_graph_runner()
