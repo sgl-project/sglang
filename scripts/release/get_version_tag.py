@@ -18,6 +18,7 @@ Strategy:
    from main where release tags only exist on release branches.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -82,9 +83,12 @@ def run_git(*args: str, allow_failure: bool = False) -> str:
 
 def get_exact_version_tag() -> str:
     """Return the version tag name if HEAD has an exact version tag, or empty string."""
-    return run_git(
-        "describe", "--tags", "--exact-match", "--match", "v*", allow_failure=True
-    )
+    tags = run_git("tag", "--list", "--points-at", "HEAD", "v*.*.*").splitlines()
+    if os.environ.get("GITHUB_REF_TYPE") == "tag":
+        ref = os.environ.get("GITHUB_REF_NAME")
+        if ref in tags:
+            return ref
+    return max(tags, key=parse_version_tuple, default="")
 
 
 def get_latest_version_tag_describe() -> str:
