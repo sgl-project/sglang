@@ -136,6 +136,9 @@ ENV BUILD_MOONCAKE="1"
 # fails in `docker build`, which has no GPU. Bump once that is fixed upstream.
 ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
 ENV TRITON_COMMIT_DEFAULT="42270451990532c67e69d753fbd026f28fcc4840"
+# This AITER has no hadamard_rotate on per_1x32_f4_quant_hip (ROCm/aiter#6734).
+# Remove with the pin bump.
+ENV SGLANG_ROCM_GDN_ONLINE_MXFP4_HADAMARD=0
 
 # ===============================
 # Base image 950 with rocm724 and args (Python 3.12 + torch 2.11)
