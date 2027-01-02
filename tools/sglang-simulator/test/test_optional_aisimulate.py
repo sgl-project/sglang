@@ -1,4 +1,4 @@
-"""Optional predictor dependencies must not prevent Replay startup."""
+"""Replay startup must not import dependencies of other predictors."""
 
 import subprocess
 import sys
@@ -6,22 +6,22 @@ import textwrap
 
 import pytest
 
-BLOCK_AISIMULATE = """
+BLOCK_PREDICTOR_DEPS = """
 import importlib.abc
 import sys
 
-class BlockAISimulate(importlib.abc.MetaPathFinder):
+class BlockPredictorDeps(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "aisimulate" or fullname.startswith("aisimulate."):
-            raise ModuleNotFoundError("No module named 'aisimulate'", name="aisimulate")
+        if fullname in {"aisimulate", "joblib"}:
+            raise ModuleNotFoundError(f"No module named '{fullname}'", name=fullname)
 
-sys.meta_path.insert(0, BlockAISimulate())
+sys.meta_path.insert(0, BlockPredictorDeps())
 """
 
 
 def run_isolated(code):
     result = subprocess.run(
-        [sys.executable, "-c", BLOCK_AISIMULATE + textwrap.dedent(code)],
+        [sys.executable, "-c", BLOCK_PREDICTOR_DEPS + textwrap.dedent(code)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -29,7 +29,7 @@ def run_isolated(code):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_replay_without_aisimulate(tmp_path):
+def test_replay_without_aisimulate_or_joblib(tmp_path):
     table = tmp_path / "replay.json"
     table.write_text('{"[[1, 0]]": 0.125}')
     run_isolated(
@@ -49,6 +49,7 @@ def test_replay_without_aisimulate(tmp_path):
         assert predictor.predict_infer_time(batch) == 0.125
         assert "sglang_simulator.time_predictor.aisimulate" not in sys.modules
         assert "aisimulate" not in sys.modules
+        assert "joblib" not in sys.modules
         """
     )
 

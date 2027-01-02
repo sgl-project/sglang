@@ -235,7 +235,8 @@ class RequestStats:
     decode_instance: int = 0
 
     def is_complete(self) -> bool:
-        return True
+        # A prefill stage can finish after one token of a longer request.
+        return bool(self.gen_token_latencies)
 
 
 def _bandwidth_property(gb_attr: str):

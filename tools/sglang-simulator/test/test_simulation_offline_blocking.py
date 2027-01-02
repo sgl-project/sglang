@@ -1,6 +1,8 @@
 import json
 
 import pytest
+from sglang_simulator.simulation.types import RequestStats
+from sglang_simulator.simulation.utils import calc_metrics
 from test_simulation_sglang_serving import (
     REPLAY_CONFIG,
     SGLangServingRunner,
@@ -84,6 +86,36 @@ def test_request_rate_offline_matches_blocking(tmp_path):
     for key, tolerance in RELATIVE_TOLERANCES.items():
         expected = pytest.approx(blocking_metrics[key], rel=tolerance)
         assert offline_metrics[key] == expected, key
+
+
+def test_offline_metrics_without_first_token():
+    """A profile with no generated tokens still reports submitted requests."""
+    metrics = calc_metrics([RequestStats(rid="rejected", created_time=0)])
+    assert metrics["num_requests"] == 1
+    assert metrics["completed"] == 0
+    assert metrics["mean_ttft_ms"] == 0
+    assert metrics["max_output_tokens_per_s"] == 0
+
+
+def test_offline_metrics_skip_rejected_request():
+    """An earlier rejection must not shift the output rate buckets."""
+    rejected = RequestStats(rid="rejected", created_time=0, output_length=32)
+    served = RequestStats(
+        rid="served",
+        created_time=0.75,
+        queue_start=0.75,
+        queue_end=0.75,
+        last_event_time=1.125,
+        output_length=2,
+        gen_token_latencies=[0.125, 0.25],
+    )
+    metrics = calc_metrics([rejected, served])
+    assert metrics["num_requests"] == 2
+    assert metrics["completed"] == 1
+    assert metrics["total_input"] == 1
+    assert metrics["total_output"] == 2
+    assert metrics["mean_ttft_ms"] == 125
+    assert metrics["max_output_tokens_per_s"] == 2
 
 
 @pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
