@@ -123,6 +123,26 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         )
         return hidden_states
 
+    def get_embed_and_head(self):
+        return self.language_model.get_embed_and_head()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.language_model.get_input_embeddings()
+
+    @property
+    def lm_head(self) -> nn.Module:
+        return self.language_model.lm_head
+
+    def set_dflash_layers_to_capture(self, layer_ids: List[int]) -> None:
+        self.language_model.set_dflash_layers_to_capture(layer_ids)
+
+    def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
+        self.language_model.set_eagle3_layers_to_capture(layer_ids)
+
+    @property
+    def capture_aux_hidden_states(self) -> bool:
+        return self.language_model.capture_aux_hidden_states
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         llm_stacked_params = [
             ("qkv_proj", "q_proj", "q"),
