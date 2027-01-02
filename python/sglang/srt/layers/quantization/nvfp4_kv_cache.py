@@ -56,6 +56,8 @@ def _store_nvfp4_kv_kernel(
     token_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
     slot = tl.load(loc + token_idx * loc_stride).to(tl.int64)
+    if slot < 0:
+        return
 
     packed_offsets = tl.arange(0, BLOCK_PACKED)
     packed_mask = packed_offsets < packed_dim

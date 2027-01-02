@@ -94,6 +94,7 @@ def flash_attn_varlen_func(
     rel_bias_prep_cache: Optional[dict] = None,
     return_softmax_lse: bool = False,
     out: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -103,7 +104,9 @@ def flash_attn_varlen_func(
         ) from _flash_attn_import_error
 
     _validate_out_contract(out)
-    q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
+    q, k, v, qv, output_gate = [
+        _maybe_contiguous(t) for t in (q, k, v, qv, output_gate)
+    ]
     if qv is None and q.shape[-1] == 256 and k.shape[-1] == 256 and v.shape[-1] == 256:
         # The vendored hd256 kernel assumes dense Q/K/V strides.
         q, k, v = [t.contiguous() for t in (q, k, v)]
@@ -168,6 +171,7 @@ def flash_attn_varlen_func(
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
         out=out,
+        output_gate=output_gate,
         **sf_kwargs,
         **descale_kwargs,
         **rel_bias_kwargs,
@@ -224,6 +228,7 @@ def flash_attn_with_kvcache(
     return_softmax_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     max_seqlen_k: Optional[int] = None,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     _validate_out_contract(out)
@@ -263,7 +268,9 @@ def flash_attn_with_kvcache(
             )
         )
     ):
-        q, k_cache, v_cache = [_maybe_contiguous(t) for t in (q, k_cache, v_cache)]
+        q, k_cache, v_cache, output_gate = [
+            _maybe_contiguous(t) for t in (q, k_cache, v_cache, output_gate)
+        ]
         cu_seqlens_q, cache_seqlens, page_table = [
             _maybe_contiguous(t) for t in (cu_seqlens_q, cache_seqlens, page_table)
         ]
@@ -287,6 +294,7 @@ def flash_attn_with_kvcache(
             requested_num_splits=num_splits,
             pack_gqa=pack_gqa,
             out=out,
+            output_gate=output_gate,
         )
         if fast_result is not None:
             return fast_result[0]
@@ -321,6 +329,7 @@ def flash_attn_with_kvcache(
         rel_bias_prep_cache=rel_bias_prep_cache,
         return_softmax_lse=return_softmax_lse if forward_arch is not None else True,
         out=out,
+        output_gate=output_gate,
     )
 
     if return_softmax_lse:

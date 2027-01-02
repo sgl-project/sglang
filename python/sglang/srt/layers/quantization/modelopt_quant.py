@@ -15,6 +15,7 @@ from torch.nn.parameter import Parameter
 
 from sglang.kernels.ops.embeddings.nvfp4_embedding import nvfp4_embedding_lookup
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import (
     MoeRunner,
@@ -78,7 +79,16 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_lora,
+    get_model,
+    get_parallel,
+    get_platform,
+    get_spec,
+    process_model_config,
+)
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
@@ -2514,6 +2524,205 @@ def deinterleave_w13(weight: torch.Tensor, *, up_first: bool = False) -> torch.T
     return grouped.transpose(-3, -2).reshape_as(weight).contiguous()
 
 
+_HUMMING_NVFP4_A16_COMPUTE_CONFIG = '{"use_f16_accum":false,"gemm_type":"dense"}'
+_HUMMING_NVFP4_RAW_LOAD_FORMATS = frozenset(
+    {
+        "auto",
+        "pt",
+        "safetensors",
+        "npcache",
+        "fastsafetensors",
+        "instanttensor",
+        "runai_streamer",
+        "dummy",
+    }
+)
+
+
+def _humming_nvfp4_a16_gemm_fake(
+    inputs: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    locks: torch.Tensor,
+    layer_config: str,
+    compute_config: str,
+    out_features: int,
+) -> torch.Tensor:
+    del weight, weight_scale, weight_scale_2, locks, layer_config, compute_config
+    return inputs.new_empty((inputs.shape[0], out_features))
+
+
+@register_custom_op(mutates_args=["locks"], fake_impl=_humming_nvfp4_a16_gemm_fake)
+def _humming_nvfp4_a16_gemm(
+    inputs: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    locks: torch.Tensor,
+    layer_config: str,
+    compute_config: str,
+    out_features: int,
+) -> torch.Tensor:
+    from humming import ops as humming_ops
+
+    if not inputs.is_contiguous() or inputs.data_ptr() % 16 != 0:
+        inputs = inputs.clone(memory_format=torch.contiguous_format)
+    out = humming_ops.humming_gemm(
+        layer_config=layer_config,
+        compute_config=compute_config,
+        inputs=inputs,
+        weight=weight,
+        weight_scale=weight_scale,
+        weight_scale_2=weight_scale_2,
+        locks=locks,
+    )
+    if out.size(-1) != out_features:
+        out = out[:, :out_features].contiguous()
+    return out
+
+
+def _dense_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    expected_stride = torch.empty(tensor.shape, device="meta").stride()
+    if (
+        tensor.stride() != expected_stride
+        or tensor.storage_offset() != 0
+        or tensor.untyped_storage().nbytes() != tensor.nbytes
+    ):
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
+
+
+def _can_use_humming_nvfp4_a16(
+    layer: torch.nn.Module, quant_config: ModelOptFp4Config
+) -> bool:
+    platform = get_platform()
+    if (
+        not platform.is_sm120
+        or platform.device_sm not in (120, 121)
+        or not layer.weight.is_cuda
+        or quant_config.is_awq
+        or layer.params_dtype not in (torch.float16, torch.bfloat16)
+        or layer.input_size_per_partition % 128 != 0
+        or layer.output_size_per_partition % 8 != 0
+        or is_batch_invariant_mode_enabled()
+    ):
+        return False
+
+    ctx = get_context()
+    if not (
+        ctx.is_config_namespace_published("exec")
+        and ctx.is_config_namespace_published("model")
+        and ctx.is_config_namespace_published("parallel")
+    ):
+        return False
+    if (
+        platform.device_sm == 121
+        and process_model_config().hf_config.model_type != "muse_glimmer"
+    ):
+        return False
+    if get_parallel().pp_size != 1:
+        return False
+    if get_exec().deterministic.enable_deterministic_inference:
+        return False
+    model = get_model()
+    if (
+        model.load_format not in _HUMMING_NVFP4_RAW_LOAD_FORMATS
+        or model.weight_cache_mode != "off"
+        or model.remote_instance_weight_loader_start_seed_via_transfer_engine
+        or model.checkpoint_engine_wait_weights_before_ready
+        or bool(model.custom_weight_loader)
+    ):
+        return False
+    if ctx.is_config_namespace_published("lora"):
+        lora = get_lora()
+        if lora.enable_lora or lora.lora_paths:
+            return False
+    if ctx.is_config_namespace_published("spec") and get_spec().uno_lora_path:
+        return False
+    return True
+
+
+def _prepare_humming_nvfp4_a16(layer: torch.nn.Module) -> None:
+    from humming.layer import HummingInputSchema, HummingMethod
+    from humming.schema.modelopt import ModeloptNvfp4WeightSchema
+
+    device = layer.weight.device
+    tensors = {
+        "weight": layer.weight.data,
+        "weight_scale": layer.weight_scale.data,
+        "weight_scale_2": layer.weight_scale_2.data,
+    }
+    with torch.cuda.device(device):
+        weight_schema, tensors = ModeloptNvfp4WeightSchema().convert_humming(
+            tensors=tensors,
+            shape_n_stacks=list(layer.logical_widths),
+            shape_k_stacks=[layer.input_size_per_partition],
+            param_dtype=layer.params_dtype,
+        )
+        tensors = {name: _dense_tensor(tensor) for name, tensor in tensors.items()}
+
+        HummingMethod.prepare_layer_meta(
+            layer=layer,
+            shape_n=layer.output_size_per_partition,
+            shape_k=layer.input_size_per_partition,
+            weight_schema=weight_schema,
+            input_schema=HummingInputSchema(),
+            pad_n_to_multiple=256,
+            pad_k_to_multiple=128,
+            has_bias=False,
+            torch_dtype=layer.params_dtype,
+        )
+        for name in ("weight", "weight_scale", "weight_scale_2"):
+            if name in layer._parameters:
+                delattr(layer, name)
+        for name, tensor in tensors.items():
+            layer.register_parameter(
+                name, torch.nn.Parameter(tensor, requires_grad=False)
+            )
+
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        layer.register_buffer(
+            "locks",
+            torch.zeros(max(2048, sms * 8), dtype=torch.int32, device=device),
+            persistent=False,
+        )
+        layer._weight_checker_ignored_buffers = ("locks",)
+
+        HummingMethod.transform_humming_layer(layer)
+        for name, param in layer.named_parameters(recurse=False):
+            if name != "bias":
+                param.data = _dense_tensor(param.data)
+
+    layer._humming_layer_config = layer.humming_metas[""].to_str()
+    layer._humming_compute_config = _HUMMING_NVFP4_A16_COMPUTE_CONFIG
+    layer._weight_export_error = (
+        "Weight export is not supported for Humming-repacked W4A16 NVFP4 linear layers."
+    )
+    layer._derived_weight_cache_error = (
+        "Online weight updates are not supported for Humming-repacked "
+        "W4A16 NVFP4 linear layers."
+    )
+
+
+def _prepare_context_kv(layer: torch.nn.Module, width: int) -> None:
+    # Repack from the original rows. The packed format interleaves Q with
+    # KV, and different draft layers can have different tensor scales.
+    kv = torch.nn.Module()
+    kv.input_size_per_partition = layer.input_size_per_partition
+    kv.output_size_per_partition = width
+    kv.logical_widths = [width]
+    kv.params_dtype = layer.params_dtype
+    kv.weight = Parameter(layer.weight[-width:], requires_grad=False)
+    kv.weight_scale = Parameter(layer.weight_scale[-width:], requires_grad=False)
+    kv.weight_scale_2 = Parameter(layer.weight_scale_2[-1:], requires_grad=False)
+    _prepare_humming_nvfp4_a16(kv)
+    for name, param in list(kv.named_parameters(recurse=False)):
+        delattr(kv, name)
+        kv.register_buffer(name, param.detach(), persistent=False)
+    layer.context_kv_proj = kv
+
+
 class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
     """Linear method for ModelOpt NVFP4A16 checkpoints.
 
@@ -2550,6 +2759,8 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         layer.output_size_per_partition = output_size_per_partition
         layer.params_dtype = params_dtype
         layer.quant_config = self.quant_config
+        layer._humming_layer_config = None
+        layer._humming_compute_config = None
 
         if input_size_per_partition % 16 != 0:
             raise ValueError(
@@ -2601,7 +2812,31 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         if hasattr(layer, "input_scale"):
             del layer.input_scale
 
-        if torch.unique(layer.weight_scale_2).numel() != 1:
+        if self.quant_config.group_size != 16:
+            raise ValueError(
+                f"NVFP4A16 requires group_size=16, got {self.quant_config.group_size}."
+            )
+
+        scales = layer.weight_scale_2
+        scales_1d = scales.reshape(-1)
+        equal_scales = scales_1d.numel() > 0 and bool(
+            torch.equal(scales_1d, scales_1d[0].expand_as(scales_1d))
+        )
+        layer.quant_config = self.quant_config
+
+        if equal_scales and _can_use_humming_nvfp4_a16(layer, self.quant_config):
+            from sglang.srt.layers.linear import QKVParallelLinear
+
+            if (
+                isinstance(layer, QKVParallelLinear)
+                and 0 < layer.context_kv_width < layer.output_size_per_partition
+                and layer.context_kv_width % 8 == 0
+            ):
+                _prepare_context_kv(layer, layer.context_kv_width)
+            _prepare_humming_nvfp4_a16(layer)
+            return
+
+        if not equal_scales:
             logger.warning(
                 "In NVFP4A16 linear, weight_scale_2 differs across fused "
                 "parallel layers. Accuracy may be degraded."
@@ -2610,15 +2845,11 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         copy_or_rebind_param(
             layer,
             "weight_global_scale",
-            layer.weight_scale_2.max().to(torch.float32),
+            scales.max().to(torch.float32),
         )
         del layer.weight_scale_2
-
-        if self.quant_config.group_size != 16:
-            raise ValueError(
-                f"NVFP4A16 Marlin requires group_size=16, got {self.quant_config.group_size}."
-            )
-        layer.quant_config = self.quant_config
+        layer._humming_layer_config = None
+        layer._humming_compute_config = None
         prepare_nvfp4_layer_for_marlin(layer)
 
     def apply(
@@ -2627,6 +2858,24 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if layer._humming_compute_config is not None:
+            out_shape = (*x.shape[:-1], layer.output_size_per_partition)
+            if x.numel() == 0:
+                return x.new_empty(out_shape)
+            out = _humming_nvfp4_a16_gemm(
+                x.reshape(-1, x.shape[-1]),
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_scale_2,
+                layer.locks,
+                layer._humming_layer_config,
+                layer._humming_compute_config,
+                layer.output_size_per_partition,
+            )
+            if bias is not None:
+                out.add_(bias)
+            return out.reshape(out_shape)
+
         return apply_fp4_marlin_linear(
             input=x,
             weight=layer.weight,

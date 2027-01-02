@@ -7,6 +7,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    UnquantizedKVCacheMethod,
+)
 from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -39,6 +42,7 @@ def _make_pool(row_dim, total_slots, dtype=fp8_dtype):
     pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
     pool.dtype = dtype
     pool.store_dtype = torch.uint8 if dtype == fp8_dtype else dtype
+    pool.quant_method = UnquantizedKVCacheMethod()
     pool.start_layer = 0
     pool.use_hnd = False
     pool.row_dim = pool.v_row_dim = pool.head_dim = pool.v_head_dim = row_dim

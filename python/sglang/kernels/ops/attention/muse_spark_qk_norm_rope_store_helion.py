@@ -150,8 +150,11 @@ def _qk_norm_helion_kernel(
 
         if k_cache is not None:
             cache_row = hl.load(cache_loc, [token], extra_mask=valid)
+            # Slot zero is CUDA-graph padding; negative slots are SWA skip sentinels.
+            write_kv = valid & is_k & (cache_row > 0)
+            safe_cache_row = torch.where(cache_row > 0, cache_row, 0)
             cache_idx = (
-                cache_row[:, None] * kv_width
+                safe_cache_row[:, None] * kv_width
                 + k_head[:, None] * head_dim
                 + cols[None, :]
             )
@@ -159,7 +162,7 @@ def _qk_norm_helion_kernel(
                 k_cache_flat,
                 [cache_idx],
                 values.to(qkv.dtype),
-                extra_mask=valid[:, None] & is_k[:, None],
+                extra_mask=write_kv[:, None],
             )
             v_source_idx = (
                 token[:, None] * qkv.stride(0)
@@ -169,13 +172,13 @@ def _qk_norm_helion_kernel(
             v_values = hl.load(
                 qkv_flat,
                 [v_source_idx],
-                extra_mask=valid[:, None] & is_k[:, None],
+                extra_mask=write_kv[:, None],
             )
             hl.store(
                 v_cache_flat,
                 [cache_idx],
                 v_values,
-                extra_mask=valid[:, None] & is_k[:, None],
+                extra_mask=write_kv[:, None],
             )
         hl.inline_triton(
             "tl.extra.cuda.gdc_launch_dependents()", args=(), output_like=None

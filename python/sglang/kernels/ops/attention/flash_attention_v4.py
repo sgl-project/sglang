@@ -415,6 +415,7 @@ def flash_attn_varlen_func(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -464,6 +465,12 @@ def flash_attn_varlen_func(
             mask_mod=mask_mod,
             out=out,
             rel_bias_presheared=rel_bias_presheared,
+            output_gate=output_gate,
+        )
+
+    if output_gate is not None:
+        raise NotImplementedError(
+            "output_gate is currently only supported on SM120 FA4."
         )
 
     # MXFP8 block scales, and rel_bias calls the old sheared-bias kernel takes (prefill /
@@ -700,6 +707,7 @@ def flash_attn_with_kvcache(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
@@ -751,6 +759,7 @@ def flash_attn_with_kvcache(
             mask_mod=mask_mod,
             out=out,
             rel_bias_presheared=rel_bias_presheared,
+            output_gate=output_gate,
         )
 
     if k is not None or v is not None:
@@ -796,6 +805,7 @@ def flash_attn_with_kvcache(
         rel_bias_prep_cache=rel_bias_prep_cache,
         return_softmax_lse=True,
         out=out,
+        output_gate=output_gate,
     )
 
     if return_softmax_lse:

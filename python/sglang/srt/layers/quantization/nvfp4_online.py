@@ -35,7 +35,6 @@ from sglang.srt.layers.quantization.utils import (
     per_tensor_dequantize,
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
-from sglang.srt.utils.common import temp_set_env
 
 logger = logging.getLogger(__name__)
 _nvfp4_weight_quantization_lock = threading.Lock()
@@ -50,7 +49,7 @@ def _nvfp4_weight_quantization_scope():
     with _nvfp4_weight_quantization_lock:
         if _nvfp4_weight_quantization_users == 0:
             _nvfp4_weight_quantization_env.enter_context(
-                temp_set_env(FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1")
+                envs.FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH.override("1")
             )
         _nvfp4_weight_quantization_users += 1
     # Quantizer work runs outside the lock.

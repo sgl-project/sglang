@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
     get_platform,
@@ -85,6 +86,14 @@ try:
     )
 except ImportError:
     fp4_quantize = None
+
+
+def uses_default_nvfp4_quantization() -> bool:
+    return (
+        not envs.FLASHINFER_NVFP4_4OVER6.get()
+        and envs.FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH.get() == "0"
+        and envs.TRTLLM_DISABLE_FP4_QUANT_FAST_MATH.get() == "0"
+    )
 
 
 class Fp4GemmRunnerBackend(Enum):

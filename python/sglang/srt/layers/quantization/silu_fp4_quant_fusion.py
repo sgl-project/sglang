@@ -18,6 +18,8 @@ from typing import Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.activation.silu_and_mul_nvfp4 import silu_and_mul_nvfp4
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import print_info_once
 
@@ -33,6 +35,7 @@ def _supports_fp4_input_fusion(gate_up, down) -> bool:
         isinstance(gate_up.quant_method, ModelOptFp4LinearMethod)
         and gate_up.quant_method.quant_mode == "w4a4"
         and isinstance(down.quant_method, ModelOptFp4LinearMethod)
+        and down.quant_method.quant_mode == "w4a4"
     ):
         # The fused producer does not apply AWQ's per-input-channel scale.
         if down.quant_method.quant_config.is_awq:
@@ -59,6 +62,15 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
         from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize  # noqa: F401
     except ImportError:
         return
+
+    from sglang.srt.layers.quantization.fp4_utils import uses_default_nvfp4_quantization
+
+    mlp._use_dense_silu_nvfp4 = (
+        mlp.down_proj.params_dtype == torch.bfloat16
+        and torch.version.cuda is not None
+        and current_arch().is_sm(12)
+        and uses_default_nvfp4_quantization()
+    )
     mlp._enable_silu_fp4_quant_fusion = True
     mlp.down_proj._accepts_prequantized_fp4 = True
     print_info_once("Enabled fused SiLU+mul+FP4-quant for dense MLP down_proj input.")
@@ -71,6 +83,7 @@ def can_run_silu_fp4_quant_fusion(
         mlp._enable_silu_fp4_quant_fusion
         and not isinstance(gate_up, tuple)
         and gate_up.dim() == 2
+        and gate_up.shape[0] > 0
         and not get_forward().sp_active  # the SP g-bar matmul needs a tensor
         and not hasattr(mlp.down_proj, "base_layer")  # LoRA reads the activation
         # Must follow the LoRA check: the wrapper has no params_dtype.
@@ -80,7 +93,7 @@ def can_run_silu_fp4_quant_fusion(
 
 def silu_and_mul_fp4_quant(
     mlp: torch.nn.Module, gate_up: torch.Tensor
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
 
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
@@ -96,6 +109,17 @@ def silu_and_mul_fp4_quant(
             scale = down.input_scale_inv
         mlp._down_input_scale_inv_1d = scale.reshape(1)
     num_tokens = gate_up.shape[0]
+    if (
+        mlp._use_dense_silu_nvfp4
+        and gate_up.is_cuda
+        and gate_up.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and gate_up.data_ptr() % 32 == 0
+        and num_tokens <= 65535
+        and gate_up.numel() // 2 <= 2**31 - 1
+    ):
+        return silu_and_mul_nvfp4(gate_up, mlp._down_input_scale_inv_1d)
+
     masked_m = mlp._masked_m_cache.get(num_tokens)
     if masked_m is None:
         masked_m = torch.tensor([num_tokens], dtype=torch.int32, device=gate_up.device)

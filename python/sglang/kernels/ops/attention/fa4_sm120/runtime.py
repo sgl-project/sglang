@@ -30,6 +30,8 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_MAX_SPLITS,
     LOW_HD_DECODE_SHAPES,
     is_low_hd_paged_decode_tile,
+    low_hd_verify_target_ctas,
+    use_direct_uniform_batch,
     visible_decode_seqlen_k,
 )
 from sglang.kernels.ops.attention.flash_attn.cute_legacy import fa_logging
@@ -41,6 +43,98 @@ _WORKSPACE_VIEW_CAPACITY = 512
 _EMPTY_AUX_DATA = AuxData(None, None)
 _DECODE_REFERENCE_CORE_GHZ = 2.4
 _DECODE_POWER_OF_TWO_SPLITS = (1, 2, 4, 8, 16, 32, 64, 128)
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+        return False
+
+    def _byte_span(t: torch.Tensor) -> tuple[int, int]:
+        lo = hi = t.data_ptr()
+        elem = t.element_size()
+        for size, stride in zip(t.shape, t.stride()):
+            delta = (size - 1) * stride * elem
+            if delta < 0:
+                lo += delta
+            else:
+                hi += delta
+        return lo, hi + elem
+
+    lo_a, hi_a = _byte_span(a)
+    lo_b, hi_b = _byte_span(b)
+    return lo_a < hi_b and lo_b < hi_a
+
+
+def _output_gate_error(
+    output_gate: torch.Tensor,
+    *,
+    expected_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    out: torch.Tensor | None = None,
+) -> str | None:
+    if output_gate.requires_grad:
+        return "output_gate is only supported for forward-only inference"
+    if dtype not in (torch.float16, torch.bfloat16):
+        return "output_gate requires float16 or bfloat16 output"
+    if output_gate.shape != expected_shape:
+        return f"output_gate must have shape {expected_shape}, got {output_gate.shape}"
+    if output_gate.dtype != dtype:
+        return f"output_gate must have dtype {dtype}, got {output_gate.dtype}"
+    if output_gate.device != device:
+        return f"output_gate must be on device {device}, got {output_gate.device}"
+    if output_gate.stride(-1) != 1:
+        return "output_gate must have stride 1 in the last dimension"
+    if out is not None and _tensors_overlap(out, output_gate):
+        return "output_gate must not overlap out"
+    align_elems = 16 // output_gate.element_size()
+    if output_gate.data_ptr() % 16 != 0 or any(
+        s % align_elems != 0 for s in output_gate.stride()[:-1]
+    ):
+        return "output_gate pointer and non-contiguous strides must be 16-byte aligned"
+    return None
+
+
+def is_valid_output_gate(
+    output_gate: torch.Tensor,
+    *,
+    expected_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    out: torch.Tensor | None = None,
+) -> bool:
+    return (
+        _output_gate_error(
+            output_gate,
+            expected_shape=expected_shape,
+            dtype=dtype,
+            device=device,
+            out=out,
+        )
+        is None
+    )
+
+
+def validate_output_gate(
+    output_gate: torch.Tensor,
+    *,
+    expected_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    out: torch.Tensor | None = None,
+) -> None:
+    err = _output_gate_error(
+        output_gate,
+        expected_shape=expected_shape,
+        dtype=dtype,
+        device=device,
+        out=out,
+    )
+    if err is not None:
+        raise ValueError(err)
+
 
 # Joint fit of interleaved NCU duration curves from the 110-SM/384-bit and
 # 188-SM/512-bit SM120 SKUs. The inputs below are physical quantities rather
@@ -368,6 +462,23 @@ def _select_low_hd_decode_num_splits(
     )
 
 
+def _select_low_hd_verify_num_splits(
+    *,
+    total_mblocks: int,
+    num_n_blocks: int,
+    num_sms: int,
+) -> int:
+    if num_n_blocks <= 4 or total_mblocks <= 0:
+        return 1
+    wave_splits = low_hd_verify_target_ctas(num_sms) // total_mblocks
+    if wave_splits <= 1:
+        return 1
+    return _normalize_num_splits(
+        min(LOW_HD_DECODE_MAX_SPLITS, wave_splits, num_n_blocks // 2),
+        num_n_blocks,
+    )
+
+
 def _tensor_signature(tensor: torch.Tensor) -> tuple:
     return (
         type(tensor),
@@ -507,7 +618,7 @@ class Sm120ForwardPolicy:
             generic_heuristic=generic_heuristic,
         )
         is_split_kv = num_splits > 1
-        direct_uniform_batch = cls.use_direct_uniform_batch(
+        direct_uniform_batch = use_direct_uniform_batch(
             batch_size=batch_size,
             paged_kv=paged_kv,
             has_cu_seqlens_q=has_cu_seqlens_q,
@@ -706,13 +817,19 @@ class Sm120ForwardPolicy:
                 tile_m=tile_m,
                 tile_n=tile_n,
             )
-            if is_low_hd_paged_decode and tile_m == 16:
+            if is_low_hd_paged_decode and tile_m == 16 and max_seqlen_q == 1:
                 num_splits = _select_low_hd_decode_num_splits(
                     max_head_dim=max(head_dim, head_dim_v),
                     packed_q_rows=packed_q_rows,
                     total_mblocks=total_mblocks,
                     num_n_blocks=num_n_blocks,
                     hardware=_get_decode_hardware(device),
+                )
+            elif is_low_hd_paged_decode and max_seqlen_q > 1:
+                num_splits = _select_low_hd_verify_num_splits(
+                    total_mblocks=total_mblocks,
+                    num_n_blocks=num_n_blocks,
+                    num_sms=num_sms,
                 )
             elif is_hd256_paged_decode:
                 if fake_mode:
@@ -778,33 +895,6 @@ class Sm120ForwardPolicy:
             window_size_right=window_size_right,
         )
         return max(0, (visible_seqlen_k + tile_n - 1) // tile_n)
-
-    @staticmethod
-    def use_direct_uniform_batch(
-        *,
-        batch_size: int,
-        paged_kv: bool,
-        has_cu_seqlens_q: bool,
-        has_seqused_q: bool,
-        total_q: int,
-        max_seqlen_q: int,
-        num_m_blocks: int,
-    ) -> bool:
-        """Use arithmetic scheduling for one uniform query row per request.
-
-        This invariant is independent of whether GQA heads are folded into the
-        query-row mode.  In particular, unpacked MHA should not pay the generic
-        varlen scheduler's prefix-sum walk merely to preserve its ordinary Q
-        loader.
-        """
-        return (
-            paged_kv
-            and has_cu_seqlens_q
-            and not has_seqused_q
-            and max_seqlen_q == 1
-            and total_q == batch_size * max_seqlen_q
-            and num_m_blocks == 1
-        )
 
     @staticmethod
     def use_paged_decode_split_qk_n(
@@ -1076,6 +1166,38 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             fa_logging.get_fa_log_level(),
         )
 
+    validate_output_gate = staticmethod(validate_output_gate)
+
+    @staticmethod
+    def apply_output_gate_inplace(
+        out: torch.Tensor,
+        output_gate: torch.Tensor,
+    ) -> None:
+        if out.numel() == 0:
+            return
+        if out.is_cuda and out.is_contiguous() and output_gate.stride(-1) == 1:
+            from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+            if out.ndim == 3 and output_gate.ndim == 3:
+                fused_sigmoid_mul(out.view(out.shape[0], -1), output_gate, inplace=True)
+                return
+            if (
+                out.ndim == 4
+                and output_gate.ndim == 4
+                and output_gate.stride(0)
+                == output_gate.shape[1] * output_gate.stride(1)
+            ):
+                num_tokens = out.shape[0] * out.shape[1]
+                fused_sigmoid_mul(
+                    out.view(num_tokens, -1),
+                    output_gate.view(
+                        num_tokens, output_gate.shape[2], output_gate.shape[3]
+                    ),
+                    inplace=True,
+                )
+                return
+        out.copy_((out.float() * torch.sigmoid(output_gate.float())).to(out.dtype))
+
     def try_varlen(
         self,
         *,
@@ -1093,6 +1215,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         learnable_sink: Optional[torch.Tensor],
         pack_gqa: Optional[bool],
         out: Optional[torch.Tensor],
+        output_gate: torch.Tensor | None = None,
     ) -> Optional[tuple[torch.Tensor, None]]:
         if (
             not self.supports_arch(arch)
@@ -1107,6 +1230,14 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             or out.dtype != q.dtype
             or out.device != q.device
             or not out.is_contiguous()
+        ):
+            return None
+        if output_gate is not None and not is_valid_output_gate(
+            output_gate,
+            expected_shape=expected_out_shape,
+            dtype=q.dtype,
+            device=q.device,
+            out=out,
         ):
             return None
         actual_pack_gqa = q.shape[1] // k.shape[1] > 1 if pack_gqa is None else pack_gqa
@@ -1163,6 +1294,8 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             None,
             0,
         )
+        if output_gate is not None:
+            self.apply_output_gate_inplace(out, output_gate)
         return out, None
 
     def register_varlen(
@@ -1221,10 +1354,12 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         learnable_sink: Optional[torch.Tensor],
         pack_gqa: bool,
         requested_num_splits: int,
+        output_gate: torch.Tensor | None = None,
     ) -> tuple:
         sink_signature = (
             None if learnable_sink is None else _tensor_signature(learnable_sink)
         )
+        gate_signature = None if output_gate is None else _tensor_signature(output_gate)
         return (
             "paged-forward",
             arch,
@@ -1233,6 +1368,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
                 for t in (q, k, v, cu_seqlens_q, seqused_k, page_table)
             ),
             sink_signature,
+            gate_signature,
             max_seqlen_q,
             causal,
             window_size_left,
@@ -1393,6 +1529,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         requested_num_splits: int,
         pack_gqa: Optional[bool],
         out: Optional[torch.Tensor],
+        output_gate: torch.Tensor | None = None,
     ) -> Optional[tuple[torch.Tensor, None]]:
         if (
             not self.supports_arch(arch)
@@ -1416,6 +1553,14 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             or out.dtype != q.dtype
             or out.device != q.device
             or not out.is_contiguous()
+        ):
+            return None
+        if output_gate is not None and not is_valid_output_gate(
+            output_gate,
+            expected_shape=expected_out_shape,
+            dtype=q.dtype,
+            device=q.device,
+            out=out,
         ):
             return None
         actual_pack_gqa = (
@@ -1454,6 +1599,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             learnable_sink=learnable_sink,
             pack_gqa=actual_pack_gqa,
             requested_num_splits=requested_num_splits,
+            output_gate=output_gate,
         )
         if keys_on_kv_blocks:
             plan = self._paged_block_plan(
@@ -1514,7 +1660,11 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
                 None,
                 None,
                 Int32(min(actual_max_seqlen_q or q.shape[0], q.shape[0])),
+                # Only the gated kernel takes an argument after the query bound.
+                *(() if output_gate is None else (output_gate,)),
             )
+        elif output_gate is not None:
+            self.apply_output_gate_inplace(out, output_gate)
         return out, None
 
     def register_paged(
@@ -1543,6 +1693,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         requested_num_splits: int,
         out_partial: Optional[torch.Tensor],
         lse_partial: Optional[torch.Tensor],
+        output_gate: torch.Tensor | None = None,
     ) -> None:
         qhead_per_kvhead = q.shape[1] // k.shape[-2]
         effective_q_rows = max_seqlen_q * (qhead_per_kvhead if pack_gqa else 1)
@@ -1569,6 +1720,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             learnable_sink=learnable_sink,
             pack_gqa=pack_gqa,
             requested_num_splits=requested_num_splits,
+            output_gate=output_gate,
         )
         if not keys_on_kv_blocks:
             self._register_paged_exact_plan(

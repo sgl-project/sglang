@@ -268,8 +268,25 @@ def _init_cuda_graph_replay_metadata(backend, capture_batch_size: int, batch):
     """Metadata-only setup; real decode capture is in `_run_cuda_graph_decode_case`."""
     from types import SimpleNamespace
 
+    from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+
+    spec_info = batch.spec_info
+    seq_lens_cpu = batch.seq_lens_cpu
+    seq_lens_sum = batch.seq_lens_sum
+    if (
+        isinstance(spec_info, DFlashVerifyInput)
+        and spec_info.custom_mask is None
+        and seq_lens_cpu is not None
+    ):
+        # As in DFlashWorkerV2: device lengths are committed prefixes, host
+        # planning lengths include the in-flight block.
+        seq_lens_cpu = seq_lens_cpu + spec_info.num_tokens_per_req
+        seq_lens_sum = int(seq_lens_cpu.sum())
+
     fb_view = SimpleNamespace(
         batch_size=capture_batch_size,
+        # The replay case already holds its filler rows as real requests.
+        num_padding=capture_batch_size - batch.batch_size,
         forward_mode=batch.forward_mode,
         ragged_verify_layout=None,
         actual_forward_mode=batch.forward_mode,
@@ -277,8 +294,8 @@ def _init_cuda_graph_replay_metadata(backend, capture_batch_size: int, batch):
         positions=getattr(batch, "positions", None),
         req_pool_indices=batch.req_pool_indices,
         seq_lens=batch.seq_lens,
-        seq_lens_sum=batch.seq_lens_sum,
-        seq_lens_cpu=batch.seq_lens_cpu,
+        seq_lens_sum=seq_lens_sum,
+        seq_lens_cpu=seq_lens_cpu,
         encoder_lens=batch.encoder_lens,
         extend_seq_lens=getattr(batch, "extend_seq_lens", None),
         out_cache_loc=getattr(batch, "out_cache_loc", None),

@@ -92,6 +92,71 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
             (1, 1024),
         )
 
+    def test_short_verify_preserves_the_replay_bound(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            _set_capture_attention_variant,
+            get_capture_attention_variant,
+        )
+        from sglang.srt.runtime_context import override_platform
+
+        backend = _backend()
+        backend.fa_impl_ver = 4
+        backend.is_draft_runner = backend.use_mla = backend.is_encoder_decoder = False
+        backend._decode_uses_static_max_seqlen_k = True
+        backend.decode_num_splits = backend.topk = 0
+        backend.attn_cp_size = 1
+        backend.kv_cache_dtype = torch.bfloat16
+        backend.head_dim = 128
+        backend.num_attention_heads = 32
+        backend.num_kv_heads = 2
+        backend.max_kv_len = 32768
+        mode = ForwardMode.TARGET_VERIFY
+        with (
+            override_platform(device_sm=120),
+            patch(
+                "sglang.kernels.arch.current_arch",
+                return_value=SimpleNamespace(num_sms=170),
+            ),
+        ):
+            variants = backend.get_decode_graph_variants(mode, 16)
+            self.assertEqual(variants.capture_sizes, frozenset(range(1, 8)))
+            with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
+                self.assertIsNone(backend.get_decode_graph_variants(mode, 16))
+            with override_platform(device_sm=121):
+                self.assertIsNone(backend.get_decode_graph_variants(mode, 16))
+
+        batch = SimpleNamespace(
+            seq_lens=torch.empty(2, device="meta"), seq_lens_cpu=None
+        )
+        previous = get_capture_attention_variant()
+        try:
+            for length, expected in (
+                (8192, 0),
+                (128, 1),
+                (129, 0),
+                (64, 1),
+                (None, 0),
+                (0, 0),
+            ):
+                batch.max_seq_len_host = length
+                label = variants.select(batch)
+                self.assertIn(label, variants.capture_labels)
+                _set_capture_attention_variant(label)
+                for requested in (0, 1, 4):
+                    self.assertEqual(
+                        _forward_splitkv_policy(
+                            forward_mode=ForwardMode.TARGET_VERIFY,
+                            prefill_num_splits=1,
+                            decode_num_splits=requested,
+                            target_verify_uses_decode_policy=True,
+                            max_seqlen_k=32768,
+                        ),
+                        (requested or expected, 32768),
+                    )
+        finally:
+            _set_capture_attention_variant(previous)
+
     def test_get_paged_mha_kv_cache_refuses_head_groups_on_a_strided_pool(self):
         # A unified pool's slots are a whole ENTRY apart, and no view of the
         # head dim can regroup pages over that stride: refuse it loudly.

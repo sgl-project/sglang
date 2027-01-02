@@ -88,8 +88,9 @@ wrapper. Both are unchanged except for the import paths (`flash_attn.cute_legacy
 is shared. The copy is never synced with upstream and keeps main's kernels: the MXFP8
 block-scaled forward and the sheared relative-bias path (`shearing_bias.py`,
 `cu_blocks_kernels.py`, the bias stage in `flash_fwd_sm100.py` / `flash_fwd_sm90.py`). The only
-edits allowed in it are those a new CuTe DSL version needs to import and compile it, and fixes
-main makes to the same pre-sync code after the freeze. Those so far:
+edits allowed in it are those a new CuTe DSL version needs to import and compile it, fixes main
+makes to the same pre-sync code after the freeze, and features that only its SM12x route serves.
+Those so far:
 
 - SGLang PR 55118 (SM120 relative-bias tile of `tile_m` rows for ldmatrix), which main made in
   both copies.
@@ -98,6 +99,11 @@ main makes to the same pre-sync code after the freeze. Those so far:
   `fa4_sm120/runtime.py` passes the bound to its combine. This directory's synced combine does
   not need it: its varlen tile scheduler sizes the grid from total_q, not batch * total_q, so it
   takes no `max_seqlen_q`, and `test_split_kv_combine_query_bound` calls it without one.
+- `output_gate`, a sigmoid gate on the attention output (`flash_fwd_combine.py`, `interface.py`,
+  `utils.py` and the legacy wrapper): fused into the split-KV combine, or applied in place after
+  an unsplit forward. It goes into the copy because only the `fa4_sm120` kernels serve it and
+  SM12x runs the copy; on other architectures `flash_attention_v4.py` raises
+  `NotImplementedError`.
 
 Routing rule, in `flash_attn_varlen_func` of `flash_attention_v4.py`, before any beta43 handling.
 "Rows" is `max_seqlen_q` when given (the copy uses it, dense q too), else `q.shape[1]` for dense

@@ -351,7 +351,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         updater.data_type = updater.q_data_type = torch.bfloat16
         updater.sliding_window_size = window
         updater.attn_backend = SimpleNamespace(
-            runner_ids=reader, dq_paged_kernel_lens=None
+            runner_ids=reader,
+            dq_paged_kernel_lens=None,
+            prefill_uses_native_fp4=False,
         )
         updater.kv_indptr = [
             torch.zeros(2, dtype=torch.int32, device="cuda") for _ in range(2)

@@ -59,6 +59,9 @@ class KVLayer(msgspec.Struct, frozen=True, kw_only=True):
     def kv(self):
         return self.view.get_kv_buffer(self.view_layer_id)
 
+    def raw_kv(self):
+        return self.view.get_raw_kv_buffer(self.view_layer_id)
+
     def kv_scales(self):
         return self.view.get_kv_scale_buffer(self.view_layer_id)
 

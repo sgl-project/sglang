@@ -1806,8 +1806,13 @@ class TestKV4Compatibility(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_unrouted_nvfp4_args(**overrides):
-        return ServerArgs(model_path="dummy", kv_cache_dtype="nvfp4", **overrides)
+    def _make_unrouted_nvfp4_args(*, global_only=False, **overrides):
+        args = ServerArgs(model_path="dummy", kv_cache_dtype="nvfp4", **overrides)
+        args._model_config = SimpleNamespace(
+            is_hybrid_swa=True,
+            hf_config=SimpleNamespace(nvfp4_kv_global_only=global_only),
+        )
+        return args
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_selects_native_backends_on_sm100(self):
@@ -1833,7 +1838,7 @@ class TestKV4Compatibility(unittest.TestCase):
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_auto_defaults_to_native_on_sm100(self):
-        args = self._make_unrouted_nvfp4_args()
+        args = self._make_unrouted_nvfp4_args(global_only=True)
         handle_nvfp4_prefill_kv_dequant_dtype(args)
         self.assertEqual(
             resolution_result(args, "prefill_kv_cache_dequant_dtype"), "nvfp4"
@@ -1863,6 +1868,44 @@ class TestKV4Compatibility(unittest.TestCase):
         self.assertEqual(
             resolution_result(args, "prefill_attention_backend"), "flashinfer"
         )
+
+    @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
+    def test_sm120_global_only_nvfp4_uses_packed_flashinfer_prefill(self):
+        args = self._make_unrouted_nvfp4_args(
+            global_only=True, speculative_algorithm="dflash"
+        )
+        handle_nvfp4_prefill_kv_dequant_dtype(args)
+        self.assertEqual(
+            resolution_result(args, "prefill_kv_cache_dequant_dtype"), "nvfp4"
+        )
+        self.assertEqual(
+            resolution_result(args, "prefill_attention_backend"), "flashinfer"
+        )
+        self.assertEqual(
+            resolution_result(args, "decode_attention_backend"), "trtllm_mha"
+        )
+        self.assertEqual(
+            resolution_result(args, "speculative_draft_kv_cache_dtype"), "bf16"
+        )
+        self.assertEqual(
+            resolution_result(args, "speculative_attention_mode"), "decode"
+        )
+
+    @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
+    def test_sm120_global_only_nvfp4_rejects_incompatible_prefill(self):
+        for option in (
+            {"prefill_kv_cache_dequant_dtype": "fp8_e4m3"},
+            {"prefill_attention_backend": "trtllm_mha"},
+            {"attention_backend": "triton"},
+            {
+                "speculative_algorithm": "DFLASH",
+                "speculative_draft_kv_cache_dtype": "fp8_e4m3",
+            },
+        ):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                handle_nvfp4_prefill_kv_dequant_dtype(
+                    self._make_unrouted_nvfp4_args(global_only=True, **option)
+                )
 
     @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
     def test_prefill_kv_dequant_dtype_rejects_native_prefill_off_sm100(self):
@@ -1910,7 +1953,7 @@ class TestKV4Compatibility(unittest.TestCase):
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_sm100_native_nvfp4_allows_topk_one_speculative_decoding(self):
-        for algorithm in ("EAGLE", "EAGLE3", "NEXTN"):
+        for algorithm in ("DFLASH", "EAGLE", "EAGLE3", "NEXTN"):
             for prefill_backend, decode_backend in (
                 (None, None),
                 ("flashinfer", "trtllm_mha"),
@@ -1986,12 +2029,10 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
-    def test_sm100_native_nvfp4_rejects_prefix_commit_spec_algorithms(self):
-        for algorithm in ("DFLASH", "DSPARK"):
-            with self.subTest(algorithm=algorithm):
-                args = self._make_nvfp4_args(speculative_algorithm=algorithm)
-                with self.assertRaisesRegex(ValueError, algorithm):
-                    handle_kv4_compatibility(args)
+    def test_sm100_native_nvfp4_rejects_dspark(self):
+        args = self._make_nvfp4_args(speculative_algorithm="DSPARK")
+        with self.assertRaisesRegex(ValueError, "DSPARK"):
+            handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
     def test_sm120_xqa_keeps_existing_speculative_support(self):

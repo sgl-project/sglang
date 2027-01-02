@@ -52,6 +52,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.graph_variants import (
     AttentionGraphVariants,
+    VerifyKVGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
@@ -493,6 +494,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     tokens_per_request=self.captured_req_width,
                 )
             )
+        if isinstance(self.attention_graph_variants, VerifyKVGraphVariants):
+            self.attention_variant_sizes = self.attention_graph_variants.capture_sizes
         # A sharded-verify target captures both logits formats; each batch picks one.
         self._verify_logits_processor = (
             _sharded_verify_logits_processor(model_runner.model)

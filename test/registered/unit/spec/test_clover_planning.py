@@ -11,12 +11,12 @@ from sglang.srt.layers.attention.flashinfer_backend import (
     fast_prefill_plan,
 )
 from sglang.srt.layers.attention.linear.clover_backend import CloverGDNAttnBackend
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.speculative.clover_draft import CloverPreviewFlashInferBackend
 from sglang.srt.speculative.clover_info import CloverPreviewInput
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -169,6 +169,12 @@ class TestCloverPlanning(CustomTestCase):
                     if kind is None
                     else SimpleNamespace(
                         spec_input_type=kind,
+                        num_tokens_per_req=16,
+                        capture_hidden_mode=(
+                            CaptureHiddenMode.NULL
+                            if kind == SpecInputType.CLOVER_VERIFY
+                            else CaptureHiddenMode.FULL
+                        ),
                         custom_mask=None,
                         ragged_verify_layout=None,
                     )
@@ -197,7 +203,8 @@ class TestCloverPlanning(CustomTestCase):
                     with self.assertRaisesRegex(TypeError, "CloverPreviewInput"):
                         backend.init_forward_metadata_out_graph(batch, in_capture=True)
                     continue
-                backend.init_forward_metadata_out_graph(batch, in_capture=True)
+                with published_topology(speculative_draft_window_size=None):
+                    backend.init_forward_metadata_out_graph(batch, in_capture=True)
                 self.assertEqual(regular.call_count, 1)
                 if fast and (
                     not mode.is_dllm_extend()

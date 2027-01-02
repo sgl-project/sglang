@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.fa4_sm120.paged_kv import Sm120PagedKVManager
 from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_SHAPES,
     LOW_HD_DECODE_TILE_N,
+    is_low_hd_small_paged_query,
     low_hd_paged_decode_tile_m,
     visible_decode_seqlen_k,
 )
@@ -545,6 +546,12 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             and total_q_rows == seqlen_q * num_head_kv * qhead_per_kvhead
             and (is_causal or is_local)
             and not is_short_compact_q
+            and not is_low_hd_small_paged_query(
+                head_dim=head_dim,
+                head_dim_v=head_dim_v,
+                paged_kv=paged_kv,
+                seqlen_q=seqlen_q,
+            )
         )
         candidates = fallback_candidates
         if can_select_qualified_tile:
@@ -1582,7 +1589,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                 tile_m=self.tile_m,
                 tile_n=self.tile_n,
             )
-            run_mainloop = True
+            qhead_pack = self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+            # Uniform-batch CUDA graphs can replay with shorter or empty per-request
+            # cu_seqlens_q slots; every warp exits before pipeline init on excess M tiles.
+            has_valid_q_rows = m_block * self.tile_m < seqlen.seqlen_q * qhead_pack
+            run_mainloop = has_valid_q_rows
             if const_expr(self.is_split_kv):
                 block_info = BlockInfo(
                     self.tile_m,
@@ -1592,9 +1603,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                     self.is_split_kv,
                     window_size_left,
                     window_size_right,
-                    qhead_per_kvhead_packgqa=(
-                        self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
-                    ),
+                    qhead_per_kvhead_packgqa=qhead_pack,
                 )
                 n_block_min, n_block_max = self._get_n_block_min_max(
                     block_info,
@@ -1604,7 +1613,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                     tile_scheduler.params.num_splits,
                 )
                 is_empty_split = n_block_min >= n_block_max
-                if is_empty_split:
+                if has_valid_q_rows and is_empty_split:
                     if const_expr(self._uses_split_pv_warps()):
                         if warp_idx >= self.num_qk_threads // cute.arch.WARP_SIZE:
                             self.epilogue_empty_split(
@@ -1633,7 +1642,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                                 batch_idx,
                                 split_idx,
                             )
-                run_mainloop = not is_empty_split
+                run_mainloop = has_valid_q_rows and not is_empty_split
 
             if run_mainloop:
                 pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)

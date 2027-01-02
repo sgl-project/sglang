@@ -23,6 +23,7 @@ GPU execution.  The lazy API is a thin split of the synchronous API:
 state.
 """
 
+import inspect
 import logging
 import time
 from dataclasses import dataclass
@@ -81,6 +82,13 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+# mlx-lm >= 0.32.0 refuses config.json's model_file unless load() receives
+# trust_remote_code=True; older releases lack the kwarg. Drop once
+# mlx-lm >= 0.32.0 is required.
+_MLX_LM_LOAD_SUPPORTS_TRUST_REMOTE_CODE = (
+    "trust_remote_code" in inspect.signature(mlx_lm_load).parameters
+)
 
 
 @dataclass
@@ -511,11 +519,13 @@ class MlxModelRunner:
 
         # We need the config dict to pass into quantize_model so it knows tied/embedding
         # layout. return_config=True is cheap and ignored when no quantization is requested.
-        loaded = mlx_lm_load(
-            str(model_dir),
-            tokenizer_config={"trust_remote_code": self.trust_remote_code},
-            return_config=True,
-        )
+        load_kwargs: dict[str, Any] = {
+            "tokenizer_config": {"trust_remote_code": self.trust_remote_code},
+            "return_config": True,
+        }
+        if _MLX_LM_LOAD_SUPPORTS_TRUST_REMOTE_CODE:
+            load_kwargs["trust_remote_code"] = self.trust_remote_code
+        loaded = mlx_lm_load(str(model_dir), **load_kwargs)
         self.model, _tokenizer, config = loaded
 
         if self._quantization in _MLX_QUANTIZATION_PRESETS:

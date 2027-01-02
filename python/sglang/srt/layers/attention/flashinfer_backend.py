@@ -6,6 +6,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 
 """
@@ -61,7 +62,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -289,10 +290,11 @@ def fast_prefill_plan(
     self._paged_kv_last_page_len_buf.copy_(
         paged_kv_last_page_len, non_blocking=non_blocking
     )
-    self._paged_kv_indices_buf[: len(paged_kv_indices)].copy_(
-        paged_kv_indices,
-        non_blocking=(paged_kv_indices.device == self.device) and non_blocking,
-    )
+    if paged_kv_indices is not self._paged_kv_indices_buf:
+        self._paged_kv_indices_buf[: len(paged_kv_indices)].copy_(
+            paged_kv_indices,
+            non_blocking=(paged_kv_indices.device == self.device) and non_blocking,
+        )
 
     if custom_mask is not None:
         # EAGLE's mask remains data-dependent: pack every actual tree-mask
@@ -353,6 +355,31 @@ def fast_prefill_plan(
         False,  # fixed_uniform_q_len
     ]
     self._plan_info = self._cached_module.plan(*args)
+
+
+def _dflash_verify_host_seq_lens(
+    seq_lens_cpu: torch.Tensor | None,
+    bs: int,
+    spec_info: SpecInput | None,
+    forward_batch: ForwardBatch,
+    in_capture: bool,
+) -> torch.Tensor | None:
+    if seq_lens_cpu is None:
+        return None
+    host_seq_lens = seq_lens_cpu[:bs]
+    if (
+        spec_info is None
+        or spec_info.spec_input_type
+        not in (SpecInputType.DFLASH_VERIFY, SpecInputType.CLOVER_VERIFY)
+        or spec_info.custom_mask is not None
+    ):
+        return host_seq_lens
+    if in_capture:
+        return host_seq_lens + spec_info.num_tokens_per_req
+    if not isinstance(forward_batch, ForwardBatch) and forward_batch.num_padding > 0:
+        host_seq_lens = host_seq_lens.clone()
+        host_seq_lens[-forward_batch.num_padding :] += spec_info.num_tokens_per_req
+    return host_seq_lens
 
 
 class FlashInferAttnBackend(AttentionBackend):
@@ -457,6 +484,10 @@ class FlashInferAttnBackend(AttentionBackend):
             and self.prefill_kv_access.kind
             == KVCacheAttentionAccessKind.DEQUANT_WORKSPACE
         )
+        self.prefill_uses_native_fp4 = (
+            self.prefill_kv_access is not None
+            and self.prefill_kv_access.kind == KVCacheAttentionAccessKind.NATIVE_FP4
+        )
         self.decode_uses_dequant_workspace = (
             self.decode_kv_access is not None
             and self.decode_kv_access.kind
@@ -469,15 +500,12 @@ class FlashInferAttnBackend(AttentionBackend):
         self.dq_page_table = None
         self.dq_paged_kernel_lens = None
         self.cpu_req_pool_indices = None
-        # FP4 fake-quant prefill/decode exposes an FP8 workspace to FlashInfer.
-        self.flashinfer_kv_cache_dtype = (
-            torch.float8_e4m3fn
-            if (
-                self.prefill_uses_dequant_workspace
-                or self.decode_uses_dequant_workspace
-            )
-            else model_runner.kv_cache_dtype
-        )
+        if self.prefill_uses_native_fp4:
+            self.flashinfer_kv_cache_dtype = self.prefill_kv_access.attention_kv_dtype
+        elif self.prefill_uses_dequant_workspace or self.decode_uses_dequant_workspace:
+            self.flashinfer_kv_cache_dtype = torch.float8_e4m3fn
+        else:
+            self.flashinfer_kv_cache_dtype = model_runner.kv_cache_dtype
 
         # Parse constants
         self.decode_use_tensor_cores = should_use_tensor_core(
@@ -1007,10 +1035,13 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_target_verify():
+            target_seq_lens_cpu = _dflash_verify_host_seq_lens(
+                seq_lens_cpu, bs, spec_info, forward_batch, in_capture
+            )
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
-                seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
+                target_seq_lens_cpu,
                 seq_lens_sum,
                 prefix_lens=None,
                 prefill_wrappers=self.prefill_cuda_graph_metadata[bs],
@@ -1096,24 +1127,14 @@ class FlashInferAttnBackend(AttentionBackend):
             and spec_info is not None
             and spec_info.spec_input_type
             in (SpecInputType.DFLASH_VERIFY, SpecInputType.CLOVER_VERIFY)
-            and getattr(spec_info, "custom_mask", None) is None
+            and spec_info.custom_mask is None
+            and not (
+                spec_info.capture_hidden_mode == CaptureHiddenMode.NULL
+                and get_spec().speculative_draft_window_size is not None
+            )
             and self.prefill_backend == "fa2"
-            # Host-rebuilt layout only matches full attention (single wrapper);
-            # SWA/cross-attn keep the plain plan().
-            and self.dispatch_reason is None
+            and self.dispatch_reason in (None, WrapperDispatch.SLIDING_WINDOW)
         ):
-            # DFLASH target-verify replays are shape-static per
-            # (bs, draft_token_num): qo_indptr is a constant arange stride of
-            # num_tokens_per_req, and the batch carries seq_lens_cpu =
-            # prefix + draft_token_num (dspark_draft._run_forward /
-            # dspark_verify.run_non_compact / dflash_worker_v2 all add the
-            # verify window host-side), which equals the device kv length
-            # generate_attn_arg_prefill produces. The host-kwargs assembly in
-            # call_begin_forward therefore applies verbatim; installing the
-            # sync-free plan removes three blocking .to("cpu") reads per
-            # replay that otherwise stall the CPU behind the in-flight graph.
-            # EAGLE uses the separate opt-in branch below because it must
-            # also pack its actual tree mask on every replay.
             for w in self.prefill_cuda_graph_metadata[bs]:
                 w.begin_forward = partial(fast_prefill_plan, w)
 
@@ -1691,10 +1712,9 @@ class FlashInferAttnBackend(AttentionBackend):
             "FP4 dequant KV cache is not supported for cross-attention"
         )
 
-        # We perform dequant for chunk prefill/cache reuse.
-        pool = self.token_to_kv_pool
+        kv_cache_sf = None
         if self.prefill_uses_dequant_workspace:
-            kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
+            kv_cache = self.token_to_kv_pool.get_flashinfer_dequant_workspace_kv_buffer(
                 layer,
                 self.req_to_token_pool.req_to_token,
                 self.cpu_req_pool_indices,
@@ -1707,7 +1727,50 @@ class FlashInferAttnBackend(AttentionBackend):
                 v_cur=v,
             )
         else:
-            kv_cache = self.kv_layers.read(layer.layer_id).kv()
+            kv_layer = self.kv_layers.read(layer.layer_id)
+            if self.prefill_uses_native_fp4 and kv_layer.view.is_quantized_kv_cache:
+                k_fp4, v_fp4, k_sf, v_sf = kv_layer.raw_kv()
+                kv_cache = (k_fp4, v_fp4)
+                kv_cache_sf = (k_sf, v_sf)
+            else:
+                kv_cache = kv_layer.kv()
+
+        def run_paged(*, causal: bool, return_lse: bool = False):
+            query = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+            if kv_cache_sf is not None:
+                # Only run() accepts block scales. Set the per-layer parameters
+                # that FlashInfer's forward() normally sets before calling it.
+                prefill_wrapper_paged._causal = causal
+                prefill_wrapper_paged._sm_scale = layer.scaling
+                prefill_wrapper_paged._logits_soft_cap = logits_soft_cap
+                k_scale, v_scale = self.kv_cache_quant_method.get_bmm_scales(
+                    layer.layer_id
+                )
+                return prefill_wrapper_paged.run(
+                    query,
+                    kv_cache,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    window_left=paged_window_left,
+                    kv_cache_sf=kv_cache_sf,
+                    return_lse=return_lse,
+                )
+            forward = (
+                prefill_wrapper_paged.forward_return_lse
+                if return_lse
+                else prefill_wrapper_paged.forward
+            )
+            return forward(
+                query,
+                kv_cache,
+                causal=causal,
+                sm_scale=layer.scaling,
+                window_left=paged_window_left,
+                logits_soft_cap=logits_soft_cap,
+                # Host scales avoid device-to-host copies during CUDA graph capture.
+                k_scale=layer.k_scale_float,
+                v_scale=layer.v_scale_float,
+            )
 
         # use paged attention
         if not self.forward_metadata.use_ragged:
@@ -1731,28 +1794,17 @@ class FlashInferAttnBackend(AttentionBackend):
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
             )
-            o = prefill_wrapper_paged.forward(
-                q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                kv_cache,
-                causal=causal,
-                sm_scale=layer.scaling,
-                window_left=paged_window_left,
-                logits_soft_cap=logits_soft_cap,
-                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                k_scale=layer.k_scale_float,
-                v_scale=layer.v_scale_float,
-            )
+            o = run_paged(causal=causal)
         else:
             # If `k`/`v` are not explicitly provided, fall back to the KV cache stored in
             # `self.token_to_kv_pool` for this layer. This enables attention over
             # previously cached context without re-materializing KV tensors (e.g., the
             # IQuestLoopCoder path uses token_to_kv_pool as the KV source).
             if k is None and v is None:
-                assert not self.prefill_uses_dequant_workspace, (
-                    "KV cache must be provided for ragged attention when using FP4 dequant KV cache"
-                )
-                k = self.kv_layers.read(layer.layer_id).kv()[0]
-                v = self.kv_layers.read(layer.layer_id).kv()[1]
+                assert (
+                    not self.prefill_uses_dequant_workspace and kv_cache_sf is None
+                ), "Ragged attention requires current K/V tensors with FP4 KV cache"
+                k, v = kv_cache
             causal = True
             if (
                 layer.is_cross_attention
@@ -1798,17 +1850,7 @@ class FlashInferAttnBackend(AttentionBackend):
                     window_left=swa_window_left,
                     logits_soft_cap=logits_soft_cap,
                 )
-                o2, s2 = prefill_wrapper_paged.forward_return_lse(
-                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                    kv_cache,
-                    causal=False,
-                    sm_scale=layer.scaling,
-                    window_left=paged_window_left,
-                    logits_soft_cap=logits_soft_cap,
-                    # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                    k_scale=layer.k_scale_float,
-                    v_scale=layer.v_scale_float,
-                )
+                o2, s2 = run_paged(causal=False, return_lse=True)
 
                 o, _ = _safe_merge_state(o1, s1, o2, s2)
 
@@ -2425,6 +2467,7 @@ class FlashInferIndicesUpdaterPrefill:
                 fixed_split_size=fixed_split_size,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
+                seq_lens_cpu=seq_lens_cpu,
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
             )
@@ -2557,6 +2600,49 @@ class FlashInferIndicesUpdaterPrefill:
         runner_ids = self.attn_backend.runner_ids
         use_swa_source = use_sliding_window_kv_pool and runner_ids.reads_are_translated
         read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_source else IdSpaceKind.FULL
+        uses_fast_prefill = (
+            isinstance(wrapper_paged.begin_forward, partial)
+            and wrapper_paged.begin_forward.func is fast_prefill_plan
+        )
+        paged_plan_kwargs = {}
+        kv_indptr_host = None
+        if uses_fast_prefill:
+            num_tokens_per_req = (
+                spec_info.num_tokens_per_req if spec_info is not None else None
+            )
+            assert seq_lens_cpu is not None, (
+                "fast_prefill_plan replay requires host-known seq_lens_cpu (got None)"
+            )
+            assert num_tokens_per_req is not None and num_tokens_per_req > 0, (
+                f"fast_prefill_plan replay requires num_tokens_per_req > 0 (got {num_tokens_per_req})"
+            )
+            kv_lens_host = seq_lens_cpu.to(torch.int32)
+            eagle_verify = spec_info.spec_input_type == SpecInputType.EAGLE_VERIFY
+            if eagle_verify:
+                kv_lens_host = kv_lens_host + num_tokens_per_req
+            if window is not None:
+                kv_lens_host = torch.clamp(
+                    kv_lens_host, max=window.window + num_tokens_per_req
+                )
+            qo_indptr_host = torch.arange(
+                0,
+                (bs + 1) * num_tokens_per_req,
+                step=num_tokens_per_req,
+                dtype=torch.int32,
+                device="cpu",
+            )
+            kv_indptr_host = torch.zeros(bs + 1, dtype=torch.int32, device="cpu")
+            kv_indptr_host[1:] = torch.cumsum(kv_lens_host, dim=0)
+            paged_plan_kwargs = dict(
+                qo_indptr_host=qo_indptr_host,
+                kv_indptr_host=kv_indptr_host,
+                kv_lens_host=kv_lens_host,
+                max_q_len=num_tokens_per_req,
+                max_kv_len=int(kv_lens_host.max()),
+            )
+            if eagle_verify:
+                paged_plan_kwargs["uniform_verify_width"] = num_tokens_per_req
+
         if spec_info is None:
             assert prefix_lens is not None
             assert len(seq_lens) == len(req_pool_indices)
@@ -2599,6 +2685,12 @@ class FlashInferIndicesUpdaterPrefill:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
             # it returns carries the window.
+            dflash_buf_kwargs = (
+                {"kv_indices_buf": wrapper_paged._paged_kv_indices_buf}
+                if uses_fast_prefill
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                else {}
+            )
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
                     req_pool_indices=req_pool_indices,
@@ -2608,6 +2700,7 @@ class FlashInferIndicesUpdaterPrefill:
                     plan=plan,
                     kind=read_kind,
                     window=window,
+                    **dflash_buf_kwargs,
                 )
             )
 
@@ -2627,7 +2720,9 @@ class FlashInferIndicesUpdaterPrefill:
 
         if use_sliding_window_kv_pool and not use_swa_source:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            kv_last_index = (
+                int(kv_indptr_host[-1]) if kv_indptr_host is not None else kv_indptr[-1]
+            )
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
         # cached part
@@ -2665,49 +2760,11 @@ class FlashInferIndicesUpdaterPrefill:
                 "on custom_mask."
             )
 
-        # fast_prefill_plan (installed at capture) is sync-free: it needs the
-        # host-known qo/kv layout from the caller. Assert rather than silently
-        # fall back to plan()'s blocking D2H on the replay hot-path.
-        paged_plan_kwargs = {}
-        num_tokens_per_req = (
-            spec_info.num_tokens_per_req if spec_info is not None else None
-        )
-        uses_fast_prefill = (
-            hasattr(wrapper_paged.begin_forward, "func")
-            and wrapper_paged.begin_forward.func is fast_prefill_plan
-        )
         if uses_fast_prefill:
-            assert seq_lens_cpu is not None, (
-                "fast_prefill_plan replay requires host-known seq_lens_cpu (got None)"
+            assert (
+                use_custom_mask is None
+                or spec_info.spec_input_type == SpecInputType.EAGLE_VERIFY
             )
-            assert num_tokens_per_req is not None and num_tokens_per_req > 0, (
-                f"fast_prefill_plan replay requires num_tokens_per_req > 0 (got {num_tokens_per_req})"
-            )
-            seq_lens_cpu_i32 = seq_lens_cpu.to(torch.int32)
-            eagle_verify = spec_info.spec_input_type == SpecInputType.EAGLE_VERIFY
-            assert use_custom_mask is None or eagle_verify
-            if eagle_verify:
-                # EAGLE carries the committed prefix length; its generated KV
-                # layout includes the complete candidate window after it.
-                seq_lens_cpu_i32 = seq_lens_cpu_i32 + num_tokens_per_req
-            qo_indptr_host = torch.arange(
-                0,
-                (bs + 1) * num_tokens_per_req,
-                step=num_tokens_per_req,
-                dtype=torch.int32,
-                device="cpu",
-            )
-            kv_indptr_host = torch.zeros(bs + 1, dtype=torch.int32, device="cpu")
-            kv_indptr_host[1:] = torch.cumsum(seq_lens_cpu_i32, dim=0)
-            paged_plan_kwargs = dict(
-                qo_indptr_host=qo_indptr_host,
-                kv_indptr_host=kv_indptr_host,
-                kv_lens_host=seq_lens_cpu_i32,
-                max_q_len=num_tokens_per_req,
-                max_kv_len=int(seq_lens_cpu_i32.max()),
-            )
-            if eagle_verify:
-                paged_plan_kwargs["uniform_verify_width"] = num_tokens_per_req
 
         # The kernel masks the window itself unless a mask carries it: the
         # window selects the module with the per-element window mask compiled
@@ -2726,6 +2783,12 @@ class FlashInferIndicesUpdaterPrefill:
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
+        kv_data_type = self.data_type
+        if use_sliding_window_kv_pool and self.attn_backend.prefill_uses_native_fp4:
+            swa = self._swa_kv_pool.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
+            if not swa.is_quantized_kv_cache:
+                kv_data_type = swa.dtype
+
         wrapper_paged.begin_forward(
             qo_indptr,
             kv_indptr,
@@ -2736,7 +2799,7 @@ class FlashInferIndicesUpdaterPrefill:
             self.head_dim,
             1,
             q_data_type=self.q_data_type,
-            kv_data_type=self.data_type,
+            kv_data_type=kv_data_type,
             custom_mask=use_custom_mask,
             non_blocking=True,
             fixed_split_size=fixed_split_size,
