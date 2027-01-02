@@ -364,6 +364,17 @@ def joint_router_pooler_applies(x, packed) -> bool:
     )
 
 
+def _rowmajor_at_24_rows(x, packed) -> bool:
+    """gfx942 runs 24 rows on the row-major launch of 17..32 rows: aiter's Triton GEMM takes 5 times as long there."""
+    hip = current_arch().hip
+    return (
+        hip is not None
+        and hip.gcn_arch == "gfx942"
+        and rowmajor_gemm_applies(x, packed)
+        and rowmajor_gemm_partials_split(24, *packed.shape) > 1
+    )
+
+
 def joint_router_pooler_topk(
     x, packed, bias, norm, multiplier, scale, eps, quant_out=None
 ):
@@ -374,7 +385,7 @@ def joint_router_pooler_topk(
     if flydsl_gemm_applies(x, packed, torch.float32):
         partial = flydsl_gemm(x, packed)[None]
         sk = 1
-    elif m not in (8, 16, 24):
+    elif m not in (8, 16, 24) or (m == 24 and _rowmajor_at_24_rows(x, packed)):
         partial = rowmajor_gemm_partials(x, packed)
         sk = partial.shape[0]
     elif m == 24:
