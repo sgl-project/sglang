@@ -2635,6 +2635,10 @@ class Envs:
     # minimum far-key tiles a program needs to use it.
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES = EnvInt(0)
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN = EnvInt(64)
+    # ROCm: the MTP draft's target-hidden KV inject as 3 launches for all draft
+    # layers instead of 7 per layer (bitwise; checked against the per-layer path
+    # on the first call, any difference keeps the per-layer path).
+    SGLANG_OPT_INKLING2_ROCM_FUSED_DRAFT_KV_INJECT = EnvBool(False)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
