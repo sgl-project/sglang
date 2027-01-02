@@ -20,6 +20,9 @@ import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.attention_unittest.attention_methods import (  # noqa: E402
+    dsv4_attention as da,
+)
 from sglang.test.kits.attention_unittest.attention_methods.dsv4_attention import (  # noqa: E402
     DSV4_PAGE_SIZE,
     DSV4AttentionCase,
@@ -310,6 +313,225 @@ class TestDSV4AttentionBackendCorrectness(CustomTestCase):
                     case,
                     force_gpu_only_seq_lens=True,
                 )
+
+    def _setup_multistep_draft(self, *, compress_ratio: int, ratios: list[int]):
+        from sglang.srt.layers.attention import deepseek_v4_backend as dsv4_be
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang.test.test_utils import server_args_variant
+
+        bs, fm = 4, ForwardMode.DECODE
+        r = compress_ratio
+        case = DSV4AttentionCase(
+            f"ms_c{r}", "dsv4", fm, 64, 256, (0, 64, 127, 255), (), r
+        )
+        fixture = da.build_dsv4_attention_fixture(
+            self,
+            case,
+            swa_size=2560,
+            max_context_len=512,
+            disable_cuda_graph=False,
+            runner_batch_size=5,
+            compression_ratios=ratios,
+        )
+        runner = fixture.runner
+        self.addCleanup(runner._server_args_override.restore)
+        runner.server_args = server_args_variant(
+            runner.server_args,
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+            speculative_num_steps=3,
+        )
+        get_context().set_server_args(runner.server_args)
+        runner.spec_algorithm, runner.is_draft_worker = SpeculativeAlgorithm.EAGLE, True
+        ms = dsv4_be.DeepseekV4MultiStepBackend(runner, topk=1, speculative_num_steps=3)
+        ms.init_cuda_graph_state(max_bs=bs, max_num_tokens=bs)
+
+        def make_fb(req_ids, seq_lens, out_loc, pos):
+            i32 = {"dtype": torch.int32, "device": "cuda"}
+            i64 = {"dtype": torch.int64, "device": "cuda"}
+            sl = torch.as_tensor(seq_lens, **i32)
+            return ForwardBatch(
+                forward_mode=fm,
+                batch_size=len(sl),
+                input_ids=None,
+                req_pool_indices=torch.as_tensor(req_ids, **i32),
+                seq_lens=sl,
+                seq_lens_cpu=None,
+                out_cache_loc=torch.as_tensor(out_loc, **i64),
+                seq_lens_sum=int(sl.sum().item()),
+                positions=torch.as_tensor(pos, **i64),
+            )
+
+        cap_fb = make_fb([0] * 4, [1] * 4, [0] * 12, [0] * 4)
+        return fixture, ms, cap_fb, make_fb
+
+    @torch.no_grad()
+    def test_multistep_draft_steps_attend_own_and_prior_draft_tokens(self):
+        from sglang.srt.layers.attention.deepseek_v4_backend import _GraphBucket
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
+
+        steps, cap_bs, dev, dt = 3, 4, "cuda", torch.bfloat16
+        hdim, swa_w, bkt = (
+            da.DSV4_HEAD_DIM,
+            da.DSV4_SWA_WINDOW,
+            _GraphBucket.DECODE_OR_IDLE,
+        )
+        tol = {"atol": da.DSV4_ATOL, "rtol": da.DSV4_RTOL}
+        runs = (
+            (0, False, (0, 64, 127, 255)),
+            (0, True, (0, 127, 255)),
+            (128, False, (0, 64, 127, 255)),
+            (128, True, (0, 127, 255)),
+        )
+        for ratio, is_cg, prefixes in runs:
+            fixture, ms, cap_fb, make_fb = self._setup_multistep_draft(
+                compress_ratio=ratio, ratios=[ratio]
+            )
+            runner, mod = fixture.runner, fixture.actual_module
+            if ratio == 128:
+                da._populate_extra_kv_cache(fixture, layer_id=0, num_entries=32)
+            ms.init_forward_metadata_out_graph(cap_fb, in_capture=True)
+            ms.init_forward_metadata_in_graph(cap_fb)
+            ms.on_after_cuda_graph_warmup()
+            r2t = runner.req_to_token_pool.req_to_token
+            sink = mod.attn_sink.detach().view(-1, 1)
+            raw_bs = len(prefixes)
+            bs, pad = (cap_bs, cap_bs - raw_bs) if is_cg else (raw_bs, 0)
+            r2t.zero_()
+            k_hist, out_locs = [], []
+            for r, plen in enumerate(prefixes):
+                b = 1 + (r + 1) * 512
+                locs = torch.arange(b, b + plen + steps, dtype=r2t.dtype, device=dev)
+                r2t[r + 1, : plen + steps] = locs
+                if plen:
+                    pk = mod.project(torch.randn(plen, hdim, dtype=dt, device=dev))[1]
+                    pk = pk.view(plen, hdim)
+                    da._write_swa_cache(runner, 0, locs[:plen].long(), pk)
+                    k_hist.append(pk)
+                else:
+                    k_hist.append(torch.empty((0, hdim), dtype=dt, device=dev))
+                out_locs.extend(locs[plen:].tolist())
+            r_ids = [*range(1, raw_bs + 1), *[0] * pad]
+            fb = make_fb(
+                r_ids,
+                [*prefixes, *[1] * pad],
+                out_locs + [0] * pad * 3,
+                [*prefixes, *[0] * pad],
+            )
+            orig_seq = fb.seq_lens.clone()
+            if is_cg:
+                ms.init_forward_metadata_out_graph(fb)
+                ms.init_forward_metadata_in_graph(fb)
+            else:
+                ms.init_forward_metadata(fb)
+            self.assertTrue(torch.equal(fb.seq_lens, orig_seq))
+            slocs = per_step_draft_out_cache_loc(fb.out_cache_loc, bs, 1, steps)
+            fkw = {
+                "compress_ratio": ratio,
+                "save_kv_cache": False,
+                "attn_sink": mod.attn_sink,
+            }
+
+            for step in range(steps - 1):
+                qs, ks = mod.project(torch.randn(bs, hdim, dtype=dt, device=dev))
+                k_s = ks[:raw_bs].reshape(raw_bs, hdim)
+                da._write_swa_cache(runner, 0, slocs[step, :raw_bs], k_s)
+                k_hist = [torch.cat([k_hist[r], ks[r]], 0) for r in range(raw_bs)]
+                sb = ms.attn_backends[step]
+                if is_cg:
+                    raw_m = sb.cuda_graph_metadata_of_bucket_and_bs[bkt][cap_bs]
+                    self.assertTrue(torch.equal(raw_m.seq_lens, orig_seq))
+                if step == 1:
+                    pt = sb.forward_metadata.core_metadata.page_table
+                    self.assertGreaterEqual(int(pt[prefixes.index(255), 1]), 0)
+                with forward_context(ForwardContext(attn_backend=sb)):
+                    actual = sb.forward(qs, ks, ks, mod.attn, fb, **fkw)
+                ref = []
+                for r, plen in enumerate(prefixes):
+                    tlen = plen + step + 1
+                    ks_r = k_hist[r][max(0, tlen - swa_w) : tlen].float()
+                    if ratio == 128 and tlen >= 128:
+                        c128 = [
+                            (int(r2t[r + 1, j // 2 * 256]) // 256) * 2 + j % 2
+                            for j in range(tlen // 128)
+                        ]
+                        ks_r = torch.cat([ks_r, fixture._extra_bf16_k[c128].float()], 0)
+                    sc = qs[r].float() @ ks_r.T * (hdim**-0.5)
+                    p = torch.softmax(torch.cat([sc, sink.to(sc.dtype)], -1), -1)
+                    ref.append(p[:, :-1] @ ks_r)
+                torch.testing.assert_close(
+                    actual[:raw_bs].float(), torch.stack(ref), **tol
+                )
+
+    def test_multistep_out_graph_per_step_cache_loc_slicing(self):
+        from sglang.srt.layers.attention.deepseek_v4_backend import _GraphBucket
+
+        steps, bs, dev, bkt = 3, 4, "cuda", _GraphBucket.DECODE_OR_IDLE
+        fixture, ms, cap_fb, make_fb = self._setup_multistep_draft(
+            compress_ratio=128, ratios=[128, 2]
+        )
+        r2t = fixture.runner.req_to_token_pool.req_to_token
+        for r in range(bs):
+            o = 1 + r * 512
+            r2t[r, :260] = torch.arange(o, o + 260, dtype=r2t.dtype, device=dev)
+        ms.init_forward_metadata_out_graph(cap_fb, in_capture=True)
+
+        def ptrs(m):
+            return (
+                m.req_pool_indices.data_ptr(),
+                m.seq_lens.data_ptr(),
+                m.out_cache_loc.data_ptr(),
+            )
+
+        sbs = ms.attn_backends[: steps - 1]
+        base_ptrs = [ptrs(b.forward_metadata) for b in sbs]
+        raw_locs = [128, 256, 384, 512, 640, 768, 896, 1024, 1152]
+        pos_exp, sl_exp = [127, 255, 126, 0], [127, 255, 126, 1]
+        padded_fb = make_fb([0, 1, 2, 0], sl_exp, raw_locs + [0, 0, 0], pos_exp)
+        exp_raw = ([128, 512, 896, 0], [256, 640, 1024, 0])
+        exp_c128 = ([1, 4, 0, 0], [0, 0, 8, 0])
+
+        for unpadded in (False, True):
+            fb = SimpleNamespace(**vars(padded_fb))
+            if unpadded:
+                fb.out_cache_loc = torch.tensor(raw_locs, dtype=torch.int64, device=dev)
+            ms.init_forward_metadata_out_graph(fb)
+            for s, sb in enumerate(sbs):
+                self.assertEqual(ptrs(sb.forward_metadata), base_ptrs[s])
+                self.assertEqual(sb.forward_metadata.out_cache_loc.tolist(), exp_raw[s])
+            ms.init_forward_metadata_in_graph(padded_fb)
+            self.assertEqual(padded_fb.positions.tolist(), pos_exp)
+            for s, sb in enumerate(sbs):
+                m = sb.forward_metadata
+                c = m.core_metadata
+                self.assertEqual(c.raw_out_loc.tolist(), exp_raw[s])
+                self.assertEqual(c.c128_out_loc.tolist(), exp_c128[s])
+                self.assertEqual(m.low_ratio_pos_i64.tolist(), [p + s for p in pos_exp])
+                raw_buf = sb.cuda_graph_metadata_of_bucket_and_bs[bkt][bs]
+                self.assertEqual(raw_buf.seq_lens.tolist(), sl_exp)
+
+        idle_fb = SimpleNamespace(
+            **vars(padded_fb), actual_forward_mode=ForwardMode.IDLE
+        )
+        idle_fb.out_cache_loc = torch.full((12,), 777, dtype=torch.int64, device=dev)
+        ms.init_forward_metadata_out_graph(idle_fb)
+        for sb in sbs:
+            rm = sb.forward_metadata
+            self.assertEqual(rm.req_pool_indices.tolist(), [0] * 4)
+            self.assertEqual(rm.seq_lens.tolist(), [1] * 4)
+            self.assertEqual(rm.out_cache_loc.tolist(), [0] * 4)
+        ms.init_forward_metadata_in_graph(cap_fb)
+        for s, sb in enumerate(sbs):
+            c = sb.forward_metadata.core_metadata
+            self.assertEqual(c.raw_out_loc.tolist(), [0] * 4)
+            self.assertEqual(c.seq_lens_casual.tolist(), [2 + s] * bs)
 
 
 class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
