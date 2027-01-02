@@ -52,6 +52,9 @@ class ForwardMetadata:
     conv_block_table: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
     mamba_cache_indices_gdn: Optional[torch.Tensor] = None
+    # An eager decode's mamba_cache_indices with the pad slot id in padding rows, for
+    # AITER's fused decode. None in graphs, whose padding rows already hold it.
+    aiter_fused_decode_slots: Optional[torch.Tensor] = None
     # Mamba track DESTINATION slots (PHYSICAL, length == batch). Like
     # mamba_cache_indices: a backend-owned static buffer under cuda-graph (translated
     # in-place each replay), eager sets the translated decode tensor. The decode
