@@ -42,6 +42,7 @@ def _new_runner(*, num_blocks=1, deepstack_indexes=(), deepstack_mergers=None):
     runner.vit = SimpleNamespace(
         blocks=[_ShiftBlock(1.0) for _ in range(num_blocks)],
         merger=lambda y: y * 2.0,
+        deepstack_merger_list=deepstack_mergers,
     )
     runner._attn_backend = "ascend_attn"
     runner.cu_seq_lens = {_KEY: torch.zeros(1, dtype=torch.int32)}
@@ -60,7 +61,6 @@ def _new_runner(*, num_blocks=1, deepstack_indexes=(), deepstack_mergers=None):
     }
     runner.block_graphs = {}
     runner._deepstack_visual_indexes = tuple(deepstack_indexes)
-    runner._deepstack_merger_list = deepstack_mergers
     return runner
 
 
