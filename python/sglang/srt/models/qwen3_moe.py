@@ -55,6 +55,9 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_activation import (
+    resolve_deepgemm_norm_quant_formats,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding, get_rope
 from sglang.srt.layers.utils import get_layer_id
@@ -67,7 +70,12 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen2_moe import Qwen2MoeModel
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_platform,
+    get_stream,
+)
 from sglang.srt.utils import (
     LazyValue,
     is_cpu,
@@ -728,8 +736,11 @@ class Qwen3MoeAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if hidden_states.shape[0] == 0:
-            return hidden_states, forward_batch, None
+        first_tensor = (
+            hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        )
+        if first_tensor.shape[0] == 0:
+            return first_tensor, forward_batch, None
         if not _is_npu:
             return self.forward_prepare_native(
                 positions=positions,
@@ -823,6 +834,11 @@ class Qwen3MoeDecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
+        self._quant_formats_cache = (
+            None
+            if (_is_cuda and (get_platform().is_sm100 or get_platform().is_sm120))
+            else ("", "")
+        )
 
     def _make_attention(
         self, config: Qwen3MoeConfig, layer_id: int, **kwargs
@@ -877,6 +893,11 @@ class Qwen3MoeDecoderLayer(nn.Module):
         capture_output=None,
         **kwargs,
     ) -> torch.Tensor:
+        attn_quant, _ = resolve_deepgemm_norm_quant_formats(
+            self, forward_batch, positions
+        )
+        if attn_quant and "quant_format" not in kwargs:
+            kwargs["quant_format"] = attn_quant
 
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
@@ -886,7 +907,10 @@ class Qwen3MoeDecoderLayer(nn.Module):
             **kwargs,
         )
 
-        if hidden_states.shape[0] != 0:
+        first_tensor = (
+            hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        )
+        if first_tensor.shape[0] != 0:
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,

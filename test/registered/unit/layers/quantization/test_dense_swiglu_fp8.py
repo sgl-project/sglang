@@ -225,9 +225,29 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
         """Other quantization/backends must retain activation tensors for down_proj."""
         from sglang.srt.layers.activation import SiluAndMul
         from sglang.srt.layers.linear import RowParallelLinear
-        from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+        from sglang.srt.layers.quantization.fp8_activation import (
+            DenseSiluAndMulQuant,
+            cuda_block_fp8_norm_quant_format,
+        )
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
         from sglang.srt.runtime_context import override_platform
         from sglang.test.parallel_groups import parallel_scope
+
+        lora_wrapped = BaseLayerWithLoRA(
+            RowParallelLinear(
+                768,
+                512,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    activation_scheme="dynamic",
+                    weight_block_size=[128, 128],
+                ),
+            ).cuda(),
+            lora_backend=None,
+        )
+        self.assertEqual(cuda_block_fp8_norm_quant_format(lora_wrapped), "")
 
         cases = [
             (None, "deep_gemm"),
@@ -954,6 +974,138 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
         _run(det=False)
         for tag in ("qkv", "gate_up", "down"):
             self.assertEqual(seen_types[tag], tuple, tag)
+
+
+@unittest.skipUnless(get_device_sm() in (120, 121), "Dense block-FP8 fusion on SM120")
+@mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", Fp8GemmRunnerBackend.CUTLASS)
+class TestDenseSiluAndMulQuantSm120(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        init_single_process_dist()
+
+    @torch.inference_mode()
+    def test_sm120_tri_fusion_decoder_layer_parity_and_graph(self):
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.layers.layer_boundary import layer_stack
+        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+        from sglang.srt.layers.layernorm import RMSNorm
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.models.llama import LlamaDecoderLayer
+        from sglang.srt.models.qwen2 import Qwen2DecoderLayer
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+        from sglang.srt.runtime_context import get_exec
+
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        model_cfg = NS(
+            hidden_size=512,
+            intermediate_size=768,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            head_dim=64,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+            max_position_embeddings=2048,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+            bias=False,
+            model_type="qwen3",
+        )
+        final_norm = RMSNorm(512, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+
+        def _make_fb(m, mode):
+            ids = torch.zeros(m, device="cuda", dtype=torch.int32)
+            idx = torch.arange(m, device="cuda", dtype=torch.int32)
+            lens = torch.ones(m, device="cuda", dtype=torch.int32)
+            loc = torch.arange(m, device="cuda", dtype=torch.int64)
+            fb = ForwardBatch(
+                forward_mode=mode,
+                batch_size=m,
+                input_ids=ids,
+                req_pool_indices=idx,
+                seq_lens=lens,
+                out_cache_loc=loc,
+                seq_lens_sum=m,
+            )
+            residual_batch.start(fb)
+            return fb
+
+        torch.manual_seed(321)
+        for layer_cls in (Qwen3DecoderLayer, Qwen2DecoderLayer, LlamaDecoderLayer):
+            with set_default_torch_dtype(torch.bfloat16), layer_stack():
+                layer = layer_cls(model_cfg, layer_id=0, quant_config=config).cuda()
+            seen_types = {}
+
+            def _wrap(tag, mod):
+                orig = mod.forward
+
+                def wrapped(inp, *a, **kw):
+                    seen_types[tag] = type(inp)
+                    return orig(inp, *a, **kw)
+
+                mod.forward = wrapped
+
+            with torch.no_grad():
+                for lin in (
+                    layer.self_attn.qkv_proj,
+                    layer.self_attn.o_proj,
+                    layer.mlp.gate_up_proj,
+                    layer.mlp.down_proj,
+                ):
+                    w = (
+                        torch.randn(
+                            lin.weight.shape, device="cuda", dtype=torch.bfloat16
+                        )
+                        * 0.02
+                    )
+                    lin.weight.copy_(w.to(torch.float8_e4m3fn))
+                    lin.weight_scale_inv.fill_(0.01)
+                    lin.quant_method.process_weights_after_loading(lin)
+            _wrap("qkv", layer.self_attn.qkv_proj)
+            _wrap("gate_up", layer.mlp.gate_up_proj)
+            _wrap("down", layer.mlp.down_proj)
+            q_size = layer.self_attn.q_size
+            layer.self_attn.forward = (
+                lambda positions, hidden_states, forward_batch, _sa=layer.self_attn, _qs=q_size: (
+                    _sa.o_proj(_sa.qkv_proj(hidden_states)[0][:, :_qs].contiguous())[0]
+                )
+            )
+
+            for m, mode, expect_type in (
+                (1, ForwardMode.DECODE, tuple),
+                (3, ForwardMode.DECODE, tuple),
+                (64, ForwardMode.EXTEND, tuple),
+                (512, ForwardMode.EXTEND, torch.Tensor),
+            ):
+                x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
+                pos = torch.arange(m, device="cuda", dtype=torch.int64)
+                fb_fused = _make_fb(m, mode)
+                seen_types.clear()
+                out_fused = layer(pos, x.clone(), fb_fused)
+                res_fused = residual_batch.final_norm(
+                    out_fused, fb_fused, final_norm, skip_empty=True
+                )
+                for tag in ("qkv", "gate_up", "down"):
+                    self.assertEqual(seen_types[tag], expect_type, (m, tag))
+
+                with get_exec().deterministic.override(
+                    enable_deterministic_inference=True
+                ):
+                    fb_ref = _make_fb(m, mode)
+                    seen_types.clear()
+                    out_ref = layer(pos, x.clone(), fb_ref)
+                    res_ref = residual_batch.final_norm(
+                        out_ref, fb_ref, final_norm, skip_empty=True
+                    )
+                    for tag in ("qkv", "gate_up", "down"):
+                        self.assertEqual(seen_types[tag], torch.Tensor, tag)
+
+                torch.testing.assert_close(res_fused, res_ref, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Fused (Residual Add +) RMSNorm + 1x128 UE8M0 FP8 group quantization for DeepGEMM."""
+"""Fused (Residual Add +) RMSNorm + 1x128 FP8 group quantization (UE8M0 and FP32 scales)."""
 
 from __future__ import annotations
 
@@ -74,6 +74,7 @@ def _jit_module(
     dim: int,
     fused_add: bool,
     schedule: _NormQuantSchedule,
+    scale_ue8m0: bool = True,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -82,6 +83,7 @@ def _jit_module(
         is_arch_support_pdl(),
         schedule.warps_per_row,
         schedule.rows_per_cta,
+        scale_ue8m0,
     )
     return load_jit(
         "rmsnorm_fp8_group_quant",
@@ -101,6 +103,7 @@ def _dispatch_rmsnorm_fp8_group_quant(
     dtype: torch.dtype,
     dim: int,
     fused_add: bool,
+    scale_ue8m0: bool = True,
 ) -> Tuple[Module, Module, int]:
     """Compile both schedules together so crossing the token threshold inside a
     CUDA graph capture never triggers lazy JIT compilation."""
@@ -109,7 +112,8 @@ def _dispatch_rmsnorm_fp8_group_quant(
     )
     unique = list(dict.fromkeys((decode_sched, prefill_sched)))
     modules = parallel_compile(
-        functools.partial(_jit_module, dtype, dim, fused_add, s) for s in unique
+        functools.partial(_jit_module, dtype, dim, fused_add, s, scale_ue8m0)
+        for s in unique
     )
     return modules[0], modules[-1], threshold
 
@@ -125,11 +129,12 @@ def _rmsnorm_fp8_group_quant_custom_op(
     output_s: torch.Tensor,
     residual: Optional[torch.Tensor],
     eps: float,
+    scale_ue8m0: bool = True,
 ) -> None:
     num_tokens, dim = input.shape
     fused_add = residual is not None
     decode_mod, prefill_mod, threshold = _dispatch_rmsnorm_fp8_group_quant(
-        input.dtype, dim, fused_add
+        input.dtype, dim, fused_add, scale_ue8m0
     )
     module = decode_mod if num_tokens <= threshold else prefill_mod
     module.rmsnorm_fp8_group_quant(
@@ -144,14 +149,7 @@ def fused_rmsnorm_fp8_group_quant_ue8m0(
     eps: float,
     residual: Optional[torch.Tensor] = None,
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Fused (residual-add +) RMSNorm + 1x128 UE8M0 FP8 group quant for DeepGEMM.
-
-    When ``residual`` is provided, ``residual`` is updated in-place to ``input + residual``
-    and returned as the second tuple element; when ``residual`` is ``None``, ``input`` is
-    returned as the residual without modification.
-
-    Returns ``((q_fp8, packed_int32_ue8m0_scales), residual_out)``.
-    """
+    """Fused (residual-add +) RMSNorm + 1x128 UE8M0 FP8 group quant for DeepGEMM."""
     from sglang.kernels.ops.quantization.fp8_kernel import (
         create_per_token_group_quant_fp8_output_scale,
     )
@@ -174,6 +172,37 @@ def fused_rmsnorm_fp8_group_quant_ue8m0(
             output_s=output_s,
             residual=residual,
             eps=eps,
+            scale_ue8m0=True,
+        )
+    residual_out = input if residual is None else residual
+    return (output_q, output_s), residual_out
+
+
+@debug_kernel_api
+def fused_rmsnorm_fp8_group_quant_fp32(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: Optional[torch.Tensor] = None,
+) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Fused (residual-add +) RMSNorm + 1x128 column-major FP32-scale FP8 group quant
+    emitting CUTLASS SM120 ``fp8_blockwise_scaled_mm`` native ``(M, K // 128)``
+    stride-``(1, M)`` float32 scales."""
+    assert input.ndim == 2
+    m, k = input.shape
+    output_q = torch.empty((m, k), device=input.device, dtype=torch.float8_e4m3fn)
+    output_s = torch.empty(
+        (k // 128, m), device=input.device, dtype=torch.float32
+    ).transpose(0, 1)
+    if m > 0:
+        _rmsnorm_fp8_group_quant_custom_op(
+            input=input,
+            weight=weight,
+            output_q=output_q,
+            output_s=output_s,
+            residual=residual,
+            eps=eps,
+            scale_ue8m0=False,
         )
     residual_out = input if residual is None else residual
     return (output_q, output_s), residual_out
