@@ -30,10 +30,16 @@ def can_capture_smla_metadata(
             metadata.actual_seq_lengths_kv, long
         )
         long_schedules = build_schedules(probe)
-        # Keep odd rows long to detect replay broadcasting the first KV length.
         even_rows = probe.actual_seq_lengths_kv[::2]
+        odd_rows = probe.actual_seq_lengths_kv[1::2]
+        replays = [(long, long, long_schedules)]
+        if odd_rows.numel():
+            odd_rows.fill_(short)
+            replays.append((long, short, build_schedules(probe)))
+            odd_rows.fill_(long)
         even_rows.fill_(short)
         mixed_schedules = build_schedules(probe)
+        replays.append((short, long, mixed_schedules))
 
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(
@@ -41,13 +47,13 @@ def can_capture_smla_metadata(
         ):
             captured = build_schedules(probe)
 
-        # A frozen schedule can pass a single replay. Require each table to
-        # match eager at both lengths and to change between them.
+        # A constant table can match eager without responding to KV lengths.
         checks = [
             (long_schedules[key] != mixed_schedules[key]).any() for key in captured
         ]
-        for length, expected in ((long, long_schedules), (short, mixed_schedules)):
-            even_rows.fill_(length)
+        for even, odd, expected in replays:
+            even_rows.fill_(even)
+            odd_rows.fill_(odd)
             graph.replay()
             for key, output in captured.items():
                 checks.append((output == expected[key]).all())

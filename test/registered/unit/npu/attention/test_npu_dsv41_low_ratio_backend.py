@@ -3432,6 +3432,8 @@ class TestVerifyGraphRefresh(CustomTestCase):
     @patch.object(dsv4_backend, "is_npu_arch22", return_value=True)
     @patch.object(dsv4_backend, "is_npu_arch35", return_value=False)
     def test_arch22_static_verify_replay(self, _arch35, _arch22):
+        """A bucket must use eager schedules if replay leaves any row stale."""
+
         def schedule(*args, seqused_ori_kv, seqused_cmp_kv, cmp_residual_kv, **kwargs):
             lengths = (seqused_ori_kv, seqused_cmp_kv, cmp_residual_kv)
             return torch.cat([x for x in lengths if x is not None])
@@ -3441,7 +3443,14 @@ class TestVerifyGraphRefresh(CustomTestCase):
             "_dsv41_a3_ops",
             return_value=SimpleNamespace(metadata=schedule),
         ):
-            for probe in ("supported", "unsupported", "stale", "constant", "broadcast"):
+            for probe in (
+                "supported",
+                "unsupported",
+                "stale",
+                "constant",
+                "broadcast",
+                "frozen_odd",
+            ):
                 with self.subTest(probe=probe):
                     self._check_arch22_verify_replay(probe)
 
@@ -3467,7 +3476,7 @@ class TestVerifyGraphRefresh(CustomTestCase):
         backend.is_draft_worker = backend._is_dspark_draft_worker = False
         backend.is_hybrid_swa = backend._dsv4_has_c4 = False
         backend._dsv4_graph_tokens_per_req = 3
-        backend._dsv41_verify_smla_in_graph = None
+        backend._dsv41_smla_capture_by_bs = {}
         backend._dsv4_state_pools_by_ratio = {}
         backend._graph_table_high_water = {}
         in_graph = probe == "supported"
@@ -3505,7 +3514,8 @@ class TestVerifyGraphRefresh(CustomTestCase):
             for output, lengths in outputs:
                 if probe == "broadcast":
                     lengths = lengths[:1].expand_as(lengths)
-                output[: lengths.numel()].copy_(lengths // 256)
+                step = 2 if probe == "frozen_odd" else 1
+                output[: lengths.numel() : step].copy_(lengths[::step] // 256)
 
         with (
             patch.object(torch, "npu", create=True) as npu,
@@ -3515,17 +3525,19 @@ class TestVerifyGraphRefresh(CustomTestCase):
                 npu.graph.side_effect = RuntimeError("capture unsupported")
             npu.graph.return_value.__enter__.side_effect = outputs.clear
             npu.NPUGraph.return_value.replay.side_effect = replay_schedules
-            backend.init_forward_metadata_out_graph(batch, in_capture=True)
             smaller = SimpleNamespace(**vars(batch))
             smaller.batch_size = 1
             smaller.seq_lens = batch.seq_lens[:1]
             backend.init_forward_metadata_out_graph(smaller, in_capture=True)
-            self.assertEqual(npu.NPUGraph.call_count, 1)
             self.assertEqual(
-                backend.forward_metadata.dsv41_verify_smla_in_graph, in_graph
+                backend.forward_metadata.dsv41_verify_smla_in_graph,
+                probe in ("supported", "broadcast", "frozen_odd"),
             )
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
         fm = backend.graph_metadata[2]
         self.assertEqual(fm.dsv41_verify_smla_in_graph, in_graph)
+        self.assertEqual(npu.NPUGraph.call_count, 2)
         c1, c2 = fm.c1_loc, fm.c2_loc
         tables = fm.kernel_metadata.copy()
         for active, page, kept in (

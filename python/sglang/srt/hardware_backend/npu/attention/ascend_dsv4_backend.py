@@ -3552,7 +3552,7 @@ class DeepseekV4AscendAttnBackend(
         if getattr(model_runner, "is_draft_worker", False):
             self._validate_draft_window_rows()
         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
-        self._dsv41_verify_smla_in_graph: Optional[bool] = None
+        self._dsv41_smla_capture_by_bs: dict[int, bool] = {}
         # Draft workers run their own extend path; only the target trims late layers.
         self.enable_decoder_swa_bounded_replay: bool = (
             get_exec().features.enable_decoder_swa_bounded_replay
@@ -4465,15 +4465,15 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch=forward_batch,
             )
             if metadata.dsv41_verify_metadata_in_graph and not is_npu_arch35():
-                if self._dsv41_verify_smla_in_graph is None:
-                    self._dsv41_verify_smla_in_graph = can_capture_smla_metadata(
+                if bs not in self._dsv41_smla_capture_by_bs:
+                    self._dsv41_smla_capture_by_bs[bs] = can_capture_smla_metadata(
                         metadata=metadata,
                         window_size=self._dsv4_sliding_window_size,
                         build_schedules=lambda fm: dict(
                             self._iter_dsv41_smla_schedules(forward_batch, bs, fm)
                         ),
                     )
-                metadata.dsv41_verify_smla_in_graph = self._dsv41_verify_smla_in_graph
+                metadata.dsv41_verify_smla_in_graph = self._dsv41_smla_capture_by_bs[bs]
 
         metadata.ori_sparse_indices = None
         metadata.ori_topk_length = None
