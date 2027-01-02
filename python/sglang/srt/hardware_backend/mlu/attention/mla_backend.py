@@ -31,16 +31,23 @@ class MLAForwardMetadata(ForwardMetadata):
     rope_positions: tuple[torch.Tensor, torch.Tensor] | None = None
     slot_mapping: tuple[torch.Tensor, torch.Tensor] | None = None
 
+    # Prefill uses a fixed active prefix for the lifetime of this metadata.
     def get_rope_positions(
-        self, positions: torch.Tensor, num_tokens: int
+        self, positions: torch.Tensor, num_tokens: int, *, is_prefill: bool = False
     ) -> torch.Tensor:
-        self.rope_positions = _int32_prefix(self.rope_positions, positions, num_tokens)
+        if not is_prefill or self.rope_positions is None:
+            self.rope_positions = _int32_prefix(
+                self.rope_positions, positions, num_tokens
+            )
         return self.rope_positions[1]
 
     def get_slot_mapping(
-        self, out_cache_loc: torch.Tensor, num_tokens: int
+        self, out_cache_loc: torch.Tensor, num_tokens: int, *, is_prefill: bool = False
     ) -> torch.Tensor:
-        self.slot_mapping = _int32_prefix(self.slot_mapping, out_cache_loc, num_tokens)
+        if not is_prefill or self.slot_mapping is None:
+            self.slot_mapping = _int32_prefix(
+                self.slot_mapping, out_cache_loc, num_tokens
+            )
         return self.slot_mapping[1]
 
 
@@ -51,7 +58,6 @@ def _int32_prefix(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if cached is not None and cached[1].shape[0] == num_tokens:
         previous = cached[0]
-        # BCG can wrap the same active rows in separate Storage objects per layer.
         if previous is source or same_tensor_view(
             previous[:num_tokens], source[:num_tokens]
         ):

@@ -607,7 +607,9 @@ class MLUDSABackend(MLUMLABackend):
             self.token_to_kv_pool.set_kv_buffer(
                 layer=layer,
                 loc_info=metadata.get_slot_mapping(
-                    forward_batch.out_cache_loc, active_token_count
+                    forward_batch.out_cache_loc,
+                    active_token_count,
+                    is_prefill=is_prefill,
                 ),
                 cache_k=k,
                 cache_v=v,
