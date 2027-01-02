@@ -40,6 +40,7 @@ def test_sage_ssa_dense_compute_selection(
 
     selected = []
     fallback = object()
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
     monkeypatch.setattr(
@@ -114,6 +115,7 @@ def test_existing_sage_subblock_config_does_not_require_sageattention(monkeypatc
         "get_global_server_args",
         lambda: SimpleNamespace(attention_backend_config={"compute_mode": "sage_fp8"}),
     )
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
 

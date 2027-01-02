@@ -49,9 +49,7 @@ def test_wan_high_quality_aligned_norm_uses_flydsl(
     monkeypatch.setitem(vars(diffusion), "flydsl_norm_supports", _supports_5120)
     monkeypatch.setitem(vars(diffusion), fused_name, lambda *args: expected)
 
-    monkeypatch.setattr(
-        wan_rocm_flydsl_norm_scale_shift_site.current_platform, "is_rocm", lambda: True
-    )
+    monkeypatch.setattr(wan_rocm_flydsl_norm_scale_shift_site, "is_hip", lambda: True)
     toggle_quality_fusions([layer], "high")
 
     with patch.object(layer, "forward_native") as native:
@@ -125,9 +123,7 @@ def test_wan_quality_transitions_restore_native(
     monkeypatch, layer_cls, num_inputs, enabled
 ):
     monkeypatch.setattr(layernorm, "_use_rocm_flydsl", enabled)
-    monkeypatch.setattr(
-        wan_rocm_flydsl_norm_scale_shift_site.current_platform, "is_rocm", lambda: True
-    )
+    monkeypatch.setattr(wan_rocm_flydsl_norm_scale_shift_site, "is_hip", lambda: True)
     monkeypatch.setitem(vars(diffusion), "flydsl_norm_supports", _supports_5120)
     layer = layer_cls(5120, rocm_flydsl_high_only=True)
     inputs = [torch.empty(1, 5120) for _ in range(num_inputs)]
@@ -151,8 +147,8 @@ def test_wan_quality_transitions_restore_native(
 def test_wan_fusion_is_all_or_nothing(monkeypatch, reason):
     monkeypatch.setattr(layernorm, "_use_rocm_flydsl", True)
     monkeypatch.setattr(
-        wan_rocm_flydsl_norm_scale_shift_site.current_platform,
-        "is_rocm",
+        wan_rocm_flydsl_norm_scale_shift_site,
+        "is_hip",
         lambda: reason != "platform",
     )
     monkeypatch.setitem(vars(diffusion), "flydsl_norm_supports", _supports_5120)

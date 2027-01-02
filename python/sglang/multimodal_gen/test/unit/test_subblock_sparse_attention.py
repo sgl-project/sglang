@@ -175,6 +175,7 @@ class TestSubBlockSparseSchedule(unittest.TestCase):
         for capability, expected_n_k in (((9, 0), 8), ((12, 0), 4)):
             with (
                 self.subTest(capability=capability),
+                patch.object(torch.version, "hip", None),
                 patch("torch.cuda.is_available", return_value=True),
                 patch("torch.cuda.get_device_capability", return_value=capability),
                 _patch_schedule({"compute_mode": "sage_fp8"}),
@@ -409,6 +410,7 @@ class TestSubBlockGating(unittest.TestCase):
         for capability, key_block_size, n_k in (((9, 0), 128, 8), ((12, 0), 64, 4)):
             with (
                 self.subTest(capability=capability),
+                patch.object(torch.version, "hip", None),
                 patch("torch.cuda.is_available", return_value=True),
                 patch("torch.cuda.get_device_capability", return_value=capability),
             ):
