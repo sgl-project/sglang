@@ -1903,6 +1903,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     f"NIXL DSA KV format mismatch: prefill={src_format}, decode={dst_format}"
                 )
             is_mla = self.is_mla_backend or self.is_hybrid_mla_backend
+            # Staging only handles the standard K/V layout. A successful
+            # transfer does not guarantee correct QSA attention on decode.
+            if (
+                not is_mla
+                and self.attn_tp_size != layout.attn_tp_size
+                and self.enable_staging
+                and layout.staging_total_size > 0
+                and any(
+                    st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
+                    for st in self.kv_args.state_types or ()
+                )
+            ):
+                raise ValueError(
+                    "NIXL staging does not support heterogeneous attention TP "
+                    "with QSA state. Disable SGLANG_DISAGG_STAGING_BUFFER."
+                )
             if not self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank) and (
                 is_mla or self.attn_tp_size == layout.attn_tp_size
             ):
@@ -3015,6 +3031,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             src_dim = src_state_dim_per_tensor[i]
             dst_dim = dst_state_dim_per_tensor[j]
+            # Slice offsets use the destination stride, but copy sizes use the source.
+            if src_dim and dst_dim and src_item_len * dst_dim != dst_item_len * src_dim:
+                raise RuntimeError(
+                    "Mamba state bytes per sharded dimension differ between "
+                    f"prefill and decode: src[{i}]={src_item_len}/{src_dim}, "
+                    f"dst[{j}]={dst_item_len}/{dst_dim}"
+                )
 
             conv_shard_groups = (
                 src_state_conv_shard_groups[i]
@@ -3041,6 +3064,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 local_tp_rank_in_group=local_tp_rank_in_group,
                 conv_shard_groups=conv_shard_groups,
             )
+            if not blocks:
+                continue
             copies.append(
                 Copy(
                     src=src_keys[i],
@@ -3051,7 +3076,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             )
-        self._transfer_copies(peer, copies)
+        if copies:
+            self._transfer_copies(peer, copies)
 
     def _send_swa_state_slice(
         self,
@@ -3200,10 +3226,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
             if st == StateType.MAMBA:
                 if self.state_tp_size != decode_tp_size:
-                    if 0 in src_dims:
+                    if 0 in src_dims and not dst_dims:
                         raise RuntimeError(
-                            "Replicated Mamba PD state transfer currently requires "
-                            "matching prefill/decode attention TP sizes"
+                            "Missing decode dimensions for replicated Mamba state"
                         )
                     self._send_mamba_state_slice(
                         peer,
@@ -3343,19 +3368,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
             elif st in _GENERIC_STATE_TYPES:
                 # QSA state is whole on every rank, so it pairs by state TP.
-                src_tp_size = (
-                    self.state_tp_size
-                    if st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
-                    else self.attn_tp_size
-                )
+                is_qsa = st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
+                src_tp_size = self.state_tp_size if is_qsa else self.attn_tp_size
                 if (
                     not self.is_mla_backend
                     and st not in KV_CANARY_STATE_TYPES
                     and src_tp_size != decode_tp_size
                 ):
-                    raise RuntimeError(
-                        f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
-                    )
+                    if not is_qsa:
+                        raise RuntimeError(
+                            f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
+                        )
+                    if not should_send_replicated_state(
+                        src_attn_tp_size=src_tp_size,
+                        dst_attn_tp_size=decode_tp_size,
+                        local_tp_rank_in_group=self.kv_args.engine_rank % src_tp_size,
+                    ):
+                        continue
                 if (
                     st == StateType.DSV4_REQUEST_STATE
                     and len(src_indices) == 0
