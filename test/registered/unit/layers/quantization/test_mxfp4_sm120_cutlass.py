@@ -311,7 +311,7 @@ def test_sm120_padding_layout_and_kernel(
 ):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if torch.cuda.get_device_capability() != (12, 0):
+    if torch.cuda.get_device_capability()[0] != 12:
         pytest.skip("SM120 required")
     pytest.importorskip("flashinfer.fused_moe")
 
@@ -485,6 +485,255 @@ def test_sm120_padding_layout_and_kernel(
         output=expected,
     )
     assert torch.equal(actual, expected[:, :hidden].contiguous())
+
+
+def test_sm120_cutlass_situ_contract_and_overrides(monkeypatch, request):
+    import sglang.srt.arg_groups.model_overrides.kimi_k3 as k3_overrides
+    import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as runner_module
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    from sglang.srt.runtime_context import get_context, get_flags
+
+    platform = override_platform(
+        is_sm120=True, is_sm100=False, is_sm90=False, device_sm=121
+    )
+    platform.install()
+    request.addfinalizer(platform.restore)
+
+    monkeypatch.setattr(runner_module, "flashinfer_cutlass_supports_situ", lambda: True)
+    monkeypatch.setattr(k3_overrides, "_is_mxfp4_pack_quantized", lambda cfg: True)
+
+    hf_config = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_act="situ"),
+        hidden_act="situ",
+    )
+    server_auto = SimpleNamespace(moe_runner_backend="auto")
+    assert k3_overrides._kimi_k3_moe_runner_overrides(server_auto, hf_config) == {
+        "moe_runner_backend": "flashinfer_mxfp4"
+    }
+    server_explicit = SimpleNamespace(moe_runner_backend="flashinfer_mxfp4")
+    assert k3_overrides._kimi_k3_moe_runner_overrides(server_explicit, hf_config) == {}
+
+    with (
+        get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4,
+            a2a_backend=MoeA2ABackend.NONE,
+        ),
+        get_context().override_server_args(
+            moe_runner_backend="flashinfer_mxfp4",
+            moe_a2a_backend="none",
+            flashinfer_mxfp4_moe_precision="default",
+        ),
+    ):
+        method = Mxfp4MoEMethod(prefix="test")
+        assert method._fi_kernel == "cutlass_sm120"
+        assert method.fuse_routed_scaling_factor_in_topk is True
+        assert method.with_bias is False
+        assert method.runs_trtllm_situ_routed() is False
+        config = MoeRunnerConfig(
+            num_experts=4,
+            num_local_experts=4,
+            hidden_size=256,
+            intermediate_size_per_partition=256,
+            top_k=2,
+            activation="situ",
+            gemm1_alpha=4.0,
+            gemm1_clamp_limit=25.0,
+            gate_up_interleaved=False,
+        )
+        method.create_moe_runner(SimpleNamespace(), config)
+
+        captured_info = {}
+        method.runner = SimpleNamespace(
+            run=lambda dispatch_output, quant_info: captured_info.setdefault(
+                "info", quant_info
+            )
+        )
+        dummy = torch.zeros(1)
+        situ_b = torch.full((4,), 4.0)
+        situ_lb = torch.full((4,), 25.0)
+        layer = SimpleNamespace(
+            w13_weight=dummy,
+            w2_weight=dummy,
+            w13_weight_scale=dummy,
+            w2_weight_scale=dummy,
+            mxfp4_weight_global_scale=dummy,
+            w13_weight_bias=dummy,
+            w2_weight_bias=dummy,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            swiglu_limit=None,
+            situ_beta=situ_b,
+            situ_linear_beta=situ_lb,
+        )
+        method._padded_hidden = 256
+        method._apply_sm120_cutlass(layer, SimpleNamespace())
+        assert captured_info["info"].w13_bias is None
+        assert captured_info["info"].w2_bias is None
+        assert captured_info["info"].situ_beta is situ_b
+        assert captured_info["info"].situ_linear_beta is situ_lb
+
+    # Older FlashInfer without ActivationType.Situ fails closed cleanly.
+    monkeypatch.setattr(
+        runner_module, "flashinfer_cutlass_supports_situ", lambda: False
+    )
+    assert k3_overrides._kimi_k3_moe_runner_overrides(server_auto, hf_config) == {}
+    with pytest.raises(RuntimeError, match="SwiGLU instead of SiTU"):
+        k3_overrides._kimi_k3_moe_runner_overrides(server_explicit, hf_config)
+
+
+def test_sm120_cutlass_situ_matches_direct_flashinfer(monkeypatch, stated_tp_group):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("SM120 required")
+    pytest.importorskip("flashinfer.fused_moe")
+
+    import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as runner_module
+
+    if not runner_module.flashinfer_cutlass_supports_situ():
+        pytest.skip("FlashInfer with ActivationType.Situ required")
+
+    from flashinfer import mxfp8_quantize
+    from flashinfer.fused_moe import cutlass_fused_moe
+    from flashinfer.fused_moe.core import ActivationType
+
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+    from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    from sglang.srt.runtime_context import get_context, get_flags
+
+    monkeypatch.setattr(
+        runner_module, "use_symmetric_memory", lambda *args, **kwargs: nullcontext()
+    )
+    monkeypatch.setattr(runner_module, "is_allocation_symmetric", lambda: False)
+
+    num_experts, hidden, intermediate = 4, 256, 256
+    w13, w2, w13_scale, w2_scale = _random_weights(num_experts, hidden, intermediate)
+    layer = SimpleNamespace(
+        w13_weight=torch.nn.Parameter(
+            w13.view(torch.uint8).clone(), requires_grad=False
+        ),
+        w2_weight=torch.nn.Parameter(w2.view(torch.uint8).clone(), requires_grad=False),
+        w13_weight_scale=torch.nn.Parameter(
+            w13_scale.view(torch.uint8).clone(), requires_grad=False
+        ),
+        w2_weight_scale=torch.nn.Parameter(
+            w2_scale.view(torch.uint8).clone(), requires_grad=False
+        ),
+        w13_weight_bias=torch.nn.Parameter(
+            torch.zeros(
+                num_experts, 2 * intermediate, dtype=torch.bfloat16, device="cuda"
+            ),
+            requires_grad=False,
+        ),
+        w2_weight_bias=torch.nn.Parameter(
+            torch.zeros(num_experts, hidden, dtype=torch.bfloat16, device="cuda"),
+            requires_grad=False,
+        ),
+        num_local_experts=num_experts,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        moe_ep_size=1,
+        moe_ep_rank=0,
+    )
+
+    with (
+        get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4,
+            a2a_backend=MoeA2ABackend.NONE,
+        ),
+        get_context().override_server_args(
+            moe_runner_backend="flashinfer_mxfp4",
+            moe_a2a_backend="none",
+            flashinfer_mxfp4_moe_precision="default",
+        ),
+    ):
+        method = Mxfp4MoEMethod(prefix="test")
+    method.num_experts = num_experts
+    method.hidden_size = hidden
+    method.intermediate_size_per_partition = intermediate
+    method._padded_hidden = hidden
+    method._padded_intermediate = intermediate
+    config = MoeRunnerConfig(
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size_per_partition=intermediate,
+        top_k=2,
+        activation="situ",
+        is_gated=True,
+        gate_up_interleaved=False,
+        gemm1_alpha=4.0,
+        gemm1_clamp_limit=25.0,
+    )
+    config.layer = layer
+    method.moe_runner_config = config
+    method.runner = MoeRunner(MoeRunnerBackend.FLASHINFER_MXFP4, config)
+    method._process_weights_for_sm120_cutlass(layer)
+
+    assert layer.swiglu_alpha is None
+    assert layer.swiglu_beta is None
+    assert layer.swiglu_limit is None
+    expected_situ_beta = torch.full(
+        (num_experts,), 4.0, dtype=torch.float32, device="cuda"
+    )
+    expected_situ_linear_beta = torch.full(
+        (num_experts,), 25.0, dtype=torch.float32, device="cuda"
+    )
+    assert torch.equal(layer.situ_beta, expected_situ_beta)
+    assert torch.equal(layer.situ_linear_beta, expected_situ_linear_beta)
+
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    x = (
+        torch.randn(8, hidden, dtype=torch.bfloat16, device="cuda", generator=generator)
+        * 0.1
+    )
+    logits = torch.randn(
+        8, num_experts, dtype=torch.float32, device="cuda", generator=generator
+    )
+    topk_weights, topk_ids = torch.topk(torch.softmax(logits, dim=-1), 2, dim=-1)
+    topk_weights = (topk_weights / topk_weights.sum(dim=-1, keepdim=True)) * 2.827
+    dispatch_output = StandardDispatchOutput(
+        x,
+        None,
+        StandardTopKOutput(topk_weights, topk_ids.to(torch.int32), logits),
+    )
+
+    with get_context().override_server_args():
+        actual = method._apply_sm120_cutlass(layer, dispatch_output).hidden_states
+
+    x_quant, x_scale = mxfp8_quantize(x, is_sf_swizzled_layout=True, alignment=32)
+    expected = torch.empty_like(x)
+    cutlass_fused_moe(
+        input=x_quant,
+        token_selected_experts=topk_ids.to(torch.int32),
+        token_final_scales=topk_weights,
+        fc1_expert_weights=layer.w13_weight.view(torch.int64),
+        fc2_expert_weights=layer.w2_weight.view(torch.int64),
+        output_dtype=torch.bfloat16,
+        quant_scales=[
+            layer.w13_weight_scale.view(torch.int32),
+            layer.mxfp4_weight_global_scale,
+            layer.w2_weight_scale.view(torch.int32),
+            layer.mxfp4_weight_global_scale,
+        ],
+        input_sf=x_scale,
+        fc1_expert_biases=None,
+        fc2_expert_biases=None,
+        use_w4_group_scaling=False,
+        use_mxfp8_act_scaling=True,
+        activation_type=ActivationType.Situ,
+        situ_beta=expected_situ_beta,
+        situ_linear_beta=expected_situ_linear_beta,
+        tune_max_num_tokens=8,
+        output=expected,
+    )
+    assert torch.equal(actual, expected)
 
 
 if __name__ == "__main__":
