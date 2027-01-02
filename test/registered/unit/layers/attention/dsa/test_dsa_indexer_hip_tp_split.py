@@ -15,6 +15,11 @@ from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
     tp_split_gather_topk,
     tp_split_topk_rows,
 )
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    TopkTransformMethod,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -26,7 +31,7 @@ from sglang.srt.utils.aiter import use_aiter_gfx942
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=25, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class _FakeTpGroup:
@@ -283,7 +288,18 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
         self.world_size = TP
         self.pynccl_comm = None
 
-    def _split(self, min_rows=64, new=NEW, requests=None, rank=0, **flags):
+    def _split(
+        self,
+        min_rows=64,
+        new=NEW,
+        requests=None,
+        rank=0,
+        min_scores=0,
+        min_saved=0,
+        indexer=None,
+        layer_id=None,
+        **flags,
+    ):
         # (cached, new) tokens of each request: one onto a long cached prefix unless
         # a test says otherwise
         requests = requests or [(CACHED, new)]
@@ -305,7 +321,10 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
             _use_aiter_gfx942=True,
         )
         with published_topology(tp_size=self.world_size):
-            indexer = _indexer(min_rows)  # built before the platform is faked
+            indexer = indexer or _indexer(min_rows)
+            indexer.tp_split_min_rows = min_rows
+            indexer.tp_split_min_scores = min_scores
+            indexer.tp_split_min_saved_scores_per_shard_row = min_saved
             with (
                 mock.patch.multiple(dsa_indexer, **{**platform, **flags}),
                 mock.patch.object(
@@ -316,7 +335,9 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
                 get_parallel().override(attn_tp_group=group),
                 enable_breakable_cuda_graph() if self.graph_replay else nullcontext(),
             ):
-                return indexer._indexer_tp_split(forward_batch=batch, q_offset=new)
+                return indexer._indexer_tp_split(
+                    forward_batch=batch, q_offset=new, layer_id=layer_id
+                )
 
     def test_gfx942_breakable_graph_replay_still_splits(self):
         self.graph_replay = True
@@ -337,6 +358,66 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
         self.assertIsNone(self._split(min_rows=None))
         self.world_size = 1
         self.assertIsNone(self._split())
+
+    def test_saved_scores_per_shard_row_skips_short_or_skewed_cold_batches(self):
+        """Critical-path saved scores ((scores * (tp - 1) / tp) / max(sizes)) must
+        meet the floor, and multi-layer forwards memoize the plan past layer 0."""
+        with published_topology(tp_size=TP):
+            indexer = _indexer(256)
+        gfx950 = dict(
+            _is_gfx95_supported=True, _use_aiter_gfx95=True, _use_aiter_gfx942=False
+        )
+
+        def check(requests, world):
+            self.world_size = world
+            return self._split(
+                min_rows=256,
+                min_scores=24 * 1024 * 1024,
+                min_saved=16 * 1024,
+                requests=requests,
+                indexer=indexer,
+                **gfx950,
+            )
+
+        self.assertIsNotNone(check([(100_000, 256)], 8))
+        self.assertIsNotNone(check([(100_000, 256)], 4))
+        self.assertIsNone(check([(32_768, 256)], 8))
+        self.assertIsNotNone(check([(0, 16_384)], 8))
+        self.assertIsNone(check([(0, 16_384)], 4))
+        self.assertIsNotNone(check([(0, 32_768)], 8))
+        self.assertIsNotNone(check([(0, 32_768)], 4))
+        skewed = [(0, 4096)] * 7 + [(100_000, 4096)]
+        self.assertIsNone(check(skewed, 8))
+        self.assertIsNone(check(skewed, 4))
+
+        # Memoization across increasing layer IDs within one forward_batch:
+        self.world_size = 8
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([100_256]),
+            extend_seq_lens_cpu=[256],
+        )
+        next_batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([100_512]),
+            extend_seq_lens_cpu=[512],
+        )
+        group = _WireTpGroup(wire=_wire(8), rank_in_group=0)
+        with (
+            published_topology(tp_size=8),
+            mock.patch.multiple(dsa_indexer, _is_cuda=False, **gfx950),
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
+            get_parallel().override(attn_tp_group=group),
+        ):
+            s0 = indexer._indexer_tp_split(batch, 256, layer_id=0)
+            with mock.patch.object(
+                dsa_indexer,
+                "_kv_balanced_scores_and_bounds",
+                side_effect=AssertionError("layer 1 must reuse layer 0 memo"),
+            ):
+                s1 = indexer._indexer_tp_split(batch, 256, layer_id=1)
+            self.assertEqual(s0, s1)
+            # Layer 0 of the next forward step recomputes cleanly.
+            s_next = indexer._indexer_tp_split(next_batch, 512, layer_id=0)
+            self.assertEqual(sum(s_next.rows_per_rank), 512)
 
     def test_cuda_and_gfx950_keep_their_rules(self):
         cuda = dict(_is_cuda=True, _use_aiter_gfx942=False)
@@ -594,15 +675,41 @@ def _gfx950_with_aiter(kernel):
 
 class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
     def _unsplit_then_every_rank(
-        self, requests, platform=_gfx942_with_aiter, max_bytes=None
+        self,
+        requests,
+        platform=_gfx942_with_aiter,
+        max_bytes=None,
+        pad=0,
+        filter_topk=False,
     ):
         """The batch's top-k without the split, then with it as each rank gathers it,
         the rows of each rank's all-gathers and the rows of each scoring call."""
         world = TP
         inputs, pool = _ragged_extend_inputs(requests)
+        rows = inputs["q_fp8"].shape[0]
+        row_num_keys = inputs["metadata"].get_seqlens_expanded()
         kernel = mock.Mock(side_effect=_fake_fp8_mqa_logits)
         backend = SimpleNamespace(token_to_kv_pool=pool)
         bound = "TP_SPLIT_GATHER_MAX_BYTES"
+
+        def fake_filter_topk(indexer, q, weights, kv_fp8, ks, ke, offsets, out) -> None:
+            assert out.is_contiguous()
+            logits = _fake_fp8_mqa_logits(
+                q, *kv_fp8, weights, ks, ke, clean_logits=False
+            )
+            row_lo = int((q[:, 0, 0] - 1)[0].item())
+            out.copy_(
+                _fake_topk_transform(
+                    logits,
+                    indexer.index_topk,
+                    ks,
+                    ke_offset=row_num_keys[row_lo : row_lo + len(q)],
+                    topk_indices_offset_override=offsets,
+                    row_num_keys=row_num_keys,
+                    row_starts=offsets,
+                )
+            )
+
         with (
             published_topology(tp_size=world),
             forward_context(ForwardContext(attn_backend=backend)),
@@ -617,11 +724,34 @@ class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
                 if max_bytes
                 else nullcontext()
             ),
+            (
+                mock.patch.object(
+                    dsa_indexer_hip, "filter_topk_usable", return_value=True
+                )
+                if filter_topk
+                else nullcontext()
+            ),
+            (
+                mock.patch.object(
+                    dsa_indexer_hip, "filter_topk", side_effect=fake_filter_topk
+                )
+                if filter_topk
+                else nullcontext()
+            ),
         ):
             indexer = _indexer(None)  # built before the platform is faked
             with platform(kernel):
                 indexer.tp_split_min_rows = None  # the split off
-                unsplit = indexer._get_topk_ragged(**inputs)
+                unsplit_buf = (
+                    torch.full((rows + pad, TOPK), -1, dtype=torch.int32)
+                    if pad
+                    else None
+                )
+                unsplit = indexer._get_topk_ragged(**inputs, topk_result=unsplit_buf)
+                if filter_topk:
+                    kernel.side_effect = AssertionError(
+                        "filter_topk=True fell back to dense ragged_mqa_logits"
+                    )
                 indexer.tp_split_min_rows = 64  # on: the batches have more rows
                 wire = _wire(world)
                 # every rank sends its slots, then every rank gathers
@@ -629,18 +759,25 @@ class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
                     kernel.reset_mock()
                     gathered, groups = [], []
                     for rank in range(world):
+                        buf = (
+                            torch.full((rows + pad, TOPK), -1, dtype=torch.int32)
+                            if pad
+                            else None
+                        )
                         groups.append(_WireTpGroup(wire=wire, rank_in_group=rank))
                         with get_parallel().override(
                             tp_rank=rank, attn_tp_rank=rank, attn_tp_group=groups[-1]
                         ):
-                            gathered.append(indexer._get_topk_ragged(**inputs))
+                            gathered.append(
+                                indexer._get_topk_ragged(**inputs, topk_result=buf)
+                            )
         return SimpleNamespace(
             unsplit=unsplit,
             gathered=gathered,
             all_gathers=[group.gathered for group in groups],
             scored=[len(call.args[0]) for call in kernel.call_args_list],
             row_starts=inputs["metadata"].attn_metadata.topk_indices_offset,
-            row_num_keys=inputs["metadata"].get_seqlens_expanded(),
+            row_num_keys=row_num_keys,
         )
 
     def test_every_rank_gathers_the_unsplit_topk(self):
@@ -660,13 +797,17 @@ class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
         under the bound and in rounds above it."""
         cases = [
             # the bound as it is: every slot padded to the 43-row shard
-            (None, [TP * 43]),
+            (_gfx942_with_aiter, None, [TP * 43]),
+            (_gfx950_with_aiter, None, [TP * 43]),
             # 16 rows a slot: the 43-row shard takes 3 rounds, the 20-row one 2
-            (TP * 16 * TOPK * 4, [TP * 16, TP * 16, TP * 11]),
+            (_gfx942_with_aiter, TP * 16 * TOPK * 4, [TP * 16, TP * 16, TP * 11]),
+            (_gfx950_with_aiter, TP * 16 * TOPK * 4, [TP * 16, TP * 16, TP * 11]),
         ]
-        for max_bytes, all_gathers in cases:
-            with self.subTest(max_bytes=max_bytes):
-                ran = self._unsplit_then_every_rank(MIXED_REQUESTS, max_bytes=max_bytes)
+        for platform, max_bytes, all_gathers in cases:
+            with self.subTest(platform=platform.__name__, max_bytes=max_bytes):
+                ran = self._unsplit_then_every_rank(
+                    MIXED_REQUESTS, platform=platform, max_bytes=max_bytes
+                )
                 # the reference is a real top-k of each row's own request: min(keys
                 # it sees, TOPK) picks, at or after the request's first key, then -1
                 picked = ran.unsplit >= 0
@@ -683,15 +824,220 @@ class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
                     self.assertTrue(torch.equal(topk, ran.unsplit), f"rank {rank}")
                 self.assertEqual(ran.all_gathers, [all_gathers] * TP)
 
-    def test_gfx950_keeps_its_one_padded_gather(self):
-        # a bound that would put gfx942 in rounds
+    def test_gfx950_filter_topk_gathers_in_rounds_without_touching_padded_tail(self):
+        """gfx950 filter_topk under the byte bound writes each shard directly into
+        topk_result[:q_offset], gathers in rounds, and preserves BCG padded tail rows."""
+        rows = sum(new for _, new in MIXED_REQUESTS)
         ran = self._unsplit_then_every_rank(
-            MIXED_REQUESTS, platform=_gfx950_with_aiter, max_bytes=TP * 16 * TOPK * 4
+            MIXED_REQUESTS,
+            platform=_gfx950_with_aiter,
+            max_bytes=TP * 16 * TOPK * 4,
+            pad=8,
+            filter_topk=True,
         )
+        self.assertEqual(ran.scored, [])
         for rank, topk in enumerate(ran.gathered):
-            self.assertTrue(torch.equal(topk, ran.unsplit), f"rank {rank}")
-        # every slot padded to the 43-row shard
-        self.assertEqual(ran.all_gathers, [[TP * 43]] * TP)
+            self.assertTrue(
+                torch.equal(topk[:rows], ran.unsplit[:rows]), f"rank {rank}"
+            )
+            self.assertTrue(bool((topk[rows:] == -1).all()), f"rank {rank} tail")
+        self.assertEqual(ran.all_gathers, [[TP * 16, TP * 16, TP * 11]] * TP)
+
+    def test_paged_tp_split_views_request_page_tables_without_per_row_expansion(self):
+        """PAGED extend TP-split and sub-shard chunking (GLM ROCm default) must slice
+        page_table_1 by overlapping requests, derive clipped cu_seqlens_q_topk from device
+        cu_seqlens_q without compute_cu_seqlens or H2D uploads, and skip mapping when unfused."""
+        inputs, pool = _ragged_extend_inputs(MIXED_REQUESTS)
+        extend_lens = inputs["forward_batch"].extend_seq_lens_cpu
+        seq_lens = inputs["forward_batch"].seq_lens_cpu
+        num_reqs = len(MIXED_REQUESTS)
+        max_k = int(seq_lens.max().item())
+        total_k = int(seq_lens.sum().item())
+        rows = sum(extend_lens)
+        # Distinct non-trivial page_table_1 mapping per request
+        page_table_1 = torch.arange(
+            1000, 1000 + num_reqs * max_k, dtype=torch.int32
+        ).view(num_reqs, max_k)
+        cu_seqlens_q = torch.tensor(
+            [0, *torch.tensor(extend_lens).cumsum(0).tolist()], dtype=torch.int32
+        )
+        token_to_batch_idx = torch.repeat_interleave(
+            torch.arange(num_reqs, dtype=torch.int32), torch.tensor(extend_lens)
+        )
+        ks, ke = inputs["metadata"].get_indexer_kvcache_range()
+        row_num_keys = inputs["metadata"].get_seqlens_expanded()
+        attn_meta = SimpleNamespace(
+            page_size=64,
+            cu_seqlens_q=cu_seqlens_q,
+            topk_indices_offset=None,
+            dsa_seqlens_expanded=row_num_keys,
+            indexer_k_start_end=(ks, ke),
+            indexer_k_start_cpu=None,
+            indexer_seq_lens=seq_lens,
+            indexer_seq_lens_cpu=seq_lens,
+            dsa_extend_seq_lens_list=extend_lens,
+            token_to_batch_idx=token_to_batch_idx,
+            real_page_table=torch.zeros((num_reqs, 4), dtype=torch.int32),
+            indexer_logical_page_table=None,
+            page_table_1=page_table_1,
+            cache_seqlens_int32=seq_lens,
+            shard_q_bounds=None,
+        )
+        paged_inputs = {
+            **inputs,
+            "metadata": DSAIndexerMetadata(
+                attn_metadata=attn_meta,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.SGL_KERNEL,
+            ),
+        }
+
+        seen_pt_rows = []
+        boundary_crossing_chunks = []
+
+        def fake_fast_topk_transform_fused(
+            score, lengths, page_table_size_1, cu_seqlens_q, topk, row_starts
+        ):
+            seen_pt_rows.append(page_table_size_1.shape[0])
+            if page_table_size_1.shape[0] >= 2:
+                boundary_crossing_chunks.append(cu_seqlens_q.tolist())
+            # Zero-copy slice of page_table_1 must share underlying storage!
+            assert (
+                page_table_size_1.untyped_storage().data_ptr()
+                == page_table_1.untyped_storage().data_ptr()
+            )
+            assert cu_seqlens_q.dtype == torch.int32
+            assert int(cu_seqlens_q[0].item()) == 0
+            assert int(cu_seqlens_q[-1].item()) == score.shape[0]
+            assert page_table_size_1.shape[0] == cu_seqlens_q.numel() - 1
+            keys = torch.arange(score.shape[1])
+            seen = (keys >= row_starts[:, None]) & (
+                keys < (row_starts + lengths)[:, None]
+            )
+            vals, picked = score.masked_fill(~seen, -torch.inf).topk(topk)
+            local_pos = torch.where(vals.isfinite(), picked - row_starts[:, None], 0)
+            req_local = torch.searchsorted(
+                cu_seqlens_q[1:], torch.arange(score.shape[0]), right=True
+            )
+            mapped = page_table_size_1[req_local[:, None], local_pos]
+            return torch.where(vals.isfinite(), mapped, -1).int()
+
+        def fake_fast_topk_v2(score, lengths, topk, row_starts=None):
+            keys = torch.arange(score.shape[1])
+            starts = torch.zeros_like(lengths) if row_starts is None else row_starts
+            seen = (keys >= starts[:, None]) & (keys < (starts + lengths)[:, None])
+            vals, picked = score.masked_fill(~seen, -torch.inf).topk(topk)
+            return torch.where(vals.isfinite(), picked - starts[:, None], -1).int()
+
+        sgl_stub = SimpleNamespace(
+            fast_topk_transform_fused=fake_fast_topk_transform_fused,
+            fast_topk_transform_ragged_fused=None,
+            fast_topk_v2=fake_fast_topk_v2,
+        )
+        backend = SimpleNamespace(token_to_kv_pool=pool)
+        with (
+            published_topology(tp_size=TP),
+            forward_context(ForwardContext(attn_backend=backend)),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            mock.patch.dict(sys.modules, {"sgl_kernel": sgl_stub}),
+            mock.patch(
+                "sglang.srt.layers.attention.dsa.dsa_indexer_metadata.compute_cu_seqlens",
+                side_effect=AssertionError(
+                    "PAGED shard must derive clipped lengths from device cu_seqlens_q"
+                ),
+            ),
+            mock.patch.object(
+                dsa_indexer,
+                "async_h2d",
+                side_effect=AssertionError(
+                    "DSAIndexerMetadata path must not upload host q_lens"
+                ),
+            ),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
+            mock.patch.object(dsa_indexer, "is_cp_active", return_value=False),
+            _gfx950_with_aiter(_fake_fp8_mqa_logits),
+        ):
+            indexer = _indexer(None)
+            unsplit = indexer._get_topk_ragged(**paged_inputs)
+            # 1. TP8 KV-balanced split (Rank 0=[0,43) and Rank 1=[43,63) cross request boundaries)
+            # 2. Plus forced 11-row logits budget chunking so sub-chunks cut mid-request ([0,11), [11,22)...)
+            for chunk_rows in (None, 11):
+                indexer.tp_split_min_rows = 64
+                wire = _wire(TP)
+                seen_pt_rows.clear()
+                boundary_crossing_chunks.clear()
+                budget_ctx = (
+                    ExitStack()
+                    if chunk_rows is None
+                    else mock.patch.multiple(
+                        dsa_indexer,
+                        mqa_logits_should_chunk=lambda **kw: (
+                            kw["num_rows"] > chunk_rows,
+                            chunk_rows * total_k * 4,
+                        ),
+                    )
+                )
+                with budget_ctx:
+                    for _ in range(2):
+                        gathered = []
+                        for rank in range(TP):
+                            group = _WireTpGroup(wire=wire, rank_in_group=rank)
+                            with get_parallel().override(
+                                tp_rank=rank, attn_tp_rank=rank, attn_tp_group=group
+                            ):
+                                gathered.append(
+                                    indexer._get_topk_ragged(**paged_inputs)
+                                )
+                self.assertTrue(all(n <= num_reqs for n in seen_pt_rows), seen_pt_rows)
+                self.assertLess(max(seen_pt_rows), rows)
+                self.assertGreater(len(boundary_crossing_chunks), 0)
+                for rank, topk in enumerate(gathered):
+                    self.assertTrue(torch.equal(topk, unsplit), f"rank {rank}")
+
+            # 3. Unfused top-k (SGLANG_DSA_FUSE_TOPK=0) must skip PAGED mapping construction completely
+            with (
+                envs.SGLANG_DSA_FUSE_TOPK.override(False),
+                mock.patch.object(
+                    dsa_indexer,
+                    "_paged_chunk_requests",
+                    side_effect=AssertionError(
+                        "unfused top-k must skip _paged_chunk_requests"
+                    ),
+                ),
+            ):
+                indexer.tp_split_min_rows = None
+                unsplit_unfused = indexer._get_topk_ragged(**paged_inputs)
+                indexer.tp_split_min_rows = 64
+                wire = _wire(TP)
+                for _ in range(2):
+                    gathered_unfused = []
+                    for rank in range(TP):
+                        group = _WireTpGroup(wire=wire, rank_in_group=rank)
+                        with get_parallel().override(
+                            tp_rank=rank, attn_tp_rank=rank, attn_tp_group=group
+                        ):
+                            gathered_unfused.append(
+                                indexer._get_topk_ragged(**paged_inputs)
+                            )
+                for rank, topk in enumerate(gathered_unfused):
+                    self.assertTrue(
+                        torch.equal(topk, unsplit_unfused), f"unfused rank {rank}"
+                    )
+
+        # 4. Fallback without device cu_seqlens_q (including zero-length interior requests) uses async_h2d
+        cu_q_fb, cu_q_topk_fb, batch_slice = dsa_indexer._paged_chunk_requests(
+            [0, 0, 100, 100, 300, 300],
+            50,
+            250,
+            torch.device("cpu"),
+            cu_seqlens_q=None,
+            allow_slice=True,
+        )
+        self.assertIsNone(cu_q_topk_fb)
+        self.assertEqual(batch_slice, slice(1, 4))
+        self.assertEqual(cu_q_fb.tolist(), [50, 0, 150])
 
 
 # the real Indexer's rotary embedding takes get_rope_cpu here, which needs rope_scaling
@@ -699,6 +1045,8 @@ class _StubIndexer(torch.nn.Module):
     def __init__(self, **kwargs):
         super().__init__()
         self.tp_split_min_rows = None
+        self.tp_split_min_scores = 0
+        self.tp_split_min_saved_scores_per_shard_row = 0
 
 
 # IndexerKPool has no row split, so no tp_split_min_rows either
@@ -707,13 +1055,13 @@ class _StubIndexerKPool(torch.nn.Module):
         super().__init__()
 
 
-class TestGlmDsaDefaultsTheSplitOnGfx942(CustomTestCase):
+class TestGlmDsaDefaultsTheSplitOnRocm(CustomTestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(published_topology(device="cpu"))
 
-    def _indexer_of(self, arch, gfx942=True, is_nextn=False, kpool=1):
+    def _indexer_of(self, arch, *, gfx95=False, gfx942=False, is_nextn=False, kpool=1):
         config = SimpleNamespace(
             architectures=[arch],
             rms_norm_eps=1e-6,
@@ -728,7 +1076,12 @@ class TestGlmDsaDefaultsTheSplitOnGfx942(CustomTestCase):
             index_kpool=kpool,
         )
         with (
-            mock.patch.object(deepseek_v2, "_use_aiter_gfx942", gfx942),
+            mock.patch.multiple(
+                deepseek_v2,
+                _is_cuda=False,
+                _use_aiter_gfx95=gfx95,
+                _use_aiter_gfx942=gfx942,
+            ),
             mock.patch.object(deepseek_v2, "dsa_indexer_cls", lambda: _StubIndexer),
             mock.patch.object(deepseek_v2, "IndexerKPool", _StubIndexerKPool),
             mock.patch.object(deepseek_v2, "get_rope_wrapper", lambda *a, **k: None),
@@ -747,20 +1100,30 @@ class TestGlmDsaDefaultsTheSplitOnGfx942(CustomTestCase):
             )
         return attn.indexer
 
-    def _min_rows(self, arch, **kwargs):
-        return self._indexer_of(arch, **kwargs).tp_split_min_rows
+    def test_glm_dsa_enables_tp_split_with_aiter_on_gfx950_and_gfx942(self):
+        """GLM target and NextN draft MLA enable TP-split on gfx950 (with score and
+        per-shard-row amortization floors) and gfx942 when AITER is active."""
+        for arch, is_nextn in (
+            ("GlmMoeDsaForCausalLM", False),
+            ("GlmMoeDsaForCausalLMNextN", True),
+        ):
+            idx95 = self._indexer_of(arch, gfx95=True, is_nextn=is_nextn)
+            self.assertIsNotNone(idx95.tp_split_min_rows)
+            self.assertGreater(idx95.tp_split_min_scores, 0)
+            self.assertGreater(idx95.tp_split_min_saved_scores_per_shard_row, 0)
 
-    def test_glm_dsa_on_gfx942_splits_from_64_rows(self):
-        self.assertEqual(self._min_rows("GlmMoeDsaForCausalLM"), 64)
-        # the NextN draft head builds its own indexer through the same layer class
-        self.assertEqual(self._min_rows("GlmMoeDsaForCausalLMNextN", is_nextn=True), 64)
+            idx942 = self._indexer_of(arch, gfx942=True, is_nextn=is_nextn)
+            self.assertIsNotNone(idx942.tp_split_min_rows)
 
-    def test_other_models_other_platforms_and_kpool_set_nothing(self):
-        self.assertIsNone(self._min_rows("DeepseekV32ForCausalLM"))
-        self.assertIsNone(self._min_rows("GlmMoeDsaForCausalLM", gfx942=False))
-        pooled = self._indexer_of("GlmMoeDsaForCausalLM", kpool=4)
-        self.assertIsInstance(pooled, _StubIndexerKPool)
-        self.assertNotIn("tp_split_min_rows", vars(pooled))
+    def test_other_models_other_platforms_and_kpool_keep_tp_split_off(self):
+        for flags in (dict(gfx95=True), dict(gfx942=True)):
+            self.assertIsNone(
+                self._indexer_of("DeepseekV32ForCausalLM", **flags).tp_split_min_rows
+            )
+            pooled = self._indexer_of("GlmMoeDsaForCausalLM", kpool=4, **flags)
+            self.assertIsInstance(pooled, _StubIndexerKPool)
+            self.assertNotIn("tp_split_min_rows", vars(pooled))
+        self.assertIsNone(self._indexer_of("GlmMoeDsaForCausalLM").tp_split_min_rows)
 
 
 if __name__ == "__main__":
