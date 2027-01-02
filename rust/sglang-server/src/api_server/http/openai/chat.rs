@@ -30,7 +30,7 @@ use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
     ReasoningOptions, ReasoningStreamSplitter, ToolCallOptions, ValidatedChat, dynamo_tool_choice,
     parse_chat_input_ids, prompt_starts_in_reasoning, split_reasoning, tool_call_id,
-    tool_call_stream,
+    tool_call_stream, validate_reasoning_parser,
 };
 
 use super::super::auth::DeclaredRoute;
@@ -782,6 +782,11 @@ async fn chat_completions(
         previous_content,
         ..Default::default()
     };
+    if deepseek.is_none()
+        && let Err(error) = validate_reasoning_parser(reasoning_parser.as_deref())
+    {
+        return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+    }
     let rendered_messages = rendered.is_some();
     let mut prompt = rendered.map(Box::new);
     let mut input_ids = input_ids;
@@ -1223,7 +1228,8 @@ pub(crate) async fn unary_chat_response(
                     reasoning_options,
                     &output.text,
                     output.stop_trimmed_token_ids(),
-                );
+                )
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
                 let (content, tool_calls) = parse_chat_tool_calls(
                     text,
                     tool_parser.as_deref(),
@@ -1334,9 +1340,30 @@ pub(crate) fn chat_event_stream(
         // `reasoning_parser_dict` per index).
         let mut reasoning_splitters: Vec<ReasoningStreamSplitter> =
             if reasoning_parser.is_some() {
-                (0..count)
-                    .map(|_| ReasoningStreamSplitter::new(reasoning_parser.as_deref(), reasoning_options.clone()))
-                    .collect()
+                match (0..count)
+                    .map(|_| {
+                        ReasoningStreamSplitter::new(
+                            reasoning_parser.as_deref(),
+                            reasoning_options.clone(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(splitters) => splitters,
+                    Err(error) => {
+                        yield Annotated {
+                            data: None,
+                            id: None,
+                            event: None,
+                            comment: None,
+                            error: Some(
+                                error_payload(StatusCode::BAD_REQUEST, error.to_string())
+                                    .to_string(),
+                            ),
+                        };
+                        return;
+                    }
+                }
             } else {
                 vec![]
             };
@@ -2576,6 +2603,89 @@ mod tests {
         );
         assert_eq!(value["choices"][0]["message"]["content"], "Paris");
         assert!(value["choices"][0]["message"]["reasoning_content"].is_string());
+    }
+
+    /// Unsupported `--reasoning-parser` names fail closed before scheduler
+    /// submission (HTTP 400 for unary, streaming, and guided forced `tool_choice`),
+    /// and `unary_chat` / `chat_event_stream` also fail closed as defense-in-depth.
+    #[tokio::test]
+    async fn unsupported_reasoning_parser_fails_closed_in_unary_and_stream() {
+        let check = |text: &str, ctx: &str| {
+            assert!(
+                text.contains("Unsupported reasoning parser") && text.contains("not-a-parser"),
+                "{ctx}: {text}"
+            );
+        };
+        let mut args = (*super::super::test_utils::server_args()).clone();
+        args.reasoning_parser = Some("not-a-parser".into());
+        // llama3 uses guided JSON schema for `tool_choice="required"` (`uses_structural_tag=false`).
+        args.tool_call_parser = Some("llama3".into());
+        let (core, intake_rx) = super::super::test_utils::intake_core_handle(&args);
+        let mut state = super::super::test_utils::app_state(core);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.server_args = Arc::new(args);
+            s.chat_formatter = Some(super::super::test_utils::chatml_formatter());
+        }
+        let app = super::super::routes().with_state(state);
+        let tool = serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+        for (label, body) in [
+            (
+                "unary",
+                serde_json::json!({"model": "model", "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "stream",
+                serde_json::json!({"model": "model", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "guided_tool",
+                serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "tools": tool, "tool_choice": "required"}),
+            ),
+        ] {
+            let resp = post_json(app.clone(), "/v1/chat/completions", body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label}");
+            check(&body_json(resp).await.to_string(), label);
+            assert!(intake_rx.is_empty(), "{label} touched scheduler");
+        }
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk("r0", "<think>x</think>y", true))
+            .await
+            .unwrap();
+        let resp = unary_chat(
+            vec![choice],
+            "id".into(),
+            "model".into(),
+            1,
+            false,
+            text_parsing(Some("not-a-parser")),
+            0,
+            true,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        check(&body_json(resp).await.to_string(), "unary_chat");
+        let (choice, _tx) = chat_submitted(0, "r1");
+        let stream = chat_event_stream(
+            vec![choice],
+            "id".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            text_parsing(Some("not-a-parser")),
+            0,
+            true,
+            None,
+            false,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        check(&frames[0], "chat_event_stream");
+        assert_eq!(frames[1], "[DONE]");
     }
 
     #[tokio::test]

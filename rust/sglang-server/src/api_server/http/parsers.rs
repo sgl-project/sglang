@@ -202,5 +202,17 @@ mod tests {
         )
         .await;
         assert!(body.get("reasoning_blocks").is_none());
+
+        let (status, body) = post(
+            "/separate_reasoning",
+            r#"{"text": "<think>x</think>y", "reasoning_parser": "not-a-parser"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let msg = body.to_string();
+        assert!(
+            msg.contains("Unsupported reasoning parser") && msg.contains("not-a-parser"),
+            "{body}"
+        );
     }
 }

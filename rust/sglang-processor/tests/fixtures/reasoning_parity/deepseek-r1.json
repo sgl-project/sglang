@@ -1,0 +1,155 @@
+{
+  "parser": "deepseek-r1",
+  "inputs": [
+    {"chunks": ["plan", "</th", "ink>ans"]},
+    {"chunks": ["<th", "ink>plan</think>ans"]},
+    {"chunks": ["plan <tool_call>x</think>ans"]},
+    {"chunks": ["only thinking"], "force_nonempty_content": true}
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", ""], ["", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["plan", ""], ["", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["plan <tool_call>x", "ans"], ["", ""]],
+      "unary": ["plan <tool_call>x", "ans"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["plan <tool_call>x", "ans"], ["", ""]],
+      "unary": ["plan <tool_call>x", "ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["plan <tool_call>x", "ans"], ["", ""]],
+      "unary": ["plan <tool_call>x", "ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["plan <tool_call>x", "ans"], ["", ""]],
+      "unary": ["plan <tool_call>x", "ans"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "steps": [["only thinking", ""], ["", ""]],
+      "unary": ["only thinking", ""]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["only thinking", ""], ["", "only thinking"]],
+      "unary": ["", "only thinking"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["only thinking", ""]],
+      "unary": ["only thinking", ""]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "only thinking"]],
+      "unary": ["", "only thinking"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "steps": [["only thinking", ""], ["", ""]],
+      "unary": ["only thinking", ""]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["only thinking", ""], ["", "only thinking"]],
+      "unary": ["", "only thinking"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["only thinking", ""]],
+      "unary": ["only thinking", ""]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "only thinking"]],
+      "unary": ["", "only thinking"]
+    }
+  ]
+}

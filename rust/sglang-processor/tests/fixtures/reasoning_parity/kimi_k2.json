@@ -1,0 +1,94 @@
+{
+  "parser": "kimi_k2",
+  "inputs": [
+    {"chunks": ["<think>plan<|tool_calls_", "section_begin|>call"]},
+    {"chunks": ["ans<|tool_calls_section_begin|><think>inner</think>after"]},
+    {"chunks": ["plan", "</think>ans"]}
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", ""], ["", "<|tool_calls_section_begin|>call"], ["", ""]],
+      "unary": ["plan", "<|tool_calls_section_begin|>call"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan", "<|tool_calls_section_begin|>call"], ["", ""]],
+      "unary": ["plan", "<|tool_calls_section_begin|>call"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["plan", ""], ["", "<|tool_calls_section_begin|>call"], ["", ""]],
+      "unary": ["plan", "<|tool_calls_section_begin|>call"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["plan", "<|tool_calls_section_begin|>call"], ["", ""]],
+      "unary": ["plan", "<|tool_calls_section_begin|>call"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["ans", "<|tool_calls_section_begin|>inner</think>after"], ["", ""]],
+      "unary": ["ans", "<|tool_calls_section_begin|><think>inner</think>after"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["ans", "<|tool_calls_section_begin|>inner</think>after"], ["", ""]],
+      "unary": ["ans", "<|tool_calls_section_begin|><think>inner</think>after"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["ans", "<|tool_calls_section_begin|>inner</think>after"], ["", ""]],
+      "unary": ["ans", "<|tool_calls_section_begin|><think>inner</think>after"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["ans", "<|tool_calls_section_begin|>inner</think>after"], ["", ""]],
+      "unary": ["ans", "<|tool_calls_section_begin|><think>inner</think>after"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["", "plan"], ["", "</think>ans"], ["", ""]],
+      "unary": ["", "plan</think>ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["", "plan"], ["", "</think>ans"], ["", ""]],
+      "unary": ["", "plan</think>ans"]
+    }
+  ]
+}

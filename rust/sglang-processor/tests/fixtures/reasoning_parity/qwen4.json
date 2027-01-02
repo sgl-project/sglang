@@ -1,0 +1,332 @@
+{
+  "parser": "qwen4",
+  "inputs": [
+    {"chunks": ["<th", "ink>plan</think>ans"]},
+    {"chunks": ["<think><think>plan</think>ans"]},
+    {"chunks": ["plan", "<think>mid</think>ans"]},
+    {"chunks": ["plan<tool_call>x</think>ans"]},
+    {"chunks": ["plan</think><think>later</think>ans"]},
+    {"chunks": ["<thi", "nk"], "force_nonempty_content": true},
+    {"chunks": ["only reasoning"], "force_nonempty_content": true},
+    {"previous_content": "part1", "chunks": ["<think>literal</think>ans"]},
+    {"previous_content": "done</think>", "chunks": ["ans"]}
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["", "<th"], ["", "ink>plan</think>ans"], ["", ""]],
+      "unary": ["", "<think>plan</think>ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", "<th"], ["", "ink>plan</think>ans"], ["", ""]],
+      "unary": ["", "<think>plan</think>ans"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["<think>plan", "ans"], ["", ""]],
+      "unary": ["<think>plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["<think>plan", "ans"], ["", ""]],
+      "unary": ["<think>plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", "<think><think>plan</think>ans"], ["", ""]],
+      "unary": ["", "<think><think>plan</think>ans"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", "<think><think>plan</think>ans"], ["", ""]],
+      "unary": ["", "<think><think>plan</think>ans"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", ""], ["<think>mid", "ans"], ["", ""]],
+      "unary": ["plan<think>mid", "ans"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["plan<think>mid", "ans"], ["", ""]],
+      "unary": ["plan<think>mid", "ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["", "plan"], ["", "<think>mid</think>ans"], ["", ""]],
+      "unary": ["", "plan<think>mid</think>ans"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["", "plan"], ["", "<think>mid</think>ans"], ["", ""]],
+      "unary": ["", "plan<think>mid</think>ans"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "steps": [["plan<tool_call>x", "ans"], ["", ""]],
+      "unary": ["plan<tool_call>x", "ans"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "steps": [["plan<tool_call>x", "ans"], ["", ""]],
+      "unary": ["plan<tool_call>x", "ans"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "steps": [["", "plan<tool_call>x</think>ans"], ["", ""]],
+      "unary": ["", "plan<tool_call>x</think>ans"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "steps": [["", "plan<tool_call>x</think>ans"], ["", ""]],
+      "unary": ["", "plan<tool_call>x</think>ans"]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", "<think>later</think>ans"], ["", ""]],
+      "unary": ["plan", "<think>later</think>ans"]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": false,
+      "steps": [["plan", "<think>later</think>ans"], ["", ""]],
+      "unary": ["plan", "<think>later</think>ans"]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": true,
+      "steps": [["", "plan</think><think>later</think>ans"], ["", ""]],
+      "unary": ["", "plan</think><think>later</think>ans"]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": false,
+      "steps": [["", "plan</think><think>later</think>ans"], ["", ""]],
+      "unary": ["", "plan</think><think>later</think>ans"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["", ""], ["<think", ""]],
+      "unary": ["<think", ""]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""], ["", "<think"]],
+      "unary": ["", "<think"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["<think", ""]],
+      "unary": ["<think", ""]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""], ["", "<think"]],
+      "unary": ["", "<think"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "steps": [["", "<thi"], ["", "nk"], ["", ""]],
+      "unary": ["", "<think"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", "<thi"], ["", "nk"], ["", ""]],
+      "unary": ["", "<think"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "steps": [["", "<thi"], ["", "nk"], ["", ""]],
+      "unary": ["", "<think"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", "<thi"], ["", "nk"], ["", ""]],
+      "unary": ["", "<think"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "steps": [["only reasoning", ""], ["", ""]],
+      "unary": ["only reasoning", ""]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["only reasoning", ""], ["", "only reasoning"]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["only reasoning", ""]],
+      "unary": ["only reasoning", ""]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "only reasoning"]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "steps": [["", "only reasoning"], ["", ""]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", "only reasoning"], ["", ""]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "steps": [["", "only reasoning"], ["", ""]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", "only reasoning"], ["", ""]],
+      "unary": ["", "only reasoning"]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": true,
+      "steps": [["<think>literal", "ans"], ["", ""]],
+      "unary": ["<think>literal", "ans"]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": false,
+      "steps": [["<think>literal", "ans"], ["", ""]],
+      "unary": ["<think>literal", "ans"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": true,
+      "steps": [["", "<think>literal</think>ans"], ["", ""]],
+      "unary": ["", "<think>literal</think>ans"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": false,
+      "steps": [["", "<think>literal</think>ans"], ["", ""]],
+      "unary": ["", "<think>literal</think>ans"]
+    },
+    {
+      "input": 8,
+      "force": true,
+      "stream": true,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    },
+    {
+      "input": 8,
+      "force": true,
+      "stream": false,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    },
+    {
+      "input": 8,
+      "force": false,
+      "stream": true,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    },
+    {
+      "input": 8,
+      "force": false,
+      "stream": false,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    }
+  ]
+}

@@ -1,0 +1,329 @@
+{
+  "parser": "minimax-m3",
+  "inputs": [
+    {"chunks": ["  \n", "</mm:think>hello"]},
+    {"chunks": ["</mm:think>hello"]},
+    {"chunks": ["</mm:", "think>hello"]},
+    {"chunks": ["  \n", "hello"]},
+    {"chunks": ["   "]},
+    {"chunks": ["<mm:", "think>plan</mm:", "think>ans"]},
+    {"chunks": ["plan</mm:think>ans"]},
+    {"chunks": ["only thought"], "force_nonempty_content": true},
+    {"previous_content": "<mm:think>still", "chunks": [" more</mm:think>ans"]},
+    {"previous_content": "done</mm:think>", "chunks": ["</mm:think>ans"]}
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["  \n", ""], ["", "hello"], ["", ""]],
+      "unary": ["  \n", "hello"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["  \n", "hello"], ["", ""]],
+      "unary": ["  \n", "hello"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", "hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", "</mm:think>hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", "</mm:think>hello"], ["", ""]],
+      "unary": ["", "hello"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "steps": [["  \n", ""], ["hello", ""], ["", ""]],
+      "unary": ["  \nhello", ""]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["  \nhello", ""]],
+      "unary": ["  \nhello", ""]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", "  \nhello"], ["", ""]],
+      "unary": ["", "  \nhello"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", "  \nhello"], ["", ""]],
+      "unary": ["", "  \nhello"]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": true,
+      "steps": [["   ", ""], ["", ""]],
+      "unary": ["   ", ""]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["   ", ""]],
+      "unary": ["   ", ""]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", ""]],
+      "unary": ["", "   "]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", ""]],
+      "unary": ["", "   "]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "steps": [["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "steps": [["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "steps": [["", "plan</mm:think>ans"], ["", ""]],
+      "unary": ["", "plan</mm:think>ans"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "steps": [["", "plan</mm:think>ans"], ["", ""]],
+      "unary": ["", "plan</mm:think>ans"]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": true,
+      "steps": [["only thought", ""], ["", ""]],
+      "unary": ["only thought", ""]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["only thought", ""], ["", "only thought"]],
+      "unary": ["", "only thought"]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["only thought", ""]],
+      "unary": ["only thought", ""]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "only thought"]],
+      "unary": ["", "only thought"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": true,
+      "steps": [["", "only thought"], ["", ""]],
+      "unary": ["", "only thought"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", "only thought"], ["", ""]],
+      "unary": ["", "only thought"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": false,
+      "steps": [["", "only thought"], ["", ""]],
+      "unary": ["", "only thought"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", "only thought"], ["", ""]],
+      "unary": ["", "only thought"]
+    },
+    {
+      "input": 8,
+      "force": true,
+      "stream": true,
+      "steps": [[" more", "ans"], ["", ""]],
+      "unary": [" more", "ans"]
+    },
+    {
+      "input": 8,
+      "force": true,
+      "stream": false,
+      "steps": [[" more", "ans"], ["", ""]],
+      "unary": [" more", "ans"]
+    },
+    {
+      "input": 8,
+      "force": false,
+      "stream": true,
+      "steps": [[" more", "ans"], ["", ""]],
+      "unary": [" more", "ans"]
+    },
+    {
+      "input": 8,
+      "force": false,
+      "stream": false,
+      "steps": [[" more", "ans"], ["", ""]],
+      "unary": [" more", "ans"]
+    },
+    {
+      "input": 9,
+      "force": true,
+      "stream": true,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    },
+    {
+      "input": 9,
+      "force": true,
+      "stream": false,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    },
+    {
+      "input": 9,
+      "force": false,
+      "stream": true,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    },
+    {
+      "input": 9,
+      "force": false,
+      "stream": false,
+      "steps": [["", "ans"], ["", ""]],
+      "unary": ["", "ans"]
+    }
+  ]
+}
