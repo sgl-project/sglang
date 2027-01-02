@@ -343,7 +343,7 @@ inline bool getEnvEnablePDL() {
 #define WARP_SIZE 32
 #else
 // Host code sizes launches and picks kernel templates with WARP_SIZE too, so for
-// wave32 targets (gfx1250) setup_rocm.py passes the wave size to both passes.
+// wave32 targets (gfx1151, gfx1250) setup_rocm.py passes the wave size to both passes.
 #if defined(SGL_ROCM_WARP_SIZE)
 #define WARP_SIZE SGL_ROCM_WARP_SIZE
 #elif defined(__GFX9__) || !defined(__HIP_DEVICE_COMPILE__)
