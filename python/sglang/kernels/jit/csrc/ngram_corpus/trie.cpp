@@ -13,7 +13,7 @@ namespace sglang {
 
 namespace ngram {
 
-Trie::Trie(size_t capacity, const Param& param) : param_(param) {
+Trie::Trie(size_t capacity, const Param& param) : param_(param), track_sorted_children_(param.match_type == "PROB") {
   nodes_.resize(capacity);
   for (auto& node : nodes_) {
     node_pool_.emplace_back(&node);
@@ -48,12 +48,18 @@ void Trie::insert(const int32_t* tokens, size_t len) {
         node->parent_lru_pos = cursor->lru.begin();
         node->global_lru_pos = --global_lru_.end();
         node->freq = 1;
-        cursor->sorted_children.insert(node);
+        if (track_sorted_children_) {
+          cursor->sorted_children.insert(node);
+        }
       } else {
         auto node = iter->second;
-        cursor->sorted_children.erase(node);
+        if (track_sorted_children_) {
+          cursor->sorted_children.erase(node);
+        }
         node->freq++;
-        cursor->sorted_children.insert(node);
+        if (track_sorted_children_) {
+          cursor->sorted_children.insert(node);
+        }
         cursor->lru.splice(cursor->lru.begin(), cursor->lru, node->parent_lru_pos);
       }
       cursor = iter->second;
@@ -86,7 +92,9 @@ void Trie::squeeze(size_t count) {
     }
 
     last->parent->lru.erase(last->parent_lru_pos);
-    last->parent->sorted_children.erase(last);
+    if (track_sorted_children_) {
+      last->parent->sorted_children.erase(last);
+    }
     last->parent->child.erase(last->token);
     retireNode(last);
 
