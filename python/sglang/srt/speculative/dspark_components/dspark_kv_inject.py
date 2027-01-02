@@ -2,7 +2,10 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
-from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
+from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
+    build_ring_prefill_swa_loc,
+    swa_ring_rows,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     build_ring_commit_inject_layout,
@@ -16,6 +19,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     compute_position,
     compute_spec_mrope_positions,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
 
@@ -100,7 +104,7 @@ class TargetHiddenKvInjector:
         draft_seq_lens = torch.tensor(
             batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
         ).to(device, non_blocking=True)
-        positions, _ = compute_position(
+        positions, extend_start_loc = compute_position(
             self.model_runner.prefill_attention_backend_str,
             draft_seq_lens,
             ctx_lens,
@@ -130,38 +134,55 @@ class TargetHiddenKvInjector:
             return PrefillPlacement(
                 cache_loc, positions, None, None, None, mrope_positions
             )
-        # A SWA ring is keyed by (draft req slot, position); thread the per-token
-        # state_slot + the req's final position so the injector keeps only the
-        # last SWA window (older prefill tokens share a ring slot and would race).
-        state_slot = final_pos = None
-        if self.swa_ring_size is not None:
-            repeats = ctx_lens.to(torch.int64)
-            num_tokens = sum(batch.extend_lens)
-            state_slot = torch.repeat_interleave(
-                batch.req_pool_indices.to(device=device, dtype=torch.int64),
-                repeats,
-                output_size=num_tokens,
-            )
-            final_pos = torch.repeat_interleave(
-                (draft_seq_lens + ctx_lens - 1).to(torch.int64),
-                repeats,
-                output_size=num_tokens,
-            )
         # The draft KV goes to the slots the target prefill writes.
         iteration_ids = self.model_runner.runner_ids.own_plan(batch)
         cache_loc = self.ids_for(iteration_ids)
         pool = self.draft_model_runner.token_to_kv_pool
-        swa_loc = None
+        state_slot = final_pos = swa_loc = None
         if hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
-            swa_loc = self.committed_swa_loc(
-                pool=pool,
-                cache_loc=cache_loc.to(torch.int64),
-                positions=positions.to(torch.int64),
-                cache_loc_2d=None,
-                commit_lens=None,
-                state_slot=state_slot,
-                final_pos=final_pos,
-            )
+            if pool.swa_req_ring_size is not None:
+                num_tokens = sum(batch.extend_lens)
+                if positions.is_cuda and get_platform().is_cuda:
+                    swa_loc = build_ring_prefill_swa_loc(
+                        req_pool_indices=batch.req_pool_indices.to(
+                            device=device, non_blocking=True
+                        ),
+                        prefix_lens=draft_seq_lens,
+                        extend_lens=ctx_lens,
+                        extend_start_loc=extend_start_loc,
+                        positions=positions,
+                        num_tokens=num_tokens,
+                        ring_size=pool.swa_req_ring_size,
+                        sliding_window=pool.sliding_window,
+                    )
+                else:
+                    repeats = ctx_lens.to(torch.int64)
+                    state_slot = torch.repeat_interleave(
+                        batch.req_pool_indices.to(device=device, dtype=torch.int64),
+                        repeats,
+                        output_size=num_tokens,
+                    )
+                    final_pos = torch.repeat_interleave(
+                        (draft_seq_lens + ctx_lens - 1).to(torch.int64),
+                        repeats,
+                        output_size=num_tokens,
+                    )
+                    swa_loc = self._ring_inject_loc(
+                        pool=pool,
+                        positions=positions,
+                        cache_loc_2d=None,
+                        commit_lens=None,
+                        state_slot=state_slot,
+                        final_pos=final_pos,
+                    )
+            else:
+                swa_loc = self.committed_swa_loc(
+                    pool=pool,
+                    cache_loc=cache_loc.to(torch.int64),
+                    positions=positions.to(torch.int64),
+                    cache_loc_2d=None,
+                    commit_lens=None,
+                )
         else:
             swa_loc = iteration_ids.write_ids(
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW

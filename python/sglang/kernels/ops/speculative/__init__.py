@@ -97,6 +97,12 @@ register_op(
     module="dspark.markov_sample",
 )
 register_op(
+    "speculative.build_ring_prefill_swa_loc",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dspark.dspark_attn_metadata",
+)
+register_op(
     "speculative.resolve_draft_params_by_slot_triton",
     KernelBackend.TRITON,
     module="dspark.draft_params",
