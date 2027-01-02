@@ -377,6 +377,48 @@ def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
     )
 
 
+@pytest.mark.parametrize("split_k,shared", [(1, False), (2, False), (1, True)])
+def test_shrink_scratch(split_k, shared):
+    # Two slices, one valid row, one invalid expert and one disabled adapter.
+    with torch.device(get_device()):
+        x = torch.ones(3, 128, dtype=torch.float16)
+        a = torch.ones(2, 1, 16, 128, dtype=x.dtype)
+        b = torch.ones(2, 1, 64, 16, dtype=x.dtype)
+        out = torch.full((3, 1, 128), 8.0, dtype=x.dtype)
+        ids = torch.full((2, 128), 3, dtype=torch.int32)
+        ids[0, 0], ids[0, 64], ids[1, 0] = 0, 1, 2
+        experts = torch.tensor([[0, -1], [0, -1]], dtype=torch.int32)
+        counts = torch.tensor([128, 64], dtype=torch.int32)
+        enabled = torch.tensor([1, 0], dtype=torch.int32)
+        adapters = torch.arange(2, dtype=torch.int32)
+        weights = torch.ones(3, 1)
+        dirty = torch.full((2, 3, 1, 16), float("nan"), dtype=x.dtype)
+    with mock.patch.object(moe_lora_mod, "torch", wraps=torch) as ops:
+        ops.uint64 = torch.uint64
+        ops.empty.return_value = dirty
+        fused_moe_lora(
+            out,
+            x,
+            [a, a * 2],
+            [b, b],
+            weights,
+            ids,
+            experts,
+            counts,
+            16,
+            1,
+            adapters,
+            enabled,
+            *(64, 16, 64, 8, 4, 2, split_k),
+            *(64, 64, 16, 8, 4, 2, 1),
+            shared_outer=shared,
+        )
+    assert ops.empty.called == (split_k == 1 and not shared)
+    torch.testing.assert_close(out[0, :, :64], torch.full_like(out[0, :, :64], 2056))
+    torch.testing.assert_close(out[0, :, 64:], torch.full_like(out[0, :, 64:], 4104))
+    torch.testing.assert_close(out[1:], torch.full_like(out[1:], 8))
+
+
 @pytest.mark.parametrize("supports_pdl", [False, True])
 def test_expand_preserves_pdl_launch_flags(supports_pdl):
     captured = {}

@@ -477,6 +477,7 @@ def _fused_moe_lora(
     expand_split_k: int,
     mul_routed_weight: bool = False,
     offset: int = 0,
+    shared_outer: bool = False,
 ) -> None:
     assert len(lora_a_stacked) == len(lora_b_stacked) > 0
     assert (
@@ -509,7 +510,9 @@ def _fused_moe_lora(
     input_is_expanded = qcurr_hidden_states.shape[0] == M * top_k_num
     shrink_top_k_divisor = 1 if input_is_expanded else top_k_num
 
-    a_intermediate_cache1 = torch.zeros(
+    # Expand reads only routes written by shrink. Split-K atomics need zeros.
+    allocate = torch.empty if shrink_split_k == 1 and not shared_outer else torch.zeros
+    a_intermediate_cache1 = allocate(
         (num_slices, M, top_k_num, max_lora_rank),
         dtype=output.dtype,
         device=device,
@@ -609,6 +612,7 @@ def _fused_moe_lora_fake(
     expand_split_k: int,
     mul_routed_weight: bool = False,
     offset: int = 0,
+    shared_outer: bool = False,
 ) -> None:
     return
 
