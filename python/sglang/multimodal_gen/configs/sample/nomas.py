@@ -36,6 +36,17 @@ class NomasSamplingParams(SamplingParams):
     norm_extrinsics: list | None = None
 
     @classmethod
+    def request_extra_types(cls) -> tuple[type, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.denoise_loop import (
+            NomasSegmentCondition,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.request_validation import (
+            NomasSegment,
+        )
+
+        return (NomasSegment, NomasSegmentCondition)
+
+    @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
         return super().video_request_extra_fields() | frozenset(
             {"segments", "continuation_prompts", "prompt_format", "norm_extrinsics"}

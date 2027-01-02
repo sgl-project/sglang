@@ -19,7 +19,7 @@ class TestSchedulerAllocatorMemory(unittest.TestCase):
         scheduler.swa_tokens_per_layer = None
         scheduler.window_token_capacities.return_value = {}
         scheduler.tp_worker.graph_memory_usage = None
-        scheduler.draft_worker = None
+        scheduler.spec_worker = None
         self.controller = internal_state.SchedulerInternalStateController(
             scheduler, record_step_time=False
         )

@@ -117,6 +117,22 @@ def test_qwen_image_decode_drops_its_cache_when_it_fails():
     _assert_empty(vae._feat_map)
 
 
+@torch.no_grad()
+def test_qwen_tiled_image_matches_first_frame_of_cached_decode():
+    vae = _qwen()
+    vae.vae_config.post_init()
+    vae.enable_tiling(
+        tile_sample_min_height=24,
+        tile_sample_min_width=24,
+        tile_sample_stride_height=16,
+        tile_sample_stride_width=16,
+    )
+    z = torch.randn(1, Z_DIM, 2, 4, 5)
+    image = vae.tiled_decode(z[:, :, :1]).sample
+    video = vae.tiled_decode(z).sample
+    torch.testing.assert_close(image, video[:, :, :1], rtol=0, atol=0)
+
+
 def test_qwen_image_encode_drops_its_cache_when_it_fails():
     vae = _qwen()
     _fail_on_second_call(vae.encoder)

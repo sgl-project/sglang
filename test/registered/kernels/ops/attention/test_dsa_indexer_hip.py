@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -76,6 +77,9 @@ def _store(pool, loc, key) -> torch.Tensor:
     dsa_indexer._use_aiter_preshuffle, "needs SGLANG_USE_AITER=1 and preshuffle"
 )
 class TestDSAIndexerHip(CustomTestCase):
+    @unittest.skipIf(
+        is_gfx1250_supported(), "index-K sharding under DCP is gfx950-only"
+    )
     def test_dcp_store_keeps_this_ranks_tokens(self):
         """A rank's index-K equals a DCP1 store of only the tokens it owns
         (slot % N == rank) at row slot // N."""

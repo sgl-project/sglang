@@ -3,6 +3,7 @@ from typing import Optional
 
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
 
@@ -223,3 +224,25 @@ def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
     if isinstance(vision_config, dict):
         vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
     return normalized
+
+
+def _configure_qwen4_exp_draft(model_config) -> None:
+    from sglang.srt.hf_transformers import get_hf_text_config
+
+    # The target's ModelConfig shares this hf_config object; deep-copy before
+    # the MTP rewrites below so the target keeps its full depth.
+    model_config.hf_config = copy.deepcopy(model_config.hf_config)
+    model_config.hf_text_config = get_hf_text_config(model_config.hf_config)
+    model_config.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
+    text_config = model_config.hf_text_config
+    text_config.num_nextn_predict_layers = 1
+    # layers_block_type follows layer_types, not num_hidden_layers, so both
+    # must shrink for the draft's full_attention_layer_ids to be [0].
+    text_config.num_hidden_layers = 1
+    text_config.layer_types = ["full_attention"]
+    text_config.full_attention_interval = 1
+
+
+register_draft_model_config(
+    "Qwen4ExpForConditionalGeneration", _configure_qwen4_exp_draft
+)

@@ -53,6 +53,7 @@ class LinearAttnKernelBackend(Enum):
     PTX_KDA = "ptx_kda"
     HELION = "helion"
     INTEL_XPU = "intel_xpu"
+    INTEL_AMX = "intel_amx"
     AITER = "aiter"
     CUSTOM = "custom"
 
@@ -89,6 +90,9 @@ class LinearAttnKernelBackend(Enum):
 
     def is_intel_xpu(self):
         return self == LinearAttnKernelBackend.INTEL_XPU
+
+    def is_intel_amx(self):
+        return self == LinearAttnKernelBackend.INTEL_AMX
 
     def is_aiter(self):
         return self == LinearAttnKernelBackend.AITER

@@ -22,9 +22,15 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatchOutput,
 )
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKConfig
-from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    RoutingMethodType,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.models.glm4_moe import Glm4MoeSparseMoeBlock
+from sglang.srt.models.minicpm5 import MiniCPM5Moe
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -187,6 +193,90 @@ class TestFusedSharedExpertScaling(CustomTestCase):
         torch.testing.assert_close(
             weights[:, :8].gather(-1, order), ref_weights.gather(-1, ref_order)
         )
+
+    def test_model_shared_scaling_matches_ep_layout(self):
+        """Standard EP must scale fused shared slots by 1 / ep_size."""
+        scenarios = (
+            (4, MoeA2ABackend.NONE, 0.25, 0.25),
+            (1, MoeA2ABackend.NONE, None, 1.0),
+            (4, MoeA2ABackend.MEGAMOE, None, 1.0),
+        )
+        experts = SimpleNamespace(
+            runner_backend=None,
+            routing_method_type=RoutingMethodType.DeepSeekV3,
+            should_fuse_routed_scaling_factor_in_topk=False,
+        )
+
+        def make_experts(**_):
+            return experts
+
+        config = SimpleNamespace(
+            num_experts_per_tok=2,
+            routed_scaling_factor=1.0,
+            n_routed_experts=16,
+            n_shared_experts=1,
+            hidden_size=8,
+            moe_intermediate_size=16,
+            hidden_act="silu",
+            norm_topk_prob=True,
+            n_group=4,
+            topk_group=2,
+        )
+        with (
+            get_context().override_server_args(),
+            get_model().override(
+                shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
+            ),
+            patch.object(topk_module, "_is_cuda", False),
+            patch.object(topk_module, "_is_hip", False),
+            patch.object(topk_module, "_use_aiter", False),
+            patch.object(
+                topk_module,
+                "biased_grouped_topk",
+                topk_module.biased_grouped_topk_impl.eager,
+            ),
+            patch(
+                "sglang.srt.models.glm4_moe.get_moe_impl_class",
+                return_value=make_experts,
+            ),
+            patch(
+                "sglang.srt.models.minicpm5.get_moe_impl_class",
+                return_value=make_experts,
+            ),
+        ):
+            for ep_size, backend, expected_factor, expected_weight in scenarios:
+                with (
+                    get_flags().moe.override(a2a_backend=backend),
+                    get_parallel().override(
+                        tp_size=ep_size,
+                        attn_tp_size=ep_size,
+                        moe_ep_size=ep_size,
+                        moe_ep_rank=0,
+                    ),
+                ):
+                    for model_cls in (Glm4MoeSparseMoeBlock, MiniCPM5Moe):
+                        with self.subTest(
+                            model=model_cls.__name__,
+                            ep_size=ep_size,
+                            backend=backend,
+                        ):
+                            model = model_cls(config, layer_id=0)
+                            model.gate.e_score_correction_bias.data.zero_()
+                            cfg = model.topk.topk_config
+                            cfg.allow_routed_experts_capture = False
+                            output = topk_module.select_experts(
+                                torch.zeros(2, 8),
+                                torch.zeros(2, 16),
+                                cfg,
+                            )
+                            self.assertEqual(
+                                cfg.fused_shared_experts_scaling_factor,
+                                expected_factor,
+                            )
+                            torch.testing.assert_close(
+                                output.topk_weights[:, -1],
+                                torch.full((2,), expected_weight),
+                            )
 
 
 class TestKtRoutedScaling(CustomTestCase):
