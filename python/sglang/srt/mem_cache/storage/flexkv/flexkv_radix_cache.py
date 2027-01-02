@@ -336,12 +336,17 @@ class FlexKVRadixCache(RadixCache):
             return None
 
         allocator = self.token_to_kv_pool_allocator
-        if shares_memory(allocator):
-            # The allocation takes these tokens in every sub-pool, as a decode does.
-            evict_to_free_tokens(self, allocator, uncached_len)
-        elif allocator.available_size() < uncached_len:
-            self.evict(EvictParams(num_tokens=uncached_len))
-        token_slots = allocator.alloc(uncached_len)
+        # Pin last_node before eviction: the loaded tokens attach under it.
+        self.inc_lock_ref(last_node)
+        try:
+            if shares_memory(allocator):
+                # The allocation takes these tokens in every sub-pool, as a decode does.
+                evict_to_free_tokens(self, allocator, uncached_len)
+            elif allocator.available_size() < uncached_len:
+                self.evict(EvictParams(num_tokens=uncached_len))
+            token_slots = allocator.alloc(uncached_len)
+        finally:
+            self.dec_lock_ref(last_node)
         if token_slots is None:
             return None
 
