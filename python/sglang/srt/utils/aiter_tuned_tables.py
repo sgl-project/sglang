@@ -11,6 +11,7 @@ import functools
 import glob
 import hashlib
 import logging
+import mmap
 import os
 import tempfile
 from typing import Optional, Sequence
@@ -40,6 +41,7 @@ class AiterTable(msgspec.Struct, frozen=True):
     env: str
     key_cols: tuple
     kernel_cols: tuple
+    ck_module: Optional[str] = None  # the aiter module holding the table's CK kernels
 
     @property
     def attr(self) -> str:
@@ -57,6 +59,7 @@ A8W8_BLOCKSCALE_BPRESHUFFLE = AiterTable(
     env="AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
     key_cols=("gfx", "cu_num", "M", "N", "K"),
     kernel_cols=_GEMM_KERNEL_COLS,
+    ck_module="module_gemm_a8w8_blockscale_bpreshuffle",
 )
 A8W8_BPRESHUFFLE = AiterTable(
     name="a8w8_bpreshuffle",
@@ -196,9 +199,27 @@ def uses_flydsl(rows, kernel_cols):
     return flydsl
 
 
+def _unbuilt_ck_kernels(module: str, names: Sequence[str]) -> set:
+    """The CK kernels of ``names`` that the built aiter ``module`` lacks. It holds only those
+    of aiter's own rows for the build targets and raises on any other name. Empty when it is
+    not built yet, since aiter then compiles it with the in-tree rows."""
+    from aiter.jit.core import get_user_jit_dir
+
+    path = os.path.join(get_user_jit_dir(), module + ".so")
+    if not os.path.exists(path):
+        return set()
+    with (
+        open(path, "rb") as f,
+        mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as so,
+    ):
+        # NUL-terminated, so a name that starts another one does not match it
+        return {n for n in names if so.find(n.encode() + b"\0") < 0}
+
+
 def read_intree_rows(table: AiterTable, csvs: Sequence[str]):
     """The rows of ``csvs`` this runtime can use: a hipBLASLt row's solution index belongs
-    to the ROCm in its ``rocm`` column, and a FlyDSL row needs an aiter that imports FlyDSL."""
+    to the ROCm in its ``rocm`` column, a FlyDSL row needs an aiter that imports FlyDSL, and
+    a CK row a kernel that the built aiter holds."""
     import pandas as pd
 
     from sglang.srt.utils.device import get_hip_version
@@ -215,6 +236,21 @@ def read_intree_rows(table: AiterTable, csvs: Sequence[str]):
                 int(flydsl.sum()),
             )
             rows = rows[~flydsl]
+    if table.ck_module:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        ck = (rows["libtype"] == "ck") & (rows["gfx"] == get_gfx_runtime())
+        unbuilt = _unbuilt_ck_kernels(
+            table.ck_module, rows.loc[ck, "kernelName"].unique()
+        )
+        skip = ck & rows["kernelName"].isin(unbuilt)
+        if skip.any():
+            logger.info(
+                "aiter %s: %d CK rows skipped; this aiter was built without their kernels",
+                table.name,
+                int(skip.sum()),
+            )
+            rows = rows[~skip]
     if "rocm" in rows.columns:
         rocm = ".".join(map(str, get_hip_version()[:2]))
         other = rows["rocm"].notna() & (rows["rocm"] != rocm)
