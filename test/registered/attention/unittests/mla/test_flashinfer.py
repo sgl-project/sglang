@@ -1,9 +1,11 @@
+import copy
 import unittest
 
 import torch
 
 from sglang.test.kits.attention_unittest import case_checks, mla_cases
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
+    build_mla_attention_fixture,
     make_mla_cases,
     run_mla_attention_case,
 )
@@ -14,6 +16,7 @@ from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_runner i
     run_mla_eagle_draft_cuda_graph_runner_case,
 )
 from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_runner import (
+    _prepare_spec_verify_batch,
     run_mla_eagle_verify_case,
     run_mla_eagle_verify_cuda_graph_case,
 )
@@ -148,6 +151,47 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
                     topk=topk,
                     **MLA_SHAPE_KWARGS,
                 )
+
+    def test_overlapping_verify_metadata(self):
+        """A queued verify step must see its own lengths and offsets."""
+        case, topk = self.EAGLE_VERIFY_CUDA_GRAPH_CASES[0]
+        fixture = build_mla_attention_fixture(
+            self,
+            case,
+            disable_cuda_graph=False,
+            runner_batch_size=case.batch_size,
+            **MLA_SHAPE_KWARGS,
+        )
+        backend = fixture.backend
+        batch = fixture.forward_batch
+        _prepare_spec_verify_batch(
+            case, batch, topk=topk, device="cuda", spec_kind="eagle"
+        )
+        other = copy.copy(batch)
+        other.seq_lens = batch.seq_lens - 1
+        other.seq_lens_cpu = batch.seq_lens_cpu - 1
+        other.seq_lens_sum = batch.seq_lens_sum - case.batch_size
+        backend.init_cuda_graph_state(
+            max_bs=case.batch_size, max_num_tokens=case.num_input_tokens
+        )
+        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        backend.init_forward_metadata_out_graph(batch)
+        torch.cuda.synchronize()
+
+        # Keep both plans queued behind work on the same stream.
+        torch.cuda._sleep(40_000_000)
+        backend.init_forward_metadata_out_graph(batch)
+        wrapper = backend.prefill_cuda_graph_metadata[case.batch_size]
+        lengths = wrapper._kv_len_arr_buf.clone()
+        offsets = wrapper._kv_indptr_buf.clone()
+        backend.init_forward_metadata_out_graph(other)
+
+        expected = batch.seq_lens_cpu + batch.spec_info.draft_token_num
+        torch.testing.assert_close(lengths.cpu(), expected)
+        torch.testing.assert_close(
+            offsets[1:].cpu(), expected.cumsum(0, dtype=torch.int32)
+        )
+        torch.testing.assert_close(wrapper._kv_len_arr_buf.cpu(), expected - 1)
 
     def test_runner_mode_eagle_draft_cuda_graph_runner_cases(self):
         # Backend gate (KNOWN_FAILURES.md §3): FlashInfer MLA multi-step
