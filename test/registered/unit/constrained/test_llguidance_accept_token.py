@@ -34,6 +34,7 @@ class TestGuidanceAcceptTokenReject(CustomTestCase):
         with self.assertRaises(ValueError):
             grammar.accept_token(self._tok("x"))
         self.assertFalse(grammar.ll_matcher.is_error())
+        self.assertEqual(grammar.current_token, self._tok("a"))
         # Still parked after "a": both continuations stay reachable.
         grammar.accept_token(self._tok("b"))
         grammar.rollback(1)
