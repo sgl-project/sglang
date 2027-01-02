@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     release_intermediates: bool = False,
+    logical_num_tokens: Optional[int] = None,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -98,6 +99,7 @@ def chunk_gated_delta_rule_fwd(
         scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=o_chunk_indices,
+        logical_num_tokens=logical_num_tokens,
         out=out,
         output_indices=output_indices,
     )
@@ -135,13 +137,13 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_indices: Optional[torch.Tensor] = None,
         track_state: Optional[torch.Tensor] = None,
         track_chunk_idx: Optional[torch.Tensor] = None,
+        logical_num_tokens: Optional[int] = None,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)
 
-        # Caller-built tables (CUDA-graph capture) also serve chunk_fwd_o; without
-        # them chunk_fwd_o derives its own for its token-count dependent chunk size.
+        # chunk_fwd_o may use a smaller tile when it builds its own table.
         o_chunk_indices = chunk_indices
         if chunk_indices is None and cu_seqlens is not None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
@@ -159,6 +161,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             inplace_update=inplace_update,
             chunk_offsets=chunk_offsets,
             o_chunk_indices=o_chunk_indices,
+            logical_num_tokens=logical_num_tokens,
             out=out,
             output_indices=output_indices,
             track_state=track_state,
@@ -188,6 +191,7 @@ def chunk_gated_delta_rule(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    logical_num_tokens: Optional[int] = None,
 ):
     r"""
     Args:
@@ -227,6 +231,8 @@ def chunk_gated_delta_rule(
             chunk boundary given by `track_chunk_idx` (a prefix-cache checkpoint). Default: `None`.
         track_chunk_idx (Optional[torch.Tensor]):
             Per-sequence chunk index of that boundary; passed together with `track_state`.
+        logical_num_tokens (Optional[int]):
+            Host value of cu_seqlens[-1]. Omit for graph tables that change on replay.
 
     Returns:
         o (torch.Tensor):
@@ -345,6 +351,7 @@ def chunk_gated_delta_rule(
         output_indices,
         track_state,
         track_chunk_idx,
+        logical_num_tokens,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

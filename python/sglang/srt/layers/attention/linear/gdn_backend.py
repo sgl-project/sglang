@@ -1945,6 +1945,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
             chunk_indices=forward_metadata.gdn_chunk_indices,
             chunk_offsets=forward_metadata.gdn_chunk_offsets,
+            logical_num_tokens=forward_metadata.logical_num_tokens,
             state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
             num_state_checkpoints=forward_metadata.num_state_checkpoints,
             state_checkpoint_every_n_tokens=forward_metadata.state_checkpoint_every_n_tokens,

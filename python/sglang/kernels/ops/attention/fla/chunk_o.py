@@ -261,6 +261,7 @@ def chunk_fwd_o(
     chunk_indices: Optional[torch.LongTensor] = None,
     out: Optional[torch.Tensor] = None,
     output_indices: Optional[torch.Tensor] = None,
+    logical_num_tokens: Optional[int] = None,
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
@@ -282,10 +283,15 @@ def chunk_fwd_o(
     # Measured on gfx950 only; other targets keep the upstream launch.
     use_hip_gdn_tuning = is_gfx95_supported() and g is not None and K == V == 128
     if out is None:
-        # Caller-built static chunk tables can leave padded tail rows unwritten.
+        # Graph replay can leave tail rows unwritten even if capture filled the bucket.
+        full_coverage = (
+            cu_seqlens is None
+            or not caller_chunk_indices
+            or logical_num_tokens == v.shape[1]
+        )
         o = (
             torch.empty_like(v)
-            if use_hip_gdn_tuning and not caller_chunk_indices
+            if use_hip_gdn_tuning and full_coverage
             else torch.zeros_like(v)
         )
     else:

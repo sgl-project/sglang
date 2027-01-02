@@ -484,6 +484,7 @@ class TestGdnContracts(CustomTestCase):
         self.assertFalse(fused(head_q_dim=64))
 
     def test_chunk_o_tuning_only_on_gfx950(self):
+        """gfx950 skips zeroing for exact eager batches and keeps padded tails zero."""
         from sglang.kernels.ops.attention.fla import chunk_o
 
         q = k = torch.zeros(1, 64, 2, 128)
@@ -491,29 +492,41 @@ class TestGdnContracts(CustomTestCase):
         h = torch.zeros(1, 1, 2, 128, 128)
         g = torch.zeros(1, 64, 2)
 
-        def launch(gfx950, **kwargs):
+        def check(gfx950, config, fill, **kwargs):
             kernel = mock.MagicMock()
             with (
                 mock.patch.object(chunk_o, "is_gfx95_supported", return_value=gfx950),
                 mock.patch.object(chunk_o, "chunk_fwd_kernel_o", kernel),
-                mock.patch.object(chunk_o.torch, "empty_like", wraps=torch.empty_like),
-                mock.patch.object(chunk_o.torch, "zeros_like", wraps=torch.zeros_like),
+                mock.patch.object(
+                    torch, "empty_like", lambda t: torch.full_like(t, 77)
+                ),
             ):
-                chunk_o.chunk_fwd_o(q, k, v, h, **kwargs)
-                call = kernel.__getitem__.return_value.call_args.kwargs
-                config = tuple(call[n] for n in ("BK", "BV", "num_warps", "num_stages"))
-                return config, chunk_o.torch.empty_like.called
+                out = chunk_o.chunk_fwd_o(q, k, v, h, **kwargs)
+            torch.testing.assert_close(out, torch.full_like(v, fill))
+            call = kernel.__getitem__.return_value.call_args.kwargs
+            keys = ("BK", "BV", "num_warps", "num_stages")
+            self.assertEqual(tuple(call[n] for n in keys), config)
 
-        upstream = ((128, 64, 4, 2), False)
-        self.assertEqual(launch(True, g=g), ((64, 128, 2, 3), True))
-        # Caller-built static chunk tables may leave padded tail rows unwritten.
-        self.assertEqual(
-            launch(True, g=g, chunk_indices=torch.zeros((1, 2), dtype=torch.long)),
-            ((64, 128, 2, 3), False),
-        )
-        # MI300 and other targets keep the upstream launch and zero-filled output.
-        self.assertEqual(launch(False, g=g), upstream)
-        self.assertEqual(launch(True, g=None), upstream)
+        tuned = (64, 128, 2, 3)
+        upstream = (128, 64, 4, 2)
+        check(True, tuned, 77, g=g)
+        check(False, upstream, 0, g=g)
+        check(True, upstream, 0, g=None)
+        for tokens, indices, host_count, fill in (
+            (64, None, None, 77),
+            (64, [[0, 0]], 64, 77),
+            (61, [[0, 0]], 61, 0),
+            (61, [[0, 0], [0, 1]], None, 0),
+        ):
+            check(
+                True,
+                tuned,
+                fill,
+                g=g,
+                cu_seqlens=torch.tensor([0, tokens]),
+                chunk_indices=None if indices is None else torch.tensor(indices),
+                logical_num_tokens=host_count,
+            )
 
 
 if __name__ == "__main__":

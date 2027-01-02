@@ -328,13 +328,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "packed GDN state checkpoints need the gfx950 Gluon prefill "
                 "(128-dim heads, no mapped output or prefill-graph tables)"
             )
-        # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
-        graph_table_args = {}
-        if kwargs.get("chunk_indices") is not None:
-            graph_table_args = {
-                "chunk_indices": kwargs["chunk_indices"],
-                "chunk_offsets": kwargs["chunk_offsets"],
-            }
+        chunk_args = {}
         if is_cpu():
             if not inplace_update:
                 raise NotImplementedError(
@@ -351,6 +345,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
+        else:
+            chunk_args = {
+                "chunk_indices": kwargs.get("chunk_indices"),
+                "chunk_offsets": kwargs.get("chunk_offsets"),
+                "logical_num_tokens": kwargs.get("logical_num_tokens"),
+            }
 
         return chunk_gated_delta_rule(
             q=q,
@@ -365,7 +365,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **recurrent_state_indices_args,
             **inplace_update_args,
             **track_args,
-            **graph_table_args,
+            **chunk_args,
             **output_args,
         )
 
