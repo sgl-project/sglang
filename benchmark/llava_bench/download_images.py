@@ -1,4 +1,5 @@
 import os
+import subprocess
 
 # Create the 'images' directory if it doesn't exist
 if not os.path.exists("images"):
@@ -15,6 +16,6 @@ for i in range(1, 25):
     image_path = "images/" + image_number + ".jpg"
 
     # Download the image using wget
-    os.system(f"wget -O {image_path} {image_url}")
+    subprocess.run(["wget", "-O", image_path, image_url], check=True)
 
 print("Download complete.")
