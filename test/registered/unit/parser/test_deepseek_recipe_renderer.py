@@ -1,7 +1,13 @@
 import unittest
 
 from sglang.srt.parser import deepseek_recipe_renderer as renderer
-from sglang.srt.parser.deepseek_recipe_output import DeepSeekRecipeOutputParser
+from sglang.srt.parser.deepseek_recipe_output import (
+    DeepSeekRecipeOutputParser,
+    RecipeOutputDelta,
+    RecipeToolCall,
+    RecipeToolCallDelta,
+    whole_tool_calls,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
@@ -58,6 +64,24 @@ class TestPreNormalize(CustomTestCase):
         self.assertTrue(body["messages"][3]["prefix"])
         self.assertNotIn("continue_final_message", body)
         self.assertNotIn("response_format", body)
+
+
+class TestWholeToolCalls(CustomTestCase):
+    def test_whole_tool_calls_groups_argument_only_delta(self):
+        delta = RecipeOutputDelta(
+            tool_calls=(
+                RecipeToolCallDelta(index=0, arguments='{"a":'),
+                RecipeToolCallDelta(index=0, arguments="1}"),
+                RecipeToolCallDelta(index=1, name="f", arguments="{}"),
+            )
+        )
+        self.assertEqual(
+            whole_tool_calls(delta),
+            [
+                RecipeToolCall(index=0, name="", arguments='{"a":1}'),
+                RecipeToolCall(index=1, name="f", arguments="{}"),
+            ],
+        )
 
 
 class TestDeepSeekRecipe(CustomTestCase):
