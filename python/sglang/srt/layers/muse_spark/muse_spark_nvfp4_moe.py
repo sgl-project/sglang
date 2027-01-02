@@ -7,6 +7,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.moe.locality_domain import localize_moe_weights
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -304,6 +305,15 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             # Capture scale metadata while gate/up order is still canonical.
             build_nvfp4_megamoe_weights(layer)
         _align_fp4_moe_weights_for_flashinfer_trtllm(layer)
+        if not self.quant_config.use_per_token_activation:
+            layer.localized_moe = localize_moe_weights(
+                layer.gate_up_proj,
+                layer.down_proj,
+                w13_scale=layer.gate_up_proj_weight_scale,
+                w2_scale=layer.down_proj_weight_scale,
+                use_prims_ts=layer.use_prims_ts,
+                existing=layer.localized_moe,
+            )
         if getattr(layer, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
                 bind_megamoe_shared_weights,
