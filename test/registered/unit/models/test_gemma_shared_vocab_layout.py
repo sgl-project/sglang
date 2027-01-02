@@ -9,6 +9,7 @@ import torch
 from transformers import (
     Gemma3Config,
     Gemma3TextConfig,
+    Gemma3TextModel,
     Gemma4AssistantConfig,
     Gemma4Config,
     Gemma4TextConfig,
@@ -27,6 +28,7 @@ from sglang.srt.distributed.parallel_state import (
 from sglang.srt.layers.dp_attention import initialize_dp_attention
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.model_loader.loader import _load_validated_weights
 from sglang.srt.models.gemma3_causal import Gemma3ForCausalLM
 from sglang.srt.models.gemma3_mm import Gemma3ForConditionalGeneration
 from sglang.srt.models.gemma4_causal import Gemma4ForCausalLM
@@ -224,6 +226,28 @@ class TestGemmaSharedVocabLayout(CustomTestCase):
         initialize_model_parallel()
         self.addCleanup(destroy_model_parallel)
         initialize_dp_attention(server)
+
+    def test_gemma3_full_text_weight_load(self):
+        """Full loads require every text projection, even when its siblings load."""
+        for kind, prefix, missing in (
+            ("gemma3", "model", "model.layers.0.self_attn.q_proj.weight"),
+            (
+                "gemma3_mm",
+                "language_model.model",
+                "language_model.model.layers.0.input_layernorm.weight",
+            ),
+        ):
+            with self.subTest(kind=kind):
+                model = build_source(kind)
+                config = model.config.get_text_config()
+                weights = dict(Gemma3TextModel(config).named_parameters(prefix=prefix))
+                _load_validated_weights(model, weights.items())
+
+                del weights[missing]
+                _load_validated_weights(model, weights.items(), validate_complete=False)
+                with self.assertRaises(ValueError) as error:
+                    _load_validated_weights(model, weights.items())
+                self.assertIn(missing, str(error.exception))
 
     def test_sharing_uses_constructed_draft_after_scope_exit(self):
         for kind in ("gemma3", "gemma4", "gemma3_mm"):

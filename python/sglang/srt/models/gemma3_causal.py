@@ -761,6 +761,30 @@ class Gemma3ForCausalLM(PreTrainedModel):
             aux_hidden_states,
         )
 
+    _missing_text_weights: Optional[Set[str]] = None
+
+    def _expected_text_weights(self, prefix: str) -> Set[str]:
+        # Quantization methods can synthesize parameters after loading.
+        if self.quant_config is not None:
+            return set()
+
+        expected = set()
+        for name, _ in self.model.named_parameters(prefix=prefix):
+            path, module, param = name.rsplit(".", 2)
+            # Each source projection initializes only part of the packed parameter.
+            for source in self.packed_modules_mapping.get(module, (module,)):
+                expected.add(f"{path}.{source}.{param}")
+        return expected
+
+    def begin_full_weight_load(self) -> None:
+        self._missing_text_weights = self._expected_text_weights("model")
+
+    def validate_loaded_weights(self) -> None:
+        missing = self._missing_text_weights
+        self._missing_text_weights = None
+        if missing:
+            raise ValueError(f"Missing Gemma3 text weights: {sorted(missing)}")
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -783,6 +807,7 @@ class Gemma3ForCausalLM(PreTrainedModel):
                 loaded_params.add(remapped_name)
                 continue
 
+            checkpoint_name = name
             for param_name, shard_name, shard_id in stacked_params_mapping:
                 # if param_name in name:
                 # print(f"{param_name} is already in {name}")
@@ -813,11 +838,8 @@ class Gemma3ForCausalLM(PreTrainedModel):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)
-        # unloaded_params = params_dict.keys() - loaded_params
-        # if unloaded_params:
-        #     logger.warning(
-        #         "Some weights are not initialized from checkpoints: %s", unloaded_params
-        #     )
+            if self._missing_text_weights is not None:
+                self._missing_text_weights.discard(checkpoint_name)
         return loaded_params
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
