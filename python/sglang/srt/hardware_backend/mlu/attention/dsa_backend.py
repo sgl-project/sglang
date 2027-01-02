@@ -12,10 +12,12 @@ import torch_mlu_ops
 from sglang.kernels.ops.attention.topk_page_table_mlu import topk_page_table_transform_
 from sglang.srt.configs.model_config import get_dsa_index_n_heads
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
-    ForwardMetadata,
     build_forward_metadata,
 )
-from sglang.srt.hardware_backend.mlu.attention.mla_backend import MLUMLABackend
+from sglang.srt.hardware_backend.mlu.attention.mla_backend import (
+    MLAForwardMetadata,
+    MLUMLABackend,
+)
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.utils import compute_dsa_seqlens
@@ -84,7 +86,7 @@ def _build_dsa_paged_mqa_schedule_metadata(
     )
 
 
-class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
+class MLUDSAForwardMetadata(MLAForwardMetadata, kw_only=True):
     """Mutable MLU attention metadata and kernel scheduling state."""
 
     page_size: int = 64
@@ -94,8 +96,6 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     index_k_groups: list[tuple[slice, MLUDSAIndexerMetadata]] | None = None
     # When every visible key fits, all Indexer layers select the same slots.
     k_only_slots: torch.Tensor | None = None
-    indexer_positions: torch.Tensor | None = None
-    slot_mapping: torch.Tensor | None = None
     extend_lens_cpu: list[int] = msgspec.field(default_factory=list)
     query_len_sum: int = 0
     min_prefill_context_len: int = 0
@@ -166,14 +166,6 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
         return (
             self.query_len_sum if is_prefill else min(num_tokens, self.seq_lens.numel())
         )
-
-    def get_slot_mapping(
-        self, out_cache_loc: torch.Tensor, num_tokens: int
-    ) -> torch.Tensor:
-        # Index K and latent KV writes use the same physical token slots.
-        if self.slot_mapping is None:
-            self.slot_mapping = out_cache_loc[:num_tokens].to(torch.int32).contiguous()
-        return self.slot_mapping
 
 
 class _IndexerMetadataMeta(type(msgspec.Struct), ABCMeta):
@@ -553,7 +545,7 @@ class MLUDSABackend(MLUMLABackend):
         metadata = self.forward_metadata
         metadata.sparse_context_lens = None
         metadata.scored_context_lens = None
-        metadata.indexer_positions = None
+        metadata.rope_positions = None
         metadata.slot_mapping = None
         # A seeded draft still writes KV, but never runs the paged indexer.
         if metadata.graph_chunk_size is None:
@@ -615,7 +607,9 @@ class MLUDSABackend(MLUMLABackend):
             self.token_to_kv_pool.set_kv_buffer(
                 layer=layer,
                 loc_info=metadata.get_slot_mapping(
-                    forward_batch.out_cache_loc, active_token_count
+                    forward_batch.out_cache_loc,
+                    active_token_count,
+                    is_prefill=is_prefill,
                 ),
                 cache_k=k,
                 cache_v=v,

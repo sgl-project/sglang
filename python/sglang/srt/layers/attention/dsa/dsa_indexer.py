@@ -3715,11 +3715,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         active_token_count = meta.get_active_token_count(
             q_lora.shape[0], is_prefill=is_prefill
         )
-        if meta.indexer_positions is None:
-            meta.indexer_positions = (
-                positions[:active_token_count].to(torch.int32).contiguous()
-            )
-        positions = meta.indexer_positions
+        positions = meta.get_rope_positions(
+            positions, active_token_count, is_prefill=is_prefill
+        )
         x = x[:active_token_count]
         q_lora = q_lora[:active_token_count]
         skip_logits = is_prefill and meta.max_seq_len_kv <= self.index_topk
@@ -3739,7 +3737,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             layer_id=layer_id,
             key=key,
             out_cache_loc=meta.get_slot_mapping(
-                forward_batch.out_cache_loc, active_token_count
+                forward_batch.out_cache_loc, active_token_count, is_prefill=is_prefill
             ),
         )
         if not return_indices:
