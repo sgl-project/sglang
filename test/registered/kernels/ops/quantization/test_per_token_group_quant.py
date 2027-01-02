@@ -1381,9 +1381,55 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
     # Blackwell (UE8M0) 128-wide shard still uses the fused group kernel.
     run(None, None, n=256, ue8m0=True)
     assert calls == {"legacy": 2, "clamp": 1}
-    # UE8M0 with group_size=32 must still fall back to _legacy_silu_and_mul.
+    # UE8M0 with group_size=32 (256-aligned and non-256-aligned) and clamped
+    # group_size=128 use fused post-quantization instead of unfused fallbacks.
     run(None, [1, 32], ue8m0=True)
-    assert calls == {"legacy": 3, "clamp": 1}
+    assert calls == {"legacy": 2, "clamp": 1}
+    q_ref_mx, s_ref_mx = sglang_per_token_group_quant_fp8(
+        act,
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(captured["q"].view(torch.uint8), q_ref_mx.view(torch.uint8))
+    assert torch.equal(captured["s"].view(torch.int32), s_ref_mx.view(torch.int32))
+    run(10.0, None, ue8m0=True)
+    assert calls == {"legacy": 2, "clamp": 1}
+    act_clamp = torch.empty(1, 512, device="cuda", dtype=dtype)
+    clamp(gate, act_clamp, 10.0)
+    q_ref_clamp, s_ref_clamp = sglang_per_token_group_quant_fp8(
+        act_clamp,
+        128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(captured["q"].view(torch.uint8), q_ref_clamp.view(torch.uint8))
+    assert torch.equal(captured["s"].view(torch.int32), s_ref_clamp.view(torch.int32))
+    run(10.0, [1, 32], ue8m0=True)
+    assert calls == {"legacy": 2, "clamp": 1}
+    q_ref_clamp_mx, s_ref_clamp_mx = sglang_per_token_group_quant_fp8(
+        act_clamp,
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(
+        captured["q"].view(torch.uint8), q_ref_clamp_mx.view(torch.uint8)
+    )
+    assert torch.equal(
+        captured["s"].view(torch.int32), s_ref_clamp_mx.view(torch.int32)
+    )
+    run(None, [1, 32], n=2304, ue8m0=True)
+    assert calls == {"legacy": 2, "clamp": 1}
+    # UE8M0 clamped widths that violate num_groups % 4 == 0 still fall back.
+    run(10.0, None, n=512, ue8m0=True)
+    assert calls == {"legacy": 2, "clamp": 2}
 
 
 @pytest.mark.parametrize(
