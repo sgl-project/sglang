@@ -120,15 +120,18 @@ __forceinline__ __device__ auto get_lse_tile(
   // When params.unpadded_lse is false, LSE is written as (b, h, seqlen_q) - this is non-variable seqlen path.
   // Otherwise, when params.seqlenq_ngroups_swapped is true, it is written as (h, seqlen_q, b) to account for seqlen_q
   // <-> h swapping trick. Otherwise, it's written as (h, b, seqlen_q).
+  using index_t = typename Params::index_t;
   const bool varlen_q = params.unpadded_lse && !params.seqlenq_ngroups_swapped;
-  auto lse_offset = varlen_q ? binfo.q_offset(params.seqlen_q, 1, bidb) : 0;
+  auto lse_offset = varlen_q ? binfo.q_offset(index_t(params.seqlen_q), index_t(1), bidb) : index_t(0);
   auto gmem_ptr_lse = make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.softmax_lse_ptr) + lse_offset);
 
   auto lse_shape = varlen_q ? make_shape(1, params.h, params.total_q) : make_shape(params.b, params.h, params.seqlen_q);
-  auto lse_stride = params.seqlenq_ngroups_swapped
-                        ? make_stride(1, params.seqlen_q * params.b, params.b)
-                        : (params.unpadded_lse ? make_stride(params.h * params.total_q, params.total_q, 1)
-                                               : make_stride(params.h * params.seqlen_q, params.seqlen_q, 1));
+  auto lse_stride =
+      params.seqlenq_ngroups_swapped
+          ? make_stride(index_t(1), index_t(params.seqlen_q) * params.b, index_t(params.b))
+          : (params.unpadded_lse
+                 ? make_stride(index_t(params.h) * params.total_q, index_t(params.total_q), index_t(1))
+                 : make_stride(index_t(params.h) * params.seqlen_q, index_t(params.seqlen_q), index_t(1)));
 
   auto lse_layout = make_layout(lse_shape, lse_stride);
   Tensor mLSE = make_tensor(gmem_ptr_lse, lse_layout);
@@ -243,7 +246,8 @@ inline __device__ void compute_attn_1rowblock(const Params& params, const int bi
   // might save us 1 register (we just need n_block instead of both n_block and n_block_max).
 
   const index_t row_offset_p =
-      ((bidb * params.h + bidh) * params.seqlen_q_rounded + m_block * kBlockM) * params.seqlen_k_rounded +
+      ((static_cast<index_t>(bidb) * params.h + bidh) * params.seqlen_q_rounded + m_block * kBlockM) *
+          params.seqlen_k_rounded +
       (n_block_max - 1) * kBlockN;
 
   Tensor mQ = make_tensor(
@@ -740,9 +744,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     const index_t row_offset_o = binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb) +
                                  m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
     const index_t row_offset_oaccum =
-        (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM) * params.d_rounded;
+        (((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q +
+         m_block * kBlockM) *
+        params.d_rounded;
     const index_t row_offset_lseaccum =
-        ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
+        ((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
     Tensor gOaccum = make_tensor(
         make_gmem_ptr(
             reinterpret_cast<ElementO*>(Split ? params.oaccum_ptr : params.o_ptr) +
@@ -910,7 +916,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     // gmem. Technically it's a race condition, but they all write the same content anyway, and it's safe.
     // We want to do this so that all threadblocks can proceed right after they finish writing the KV cache.
     const index_t row_offset_cossin =
-        ((n_block_max - 1) * kBlockN + (params.leftpad_k == nullptr ? 0 : params.leftpad_k[bidb])) *
+        static_cast<index_t>((n_block_max - 1) * kBlockN + (params.leftpad_k == nullptr ? 0 : params.leftpad_k[bidb])) *
         (params.rotary_dim / 2);
     Tensor gCos = make_tensor(
         make_gmem_ptr(reinterpret_cast<Element*>(params.rotary_cos_ptr) + row_offset_cossin),
@@ -975,7 +981,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
           tKVpKV,
           binfo.actual_seqlen_k - n_block * kBlockN,
           binfo.seqlen_k_cache - n_block * kBlockN);
-      tVgVnew.data() = tVgVnew.data() + (-int(kBlockN * params.vnew_row_stride));
+      tVgVnew.data() = tVgVnew.data() + (-static_cast<index_t>(kBlockN) * params.vnew_row_stride);
       if (params.rotary_dim == 0) {
         flash::copy_w_min_idx<Is_even_K>(
             tKgKnew,
@@ -997,8 +1003,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(
               binfo.seqlen_k_cache - n_block * kBlockN,
               params.d,
               params.rotary_dim);
-          tRgCos.data() = tRgCos.data() + (-int(kBlockN * params.rotary_dim / 2));
-          tRgSin.data() = tRgSin.data() + (-int(kBlockN * params.rotary_dim / 2));
+          tRgCos.data() = tRgCos.data() + (-static_cast<index_t>(kBlockN) * (params.rotary_dim / 2));
+          tRgSin.data() = tRgSin.data() + (-static_cast<index_t>(kBlockN) * (params.rotary_dim / 2));
         } else {
           // Don't clear OOB_K because we're writing to global memory
           flash::copy_rotary_contiguous<Is_even_K, /*Clear_OOB_K=*/false>(
@@ -1011,14 +1017,14 @@ inline __device__ void compute_attn_1rowblock_splitkv(
               binfo.seqlen_k_cache - n_block * kBlockN,
               params.d,
               params.rotary_dim);
-          tRgCosCont.data() = tRgCosCont.data() + (-int(kBlockN * params.rotary_dim / 2));
-          tRgSinCont.data() = tRgSinCont.data() + (-int(kBlockN * params.rotary_dim / 2));
+          tRgCosCont.data() = tRgCosCont.data() + (-static_cast<index_t>(kBlockN) * (params.rotary_dim / 2));
+          tRgSinCont.data() = tRgSinCont.data() + (-static_cast<index_t>(kBlockN) * (params.rotary_dim / 2));
         }
       }
-      tKgKnew.data() = tKgKnew.data() + (-int(kBlockN * params.knew_row_stride));
+      tKgKnew.data() = tKgKnew.data() + (-static_cast<index_t>(kBlockN) * params.knew_row_stride);
       if (block_table == nullptr) {
-        tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
-        tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+        tVgV.data() = tVgV.data() + (-static_cast<index_t>(kBlockN) * params.v_row_stride);
+        tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * params.k_row_stride);
       } else {
         if (n_block > n_block_copy_min) {
           const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
@@ -1045,8 +1051,9 @@ inline __device__ void compute_attn_1rowblock_splitkv(
         gmem_tiled_copy_QKV, tQgQ, tQsQ, tQcQ, tQpQ, binfo.actual_seqlen_q - m_block * kBlockM);
   } else {
     const index_t row_offset_cossin =
-        (binfo.seqlen_k_cache + (params.leftpad_k == nullptr ? 0 : params.leftpad_k[bidb]) +
-         (Is_causal || Is_local ? m_block * kBlockM : 0)) *
+        static_cast<index_t>(
+            binfo.seqlen_k_cache + (params.leftpad_k == nullptr ? 0 : params.leftpad_k[bidb]) +
+            (Is_causal || Is_local ? m_block * kBlockM : 0)) *
         (params.rotary_dim / 2);
     // If not causal, all the queries get the same the cos/sin, taken at location seqlen_k_cache.
     // We do this by setting the row stride of gCos / gSin to 0.
@@ -1141,7 +1148,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     // Advance gV
     if (masking_step > 0) {
       if (block_table == nullptr) {
-        tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+        tVgV.data() = tVgV.data() + (-static_cast<index_t>(kBlockN) * params.v_row_stride);
       } else {
         const int block_table_idx_cur = (n_block + 1) * kBlockN / params.page_block_size;
         const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1194,7 +1201,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     if (n_block > n_block_min && next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * leap * params.k_row_stride);
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1247,7 +1254,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     __syncthreads();
     // Advance gV
     if (block_table == nullptr) {
-      tVgV.data() = tVgV.data() + (-int(kBlockN * leap * params.v_row_stride));
+      tVgV.data() = tVgV.data() + (-static_cast<index_t>(kBlockN) * leap * params.v_row_stride);
     } else {
       const int block_table_idx_cur = (n_block + leap) * kBlockN / params.page_block_size;
       const int block_table_offset_cur = (n_block + leap) * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1282,7 +1289,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     if (next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * leap * params.k_row_stride);
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1338,10 +1345,13 @@ inline __device__ void compute_attn_1rowblock_splitkv(
   const index_t row_offset_o = binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb) +
                                m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
   const index_t row_offset_oaccum =
-      (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM) * params.d_rounded;
+      (((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q +
+       m_block * kBlockM) *
+      params.d_rounded;
   const index_t row_offset_lseaccum =
-      (Split || !params.unpadded_lse ? ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q
-                                     : bidh * params.total_q + binfo.q_offset(params.seqlen_q, 1, bidb)) +
+      (Split || !params.unpadded_lse
+           ? ((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q
+           : static_cast<index_t>(bidh) * params.total_q + binfo.q_offset(index_t(params.seqlen_q), index_t(1), bidb)) +
       m_block * kBlockM;
 
   Tensor gOaccum = make_tensor(
@@ -1531,14 +1541,15 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
   // const index_t row_offset_p = ((bidb * params.h + bidh) * params.seqlen_q_rounded/16 // TODO 16 is m_block_dim
   //     + m_block * kBlockM/16) * params.seqlen_k_rounded + (n_block_max - 1) * kBlockN;
   // 获取当前 batch 在 total_query 中的起始位置
-  const index_t query_offset_in_total = binfo.sum_s_q == -1 ? bidb * params.seqlen_q  // 固定长度序列
-                                                            : binfo.sum_s_q;          // 变长序列，已经是累积位置
+  const index_t query_offset_in_total = binfo.sum_s_q == -1
+                                            ? static_cast<index_t>(bidb) * params.seqlen_q  // 固定长度序列
+                                            : static_cast<index_t>(binfo.sum_s_q);          // 变长序列，已经是累积位置
 
   // 计算 P 矩阵的偏移
-  const index_t row_offset_p = (bidh * params.total_q / 16  // head 偏移
-                                + (query_offset_in_total + m_block * kBlockM) / 16) *
-                                   params.seqlen_k_rounded     // query 偏移
-                               + (n_block_max - 1) * kBlockN;  // key 偏移
+  const index_t row_offset_p = (static_cast<index_t>(bidh) * params.total_q / 16  // head 偏移
+                                + (query_offset_in_total + static_cast<index_t>(m_block) * kBlockM) / 16) *
+                                   params.seqlen_k_rounded                         // query 偏移
+                               + static_cast<index_t>(n_block_max - 1) * kBlockN;  // key 偏移
 
   Tensor mQ = make_tensor(
       make_gmem_ptr(
@@ -1638,8 +1649,9 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
         gmem_tiled_copy_QKV, tQgQ, tQsQ, tQcQ, tQpQ, binfo.actual_seqlen_q - m_block * kBlockM);
   } else {
     const index_t row_offset_cossin =
-        (binfo.seqlen_k_cache + (params.leftpad_k == nullptr ? 0 : params.leftpad_k[bidb]) +
-         (Is_causal || Is_local ? m_block * kBlockM : 0)) *
+        static_cast<index_t>(
+            binfo.seqlen_k_cache + (params.leftpad_k == nullptr ? 0 : params.leftpad_k[bidb]) +
+            (Is_causal || Is_local ? m_block * kBlockM : 0)) *
         (params.rotary_dim / 2);
     // If not causal, all the queries get the same the cos/sin, taken at location seqlen_k_cache.
     // We do this by setting the row stride of gCos / gSin to 0.
@@ -1763,7 +1775,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
     if (n_block > n_block_min && next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * leap * params.k_row_stride);
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1836,7 +1848,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
     if (next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * leap * params.k_row_stride);
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1938,7 +1950,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
       if (n_block > n_block_min && next_block_idx != -1) {
         // Advance gK
         if (block_table == nullptr) {
-          tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+          tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * leap * params.k_row_stride);
         } else {
           const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
           const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -2011,7 +2023,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
       if (next_block_idx != -1) {
         // Advance gK
         if (block_table == nullptr) {
-          tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+          tKgK.data() = tKgK.data() + (-static_cast<index_t>(kBlockN) * leap * params.k_row_stride);
         } else {
           const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
           const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -2166,9 +2178,9 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   const int tidx = threadIdx.x;
   const int bidx = blockIdx.x;
 
-  const index_t lse_size = params.b * params.h * params.seqlen_q;
+  const index_t lse_size = static_cast<index_t>(params.b) * params.h * params.seqlen_q;
 
-  const index_t row_offset_lse = bidx * kBlockM;
+  const index_t row_offset_lse = static_cast<index_t>(bidx) * kBlockM;
   Tensor gLSEaccum = make_tensor(
       make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.softmax_lseaccum_ptr) + row_offset_lse),
       Shape<Int<kMaxSplits>, Int<kBlockM>>{},
@@ -2184,8 +2196,9 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   // This layout maps row_offset_lse to {bidh, q_offset, bidb} or {bidh, bidb, q_offset}.
   Layout flat_layout = make_layout(lse_size);
   Layout orig_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b));
-  auto transposed_stride = params.seqlenq_ngroups_swapped ? make_stride(params.b, params.seqlen_q * params.b, 1)
-                                                          : make_stride(1, params.seqlen_q * params.b, params.seqlen_q);
+  auto transposed_stride = params.seqlenq_ngroups_swapped
+                               ? make_stride(index_t(params.b), index_t(params.seqlen_q) * params.b, index_t(1))
+                               : make_stride(index_t(1), index_t(params.seqlen_q) * params.b, index_t(params.seqlen_q));
   Layout remapped_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b), transposed_stride);
   Layout final_layout = cute::composition(remapped_layout, cute::composition(orig_layout, flat_layout));
 
@@ -2200,7 +2213,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   for (int l = 0; l < kNLsePerThread; ++l) {
     const int row = l * kRowsPerLoadLSE + tidx / kBlockM;
     const int col = tidx % kBlockM;
-    ElementAccum lse = (row < params.num_splits && col < lse_size - bidx * kBlockM) ? gLSEaccum(row, col) : -INFINITY;
+    ElementAccum lse = (row < params.num_splits && col < lse_size - row_offset_lse) ? gLSEaccum(row, col) : -INFINITY;
     if (row < kMaxSplits) {
       sLSE[row][col] = lse;
     }
@@ -2269,7 +2282,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   __syncthreads();
 
-  const index_t row_offset_oaccum = bidx * kBlockM * params.d_rounded;
+  const index_t row_offset_oaccum = static_cast<index_t>(bidx) * kBlockM * params.d_rounded;
   Tensor gOaccum = make_tensor(
       make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.oaccum_ptr) + row_offset_oaccum),
       Shape<Int<kBlockM>, Int<kHeadDim>>{},
@@ -2306,7 +2319,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
         tOrOaccum,
         tOcOaccum,
         tOpOaccum,
-        params.b * params.h * params.seqlen_q - bidx * kBlockM);
+        static_cast<int>(std::min(lse_size - row_offset_lse, static_cast<index_t>(kBlockM))));
 #pragma unroll
     for (int m = 0; m < size<1>(tOrOaccum); ++m) {
       int row = get<0>(tOcOaccum(0, m, 0));
@@ -2320,7 +2333,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
       }
       // if (cute::thread0()) { printf("lse_scale = %f, %f\n", sLSE[split][0], sLSE[split][1]); print(tOrOaccum); }
     }
-    tOgOaccum.data() = tOgOaccum.data() + params.b * params.h * params.seqlen_q * params.d_rounded;
+    tOgOaccum.data() = tOgOaccum.data() + lse_size * params.d_rounded;
   }
   // if (cute::thread0()) { print_tensor(tOrO); }
 
@@ -2328,12 +2341,13 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
 // Write to gO
 #pragma unroll
   for (int m = 0; m < size<1>(rO); ++m) {
-    const int idx = bidx * kBlockM + get<0>(tOcOaccum(0, m, 0));
-    if (idx < params.b * params.h * params.seqlen_q) {
-      const int batch_idx = idx / (params.h * params.seqlen_q);
-      const int head_idx = (idx - batch_idx * (params.h * params.seqlen_q)) / params.seqlen_q;
+    const index_t idx = row_offset_lse + get<0>(tOcOaccum(0, m, 0));
+    if (idx < lse_size) {
+      const index_t h_seqlen_q = static_cast<index_t>(params.h) * params.seqlen_q;
+      const index_t batch_idx = idx / h_seqlen_q;
+      const index_t head_idx = (idx - batch_idx * h_seqlen_q) / params.seqlen_q;
       // The index to the rows of Q
-      const int row = idx - batch_idx * (params.h * params.seqlen_q) - head_idx * params.seqlen_q;
+      const index_t row = idx - batch_idx * h_seqlen_q - head_idx * params.seqlen_q;
       auto o_ptr = reinterpret_cast<Element*>(params.o_ptr) + batch_idx * params.o_batch_stride +
                    head_idx * params.o_head_stride + row * params.o_row_stride;
 #pragma unroll

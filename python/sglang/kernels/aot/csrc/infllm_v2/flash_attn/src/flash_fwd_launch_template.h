@@ -225,7 +225,9 @@ void run_flash_splitkv_fwd(Flash_fwd_params& params, cudaStream_t stream) {
     // If headdim is divisible by 64, then we set kBlockM = 8, etc.
     constexpr static int kBlockM =
         Kernel_traits::kHeadDim % 128 == 0 ? 4 : (Kernel_traits::kHeadDim % 64 == 0 ? 8 : 16);
-    dim3 grid_combine((params.b * params.h * params.seqlen_q + kBlockM - 1) / kBlockM);
+    dim3 grid_combine(
+        static_cast<unsigned int>(
+            (static_cast<int64_t>(params.b) * params.h * params.seqlen_q + kBlockM - 1) / kBlockM));
     EVENK_SWITCH(is_even_K, IsEvenKConst, [&] {
       if (params.num_splits <= 2) {
         flash_fwd_splitkv_combine_kernel<Kernel_traits, kBlockM, 1, IsEvenKConst>
