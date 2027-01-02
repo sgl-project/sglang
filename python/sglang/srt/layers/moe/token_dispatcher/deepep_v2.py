@@ -430,6 +430,7 @@ class _DeepEPv2Impl:
             recv_hidden_states = recv_x
             recv_hidden_states_scale = None
 
+        total_expanded = 0
         if use_expand_layout:
             # Expanded combine uses handle metadata instead of recv_topk_idx.
             local_topk_ids = None
@@ -439,14 +440,10 @@ class _DeepEPv2Impl:
                     "have the same receive capacity"
                 )
         else:
-            num_recv_tokens = int(
-                handle.psum_num_recv_tokens_per_scaleup_rank[-1].item()
-            )
-            recv_topk_idx = recv_topk_idx[:num_recv_tokens]
-            recv_topk_weights = recv_topk_weights[:num_recv_tokens]
-            recv_hidden_states = recv_hidden_states[:num_recv_tokens]
-            if recv_hidden_states_scale is not None:
-                recv_hidden_states_scale = recv_hidden_states_scale[:num_recv_tokens]
+            # CPU-synced dispatch returns exact-sized tensors even on older DeepEP.
+            rows = getattr(handle, "num_expanded_tokens", 0)
+            if isinstance(rows, int) and rows > 0 and rows % _EXPERT_ALIGNMENT == 0:
+                total_expanded = rows
 
             # ElasticBuffer already converts global router IDs to receiver-local
             # expert IDs; applying this rank's offset again would discard routes.
@@ -454,7 +451,6 @@ class _DeepEPv2Impl:
 
         expected_m = 0
         masked_max_m = 0
-        total_expanded = 0
         if use_masked:
             recv_capacity = recv_hidden_states.shape[0]
             # expected_m is only a schedule hint; masked_m is the actual bound.
