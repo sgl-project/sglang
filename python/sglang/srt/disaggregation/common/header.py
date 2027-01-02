@@ -47,6 +47,7 @@ class MsgType(enum.IntEnum):
     WATERMARK = 0x09
     AUX_DATA = 0x0A
     BOOTSTRAP = 0x0B
+    MOONCAKE_PAUSE = 0x80
 
 
 def has_wire_header(frame0: bytes) -> bool:

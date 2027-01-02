@@ -76,6 +76,7 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
         }
         manager = SimpleNamespace(
             disaggregation_mode=DisaggregationMode.PREFILL,
+            pause_protocol_enabled=False,
             request_status={room: KVPoll.WaitingForInput for room in rooms},
             transfer_infos={room: sessions for room in rooms},
             transfer_queues=queues,
