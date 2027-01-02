@@ -350,5 +350,26 @@ class TestFreezeEnvReads(unittest.TestCase):
             self.assertIs(field.get(), field.default)
 
 
+class TestThirdPartyCacheDefaults(unittest.TestCase):
+    def test_tvm_ffi_cache_dir_follows_sglang_cache_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with envs.SGLANG_CACHE_DIR.override(tmp):
+                defaults = environ_module.third_party_cache_defaults()
+                expected = os.path.join(tmp, "tvm-ffi")
+                self.assertEqual(defaults["TVM_FFI_CACHE_DIR"], expected)
+
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("TVM_FFI_CACHE_DIR", None)
+                    environ_module.redirect_third_party_caches()
+                    self.assertEqual(os.environ["TVM_FFI_CACHE_DIR"], expected)
+
+                custom = os.path.join(tmp, "custom-tvm-ffi")
+                with patch.dict(
+                    os.environ, {"TVM_FFI_CACHE_DIR": custom}, clear=False
+                ):
+                    environ_module.redirect_third_party_caches()
+                    self.assertEqual(os.environ["TVM_FFI_CACHE_DIR"], custom)
+
+
 if __name__ == "__main__":
     unittest.main()
