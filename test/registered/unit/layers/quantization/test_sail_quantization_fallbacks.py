@@ -134,9 +134,13 @@ class TestSailQuantizationFallbacks(CustomTestCase):
 
         with patch.object(mxfp4, "_is_sail", False):
             config = mxfp4.Mxfp4Config.from_config(metadata)
-            self.assertEqual(config.packed_modules_mapping, {})
-            self.assertIsNone(config.ignored_layers)
-            self.assertIsNone(config.fp8_channelwise_layers)
+            self.assertEqual(
+                config.packed_modules_mapping, metadata["packed_modules_mapping"]
+            )
+            self.assertEqual(config.ignored_layers, metadata["ignored_layers"])
+            self.assertEqual(
+                config.fp8_channelwise_layers, metadata["fp8_channelwise_layers"]
+            )
             with self.assertRaises(NotImplementedError):
                 config.get_quant_method(torch.nn.Module(), "self_attn")
 
