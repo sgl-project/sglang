@@ -3,7 +3,9 @@
 ``finalize_allreduce.hip`` replaces the FlyDSL finalize + aiter two-stage all-reduce pair of the compact A4
 target-verify MoE with one launch; see its header for the protocol. The code object is built at first use with
 ``hipcc --genco`` and launched through ``hipModuleLaunchKernel``, so it is graph-capturable without a torch
-extension. Construction is collective over the TP CPU group and must happen outside graph capture.
+extension. The IPC inbox and the per-row call counters are the process's ``MuseSparkIpcInbox``, shared with the
+attention all-reduce + boundary. Construction is collective over the TP CPU group and must happen outside graph
+capture.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.distributed.device_communicators.cuda_wrapper import find_loaded_library
+from sglang.srt.layers.communication.muse_spark_ipc_inbox import MuseSparkIpcInbox
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +31,7 @@ _SRC = os.path.join(
 _MAX_NR = 8
 _HIDDEN = 4096
 _TOPK = 8
-_ROW_BYTES = _HIDDEN * 2
-_IPC_LAZY_ENABLE_PEER_ACCESS = 0x1
-
-
-class _IpcHandle(ctypes.Structure):
-    _fields_ = [("reserved", ctypes.c_char * 64)]
+ROW_BYTES = _HIDDEN * 2
 
 
 class _Args(ctypes.Structure):
@@ -53,14 +51,12 @@ class _Args(ctypes.Structure):
         ("rows", ctypes.c_int32),
         ("max_rows", ctypes.c_uint32),
         ("oneshot", ctypes.c_uint32),
+        ("slot_stride", ctypes.c_uint32),
+        ("rec_bytes", ctypes.c_uint32),
     ]
 
 
-class _FillArgs(ctypes.Structure):
-    _fields_ = [("p", ctypes.c_void_p), ("n16", ctypes.c_uint64)]
-
-
-assert ctypes.sizeof(_Args) == 144 and ctypes.sizeof(_FillArgs) == 16
+assert ctypes.sizeof(_Args) == 152
 
 _hip = None
 
@@ -82,10 +78,6 @@ def _hip_lib():
         h.hipModuleLaunchKernel.argtypes = (
             [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3
         )
-        h.hipMalloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        h.hipFree.argtypes = [ctypes.c_void_p]
-        h.hipIpcGetMemHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        h.hipIpcOpenMemHandle.argtypes = [ctypes.c_void_p, _IpcHandle, ctypes.c_uint]
         h.hipGetErrorString.restype = ctypes.c_char_p
         _hip = h
     return _hip
@@ -143,7 +135,8 @@ class _Kernel:
 
 
 class MuseFinalizeAllreduce:
-    """Per-process TP4 / TP8 finalize + all-reduce; every rank must issue the same sequence of calls."""
+    """Per-process TP4 / TP8 finalize + all-reduce; every rank must issue the same sequence of calls to it and to the
+    attention all-reduce + boundary. The shared inbox is created with records of ``inbox_row_bytes`` if no one has."""
 
     def __init__(
         self,
@@ -151,6 +144,7 @@ class MuseFinalizeAllreduce:
         device: torch.device,
         max_rows: int = 512,
         sqrt: str = "__builtin_amdgcn_sqrtf",
+        inbox_row_bytes: int = ROW_BYTES,
     ):
         self.rank = dist.get_rank(group=cpu_group)
         self.nr = dist.get_world_size(group=cpu_group)
@@ -176,42 +170,16 @@ class MuseFinalizeAllreduce:
                 shutil.rmtree(os.path.dirname(co), ignore_errors=True)
             self._module = module
             self._k = _Kernel(module, "muse_finalize_allreduce")
-            fill = _Kernel(module, "muse_finalize_allreduce_fill")
-            nbytes = 3 * (self.nr + 1) * self.max_rows * _ROW_BYTES
-            ptr = ctypes.c_void_p()
-            _check(h.hipMalloc(ctypes.byref(ptr), nbytes), "hipMalloc")
-            handle = _IpcHandle()
-            _check(
-                h.hipIpcGetMemHandle(ctypes.byref(handle), ptr), "hipIpcGetMemHandle"
+            row_bytes = max(ROW_BYTES, inbox_row_bytes)
+            self.inbox = MuseSparkIpcInbox.get_or_create(
+                cpu_group, self.rank, self.nr, self.max_rows, row_bytes
             )
-            handles = [None] * self.nr
-            dist.all_gather_object(
-                handles, ctypes.string_at(ctypes.addressof(handle), 64), group=cpu_group
-            )
-            self._peers = (ctypes.c_void_p * _MAX_NR)()
-            for i, raw in enumerate(handles):
-                if i == self.rank:
-                    self._peers[i] = ptr.value
-                    continue
-                peer, ph = ctypes.c_void_p(), _IpcHandle()
-                ctypes.memmove(ctypes.addressof(ph), raw, 64)
-                _check(
-                    h.hipIpcOpenMemHandle(
-                        ctypes.byref(peer), ph, _IPC_LAZY_ENABLE_PEER_ACCESS
-                    ),
-                    "hipIpcOpenMemHandle",
+            if self.inbox is None:
+                raise ValueError(
+                    MuseSparkIpcInbox.existing().misfit(
+                        cpu_group, self.rank, self.nr, self.max_rows, row_bytes
+                    )
                 )
-                self._peers[i] = peer.value
-            self.row_state = torch.tensor(
-                [0, -1], dtype=torch.int32, device=device
-            ).repeat(self.max_rows)
-            fill.launch(
-                1024,
-                _FillArgs(ptr.value, nbytes // 16),
-                torch.cuda.current_stream(device).cuda_stream,
-            )
-            torch.cuda.synchronize(device)
-        dist.barrier(group=cpu_group)
 
     def applies(self, rows: int) -> bool:
         return (
@@ -252,8 +220,9 @@ class MuseFinalizeAllreduce:
         out = torch.empty((m, _HIDDEN), dtype=torch.bfloat16, device=y.device)
         args = _Args(
             y.data_ptr(), gamma.data_ptr(), scores.data_ptr(), ids.data_ptr(), out.data_ptr(),
-            self._peers, self.row_state.data_ptr(), int(local_start), int(num_local), float(eps), float(gain),
-            self.rank, m, self.max_rows, int(m < self.oneshot_below),
+            self.inbox.peers, self.inbox.row_state.data_ptr(), int(local_start), int(num_local), float(eps),
+            float(gain), self.rank, m, self.inbox.max_rows, int(m < self.oneshot_below), self.inbox.slot_stride_bytes,
+            self.inbox.row_bytes,
         )  # fmt: skip
         self._k.launch(m, args, torch.cuda.current_stream(y.device).cuda_stream)
         return out
@@ -262,11 +231,15 @@ class MuseFinalizeAllreduce:
 _instance: MuseFinalizeAllreduce | None = None
 
 
-def ensure_finalize_allreduce(cpu_group, device: torch.device) -> MuseFinalizeAllreduce:
+def ensure_finalize_allreduce(
+    cpu_group, device: torch.device, inbox_row_bytes: int = ROW_BYTES
+) -> MuseFinalizeAllreduce:
     """The process-wide instance, built on first use (collective; call outside graph capture)."""
     global _instance
     if _instance is None:
-        _instance = MuseFinalizeAllreduce(cpu_group, device)
+        _instance = MuseFinalizeAllreduce(
+            cpu_group, device, inbox_row_bytes=inbox_row_bytes
+        )
         logger.info(
             "Muse fused finalize + TP%d all-reduce enabled (rank %d)",
             _instance.nr,

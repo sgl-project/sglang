@@ -110,6 +110,12 @@ register_cuda_fused_op(
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
 )
+register_op(
+    "communication.muse_spark_attn_all_reduce_boundary",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.communication.muse_spark_attn_all_reduce_boundary:attn_all_reduce_boundary",
+)
 
 # DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
 for _fn in ("push_rows_to_peers", "push_cols_to_peers"):
