@@ -124,6 +124,7 @@ def _batch(extend_lens, prefix_lens, track=None):
         mamba_track_seqlens=None,
         mamba_prefill_track_mask_cpu=None,
         mamba_track_seqlens_cpu=None,
+        mamba_readonly_ssm_indices=None,
     )
     if track is not None:
         mask = [row in track for row in range(bs)]

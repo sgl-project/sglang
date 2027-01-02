@@ -169,6 +169,7 @@ class TestTrackConvStateDtype(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             extend_prefix_lens=torch.tensor([0, 64]),
+            mamba_readonly_ssm_indices=None,
         )
         torch.manual_seed(0)
         qkv = torch.randn(4, 6, dtype=torch.float16)
