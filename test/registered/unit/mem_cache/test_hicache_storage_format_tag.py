@@ -4,6 +4,8 @@ The unified pool's host mirror stores whole page envelopes, whose bytes are
 token-major entries. A page persisted under another format has the same size,
 so only the key can keep it from being read back as a unified page: the
 storage model name carries the pool's format tag, and an untagged page misses.
+The served model's pinned revision namespaces the name the same way, so two
+checkpoints of one model ID never share pages.
 
 CPU-only.
 
@@ -14,6 +16,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+import hashlib
 import shutil
 import tempfile
 import unittest
@@ -28,6 +31,8 @@ from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConf
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -44,6 +49,11 @@ def _config(model_name):
         is_page_first_layout=True,
         model_name=model_name,
     )
+
+
+def _revision_name(revision, host_pool=HostKVCache):
+    with get_context().override_server_args(revision=revision):
+        return storage_model_name("org/model", host_pool, torch.bfloat16)
 
 
 class TestStorageModelName(CustomTestCase):
@@ -68,6 +78,44 @@ class TestStorageModelName(CustomTestCase):
             storage_model_name(None, UnifiedPageEnvelopeHostPool, torch.bfloat16),
             f"{tag}-dtype_bfloat16",
         )
+
+    def test_revision_namespaces_the_model_name(self):
+        pool = LogicalHostPool(size=4, page_size=2)
+        digest = hashlib.sha256(b"refs/pr/1").hexdigest()[:24]
+        self.assertEqual(
+            _revision_name("refs/pr/1", pool), f"org/model-rev_{digest}-dtype_bfloat16"
+        )
+        # Distinct revision names must stay distinct after encoding.
+        self.assertNotEqual(_revision_name("release/a"), _revision_name("release-a"))
+        # An unpinned model keeps its existing keys.
+        self.assertEqual(_revision_name(None, pool), "org/model-dtype_bfloat16")
+
+    def test_long_revisions_round_trip_on_fast_file(self):
+        """Ref names can be long; keys must stay within filename limits and
+        refs that differ only at the end must not share pages."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        prefix = "release/" + "x" * 100
+        backends = [
+            HiCacheFastFile(_config(_revision_name(prefix + end)), file_path=root)
+            for end in ("a", "b")
+        ]
+        key = hashlib.sha256(b"page-0").hexdigest()  # page keys are hashes
+        page = torch.full((64,), 7, dtype=torch.uint8)
+        self.assertTrue(backends[0].set(key, page))
+        self.assertTrue(torch.equal(backends[0].get(key, torch.empty_like(page)), page))
+        self.assertFalse(backends[1].exists(key))
+
+    def test_file_pages_are_isolated_by_revision(self):
+        """Two checkpoints of one model ID share shapes and dtype; their KV
+        pages must still never alias on disk."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        old = HiCacheFile(_config(_revision_name("rev-a")), file_path=root)
+        new = HiCacheFile(_config(_revision_name("rev-b")), file_path=root)
+        self.assertTrue(old.set("page-0", torch.zeros(64, dtype=torch.uint8)))
+        self.assertTrue(old.exists("page-0"))
+        self.assertFalse(new.exists("page-0"))
 
     def test_untagged_page_misses_under_the_unified_name(self):
         root = tempfile.mkdtemp()
@@ -125,7 +173,8 @@ class TestStorageModelName(CustomTestCase):
                     torch.testing.assert_close(result, payload)
 
     def test_controller_uses_resolved_device_dtype(self):
-        """Host/FP8 backing bytes must not replace the logical dtype in keys."""
+        """Host/FP8 backing bytes must not replace the logical dtype in keys,
+        and the configured model revision reaches the key."""
         controller = SimpleNamespace(
             enable_storage_metrics=False,
             mem_pool_host=SimpleNamespace(layout="page_first"),
@@ -137,6 +186,7 @@ class TestStorageModelName(CustomTestCase):
             tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, attn_dcp_size=1, attn_dcp_rank=0
         )
         with (
+            get_context().override_server_args(revision="rev-a"),
             patch.object(cache_controller, "get_parallel", return_value=parallel),
             patch.object(
                 cache_controller, "is_dp_attention_enabled", return_value=False
@@ -178,6 +228,7 @@ class TestStorageModelName(CustomTestCase):
                                 config.model_name,
                                 storage_model_name("org/model", HostKVCache, dtype),
                             )
+                            self.assertIn("-rev_", config.model_name)
 
 
 if __name__ == "__main__":
