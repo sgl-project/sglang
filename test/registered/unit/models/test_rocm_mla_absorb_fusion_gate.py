@@ -286,17 +286,52 @@ class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):
                 None,
             )
 
+    def _mono_pre(self, heads):
+        return {
+            "q": torch.zeros(self.T, heads * 192),
+            "latent": torch.zeros(self.T, 576),
+            "k_nope": torch.zeros(self.T, 512),
+            "q_nope_out": torch.zeros(self.T, heads, 512),
+        }
+
+    def test_non_dsa_mono_pre_without_indexer(self):
+        """An indexer-free MLA front needs no q_lora and produces no top-k or KV offer."""
+        pre = self._mono_pre(self.H)
+        attn = self._attn([], False, _mono_pre=pre, use_dsa=False, indexer=None)
+        state = self._prepare(attn, ForwardMode.TARGET_VERIFY)
+        self.assertIs(state[2], pre["q_nope_out"])
+        self.assertIsNone(state[7])
+        self.assertIsNone(state[-1])
+
+    def test_replicated_mono_pre_preserves_token_rows(self):
+        """Full-head Q must not turn extra heads into tokens or gather them twice."""
+        heads = self.H * 2
+        pre = self._mono_pre(heads)
+        pre["q_lora"] = torch.zeros(self.T, 16)
+        attn = self._attn(
+            [],
+            False,
+            _mono_pre=pre,
+            dcp_size=2,
+            is_dcp_mla_decode_phase=lambda batch: True,
+            is_dcp_q_replicate_phase=lambda batch: True,
+            w_kc_qrep=torch.empty(1),
+            q_b_proj_qrep_weight=torch.empty(1),
+        )
+        state = self._prepare(attn, ForwardMode.TARGET_VERIFY)
+        self.assertEqual(state[0].shape, (self.T, heads, 64))
+        self.assertEqual(state[2].shape, (self.T, heads, 512))
+
+        pre["q"] = pre["q"].view(self.T * 2, self.H * 192)
+        with self.assertRaisesRegex(ValueError, "_mono_pre"):
+            self._prepare(attn, ForwardMode.TARGET_VERIFY)
+
     def test_every_indexer_branch_hands_the_rows_on(self):
         from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 
         T, H = self.T, self.H
-        pre = {
-            "q": torch.zeros(T, H * 192),
-            "latent": torch.zeros(T, 576),
-            "k_nope": torch.zeros(T, 512),
-            "q_lora": torch.zeros(T, 16),
-            "q_nope_out": torch.zeros(T, H, 512),
-        }
+        pre = self._mono_pre(H)
+        pre["q_lora"] = torch.zeros(T, 16)
         stream = mock.MagicMock()
         # name, prepare's operands, forward mode, patches that pick the branch
         branches = (

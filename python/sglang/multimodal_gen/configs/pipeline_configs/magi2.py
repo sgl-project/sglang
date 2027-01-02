@@ -222,6 +222,16 @@ class Magi2PipelineConfig(PipelineConfig):
                 f"--ring-degree ({server_args.ring_degree}) must be 1. Put the "
                 "whole degree in --ulysses-degree."
             )
+        if server_args.sp_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise ValueError(
+                "MAGI-2 shards its packed sequence over the full SP group but "
+                "exchanges attention heads over the Ulysses group only; "
+                f"--ulysses-degree ({server_args.ulysses_degree}) must equal "
+                f"--sp-degree ({server_args.sp_degree}) (got --kv-gather-degree "
+                f"{server_args.kv_gather_degree})."
+            )
 
         num_gpus = server_args.num_gpus
         ep_size = self.ep_size or num_gpus
@@ -257,7 +267,7 @@ class Magi2PipelineConfig(PipelineConfig):
 
 @dataclass
 class Magi2BasePipelineConfig(PipelineConfig):
-    """Single-stage MAGI-2 joint audio-video generation with optional media conditioning."""
+    """MAGI-2 Base with optional media conditioning and a video-only refiner."""
 
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
@@ -266,11 +276,16 @@ class Magi2BasePipelineConfig(PipelineConfig):
         "text_encoder",
         "tokenizer",
         "transformer",
+        "transformer_2",
         "vae",
         "turbo_vae",
         "audio_vae",
     )
     dit_config: Magi2BaseConfig = field(default_factory=Magi2BaseConfig)
+    refiner_dit_config: Magi2RefinerConfig = field(default_factory=Magi2RefinerConfig)
+    refiner_flow_shift: float = Magi2PipelineConfig.refiner_flow_shift
+    refiner_renoise_index: int = Magi2PipelineConfig.refiner_renoise_index
+    npu_shard_text: bool = True
     dit_precision: str = "bf16"
     vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
     audio_vae_precision: str = "fp32"
@@ -314,6 +329,24 @@ class Magi2BasePipelineConfig(PipelineConfig):
     def supports_disaggregation(self) -> bool:
         return False
 
+    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
+            _AUTO_PLAIN_MIN_BYTES,
+        )
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            return False
+        enabled = envs.SGLANG_DIFFUSION_IPC_A2A_MULTI
+        if enabled is not None:
+            return enabled
+        if server_args.ulysses_degree not in _AUTO_PLAIN_MIN_BYTES:
+            return False
+        # Query via NVML so the launcher parent does not initialize a CUDA context.
+        cap = current_platform.get_device_capability()
+        return cap is not None and cap.major == 10
+
     def validate_server_args(self, server_args) -> None:
         super().validate_server_args(server_args)
         from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -338,25 +371,67 @@ class Magi2BasePipelineConfig(PipelineConfig):
             raise ValueError(
                 "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
             )
-        if server_args.enable_cfg_parallel or any(
-            n != 1 for n in (server_args.dp_size, server_args.ring_degree)
+        if server_args.enable_cfg_parallel or server_args.dp_size != 1:
+            raise ValueError("MAGI-2 requires DP=1 and no CFG parallelism")
+        size = server_args.num_gpus
+        tp_size = server_args.tp_size
+        ring_size = server_args.ring_degree or 1
+        nnodes = server_args.nnodes
+        if server_args.component_paths.get("transformer_2") and (
+            current_platform.is_npu() or tp_size != 1 or ring_size != 1
         ):
-            raise ValueError("MAGI-2 requires DP=Ring=1 and no CFG parallelism")
-        if server_args.tp_size > 1 and (
-            not current_platform.is_cuda()
+            raise ValueError("MAGI-2 Preview Refiner requires a GPU, TP=1 and Ring=1")
+        if nnodes < 1 or size % nnodes:
+            raise ValueError(
+                f"MAGI-2 num_gpus ({size}) must be divisible by nnodes ({nnodes})"
+            )
+        if ring_size < 1 or size % ring_size:
+            raise ValueError(
+                f"MAGI-2 ring_degree ({ring_size}) must divide num_gpus ({size})"
+            )
+        if ring_size > 1 and current_platform.is_npu():
+            raise ValueError(
+                "MAGI-2 ring_degree > 1 is not supported on Ascend NPU; "
+                f"got ring_degree={ring_size}"
+            )
+        if tp_size > 1 and (
+            ring_size != 1
+            or not current_platform.is_cuda()
             or server_args.attention_backend not in (None, "fa")
             or (server_args.component_attention_backends or {}).get("transformer")
             not in (None, "fa")
-            or server_args.tp_size * server_args.ulysses_degree != server_args.num_gpus
-        ):
-            raise ValueError("MAGI-2 TP requires CUDA FA and TP x Ulysses = num_gpus")
-        size = server_args.num_gpus
-        arch = self.dit_config.arch_config
-        if self.ep_size not in (None, size) or any(
-            n % size for n in (arch.num_query_groups, arch.moe_num_heads)
+            or tp_size * server_args.ulysses_degree != size
         ):
             raise ValueError(
-                "MAGI-2 requires EP=TP x Ulysses=num_gpus dividing KV and MoE heads"
+                "MAGI-2 TP requires Ring=1, CUDA FA and TP x Ulysses = num_gpus"
+            )
+        expected_ep = size // ring_size
+        expected_ulysses = expected_ep // tp_size
+        ulysses_size = server_args.ulysses_degree
+        if ulysses_size is not None and ulysses_size != expected_ulysses:
+            raise ValueError(
+                "MAGI-2 requires tp_size * ulysses_degree * ring_degree == num_gpus "
+                f"(got tp_size={tp_size}, ulysses_degree={ulysses_size}, "
+                f"ring_degree={ring_size}, num_gpus={size})"
+            )
+        local_gpus = size // nnodes
+        if local_gpus % expected_ep:
+            raise ValueError(
+                "MAGI-2 keeps EP and Qwen TP intra-node: local_gpus "
+                f"({local_gpus} = {size} / {nnodes}) must be divisible by "
+                f"EP=tp_size*ulysses_degree ({expected_ep}, "
+                f"tp_size={tp_size}, ulysses_degree={expected_ulysses}, "
+                f"ring_degree={ring_size})"
+            )
+        arch = self.dit_config.arch_config
+        if self.ep_size not in (None, expected_ep) or any(
+            n % expected_ep for n in (arch.num_query_groups, arch.moe_num_heads)
+        ):
+            raise ValueError(
+                "MAGI-2 requires EP=TP x Ulysses dividing KV and MoE heads "
+                f"(got tp={tp_size}, ulysses={expected_ulysses}, ep={self.ep_size}, "
+                f"kv_heads={arch.num_query_groups}, moe_heads={arch.moe_num_heads}); "
+                "for >8 GPUs combine --ulysses-degree (<=8) with --ring-degree"
             )
 
 
@@ -379,9 +454,13 @@ def register():
         ],
     )
 
+    from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+        MAGI2_BASE_HF_REPOS,
+    )
+
     register_configs(
         sampling_param_cls=Magi2BaseSamplingParams,
         pipeline_config_cls=Magi2BasePipelineConfig,
-        hf_model_paths=["sand-ai/MAGI-2"],
+        hf_model_paths=list(MAGI2_BASE_HF_REPOS),
         model_detectors=[lambda name: name.lower() == "magi2basepipeline"],
     )

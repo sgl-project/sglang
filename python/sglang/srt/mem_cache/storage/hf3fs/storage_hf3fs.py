@@ -202,6 +202,7 @@ class HiCacheHF3FS(HiCacheStorage):
         use_mock_client: bool = False,
         enable_storage_metrics: bool = False,
         tp_size: int = 1,
+        pp_rank: int = 0,
     ):
         self.rank = rank
         self.tp_rank = rank
@@ -224,7 +225,10 @@ class HiCacheHF3FS(HiCacheStorage):
         self.skip_backup = False
         if self.is_mla_model and self.rank != 0:
             self.skip_backup = True
-            self.rank = 0
+        # Names the metadata table; from_env_config names the file the same way.
+        self.rank = self._storage_rank(
+            tp_rank=rank, tp_size=tp_size, pp_rank=pp_rank, is_mla_model=is_mla_model
+        )
 
         self.is_zero_copy = False
 
@@ -268,6 +272,16 @@ class HiCacheHF3FS(HiCacheStorage):
         self.backup_bandwidth = []
 
     @staticmethod
+    def _storage_rank(
+        *, tp_rank: int, tp_size: int, pp_rank: int, is_mla_model: bool
+    ) -> int:
+        # PP stages hold disjoint layers, so each needs its own file and metadata
+        # table; MLA KV is replicated across TP. pp_rank 0 keeps the pre-PP rank.
+        if is_mla_model:
+            return pp_rank
+        return pp_rank * tp_size + tp_rank
+
+    @staticmethod
     def from_env_config(
         bytes_per_page: int,
         dtype: torch.dtype,
@@ -294,6 +308,7 @@ class HiCacheHF3FS(HiCacheStorage):
                 storage_config.is_mla_model,
                 storage_config.is_page_first_layout,
             )
+            tp_size, pp_rank = storage_config.tp_size, storage_config.pp_rank
 
             if storage_config.extra_config is not None:
                 use_mock_client = storage_config.extra_config.get(
@@ -305,6 +320,10 @@ class HiCacheHF3FS(HiCacheStorage):
                 False,
                 False,
             )
+            tp_size, pp_rank = 1, 0
+        storage_rank = HiCacheHF3FS._storage_rank(
+            tp_rank=rank, tp_size=tp_size, pp_rank=pp_rank, is_mla_model=is_mla_model
+        )
 
         mla_unsupported_msg = f"MLA model is not supported without global metadata server, please refer to https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/hf3fs/docs/deploy_sglang_3fs_multinode.md"
 
@@ -315,7 +334,7 @@ class HiCacheHF3FS(HiCacheStorage):
 
             return HiCacheHF3FS(
                 rank=rank,
-                file_path=f"/data/hicache.{rank}.bin",
+                file_path=f"/data/hicache.{storage_rank}.bin",
                 file_size=1 << 40,
                 numjobs=16,
                 bytes_per_page=bytes_per_page,
@@ -325,6 +344,8 @@ class HiCacheHF3FS(HiCacheStorage):
                 metadata_client=Hf3fsLocalMetadataClient(),
                 is_page_first_layout=is_page_first_layout,
                 use_mock_client=use_mock_client,
+                tp_size=tp_size,
+                pp_rank=pp_rank,
             )
 
         try:
@@ -361,11 +382,10 @@ class HiCacheHF3FS(HiCacheStorage):
             # Use local metadata client for single-machine deployment
             metadata_client = Hf3fsLocalMetadataClient()
 
-        rank_for_path = 0 if is_mla_model else rank
         return HiCacheHF3FS(
             rank=rank,
-            # Let all ranks use the same file path for MLA model
-            file_path=f"{config['file_path_prefix']}.{rank_for_path}.bin",
+            # MLA TP ranks of one PP stage share this file
+            file_path=f"{config['file_path_prefix']}.{storage_rank}.bin",
             file_size=int(config["file_size"]),
             numjobs=int(config["numjobs"]),
             bytes_per_page=bytes_per_page,
@@ -377,7 +397,8 @@ class HiCacheHF3FS(HiCacheStorage):
             is_page_first_layout=is_page_first_layout,
             use_mock_client=use_mock_client,
             enable_storage_metrics=storage_config.enable_storage_metrics,
-            tp_size=storage_config.tp_size,
+            tp_size=tp_size,
+            pp_rank=pp_rank,
         )
 
     def _batch_get(

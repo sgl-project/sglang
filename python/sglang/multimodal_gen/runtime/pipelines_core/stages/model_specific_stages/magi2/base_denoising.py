@@ -13,7 +13,13 @@ import torch
 import torch.nn.functional as F
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.sample.magi2 import base_decoded_frames
+from sglang.multimodal_gen.configs.sample.magi2 import (
+    MAGI2_BASE_SIZES,
+    MAGI2_PREVIEW_FPS,
+    MAGI2_REFINED_SIZE,
+    Magi2BaseSamplingParams,
+    base_decoded_frames,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
@@ -36,8 +42,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     sinusoidal_embedding_1d,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
-    clear_hip_moe_workspace,
+    clear_moe_workspace,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
@@ -46,6 +53,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_rollout import (
     Magi2BaseRollout,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.denoising import (
+    Magi2StageHandoffStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
     grid_coords,
@@ -57,6 +67,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs as srt_envs
 
 logger = init_logger(__name__)
 
@@ -123,6 +134,48 @@ class Magi2EulerScheduler:
                 else (self.audio[i] - self.audio[i + 1]).to(audio.device)
             )
         return video - v_video * dt_v, audio - v_audio * dt_a
+
+
+class Magi2BaseRefinerInputStage(PipelineStage):
+    """Select the Base grid before encoding the first frame and references."""
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        refine = (batch.width, batch.height) == MAGI2_REFINED_SIZE
+        batch.extra["magi2_enable_refiner"] = refine
+        if refine:
+            batch.extra["magi2_output_frames"] = batch.num_frames
+            batch.width, batch.height = MAGI2_BASE_SIZES["540p"]["16:9"]
+            batch.fps = MAGI2_PREVIEW_FPS
+            batch.num_frames = Magi2BaseSamplingParams._aligned_frames(
+                batch.num_frames / 2, batch.fps
+            )
+        return batch
+
+
+class Magi2BaseRefinerHandoffStage(Magi2StageHandoffStage):
+    """Convert the Base CTHW latent to the Preview refiner's packed rows."""
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        if not batch.extra["magi2_enable_refiner"]:
+            return batch
+        batch.width, batch.height = MAGI2_REFINED_SIZE
+        batch.num_frames = batch.extra.pop("magi2_output_frames")
+        batch.extra["magi2_preview_grid"] = batch.latents.shape[1:]
+        arch = server_args.pipeline_config.refiner_dit_config.arch_config
+        _, sy, sx = arch.vae_stride
+        batch.extra["magi2_refiner_grid"] = (
+            2 * batch.latents.shape[1] - 1,
+            math.ceil(batch.height / sy),
+            math.ceil(batch.width / sx),
+        )
+        batch.latents = batch.latents.movedim(0, -1).flatten(0, 2)
+        batch.generator = _generator(
+            _request_seed(batch), "refiner", batch.latents.device
+        )
+        batch.prompt_embeds = [batch.extra.pop("magi2_refiner_prompt")]
+        batch.negative_prompt_embeds = [batch.extra.pop("magi2_refiner_negative")]
+        batch.do_classifier_free_guidance = True
+        return super().forward(batch, server_args)
 
 
 class Magi2BasePreparationStage(PipelineStage):
@@ -336,7 +389,7 @@ def _release_denoising_workspaces(transformer) -> None:
         if SDMA_A2A.inited:
             SDMA_A2A._drain()
         SDMA_A2A._send_scratch = None
-    clear_hip_moe_workspace()
+    clear_moe_workspace()
     drop_a2a_staging_buffers()
 
 
@@ -390,9 +443,11 @@ _MAGI2_BASE_16STEP_PRESETS = {
     **_preset(
         _MAGI2_BASE_S3_AUDIO_SAFE_16STEP_SCM_MASK, "magi2_s3_audio_safe", "magi2_s3"
     ),
-    **dict.fromkeys(
-        ("magi2_s7", "magi2_ultra"),
-        ("magi2_s7_ultra", _MAGI2_BASE_ULTRA_7SKIP_16STEP_SCM_MASK),
+    **_preset(
+        _MAGI2_BASE_ULTRA_7SKIP_16STEP_SCM_MASK,
+        "magi2_s7_ultra",
+        "magi2_s7",
+        "magi2_ultra",
     ),
 }
 _MAGI2_BASE_DEFAULT_AUDIO_CALIBRATOR = "ts_o1"
@@ -464,6 +519,7 @@ def plan_chunks(frames: int, count: int, guide: int = 1) -> list[_DenoiseChunk]:
 class Magi2BaseDenoisingStage(DenoisingStage):
     def __init__(self, transformer, pipeline=None):
         super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+        self._cache_dit_steps = None
 
     def component_uses(self, server_args, stage_name=None):
         if not current_platform.is_npu():
@@ -488,63 +544,51 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             return self._cache_dit_requested()
         return enable
 
-    def _uses_default_16step_scm(self, primary_num_steps: int) -> bool:
-        if primary_num_steps != len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK):
-            return False
+    def _adaptive_rdt_requested(self) -> bool:
         overrides = self._cache_dit_request_overrides
-        if overrides.get("enable_adaptive_rdt"):
-            return False
-        if "residual_diff_threshold" in overrides or any(
-            key in overrides for key in _MAGI2_BASE_SCM_OVERRIDE_KEYS
-        ):
-            return False
-        if "SGLANG_CACHE_DIT_RDT" in os.environ or any(
-            env_name in os.environ for env_name in _MAGI2_BASE_SCM_ENV_NAMES
-        ):
-            return False
-        return True
-
-    def _resolve_magi2_16step_preset(
-        self, primary_num_steps: int
-    ) -> tuple[str, str, list[int]] | None:
-        if primary_num_steps != len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK):
-            return None
-        overrides = self._cache_dit_request_overrides
-        has_custom_bins = (
-            overrides.get("scm_compute_bins") is not None
-            or overrides.get("scm_cache_bins") is not None
-            or bool(os.environ.get("SGLANG_CACHE_DIT_SCM_COMPUTE_BINS"))
-            or bool(os.environ.get("SGLANG_CACHE_DIT_SCM_CACHE_BINS"))
+        if "enable_adaptive_rdt" in overrides:
+            return overrides["enable_adaptive_rdt"]
+        return (
+            current_platform.is_npu() and srt_envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
         )
-        if has_custom_bins:
-            return None
-        if self._uses_default_16step_scm(primary_num_steps):
-            return (
-                "magi2_base_16step",
-                "static",
-                list(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK),
-            )
-        raw_preset = overrides.get(
-            "scm_preset", os.environ.get("SGLANG_CACHE_DIT_SCM_PRESET")
-        )
-        if raw_preset is None:
-            return None
-        preset_entry = _MAGI2_BASE_16STEP_PRESETS.get(str(raw_preset).strip().lower())
-        if preset_entry is None:
-            return None
-        canonical_name, mask = preset_entry
-        policy = overrides.get(
-            "scm_policy", os.environ.get("SGLANG_CACHE_DIT_SCM_POLICY", "static")
-        )
-        return canonical_name, policy, list(mask)
 
     def _cache_dit_scm_masks(
         self, primary_num_steps: int, secondary_num_steps: int | None = None
     ) -> tuple[str, str, list[int] | None, list[int] | None]:
-        resolved = self._resolve_magi2_16step_preset(primary_num_steps)
-        if resolved is not None:
-            name, policy, mask = resolved
-            return name, policy, mask, None
+        overrides = self._cache_dit_request_overrides
+        # Explicit bins take precedence over a server-wide 16-step preset.
+        compute, cache, preset = self._parse_cache_dit_scm_bins()
+        if compute is not None and cache is not None:
+            return super()._cache_dit_scm_masks(primary_num_steps, secondary_num_steps)
+
+        entry = _MAGI2_BASE_16STEP_PRESETS.get(str(preset).strip().lower())
+        if entry is not None:
+            name, mask = entry
+            if primary_num_steps != len(mask):
+                raise ValueError(
+                    f"cache_dit_params.scm_preset {preset!r} applies to a 16-step "
+                    f"request, got {primary_num_steps} steps. Omit the preset or "
+                    "pass scm_compute_bins and scm_cache_bins."
+                )
+            policy = overrides.get(
+                "scm_policy", os.environ.get("SGLANG_CACHE_DIT_SCM_POLICY", "static")
+            )
+            return name, policy, list(mask), None
+
+        if (
+            primary_num_steps == len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK)
+            and not self._adaptive_rdt_requested()
+            and "residual_diff_threshold" not in overrides
+            and "SGLANG_CACHE_DIT_RDT" not in os.environ
+            and not any(key in overrides for key in _MAGI2_BASE_SCM_OVERRIDE_KEYS)
+            and not any(key in os.environ for key in _MAGI2_BASE_SCM_ENV_NAMES)
+        ):
+            return (
+                "magi2_base_16step",
+                "static",
+                list(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK),
+                None,
+            )
         return super()._cache_dit_scm_masks(primary_num_steps, secondary_num_steps)
 
     def _cache_dit_knob(self, key, env_value, env_secondary_value, *, secondary):
@@ -567,6 +611,14 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             key, env_value, env_secondary_value, secondary=secondary
         )
 
+    def _ring_size(self, transformer=None, server_args=None) -> int:
+        t = self.transformer if transformer is None else transformer
+        sa = self.server_args if server_args is None else server_args
+        return max(
+            int(getattr(t, "ring_size", 1)),
+            int(getattr(sa, "ring_degree", None) or 1),
+        )
+
     def _build_cache_dit_config(
         self,
         num_inference_steps: int,
@@ -575,7 +627,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         *,
         secondary: bool = False,
     ):
-        adaptive = self._cache_dit_request_overrides.get("enable_adaptive_rdt", False)
+        adaptive = self._adaptive_rdt_requested()
         if type(adaptive) is not bool:
             raise ValueError("enable_adaptive_rdt must be a boolean")
         cfg = super()._build_cache_dit_config(
@@ -631,19 +683,34 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     getattr(pipeline, "audio_shift", 3.0),
                 )
             )
+        is_ring = self._ring_size() > 1
+        explicit_audio_never_skip = False
         if "audio_never_skip" in overrides:
             audio_never_skip = overrides["audio_never_skip"]
             if not isinstance(audio_never_skip, bool):
                 raise ValueError("cache_dit_params.audio_never_skip must be a boolean")
             cfg.audio_never_skip = audio_never_skip
+            explicit_audio_never_skip = audio_never_skip
         elif "SGLANG_CACHE_DIT_AUDIO_NEVER_SKIP" in os.environ:
             cfg.audio_never_skip = os.environ[
                 "SGLANG_CACHE_DIT_AUDIO_NEVER_SKIP"
             ].strip().lower() in ("1", "true", "yes", "on")
+            explicit_audio_never_skip = cfg.audio_never_skip
         else:
             cfg.audio_never_skip = (
-                _MAGI2_BASE_DEFAULT_AUDIO_NEVER_SKIP and not current_platform.is_npu()
+                _MAGI2_BASE_DEFAULT_AUDIO_NEVER_SKIP
+                and not current_platform.is_npu()
+                and not is_ring
             ) or cfg.modality_audio_calibrator == "never_skip"
+        if is_ring and (
+            explicit_audio_never_skip or cfg.modality_audio_calibrator == "never_skip"
+        ):
+            raise ValueError(
+                "MAGI-2 Cache-DiT audio_never_skip is not supported with "
+                "ring_degree > 1; omit it or set audio_never_skip=False to use "
+                "modality-split TaylorSeer."
+            )
+        cfg.enable_adaptive_rdt = adaptive
         if adaptive:
             if (
                 not cfg.enable_taylorseer
@@ -658,7 +725,6 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     "Adaptive RDT cannot be combined with audio_never_skip"
                 )
             cfg.audio_never_skip = False
-            cfg.enable_adaptive_rdt = True
             cfg.modality_audio_calibrator = cfg.modality_text_calibrator = "same"
         return cfg
 
@@ -675,7 +741,12 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             # Minimal unit-test namespaces may omit cache_dit_params.
             sp = type(sp)(**vars(sp), cache_dit_params=None)
             batch = type(batch)(**{**vars(batch), "sampling_params": sp})
+        # Cache-DiT refresh merges non-None fields, so an old 16-step mask
+        # survives a switch to a different schedule without a mask.
+        if self._cache_dit_enabled and self._cache_dit_steps != num_inference_steps:
+            self._unmount_cache_dit()
         super()._maybe_enable_cache_dit(num_inference_steps, batch)
+        self._cache_dit_steps = num_inference_steps
 
     @staticmethod
     def _can_use_bcg(
@@ -696,8 +767,15 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             and quality != "exact"
             and not streams_layers_every_forward(transformer)
             and not cache_dit_enabled
+            and int(getattr(transformer, "ring_size", 1)) == 1
             and getattr(transformer, "_sglang_asym_cache_controller", None) is None
         ):
+            return False
+        from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+            has_active_lora_delta,
+        )
+
+        if any(has_active_lora_delta(m) for m in transformer.modules()):
             return False
         # Blackwell SM10x grouped BF16 MoE calls counts.tolist() for small-expert
         # cuBLAS correction, which cannot be captured inside a CUDA graph.
@@ -826,7 +904,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         text_len = len(text)
         start = end + text_len
         valid = start + sum(len(rows) for _, rows, _ in refs)
-        pad = -valid % self.transformer.size
+        sp_size = int(getattr(self.transformer, "sp_size", self.transformer.size))
+        pad = -valid % sp_size
         # Group references with their modality for contiguous MoE and Cache-DiT
         # paths. Exact preserves source order and rollout needs a static suffix.
         rollout = getattr(batch, "rollout", False)
@@ -939,6 +1018,14 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             or batch.sampling_params.quality == "exact"
         ):
             raise ValueError("MAGI-2 DiT TP requires non-exact BF16 with Cache-DiT off")
+        if (
+            self._ring_size(transformer, server_args) > 1
+            and batch.sampling_params.quality == "exact"
+        ):
+            raise ValueError(
+                "MAGI-2 Ring Attention (ring_degree > 1) does not support "
+                "quality='exact'; use quality='lossless' or quality='high'."
+            )
         self._maybe_enable_cache_dit(len(times), batch)
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)
@@ -986,6 +1073,13 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     time = features[i].index_select(0, time_ids)
                     time[valid:] = 0
                     with (
+                        StageProfiler(
+                            f"denoising_step_{i}",
+                            logger=logger,
+                            metrics=batch.metrics,
+                            perf_dump_path_provided=batch.perf_dump_path is not None,
+                            record_as_step=True,
+                        ),
                         set_forward_context(
                             current_timestep=i,
                             attn_metadata=None,

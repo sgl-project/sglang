@@ -75,6 +75,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             kv_rotation_base=None,
             last_node=object(),
             swa_branching_seqlen=None,
+            swa_checkpoint_hint=None,
         )
         return cache, component, req
 

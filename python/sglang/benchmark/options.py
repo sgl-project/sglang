@@ -271,8 +271,12 @@ class DatasetArgs(OptionGroup):
         "mooncake",
         "longbench_v2",
         "speed-bench",
+        "timed-trace",
     )
-    DATASET_NAME_HELP: ClassVar[str] = "Name of the dataset to benchmark on."
+    DATASET_NAME_HELP: ClassVar[str] = (
+        "Name of the dataset to benchmark on. timed-trace is implemented "
+        "by the Rust client only (--rust-client)."
+    )
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:

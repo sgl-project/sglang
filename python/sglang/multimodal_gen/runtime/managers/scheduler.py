@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
 )
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    AutoResidencyReq,
     GetDisaggStatsReq,
     ListLorasReq,
     MergeLoraWeightsReq,
@@ -55,6 +56,9 @@ from sglang.multimodal_gen.runtime.ipc.cuda import (
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    PLACEMENT_STATUS_CACHE_HIT,
+)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -235,6 +239,7 @@ class Scheduler(
         self._running = True
 
         self.request_handlers = {
+            AutoResidencyReq: self._handle_auto_residency,
             SetLoraReq: self._handle_set_lora,
             MergeLoraWeightsReq: self._handle_merge_lora,
             UnmergeLoraWeightsReq: self._handle_unmerge_lora,
@@ -280,8 +285,8 @@ class Scheduler(
         self._max_consecutive_errors = 3
         self._consecutive_error_count = 0
 
-        self._async_output_save = server_args.async_output_save and isinstance(
-            self.worker, GPUWorker
+        self._async_output_save = isinstance(self.worker, GPUWorker) and (
+            server_args.async_output_save or self.worker.overlap_image_encoding
         )
         self._finalize_executor: ThreadPoolExecutor | None = None
         self._inflight_finalizes: deque[Future] = deque()
@@ -313,6 +318,26 @@ class Scheduler(
         return OutputBatch(
             output=stats or {"role": "monolithic", "message": "not in disagg mode"}
         )
+
+    def _handle_auto_residency(self, reqs: List[Any]) -> OutputBatch:
+        req = reqs[0]
+        if not isinstance(self.worker, GPUWorker):
+            return OutputBatch(error="auto residency requires a GPU worker")
+        if req.action == "check_cache":
+            result = self.worker.check_auto_residency_cache()
+            if (
+                isinstance(result.output, dict)
+                and result.output.get("status") == PLACEMENT_STATUS_CACHE_HIT
+            ):
+                self._finish_warmup_progress_bar()
+            return result
+        if req.action == "rollback":
+            return self.worker.rollback_auto_residency()
+        if req.action in ("apply", "validate"):
+            return self.worker.apply_auto_residency(
+                validate_only=req.action == "validate"
+            )
+        return OutputBatch(error=f"Unknown auto residency action: {req.action!r}")
 
     def _handle_set_lora(self, reqs: List[Any]) -> OutputBatch:
         # TODO: return set status
@@ -636,13 +661,10 @@ class Scheduler(
     def _sampling_param_signature_items(self, req: Req) -> list[tuple[str, Any]] | None:
         """Return per-field sampling-param signature items, skipping batch_sig_exclude fields."""
         sp = req.sampling_params
-        if sp is None:
+        if sp is None or not dataclasses.is_dataclass(sp) or isinstance(sp, type):
             return None
 
-        try:
-            sp_fields = dataclasses.fields(sp)
-        except Exception:
-            return None
+        sp_fields = dataclasses.fields(sp)
 
         exclude_num_outputs = (
             self.server_args.pipeline_config.supports_sequential_dit_inference()

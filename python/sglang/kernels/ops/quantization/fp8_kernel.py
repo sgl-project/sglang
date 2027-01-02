@@ -633,7 +633,7 @@ def _run_per_token_group_quant_8bit_kernel(
         and not (
             x.dtype == torch.bfloat16
             and x.ndim == 2
-            and x_s.is_contiguous()
+            and (x_s.is_contiguous() or x_s.stride(0) == 1)
             and x_q.dtype == fp8_dtype
             and group_size == 32
             and eps == 1e-10

@@ -194,11 +194,14 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
         return None
     if _is_numa_available():
         queried_numa_node = _query_numa_node_for_gpu(gpu_id)
+        if len(queried_numa_node) > 1:
+            # Grace hosts also report the GPU's own memory nodes, which have no CPUs.
+            queried_numa_node = [
+                node for node in queried_numa_node if _node_cpus(node)
+            ] or queried_numa_node
         if len(queried_numa_node) == 0:
             return None
         if len(queried_numa_node) > 1:
-            # get_numa_node_for_gpu could return multiple nodes, we use the first one for now.
-            # I don't think there any hardware configs that would have more than one.
             logger.warning(
                 f"Multiple NUMA nodes found for GPU {gpu_id}: {queried_numa_node}. Using the first one."
             )

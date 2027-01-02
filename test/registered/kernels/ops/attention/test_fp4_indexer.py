@@ -16,11 +16,14 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_q_indexer_rope_hadamard_fp4_quant,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    _candidate_row_lens_kernel,
+    candidate_row_lens,
     select_candidate_block_ids,
     select_candidate_block_ids_triton,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     VerifyWorkspace,
+    _finish_paged_indexer_topk_kernel,
     _fp4_index_k_tile,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
@@ -344,6 +347,25 @@ def _reference_logits(q, weights, slots, lens, table):
     return logits.masked_fill(position[None, :] >= lens[:, None], -torch.inf)
 
 
+def _assert_best_blocks(
+    *, blocks: torch.Tensor, scores: torch.Tensor, topk_blocks: int
+) -> None:
+    """``blocks`` are the row's blocks of 8 with the largest maxima, the newest always
+    among them; ``scores`` are its visible positions."""
+    nblocks = (scores.numel() + 7) // 8
+    kept = min(topk_blocks, nblocks)
+    assert blocks.numel() == blocks.unique().numel() == kept
+    if not kept:
+        return
+    maxima = torch.full((nblocks * 8,), -torch.inf, device=scores.device)
+    maxima[: scores.numel()] = scores
+    maxima = maxima.view(-1, 8).amax(-1)
+    maxima[-1] = torch.inf
+    torch.testing.assert_close(
+        maxima[blocks].sort().values, maxima.topk(kept).values.sort().values
+    )
+
+
 @pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.parametrize("rows", [1, 6, 13])
 @pytest.mark.parametrize("width", [0, 1, 63, 64, 65, 129])
@@ -412,6 +434,44 @@ def test_fp4_logits_invisible_tiles_ignore_nonfinite_queries(value):
     slots.fill_(-1)
     actual = fp4_index_logits_decode(*args, PAGE_SIZE)
     assert torch.isneginf(actual).all().item()
+
+
+@pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA kernels")
+def test_count_and_finish_kernels_compile_once_for_all_batch_sizes():
+    """A batch size that no decode graph covers must not stall serving on a
+    compilation."""
+    device = torch.cuda.current_device()
+    count_cache = _candidate_row_lens_kernel.device_caches[device][0]
+    finish_cache = _finish_paged_indexer_topk_kernel.device_caches[device][0]
+    req_table = torch.arange(16 * 8, device="cuda", dtype=torch.int32).view(16, 8)
+    # CI can retry in the same process, where a failed attempt left its variants.
+    with (
+        patch.dict(count_cache, clear=True),
+        patch.dict(finish_cache, clear=True),
+    ):
+        # Triton specializes integers on the value 1 and on multiples of 16.
+        for batch in (3, 1, 16):
+            _, lengths = candidate_row_lens(
+                torch.full((batch,), 4, device="cuda", dtype=torch.int32), topk_blocks=1
+            )
+            pages = torch.empty((batch, 4), device="cuda", dtype=torch.int32)
+            finish_paged_indexer_topk(
+                indices=torch.tensor([[2, 0, 5, 1]], device="cuda", dtype=torch.int32)
+                .expand(batch, -1)
+                .contiguous(),
+                scores=torch.zeros((batch, 8), device="cuda"),
+                lengths=lengths,
+                req=torch.arange(batch, device="cuda", dtype=torch.int32),
+                req_table=req_table,
+                page_indices=pages,
+                raw_indices=None,
+                ratio=1,
+                mask_scores=False,
+            )
+            expected = req_table[:batch, [0, 1, 2, 0]].clone()
+            expected[:, 3] = -1
+            torch.testing.assert_close(pages, expected)
+            assert len(count_cache) == len(finish_cache) == 1
 
 
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA kernels")
@@ -864,7 +924,17 @@ def test_fp4_paged_logits_gluon_matches_triton(heads, ratio, masked):
     reason="Hopper paged indexer dispatch",
 )
 @pytest.mark.parametrize("ratio", [1, 2])
-def test_hopper_indexer_backends_replay(ratio):
+@pytest.mark.parametrize("is_verify", [True, False])
+# 4 blocks are fewer positions than the consumer returns, so masked ones must not fill
+# its output. From 12 blocks it has to choose by score. A row of 201 positions holds 26
+# blocks, fewer than 2048.
+@pytest.mark.parametrize(
+    "capacity,topk_blocks,published_blocks",
+    [(32772, 4, 4), (32772, 12, 12), (201, 2048, 26)],
+)
+def test_hopper_indexer_backends_replay(
+    ratio, is_verify, capacity, topk_blocks, published_blocks
+):
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
     from sglang.srt.layers.attention.dsv4.v41_indexer import TopKSelector, scoring
     from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
@@ -875,7 +945,7 @@ def test_hopper_indexer_backends_replay(ratio):
         DecodeInputs,
     )
 
-    batch, width, capacity, topk = 12, 193, 32772, 64
+    batch, width, topk = 12, 200, 64
     q, weights, slots, lens, table = _make_logits_case(batch, 32, width)
     consumer_q = -q
     req = torch.arange(batch, device=q.device, dtype=torch.int32) // 6
@@ -906,7 +976,7 @@ def test_hopper_indexer_backends_replay(ratio):
         positions=positions,
         req_rows=req,
         paged_metadata=metadata,
-        is_verify=True,
+        is_verify=is_verify,
     )
     kwargs = dict(
         token_to_kv_pool=pool,
@@ -918,7 +988,7 @@ def test_hopper_indexer_backends_replay(ratio):
     )
     candidates = DenseBlocksBackend(
         **kwargs,
-        candidate_topk_blocks=4,
+        candidate_topk_blocks=topk_blocks,
         candidate_block_size=8,
         use_deep_gemm_publish=False,
         use_deep_gemm_consume=False,
@@ -964,7 +1034,8 @@ def test_hopper_indexer_backends_replay(ratio):
     assert (
         len(captured_scores) == 3
     )  # all three runtime entrypoints took the paged path
-    mask = published.decode_mask
+    assert published.blocks.shape == (batch, published_blocks)
+    mask = published.decode_candidates if is_verify else None
     assert captured_masks[:2] == [None, None]
     assert captured_masks[2] is mask
     for step, visible in enumerate([193, 0, 1, 7, 8, 9, 65, 193]):
@@ -972,7 +1043,9 @@ def test_hopper_indexer_backends_replay(ratio):
         lens.copy_((visible - torch.arange(batch, device=q.device) % 6).clamp_min(0))
         positions.copy_(lens * ratio - 1)
         req.copy_(req.roll(1))
-        req_table[:, : width * ratio : ratio] = (slots[::6].roll(step, 1) * ratio).int()
+        # Decode relies on a block's positions being contiguous, verify does not.
+        shuffled = slots[::6].roll(step if is_verify else step * 8, 1)
+        req_table[:, : width * ratio : ratio] = (shuffled * ratio).int()
         page_table.copy_(req_table[req.long(), ::ratio] // ratio)
         q.neg_()
         for scores in captured_scores:
@@ -990,20 +1063,14 @@ def test_hopper_indexer_backends_replay(ratio):
         for row, length in enumerate(lens.tolist()):
             blocks = published.blocks[row]
             blocks = blocks[blocks >= 0].long()
-            nblocks = (length + 7) // 8
-            assert blocks.numel() == blocks.unique().numel() == min(4, nblocks)
-            if nblocks:
-                assert nblocks - 1 in blocks.tolist()
-                maxima = torch.full((nblocks * 8,), -torch.inf, device=q.device)
-                maxima[:length] = source_scores[row, :length]
-                maxima = maxima.view(-1, 8).amax(-1)
-                maxima[-1] = torch.inf
-                torch.testing.assert_close(
-                    maxima[blocks].sort().values,
-                    maxima.topk(min(4, nblocks)).values.sort().values,
-                )
+            _assert_best_blocks(
+                blocks=blocks,
+                scores=source_scores[row, :length],
+                topk_blocks=topk_blocks,
+            )
             keep = torch.isin(torch.arange(width, device=q.device) // 8, blocks)
-            torch.testing.assert_close(mask[row, :width], keep)
+            if is_verify:
+                torch.testing.assert_close(mask[row, :width], keep)
             consumer_scores[row].masked_fill_(~keep, -torch.inf)
             for out, scores in zip(
                 outputs, (source_scores, source_scores, consumer_scores)
@@ -1033,6 +1100,107 @@ def test_hopper_indexer_backends_replay(ratio):
             assert (out.page_indices[batch] == -1).all().item()
             if out.raw_indices is not None:
                 assert (out.raw_indices[batch] == -1).all().item()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper paged indexer dispatch",
+)
+def test_hopper_decode_drops_blocks_past_the_budget():
+    """Past 2,048 blocks a row loses whole blocks, while its partial newest block
+    stays last: no position past the row's length may reach a consumer."""
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.layers.attention.dsv4.v41_indexer import TopKSelector
+    from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+        DenseBlocksBackend,
+    )
+    from sglang.srt.layers.attention.dsv4.v41_indexer.types import DecodeInputs
+
+    width, topk, topk_blocks = 513 * PAGE_SIZE, 512, 2048
+    q, weights, slots, lens, table = _make_logits_case(2, 32, width)
+    req_table = slots[:1].int()
+    positions = torch.empty_like(lens)
+    out = torch.empty((2, 2, topk), device=q.device, dtype=torch.int32)
+    source, consumer = (
+        DecodeInputs(
+            indexer=SimpleNamespace(
+                queries=lambda q, freqs: q, head_weights=lambda x: x, index_topk=topk
+            ),
+            layer_id=0,
+            compress_ratio=1,
+            freqs_cis=torch.zeros(width, device=q.device),
+            x=weights,
+            q_lora=query,
+            positions=positions,
+            req_rows=torch.zeros(2, device=q.device, dtype=torch.int64),
+            paged_metadata=SimpleNamespace(max_compressed_seq_len=width),
+            is_verify=False,
+            out_page_indices=pages,
+        )
+        for query, pages in zip((q, -q), out)
+    )
+    backend = DenseBlocksBackend(
+        token_to_kv_pool=SimpleNamespace(
+            get_index_k_with_scale_buffer=lambda layer: table
+        ),
+        req_to_token=req_table,
+        candidate_topk_blocks=topk_blocks,
+        candidate_block_size=8,
+        use_deep_gemm_publish=False,
+        use_deep_gemm_consume=False,
+        selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+    )
+
+    def run():
+        published = backend.publish_decode(source)
+        backend.consume_decode(consumer, published)
+        return published
+
+    positions.copy_(lens - 1)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        published = run()
+    columns = torch.arange(width, device=q.device)
+    position_of = torch.empty(
+        table.shape[0] * PAGE_SIZE, device=q.device, dtype=torch.int64
+    )
+    for step, (visible, valid) in enumerate(
+        [(16384, 16384), (16385, 16377), (32769, 16377)]
+    ):
+        live = (visible, 9)
+        lens.copy_(torch.tensor(live))
+        positions.copy_(lens - 1)
+        req_table.copy_(slots[:1].roll(step * PAGE_SIZE, 1))
+        graph.replay()
+        rows = published.decode_candidates
+        valid_lens = rows.valid_lens.tolist()
+        assert valid_lens == [valid, 9]
+        current = req_table.long().expand(2, -1)
+        position_of[current[0]] = columns
+        source_scores = _reference_logits(q, weights, current, lens, table)
+        scores = _reference_logits(-q, weights, current, lens, table)
+        for row, length in enumerate(valid_lens):
+            blocks = published.blocks[row]
+            blocks = blocks[blocks >= 0].sort().values.long()
+            _assert_best_blocks(
+                blocks=blocks,
+                scores=source_scores[row, : live[row]],
+                topk_blocks=topk_blocks,
+            )
+            candidates = (blocks[:, None] * 8 + columns[:8]).flatten()[:length]
+            assert candidates[-1] == live[row] - 1
+            assert torch.equal(
+                rows.slots[row, :length].long(), current[row, candidates]
+            )
+            pages = consumer.out_page_indices[row]
+            picked = position_of[pages[pages >= 0].long()]
+            assert picked.numel() == min(topk, length)
+            assert (picked.diff() > 0).all() and torch.isin(picked, candidates).all()
+            torch.testing.assert_close(
+                scores[row, picked].sort().values,
+                scores[row, candidates].topk(picked.numel()).values.sort().values,
+            )
 
 
 @pytest.mark.parametrize(

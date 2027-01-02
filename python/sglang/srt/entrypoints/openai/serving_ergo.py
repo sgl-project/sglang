@@ -257,7 +257,9 @@ class ErgoChatEncodingAdapter:
         kw["starts_in_reasoning"] = require_reasoning
         return ErgoOutputParser(self._tokenizer, **kw)
 
-    def parse_responses_segments(self, *, request, output_ids, finish_reason, **kw):
+    def parse_responses_segments(
+        self, *, request, output_ids, finish_reason, tools, **kw
+    ):
         lp = kw.pop("output_logprobs", None)
         p = self._resp_parser(track_spans=lp is not None, **kw)
         d, out = p.finish(output_ids, finish_reason, keep_matched_stop=False), []
@@ -272,7 +274,7 @@ class ErgoChatEncodingAdapter:
         j = lambda k: "".join(v for t, v, _ in segs if t == k)
         return j("reasoning"), j("content"), [v for k, v, _ in segs if k == "tool_call"]
 
-    def new_responses_stream(self, *, request, **kw) -> ErgoResponsesStream:
+    def new_responses_stream(self, *, request, tools, **kw) -> ErgoResponsesStream:
         s = _request_stops(request)
         return ErgoResponsesStream(self._resp_parser(stop=s, track_spans=False, **kw))
 
@@ -290,6 +292,7 @@ class ErgoChatEncodingAdapter:
         kw |= {"separate_reasoning": req.separate_reasoning, "track_spans": False}
         kw |= {"stream_reasoning": req.stream_reasoning, "ignore_eos": req.ignore_eos}
         kw["stop"] = _request_stops(req)
+        kw["ignore_stop_in_reasoning"] = req.ignore_stop_in_reasoning
         return ErgoOutputParser(self._tokenizer, **kw)
 
     def _chat_tool_calls(self, calls, req: Any) -> list[ToolCall]:
@@ -518,6 +521,9 @@ class ErgoOutputParser:
         )
         self._parse_tools = parse_tool_calls
         self._sep_reason = kw.get("separate_reasoning", True)
+        self._stop_start = (
+            None if starts_in_reasoning and kw.get("ignore_stop_in_reasoning") else 0
+        )
         self._hold_r = not kw.get("stream_reasoning", True) and self._sep_reason
         self._track_spans, self._r_buf = kw.get("track_spans", True), []
         self._in_reasoning, self._payload_ids = starts_in_reasoning, None
@@ -561,16 +567,36 @@ class ErgoOutputParser:
         pre = self._ctx_ids + self._undecoded + (self._payload_ids or []) + ids[:-1]
         tail = len(self._decode_suffix(pre, ids[-1:])) if is_str else 0
         segs: list[tuple[str, str | ErgoToolCall]] = []
+        offset = self._pos
         self._consume(ids, segs)
         self._finish(segs)
         if is_str and segs and segs[-1][0] in ("reasoning", "content"):
-            k, txt = segs[-1]
-            cut = txt.find(m, max(0, len(txt) - (tail + len(m) - 1)))
-            if cut != -1:
-                cut += len(m) if keep_matched_stop else 0
-                segs[-1:] = [(k, txt[:cut])] if cut else []
-                sp = self._spans[-1]
-                self._spans[-1:] = [[x for x in sp if x[0] < cut]] if cut else []
+            remaining = tail + len(m) - 1
+            # Match the scheduler's answer-only window even when reasoning and
+            # content have already been folded into a single output segment.
+            if self._stop_start is None:
+                remaining = 0
+            elif self._stop_start > offset:
+                answer = ids[self._stop_start - offset :]
+                remaining = min(remaining, len(self._tok.decode(answer)))
+            suffix = []
+            for kind, text in reversed(segs):
+                if kind == "tool_call" or not remaining:
+                    break
+                suffix.append(text[-remaining:])
+                remaining -= len(suffix[-1])
+            text = "".join(reversed(suffix))
+            hit = text.find(m)
+            if hit != -1:
+                trim = len(text) - hit - (len(m) if keep_matched_stop else 0)
+                while trim and len(segs[-1][1]) <= trim:
+                    trim -= len(segs.pop()[1])
+                    self._spans.pop()
+                if trim:
+                    k, txt = segs[-1]
+                    cut = len(txt) - trim
+                    segs[-1] = (k, txt[:cut])
+                    self._spans[-1] = [x for x in self._spans[-1] if x[0] < cut]
         return _build_delta(segs)
 
     def _release_pending(self) -> list[int]:
@@ -606,6 +632,8 @@ class ErgoOutputParser:
                 self._ended = True
             elif self._in_reasoning:
                 if tid == p.reasoning_close_id:
+                    if self._stop_start is None:
+                        self._stop_start = self._pos
                     self._flush_r(segs)
                     self._add(segs, "reasoning", *self._flush())
                     self._in_reasoning = False
