@@ -39,6 +39,7 @@ import tqdm
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.dllm import sdar_compact
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs, k31_dflash_runtime_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -143,6 +144,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_parallel,
     get_platform,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import empty_context, get_available_gpu_memory
@@ -344,6 +346,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # input_ids kept out of the shared pool: the DSpark draft graph may write the verify
     # ids straight into it (the early verify metadata runner only).
     private_input_ids = False
+    uses_sdar_compact = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
 
@@ -478,6 +481,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             gathered_buffer_required=self.require_gathered_buffer,
         )
         self.max_bs = max(self.capture_bs)
+        self.uses_sdar_compact = (
+            sdar_compact.enabled(self.dllm_config)
+            and self.device == "cuda"
+            and torch.version.hip is None
+            and self.capture_forward_mode == ForwardMode.DLLM_EXTEND
+            and decode_graph_backend == Backend.FULL
+            and self.captured_req_width == sdar_compact.BLOCK_SIZE
+            and 1 in self.capture_bs
+            and get_schedule().launches_before_result
+            and get_parallel().tp_size == self.pp_size == self.num_dp_ranks == 1
+            and not self.require_mlp_sync
+            and not self.enable_two_batch_overlap
+            and not self.enable_torch_compile
+            and model_runner.lora_manager is None
+            and not model_runner.is_draft_worker
+            and self.capture_hidden_mode is CaptureHiddenMode.NULL
+            and sdar_compact.supports_head(model_runner.model)
+        )
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own
@@ -1672,6 +1693,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 self.model_runner.model, forward_batch.input_ids, state
                             )
 
+                    if (
+                        self.uses_sdar_compact
+                        and bs > 1
+                        and self.capture_hidden_mode is CaptureHiddenMode.NULL
+                    ):
+                        kwargs["defer_lm_head"] = True
                     out = forward(
                         forward_batch.input_ids,
                         forward_batch.positions,
@@ -2372,6 +2399,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _process_output_after_replay(self, output, forward_batch: ForwardBatch):
         """Optional eager tail executed after graph replay and inside its timer."""
+        if (
+            self.uses_sdar_compact
+            and self.bs > 1
+            and self.capture_hidden_mode is CaptureHiddenMode.NULL
+            and forward_batch.dllm_compact_capacity is None
+        ):
+            # Keep the captured row count for the original dense GEMM before trim.
+            model = self.model_runner.model
+            return model.logits_processor(
+                forward_batch.input_ids,
+                output.hidden_states,
+                model.lm_head,
+                forward_batch,
+            )
         return output
 
     def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):

@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Callable, Optional
 import msgspec
 import torch
 
+from sglang.srt.dllm import sdar_compact
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
 if TYPE_CHECKING:
     from sglang.srt.dllm.algorithm.base import (
         DeviceState,
@@ -59,6 +62,32 @@ class DllmBlock(msgspec.Struct, eq=False):
         self.tokens = None
         self.state = None
         return True
+
+
+class _SDARBlock(DllmBlock):
+    max_masks: int = sdar_compact.BLOCK_SIZE
+
+    def observe_input(self, req: Req, tokens: Sequence[int]) -> None:
+        # LowConfidence can retain a mask but cannot introduce a new one.
+        start = req.seqlen - req.prefix_len
+        self.max_masks = tokens[start:].count(req.dllm_config.mask_id)
+        self.may_finish = self.max_masks == 0
+
+
+def _compact_capacity(reqs: list[Req]) -> int | None:
+    width = sdar_compact.BLOCK_SIZE
+    bound = 0
+    for req in reqs:
+        block = req.dllm_block
+        if block is None:
+            bound += min(width, max(0, req.extend_end - req.seqlen))
+        elif isinstance(block, _SDARBlock):
+            bound += block.max_masks
+        else:
+            # A request that started alone has no row count on the host yet.
+            bound += width
+    k = (bound + width - 1) // width
+    return k * width if 4 * k <= 3 * len(reqs) else None
 
 
 def needs_batch_result(batch: ScheduleBatch) -> bool:
@@ -124,6 +153,47 @@ def resolve_dllm_inputs(batch: ScheduleBatch) -> None:
     ).flatten()
 
 
+def _run_sdar(algorithm, model_runner, forward_batch, batch, state):
+    capacity = None
+    if (
+        not forward_batch.return_logprob
+        and not forward_batch.return_pooled_hidden_states
+        and not forward_batch.return_hidden_states_before_norm
+        and forward_batch.capture_hidden_mode is CaptureHiddenMode.NULL
+        and forward_batch.forward_mode.is_dllm_extend()
+    ):
+        capacity = _compact_capacity(batch.reqs)
+    forward_batch.dllm_compact_capacity = capacity
+    try:
+        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+    finally:
+        forward_batch.dllm_compact_capacity = None
+    result = out.logits_output
+    if result.full_logits is not None:
+        return out, algorithm.step_device(forward_batch, result.full_logits, state)
+
+    hidden = result.hidden_states
+    result.hidden_states = None
+    if capacity == 0:
+        # Fully committed blocks still needed the forward to populate KV.
+        done = torch.ones(
+            forward_batch.batch_size,
+            dtype=torch.bool,
+            device=forward_batch.input_ids.device,
+        )
+    else:
+        done = sdar_compact.compact(
+            forward_batch.input_ids,
+            hidden,
+            model_runner.model.lm_head.weight,
+            capacity,
+            forward_batch.dllm_prompt_mask,
+            mask_id=algorithm.mask_id,
+            threshold=algorithm.threshold,
+        )
+    return out, done
+
+
 def run_overlap(
     algorithm: DllmAlgorithm,
     model_runner: ModelRunner,
@@ -140,8 +210,22 @@ def run_overlap(
         forward_batch,
         [req.dllm_block.state if req.dllm_block else None for req in batch.reqs],
     )
-    out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
-    done = algorithm.step_device(forward_batch, out.logits_output.full_logits, state)
+    block_type = DllmBlock
+    if forward_batch.batch_size > 1 and sdar_compact.enabled(batch.dllm_config):
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
+
+        runner = model_runner.decode_cuda_graph_runner
+        if isinstance(runner, DecodeCudaGraphRunner) and runner.uses_sdar_compact:
+            block_type = _SDARBlock
+    if block_type is DllmBlock:
+        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+        done = algorithm.step_device(
+            forward_batch, out.logits_output.full_logits, state
+        )
+    else:
+        out, done = _run_sdar(algorithm, model_runner, forward_batch, batch, state)
     tokens = forward_batch.input_ids.view(
         forward_batch.batch_size, algorithm.block_size
     )
@@ -151,7 +235,7 @@ def run_overlap(
         block = req.dllm_block
         if block is None:
             # A prompt-only row needs one forward, including after retraction.
-            block = req.dllm_block = DllmBlock(
+            block = req.dllm_block = block_type(
                 algorithm.can_lookahead, done=req.extend_end <= req.seqlen
             )
             if not block.done:
