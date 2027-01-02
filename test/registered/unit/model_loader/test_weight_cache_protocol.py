@@ -751,10 +751,13 @@ class TestDaemonProtocolVersion(CustomTestCase):
             _runtime_context(),
             mock.patch.object(config.current_platform, "is_cuda", return_value=True),
         ):
+            self.assertIsNone(config.peer_snapshot_support(spec))
+            self.assertIsNotNone(config.peer_snapshot_support(moe))
             for layout in (spec, moe, ep):
                 self.assertTrue(config.supports_vmm_snapshot(layout, "auto"))
                 fp16 = msgspec.structs.replace(layout, dtype="torch.float16")
                 self.assertTrue(config.supports_vmm_snapshot(fp16, "auto"))
+                self.assertIsNotNone(config.peer_snapshot_support(fp16))
             trtllm = msgspec.structs.replace(
                 moe, ep_size=2, moe_runner_backend="flashinfer_trtllm"
             )
@@ -921,7 +924,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_vmm_snapshot_replays_load_diff_through_daemon(self):
         from sglang.srt.weight_cache import snapshot_loader
-        from sglang.srt.weight_cache.vmm_transport import VmmTransport
+        from sglang.srt.weight_cache.transports.vmm import VmmTransport
 
         # Use host byte copies in place of CUDA FDs. Run real publication,
         # socket discovery, load-diff preflight/install and validation.
@@ -963,7 +966,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ),
             mock.patch.object(VmmTransport, "check_manifest"),
             mock.patch("torch.cuda.current_device", return_value=0),
-            mock.patch("sglang.srt.weight_cache.vmm_transport.current_platform"),
+            mock.patch("sglang.srt.weight_cache.transports.vmm.current_platform"),
             mock.patch(
                 "sglang.srt.weight_cache.sources.local_daemon.start_daemon_liveness_watchdog"
             ) as watch,

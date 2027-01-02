@@ -1,6 +1,7 @@
 """CPU tests for the order of snapshot loading (weight_cache/snapshot_loader.py)."""
 
 import contextlib
+import ctypes
 import os
 import threading
 import unittest
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import msgspec
+import requests
 import torch
 from torch import nn
 from transformers import PretrainedConfig
@@ -17,7 +19,7 @@ import sglang.srt.model_loader.utils as loader_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.configs.modelopt_config import ModelOptConfig
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_serving
 from sglang.srt.weight_cache import (
     config,
     load_diff,
@@ -40,7 +42,9 @@ from sglang.srt.weight_cache.snapshot_loader import (
     SelectedVersion,
     SnapshotLookupResult,
 )
+from sglang.srt.weight_cache.sources import peer as peer_mod
 from sglang.srt.weight_cache.transport import WeightTransport
+from sglang.srt.weight_cache.transports import mooncake
 from sglang.srt.weight_cache.utils import resolve_load_group, shares_weights
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -113,6 +117,29 @@ class _TinyModel(nn.Module):
 
     def post_load_weights(self):
         self.post_processed = True
+
+
+class _ByteCopyEngine:
+    def __init__(self, *, registration_limit=None):
+        self.registered = {}
+        self.registration_limit = registration_limit
+
+    def register_memory(self, ptr, size):
+        if len(self.registered) == self.registration_limit:
+            return -1
+        self.registered[ptr] = size
+        return 0
+
+    def unregister_memory(self, ptr):
+        del self.registered[ptr]
+        return 0
+
+    def batch_transfer_sync_read(self, session, local, remote, sizes):
+        assert session == "seed"
+        for dst, src, size in zip(local, remote, sizes, strict=True):
+            assert self.registered[dst] == self.registered[src] == size
+            ctypes.memmove(dst, src, size)
+        return 0
 
 
 class _MemoryTransport(WeightTransport):
@@ -570,6 +597,179 @@ class TestWeightSnapshotLoader(CustomTestCase):
             self.assertIs(owner.publish_snapshot(), manifest)
             with self.assertRaisesRegex(RuntimeError, "load_model"):
                 owner.publish_snapshot()
+
+    def _peer_config(self, engine, session_id):
+        return _load_config(
+            group=None,
+            remote_instance_weight_loader_backend="transfer_engine",
+            remote_instance_weight_loader_transfer_engine=engine,
+            remote_instance_weight_loader_transfer_engine_session_id=session_id,
+            remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+            remote_instance_weight_loader_seed_instance_service_port=30000,
+        )
+
+    def _discover_peer(self, engine, spec):
+        source = peer_mod.PeerSource(self._peer_config(engine, "reader"), required=True)
+        with mock.patch.object(
+            peer_mod, "peer_snapshot_support", config.snapshot_support
+        ):
+            source.discover_publication(
+                model_config=_model_config(),
+                device_config=_CPU,
+                get_spec=lambda: spec,
+                collective=False,
+            )
+        return source
+
+    def test_peer_loopback_credentials_bypass_proxies(self):
+        """A proxy must never receive the local seed's bearer token."""
+
+        def send(adapter, request, *, proxies, **kwargs):
+            self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+            self.assertFalse(requests.utils.select_proxy(request.url, proxies))
+            response = requests.Response()
+            response.status_code = 404
+            return response
+
+        with (
+            get_serving().override(admin_api_key="test-key"),
+            mock.patch.dict(
+                os.environ, {"HTTP_PROXY": "http://proxy.invalid"}, clear=True
+            ),
+            mock.patch.object(requests.adapters.HTTPAdapter, "send", send),
+        ):
+            source = self._discover_peer(_ByteCopyEngine(), _spec(tp_size=1))
+            with self.assertRaisesRegex(RuntimeError, "no compatible snapshot"):
+                source.validate_fallback(spec=None, device_config=_CPU)
+
+    def test_peer_rejects_incompatible_mooncake_seed(self):
+        """Reject a different backend or unsafe remote ranges before transfer."""
+        engine = _ByteCopyEngine()
+        spec = _spec(tp_size=1)
+        tag = spec.digest()
+        manifest = _manifest(
+            spec_digest=tag, storages={"proj": StorageMeta(nbytes=4, device="cpu")}
+        )
+        with mock.patch.object(peer_mod, "read_seed_metadata") as read:
+            read.return_value = msgspec.msgpack.encode(("nccl", manifest.version))
+            with self.assertRaisesRegex(
+                ValueError, "Seed uses nccl, requested transfer_engine"
+            ):
+                self._discover_peer(engine, spec)
+
+            read.return_value = msgspec.msgpack.encode(
+                ("transfer_engine", manifest.version)
+            )
+            source = self._discover_peer(engine, spec)
+            for addresses in ({}, {"proj": 0}, {"proj": (1 << 64) - 1}):
+                with self.subTest(addresses=addresses):
+                    shard = msgspec.structs.replace(
+                        manifest, source={"session_id": "seed", "addresses": addresses}
+                    )
+                    read.return_value = msgspec.msgpack.encode(shard)
+                    with self.assertRaisesRegex(ValueError, "Mooncake region"):
+                        source.lookup(
+                            tag=tag, version=manifest.version, device_config=_CPU
+                        )
+                    self.assertFalse(engine.registered)
+
+    def test_mooncake_failure_registration_lifetime(self):
+        """Only a submitted read can leave DMA targeting registered buffers."""
+        manifest = msgspec.structs.replace(
+            _manifest(
+                spec_digest="rank",
+                storages={k: StorageMeta(nbytes=4, device="cpu") for k in ("a", "b")},
+            ),
+            source={"session_id": "seed", "addresses": {"a": 4096, "b": 8192}},
+        )
+        engine = _ByteCopyEngine(registration_limit=1)
+        reader = mooncake.MooncakeTransport(engine, check_version=lambda: None)
+        with contextlib.closing(reader):
+            with self.assertRaisesRegex(RuntimeError, "registration failed"):
+                reader.fetch(manifest=manifest, device=_CPU.device, storage=None)
+            self.assertEqual(len(engine.registered), 1)
+        self.assertFalse(engine.registered)
+
+        for failure in (-1, RuntimeError("read failed")):
+            engine = _ByteCopyEngine()
+            reader = mooncake.MooncakeTransport(engine, check_version=lambda: None)
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(mooncake, "_FAILED_READS", []) as retained,
+                mock.patch.object(
+                    engine, "batch_transfer_sync_read", side_effect=[failure]
+                ),
+            ):
+                with contextlib.closing(reader):
+                    with self.assertRaisesRegex(RuntimeError, "read failed"):
+                        reader.fetch(
+                            manifest=manifest, device=_CPU.device, storage=None
+                        )
+                reader.close()
+                self.assertIn(reader, retained)
+                self.assertEqual(len(engine.registered), 2)
+
+    def test_peer_registered_snapshot_round_trip(self):
+        """Seed warmup must not change private bytes, and stale reads must fail."""
+        engine = _ByteCopyEngine()
+        publisher = peer_mod.PeerPublisher(self._peer_config(engine, "seed"))
+        spec = _spec(tp_size=1)
+        tag = spec.digest()
+        expected = {"proj": [1, 2, 3, 4], "buf": [10, 20]}
+        storages = {k: torch.tensor(v, dtype=torch.uint8) for k, v in expected.items()}
+        metadata = {
+            "proj": StorageMeta(nbytes=4, device="cpu", sharing="shared_ro"),
+            "buf": StorageMeta(nbytes=2, device="cpu"),
+        }
+
+        def read(url, tag=None, version=None):
+            return registry.lookup(tag=tag, version=version)
+
+        with (
+            contextlib.closing(publisher.get_export_transport()) as export,
+            mock.patch.object(peer_mod, "read_seed_metadata", read),
+        ):
+            manifest = _manifest(spec_digest=tag, storages=metadata)
+            regions = export.publish(storages=storages, storages_meta=metadata)
+            # Address order on the wire need not match manifest storage order.
+            regions["addresses"] = dict(reversed(regions["addresses"].items()))
+            manifest = msgspec.structs.replace(manifest, source=regions)
+            publisher.stage(tag=tag, manifest=manifest)
+            publisher.commit(group_tag=tag, version=manifest.version)
+            registry = peer_mod.PeerRegistry.from_shards(
+                [publisher.startup_shard()], tp_size=1
+            )
+            seed_regions = engine.registered.copy()
+            storages["buf"].zero_()
+
+            source = self._discover_peer(engine, spec)
+            version = source.get_committed_version(group_tag=tag)
+            self.assertIsNone(
+                source.lookup(tag="missing", version=version, device_config=_CPU)
+            )
+            found, reader = source.lookup(tag=tag, version=version, device_config=_CPU)
+            with contextlib.closing(reader):
+                copied = reader.fetch(manifest=found, device=_CPU.device, storage=None)
+            self.assertEqual(engine.registered, seed_regions)
+            self.assertEqual({k: v.tolist() for k, v in copied.items()}, expected)
+
+            found, reader = source.lookup(tag=tag, version=version, device_config=_CPU)
+
+            def restart_during_registration(ptr, size):
+                nonlocal registry
+                registry = msgspec.structs.replace(registry, version="restarted")
+                return _ByteCopyEngine.register_memory(engine, ptr, size)
+
+            with (
+                mock.patch.object(
+                    engine, "register_memory", restart_during_registration
+                ),
+                contextlib.closing(reader),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "snapshot changed"):
+                    reader.fetch(manifest=found, device=_CPU.device, storage=None)
+            self.assertEqual(engine.registered, seed_regions)
+        self.assertFalse(engine.registered)
 
     def test_peer_hit_can_publish_to_store_and_reload_without_raw_weights(self):
         def install(*, skeleton, storages, **kwargs):

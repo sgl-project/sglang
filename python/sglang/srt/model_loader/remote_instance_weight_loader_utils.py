@@ -10,6 +10,7 @@ from typing import List, Optional
 import requests
 from torch import nn
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils.auth import bearer_auth_headers
 from sglang.srt.utils.network import NetworkAddress
@@ -18,6 +19,36 @@ logger = logging.getLogger(__name__)
 
 NCCL_PARAM_NAMES_DIGEST_KEY = _KEY = "nccl_param_names_digest"
 SeedDigestResult = tuple[Optional[tuple[str, ...]], Optional[str]]
+
+
+def remote_instance_seed_url(config: LoadConfig) -> str:
+    seed = NetworkAddress(
+        config.remote_instance_weight_loader_seed_instance_ip,
+        config.remote_instance_weight_loader_seed_instance_service_port,
+    )
+    serving = get_serving()
+    tls = serving.ssl_certfile and serving.ssl_port is None
+    if serving.admin_api_key or serving.api_key:
+        tls = tls or seed.host not in ("127.0.0.1", "::1", "localhost")
+    return seed.to_url("https" if tls else "http")
+
+
+def read_seed_metadata(url: str, **params) -> bytes:
+    serving = get_serving()
+    response = requests.get(
+        url,
+        params=params,
+        timeout=10,
+        allow_redirects=False,
+        # Loopback HTTP may carry a bearer token. Never forward it to a proxy.
+        proxies={"http": ""},
+        headers=bearer_auth_headers(serving.admin_api_key or serving.api_key),
+    )
+    if response.status_code != 200:
+        raise requests.HTTPError(
+            f"Unexpected peer response {response.status_code}", response=response
+        )
+    return response.content
 
 
 def _seed_admin_headers() -> dict:

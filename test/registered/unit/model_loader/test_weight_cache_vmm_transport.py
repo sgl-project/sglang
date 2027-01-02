@@ -20,8 +20,8 @@ from sglang.srt.weight_cache import transport
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import VmmWeightStorage
+from sglang.srt.weight_cache.transports.vmm import VmmTransport, _check_layout
 from sglang.srt.weight_cache.vmm_layout import plan_vmm_pack
-from sglang.srt.weight_cache.vmm_transport import VmmTransport, _check_layout
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -33,7 +33,7 @@ class TestVmmTransport(CustomTestCase):
         self.enterContext(mock.patch.object(transport, "is_hip", return_value=False))
         self.enterContext(mock.patch("torch.cuda.current_device", return_value=0))
         platform = self.enterContext(
-            mock.patch("sglang.srt.weight_cache.vmm_transport.current_platform")
+            mock.patch("sglang.srt.weight_cache.transports.vmm.current_platform")
         )
         platform.get_device_uuid.return_value = "gpu"
         self.owner = VmmTransport(

@@ -16,13 +16,13 @@ require a new model loader.
 WeightSnapshotLoader
 ├── SnapshotSource
 │   ├── LocalDaemonSource
-│   ├── PeerSource           (future)
+│   ├── PeerSource
 │   ├── StorageSource        (future)
 │   └── ModelExpressSource   (future)
 ├── SnapshotPublisher
 ├── WeightTransport
 │   ├── VmmTransport
-│   ├── MooncakeTransport    (future)
+│   ├── MooncakeTransport
 │   └── NixlTransport        (future)
 └── Checkpoint loader fallback
 ```
@@ -83,7 +83,7 @@ a read-only mapping, the loader rejects the snapshot.
 
 [`WeightTransport.fetch()`](transport.py) receives caller-owned
 `VmmWeightStorage`. Closing the reader session leaves installed mappings
-alive. [`VmmTransport`](vmm_transport.py) imports read-only shared CUDA
+alive. [`VmmTransport`](transports/vmm.py) imports read-only shared CUDA
 allocations by file descriptor and receives private bytes separately.
 On the owner, `get_export_transport()` provides the transport that prepares
 the weights for later pulls. Drop the model before publishing when the

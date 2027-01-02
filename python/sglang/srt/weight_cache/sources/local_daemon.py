@@ -42,7 +42,7 @@ from ..transport import (
     create_daemon_transport_backend,
     get_client_transport_backend,
 )
-from ..vmm_transport import VmmTransport
+from ..transports.vmm import VmmTransport
 
 logger = logging.getLogger(__name__)
 

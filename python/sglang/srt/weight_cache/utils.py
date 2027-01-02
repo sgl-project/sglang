@@ -12,7 +12,7 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadFormat, LoadGroup
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel, get_resources
 
 from .protocol import get_ready_path, get_socket_path
 
@@ -27,6 +27,8 @@ def assert_weight_cache_inactive(op: str) -> None:
     """Refuse ``op`` while the weight cache is active: the model weights are the
     daemon's, shared with every engine attached to it, so changing them in place
     would change them for all of them."""
+    if get_resources().peer_snapshot_version is not None:
+        raise RuntimeError(f"{op} is not supported with immutable peer snapshots")
     mode = get_model().weight_cache_mode
     if mode != "off":
         raise RuntimeError(

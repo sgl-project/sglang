@@ -311,9 +311,11 @@ def build_load_spec(
     )
 
 
+_QWEN3 = "sglang.srt.models.qwen3.Qwen3ForCausalLM"
+
 # Opt in exact implementations only after checkpoint and snapshot parity tests.
 SNAPSHOT_MODELS: dict[str, Literal["dense", "moe"]] = {
-    "sglang.srt.models.qwen3.Qwen3ForCausalLM": "dense",
+    _QWEN3: "dense",
     "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM": "moe",
 }
 
@@ -406,6 +408,22 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
     for _, active, raw_reason in _raw_only_settings():
         if active:
             return raw_reason
+    return None
+
+
+def peer_snapshot_support(spec: LoadSpec) -> Optional[str]:
+    return _qwen3_layout_error(spec) or snapshot_support(spec)
+
+
+def _qwen3_layout_error(spec: LoadSpec) -> Optional[str]:
+    if not (
+        spec.model_class == _QWEN3
+        and current_platform.is_cuda()
+        and spec.dtype == "torch.bfloat16"
+        and spec.pp_size == spec.dp_size == spec.ep_size == 1
+        and spec.attn_cp_size == spec.attn_dcp_size == 1
+    ):
+        return "Peer snapshots require dense CUDA BF16 Qwen3 with TP only"
     return None
 
 
