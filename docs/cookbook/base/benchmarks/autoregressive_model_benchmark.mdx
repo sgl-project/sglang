@@ -95,7 +95,7 @@ Controls the source of the prompts used for benchmarking.
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dataset-name`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The type of dataset. Options: `sharegpt`, `custom`, `random`, `random-ids`, `generated-shared-prefix`, `mmmu`, `image`, `mooncake`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The type of dataset. Options: `sharegpt`, `custom`, `random`, `random-ids`, `generated-shared-prefix`, `mmmu`, `image`, `audio`, `mooncake`.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dataset-path`</td>
@@ -228,7 +228,23 @@ Only applicable when `--dataset-name` is set to `image`.
 - `--image-format`: jpeg or png.
 - `--image-content`: random (noise) or blank.
 
-#### 2.6.2 LoRA Benchmarking
+#### 2.6.2 Audio
+
+Only applicable when `--dataset-name` is set to `audio`. Synthetic mono WAV clips are generated in-process and sent as `audio_url` data URIs on chat backends, or as native `audio_data` on `--backend sglang`.
+
+```bash Command
+python -m sglang.benchmark.server_traffic --backend sglang-oai-chat \
+    --dataset-name audio --num-prompts 100 \
+    --audio-count 1 --audio-duration 5 --random-input-len 128 --random-output-len 32
+```
+
+- `--audio-count`: Number of audio clips per request.
+- `--audio-duration`: Clip duration in seconds.
+- `--audio-sample-rate`: WAV sample rate in Hz. Default: `16000`.
+- `--audio-content`: `random` (tone + noise) or `silence`.
+- `--random-audio-count`: Sample a random clip count per request, up to `--audio-count`.
+
+#### 2.6.3 LoRA Benchmarking
 
 Used to simulate multi-LoRA serving scenarios.
 
@@ -239,7 +255,7 @@ Used to simulate multi-LoRA serving scenarios.
   - `skewed`: Follows a Zipf distribution (simulating hot/cold adapters).
 - `--lora-zipf-alpha`: The alpha parameter for the Zipf distribution (if `skewed` is used).
 
-#### 2.6.3 Profiling
+#### 2.6.4 Profiling
 
 Tools for deep performance analysis.
 
@@ -249,7 +265,7 @@ Tools for deep performance analysis.
 - `--profile-num-steps`: Number of steps to profile.
 - `--profile-by-stage` / `--profile-stages`: Profile specific processing stages.
 
-#### 2.6.4 PD Disaggregation
+#### 2.6.5 PD Disaggregation
 
 For benchmarking Prefill-Decode (PD) separated architectures.
 

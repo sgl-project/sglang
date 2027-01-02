@@ -32,6 +32,7 @@ class BenchmarkMetrics:
     total_input: int
     total_input_text: int
     total_input_vision: int
+    total_input_audio: int
     total_output: int
     total_output_retokenized: int
 
@@ -110,6 +111,7 @@ def calculate_metrics(
     total_input = 0
     total_input_text = 0
     total_input_vision = 0
+    total_input_audio = 0
     completed = 0
     itls: List[float] = []
     tpots: List[float] = []
@@ -133,6 +135,7 @@ def calculate_metrics(
                 total_input += input_requests[i].prompt_len
                 total_input_text += input_requests[i].text_prompt_len
                 total_input_vision += input_requests[i].vision_prompt_len
+                total_input_audio += input_requests[i].audio_prompt_len
             if output_len > 1:
                 tpots.append((outputs[i].latency - outputs[i].ttft) / (output_len - 1))
             if use_retokenized_itl:
@@ -262,6 +265,7 @@ def calculate_metrics(
         total_input=total_input,
         total_input_text=total_input_text,
         total_input_vision=total_input_vision,
+        total_input_audio=total_input_audio,
         total_output=sum(output_lens),
         total_output_retokenized=sum(retokenized_output_lens),
         request_throughput=completed / dur_s,

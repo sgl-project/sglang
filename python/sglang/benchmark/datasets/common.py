@@ -27,7 +27,9 @@ class DatasetRow:
     output_len: int
     text_prompt_len: Optional[int] = None
     vision_prompt_len: Optional[int] = None
+    audio_prompt_len: Optional[int] = None
     image_data: Optional[List[str]] = None
+    audio_data: Optional[List[str]] = None
     timestamp: Optional[float] = None
     routing_key: Optional[str] = None
     extra_request_body: Optional[Dict[str, Any]] = None  # Per-request API parameters
@@ -37,6 +39,8 @@ class DatasetRow:
             self.text_prompt_len = self.prompt_len
         if self.vision_prompt_len is None:
             self.vision_prompt_len = 0
+        if self.audio_prompt_len is None:
+            self.audio_prompt_len = 0
         if self.extra_request_body is None:
             self.extra_request_body = {}
 
