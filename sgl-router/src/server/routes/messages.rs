@@ -61,7 +61,7 @@ pub(crate) async fn count_tokens(
     State(ctx): State<Arc<AppContext>>,
     body: Bytes,
 ) -> Response<Body> {
-    let (mut converted, mistral_common) =
+    let (converted, mistral_common) =
         match off_worker::run_for_body(body.len(), || convert(&ctx, &body, true)) {
             Ok(c) => c,
             Err(e) => return adapt(e.into_response(), None).await,
@@ -69,11 +69,6 @@ pub(crate) async fn count_tokens(
     let model = ctx.config.model.id.as_str();
     if let Err(e) = served_tokenizer(&ctx) {
         return adapt(e.into_response(), None).await;
-    }
-    if ctx.preprocessor.tokenizers().is_minimax_m31(model) {
-        if let Err(e) = enforce_minimax_m31_thinking(&mut converted.chat) {
-            return adapt(e.into_response(), None).await;
-        }
     }
     // No raw-text fallback: a count without template and tool overhead is wrong.
     match ctx.preprocessor.tokenizers().encode_chat_for_count_tokens(
@@ -118,8 +113,20 @@ fn parse(
         .workers_for(&ModelId(ctx.config.model.id.clone()));
     let mistral_common = Worker::all_support_mistral_common_thinking(&workers);
     let inline_system = !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system());
-    let converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
+    let thinking_disabled = req["thinking"]["type"] == "disabled";
+    let mut converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
         .map_err(ApiError::BadRequest)?;
+    if ctx
+        .preprocessor
+        .tokenizers()
+        .is_minimax_m31(ctx.config.model.id.as_str())
+    {
+        if thinking_disabled {
+            // `to_chat` drops the top-level field the contract check reads.
+            converted.chat["thinking"] = serde_json::json!({"type": "disabled"});
+        }
+        enforce_minimax_m31_thinking(&mut converted.chat)?;
+    }
     Ok((converted, mistral_common))
 }
 
