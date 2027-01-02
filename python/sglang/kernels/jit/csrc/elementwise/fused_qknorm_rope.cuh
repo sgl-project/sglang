@@ -19,6 +19,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -27,8 +28,10 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <limits>
 
 namespace sglang {
 
@@ -239,6 +242,215 @@ __global__ void fusedQKNormRopeKernel(
   }
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+template <bool yarn>
+SGL_DEVICE float
+compute_freq_fast(float neg_two_log2_base_over_rd, int half_dim, float factor, float low, float high_adj) {
+  float freq = exp2f(neg_two_log2_base_over_rd * static_cast<float>(half_dim));
+  if constexpr (yarn) {
+    float inv_freq_interpolation = freq / factor;
+    float linear_func = (static_cast<float>(half_dim) - low) / (high_adj - low);
+    float ramp_func = fminf(fmaxf(linear_func, 0.0f), 1.0f);
+    float extrap_factor = 1.0f - ramp_func;
+    freq = inv_freq_interpolation * (1.0f - extrap_factor) + freq * extrap_factor;
+  }
+  return freq;
+}
+
+// Blackwell 256-bit vectorized path for head_dim in {128, 256}:
+// Assigns kWorker = head_dim / 32 threads per head (4T for HD=128, 8T for HD=256),
+// each issuing 2x 32B (LDG.E.256 / STG.E.256) loads/stores (or 16B+16B+32B for
+// partial NeoX with rotary_dim == head_dim / 2), eliminating RoPE warp shuffles,
+// replacing per-element powf with exp2f, and using fast_mod_div_u32_t.
+template <int head_dim, bool interleave, bool yarn, bool kHalfRotary>
+__global__ void __launch_bounds__(128) fusedQKNormRopeV256Kernel(
+    bf16_t* __restrict__ qkv,
+    uint32_t num_heads_q,
+    uint32_t total_heads,
+    device::math::fast_mod_div_u32_t total_qk_div,
+    float eps,
+    const bf16_t* __restrict__ q_weight,
+    const bf16_t* __restrict__ k_weight,
+    float neg_two_log2_base_over_rd,
+    const int* __restrict__ position_ids,
+    uint32_t total_jobs,
+    float factor,
+    float low,
+    float high_adj,
+    float attention_factor,
+    int rotary_dim) {
+  using namespace device;
+  static_assert(head_dim == 128 || head_dim == 256);
+  constexpr uint32_t kWorker = head_dim / 32;  // 4 for HD=128, 8 for HD=256
+  using Vec32 = AlignedVector<bf16_t, 16>;     // 32B (LDG.E.256 / STG.E.256)
+  using Vec16 = AlignedVector<bf16_t, 8>;      // 16B
+
+  const uint32_t tid = blockIdx.x * 128u + threadIdx.x;
+  const uint32_t work_id = tid / kWorker;
+  const uint32_t lane = tid % kWorker;
+  if (work_id >= total_jobs) return;
+
+  const uint32_t token_id = work_id / total_qk_div;
+  const uint32_t local_head = work_id - token_id * static_cast<uint32_t>(total_qk_div);
+  const bool is_q = local_head < num_heads_q;
+  const int64_t head_offset = static_cast<int64_t>(token_id) * static_cast<int64_t>(total_heads) * head_dim +
+                              static_cast<int64_t>(local_head) * head_dim;
+
+  bf16_t* row = qkv + head_offset;
+  const bf16_t* weight = is_q ? q_weight : k_weight;
+  const float pos = static_cast<float>(__ldg(position_ids + token_id));
+
+  if constexpr (interleave) {
+    // Lane owns contiguous 32 elements: [lane * 32, lane * 32 + 32) via 2 x 32B.
+    const int base_dim = static_cast<int>(lane) * 32;
+    Vec32 x0, x1, w0, w1;
+    x0.load(row + base_dim);
+    x1.load(row + base_dim + 16);
+    w0.load(weight + base_dim);
+    w1.load(weight + base_dim + 16);
+
+    float f0[16], f1[16];
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      f0[i] = cast<float>(x0[i]);
+      f1[i] = cast<float>(x1[i]);
+      ss += f0[i] * f0[i] + f1[i] * f1[i];
+    }
+    ss = warp::reduce_sum<kWorker>(ss);
+    const float inv_rms = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      f0[i] *= inv_rms * cast<float>(w0[i]);
+      f1[i] *= inv_rms * cast<float>(w1[i]);
+    }
+
+    if (base_dim < rotary_dim) {
+      const int half_base0 = base_dim >> 1;
+#pragma unroll
+      for (int i = 0; i < 16; i += 2) {
+        const float freq =
+            compute_freq_fast<yarn>(neg_two_log2_base_over_rd, half_base0 + (i >> 1), factor, low, high_adj);
+        float s, c;
+        __sincosf(pos * freq, &s, &c);
+        const float e0 = f0[i];
+        const float e1 = f0[i + 1];
+        f0[i] = (e0 * c - e1 * s) * attention_factor;
+        f0[i + 1] = (e1 * c + e0 * s) * attention_factor;
+      }
+    }
+    if (base_dim + 16 < rotary_dim) {
+      const int half_base1 = (base_dim + 16) >> 1;
+#pragma unroll
+      for (int i = 0; i < 16; i += 2) {
+        const float freq =
+            compute_freq_fast<yarn>(neg_two_log2_base_over_rd, half_base1 + (i >> 1), factor, low, high_adj);
+        float s, c;
+        __sincosf(pos * freq, &s, &c);
+        const float e0 = f1[i];
+        const float e1 = f1[i + 1];
+        f1[i] = (e0 * c - e1 * s) * attention_factor;
+        f1[i + 1] = (e1 * c + e0 * s) * attention_factor;
+      }
+    }
+
+    Vec32 o0, o1;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      o0[i] = cast<bf16_t>(f0[i]);
+      o1[i] = cast<bf16_t>(f1[i]);
+    }
+    o0.store(row + base_dim);
+    o1.store(row + base_dim + 16);
+  } else if constexpr (!kHalfRotary) {
+    // Full NeoX (rotary_dim == head_dim): lane owns 16 elements in first half + 16 in second half.
+    constexpr int kHalfDim = head_dim / 2;
+    Vec32 x0, x1, w0, w1;
+    x0.load(row, lane);
+    x1.load(row + kHalfDim, lane);
+    w0.load(weight, lane);
+    w1.load(weight + kHalfDim, lane);
+
+    float f0[16], f1[16];
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      f0[i] = cast<float>(x0[i]);
+      f1[i] = cast<float>(x1[i]);
+      ss += f0[i] * f0[i] + f1[i] * f1[i];
+    }
+    ss = warp::reduce_sum<kWorker>(ss);
+    const float inv_rms = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+
+    const int half_start = static_cast<int>(lane) * 16;
+    Vec32 o0, o1;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const float e0 = f0[i] * inv_rms * cast<float>(w0[i]);
+      const float e1 = f1[i] * inv_rms * cast<float>(w1[i]);
+      const float freq = compute_freq_fast<yarn>(neg_two_log2_base_over_rd, half_start + i, factor, low, high_adj);
+      float s, c;
+      __sincosf(pos * freq, &s, &c);
+      o0[i] = cast<bf16_t>((e0 * c - e1 * s) * attention_factor);
+      o1[i] = cast<bf16_t>((e1 * c + e0 * s) * attention_factor);
+    }
+    o0.store(row, lane);
+    o1.store(row + kHalfDim, lane);
+  } else {
+    // Partial NeoX with rotary_dim == head_dim / 2:
+    // Lane owns 8 elems in [0, head_dim/4), 8 in [head_dim/4, head_dim/2), 16 in [head_dim/2, head_dim).
+    constexpr int kQuarter = head_dim / 4;
+    constexpr int kHalf = head_dim / 2;
+    Vec16 x0, x1, w0, w1;
+    Vec32 x2, w2;
+    x0.load(row, lane);
+    x1.load(row + kQuarter, lane);
+    x2.load(row + kHalf, lane);
+    w0.load(weight, lane);
+    w1.load(weight + kQuarter, lane);
+    w2.load(weight + kHalf, lane);
+
+    float f0[8], f1[8], f2[16];
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      f0[i] = cast<float>(x0[i]);
+      f1[i] = cast<float>(x1[i]);
+      ss += f0[i] * f0[i] + f1[i] * f1[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      f2[i] = cast<float>(x2[i]);
+      ss += f2[i] * f2[i];
+    }
+    ss = warp::reduce_sum<kWorker>(ss);
+    const float inv_rms = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+
+    const int half_start = static_cast<int>(lane) * 8;
+    Vec16 o0, o1;
+    Vec32 o2;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float e0 = f0[i] * inv_rms * cast<float>(w0[i]);
+      const float e1 = f1[i] * inv_rms * cast<float>(w1[i]);
+      const float freq = compute_freq_fast<yarn>(neg_two_log2_base_over_rd, half_start + i, factor, low, high_adj);
+      float s, c;
+      __sincosf(pos * freq, &s, &c);
+      o0[i] = cast<bf16_t>((e0 * c - e1 * s) * attention_factor);
+      o1[i] = cast<bf16_t>((e1 * c + e0 * s) * attention_factor);
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      o2[i] = cast<bf16_t>(f2[i] * inv_rms * cast<float>(w2[i]));
+    }
+    o0.store(row, lane);
+    o1.store(row + kQuarter, lane);
+    o2.store(row + kHalf, lane);
+  }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Host-side tvm-ffi entry point
 // ---------------------------------------------------------------------------
@@ -313,9 +525,93 @@ void fused_qk_norm_rope(
 
   cudaStream_t stream = LaunchKernel::resolve_device(qkv.device());
 
+  int totalQKHeads = num_heads_q + num_heads_k;
+  if (num_tokens == 0 || totalQKHeads == 0) return;
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  if constexpr (JIT_HEAD_DIM == 128 || JIT_HEAD_DIM == 256) {
+    constexpr uint32_t kWorker = JIT_HEAD_DIM / 32;
+    const uint64_t total_jobs_u64 = static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(totalQKHeads);
+    const bool aligned_32b = (reinterpret_cast<uintptr_t>(qkv.data_ptr()) % 32u == 0u) &&
+                             (reinterpret_cast<uintptr_t>(q_weight.data_ptr()) % 32u == 0u) &&
+                             (reinterpret_cast<uintptr_t>(k_weight.data_ptr()) % 32u == 0u);
+    const bool supported_rotary =
+        (rotary_dim > 0) &&
+        (JIT_INTERLEAVE ? (rotary_dim % 16 == 0) : (rotary_dim == JIT_HEAD_DIM || rotary_dim == JIT_HEAD_DIM / 2));
+    if (aligned_32b && supported_rotary && total_jobs_u64 >= 256u &&
+        total_jobs_u64 * kWorker < std::numeric_limits<uint32_t>::max()) {
+      const uint32_t total_jobs = static_cast<uint32_t>(total_jobs_u64);
+      const float neg_two_log2_base_over_rd =
+          static_cast<float>(-2.0 * std::log2(static_cast<double>(base)) / static_cast<double>(rotary_dim));
+      const float high_adj = (std::fabs(low - high) <= 1e-6f) ? (high + 0.001f) : high;
+      const uint32_t grid_v256 = div_ceil(total_jobs * kWorker, 128u);
+      const auto total_qk_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(totalQKHeads));
+      auto* qkv_b = static_cast<bf16_t*>(qkv.data_ptr());
+      const auto* qw_b = static_cast<const bf16_t*>(q_weight.data_ptr());
+      const auto* kw_b = static_cast<const bf16_t*>(k_weight.data_ptr());
+      const auto* pos_i = static_cast<const int*>(position_ids.data_ptr());
+      if constexpr (static_cast<bool>(JIT_INTERLEAVE)) {
+        fusedQKNormRopeV256Kernel<JIT_HEAD_DIM, true, static_cast<bool>(JIT_YARN), false>
+            <<<grid_v256, 128, 0, stream>>>(
+                qkv_b,
+                static_cast<uint32_t>(num_heads_q),
+                static_cast<uint32_t>(total_heads),
+                total_qk_div,
+                eps,
+                qw_b,
+                kw_b,
+                neg_two_log2_base_over_rd,
+                pos_i,
+                total_jobs,
+                factor,
+                low,
+                high_adj,
+                attention_factor,
+                rotary_dim);
+      } else if (rotary_dim == JIT_HEAD_DIM) {
+        fusedQKNormRopeV256Kernel<JIT_HEAD_DIM, false, static_cast<bool>(JIT_YARN), false>
+            <<<grid_v256, 128, 0, stream>>>(
+                qkv_b,
+                static_cast<uint32_t>(num_heads_q),
+                static_cast<uint32_t>(total_heads),
+                total_qk_div,
+                eps,
+                qw_b,
+                kw_b,
+                neg_two_log2_base_over_rd,
+                pos_i,
+                total_jobs,
+                factor,
+                low,
+                high_adj,
+                attention_factor,
+                rotary_dim);
+      } else {
+        fusedQKNormRopeV256Kernel<JIT_HEAD_DIM, false, static_cast<bool>(JIT_YARN), true>
+            <<<grid_v256, 128, 0, stream>>>(
+                qkv_b,
+                static_cast<uint32_t>(num_heads_q),
+                static_cast<uint32_t>(total_heads),
+                total_qk_div,
+                eps,
+                qw_b,
+                kw_b,
+                neg_two_log2_base_over_rd,
+                pos_i,
+                total_jobs,
+                factor,
+                low,
+                high_adj,
+                attention_factor,
+                rotary_dim);
+      }
+      return;
+    }
+  }
+#endif
+
   constexpr int blockSize = 256;
   int warpsPerBlock = blockSize / 32;
-  int totalQKHeads = num_heads_q + num_heads_k;
   int totalWarps = num_tokens * totalQKHeads;
   int gridSize = div_ceil(totalWarps, warpsPerBlock);
 
