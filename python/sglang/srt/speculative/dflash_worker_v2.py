@@ -4,6 +4,7 @@ import functools
 import logging
 import math
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import msgspec
@@ -74,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
+    get_model,
     get_parallel,
     get_schedule,
     get_serving,
@@ -227,6 +229,59 @@ def _unit_scale_on_hip(scale):
     return 1.0 if scale is None and is_hip() else scale
 
 
+def rotate_hidden_for_eager_sampling_head(
+    draft_model,
+    *,
+    hidden_states: torch.Tensor,
+    lm_head,
+    sampling_lm_head,
+) -> torch.Tensor:
+    """Rotate hidden states only when eager sampling borrows the target head."""
+    if not draft_model.draft_config.has_own_lm_head and lm_head is sampling_lm_head:
+        return draft_model.rotate_hidden_for_target_lm_head(hidden_states)
+    return hidden_states
+
+
+def build_draft_noise_embedding(
+    *,
+    draft_model,
+    full_embed_gpu: Optional[torch.Tensor],
+    noise_embed_scale: float,
+    block_ids: torch.Tensor,
+    draft_block_size: int,
+    embed_module,
+) -> torch.Tensor:
+    """Assemble draft noise embeddings while keeping standalone masks in target space under QuaRot."""
+    bs = int(block_ids.shape[0])
+    draft_ids = block_ids[:, :draft_block_size]
+    draft_mask_embedding = draft_model.mask_embedding
+    if draft_mask_embedding is not None:
+        anchor_ids = block_ids[:, :1]
+        if full_embed_gpu is not None:
+            anchor_embed = torch.nn.functional.embedding(anchor_ids, full_embed_gpu)
+        else:
+            anchor_embed = embed_module(anchor_ids)
+        if noise_embed_scale != 1.0:
+            anchor_embed = anchor_embed * noise_embed_scale
+        mask_vec = draft_mask_embedding.to(anchor_embed.dtype)
+        if draft_model.embed_tokens is None:
+            mask_vec = draft_model.rotate_hidden_for_target_lm_head(
+                mask_vec.unsqueeze(0)
+            )
+        mask_embeds = mask_vec.view(1, 1, -1).expand(bs, draft_block_size - 1, -1)
+        return torch.cat((anchor_embed, mask_embeds), dim=1)
+
+    if full_embed_gpu is not None:
+        # A borrowed embedding may use target-wide collectives, while
+        # other DP replicas are idle or looking up different token IDs.
+        noise_embedding = torch.nn.functional.embedding(draft_ids, full_embed_gpu)
+    else:
+        noise_embedding = embed_module(draft_ids)
+    if noise_embed_scale != 1.0:
+        noise_embedding = noise_embedding * noise_embed_scale
+    return noise_embedding
+
+
 class _DflashDraftSampler:
     """Capture-safe greedy argmax over a dense LM head, run inside the draft
     cuda graph so draft sampling is captured and counted in fwd_occupancy.
@@ -240,9 +295,18 @@ class _DflashDraftSampler:
     """
 
     def __init__(
-        self, *, weight, block_size, num_org, org_vocab_start, max_bs, tp_group=None
+        self,
+        *,
+        weight,
+        block_size,
+        num_org,
+        org_vocab_start,
+        max_bs,
+        tp_group=None,
+        quarot_q: Optional[torch.Tensor] = None,
     ):
         self.weight = weight
+        self.quarot_q = quarot_q
         self.block_size = int(block_size)
         self.num_org = int(num_org)
         self.org_vocab_start = int(org_vocab_start)
@@ -283,6 +347,13 @@ class _DflashDraftSampler:
         )
         if hs.dtype != self.weight.dtype:
             hs = hs.to(self.weight.dtype)
+        if self.quarot_q is not None:
+            q = (
+                self.quarot_q
+                if self.quarot_q.dtype == hs.dtype
+                else self.quarot_q.to(hs.dtype)
+            )
+            hs = torch.matmul(hs, q)
         n = hs.shape[0]
         logits = torch.matmul(hs, self.weight[: self.num_org].T)
         if self.tp_size == 1:
@@ -779,7 +850,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             return
         # The earlier stages returned above: the load must join no all-rank collective.
         load_group = get_pp_stage_load_group()
-        with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
+        quarot_scope = nullcontext()
+        quarot_mode = envs.SGLANG_NPU_DFLASH_QUAROT.get() if _is_npu else "off"
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                build_dflash_quarot_config,
+                dflash_quarot_scope,
+                validate_dflash_quarot_draft_loader,
+            )
+
+            download_dir = target_worker.model_runner.load_config.download_dir
+            if download_dir is None:
+                download_dir = get_model().download_dir
+            quarot_config = build_dflash_quarot_config(
+                device=self.device,
+                mode=quarot_mode,
+                target_model_config=target_worker.model_runner.model_config,
+                target_model=target_worker.model_runner.model,
+                draft_model_config=target_worker.model_runner.spec_aux_config.draft_model_config,
+                download_dir=download_dir,
+            )
+            if quarot_config is not None:
+                validate_dflash_quarot_draft_loader(
+                    load_format=(
+                        get_spec().speculative_draft_load_format
+                        or get_model().load_format
+                    ),
+                    weight_cache_mode=get_model().weight_cache_mode,
+                )
+            quarot_scope = dflash_quarot_scope(quarot_config)
+        with (
+            draft_pp_context(),
+            draft_tp_context(self.draft_parallel_layout),
+            quarot_scope,
+        ):
             self.draft_model_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -796,6 +900,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_sampler = None
         self._xpress_eager_sampler = None
         self.draft_model = self.draft_model_runner.model
+        if _is_npu and self._target_tp_rank == 0:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                log_dflash_quarot_runtime_status,
+            )
+
+            log_dflash_quarot_runtime_status(
+                mode=quarot_mode,
+                draft_model=self.draft_model,
+            )
         if hasattr(self.draft_model, "prepare_refinement"):
             from sglang.srt.arg_groups.model_override_base import resolved_view
             from sglang.srt.configs.dspine import validate_dspine_runtime
@@ -1898,6 +2011,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             org_vocab_start=org_vocab_start,
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
+            # An independent draft head consumes the draft's unrotated hidden
+            # states.  QuaRot is only needed when this sampler borrows the
+            # target head, whose input space is rotated.
+            quarot_q=(
+                self.draft_model._quarot_q
+                if not self.draft_model.draft_config.has_own_lm_head
+                else None
+            ),
         )
 
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
@@ -2319,6 +2440,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         token_id = self._mask_token_id
+        embedding_tensor = self.draft_model.rotate_hidden_for_target_lm_head(
+            embedding_tensor.to(embed_module.weight.dtype)
+        )
         shard_indices = getattr(embed_module, "shard_indices", None)
         with torch.no_grad():
             if shard_indices is not None:
@@ -2631,6 +2755,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
+
+        hidden_states = rotate_hidden_for_eager_sampling_head(
+            self.draft_model,
+            hidden_states=hidden_states,
+            lm_head=lm_head,
+            sampling_lm_head=self._sampling_lm_head,
+        )
 
         if not is_dense_head_weight(getattr(lm_head, "weight", None)):
             return self._greedy_sample_from_quantized_head(
@@ -4166,35 +4297,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
-        draft_ids = block_ids[:, :draft_block_size]
-        draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
-        if draft_mask_embedding is not None:
-            anchor_ids = block_ids[:, :1]
-            if self._full_embed_gpu is not None:
-                anchor_embed = torch.nn.functional.embedding(
-                    anchor_ids, self._full_embed_gpu
-                )
-            else:
-                anchor_embed = embed_module(anchor_ids)
-            if self._noise_embed_scale != 1.0:
-                anchor_embed = anchor_embed * self._noise_embed_scale
-            mask_embeds = (
-                draft_mask_embedding.to(anchor_embed.dtype)
-                .view(1, 1, -1)
-                .expand(bs, draft_block_size - 1, -1)
-            )
-            noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
-        else:
-            if self._full_embed_gpu is not None:
-                # A borrowed embedding may use target-wide collectives, while
-                # other DP replicas are idle or looking up different token IDs.
-                noise_embedding = torch.nn.functional.embedding(
-                    draft_ids, self._full_embed_gpu
-                )
-            else:
-                noise_embedding = embed_module(draft_ids)
-            if self._noise_embed_scale != 1.0:
-                noise_embedding = noise_embedding * self._noise_embed_scale
+        noise_embedding = self._build_draft_noise_embedding(
+            block_ids=block_ids,
+            draft_block_size=draft_block_size,
+            embed_module=embed_module,
+        )
         input_embeds = self._condition_draft_embeds(
             noise_embedding.view(-1, noise_embedding.shape[-1])
         )
@@ -4813,6 +4920,22 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _split_target_hidden(self, hidden):
         return hidden, None
+
+    def _build_draft_noise_embedding(
+        self,
+        *,
+        block_ids: torch.Tensor,
+        draft_block_size: int,
+        embed_module,
+    ) -> torch.Tensor:
+        return build_draft_noise_embedding(
+            draft_model=self.draft_model,
+            full_embed_gpu=self._full_embed_gpu,
+            noise_embed_scale=self._noise_embed_scale,
+            block_ids=block_ids,
+            draft_block_size=draft_block_size,
+            embed_module=embed_module,
+        )
 
     def _fill_draft_block(self, batch: ScheduleBatch, block_ids: torch.Tensor) -> None:
         pass

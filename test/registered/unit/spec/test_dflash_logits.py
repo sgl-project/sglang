@@ -191,6 +191,7 @@ def test_selector_rejects_a_quantized_target_lm_head():
         candidate_selector=SimpleNamespace(top_k=4),
         merge_candidates_fused=False,
         hot_head_weight=None,
+        rotate_hidden_for_target_lm_head=lambda h: h,
     )
     with pytest.raises(RuntimeError, match="requires a dense"):
         DFlash2DraftModel.compute_candidates(model, torch.randn(2, 4))
@@ -245,6 +246,7 @@ def test_selector_projects_a_quantized_target_lm_head_through_its_quant_method(
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
         hot_head_weight=None,
+        rotate_hidden_for_target_lm_head=lambda h: h,
     )
     monkeypatch.setattr(
         "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
@@ -288,6 +290,7 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
         hot_head_weight=None,
+        rotate_hidden_for_target_lm_head=lambda h: h,
     )
 
     # Rank 0's gathered contribution, synthesized from the reference weights.
