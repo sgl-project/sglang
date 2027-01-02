@@ -263,8 +263,8 @@ def can_use_fused_qk_complex_rope(
         and freqs_cis.dtype == torch.complex64
     ):
         return False
-    # props.major is the gfx major on ROCm, which also selects the fused path.
-    return current_arch().props.major >= 9
+    arch = current_arch()
+    return arch.is_sm_at_least(8) or arch.hip is not None
 
 
 def apply_fused_qk_complex_rope(
