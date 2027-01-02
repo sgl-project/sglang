@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 from ..common.tile_ptr import tile_ptrs_2d, tile_ptrs_3d
 from ..common.utils import (
@@ -17,10 +17,13 @@ from ..common.utils import (
     unit_scale,
 )
 
+# Archs that use SUB_K tiling and the 16x16 MFMA configs (gfx942, gfx950).
+_SPARSE_SUBTILE_ARCH = is_gfx95_supported() or is_gfx942_supported()
+
 
 def _sparse_subk(block_size_k: int) -> int:
     """Sub-tile only the measured 128-token block; keep other widths unchanged."""
-    return 64 if is_gfx95_supported() and block_size_k == 128 else 0
+    return 64 if _SPARSE_SUBTILE_ARCH and block_size_k == 128 else 0
 
 
 @triton.heuristics(
@@ -40,7 +43,6 @@ def _sparse_subk(block_size_k: int) -> int:
     }
 )
 @triton.autotune(
-    # Keep the additional configs on gfx95; gfx942 retains the original set.
     configs=[
         # CDNA sub-tiled MFMA configs; NVIDIA's Triton rejects these launch kwargs.
         *(
@@ -56,7 +58,7 @@ def _sparse_subk(block_size_k: int) -> int:
                     num_stages=1,
                 ),
             ]
-            if is_gfx95_supported()
+            if _SPARSE_SUBTILE_ARCH
             else []
         ),
         *[
