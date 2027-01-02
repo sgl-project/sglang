@@ -730,6 +730,7 @@ class WanTransformerBlock(nn.Module):
         self._qkv_fusion_kind: str | None = None
         # exchange-block addresses -> (q, k) destination tables of _attend_qk_filled
         self._qk_tables: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._rocm_fused_mha_weights: dict[tuple, dict[str, Any]] = {}
 
     @staticmethod
     def _qkv_fusion_mode(
@@ -1327,6 +1328,605 @@ class WanTransformerBlock(nn.Module):
         )
         return query, key, value, roped
 
+    @staticmethod
+    def _aiter_asm_preshuffled_mm(
+        x: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        import aiter
+
+        x_2d = x.reshape(-1, x.shape[-1])
+        if x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+        out = x_2d.new_empty(x_2d.shape[0], weight.shape[0])
+        aiter.gemm_a16w16_asm(
+            x_2d,
+            weight,
+            out,
+            bias=None,
+            kernelName="_ZN5aiter36bf16gemm_bf16_tn_256x256_bpreshuffleE",
+            bpreshuffle=True,
+        )
+        return out.view(*x.shape[:-1], weight.shape[0])
+
+    def prepare_rocm_fused_mha_weights(
+        self, world: int, group_sizes: tuple[int, ...]
+    ) -> dict[str, Any] | None:
+        """Prepare split QK / V0 / V_rest / Out_first / Out_last weights for
+        3-group zero-exposed-SDMA MHA overlap on gfx950 (BF16 and Online FP8)."""
+        if (
+            not current_platform.is_rocm()
+            or get_tp_world_size() != 1
+            or self.tp_rmsnorm
+            or self.use_offline_qk_rotation
+            or self.qk_norm != "rms_norm_across_heads"
+            or len(group_sizes) != 3
+            or self.num_attention_heads % world != 0
+            or type(self.to_q) is not ColumnParallelLinear
+            or type(self.to_k) is not ColumnParallelLinear
+            or type(self.to_v) is not ColumnParallelLinear
+            or type(self.to_out) is not RowParallelLinear
+            or self.to_q.bias is None
+            or self.to_k.bias is None
+            or self.to_v.bias is None
+            or self.to_out.bias is None
+            or self.to_q.skip_bias_add
+            or self.to_k.skip_bias_add
+            or self.to_v.skip_bias_add
+            or self.to_out.skip_bias_add
+        ):
+            return None
+        q_w = self.to_q.weight
+        k_w = self.to_k.weight
+        v_w = self.to_v.weight
+        out_w = self.to_out.weight
+        if q_w.device.type != "cuda":
+            return None
+        key = (world, group_sizes, q_w.device)
+        cached = self._rocm_fused_mha_weights.get(key)
+        if cached is not None:
+            return cached
+
+        hl = self.num_attention_heads // world
+        if sum(group_sizes) != hl:
+            return None
+        g0, g1, g2 = group_sizes[0], group_sizes[1], group_sizes[2]
+        h_rest = g1 + g2
+        h_first = g0 + g1
+        D = self.dim_head
+
+        b_q = self.to_q.bias.data.contiguous()
+        b_k = self.to_k.bias.data.contiguous()
+        vb_3d = self.to_v.bias.data.view(world, hl, D)
+        b_v0 = vb_3d[:, :g0, :].reshape(world * g0 * D).contiguous()
+        b_vr = vb_3d[:, g0:, :].reshape(world * h_rest * D).contiguous()
+        b_out = self.to_out.bias.data.contiguous()
+
+        # Case 1: Unquantized BF16
+        if (
+            isinstance(self.to_q.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.to_k.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.to_v.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.to_out.quant_method, UnquantizedLinearMethod)
+            and q_w.dtype == torch.bfloat16
+            and k_w.dtype == torch.bfloat16
+            and v_w.dtype == torch.bfloat16
+            and out_w.dtype == torch.bfloat16
+            and not getattr(q_w, "aiter_preshuffled", False)
+            and not getattr(out_w, "aiter_preshuffled", False)
+        ):
+            K_in = q_w.shape[1]
+            N_out = out_w.shape[0]
+            w_qk = torch.cat((q_w.data, k_w.data), dim=0).contiguous()
+            v_4d = v_w.data.view(world, hl, D, K_in)
+            w_v0 = v_4d[:, :g0, :, :].reshape(world * g0 * D, K_in).contiguous()
+            w_vr = v_4d[:, g0:, :, :].reshape(world * h_rest * D, K_in).contiguous()
+            out_4d = out_w.data.view(N_out, world, hl, D)
+            w_of = (
+                out_4d[:, :, :h_first, :]
+                .reshape(N_out, world * h_first * D)
+                .contiguous()
+            )
+            w_ol = (
+                out_4d[:, :, h_first:, :].reshape(N_out, world * g2 * D).contiguous()
+            )
+
+            use_asm_qk = False
+            use_asm_vr = False
+            try:
+                from aiter.ops.shuffle import shuffle_weight
+
+                from sglang.multimodal_gen.runtime.platforms.aiter import (
+                    USE_AITER_GFX95,
+                )
+
+                if USE_AITER_GFX95 and K_in % 64 == 0:
+                    if w_qk.shape[0] % 256 == 0:
+                        w_qk = shuffle_weight(w_qk, layout=(16, 16))
+                        use_asm_qk = True
+                    if w_vr.shape[0] % 256 == 0 and w_vr.shape[0] >= 4096:
+                        w_vr = shuffle_weight(w_vr, layout=(16, 16))
+                        use_asm_vr = True
+            except Exception:
+                pass
+
+            entry = {
+                "kind": "bf16",
+                "g0": g0,
+                "g1": g1,
+                "g2": g2,
+                "w_qk": w_qk,
+                "w_v0": w_v0,
+                "w_vr": w_vr,
+                "use_asm_qk": use_asm_qk,
+                "use_asm_vr": use_asm_vr,
+                "b_q": b_q,
+                "b_k": b_k,
+                "b_v0": b_v0,
+                "b_vr": b_vr,
+                "w_of": w_of,
+                "w_ol_t": w_ol.t(),
+                "b_out": b_out,
+            }
+            self._rocm_fused_mha_weights[key] = entry
+            return entry
+
+        # Case 2: Online FP8 (gfx950 per-token x per-channel, optional FlyDSL 8-wave)
+        if (
+            getattr(self.to_q.quant_method, "use_gfx950_ptpc_fp8", False)
+            and getattr(self.to_k.quant_method, "use_gfx950_ptpc_fp8", False)
+            and getattr(self.to_v.quant_method, "use_gfx950_ptpc_fp8", False)
+            and getattr(self.to_out.quant_method, "use_gfx950_ptpc_fp8", False)
+            and q_w.dtype == torch.float8_e4m3fn
+            and k_w.dtype == torch.float8_e4m3fn
+            and v_w.dtype == torch.float8_e4m3fn
+            and out_w.dtype == torch.float8_e4m3fn
+            and getattr(self.to_q, "weight_scale", None) is not None
+            and getattr(self.to_k, "weight_scale", None) is not None
+            and getattr(self.to_v, "weight_scale", None) is not None
+            and getattr(self.to_out, "weight_scale", None) is not None
+        ):
+            K_in = q_w.shape[0]
+            N_out = out_w.shape[1]
+            q_nk = q_w.data.t().contiguous()
+            k_nk = k_w.data.t().contiguous()
+            v_nk = v_w.data.t().contiguous().view(world, hl, D, K_in)
+            qs = self.to_q.weight_scale.data.reshape(-1)
+            ks = self.to_k.weight_scale.data.reshape(-1)
+            vs = self.to_v.weight_scale.data.reshape(world, hl, D)
+
+            w_qk_nk = torch.cat((q_nk, k_nk), dim=0).contiguous()
+            s_qk_1d = torch.cat((qs, ks), dim=0).contiguous()
+            w_v0_nk = v_nk[:, :g0, :, :].reshape(world * g0 * D, K_in).contiguous()
+            s_v0_1d = vs[:, :g0, :].reshape(-1).contiguous()
+            w_vr_nk = v_nk[:, g0:, :, :].reshape(world * h_rest * D, K_in).contiguous()
+            s_vr_1d = vs[:, g0:, :].reshape(-1).contiguous()
+
+            out_nk = out_w.data.t().contiguous().view(N_out, world, hl, D)
+            s_out_1d = self.to_out.weight_scale.data.reshape(-1).contiguous()
+            w_of_nk = (
+                out_nk[:, :, :h_first, :]
+                .reshape(N_out, world * h_first * D)
+                .contiguous()
+            )
+            w_ol_nk = (
+                out_nk[:, :, h_first:, :].reshape(N_out, world * g2 * D).contiguous()
+            )
+
+            fly8w: dict[str, Any] = {}
+            try:
+                from aiter.ops.shuffle import shuffle_weight
+
+                from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+                    _get_gfx950_fly8w_fn,
+                )
+
+                if _get_gfx950_fly8w_fn() is not None:
+                    fly8w = {
+                        "w_qk_shuf": shuffle_weight(w_qk_nk, layout=(16, 16)),
+                        "w_v0_shuf": shuffle_weight(w_v0_nk, layout=(16, 16)),
+                        "w_vr_shuf": shuffle_weight(w_vr_nk, layout=(16, 16)),
+                        "w_of_shuf": shuffle_weight(w_of_nk, layout=(16, 16)),
+                        "w_ol_shuf": shuffle_weight(w_ol_nk, layout=(16, 16)),
+                    }
+            except Exception:
+                fly8w = {}
+
+            entry = {
+                "kind": "fp8",
+                "g0": g0,
+                "g1": g1,
+                "g2": g2,
+                "w_qk": w_qk_nk.t(),
+                "s_qk": s_qk_1d.view(1, -1),
+                "s_qk_1d": s_qk_1d,
+                "w_v0": w_v0_nk.t(),
+                "s_v0": s_v0_1d.view(1, -1),
+                "s_v0_1d": s_v0_1d,
+                "w_vr": w_vr_nk.t(),
+                "s_vr": s_vr_1d.view(1, -1),
+                "s_vr_1d": s_vr_1d,
+                "w_of": w_of_nk.t(),
+                "w_ol": w_ol_nk.t(),
+                "s_out": s_out_1d.view(1, -1),
+                "s_out_1d": s_out_1d,
+                "b_q": b_q,
+                "b_k": b_k,
+                "b_v0": b_v0,
+                "b_vr": b_vr,
+                "b_out": b_out,
+                **fly8w,
+            }
+            self._rocm_fused_mha_weights[key] = entry
+            return entry
+        return None
+
+    def _forward_rocm_fused_mha_sdma(
+        self,
+        norm_hidden_states: torch.Tensor | tuple,
+        freqs_cis: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor | None:
+        """3-group zero-exposed-SDMA self-attention + output projection on gfx950."""
+        import os
+
+        if (
+            not current_platform.is_rocm()
+            or not request_allows_lossless()
+            or os.getenv("SGLANG_ROCM_WAN_FUSED_MHA", "1") == "0"
+            or type(self.attn1) is not USPAttention
+            or self.attn1.backend is not AttentionBackendEnum.AITER
+            or self.attn1.skip_sequence_parallel
+            or get_tp_world_size() != 1
+            or self.tp_rmsnorm
+            or self.use_offline_qk_rotation
+            or self.qk_norm != "rms_norm_across_heads"
+            or not hasattr(self.norm_q, "weight")
+            or not hasattr(self.norm_k, "weight")
+            or getattr(self.norm_q, "cast_x_before_out_mul", False)
+            or getattr(self.norm_q, "variance_size_override", None) is not None
+            or getattr(self.norm_q, "variance_epsilon", None)
+            != getattr(self.norm_k, "variance_epsilon", None)
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or is_in_breakable_cuda_graph()
+            or getattr(self, "_rocm_fused_mha_unsupported", False)
+        ):
+            return None
+
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+            get_ring_parallel_world_size,
+            get_ulysses_parallel_rank,
+            get_ulysses_parallel_world_size,
+        )
+
+        if (
+            envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+            or envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS in (0, 1)
+            or get_ring_parallel_world_size() != 1
+        ):
+            return None
+        world = get_ulysses_parallel_world_size()
+        if world <= 1 or self.num_attention_heads % world != 0:
+            return None
+
+        fwd_ctx = get_forward_context()
+        if (
+            fwd_ctx.attn_metadata is not None
+            and getattr(fwd_ctx.attn_metadata, "attn_mask", None) is not None
+        ):
+            return None
+        if fwd_ctx.forward_batch is not None and getattr(
+            fwd_ctx.forward_batch, "sp_pad_size", 0
+        ):
+            return None
+
+        if isinstance(norm_hidden_states, tuple):
+            x_probe = norm_hidden_states[0]
+            out_dtype = norm_hidden_states[2]
+        else:
+            x_probe = norm_hidden_states
+            out_dtype = x_probe.dtype
+        if x_probe.dim() != 3 or x_probe.shape[0] != 1 or not x_probe.is_cuda:
+            return None
+        s_local = x_probe.shape[1]
+        if out_dtype != torch.bfloat16:
+            return None
+
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            sdma_a2a_ready,
+        )
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_wan3g_a2a import (
+            fused_mha_attention_3g_wan,
+            resolve_wan3g_mha_plan,
+        )
+
+        ulysses_group = get_sp_group().ulysses_group
+        if not sdma_a2a_ready(ulysses_group, opt_in=True):
+            return None
+
+        plan = resolve_wan3g_mha_plan(
+            s_local=s_local,
+            num_heads=self.num_attention_heads,
+            head_dim=self.dim_head,
+            groups=envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS,
+        )
+        if plan is None or plan.groups != 3:
+            return None
+
+        group_sizes = plan.part_group_sizes(0)
+        entry = self._rocm_fused_mha_weights.get((world, group_sizes, x_probe.device))
+        if entry is None:
+            entry = self.prepare_rocm_fused_mha_weights(world, group_sizes)
+        if entry is None:
+            self._rocm_fused_mha_unsupported = True
+            return None
+
+        cos, sin = freqs_cis
+        D = self.dim_head
+        if cos.shape[-1] != D // 2 or sin.shape[-1] != D // 2:
+            return None
+
+        from sglang.kernels.ops.diffusion.rope.rocm_wan_sdma_pack_triton import (
+            pack_sdma_v_2g_with_bias,
+            pack_sdma_v_with_bias,
+            rmsnorm_interleaved_rope_pack_sdma_qk_3g,
+        )
+
+        rank = get_ulysses_parallel_rank()
+        impl = self.attn1.attn_impl
+        kind = entry["kind"]
+        g0, g1, g2 = entry["g0"], entry["g1"], entry["g2"]
+        hl = self.num_attention_heads // world
+        wq, wk = self.norm_q.weight, self.norm_k.weight
+        eps = self.norm_q.variance_epsilon
+        cos_c = cos.contiguous()
+        sin_c = sin.contiguous()
+        b_q, b_k = entry["b_q"], entry["b_k"]
+        b_v0, b_vr = entry["b_v0"], entry["b_vr"]
+        b_out = entry["b_out"]
+        dim = self.num_attention_heads * D
+
+        if kind == "fp8":
+            import aiter
+
+            try:
+                from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+                    _gfx950_fly8w_gemm,
+                )
+            except ImportError:
+                _gfx950_fly8w_gemm = None
+
+            def _fp8_mm(qa, sa, w_kn, sb, w_shuf=None, sb_1d=None):
+                if w_shuf is not None and _gfx950_fly8w_gemm is not None:
+                    res = _gfx950_fly8w_gemm(qa, sa, w_shuf, sb_1d, out_dtype)
+                    if res is not None:
+                        return res
+                return torch._scaled_mm(
+                    qa, w_kn, scale_a=sa, scale_b=sb, out_dtype=out_dtype
+                )
+
+            if isinstance(norm_hidden_states, tuple):
+                qx = norm_hidden_states[0].reshape(s_local, -1)
+                sx = norm_hidden_states[1]
+            else:
+                x2d = norm_hidden_states.reshape(s_local, -1).contiguous()
+                qx, sx = aiter.per_token_quant_hip(x2d, quant_dtype=torch.float8_e4m3fn)
+            x_in_bf16 = None
+        else:
+            if isinstance(norm_hidden_states, tuple):
+                return None
+            qx = sx = None
+            x_in_bf16 = norm_hidden_states.reshape(s_local, -1).contiguous()
+
+        def _run_qk():
+            if kind == "fp8":
+                return _fp8_mm(
+                    qx,
+                    sx,
+                    entry["w_qk"],
+                    entry["s_qk"],
+                    entry.get("w_qk_shuf"),
+                    entry["s_qk_1d"],
+                )
+            if entry["use_asm_qk"]:
+                return self._aiter_asm_preshuffled_mm(x_in_bf16, entry["w_qk"])
+            return torch.nn.functional.linear(x_in_bf16, entry["w_qk"])
+
+        def _run_v0():
+            if kind == "fp8":
+                return _fp8_mm(
+                    qx,
+                    sx,
+                    entry["w_v0"],
+                    entry["s_v0"],
+                    entry.get("w_v0_shuf"),
+                    entry["s_v0_1d"],
+                )
+            return torch.nn.functional.linear(x_in_bf16, entry["w_v0"])
+
+        def _run_vr():
+            if kind == "fp8":
+                return _fp8_mm(
+                    qx,
+                    sx,
+                    entry["w_vr"],
+                    entry["s_vr"],
+                    entry.get("w_vr_shuf"),
+                    entry["s_vr_1d"],
+                )
+            if entry["use_asm_vr"]:
+                return self._aiter_asm_preshuffled_mm(x_in_bf16, entry["w_vr"])
+            return torch.nn.functional.linear(x_in_bf16, entry["w_vr"])
+
+        def produce_qk(qs0, ks0, oq0, ok0, qs1, ks1, oq1, ok1, qs2, ks2, oq2, ok2):
+            qk = _run_qk()
+            q_raw, k_raw = qk.split(dim, dim=-1)
+            rmsnorm_interleaved_rope_pack_sdma_qk_3g(
+                q_raw,
+                k_raw,
+                wq,
+                wk,
+                eps,
+                cos_c,
+                sin_c,
+                qs0,
+                ks0,
+                oq0,
+                ok0,
+                qs1,
+                ks1,
+                oq1,
+                ok1,
+                qs2,
+                ks2,
+                oq2,
+                ok2,
+                world=world,
+                rank=rank,
+                g0=g0,
+                g1=g1,
+                hl=hl,
+                head_size=D,
+                bias_q=b_q,
+                bias_k=b_k,
+            )
+
+        def produce_v0(vs0, ov0):
+            v0 = _run_v0()
+            pack_sdma_v_with_bias(
+                v0, vs0, ov0, world=world, rank=rank, gh=g0, head_dim=D, bias_v=b_v0
+            )
+
+        def produce_v_rest(vs1, ov1, vs2, ov2):
+            vr = _run_vr()
+            pack_sdma_v_2g_with_bias(
+                vr,
+                vs1,
+                ov1,
+                vs2,
+                ov2,
+                world=world,
+                rank=rank,
+                g1=g1,
+                g2=g2,
+                head_dim=D,
+                bias_v=b_vr,
+            )
+
+        def attend(q_g, k_g, v_g):
+            return impl.forward(
+                q_g.unsqueeze(0), k_g.unsqueeze(0), v_g.unsqueeze(0)
+            ).squeeze(0)
+
+        def project_first(buf_first):
+            if kind == "fp8":
+                qf, sf = aiter.per_token_quant_hip(
+                    buf_first, quant_dtype=torch.float8_e4m3fn
+                )
+                return _fp8_mm(
+                    qf,
+                    sf,
+                    entry["w_of"],
+                    entry["s_out"],
+                    entry.get("w_of_shuf"),
+                    entry["s_out_1d"],
+                )
+            return torch.nn.functional.linear(buf_first, entry["w_of"], b_out)
+
+        def project_last_add(buf_last, out):
+            if kind == "fp8":
+                ql, sl = aiter.per_token_quant_hip(
+                    buf_last, quant_dtype=torch.float8_e4m3fn
+                )
+                part = _fp8_mm(
+                    ql,
+                    sl,
+                    entry["w_ol"],
+                    entry["s_out"],
+                    entry.get("w_ol_shuf"),
+                    entry["s_out_1d"],
+                )
+                out.add_(part)
+                out.add_(b_out)
+                return out
+            return torch.addmm(out, buf_last, entry["w_ol_t"], beta=1.0, alpha=1.0)
+
+        def sequential_attn():
+            from sglang.multimodal_gen.runtime.distributed.communication_op import (
+                sequence_model_parallel_all_to_all_4D,
+            )
+
+            def _ref_rmsnorm_rope(x_raw, b_x, w_x):
+                xf = (x_raw.float() + b_x.float()).to(out_dtype).float()
+                rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+                y = (xf * rstd * w_x.float()).to(out_dtype).float()
+                y = y.view(s_local, self.num_attention_heads, D // 2, 2)
+                y1, y2 = y[..., 0], y[..., 1]
+                idx = torch.arange(s_local, device=x_raw.device) % cos_c.shape[0]
+                c = cos_c[idx].float().unsqueeze(1)
+                s = sin_c[idx].float().unsqueeze(1)
+                o1 = (y1 * c - y2 * s).to(out_dtype)
+                o2 = (y1 * s + y2 * c).to(out_dtype)
+                return (
+                    torch.stack((o1, o2), dim=-1)
+                    .reshape(1, s_local, self.num_attention_heads, D)
+                    .contiguous()
+                )
+
+            qk_r = _run_qk()
+            q_r, k_r = qk_r.split(dim, dim=-1)
+            q_r = _ref_rmsnorm_rope(q_r, b_q, wq)
+            k_r = _ref_rmsnorm_rope(k_r, b_k, wk)
+            v0_r = (
+                (_run_v0().float() + b_v0.float())
+                .to(out_dtype)
+                .view(s_local, world, g0, D)
+            )
+            vr_r = (
+                (_run_vr().float() + b_vr.float())
+                .to(out_dtype)
+                .view(s_local, world, g1 + g2, D)
+            )
+            v_r = (
+                torch.cat((v0_r, vr_r), dim=2)
+                .reshape(1, s_local, self.num_attention_heads, D)
+                .contiguous()
+            )
+            q_all = sequence_model_parallel_all_to_all_4D(
+                q_r, scatter_dim=2, gather_dim=1
+            )
+            k_all = sequence_model_parallel_all_to_all_4D(
+                k_r, scatter_dim=2, gather_dim=1
+            )
+            v_all = sequence_model_parallel_all_to_all_4D(
+                v_r, scatter_dim=2, gather_dim=1
+            )
+            out_all = impl.forward(q_all, k_all, v_all)
+            out_seq = sequence_model_parallel_all_to_all_4D(
+                out_all, scatter_dim=1, gather_dim=2
+            )
+            return out_seq.squeeze(0)
+
+        out_2d = fused_mha_attention_3g_wan(
+            s_local=s_local,
+            num_heads=self.num_attention_heads,
+            head_dim=D,
+            dtype=out_dtype,
+            device=x_probe.device,
+            groups=envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS,
+            produce_qk=produce_qk,
+            produce_v0=produce_v0,
+            produce_v_rest=produce_v_rest,
+            attend=attend,
+            project_first=project_first,
+            project_last_add=project_last_add,
+            sequential_attn=sequential_attn,
+            signature=("wan3g", kind, s_local, self.num_attention_heads, D),
+        )
+        if out_2d is None:
+            return None
+        return out_2d.unsqueeze(0)
+
     def _cross_and_ffn(
         self,
         hidden_states: torch.Tensor,
@@ -1339,9 +1939,13 @@ class WanTransformerBlock(nn.Module):
         orig_dtype: torch.dtype,
         defer_ffn_residual: bool = False,
         text_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        attn_projected: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        attn_output = run_wan_linear(self.to_out, attn_output)
-        attn_output = attn_output.squeeze(1)
+        if not attn_projected:
+            attn_output = run_wan_linear(self.to_out, attn_output)
+        if attn_output.dim() == 4:
+            attn_output = attn_output.squeeze(1)
         null_shift = null_scale = _get_zero_scalar(
             hidden_states.device, hidden_states.dtype
         )
@@ -1416,18 +2020,25 @@ class WanTransformerBlock(nn.Module):
             norm_hidden_states, hidden_states = self.ffn_residual_norm1(
                 hidden_states, ff_output, ff_gate, shift_msa, scale_msa
             )
-        query, key, value = self._project_qkv(norm_hidden_states)
-        attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
-        if attn_output is None:
-            attn_output = self._self_attention(
-                query,
-                key,
-                value,
-                freqs_cis,
-                rope_cos_sin_cache,
-                complex_freqs=complex_freqs,
-            )
-        attn_output = attn_output.flatten(2)
+        attn_output = (
+            self._forward_rocm_fused_mha_sdma(norm_hidden_states, freqs_cis)
+            if current_platform.is_rocm()
+            else None
+        )
+        attn_projected = attn_output is not None
+        if not attn_projected:
+            query, key, value = self._project_qkv(norm_hidden_states)
+            attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
+            if attn_output is None:
+                attn_output = self._self_attention(
+                    query,
+                    key,
+                    value,
+                    freqs_cis,
+                    rope_cos_sin_cache,
+                    complex_freqs=complex_freqs,
+                )
+            attn_output = attn_output.flatten(2)
         return self._cross_and_ffn(
             hidden_states,
             attn_output,
@@ -1439,6 +2050,7 @@ class WanTransformerBlock(nn.Module):
             orig_dtype,
             defer_ffn_residual,
             text_kv,
+            attn_projected=attn_projected,
         )
 
     def _self_attention(
@@ -1958,6 +2570,47 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         logger.info(
             "Fused q/k/v projection weights in %d/%d blocks", fused, len(self.blocks)
         )
+        if current_platform.is_rocm():
+            try:
+                import os as _os
+
+                from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+                    get_ring_parallel_world_size,
+                    get_ulysses_parallel_world_size,
+                )
+                from sglang.multimodal_gen.runtime.platforms.aiter import (
+                    USE_AITER_GFX95,
+                )
+
+                uws = get_ulysses_parallel_world_size()
+                if USE_AITER_GFX95 and uws > 1 and get_ring_parallel_world_size() == 1:
+                    n_heads = self.config.num_attention_heads
+                    if n_heads % uws == 0:
+                        hl = n_heads // uws
+                        q_attn = bool(
+                            _os.getenv("SGLANG_ROCM_MHA_V4_FP8_MODE", "").strip()
+                        )
+                        gs_map = {
+                            (4, 10): (2, 6, 2) if q_attn else (1, 8, 1),
+                            (2, 20): (4, 12, 4),
+                        }
+                        gs = gs_map.get((uws, hl))
+                        if gs is not None:
+                            prepped = sum(
+                                isinstance(b, WanTransformerBlock)
+                                and b.prepare_rocm_fused_mha_weights(uws, gs)
+                                is not None
+                                for b in self.blocks
+                            )
+                            if prepped:
+                                logger.info(
+                                    "Pre-warmed ROCm Wan 3-group fused-MHA weights (%s) in %d/%d blocks",
+                                    gs,
+                                    prepped,
+                                    len(self.blocks),
+                                )
+            except Exception as exc:
+                logger.debug("ROCm Wan fused-MHA pre-warm skipped: %s", exc)
 
     def _make_block(
         self,
