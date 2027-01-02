@@ -507,6 +507,47 @@ class Hunyuan3DShapeSaveStage(PipelineStage):
             return output_path, output_path
         return output_path + ".obj", output_path + ".obj"
 
+    @staticmethod
+    def _try_fast_export_obj(mesh: Any, obj_path: str) -> bool:
+        import numpy as np
+
+        if not obj_path.endswith(".obj"):
+            return False
+        verts = getattr(mesh, "vertices", None)
+        faces = getattr(mesh, "faces", None)
+        if verts is None or faces is None:
+            return False
+        visual = getattr(mesh, "visual", None)
+        if visual is not None and getattr(visual, "kind", None) is not None:
+            return False
+        if len(verts) == 0 or len(faces) == 0:
+            return False
+        verts_arr = np.ascontiguousarray(verts, dtype=np.float32)
+        faces_arr = np.ascontiguousarray(faces, dtype=np.int64)
+        if verts_arr.ndim != 2 or verts_arr.shape[1] != 3:
+            return False
+        if faces_arr.ndim != 2 or faces_arr.shape[1] != 3:
+            return False
+        from sglang.kernels.ops.diffusion import (
+            can_use_hy3d_fast_obj_export,
+            hy3d_export_obj_fast,
+        )
+
+        if not can_use_hy3d_fast_obj_export():
+            return False
+        try:
+            hy3d_export_obj_fast(
+                torch.from_numpy(verts_arr),
+                torch.from_numpy(faces_arr),
+                obj_path,
+            )
+            return True
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.warning(
+                "Fast OBJ export failed, falling back to trimesh.export: %s", exc
+            )
+            return False
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req | OutputBatch:
         mesh_outputs = batch.extra["shape_meshes"]
         mesh = mesh_outputs[0] if isinstance(mesh_outputs, list) else mesh_outputs
@@ -538,7 +579,8 @@ class Hunyuan3DShapeSaveStage(PipelineStage):
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
         if not (self.config.paint_enable and self.config.paint_save_glb):
-            mesh.export(obj_path)
+            if not self._try_fast_export_obj(mesh, obj_path):
+                mesh.export(obj_path)
 
         batch.extra["shape_obj_path"] = obj_path
         batch.extra["shape_return_path"] = return_path
