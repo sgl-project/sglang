@@ -31,6 +31,8 @@ from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
+    IndexedReqList,
+    ListKind,
     move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome  # noqa: E402
@@ -131,6 +133,24 @@ class TestWaitingHealthCheckAck(CustomTestCase):
             probe.cache_request_handle, CacheRequestOutcome.ABORT
         )
         self.assertIsNone(prompt.finished_reason)
+
+    def test_tracked_probes_follow_queue_order_without_reserving_rows(self):
+        prompt, first = self._prompt_and_probe()
+        second = self._req(f"{HEALTH_CHECK_RID_PREFIX}_second")
+        s = self._scheduler([])
+        s.waiting_queue = IndexedReqList(
+            ListKind.WAITING, track_predicate=s._track_waiting_req
+        )
+        move([prompt, first, second], s.waiting_queue)
+        s.waiting_queue.reorder([second, prompt, first])
+
+        self.assertEqual(s._count_waiting_held_rows(), 0)
+        s._ack_waiting_health_checks()
+        self.assertEqual(
+            list(s.return_health_check_ipcs),
+            [second.http_worker_ipc, first.http_worker_ipc],
+        )
+        self.assertEqual(list(s.waiting_queue), [prompt])
 
     def test_lone_probe_runs_unless_a_chunked_prefill_is_in_flight(self):
         """A probe alone in the queue runs, unless a chunked prefill is in flight.
