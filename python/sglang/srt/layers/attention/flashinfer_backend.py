@@ -2233,6 +2233,8 @@ class FlashInferIndicesUpdaterDecode:
 
 
 class FlashInferIndicesUpdaterPrefill:
+    _single_wrapper_swa = False
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -2256,6 +2258,7 @@ class FlashInferIndicesUpdaterPrefill:
         self.q_data_type = model_runner.dtype
         self.sliding_window_size = model_runner.sliding_window_size
         self.attn_backend = attn_backend
+        self._single_wrapper_swa = attn_backend._single_wrapper_swa
         # Buffers and wrappers
         self.kv_indptr = attn_backend.kv_indptr
         self.kv_last_page_len = attn_backend.kv_last_page_len
@@ -2755,7 +2758,8 @@ class FlashInferIndicesUpdaterPrefill:
         ):
             paged_plan_kwargs["window_left"] = window.window_left
         elif (
-            self.attn_backend._single_wrapper_swa
+            self._single_wrapper_swa
+            and use_custom_mask is None
             and spec_info is None
             and not multi_item_enabled
         ):
