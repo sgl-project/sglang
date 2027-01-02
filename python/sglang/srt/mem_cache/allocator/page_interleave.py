@@ -150,36 +150,50 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         # guards reuse until the previous H2D copy has completed.
         self._plan_host: Optional[torch.Tensor] = None
         self._plan_copied = None
+        self._page_offsets = torch.arange(
+            self.page_size, dtype=torch.int64, device=self.device
+        )
+        self._invalidate_class_counts()
 
     # ---- classed accounting ---------------------------------------------------
+
+    def _invalidate_class_counts(self) -> None:
+        self._class_counts_cache: Optional[List[int]] = None
+
+    def _class_counts_view(self) -> List[int]:
+        if self._class_counts_cache is None:
+            self._class_counts_cache = [
+                len(free) + staged
+                for free, staged in zip(
+                    self.class_free_pages, self.class_num_staged_pages
+                )
+            ]
+        return self._class_counts_cache
 
     def class_free_page_counts(self) -> List[int]:
         """Free pages per class (free + staged) — the per-class watermarks
         exported at the scheduler invariant-checker seam."""
-        return [
-            len(free) + staged
-            for free, staged in zip(self.class_free_pages, self.class_num_staged_pages)
-        ]
+        return list(self._class_counts_view())
 
     def available_size(self) -> int:
         # Min-class capacity floor: a K-page request needs up to
         # ceil(K / N) pages of EACH class (cyclic draws), so admission must
         # gate on the tightest class, not the aggregate — the aggregate can
         # be large while one class is fully protected by locked chains.
-        return self.shard_size * self.page_size * min(self.class_free_page_counts())
+        return self.shard_size * self.page_size * min(self._class_counts_view())
 
     def aggregate_free_size(self) -> int:
         """Total free logical slots across all classes — the accounting
         identity's `available` term (the invariant checker); NOT an admission
         gate (see available_size)."""
-        return self.page_size * sum(self.class_free_page_counts())
+        return self.page_size * sum(self._class_counts_view())
 
     def least_full_class(self) -> int:
         """Rotation base for a new chain: the class with the most free pages,
         ties broken by the lowest class id. A pure function of the mirrored
         class fills (SPMD-safe). Least-full seeding self-corrects the
         per-chain <= 1-page remainders instead of letting them drift."""
-        counts = self.class_free_page_counts()
+        counts = self._class_counts_view()
         return max(range(self.shard_size), key=lambda r: (counts[r], -r))
 
     def merge_and_sort_free(self):
@@ -323,6 +337,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             if totals[c]:
                 popped.append(self.class_free_pages[c][: totals[c]])
                 self.class_free_pages[c] = self.class_free_pages[c][totals[c] :]
+        self._invalidate_class_counts()
 
         plan = self._plan_buffer(extend_num_tokens)
         slot, offset = plan.numpy()
@@ -377,17 +392,72 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
 
     def alloc_cyclic(self, start_class: int, need_size: int) -> Optional[torch.Tensor]:
         """One chain's whole pages at a fixed rotation: owners cycle from
-        ``start_class`` (taken mod N). HiCache copies keep their pages' owners."""
-        lens = torch.tensor([0, need_size], dtype=torch.int64)
-        return self.alloc_extend(
-            prefix_lens=lens[:1],
-            prefix_lens_cpu=lens[:1],
-            seq_lens=lens[1:],
-            seq_lens_cpu=lens[1:],
-            last_loc=lens[:1],
-            extend_num_tokens=need_size,
-            rotation_bases=[start_class],
-        )
+        ``start_class`` (taken mod N). HiCache copies keep their pages' owners.
+
+        Same pops and result as ``alloc_extend`` for one request with no
+        prefix, planned per page without a per-token host plan or H2D copy.
+        """
+        ps, shard_size = self.page_size, self.shard_size
+        assert need_size > 0
+        start_class %= shard_size
+        new_pages = -(-need_size // ps)
+        needs = self._class_counts(start_class, new_pages, shard_size)
+        counts = self._class_counts_view()
+        if any(need > have for need, have in zip(needs, counts)):
+            return None
+        if self.need_sort and any(
+            needs[c] > len(self.class_free_pages[c]) for c in range(shard_size)
+        ):
+            self.merge_and_sort_free()
+
+        rows = -(-new_pages // shard_size)
+        if new_pages == 1:
+            page_vec = self.class_free_pages[start_class][:1]
+            self.class_free_pages[start_class] = self.class_free_pages[start_class][1:]
+        elif rows == 1:
+            cols = []
+            for column in range(new_pages):
+                cls = (start_class + column) % shard_size
+                cols.append(self.class_free_pages[cls][:1])
+                self.class_free_pages[cls] = self.class_free_pages[cls][1:]
+            page_vec = torch.cat(cols)
+        elif all(
+            len(self.class_free_pages[(start_class + column) % shard_size]) >= rows
+            for column in range(shard_size)
+        ):
+            page_vec = torch.stack(
+                [
+                    self.class_free_pages[(start_class + column) % shard_size][:rows]
+                    for column in range(shard_size)
+                ],
+                dim=1,
+            ).reshape(-1)[:new_pages]
+            for column in range(shard_size):
+                cls = (start_class + column) % shard_size
+                need = needs[cls]
+                if need:
+                    self.class_free_pages[cls] = self.class_free_pages[cls][need:]
+        else:
+            pages = torch.empty(
+                (rows, shard_size),
+                dtype=self.class_free_pages[0].dtype,
+                device=self.class_free_pages[0].device,
+            )
+            for column in range(shard_size):
+                cls = (start_class + column) % shard_size
+                need = needs[cls]
+                if need:
+                    pages[:need, column] = self.class_free_pages[cls][:need]
+                    self.class_free_pages[cls] = self.class_free_pages[cls][need:]
+            page_vec = pages.view(-1)[:new_pages]
+        self._invalidate_class_counts()
+
+        out_indices = (page_vec[:, None] * ps + self._page_offsets).reshape(-1)[
+            :need_size
+        ]
+        if self.debug_mode:
+            assert len(torch.unique(out_indices)) == len(out_indices)
+        return out_indices
 
     def alloc_decode(
         self,
@@ -513,6 +583,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
                 self.class_num_staged_pages[r] += counts[r]
             else:
                 self.class_free_pages[r] = torch.cat((freed, self.class_free_pages[r]))
+        self._invalidate_class_counts()
 
         if self.debug_mode:
             self.debug_check_classes()
