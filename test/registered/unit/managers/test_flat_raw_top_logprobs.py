@@ -430,6 +430,29 @@ class TestSchedulerFlatAssembly(CustomTestCase):
     def tearDown(self):
         self._server_args_override.restore()
 
+    def test_input_logprobs_preserve_highest_valid_token_id(self):
+        """Reported input logprobs keep in-vocabulary IDs and zero image hashes."""
+        processor = _make_logprob_processor()
+        vocab_size = processor.model_config.token_id_vocab_size
+        req = Req(
+            "r0",
+            "",
+            array("q", [1, vocab_size - 2, vocab_size - 1, vocab_size, vocab_size + 9]),
+            SamplingParams(),
+            return_logprob=True,
+        )
+        req.logprob_start_len = 1
+
+        processor._process_input_token_logprobs(req, [-0.5, -0.75, -1.25, -2.0])
+
+        self.assertEqual(
+            req.logprob.input_token_logprobs_idx,
+            [vocab_size - 2, vocab_size - 1, 0, 0],
+        )
+        self.assertEqual(
+            req.logprob.input_token_logprobs_val, [None, -0.5, -0.75, -1.25]
+        )
+
     def _make_req(self, flat: bool, num_tokens: int = 5) -> Req:
         return Req(
             "r0",
