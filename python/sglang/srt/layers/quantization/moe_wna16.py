@@ -24,6 +24,10 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.gptq import GPTQConfig, GPTQMarlinConfig
+from sglang.srt.layers.quantization.gptq.gptq import (
+    fused_moe_expert_counts,
+    unquantized_moe_runner_flags,
+)
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
@@ -211,6 +215,17 @@ class MoeWNA16Config(QuantizationConfig):
             return gptq_config.is_linear_unquantized(prefix)
         return super().is_linear_unquantized(prefix)
 
+    def is_fused_moe_unquantized(
+        self,
+        prefix: str,
+        num_experts: int = 1,
+        num_fused_shared_experts: int = 0,
+    ) -> bool:
+        gptq_config = self._get_gptq_config()
+        return gptq_config is not None and gptq_config.is_fused_moe_unquantized(
+            prefix, num_experts, num_fused_shared_experts
+        )
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -239,6 +254,13 @@ class MoeWNA16Config(QuantizationConfig):
             else:
                 raise ValueError("moe_wna16 only support gptq and awq.")
         elif isinstance(layer, FusedMoE):
+            # AWQ keeps its own exclusions; there is no GPTQ config to probe.
+            if self._gptq_config is not None:
+                num_routed, num_shared = fused_moe_expert_counts(layer)
+                if self.is_fused_moe_unquantized(prefix, num_routed, num_shared):
+                    return UnquantizedFusedMoEMethod(
+                        *unquantized_moe_runner_flags(layer)
+                    )
             return MoeWNA16Method(self)
         return None
 
