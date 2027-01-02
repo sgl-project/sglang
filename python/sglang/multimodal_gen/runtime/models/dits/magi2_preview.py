@@ -362,20 +362,33 @@ class Magi2MoEMLP(nn.Module):
             modality_shared, hidden, num_modality=modality
         )
 
-    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = _preview_pre_norm(self.pre_norm, x, modality_ids)
+    def _shared_expert(self, h: torch.Tensor) -> torch.Tensor:
+        return self.shared_expert_fc2(swiglu7_interleaved(self.shared_expert_fc1(h)))
 
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
-
-        agnostic = self.shared_expert_fc2(
-            swiglu7_interleaved(self.shared_expert_fc1(h))
-        )
-        per_modality = self.modality_specific_shared_expert_fc2(
+    def _modality_expert(
+        self, h: torch.Tensor, modality_ids: torch.Tensor
+    ) -> torch.Tensor:
+        return self.modality_specific_shared_expert_fc2(
             swiglu7_interleaved(
                 self.modality_specific_shared_expert_fc1(h, modality_ids)
             ),
             modality_ids,
         )
+
+    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
+        h = _preview_pre_norm(self.pre_norm, x, modality_ids)
+        split = self.split_linear(h)
+        if self.moe_mlp.pipeline == "off":
+            routed = self.merge_linear(self.moe_mlp(split))
+            agnostic = self._shared_expert(h)
+            per_modality = self._modality_expert(h, modality_ids)
+        else:
+            out, agnostic, per_modality = self.moe_mlp.forward_preview(
+                split,
+                lambda: self._shared_expert(h),
+                lambda: self._modality_expert(h, modality_ids),
+            )
+            routed = self.merge_linear(out)
         return routed + agnostic + per_modality
 
 
