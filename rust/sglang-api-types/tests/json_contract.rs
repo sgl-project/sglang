@@ -401,3 +401,63 @@ fn get_server_info_instance_id_is_wire_compatible() {
     let legacy_reader = LegacyGetServerInfoResponse::decode(bytes.as_slice()).unwrap();
     assert_eq!(legacy_reader.version, "0.5.0");
 }
+
+/// External routers pin these tags: `GenerateRequest.mm_routing_labels` (43),
+/// `GetServerInfoResponse.supported_generate_fields` (18) and
+/// `KvEventSource.format` (5). A null batch entry survives the gRPC encoding.
+#[test]
+fn routing_label_fields_keep_their_tags() {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct Tag43 {
+        #[prost(message, optional, tag = "43")]
+        labels: Option<MmRoutingLabelsList>,
+    }
+    let labels = MmRoutingLabelsList {
+        items: vec![
+            OptionalMmRoutingLabels {
+                labels: Some(StringOrList {
+                    value: Some(string_or_list::Value::One("x".into())),
+                }),
+            },
+            OptionalMmRoutingLabels { labels: None },
+        ],
+    };
+    let bytes = GenerateRequest {
+        mm_routing_labels: Some(labels.clone()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(
+        Tag43::decode(bytes.as_slice()).unwrap().labels,
+        Some(labels)
+    );
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct Tag18 {
+        #[prost(string, repeated, tag = "18")]
+        fields: Vec<String>,
+    }
+    let bytes = GetServerInfoResponse {
+        supported_generate_fields: vec!["mm_routing_labels".into()],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(
+        Tag18::decode(bytes.as_slice()).unwrap().fields,
+        ["mm_routing_labels"]
+    );
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct Tag5 {
+        #[prost(string, tag = "5")]
+        format: String,
+    }
+    let bytes = KvEventSource {
+        format: "dynamo".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(Tag5::decode(bytes.as_slice()).unwrap().format, "dynamo");
+}

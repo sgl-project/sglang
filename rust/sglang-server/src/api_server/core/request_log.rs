@@ -446,6 +446,10 @@ impl RequestLog {
                 if item.get("sampling_params").is_none_or(Value::is_null) {
                     item.insert("sampling_params".into(), Value::Object(Map::new()));
                 }
+                // A batch's bare label is that request's one-label list.
+                if let Some(entry @ Value::String(_)) = item.get_mut("mm_routing_labels") {
+                    *entry = Value::Array(vec![std::mem::take(entry)]);
+                }
                 item.extend(self.normalized_fields(request, batch));
             }
             let multimodal = MediaSummary::of(&item);
@@ -849,6 +853,11 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
                 set(name, items.iter().map(media_item).collect());
             }
         }
+    }
+    if keep("mm_routing_labels")
+        && let Some(labels) = &request.mm_routing_labels
+    {
+        set("mm_routing_labels", labels.labels().into());
     }
     if keep("sampling_params") {
         set(
