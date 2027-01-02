@@ -317,8 +317,9 @@ def copy_all_layer_kv_cache_tiled(
     num_locs,
     num_locs_upper: tl.constexpr,
     BYTES_PER_TILE: tl.constexpr,
+    SNAPSHOT: tl.constexpr = False,
 ):
-    """2D tiled kernel. Safe for in-place copy."""
+    """SNAPSHOT preserves overlapping sources for non-conflicting destinations."""
     bid = tl.program_id(0)
     tid = tl.program_id(1)
 
@@ -342,6 +343,9 @@ def copy_all_layer_kv_cache_tiled(
 
     mask = mask_loc[:, None] & mask_byte[None, :]
     vals = tl.load(src_ptr, mask=mask)
+    if SNAPSHOT:
+        # A cycle can read another warp's destination in this byte tile.
+        tl.debug_barrier()
     tl.store(tgt_ptr, vals, mask=mask)
 
 
@@ -356,6 +360,11 @@ def copy_all_layer_kv_cache_func(
 ):
     if num_locs == 0:
         return
+    if tgt_loc.numel() < num_locs or src_loc.numel() < num_locs:
+        raise ValueError(
+            f"tgt_loc ({tgt_loc.numel()}) and src_loc ({src_loc.numel()}) must "
+            f"have at least num_locs ({num_locs}) elements"
+        )
     if _is_cpu:
         copy_all_layer_kv_cache_cpu(
             data_ptrs,
@@ -373,6 +382,7 @@ def copy_all_layer_kv_cache_func(
         num_locs,
         num_locs_upper,
         BYTES_PER_TILE=kv_copy_config["bytes_per_tile"],
+        SNAPSHOT=kv_copy_config.get("snapshot", False),
         num_warps=kv_copy_config["num_warps"],
         num_stages=2,
     )
