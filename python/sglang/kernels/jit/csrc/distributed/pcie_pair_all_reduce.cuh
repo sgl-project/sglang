@@ -97,10 +97,10 @@ __device__ __forceinline__ void sum8_f32(uint4 a, uint4 b, uint4& lo, uint4& hi)
 }
 
 // Two fp32 octets added, rounded once to bf16.
-__device__ __forceinline__ uint4 add8_f32(uint4 alo, uint4 ahi, uint4 blo, uint4 bhi) {
+__device__ __forceinline__ uint4 add8_f32(uint4 a_lo, uint4 a_hi, uint4 b_lo, uint4 b_hi) {
   uint4 r;
-  const float* fa[2] = {reinterpret_cast<const float*>(&alo), reinterpret_cast<const float*>(&ahi)};
-  const float* fb[2] = {reinterpret_cast<const float*>(&blo), reinterpret_cast<const float*>(&bhi)};
+  const float* fa[2] = {reinterpret_cast<const float*>(&a_lo), reinterpret_cast<const float*>(&a_hi)};
+  const float* fb[2] = {reinterpret_cast<const float*>(&b_lo), reinterpret_cast<const float*>(&b_hi)};
   __nv_bfloat162* pr = reinterpret_cast<__nv_bfloat162*>(&r);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
