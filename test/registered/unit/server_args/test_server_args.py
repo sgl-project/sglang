@@ -38,6 +38,7 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
     handle_cuda_graph_config,
 )
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.hicache_hook import (
     handle_hicache,
     handle_hicache_ratio_default,
@@ -3733,6 +3734,22 @@ class TestHiCacheArgs(CustomTestCase):
             (
                 {
                     "hicache_storage_backend": "file",
+                    "hicache_host_memory_mode": "cache",
+                    "hicache_write_policy": "write_back",
+                },
+                3,
+            ),
+            (
+                {
+                    "hicache_storage_backend": "file",
+                    "hicache_host_memory_mode": "buffer_only",
+                    "hicache_write_policy": "write_back",
+                },
+                0,
+            ),
+            (
+                {
+                    "hicache_storage_backend": "file",
                     "hicache_host_memory_mode": "buffer_only",
                     "hicache_write_policy": "write_through_selective",
                 },
@@ -3746,6 +3763,33 @@ class TestHiCacheArgs(CustomTestCase):
                 self.assertEqual(
                     resolution_result(args, "optimistic_prefill_attempts"), expected
                 )
+
+    def test_deferred_allocation_accepts_only_cache_mode_write_back(self):
+        for policy in DEFERRED_DECODE_ALLOCATION_POLICIES:
+            for mode, write_policy, accepted in (
+                ("cache", "write_back", True),
+                ("cache", "write_through", False),
+                ("buffer_only", "write_back", False),
+            ):
+                with self.subTest(policy=policy, mode=mode, write_policy=write_policy):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        disaggregation_mode="prefill",
+                        disaggregation_decode_allocation_policy=policy,
+                        enable_hierarchical_cache=True,
+                        hicache_storage_backend="file",
+                        hicache_host_memory_mode=mode,
+                        hicache_write_policy=write_policy,
+                    )
+                    if not accepted:
+                        with self.assertRaisesRegex(ValueError, policy):
+                            handle_pd_disaggregation(args)
+                        continue
+                    handle_pd_disaggregation(args)
+                    serving_hook.handle_other_validations(args)
+                    self.assertEqual(
+                        resolution_result(args, "optimistic_prefill_attempts"), 1
+                    )
 
     def test_hicache_io_backend_and_mem_layout_compatibility(self):
         cases = [
