@@ -19,10 +19,14 @@ from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
+from sglang.multimodal_gen.configs.sample.gr00t_n1d7 import Gr00tN1d7SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     build_cosmos3_action_sampling_params,
     cosmos3_action_metadata,
+)
+from sglang.multimodal_gen.runtime.entrypoints.action.gr00t_n1d7 import (
+    build_gr00t_n1d7_action_sampling_params,
 )
 from sglang.multimodal_gen.runtime.entrypoints.local_media import admit_media
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
@@ -509,6 +513,8 @@ def build_action_sampling_params(
 ) -> SamplingParams | ActionSamplingParams:
     sampling_params_cls = _resolve_action_sampling_params_cls(server_args)
     _check_deadline_supported(payload, server_args)
+    if issubclass(sampling_params_cls, Gr00tN1d7SamplingParams):
+        return build_gr00t_n1d7_action_sampling_params(payload, server_args)
     if issubclass(sampling_params_cls, ActionSamplingParams):
         return _build_action_model_sampling_params(
             payload,

@@ -532,6 +532,26 @@ def test_cached_lora_snapshot_downloads_missing_selected_weight(monkeypatch, tmp
     assert calls == ["probe", "download"]
 
 
+def test_cached_configs_do_not_hide_missing_weights(
+    recording_snapshot_download, tmp_path
+):
+    """Reading a repo's configs first must not make its weights look cached."""
+    (tmp_path / "config.json").write_text("{}")
+    recording_snapshot_download(tmp_path)
+
+    def cached_path():
+        return maybe_download_model(
+            "org/repo",
+            download=False,
+            allow_patterns=["config.json", "model*.safetensors"],
+        )
+
+    with pytest.raises(ValueError, match=r"model\*\.safetensors"):
+        cached_path()
+    (tmp_path / "model.safetensors").write_bytes(b"weights")
+    assert cached_path() == str(tmp_path)
+
+
 def test_cached_lora_snapshot_reports_missing_selected_weight_offline(
     recording_snapshot_download, tmp_path
 ):

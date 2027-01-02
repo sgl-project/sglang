@@ -1797,6 +1797,7 @@
                   {
                     "group": "NVIDIA",
                     "pages": [
+                      "cookbook/diffusion/GR00T/GR00T-N1.7",
                       "cookbook/diffusion/Cosmos/Cosmos3",
                       "cookbook/diffusion/SANA-Video/SANA-Video",
                       "cookbook/diffusion/SANA-WM/SANA-WM",

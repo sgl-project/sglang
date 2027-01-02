@@ -1,0 +1,177 @@
+---
+title: GR00T N1.7
+metatags:
+    description: "Deploy the NVIDIA Isaac GR00T N1.7 vision-language-action policy with SGLang's native multimodal_gen runtime."
+tag: dVLA
+modalities: [action]
+use_cases: [robotics]
+highlights: ["flow matching", "multi-embodiment"]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a><span>flow matching</span><span>multi-embodiment</span></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/nvidia/gr00t-n1.7.jsx";
+
+## 1. Quick start
+
+Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). The tokenizer and image processor come from the gated [nvidia/Cosmos-Reason2-2B](https://huggingface.co/nvidia/Cosmos-Reason2-2B) repository: accept its terms and run `hf auth login` before the first start.
+
+```bash Command
+pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#subdirectory=python'
+```
+
+<Deployment config={config} />
+
+## 2. Model capabilities
+
+GR00T N1.7 is NVIDIA's open vision-language-action model for robots. It takes one or more camera views, a language instruction and the robot's proprioceptive state, and returns a chunk of 40 continuous actions. One checkpoint serves several embodiments; every request names one with `embodiment_tag`.
+
+Choose it to drive, or to fine-tune for, one of the embodiments below. Actions come back as absolute targets in the robot's own units. Each request carries one observation, and the camera views, frame offsets and state keys must match the embodiment.
+
+| Embodiment tag | Camera views | Frame offsets | State dim | Action dim |
+| --- | --- | --- | ---: | ---: |
+| `oxe_droid_relative_eef_relative_joint` | `exterior_image_1_left`, `wrist_image_left` | -15, 0 | 17 | 17 |
+| `real_g1_relative_eef_relative_joints` | `ego_view` | -20, 0 | 49 | 53 |
+| `real_r1_pro_sharpa_relative_eef` (also `_human`) | `ego_view_res320x240_freq20`, `left_wrist_view_res320x240_freq20`, `right_wrist_view_res320x240_freq20` | -20, 0 | 62 | 62 |
+| `real_r1_pro_sharpa_relative_eef_mecka` (also `_maxinsights`) | `ego_view_cropratio_res320x240_freq30` | -30, 0 | 62 | 62 |
+
+The checkpoint also lists `xdof_relative_eef_relative_joint` and `xdof_relative_eef_relative_joint_subtask`, but their `statistics.json` entries give the wrist end-effector keys no state or action width, so their relative actions cannot be decoded. The server skips them with a warning, reports them under `unsupported_embodiments` in the metadata, and rejects requests that name them with HTTP 400.
+
+`GET /v1/actions/metadata` returns the exact video, state, and action keys of every embodiment of the served checkpoint, with the width of each key.
+
+<Accordion title="Model architecture">
+
+- **Backbone**: the first 16 language-model layers of Cosmos-Reason2-2B (Qwen3-VL), with its vision tower. It encodes the images and the instruction once per request.
+- **Action head**: a 4-layer vision-language self-attention stack and a 32-layer DiT that alternates cross-attention between text and image tokens. State and action projections are selected per embodiment. The head integrates a flow-matching ODE for 4 Euler steps.
+- **Decoding**: actions are unnormalized with the checkpoint's `statistics.json`, and relative actions (end-effector poses and joints) are converted to absolute targets anchored on the request's state.
+
+</Accordion>
+
+References:
+
+- [Isaac GR00T](https://github.com/NVIDIA/Isaac-GR00T)
+- [nvidia/GR00T-N1.7-3B](https://huggingface.co/nvidia/GR00T-N1.7-3B)
+
+## 3. Model Deployment
+
+The checkpoint holds all the weights; only the `*.json` and `*.txt` files of the Cosmos-Reason2-2B repository are downloaded. To serve without Hub access, pass local copies of both:
+
+```bash Command
+sglang serve /models/GR00T-N1.7-3B \
+  --model-type diffusion \
+  --backbone-path /models/Cosmos-Reason2-2B \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+The model runs on one GPU in bf16, and its weights take about 6 GiB of GPU memory. It was tested on an NVIDIA A100 and on an Intel GPU (XPU). Fine-tuned GR00T N1.7 checkpoints in the same layout (`config.json`, `processor_config.json`, `statistics.json`, `embodiment_id.json`, safetensors weights) are served the same way; pass `--pipeline-class-name Gr00tN1d7Pipeline` when a local directory name contains neither `gr00t-n1.7` nor `gr00t_n1d7`.
+
+The server runs one synthetic forward at startup, so the first robot request does not pay one-time GPU setup. Each replica runs on one GPU and serves requests one at a time. To use several GPUs, run one data-parallel replica per GPU; requests are spread across the replicas:
+
+```bash Command
+sglang serve nvidia/GR00T-N1.7-3B \
+  --model-type diffusion \
+  --num-gpus 2 \
+  --dp-size 2 \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+GR00T has no tensor or sequence parallelism, and the server refuses to start with `--tp-size` or a sequence-parallel degree above 1. `--num-gpus N` alone selects sequence parallelism, so always pass `--dp-size N` with it. Disaggregated serving is not supported.
+
+On NVIDIA and Intel GPUs the action head is captured into a device graph and replayed for later requests. A graph belongs to one prompt length and step count: it is captured on the second request with that length, and up to four are kept. Requests with other lengths run eagerly and return the same actions. To run eagerly only, pass `--pipeline-config-path eager.json` with this file:
+
+```json
+{"enable_cuda_graph": false}
+```
+
+### 3.1 Action Request Schema
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `input.task` or `input.prompt` | string | Language instruction, at most 2048 characters. |
+| `input.observation.video` | object | Map from video key to the frames of that view, oldest first. Each view needs one frame per frame offset of the embodiment (two for the public checkpoint: the past frame and the current one). A frame is an `[H, W, 3]` uint8 array or an image payload (`{"b64_json": ...}`); a view may also be one `[T, H, W, 3]` uint8 array. A frame may be at most 20 times as long as wide, and the decoded frames of a request may take at most 1280 MiB. |
+| `input.observation.state` | object | Map from state key to its raw (unnormalized) float vector. |
+| `input.observation.noise` | array, optional | Initial action noise, `[40, 132]`. Use this for deterministic debugging. |
+| `parameters.embodiment_tag` | string | Embodiment of this request. Optional only when the checkpoint has a single embodiment. |
+| `parameters.num_inference_steps` | integer, optional | Flow-matching steps, `1` to `100`. Defaults to the checkpoint's value, `4`. |
+| `parameters.seed` | integer, optional | Seed of the initial action noise, `0` to `2**64 - 1`. Defaults to `42`, so repeated requests start from the same noise. |
+| `runtime.return_timing` | boolean, optional | Return per-stage timings. Defaults to `true`. |
+| `runtime.output_format` | `"list"` or `"numpy"`, optional | Defaults to `"list"`. |
+
+The response holds absolute actions with shape `[40, action_dim]`: the embodiment's action keys concatenated in order. `extras.action_keys` maps each key to its `[start, end)` column range. Requests with an unknown embodiment, a missing view or state key, a wrong frame count, a wrong state width, or a value outside these limits are rejected with HTTP 400. So are requests with images in the generic `input.images` and `input.image` fields.
+
+Camera frames are resized on the server (shortest edge to 256, 95% center crop). Send frames at the resolution the embodiment was trained on where possible, for example 320x240 for the tags above.
+
+## 4. API Usage
+
+```python Example
+import numpy as np
+import requests
+
+frame = np.zeros((240, 320, 3), dtype=np.uint8)
+observation = {
+    "video": {
+        # [frame 15 steps ago, current frame]
+        "exterior_image_1_left": [frame.tolist(), frame.tolist()],
+        "wrist_image_left": [frame.tolist(), frame.tolist()],
+    },
+    "state": {
+        # xyz + rot6d (first two rows of the rotation matrix)
+        "eef_9d": [0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "gripper_position": [0.0],
+        "joint_position": [0.0] * 7,
+    },
+}
+payload = {
+    "input": {
+        "task": "Pick up the red block and place it in the bowl.",
+        "observation": observation,
+    },
+    "parameters": {"embodiment_tag": "oxe_droid_relative_eef_relative_joint"},
+}
+
+response = requests.post(
+    "http://127.0.0.1:30000/v1/actions/generations", json=payload, timeout=60
+)
+response.raise_for_status()
+data = response.json()
+
+actions = np.asarray(data["data"][0]["action"]["values"])  # [40, 17]
+for key, (start, end) in data["extras"]["action_keys"].items():
+    print(key, actions[:, start:end].shape)
+print(data["timings"])
+```
+
+Nested pixel lists are convenient but large. Robot clients should send PNG/JPEG payloads (`{"b64_json": ...}`) or use msgpack with numpy arrays, either on the same endpoint with `Content-Type: application/msgpack` or over the `/v1/actions/realtime` websocket. See the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
+
+The Python API takes the same fields:
+
+```python Example
+from sglang.multimodal_gen import DiffGenerator
+
+generator = DiffGenerator.from_pretrained(model_path="nvidia/GR00T-N1.7-3B")
+output = generator.generate_action(
+    {
+        "prompt": "Pick up the red block and place it in the bowl.",
+        "embodiment_tag": "oxe_droid_relative_eef_relative_joint",
+        "observation": observation,
+        "output_format": "numpy",
+    }
+)
+print(output["actions"].shape, output["extras"]["action_keys"])
+```
+
+## 5. Limitations
+
+- One observation per request; no dynamic batching.
+- Real-time chunking (inpainting from a previous action chunk) is not implemented.
+- Relative end-effector actions are supported in the `XYZ_ROT6D` and `XYZ_ROTVEC` formats, not the homogeneous-matrix format.
+- The OpenPI-compatible websocket (`/openpi/policy`) is not available for this model.
+
+## 6. Run in ComfyUI
+
+import { ComfyUISupport } from "/src/snippets/diffusion/comfyui-support.jsx";
+
+<ComfyUISupport model="action" />

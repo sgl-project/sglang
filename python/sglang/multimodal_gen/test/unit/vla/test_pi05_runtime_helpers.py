@@ -29,11 +29,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
 )
 from sglang.multimodal_gen.runtime.vla import cuda_graph
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
+    _MAX_SIGNATURE_HISTORY,
     VLADenoiseGraphRunner,
     VLADenoiseGraphSignature,
     VLAPrefixGraphRunner,
+    VLATensorGraphRunner,
     _BoundedCaptureCache,
     _CapturedDenoiseGraph,
+    _CapturedTensorGraph,
 )
 from sglang.multimodal_gen.runtime.vla.observation import VLAObservationBatch
 from sglang.multimodal_gen.runtime.vla.parallel import VLASplitGroup
@@ -178,6 +181,31 @@ def test_zero_denoise_graph_capacity_disables_runner():
     assert not runner.enabled
 
 
+def test_failed_capture_history_stays_bounded(monkeypatch):
+    """Every signature whose capture raised was remembered for the life of the process."""
+    runner = VLATensorGraphRunner("test", enabled=True, max_entries=1)
+
+    def fail_capture(*_args):
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(runner, "_capture", fail_capture)
+
+    def run(length: int) -> str:
+        fake_cuda_tensor = SimpleNamespace(
+            shape=(1, length), dtype=torch.float32, device=SimpleNamespace(type="cuda")
+        )
+        return runner.run(lambda *_args: ("eager",), (fake_cuda_tensor,))[0]
+
+    lengths = range(2 * _MAX_SIGNATURE_HISTORY)
+    assert all(run(length) == "eager" for length in lengths)
+
+    assert len(runner._disabled_signatures) == _MAX_SIGNATURE_HISTORY
+    assert runner.cache_info().failures == len(lengths)
+    # A signature that just failed runs eager without another capture attempt.
+    assert run(lengths[-1]) == "eager"
+    assert runner.cache_info().failures == len(lengths)
+
+
 class _FakeGraph:
     def __init__(self):
         self.reset_calls = 0
@@ -232,6 +260,41 @@ def test_non_evicting_graph_cache_rejects_new_signature_at_capacity():
     assert tuple(cache.entries) == ("first",)
     assert first.graph.reset_calls == 0
     assert rejected.graph.reset_calls == 1
+
+
+def test_interleaved_signatures_beyond_capacity_do_not_recapture(monkeypatch):
+    """More prompt lengths than graph slots must not capture on every request, and a
+    length seen once must not take a slot."""
+    runner = VLATensorGraphRunner(
+        "test",
+        enabled=True,
+        max_entries=2,
+        evict_on_miss=False,
+        capture_on_repeat=True,
+    )
+
+    def fake_capture(_fn, inputs):
+        return _CapturedTensorGraph(
+            graph=SimpleNamespace(replay=lambda: None),
+            static_inputs=inputs,
+            static_outputs=("graph",),
+        )
+
+    monkeypatch.setattr(runner, "_capture", fake_capture)
+
+    def run(length: int) -> str:
+        fake_cuda_tensor = SimpleNamespace(
+            shape=(1, length),
+            dtype=torch.float32,
+            device=SimpleNamespace(type="cuda"),
+            copy_=lambda _value: None,
+        )
+        return runner.run(lambda *_args: ("eager",), (fake_cuda_tensor,))[0]
+
+    paths = [run(length) for length in [9, *[1, 2, 3] * 3]]
+
+    assert paths == ["eager"] * 4 + ["graph", "graph", "eager"] * 2
+    assert runner.cache_info().captures == 2
 
 
 def test_graph_cache_info_tracks_hits_misses_and_failures():

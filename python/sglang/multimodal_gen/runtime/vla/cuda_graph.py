@@ -23,6 +23,18 @@ from sglang.srt.model_executor.runner_utils.pool import (
 
 logger = init_logger(__name__)
 
+# Arbitrary; only limits how many distinct signatures back a failed capture or a
+# repeat is still remembered.
+_MAX_SIGNATURE_HISTORY = 256
+
+
+def _new_device_graph(
+    device: torch.device,
+) -> torch.cuda.CUDAGraph | torch.xpu.XPUGraph:
+    if device.type == "xpu":
+        return torch.xpu.XPUGraph()
+    return torch.cuda.CUDAGraph()
+
 
 @dataclass(frozen=True)
 class VLAPrefixGraphSignature:
@@ -173,6 +185,28 @@ class _BoundedCaptureCache:
         )
 
 
+class _SignatureHistory:
+    """The last ``_MAX_SIGNATURE_HISTORY`` signatures added, oldest dropped first."""
+
+    def __init__(self) -> None:
+        self._signatures: OrderedDict[Any, None] = OrderedDict()
+
+    def __contains__(self, signature: Any) -> bool:
+        return signature in self._signatures
+
+    def __len__(self) -> int:
+        return len(self._signatures)
+
+    def add(self, signature: Any) -> None:
+        self._signatures[signature] = None
+        self._signatures.move_to_end(signature)
+        if len(self._signatures) > _MAX_SIGNATURE_HISTORY:
+            self._signatures.popitem(last=False)
+
+    def clear(self) -> None:
+        self._signatures.clear()
+
+
 def _clone_past_key_values(past_key_values: Any) -> Any:
     return VLADensePrefixCache(
         tuple(
@@ -223,7 +257,7 @@ class VLAPrefixGraphRunner:
         )
         self.max_entries = self._cache.max_entries
         self.enabled = enabled and self.max_entries > 0
-        self._disabled_signatures: set[VLAPrefixGraphSignature] = set()
+        self._disabled_signatures = _SignatureHistory()
         self._capture_stream: torch.cuda.Stream | None = None
         self._graph_pool: Any = None
 
@@ -344,7 +378,7 @@ class VLADenoiseGraphRunner:
         )
         self.max_entries = self._cache.max_entries
         self.enabled = enabled and self.max_entries > 0
-        self._disabled_signatures: set[VLADenoiseGraphSignature] = set()
+        self._disabled_signatures = _SignatureHistory()
         self._capture_stream: torch.cuda.Stream | None = None
         self._graph_pool: Any = None
         self._capacity_warning_emitted = False
@@ -499,25 +533,46 @@ class VLADenoiseGraphRunner:
 
 
 class _CapturedTensorGraph(msgspec.Struct):
-    graph: torch.cuda.CUDAGraph
+    graph: torch.cuda.CUDAGraph | torch.xpu.XPUGraph
     static_inputs: tuple[torch.Tensor, ...]
     static_outputs: tuple[torch.Tensor, ...]
 
 
 class VLATensorGraphRunner:
-    """CUDA graphs of a function of tensors, keyed by the input shapes and ``key``.
+    """CUDA or XPU graphs of a function of tensors, keyed by the input shapes and ``key``.
 
     Every call copies ``inputs`` into the graph's static buffers, so ``fn`` must
     read its tensors only from its arguments (anything else is baked in by
     address). The returned tensors are overwritten by the next replay.
     """
 
-    def __init__(self, name: str, *, enabled: bool, max_entries: int):
+    def __init__(
+        self,
+        name: str,
+        *,
+        enabled: bool,
+        max_entries: int,
+        evict_on_miss: bool = True,
+        capture_on_repeat: bool = False,
+        device_types: tuple[str, ...] = ("cuda",),
+    ):
         self.name = name
+        # Inputs on other devices run eager. "xpu" is supported as well; a policy
+        # opts in once it was tested there.
+        self._device_types = device_types
         self.enabled = enabled and max_entries > 0
-        self._cache = _BoundedCaptureCache(name, max_entries, evict_on_miss=True)
-        self._disabled_signatures: set[Any] = set()
-        self._capture_stream: torch.cuda.Stream | None = None
+        # evict_on_miss=False keeps the first graphs and runs new signatures eager
+        # once full, so interleaved signatures cannot recapture on every call.
+        self._cache = _BoundedCaptureCache(
+            name, max_entries, evict_on_miss=evict_on_miss
+        )
+        # Capture a signature on its second call, so one-off shapes take no slot.
+        self._capture_on_repeat = capture_on_repeat
+        # Both are kept across clear(): after a memory release, a signature in use
+        # recaptures on its next call and one that raised is not retried.
+        self._seen_signatures = _SignatureHistory()
+        self._disabled_signatures = _SignatureHistory()
+        self._capture_stream: torch.cuda.Stream | torch.xpu.Stream | None = None
         self._graph_pool: Any = None
 
     def cache_info(self) -> VLAGraphCacheInfo:
@@ -525,6 +580,15 @@ class VLATensorGraphRunner:
 
     def clear(self) -> None:
         self._cache.clear()
+
+    def _admit(self, signature: Any) -> bool:
+        if not self._cache.can_admit(signature):
+            return False
+        if not self._capture_on_repeat:
+            return True
+        repeated = signature in self._seen_signatures
+        self._seen_signatures.add(signature)
+        return repeated
 
     def _capture(
         self,
@@ -535,7 +599,13 @@ class VLATensorGraphRunner:
         device_module = torch.get_device_module(device)
         if self._capture_stream is None:
             self._capture_stream = device_module.Stream(device=device)
-        if self._graph_pool is None:
+        if device.type == "xpu":
+            # Workaround for pytorch/pytorch#198794: capturing into a pool whose graphs
+            # were all released asserts (use_count > 0), so an empty cache starts a
+            # private pool; drop once a capture after XPUGraph.reset() can reuse its pool.
+            if self._graph_pool is None or not self._cache.entries:
+                self._graph_pool = device_module.graph_pool_handle()
+        elif self._graph_pool is None:
             self._graph_pool = get_or_create_global_graph_memory_pool(device_module)
             set_graph_pool_id(self._graph_pool)
         static_inputs = tuple(t.detach().clone() for t in inputs)
@@ -544,15 +614,17 @@ class VLATensorGraphRunner:
         with device_module.stream(self._capture_stream):
             fn(*static_inputs)
         self._capture_stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
+        graph = _new_device_graph(device)
+        # Positional: the keyword is cuda_graph on torch.cuda and xpu_graph on torch.xpu.
         with device_module.graph(
-            cuda_graph=graph, pool=self._graph_pool, stream=self._capture_stream
+            graph, pool=self._graph_pool, stream=self._capture_stream
         ):
             static_outputs = tuple(fn(*static_inputs))
         self._capture_stream.synchronize()
         logger.info(
-            "Captured VLA %s CUDA graph for %s",
+            "Captured VLA %s %s graph for %s",
             self.name,
+            device.type,
             [tuple(t.shape) for t in inputs],
         )
         return _CapturedTensorGraph(
@@ -566,13 +638,19 @@ class VLATensorGraphRunner:
         *,
         key: Any = None,
     ) -> tuple[torch.Tensor, ...]:
-        if not self.enabled or not inputs or inputs[0].device.type != "cuda":
+        if (
+            not self.enabled
+            or not inputs
+            or inputs[0].device.type not in self._device_types
+        ):
             return tuple(fn(*inputs))
         signature = (key, tuple((tuple(t.shape), t.dtype) for t in inputs))
         if signature in self._disabled_signatures:
             return tuple(fn(*inputs))
+        captured = self._cache.get(signature)
+        if captured is None and not self._admit(signature):
+            return tuple(fn(*inputs))
         try:
-            captured = self._cache.get(signature)
             if captured is None:
                 self._cache.prepare_admission(signature)
                 captured = self._capture(fn, inputs)
