@@ -66,6 +66,23 @@ class LoRAConfig:
             len(self.added_tokens_config) if self.added_tokens_config is not None else 0
         )
 
+    def is_lm_head_only(self) -> bool:
+        """Return True iff this adapter only modifies `lm_head` and leaves all
+        embeddings, transformer layers, KV caches, and recurrent/Mamba states
+        bit-identical to the base model.
+        """
+        if not isinstance(self.target_modules, list) or not self.target_modules:
+            return False
+        if self.lora_added_tokens_size > 0:
+            return False
+        if self.hf_config.get("modules_to_save"):
+            return False
+        if self.hf_config.get("target_parameters"):
+            return False
+        if self.hf_config.get("trainable_token_indices"):
+            return False
+        return get_normalized_target_modules(self.target_modules) == {"lm_head"}
+
     @classmethod
     def from_dict(
         cls,

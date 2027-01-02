@@ -154,7 +154,7 @@ class KvEventLoraNames(LoRANameTable):
         if lora_id is not None:
             self._adapter_names[lora_id] = lora_name
             return
-        if req.lora_id is None:
+        if req.lora_id is None or getattr(req, "lora_shares_kv_cache", False):
             return
         # Older IPC senders omit the optional name; admission still resolves an ID.
         lora_name = lora_name or self._adapter_names.get(req.lora_id)
