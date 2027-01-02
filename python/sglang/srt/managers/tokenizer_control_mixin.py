@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.role_switch import effective_disable_radix_cache
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
@@ -108,6 +109,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_lora,
+    get_memory,
     get_parallel,
     get_serving,
     get_spec,
@@ -1107,6 +1109,10 @@ class TokenizerControlMixin:
                 new_role=obj.new_role,
                 safe_to_restore=True,
             )
+        # Capture the startup baseline before fanning out so an in-process worker
+        # flip cannot overwrite it before we record the post-flip state below.
+        if not hasattr(self, "_configured_disable_radix_cache"):
+            self._configured_disable_radix_cache = get_memory().disable_radix_cache
         # The caller must drain ingress and serialize role-switch requests.
         # Check every DP worker before allowing any of them to tear down.
         if get_parallel().num_dp_ranks > 1:
@@ -1120,12 +1126,20 @@ class TokenizerControlMixin:
         all_success = bool(results) and all(r.success for r in results)
         safe_to_restore = bool(results) and all(r.safe_to_restore for r in results)
         if all_success and not obj.prepare_only:
-            # Keep the tokenizer-manager's view of the role in sync so future
-            # control ops and bootstrap routing behave consistently.
-            self.record_config_updates(
-                "tokenizer.pd_role_switch", disaggregation_mode=obj.new_role
+            # Keep the tokenizer-manager's view of the role and prefix-cache mode
+            # in sync so future control ops and bootstrap routing stay consistent.
+            target_role = (results[0].new_role or obj.new_role or "").lower()
+            effective_disable = effective_disable_radix_cache(
+                base_disable=self._configured_disable_radix_cache,
+                new_role=target_role,
+                decode_enable_radix_cache=get_disagg().disaggregation_decode_enable_radix_cache,
             )
-            self.disaggregation_mode = DisaggregationMode(obj.new_role)
+            self.record_config_updates(
+                "tokenizer.pd_role_switch",
+                disaggregation_mode=target_role,
+                disable_radix_cache=effective_disable,
+            )
+            self.disaggregation_mode = DisaggregationMode(target_role)
             msg = "ok"
         elif all_success:
             msg = "ready"
