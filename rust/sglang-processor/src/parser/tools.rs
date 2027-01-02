@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::tool_call::{ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{tool_call_id, tool_detector};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -129,6 +129,21 @@ pub fn tool_constraint(
         return Ok(None);
     }
     let parser = dynamo_tool_parser_name(parser);
+    if parser == "beam" {
+        if *tool_choice == ToolChoice::Auto
+            && parallel_tool_calls != Some(false)
+            && !tools.iter().any(|t| t.strict.unwrap_or(false))
+        {
+            tool_detector("beam", &tool_values(Some(tools)))
+                .map_err(ProcessorError::InvalidRequest)?;
+            return Ok(None);
+        }
+        return Err(ProcessorError::InvalidRequest(
+            "tool-call parser `beam` does not yet support constrained tool grammars \
+             (parallel_tool_calls=false, strict tools, or forced tool_choice)"
+                .into(),
+        ));
+    }
     let config = get_tool_parser_map()
         .get(parser)
         .ok_or_else(|| format!("tool-call parser `{parser}` is not supported by Dynamo"))?;
@@ -266,6 +281,10 @@ impl ToolCallOptions {
     }
 
     fn family(&self, parser: &str) -> Option<&'static str> {
+        // Beam only accepts its native XML format, never guided JSON.
+        if parser == "beam" {
+            return None;
+        }
         // Guided decoding uses the same JSON envelopes for every family.
         if self.guided() {
             Some("hermes")
@@ -611,19 +630,31 @@ where
         }));
     }
     let tool_values = tool_values(tools.as_deref());
-    let Some(_) = tool_detector(parser, &tool_values) else {
-        let parser = dynamo_tool_parser_name(parser).to_owned();
-        return Box::pin(apply_tool_calling_jail(
-            Some(parser),
-            options.choice,
-            tools,
-            uses_tool_call_structural_tag,
-            stream,
-        ));
+    let detector = match tool_detector(parser, &tool_values) {
+        Ok(Some(detector)) => detector,
+        Ok(None) => {
+            let parser = dynamo_tool_parser_name(parser).to_owned();
+            return Box::pin(apply_tool_calling_jail(
+                Some(parser),
+                options.choice,
+                tools,
+                uses_tool_call_structural_tag,
+                stream,
+            ));
+        }
+        Err(message) => {
+            return Box::pin(futures::stream::iter([Annotated {
+                data: None,
+                id: None,
+                event: None,
+                comment: None,
+                error: Some(message),
+            }]));
+        }
     };
     let parser = parser.to_owned();
 
-    let mut detectors: HashMap<u32, Box<dyn ToolDetector>> = HashMap::new();
+    let mut detectors = HashMap::from([(0, detector)]);
     let mut called = HashSet::new();
     Box::pin(stream.map(move |mut item| {
         for choice in item
@@ -631,9 +662,11 @@ where
             .iter_mut()
             .flat_map(|chunk| chunk.choices.iter_mut())
         {
-            let detector = detectors
-                .entry(choice.index)
-                .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
+            let detector = detectors.entry(choice.index).or_insert_with(|| {
+                tool_detector(&parser, &tool_values)
+                    .expect("validated before streaming")
+                    .expect("registered tool detector")
+            });
             let text = match choice.delta.content.take() {
                 Some(ChatCompletionMessageContent::Text(text)) => text,
                 _ => String::new(),
@@ -659,7 +692,10 @@ where
                 });
                 choice.delta.tool_calls = Some(calls.collect());
             }
-            if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+            if choice.finish_reason == Some(FinishReason::Stop)
+                && called.contains(&choice.index)
+                && !detector.has_incomplete_calls()
+            {
                 choice.finish_reason = Some(FinishReason::ToolCalls);
             }
         }
@@ -718,7 +754,7 @@ impl ToolCallOptions {
                 .collect();
             return Ok((calls, Some(result.normal_text)));
         }
-        let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
+        let Some(detector) = tool_detector(parser, &tool_values(tools))? else {
             let parser = dynamo_tool_parser_name(parser);
             return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
                 .await

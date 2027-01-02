@@ -36,6 +36,8 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(all(feature = "tokenizer", any(feature = "parser", feature = "openai")))]
+pub use beam_format::preserved_stop_token_ids;
 #[cfg(any(feature = "render", feature = "openai"))]
 pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
 #[cfg(feature = "render")]
