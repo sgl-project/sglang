@@ -15,6 +15,33 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
+class TestHcConsumer(unittest.TestCase):
+    def test_draft_stage_fusion_requires_sm90_decode_eligibility(self):
+        from sglang.srt.models.deepseek_v4 import DeepseekV4CudaDecoderLayer
+        from sglang.srt.models.deepseek_v4_dspark import DSparkV4CudaStage
+
+        class DraftStage(DSparkV4CudaStage):
+            def __init__(self, phases):
+                # Keep the real super().forward() chain without allocating weights.
+                torch.nn.Module.__init__(self)
+                self.mega_mhc_enabled_phases = phases
+
+        # SM100/gfx950 may enable prefill MegaMHC but must keep the draft seam
+        # materialized. Only enabled SM90 supports both phases.
+        for phases in ((False, False), (True, False), (True, True)):
+            with self.subTest(phases=phases):
+                stage = DraftStage(phases)
+                result = object()
+                with patch.object(
+                    DeepseekV4CudaDecoderLayer, "forward", return_value=result
+                ) as forward:
+                    self.assertIs(stage.forward(None, object(), object()), result)
+                self.assertEqual(
+                    forward.call_args.kwargs.get("allow_cross_layer_fusion", True),
+                    phases[1],
+                )
+
+
 class TestMoeFinalizeSharedAdd(unittest.TestCase):
     def test_replicated_shared_is_added_after_the_sum(self):
         routed = torch.tensor([[1.0, 1.0]], dtype=torch.bfloat16)
