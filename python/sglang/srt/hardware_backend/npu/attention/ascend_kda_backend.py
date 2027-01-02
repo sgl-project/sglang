@@ -9,7 +9,7 @@ from sgl_kernel_npu.operators.attention.kda import (
     fused_kda_gate,
     kda_target_verify,
 )
-from sgl_kernel_npu.operators.mamba import causal_conv1d
+from sgl_kernel_npu.operators.mamba import causal_conv1d, scatter_final_ssm_state
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.environ import envs
@@ -213,14 +213,19 @@ class _AscendKDAExtendKernel:
         # canonical contiguous [N, H, V, K] layout and scatter final_state back.
         num_sequences = query_start_loc.shape[0] - 1
         source_indices = cache_indices[:num_sequences].to(torch.long)
-        valid_state_mask = source_indices >= 0
         # Forward metadata may use -1 for a padded request.
         # Slot 0 is a gather placeholder for that padded row; its computed result
-        # is irrelevant because padded rows are filtered before state writeback.
+        # is irrelevant because padded rows are skipped during state writeback.
         gather_indices = source_indices.clamp_min(0)
         # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
         initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
         if plan is None:
+            # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
+            cu_seqlens = (
+                None
+                if num_sequences == 1
+                else query_start_loc.to(dtype=torch.int64).contiguous()
+            )
             outputs = chunk_kda_fwd(
                 q,
                 k,
@@ -230,7 +235,7 @@ class _AscendKDAExtendKernel:
                 scale=k.shape[-1] ** -0.5,
                 initial_state=initial_state,
                 output_final_state=True,
-                cu_seqlens=query_start_loc.to(dtype=torch.int64).contiguous(),
+                cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
                 layout="BSND",
                 safe_gate=False,
@@ -254,12 +259,7 @@ class _AscendKDAExtendKernel:
                 output_h=return_intermediate_states,
                 flash_tracking=flash_tracking,
             )
-        valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
-        ssm_states.index_copy_(
-            0,
-            source_indices.index_select(0, valid_positions),
-            final_state.index_select(0, valid_positions).to(dtype=ssm_states.dtype),
-        )
+        scatter_final_ssm_state(ssm_states, final_state, source_indices)
 
         if return_intermediate_states:
             return out, chunk_states

@@ -1,6 +1,7 @@
 """Unit tests for the Ascend KDA linear attention backend and kernels."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -365,6 +366,17 @@ class TestForwardTargetVerify(CustomTestCase):
         self.assertTrue(torch.equal(result, torch.zeros(1, 6, 2, 4)))
 
 
+def _cpu_scatter_final_ssm_state(ssm_states, final_state, source_indices):
+    valid = (source_indices >= 0).nonzero(as_tuple=False).flatten()
+    if valid.numel() == 0:
+        return
+    ssm_states.index_copy_(
+        0,
+        source_indices.index_select(0, valid),
+        final_state.index_select(0, valid).to(dtype=ssm_states.dtype),
+    )
+
+
 class TestAscendKDAExtendKernel(CustomTestCase):
     def _kernel_inputs(self, num_sequences=2, seq_len=6, heads=2, dim=4):
         q = torch.randn(1, seq_len, heads, dim)
@@ -375,7 +387,16 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         ssm_states = torch.zeros(4, heads, dim, dim)
         return q, k, v, g, beta, ssm_states, num_sequences
 
-    def _run(self, cache_indices, return_intermediate_states, layer_states=None):
+    def _run(
+        self,
+        cache_indices,
+        return_intermediate_states,
+        layer_states=None,
+        query_start_loc=None,
+    ):
+        if query_start_loc is None:
+            query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+        num_sequences = query_start_loc.shape[0] - 1
         (
             q,
             k,
@@ -384,14 +405,22 @@ class TestAscendKDAExtendKernel(CustomTestCase):
             beta,
             ssm_states,
             num_sequences,
-        ) = self._kernel_inputs()
+        ) = self._kernel_inputs(num_sequences=num_sequences)
         if layer_states is not None:
             ssm_states = layer_states
         out = torch.zeros(6, 2, 4)
         final_state = torch.ones(num_sequences, 2, 4, 4, device=ssm_states.device)
         chunk_states = torch.zeros(2, 2, 4, 4)
         outputs = [out, final_state] + [None] * 8 + [chunk_states]
-        query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+        scatter_ctx = (
+            nullcontext()
+            if ssm_states.device.type == "npu"
+            else patch.object(
+                kda_mod,
+                "scatter_final_ssm_state",
+                side_effect=_cpu_scatter_final_ssm_state,
+            )
+        )
         with (
             patch.object(
                 kda_mod, "fused_kda_gate", return_value=torch.randn_like(q)
@@ -400,6 +429,7 @@ class TestAscendKDAExtendKernel(CustomTestCase):
             patch.object(
                 kda_mod, "chunk_kda_fwd", MagicMock(return_value=outputs)
             ) as fwd,
+            scatter_ctx,
         ):
             result = _AscendKDAExtendKernel().extend(
                 q,
@@ -456,6 +486,15 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         self.assertTrue(fwd.call_args.kwargs["output_h"])
         # The -1 padded row is gathered from slot 0 but never written back.
         self.assertTrue(torch.equal(ssm_states[2], torch.zeros(2, 4, 4)))
+
+    def test_single_sequence_extend_passes_none_cu_seqlens(self):
+        _, fwd, ssm_states, _ = self._run(
+            torch.tensor([2], dtype=torch.int32),
+            False,
+            query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        )
+        self.assertIsNone(fwd.call_args.kwargs["cu_seqlens"])
+        self.assertTrue(torch.equal(ssm_states[2], torch.ones(2, 4, 4)))
 
 
 class TestScatterHelpers(CustomTestCase):
