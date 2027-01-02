@@ -47,6 +47,8 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import DP_ATTENTION_HANDSHAKE_PORT_DELTA
+from sglang.srt.utils.network import try_bind_socket
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -214,6 +216,24 @@ class TestJoinerWorkerPortAdmission(CustomTestCase):
                     self._launch_joiner(parallel, handshake, launch)
 
                 launch.assert_not_called()
+
+
+class TestSingleNodeWorkerPortHandshake(CustomTestCase):
+    def test_server_on_handshake_port_does_not_block_launch(self):
+        # Another server listens at our --port + DP_ATTENTION_HANDSHAKE_PORT_DELTA.
+        # On one node nothing asks for the worker ports, so that is no conflict.
+        other = try_bind_socket(port=0, listen=True)
+        port = other.getsockname()[1] - DP_ATTENTION_HANDSHAKE_PORT_DELTA
+        controller = _make_controller(num_dp_ranks=2)
+        controller.context = zmq.Context()
+        try:
+            with get_context().override_server_args(port=port, nnodes=1):
+                ports = controller._broadcast_worker_ports(MagicMock(), [7000, 7001])
+        finally:
+            other.close()
+            # destroy() closes any socket the call left open; term() would wait.
+            controller.context.destroy(linger=0)
+        self.assertEqual(ports, [7000, 7001])
 
 
 class TestLocalKvHintSources(CustomTestCase):
@@ -478,7 +498,8 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
     def test_scheduler_actors_share_the_launcher_instance_id(self):
         """Under DP attention every scheduler actor derives its own PortArgs but must
         keep the launcher's instance_id, which names the load-snapshot SHM file and
-        the drain notification; this holds for both placement-group branches."""
+        the drain notification, and pass the launcher's PortArgs as
+        engine_port_args; this holds for both placement-group branches."""
         ray = ModuleType("ray")
         ray.remote = lambda cls: cls
         ray.get = lambda refs: []
@@ -544,7 +565,7 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                         ),
                         patch.object(
                             ray_dp.PortArgs, "init_new", side_effect=rank_port_args
-                        ),
+                        ) as init_new,
                         patch.object(
                             ray_dp, "_create_scheduler_actor", side_effect=create_actor
                         ),
@@ -558,6 +579,13 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                     self.assertEqual(
                         [args.instance_id for args in actor_port_args],
                         ["launcher", "launcher"],
+                    )
+                    self.assertEqual(
+                        [
+                            c.kwargs.get("engine_port_args")
+                            for c in init_new.call_args_list
+                        ],
+                        [launcher_port_args, launcher_port_args],
                     )
 
 
