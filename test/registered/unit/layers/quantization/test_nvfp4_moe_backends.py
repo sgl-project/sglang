@@ -286,7 +286,46 @@ class TestNvFp4MoeBackends(CustomTestCase):
         return ref
 
     def test_flashinfer_cutlass(self):
-        self._run_backend("flashinfer_cutlass")
+        layer = self._run_backend("flashinfer_cutlass")
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import TopKConfig, select_experts
+        from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+
+        # Verify pre-quantized NVFP4 input with linear block scales (post-AllGather /
+        # post-A2A layout, swizzled_input_sf=False) matches internal quantization.
+        for num_rows in (1, 7, 33, 129):
+            with self.subTest(linear_scale_rows=num_rows):
+                x = torch.randn(num_rows, H, dtype=torch.bfloat16, device="cuda") / 10
+                logits = torch.randn(num_rows, E, dtype=torch.float32, device="cuda")
+                topk_out = select_experts(
+                    hidden_states=x,
+                    router_logits=logits,
+                    topk_config=TopKConfig(top_k=TOPK, renormalize=True),
+                )
+                bf16_out = layer.quant_method.apply(
+                    layer,
+                    StandardDispatchOutput(
+                        hidden_states=x,
+                        hidden_states_scale=None,
+                        topk_output=topk_out,
+                    ),
+                ).hidden_states
+                x_fp4, x_sf_linear = fp4_quantize(
+                    x,
+                    layer.w13_input_scale_quant,
+                    is_sf_swizzled_layout=False,
+                )
+                linear_out = layer.quant_method.apply(
+                    layer,
+                    StandardDispatchOutput(
+                        hidden_states=x_fp4,
+                        hidden_states_scale=x_sf_linear,
+                        topk_output=topk_out,
+                    ),
+                ).hidden_states
+                torch.testing.assert_close(linear_out, bf16_out, rtol=0, atol=0)
 
     def test_flashinfer_cutlass_w3_global_scale(self):
         """CUTLASS takes one GEMM1 scale for w1 and w3: where the two global

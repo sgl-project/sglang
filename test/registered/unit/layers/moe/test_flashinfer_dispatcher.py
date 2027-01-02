@@ -299,6 +299,217 @@ class TestFlashinferRunnerDispatchFormats(CustomTestCase):
                     if not prefill:
                         self.assertIs(result.hidden_states, workspace)
 
+    def test_cutlass_consumes_linear_nvfp4_scales_without_interleave(self):
+        """Post-AllGather and post-A2A NVFP4 block scales stay linear and set swizzled_input_sf=False."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass as runner
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferDispatchOutput,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatcher,
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        dispatcher = _make_dispatcher(
+            dispatch_type=FlashinferA2ADispatchType.NVFP4,
+            max_num_tokens=4,
+            quant_config={"input_global_scale": torch.tensor(1.0)},
+        )
+        dispatcher.runner_backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+        hidden_bf16 = torch.zeros((3, 128), dtype=torch.bfloat16)
+        linear_sf = torch.arange(3 * 8, dtype=torch.uint8).reshape(3, 8)
+        packed_fp4 = torch.zeros((3, 64), dtype=torch.uint8)
+        topk = StandardTopKOutput(
+            torch.ones((3, 1), dtype=torch.float32),
+            torch.zeros((3, 1), dtype=torch.int32),
+            None,
+        )
+        with patch(
+            "sglang.srt.layers.moe.token_dispatcher.flashinfer.fp4_quantize",
+            return_value=(packed_fp4, linear_sf),
+            create=True,
+        ):
+            a2a_out = _dispatch_without_dp(
+                dispatcher=dispatcher,
+                hidden_states=hidden_bf16,
+                topk_output=topk,
+            )
+        self.assertEqual(a2a_out.hidden_states_scale.shape, (3, 8))
+        self.assertTrue(torch.equal(a2a_out.hidden_states_scale, linear_sf))
+
+        fake_tp = SimpleNamespace(
+            all_gatherv=lambda tensors, sizes: tensors,
+        )
+        with (
+            get_parallel().override(
+                tp_group=fake_tp,
+                moe_ep_size=1,
+                moe_ep_rank=0,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.standard.should_use_flashinfer_cutlass_moe_fp4_allgather",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.standard.get_dp_global_num_tokens",
+                return_value=[3],
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.standard.is_allocation_symmetric",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.standard.fp4_quantize_flashinfer",
+                return_value=(packed_fp4, linear_sf),
+            ),
+        ):
+            std_dispatcher = StandardDispatcher(
+                MoeRunnerConfig(
+                    runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                    num_experts=4,
+                    num_local_experts=4,
+                    num_fused_shared_experts=0,
+                )
+            )
+            std_dispatcher.set_quant_config({"input_global_scale": torch.tensor(1.0)})
+            ag_out = std_dispatcher.dispatch(
+                hidden_states=hidden_bf16,
+                topk_output=topk,
+            )
+        self.assertEqual(ag_out.hidden_states_scale.shape, (3, 8))
+        self.assertTrue(torch.equal(ag_out.hidden_states_scale, linear_sf))
+
+        layer = SimpleNamespace(
+            moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1, moe_ep_rank=0
+        )
+        config = MoeRunnerConfig(layer=layer, is_gated=True)
+        scales = [torch.ones(1, dtype=torch.float32) for _ in range(6)]
+        quant_info = runner.FlashInferCutlassMoeQuantInfo(
+            quant_type="fp4",
+            w13_weight=torch.zeros((1, 8), dtype=torch.uint8),
+            w2_weight=torch.zeros((1, 8), dtype=torch.uint8),
+            quant_scales=scales,
+        )
+        config_nongated = MoeRunnerConfig(
+            layer=layer, is_gated=False, activation="relu2"
+        )
+        seen_swizzled = []
+
+        def fake_cutlass(**kwargs):
+            seen_swizzled.append(kwargs["swizzled_input_sf"])
+            kwargs["output"].zero_()
+            return (kwargs["output"],)
+
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            get_parallel().override(tp_group=None),
+            patch.object(
+                runner,
+                "_flashinfer_cutlass_fused_moe",
+                return_value=(fake_cutlass, None),
+            ),
+            patch.object(runner, "_activation_type", return_value=None),
+        ):
+            gated_out = runner.fused_experts_none_to_flashinfer_cutlass(
+                ag_out, quant_info, config
+            )
+            nongated_out = runner.fused_experts_none_to_flashinfer_cutlass(
+                ag_out, quant_info, config_nongated
+            )
+            runner.fused_experts_flashinfer_to_flashinfer_cutlass(
+                FlashinferDispatchOutput(
+                    packed_fp4,
+                    linear_sf,
+                    topk,
+                    torch.empty((3, 128), dtype=torch.bfloat16),
+                ),
+                quant_info,
+                config,
+            )
+            runner.fused_experts_none_to_flashinfer_cutlass(
+                StandardDispatchOutput(hidden_bf16, None, topk),
+                quant_info,
+                config,
+            )
+        self.assertEqual(gated_out.hidden_states.shape, (3, 128))
+        self.assertEqual(nongated_out.hidden_states.shape, (3, 128))
+        self.assertEqual(seen_swizzled, [False, False, False, True])
+
+    def test_fp4_allgather_supports_modelopt_mixed_nvfp4_routed_experts(self):
+        from sglang.srt.layers.moe.utils import (
+            MoeA2ABackend,
+            MoeBackends,
+            MoeRunnerBackend,
+            model_config_has_nvfp4_routed_experts,
+            should_use_flashinfer_cutlass_moe_fp4_allgather,
+        )
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_flags,
+            get_model,
+            get_parallel,
+        )
+
+        def _fake_model_cfg(quant: str, expert_algo: str):
+            return SimpleNamespace(
+                quantization=quant,
+                nvfp4_moe_meta=None,
+                hf_config=SimpleNamespace(
+                    quantization_config={
+                        "quant_algo": "MIXED_PRECISION",
+                        "quantized_layers": {
+                            "model.layers.0.mlp.experts": {"quant_algo": expert_algo},
+                            "model.layers.1.ple.ngram_embedding": {"quant_algo": "FP8"},
+                        },
+                    }
+                ),
+            )
+
+        self.assertTrue(
+            model_config_has_nvfp4_routed_experts(
+                _fake_model_cfg("modelopt_mixed", "NVFP4")
+            )
+        )
+        self.assertFalse(
+            model_config_has_nvfp4_routed_experts(
+                _fake_model_cfg("modelopt_mixed", "W4A16_NVFP4")
+            )
+        )
+        self.assertFalse(
+            model_config_has_nvfp4_routed_experts(
+                _fake_model_cfg("modelopt_mixed", "FP8")
+            )
+        )
+
+        for has_nvfp4, disable_ag, expected in (
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
+        ):
+            with self.subTest(has_nvfp4=has_nvfp4, disable_ag=disable_ag):
+                backends = MoeBackends(
+                    runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                    a2a_backend=MoeA2ABackend.NONE,
+                    disable_fp4_allgather=disable_ag,
+                    has_nvfp4_routed_experts=has_nvfp4,
+                )
+                with (
+                    get_context().override_server_args(
+                        model_path="dummy", quantization="modelopt_mixed"
+                    ),
+                    get_flags().dp.override(enabled=True),
+                    get_parallel().override(tp_size=4, moe_ep_size=4, attn_dp_size=4),
+                    get_model().override(
+                        quantization="modelopt_mixed", moe_backends=backends
+                    ),
+                ):
+                    self.assertEqual(
+                        should_use_flashinfer_cutlass_moe_fp4_allgather(), expected
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

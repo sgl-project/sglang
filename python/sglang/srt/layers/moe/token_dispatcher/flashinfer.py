@@ -45,7 +45,6 @@ from sglang.srt.runtime_context import (
 )
 
 try:
-    from flashinfer import nvfp4_block_scale_interleave
     from flashinfer.moe_ep import (
         BootstrapConfig,
         MoEEpCommParams,
@@ -518,13 +517,6 @@ class FlashinferDispatcher(BaseDispatcher):
             )
             x = received.hidden_states
             x_sf = received.hidden_states_scale
-            # TODO: fuse interleave into cutlass moe
-            if (
-                dispatch_type == FlashinferA2ADispatchType.NVFP4
-                and self.runner_backend is not None
-                and self.runner_backend.is_flashinfer_cutlass()
-            ):
-                x_sf = nvfp4_block_scale_interleave(x_sf)
 
             # Provide an output tensor to fused_moe so it writes directly to our buffer
             moe_output = None

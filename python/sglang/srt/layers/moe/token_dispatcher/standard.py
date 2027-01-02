@@ -42,16 +42,11 @@ if TYPE_CHECKING:
 
 
 try:
-    from flashinfer import (
-        nvfp4_block_scale_interleave as nvfp4_block_scale_interleave_flashinfer,
-    )
-
     from sglang.srt.layers.quantization.fp4_utils import (
         fp4_quantize as fp4_quantize_flashinfer,
     )
 except ImportError:
     fp4_quantize_flashinfer = None
-    nvfp4_block_scale_interleave_flashinfer = None
 
 
 class GatheredMxfp8Scale(NamedTuple):
@@ -239,20 +234,16 @@ class StandardDispatcher(BaseDispatcher):
             hidden_states_scale = None
         elif needs_dp_allgather:
             # all-gather fp4 hidden states
-            if (
-                fp4_quantize_flashinfer is None
-                or nvfp4_block_scale_interleave_flashinfer is None
-            ):
+            if fp4_quantize_flashinfer is None:
                 raise RuntimeError(
-                    "FlashInfer fp4_quantize and nvfp4_block_scale_interleave "
-                    "are required for the flashinfer_cutlass FP4 all-gather "
-                    "path."
+                    "FlashInfer fp4_quantize is required for the "
+                    "flashinfer_cutlass FP4 all-gather path."
                 )
             global_scale = self.quant_config.get("input_global_scale", None)
             assert global_scale is not None, "input_global_scale is not set"
             topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
 
-            # Quantize before comm, swizzle after.
+            # Quantize before comm; cutlass_fused_moe consumes linear scales directly.
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             ):
@@ -271,8 +262,6 @@ class StandardDispatcher(BaseDispatcher):
             topk_weights, topk_ids, x, x_sf = get_parallel().tp_group.all_gatherv(
                 [topk_weights, topk_ids, x, x_sf], sizes=get_dp_global_num_tokens()
             )
-            # TODO: fuse into cutlass moe
-            x_sf = nvfp4_block_scale_interleave_flashinfer(x_sf)
 
             hidden_states = x
             hidden_states_scale = x_sf

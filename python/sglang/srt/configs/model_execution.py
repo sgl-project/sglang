@@ -31,6 +31,7 @@ from sglang.srt.layers.moe.utils import (
     MoeBackends,
     draft_build_moe_backends,
     draft_moe_backends,
+    model_config_has_nvfp4_routed_experts,
     moe_backends_from_flags,
 )
 
@@ -136,7 +137,10 @@ def _recurrent_state_config(
 def _with_moe_and_layout(
     role: ModelRole, model_config: ModelConfig, entry: ModelExecutionConfig
 ) -> ModelExecutionConfig:
-    moe_backends = build_moe_backends(role)
+    moe_backends = msgspec.structs.replace(
+        build_moe_backends(role),
+        has_nvfp4_routed_experts=model_config_has_nvfp4_routed_experts(model_config),
+    )
     return msgspec.structs.replace(
         entry,
         moe_backends=moe_backends,

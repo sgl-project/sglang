@@ -83,6 +83,7 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     current_shared_experts,
     get_local_expert_weights,
+    should_use_flashinfer_cutlass_moe_fp4_allgather,
     sum_post_experts_output,
     uses_per_rank_fused_shared_slots,
 )
@@ -489,6 +490,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         or get_moe_a2a_backend().is_megamoe()
                         or get_moe_a2a_backend().is_ascend_fuseep()
                         or get_moe_a2a_backend().is_mscclpp()
+                        or should_use_flashinfer_cutlass_moe_fp4_allgather()
                     )
                     else {}
                 ),
