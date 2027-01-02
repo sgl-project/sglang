@@ -19,8 +19,21 @@ class _FP32Pooler(Pooler):
     sum loses short requests packed after long ones to cancellation.
     """
 
-    def forward(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
-        return super().forward(hidden_states.float(), forward_batch)
+    def _pool(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            self.pooling_type == PoolingType.MEAN
+            and lengths
+            and lengths[0] > 0
+            and lengths.count(lengths[0]) == len(lengths)
+        ):
+            # Packed equal-length requests can be reduced independently. Ignore
+            # trailing rows added by the scheduler for alignment.
+            batch_size, seq_len = len(lengths), lengths[0]
+            valid = hidden_states[: batch_size * seq_len]
+            return valid.reshape(batch_size, seq_len, -1).mean(1, dtype=torch.float32)
+
+        return super()._pool(hidden_states.float(), forward_batch)
 
 
 class EmbeddingNemotron3Model(Ministral3ForCausalLM):
@@ -38,6 +51,7 @@ class EmbeddingNemotron3Model(Ministral3ForCausalLM):
         self.pooler = _FP32Pooler(pooling_type=PoolingType.MEAN, normalize=True)
         for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
             layer.self_attn.attn.attn_type = AttentionType.ENCODER_ONLY
+            layer.self_attn.attn.full_sequence_embedding = True
 
     @torch.no_grad()
     def forward(
