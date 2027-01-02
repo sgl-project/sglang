@@ -174,7 +174,7 @@ class Magi2Sm120Experts(torch.nn.Module):
         with torch.inference_mode(False), torch.no_grad():
             alpha1 = a1_host.to(x.device, non_blocking=True)
             alpha2 = a2_host.to(x.device, non_blocking=True)
-            input_scale = torch.ones_like(alpha1)
+            input_scale = torch.ones(heads, dtype=alpha1.dtype, device=alpha1.device)
 
         out = torch.empty_like(x)
         for h in range(heads):
@@ -223,7 +223,8 @@ class Magi2Sm120Experts(torch.nn.Module):
                             w2_weight=q2,
                             w2_weight_sf=s2,
                             w2_alpha=a2 / 48,
-                            input_global_scale=input_scale[rows],
+                            # 1-element scale enables FlashInfer shared-input quant across top-8.
+                            input_global_scale=input_scale[h : h + 1],
                             fc2_input_scale=torch.full_like(a2, 1 / 48),
                         )
                     y = _wrapper(torch.cuda.current_stream(x.device), n).run(
