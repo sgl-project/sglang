@@ -201,7 +201,9 @@ under reorg) or per group in a bucket file:
   running requests, then KV usage. Decode groups always default to it.
 - **`cache_aware`**: prefers the engine holding the longest cached prefix of the
   prompt (at least `--cache-affinity-min-matched-tokens`, default 1024, and
-  optionally `--cache-affinity-min-match-ratio` of the prompt). Plain and
+  optionally `--cache-affinity-min-match-ratio` of the prompt). When every
+  matching engine holds only the same non-full prefix and one is busy, it falls
+  back to load balancing so newly added engines receive traffic. Plain and
   prefill groups only. Needs a tokenizer.
 - **`session_aware`**: keeps requests with the same session header
   (`--session-id-header`, default `x-session-id`) on the engine they are bound

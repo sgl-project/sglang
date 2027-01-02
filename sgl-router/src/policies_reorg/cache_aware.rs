@@ -4,7 +4,7 @@
 //! Prefer admitted prefix owners, optionally balancing affinity against load.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
@@ -187,6 +187,44 @@ impl PrefixMemo {
 struct Candidate<'a> {
     engine: &'a Arc<Worker>,
     uncached_tokens: u64,
+}
+
+/// Shared matched depth when every valid match is the same non-full prefix and
+/// a matching holder is busy: no deeper hit exists, so spread load.
+fn common_prefix_tokens(
+    config: &AffinityConfig,
+    engines: &[Arc<Worker>],
+    input: u64,
+    uncached: &HashMap<&str, u64>,
+    load: &EngineReportedLoadSnapshot,
+) -> Option<u64> {
+    let mut seen = HashSet::new();
+    let mut common = None;
+    let mut matches = 0;
+    let mut any_busy = false;
+    for engine in engines {
+        let url = engine.url.as_str();
+        if !seen.insert(url) {
+            continue;
+        }
+        let Some(&tokens) = uncached.get(url) else {
+            continue;
+        };
+        let matched = input.saturating_sub(tokens);
+        if !config.is_cache_hit(input, matched, false) {
+            continue;
+        }
+        if common.is_some_and(|depth| depth != matched) {
+            return None;
+        }
+        let metrics = EngineMetrics::observe(engine, load);
+        any_busy |= metrics.inflight_requests > 0
+            || metrics.running_requests.is_some_and(|n| n > 0)
+            || metrics.waiting_requests.is_some_and(|n| n > 0);
+        common = Some(matched);
+        matches += 1;
+    }
+    common.filter(|&depth| matches >= 2 && depth < input && any_busy)
 }
 
 /// Less uncached work first, then lower prefill pressure, then worker id.
@@ -440,6 +478,7 @@ impl CacheAwarePolicy {
         request: &PickRequest<'_>,
         uncached: &HashMap<&str, u64>,
         media_winners: &[String],
+        common_prefix: Option<u64>,
         load: &EngineReportedLoadSnapshot,
     ) -> Vec<Candidate<'e>> {
         let config = &self.config;
@@ -449,12 +488,16 @@ impl CacheAwarePolicy {
             .filter_map(|engine| {
                 let uncached_tokens = *uncached.get(engine.url.as_str())?;
                 let matched = input.saturating_sub(uncached_tokens);
-                config
-                    .is_cache_hit(input, matched, media_winners.contains(&engine.url))
-                    .then_some(Candidate {
-                        engine,
-                        uncached_tokens,
-                    })
+                (common_prefix.is_none_or(|common| matched > common)
+                    && self.config.is_cache_hit(
+                        input,
+                        matched,
+                        media_winners.contains(&engine.url),
+                    ))
+                .then_some(Candidate {
+                    engine,
+                    uncached_tokens,
+                })
             })
             .collect();
         let proportional = (config.cache_candidate_ratio * engines.len() as f64).ceil() as usize;
@@ -542,7 +585,28 @@ impl Policy for CacheAwarePolicy {
             let media_winners = signal
                 .as_ref()
                 .map_or(&[][..], |s| s.media_winners.as_slice());
-            let candidates = self.candidates(engines, request, &uncached, media_winners, &load);
+            let common_prefix = if self.config.mode != AffinityMode::Balanced
+                && matches!(*self.source, CacheSource::Local(_))
+                && media_winners.is_empty()
+            {
+                common_prefix_tokens(
+                    &self.config,
+                    engines,
+                    request.input_tokens,
+                    &uncached,
+                    &load,
+                )
+            } else {
+                None
+            };
+            let candidates = self.candidates(
+                engines,
+                request,
+                &uncached,
+                media_winners,
+                common_prefix,
+                &load,
+            );
             let mut rejections = Vec::new();
             let admitted = self.admit(&candidates, &load, &mut rejections)?;
             // The winner decides: any engine holding a usable prefix is a hit,
@@ -597,6 +661,7 @@ impl Policy for CacheAwarePolicy {
                 && candidates.is_empty()
                 && pool.len() > 1
                 && (matches!(*self.source, CacheSource::Local(_)) || signal.is_some())
+                && !engines.iter().any(|engine| owns_prefix(&engine.url))
             {
                 let allow_dp_striping = request.stage == Stage::Prefill
                     && matches!(*self.source, CacheSource::Local(_))
