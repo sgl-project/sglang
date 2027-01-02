@@ -286,6 +286,29 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_failure_before_request_log_has_no_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = {
+                "status": "failed",
+                "started_at": 10,
+                "finished_at": 12,
+                "error": "Could not fetch server info",
+                "arguments": {},
+            }
+            bench.write_json(root / "manifest.json", manifest)
+            _, windows, turns = plots.analyze(root, 1)
+            self.assertEqual((windows, turns), ([], []))
+            summary = json.loads((root / "summary.json").read_text())
+            self.assertEqual(summary["status"], "failed")
+            self.assertEqual(summary["requests"], 0)
+            self.assertIsNone(summary["output_tokens_s"])
+
+            manifest["status"] = "completed"
+            bench.write_json(root / "manifest.json", manifest)
+            with self.assertRaises(FileNotFoundError):
+                plots.analyze(root, 1)
+
     def test_inputs_are_repeatable_and_distinct(self):
         a = bench.synthetic_tokens(Tokenizer(), 1, 0, 0, 100)
         self.assertEqual(a, bench.synthetic_tokens(Tokenizer(), 1, 0, 0, 100))
