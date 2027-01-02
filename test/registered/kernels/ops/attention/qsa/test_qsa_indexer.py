@@ -638,6 +638,94 @@ def test_decode_selection_equivalent():
         assert ref_set == new_set, f"row {row}: selection mismatch"
 
 
+@pytest.mark.parametrize(
+    "requests,expected_grouped,expected_ctas",
+    [
+        (7, False, None),  # 28 rows < 32 stays ungrouped
+        (8, True, 32),  # 32 rows -> grouped with 32 CTAs/request
+        (16, True, 32),  # 64 rows -> grouped with 32 CTAs/request
+        (24, True, 16),  # 96 rows -> grouped with 16 CTAs/request
+    ],
+)
+@pytest.mark.parametrize("min_scored_len", [0, 512])
+def test_qsa_sm120_grouped_verify_scoring_and_cta_scaling(
+    requests, expected_grouped, expected_ctas, min_scored_len, monkeypatch
+):
+    """On SM120, 4-row-grouped QSA decode triggers for 32..380 rows with
+    ctas_per_row=32 below 96 rows and 16 at >= 96 rows, matching ungrouped scoring."""
+    from sglang.srt.layers.attention.qsa import mqa
+
+    if not (
+        mqa.HAS_TILELANG
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (12, 0)
+    ):
+        pytest.skip("SM120 TileLang-only path")
+
+    torch.manual_seed(requests)
+    device = torch.device("cuda")
+    rows, max_pages, page_size = 4 * requests, 256, 16
+    max_model_len = max_pages * page_size
+    lens = torch.randint(1, max_model_len - 3, (requests,))
+    lens[0] = max(1, min_scored_len - 1)
+    lens = (lens.repeat_interleave(4) + torch.arange(4).repeat(requests)).to(
+        device, torch.int32
+    )
+    page_table = torch.randint(0, 1024, (requests, max_pages), dtype=torch.int32)
+    page_table = page_table.repeat_interleave(4, dim=0).to(device)
+    cache = torch.randn(1024, page_size, 1, 128, device=device, dtype=torch.bfloat16)
+    q = torch.zeros(rows, 8, 128, device=device, dtype=torch.bfloat16)
+    q[:, :4] = torch.randn(rows, 4, 128, device=device, dtype=torch.bfloat16)
+
+    args = (q, cache, page_table, lens, max_model_len)
+    ref = mqa.tilelang_qsa_mqa_decode(*args, min_scored_len=min_scored_len)
+
+    grouped_kernel = mqa._tilelang_qsa_mqa_decode_grouped_kernel
+    grouped_ctas: list[int] = []
+
+    def track_grouped_kernel(**kwargs):
+        grouped_ctas.append(kwargs["ctas_per_row"])
+        return grouped_kernel(**kwargs)
+
+    monkeypatch.setattr(
+        mqa, "_tilelang_qsa_mqa_decode_grouped_kernel", track_grouped_kernel
+    )
+    out = mqa.tilelang_qsa_mqa_decode(
+        *args, min_scored_len=min_scored_len, rows_per_request=4, num_query_heads=4
+    )
+    if expected_grouped:
+        assert grouped_ctas == [expected_ctas]
+    else:
+        assert grouped_ctas == []
+    for row in range(rows):
+        length = int(lens[row])
+        if length <= min_scored_len:
+            continue
+        torch.testing.assert_close(
+            out[row, :length], ref[row, :length], rtol=2e-3, atol=2e-3
+        )
+
+
+def test_qsa_regular_decode_skips_capability_query(monkeypatch):
+    """Regular decode (rows_per_request=1) must not query device capability."""
+    from sglang.srt.layers.attention.qsa import mqa
+
+    if not (mqa.HAS_TILELANG and torch.cuda.is_available()):
+        pytest.skip("CUDA TileLang required")
+    device = torch.device("cuda")
+    q = torch.randn(8, 4, 128, device=device, dtype=torch.bfloat16)
+    cache = torch.randn(16, 16, 1, 128, device=device, dtype=torch.bfloat16)
+    page_table = torch.zeros((8, 2), dtype=torch.int32, device=device)
+    lens = torch.full((8,), 16, dtype=torch.int32, device=device)
+
+    def _fail_cap(*args, **kwargs):
+        raise AssertionError("get_device_capability must not run on regular decode")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _fail_cap)
+    out = mqa.tilelang_qsa_mqa_decode(q, cache, page_table, lens, 32)
+    assert out.shape == (8, 32)
+
+
 if __name__ == "__main__":
     import sys
 

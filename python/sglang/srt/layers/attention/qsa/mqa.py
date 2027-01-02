@@ -814,7 +814,9 @@ def tilelang_qsa_mqa_decode(
     ):
         return logits[:, :max_model_len]
     query_heads, head_dim = q.shape[1:]
-    use_grouped = (
+    is_sm120_dev = False
+    use_grouped = False
+    if (
         rows_per_request == 4
         and q.shape[0] <= 380
         and q.shape[0] % 4 == 0
@@ -822,16 +824,13 @@ def tilelang_qsa_mqa_decode(
         and head_dim == 128
         and page_size == 16
         and q.is_cuda
-        and (
-            (is_gfx95 and query_heads <= 16)
-            or (
-                not is_hip()
-                and query_heads <= 8
-                and q.shape[0] >= 64
-                and torch.cuda.get_device_capability(q.device) == (10, 7)
-            )
-        )
-    )
+    ):
+        if is_gfx95:
+            use_grouped = query_heads <= 16
+        elif not is_hip() and query_heads <= 8 and q.shape[0] >= 32:
+            dev_cc = torch.cuda.get_device_capability(q.device)
+            is_sm120_dev = dev_cc == (12, 0)
+            use_grouped = is_sm120_dev or (dev_cc == (10, 7) and q.shape[0] >= 64)
     # Zero-padding preserves the weight-free head sum on every path.
     kernel_heads = _qsa_decode_padded_heads(query_heads, grouped=use_grouped)
     scoring_dtype = _scoring_dtype(q, k_cache)
@@ -845,13 +844,14 @@ def tilelang_qsa_mqa_decode(
             dim=1,
         )
     if use_grouped:
-        # MI355X: four wavefronts and one key group per CTA. SM107 keeps
-        # its fixed grid of 32 CTAs per request.
+        # MI355X: four wavefronts and one key group per CTA. SM107 keeps its
+        # fixed grid of 32 CTAs per request; SM120 halves to 16 at >= 96 rows
+        # to avoid oversubscribing SMs across >= 24 requests.
         kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
             heads=kernel_heads,
             head_dim=head_dim,
             page_size=page_size,
-            ctas_per_row=32,
+            ctas_per_row=16 if is_sm120_dev and q.shape[0] >= 96 else 32,
             min_scored_len=min_scored_len,
             threads=256 if is_gfx95 else 128,
             dtype=_TILELANG_DTYPES[scoring_dtype],
