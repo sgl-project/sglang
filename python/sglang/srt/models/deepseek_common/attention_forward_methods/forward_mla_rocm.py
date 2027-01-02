@@ -391,12 +391,12 @@ def rocm_absorb_v_bmm(
             from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
             if (
-                get_exec().kernel.enable_amd_monokernel
+                (_use_aiter_gfx95 or get_exec().kernel.enable_amd_monokernel)
                 and isinstance(attn.w_scale, (int, float))
                 and attn.w_scale == 1.0
                 and _vab.covered(attn_output, attn.w_vc)
             ):
-                # the monokernel's decode-sized batch: one launch, what the bmm writes
+                # a decode-sized batch: one launch, what the bmm writes
                 _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf)
             elif _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
                 x=attn_output, w=attn.w_vc, w_scale=attn.w_scale
