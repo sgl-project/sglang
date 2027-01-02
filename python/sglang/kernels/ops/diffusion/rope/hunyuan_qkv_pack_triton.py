@@ -158,6 +158,19 @@ def hunyuan_qkv_rope_pack(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if img_q.device.type == "npu":
+        if torch.compiler.is_compiling():
+            raise ValueError(
+                "hunyuan_qkv_rope_pack Ascend NPU Triton kernel is disabled during compilation"
+            )
+        from sglang.kernels.ops.diffusion.rope.hunyuan_qkv_pack_npu_triton import (
+            hunyuan_qkv_rope_pack_npu,
+        )
+
+        return hunyuan_qkv_rope_pack_npu(
+            img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+        )
+
     tensors = (img_q, img_k, img_v, txt_q, txt_k, txt_v)
     if any(x.ndim != 4 for x in tensors):
         raise ValueError("QKV tensors must have shape [B, S, H, D]")
