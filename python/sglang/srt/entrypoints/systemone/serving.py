@@ -487,7 +487,10 @@ class SystemOneServing(OpenAIServingDecisions):
         # A decision checkpoint's readout has no full-vocabulary distribution.
         exclude = (
             None
-            if self.decision_config is None
+            if (
+                self.decision_config is None
+                and self.tokenizer_manager.model_config.mobius_decision_config is None
+            )
             else {"answers": {"__all__": {"x_label_mass"}}}
         )
         return ORJSONResponse(content=response.model_dump(exclude=exclude))

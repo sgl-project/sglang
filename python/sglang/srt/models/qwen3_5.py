@@ -15,6 +15,7 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
+import os
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
@@ -31,6 +32,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.srt.configs.mobius_decision import load_mobius_decision_config
 from sglang.srt.configs.model_config import (
     load_decision_config,
     load_joint_head_config,
@@ -40,6 +42,7 @@ from sglang.srt.configs.qwen3_5 import (
     Qwen3_5MoeConfig,
     Qwen3_5TextConfig,
 )
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 
 # Distributed
 from sglang.srt.distributed import get_pp_indices
@@ -84,6 +87,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
     resolve_linear_parallel_group,
 )
+from sglang.srt.layers.mobius_readout import MobiusLogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
@@ -144,6 +148,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
     resolve_expert_param_name,
+    runai_safetensors_weights_iterator,
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import (
@@ -182,6 +187,7 @@ from sglang.srt.utils import (
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -510,6 +516,32 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        recurrence = (
+            config.mobius_recurrence if isinstance(config, Qwen3NextConfig) else None
+        )
+        if recurrence is not None and recurrence.num_passes_for(layer_id) > 1:
+            extra_attns = [
+                RadixLinearAttention(
+                    layer_id=recurrence.slot_id(
+                        layer_id, pass_idx, config.num_hidden_layers
+                    ),
+                    num_q_heads=self.num_k_heads // self.attn_tp_size,
+                    num_k_heads=self.num_k_heads // self.attn_tp_size,
+                    num_v_heads=self.num_v_heads // self.attn_tp_size,
+                    head_q_dim=self.head_k_dim,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    conv_weights=conv_weights,
+                    bias=self.conv1d.bias,
+                    activation=self.activation,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                )
+                for pass_idx in range(1, recurrence.num_passes_for(layer_id))
+            ]
+            self.pass_attns = nn.ModuleList([self.attn, *extra_attns])
+        else:
+            self.pass_attns = None
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -1018,6 +1050,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        pass_idx: int = 0,
     ):
         """
         Forward pass with three parts:
@@ -1093,7 +1126,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
-        attn_result = self.attn(
+        if pass_idx == 0:
+            attn_module = self.attn
+        else:
+            attn_module = self.pass_attns[pass_idx]
+            # Keep refreshed conv weights synchronized after weight reloads/IPC updates.
+            attn_module.conv_weights = self.attn.conv_weights
+        attn_result = attn_module(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
@@ -1268,6 +1307,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
+        pass_idx: int = 0,
         **kwargs,
     ):
         forward_batch = kwargs.get("forward_batch", None)
@@ -1284,6 +1324,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             hidden_states = self.linear_attn(
                 hidden_states,
                 forward_batch,
+                pass_idx=pass_idx,
             )
 
         # Fully Connected
@@ -1419,6 +1460,11 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             prefix=add_prefix("o_proj", prefix),
         )
 
+        attn_type = (
+            AttentionType.DECODER
+            if getattr(config, "is_causal", True)
+            else AttentionType.ENCODER_ONLY
+        )
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -1426,14 +1472,32 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
             # Noncausal decision checkpoints let full attention see the whole prompt.
-            attn_type=(
-                AttentionType.DECODER
-                if getattr(config, "is_causal", True)
-                else AttentionType.ENCODER_ONLY
-            ),
+            attn_type=attn_type,
             prefix=f"{prefix}.attn",
             quant_config=quant_config,
         )
+        recurrence = (
+            config.mobius_recurrence if isinstance(config, Qwen3NextConfig) else None
+        )
+        if recurrence is not None and recurrence.num_passes_for(layer_id) > 1:
+            extra_attns = [
+                RadixAttention(
+                    self.num_heads,
+                    self.head_dim,
+                    self.scaling,
+                    num_kv_heads=self.num_kv_heads,
+                    layer_id=recurrence.slot_id(
+                        layer_id, pass_idx, config.num_hidden_layers
+                    ),
+                    attn_type=attn_type,
+                    prefix=f"{prefix}.attn",
+                    quant_config=quant_config,
+                )
+                for pass_idx in range(1, recurrence.num_passes_for(layer_id))
+            ]
+            self.pass_attns = nn.ModuleList([self.attn, *extra_attns])
+        else:
+            self.pass_attns = None
         if (
             _is_npu
             and quant_config is not None
@@ -1724,6 +1788,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        pass_idx: int = 0,
     ) -> torch.Tensor:
         """Full attention forward pass."""
         q, k, v, gate = self._prepare_qkv_gate(
@@ -1732,7 +1797,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        attn_module = self.attn if pass_idx == 0 else self.pass_attns[pass_idx]
+        attn_output = attn_module(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
@@ -1774,6 +1840,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        pass_idx: int = 0,
         **kwargs,
     ):
         hidden_states = self.attn_boundary.prepare(
@@ -1789,6 +1856,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                pass_idx=pass_idx,
             )
 
         # Fully Connected
@@ -2054,6 +2122,24 @@ class Qwen3_5ForCausalLM(nn.Module):
             self.norm = PPMissingLayer()
 
         self.layers_to_capture = []
+        self._mobius_recurrence = (
+            config.mobius_recurrence if isinstance(config, Qwen3NextConfig) else None
+        )
+        if self._mobius_recurrence is not None:
+            if self.pp_group.world_size != 1:
+                raise RuntimeError("MOBIUS recurrence currently requires PP=1")
+            at = self._start_layer
+            stages: list[tuple[int, int, bool]] = []
+            for block_start, block_stop in self._mobius_recurrence.blocks:
+                if at < block_start:
+                    stages.append((at, block_start, False))
+                stages.append((block_start, block_stop, True))
+                at = block_stop
+            if at < self._end_layer:
+                stages.append((at, self._end_layer, False))
+            self._mobius_stages: tuple[tuple[int, int, bool], ...] = tuple(stages)
+        else:
+            self._mobius_stages = ((self._start_layer, self._end_layer, False),)
 
     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
         """Embedding sharding hook for models reusing this backbone."""
@@ -2110,6 +2196,10 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     @property
     def end_layer(self) -> int:
+        if self._mobius_recurrence is not None and self.pp_group.world_size == 1:
+            return self._mobius_recurrence.num_logical_layers(
+                self.config.num_hidden_layers
+            )
         return self._end_layer
 
     def _uses_plain_eager_layers(
@@ -2263,33 +2353,55 @@ class Qwen3_5ForCausalLM(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        # Pass through decoder layers
-        for layer_idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[layer_idx]
-            with get_global_expert_distribution_recorder().with_current_layer(
-                layer_idx
-            ):
-                hidden_states = layer(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    captured_last_layer_outputs=aux_hidden_states
-                    if getattr(layer, "_is_layer_to_capture", False)
-                    else None,
-                )
-
-            # Process deepstack embeddings if provided
-            if (
-                input_deepstack_embeds is not None
-                and input_deepstack_embeds.numel() > 0
-                and layer_idx < 3
-            ):
-                sep = self.hidden_size * layer_idx
-                hidden_states = residual_batch.add_to_output(
-                    hidden_states,
-                    forward_batch,
-                    input_deepstack_embeds[:, sep : sep + self.hidden_size],
-                )
+        recurrence = self._mobius_recurrence
+        for stage_start, stage_stop, looped in self._mobius_stages:
+            if not looped:
+                for layer_idx in range(stage_start, stage_stop):
+                    layer = self.layers[layer_idx]
+                    with get_global_expert_distribution_recorder().with_current_layer(
+                        layer_idx
+                    ):
+                        hidden_states = layer(
+                            positions=positions,
+                            hidden_states=hidden_states,
+                            forward_batch=forward_batch,
+                            captured_last_layer_outputs=aux_hidden_states
+                            if getattr(layer, "_is_layer_to_capture", False)
+                            else None,
+                        )
+                    if (
+                        input_deepstack_embeds is not None
+                        and input_deepstack_embeds.numel() > 0
+                        and layer_idx < 3
+                    ):
+                        sep = self.hidden_size * layer_idx
+                        hidden_states = residual_batch.add_to_output(
+                            hidden_states,
+                            forward_batch,
+                            input_deepstack_embeds[:, sep : sep + self.hidden_size],
+                        )
+            else:
+                x_in = residual_batch.restart_pass(hidden_states, forward_batch)
+                for pass_idx, step in enumerate(recurrence.steps):
+                    # Clone x_in because CUDA fused add+norm updates the residual
+                    # stream in place, while the half-step still reads x_in.
+                    cur = residual_batch.set_written(x_in.clone(), forward_batch)
+                    for layer_idx in range(stage_start, stage_stop):
+                        layer = self.layers[layer_idx]
+                        with get_global_expert_distribution_recorder().with_current_layer(
+                            layer_idx
+                        ):
+                            cur = layer(
+                                positions=positions,
+                                hidden_states=cur,
+                                forward_batch=forward_batch,
+                                pass_idx=pass_idx,
+                            )
+                    y = residual_batch.restart_pass(cur, forward_batch)
+                    x_in = (x_in.float() + step * (y.float() - x_in.float())).to(
+                        x_in.dtype
+                    )
+                hidden_states = x_in
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
@@ -2650,8 +2762,22 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
 
+        self.mobius_config = None
         if config.architectures == ["Qwen3_5ForConditionalGeneration"]:
             model = get_model()
+            self.mobius_config = load_mobius_decision_config(
+                model.model_path,
+                model.revision,
+                tuple(config.architectures or ()),
+                int(self.config.num_hidden_layers),
+            )
+            if self.mobius_config is not None:
+                self.logits_processor = MobiusLogitsProcessor(
+                    self.config, self.mobius_config, skip_all_gather=True
+                )
+                # MOBIUS scores only through its 255-code FP32 readout, so release
+                # the unused full-vocabulary lm_head (~2 GB VRAM).
+                self.lm_head = PPMissingLayer()
             joint_head_config = load_joint_head_config(model.model_path, model.revision)
             if joint_head_config is not None:
                 # A Clef checkpoint, whose joint schema head scores every option
@@ -2796,6 +2922,8 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
                     weight_loader(param_lm_head, loaded_weight)
             loaded_params.add(name)
+        if self.mobius_config is not None and self.pp_group.is_last_rank:
+            self._load_mobius_readout()
         if bare_backbone and self.pp_group.is_last_rank:
             self._load_decision_readout()
             loaded_params.add("lm_head.weight")
@@ -2805,6 +2933,35 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
             )
         return loaded_params
+
+    def _load_mobius_readout(self) -> None:
+        """Load the 255-code FP32 readout tensor from readout.safetensors."""
+        model = get_model()
+        if is_runai_obj_uri(model.model_path):
+            local_path = os.path.join(
+                ObjectStorageModel.get_path(model.model_path),
+                "readout.safetensors",
+            )
+            if os.path.isfile(local_path):
+                readout = load_file(local_path)["readout"]
+            else:
+                readout_uri = f"{model.model_path.rstrip('/')}/readout.safetensors"
+                tensors = dict(
+                    runai_safetensors_weights_iterator(
+                        [readout_uri],
+                        is_distributed=False,
+                        device="cpu",
+                        load_group=None,
+                    )
+                )
+                readout = tensors["readout"]
+        else:
+            readout = load_file(
+                cached_file(
+                    model.model_path, "readout.safetensors", revision=model.revision
+                )
+            )["readout"]
+        self.logits_processor.load_readout_weight(readout)
 
     def _load_joint_head(self) -> None:
         """Load joint_head.safetensors, which the checkpoint index leaves out."""

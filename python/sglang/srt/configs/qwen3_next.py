@@ -15,6 +15,7 @@
 """Qwen3Hybrid model configuration"""
 
 import enum
+from functools import lru_cache
 
 from transformers.configuration_utils import PretrainedConfig
 from transformers.utils import logging
@@ -31,6 +32,17 @@ from sglang.srt.utils import is_cpu
 
 logger = logging.get_logger(__name__)
 _is_cpu = is_cpu()
+
+
+@lru_cache(maxsize=16)
+def _cached_mobius_recurrence(
+    blocks: tuple[tuple[int, int], ...],
+    steps: tuple[float, ...],
+    scope: str,
+):
+    from sglang.srt.configs.mobius_decision import MobiusRecurrence
+
+    return MobiusRecurrence(blocks=blocks, steps=steps, scope=scope)
 
 
 class HybridLayerType(enum.Enum):
@@ -256,6 +268,18 @@ class Qwen3NextConfig(PretrainedConfig):
         self.output_router_logits = output_router_logits
         self.router_aux_loss_coef = router_aux_loss_coef
         self.mlp_only_layers = mlp_only_layers
+        self.mobius_recurrence_config = None
+
+    @property
+    def mobius_recurrence(self):
+        raw = self.mobius_recurrence_config
+        if raw is None:
+            return None
+        return _cached_mobius_recurrence(
+            tuple((int(s), int(e)) for s, e in raw["blocks"]),
+            tuple(float(x) for x in raw["steps"]),
+            str(raw["scope"]),
+        )
 
     @property
     def layers_block_type(self):
@@ -269,21 +293,26 @@ class Qwen3NextConfig(PretrainedConfig):
 
         return layer_type_list
 
+    def _layer_ids_of_type(self, layer_type: HybridLayerType) -> list[int]:
+        block_types = self.layers_block_type
+        ids = [i for i, t in enumerate(block_types) if t == layer_type.value]
+        if self.mobius_recurrence is not None:
+            ids += [
+                self.num_hidden_layers + offset
+                for offset, layer_id in enumerate(
+                    self.mobius_recurrence.extra_slot_layers()
+                )
+                if block_types[layer_id] == layer_type.value
+            ]
+        return ids
+
     @property
     def linear_layer_ids(self):
-        return [
-            i
-            for i, type_value in enumerate(self.layers_block_type)
-            if type_value == HybridLayerType.linear_attention.value
-        ]
+        return self._layer_ids_of_type(HybridLayerType.linear_attention)
 
     @property
     def full_attention_layer_ids(self):
-        return [
-            i
-            for i, type_value in enumerate(self.layers_block_type)
-            if type_value == HybridLayerType.full_attention.value
-        ]
+        return self._layer_ids_of_type(HybridLayerType.full_attention)
 
     @property
     def mamba2_cache_params(self) -> Mamba2CacheParams:

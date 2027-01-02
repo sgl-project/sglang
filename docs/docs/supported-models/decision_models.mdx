@@ -15,6 +15,7 @@ description: Answer typed choice, score, and yes or no questions with a probabil
 | --- | --- | --- |
 | **Qwen3.8-27B** | `Qwen/Qwen3.8-27B` | Validated on one H200 in BF16, with and without NEXTN speculative decoding. See the [model page](/cookbook/autoregressive/Qwen/Qwen3.8-27B). |
 | **Qwen3.5-35B-A3B** | `Qwen/Qwen3.5-35B-A3B` | Validated on one H200 in BF16. See the [model page](/cookbook/autoregressive/Qwen/Qwen3.5). |
+| **MOBIUS-1 Flash** | `vllm-sr/mobius-1-flash` | Dedicated decision checkpoint (`d4-code-readout-v1`, 9B BF16) with 3-block recurrent depth and FP32 255-code readout. See [MOBIUS-1 Flash](#mobius-1-flash). |
 
 Other chat models are served when the answer labels are single tokens at the answer position and the answer does not start inside a reasoning block. The server checks these per request and returns a 400 that names the reason when one fails, see [Errors](#errors). It does not check how the chat template renders the question or where the template itself would put an answer, so inspect `prompt_token_ids` from `return_prompt_token_ids` before relying on a new model.
 
@@ -140,6 +141,34 @@ command and set `"model": "decision-test:task"` in either endpoint's request. Th
 server infers the adapter rank and target modules from its config. Base and adapter requests
 can share the same server. Other decision models keep their existing adapter
 restrictions.
+
+## MOBIUS-1 Flash
+
+[MOBIUS-1 Flash](https://huggingface.co/vllm-sr/mobius-1-flash) (`vllm-sr/mobius-1-flash`, 9B BF16)
+is a Qwen3.5 decision checkpoint packaged with `decision_config.json` (`format_id == "d4-code-readout-v1"`)
+and an FP32 255-code readout (`readout.safetensors`). It runs three recurrent-depth layer blocks twice
+with an FP32 half-step update over 44 isolated KV and Gated DeltaNet cache slots, and scores text
+questions on `/v1/systemone` and `/v1/decisions` using bidirectional prefix-LM attention (`prefix_bidir`)
+on the Triton backend.
+
+```bash Command
+sglang serve \
+  --model-path vllm-sr/mobius-1-flash \
+  --attention-backend triton
+```
+
+When `--attention-backend` is omitted, SGLang defaults to `triton` for MOBIUS checkpoints. Chunked
+prefill and CUDA graphs are disabled automatically, and activation memory is reserved for the server's
+configured context length:
+
+- **Default context limits:** 64K tokens on GPUs with at least 60 GiB of memory, 32K on 32–60 GiB GPUs,
+  and 16K on smaller GPUs or when `--mem-fraction-static` is set without `--context-length`.
+- **State-once prefix caching:** Multi-question requests score the first question to cache the state's
+  KV and Gated DeltaNet states in the radix cache, then batch the remaining questions against that prefix.
+- **Current scope (text-only BF16):** Images, LoRA adapters, speculative decoding, HiCache, PD
+  disaggregation, pipeline parallelism (`PP > 1`), and `return_prompt_token_ids` are unsupported and
+  refused cleanly. MOBIUS-1 (`vllm-sr/mobius-1`, Muse Glimmer 30B) is recognized and refused until
+  sliding-window bidirectional support lands in a follow-up PR.
 
 ## Launch command
 
