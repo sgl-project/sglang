@@ -1334,13 +1334,16 @@ def _fwd_kernel_unified(
     stride_lse_bs=0,
     stride_lse_h=0,
     STORE_LSE: tl.constexpr = False,
+    V_SPLITS: tl.constexpr = 1,
+    PACK_HEADS: tl.constexpr = 1,
 ):
     """
     Unified 1-stage kernel for deterministic extend attention.
     Both prefix and extend KV are accessed through the unified kv_indices.
     """
     cur_seq = tl.program_id(0)
-    cur_head = tl.program_id(1)
+    part = tl.program_id(1) % V_SPLITS
+    cur_head = tl.program_id(1) // V_SPLITS * PACK_HEADS
     cur_block_m = tl.program_id(2)
     cur_kv_head = cur_head // kv_group_num
 
@@ -1366,8 +1369,14 @@ def _fwd_kernel_unified(
         cur_seq_mask_start_idx = tl.load(mask_indptr + cur_seq)
 
     offs_d = tl.arange(0, BLOCK_DMODEL)
-    offs_dv = tl.arange(0, BLOCK_DV)
+    offs_dv = part * BLOCK_DV + tl.arange(0, BLOCK_DV)
     offs_m = tl.arange(0, BLOCK_M)
+    if PACK_HEADS > 1:
+        # Only one query tile, with equal row ranges for adjacent heads in one GQA group.
+        row_head = cur_head + offs_m // (BLOCK_M // PACK_HEADS)
+        offs_m = offs_m % (BLOCK_M // PACK_HEADS)
+    else:
+        row_head = tl.full((BLOCK_M,), cur_head, tl.int32)
     mask_m = (cur_block_m * BLOCK_M + offs_m) < cur_seq_q_len
     mask_d = offs_d < Lq
     mask_dv = offs_dv < Lv
@@ -1384,7 +1393,7 @@ def _fwd_kernel_unified(
     # Load Q
     offs_q = (
         (cur_seq_q_start_idx + cur_block_m * BLOCK_M + offs_m[:, None]) * stride_qbs
-        + cur_head * stride_qh
+        + row_head[:, None] * stride_qh
         + offs_d[None, :]
     )
     q = tl.load(Q + offs_q, mask=(mask_m[:, None]) & (mask_d[None, :]), other=0.0)
@@ -1393,7 +1402,7 @@ def _fwd_kernel_unified(
         offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
         offs_qpe = (
             (cur_seq_q_start_idx + cur_block_m * BLOCK_M + offs_m[:, None]) * stride_qbs
-            + cur_head * stride_qh
+            + row_head[:, None] * stride_qh
             + offs_dpe[None, :]
         )
         qpe = tl.load(Q + offs_qpe, mask=mask_m[:, None], other=0.0)
@@ -1632,7 +1641,7 @@ def _fwd_kernel_unified(
     # Store output
     offs_o = (
         (cur_seq_q_start_idx + cur_block_m * BLOCK_M + offs_m[:, None]) * stride_obs
-        + cur_head * stride_oh
+        + row_head[:, None] * stride_oh
         + offs_dv[None, :]
     )
     tl.store(
@@ -1640,6 +1649,21 @@ def _fwd_kernel_unified(
         acc / deno[:, None] * v_scale,
         mask=mask_m[:, None] & mask_dv[None, :],
     )
+
+
+def _global_verify_tiles(blocks, width, sms):
+    # Each partition reduces the full KV sequence, splitting only output columns.
+    if blocks <= 0 or not 0 < width <= 16 or sms <= 0:
+        return 1, 1
+    if blocks * 4 <= sms:
+        return 4, 1
+    if width <= 8 and blocks <= sms:
+        return 2, 2
+    if width <= 8 and blocks <= 2 * sms:
+        return 1, 2
+    if blocks * 2 <= sms:
+        return 2, 1
+    return 1, 1
 
 
 def extend_attention_fwd_unified(
@@ -1667,6 +1691,7 @@ def extend_attention_fwd_unified(
     score_mod=None,
     aux_tensors=None,
     lse=None,
+    is_target_verify: bool = False,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1691,6 +1716,7 @@ def extend_attention_fwd_unified(
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
+        is_target_verify: Whether this batch verifies speculative tokens.
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
@@ -1711,6 +1737,44 @@ def extend_attention_fwd_unified(
     kv_head_num = k_buffer.shape[-2]
     kv_group_num = q.shape[1] // kv_head_num
 
+    # Short verify batches still use one query tile per request.
+    # Keep the KV tile and warp count to preserve the reduction order.
+    short_verify = (
+        is_target_verify
+        and 0 < max_len_extend <= 16
+        and Lq == Lv
+        and Lq in (256, 512)
+        and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+        and o.dtype == torch.bfloat16
+        and lse is None
+        and page_size in (1, 64)
+        and is_causal
+        and logit_cap == 0
+        and sinks is None
+        and score_mod is None
+        and xai_temperature_len <= 0
+        and not _is_hip
+        and current_arch().is_sm(12, 0)
+    )
+    if short_verify:
+        BLOCK_M = 16
+
+    split, pack = 1, 1
+    if (
+        short_verify
+        and Lq == 512
+        and BLOCK_DV == 512
+        and sliding_window_size <= 0
+        and head_num in (8, 16, 24, 32, 48, 64)
+        and kv_group_num in (2, 4, 8, 16)
+        and kv_group_num * kv_head_num == head_num
+    ):
+        split, pack = _global_verify_tiles(
+            batch_size * head_num,
+            max_len_extend,
+            torch.cuda.get_device_properties(q.device).multi_processor_count,
+        )
+
     USE_CUSTOM_MASK = custom_mask is not None
     HAS_SINK = sinks is not None
 
@@ -1720,7 +1784,7 @@ def extend_attention_fwd_unified(
         # If not provided, assume window starts at position 0
         window_start_pos = torch.zeros(batch_size, dtype=torch.int32, device=q.device)
 
-    grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
+    grid = (batch_size, head_num * split // pack, triton.cdiv(max_len_extend, BLOCK_M))
     num_stages = 1
 
     extra_kargs = {}
@@ -1771,7 +1835,9 @@ def extend_attention_fwd_unified(
         xai_temperature_len=xai_temperature_len,
         BLOCK_DMODEL=BLOCK_DMODEL,
         BLOCK_DPE=BLOCK_DPE,
-        BLOCK_DV=BLOCK_DV,
+        BLOCK_DV=BLOCK_DV // split,
+        V_SPLITS=split,
+        PACK_HEADS=pack,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         Lq=Lq,
