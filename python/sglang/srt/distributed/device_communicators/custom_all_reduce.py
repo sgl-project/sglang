@@ -16,6 +16,8 @@ import sglang.srt.distributed.device_communicators.custom_all_reduce_ops as ops
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
     can_use_custom_all_reduce_with_nvlink,
+    gather_physical_device_ids,
+    is_pcie_switch_fabric,
     is_weak_contiguous,
 )
 from sglang.srt.environ import envs
@@ -50,6 +52,8 @@ class CustomAllreduce:
     # The kernels throw on other dtypes (csrc/allreduce/custom_all_reduce.cu, .hip).
     _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
     _MAX_CAR_SIZE = 8192 * 1024
+    # Crossover cap against NCCL on 4-GPU PCIe Gen5 switch-local (PIX/PXB) P2P.
+    _MAX_PCIE_SWITCH_TP4_CAR_SIZE = 48 * 1024
     if _is_hip:
         # crossover is at 16MB buffer size for ROCm
         _MAX_CAR_SIZE = 2 * 8192 * 1024
@@ -111,9 +115,17 @@ class CustomAllreduce:
         self.rank = rank
         self.world_size = world_size
         self.full_nvlink = full_nvlink
-        # Only the ROCm path takes its IPC staging buffer from the caching
-        # allocator; the CUDA path uses cudaMalloc and does not check it.
-        expandable_segments = False
+        self.pcie_switch_fabric = bool(
+            _is_cuda
+            and not full_nvlink
+            and world_size in (2, 4)
+            and is_pcie_switch_fabric(gather_physical_device_ids(group, device))
+        )
+        # VMM-backed tensors from expandable_segments cannot be exported via cudaIpcGetMemHandle
+        # during CUDA graph capture, so stage captured inputs through buffer_ptrs instead.
+        expandable_segments = bool(
+            _is_cuda and _allocator_settings().get("expandable_segments")
+        )
 
         if not _is_hip:
             # Buffers memory are owned by this Python class and passed to C++.
@@ -133,8 +145,13 @@ class CustomAllreduce:
             self.rank_data = torch.empty(
                 max_size, dtype=torch.uint8, device=self.device
             )
+            # Enable 1-stage kernel dispatch in C++ for 4-rank intra-switch PCIe groups;
+            # should_custom_ar bounds the payload below the 512 KiB 1-stage cutoff.
             self._ptr = ops.init_custom_ar(
-                self.meta_ptrs, self.rank_data, rank, self.full_nvlink
+                self.meta_ptrs,
+                self.rank_data,
+                rank,
+                self.full_nvlink or self.pcie_switch_fabric,
             )
             ops.register_buffer(self._ptr, self.buffer_ptrs)
         else:
@@ -302,6 +319,10 @@ class CustomAllreduce:
         if not _is_hip:
             if self.world_size == 2 or self.full_nvlink:
                 return inp_size <= self.max_size
+            if getattr(self, "pcie_switch_fabric", False) and self.world_size == 4:
+                return inp_size <= min(
+                    self.max_size, self._MAX_PCIE_SWITCH_TP4_CAR_SIZE
+                )
             return False
 
         if _is_hip:

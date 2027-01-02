@@ -522,9 +522,11 @@ class BaseRunner(ABC):
             return
 
         mr = self.model_runner
+        capture_rows = self._captured_decode_rows()
         pcie_ipc_comm.prepare(
             hidden=mr.model_config.hidden_size,
-            max_rows=self._widest_decode_rows(),
+            max_rows=capture_rows[-1] if capture_rows else None,
+            capture_rows=capture_rows,
         )
 
     def _prepare_capture_state(self):
@@ -537,14 +539,8 @@ class BaseRunner(ABC):
             is_ep_scale_joiner=get_exec().moe.is_ep_scale_joiner,
         )
 
-    def _widest_decode_rows(self) -> Optional[int]:
-        """Rows in the widest decode reduction, or None when no graph is captured.
-
-        Same derivation the decode runner uses for its buffers, so the workspace
-        covers exactly the batches that will be issued: get_batch_sizes_to_capture
-        already applies the attention-tp alignment and the req_to_token_pool clamp,
-        which a second derivation from cuda_graph_config would miss.
-        """
+    def _captured_decode_rows(self) -> Optional[tuple[int, ...]]:
+        """Sorted row counts of every decode CUDA graph the runner will capture."""
         if get_exec().graph.cuda_graph_config is None:
             return None
         from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -560,7 +556,18 @@ class BaseRunner(ABC):
         )
         if not capture_bs:
             return None
-        return max(capture_bs) * tokens_per_req
+        return tuple(sorted({bs * tokens_per_req for bs in capture_bs if bs > 0}))
+
+    def _widest_decode_rows(self) -> Optional[int]:
+        """Rows in the widest decode reduction, or None when no graph is captured.
+
+        Same derivation the decode runner uses for its buffers, so the workspace
+        covers exactly the batches that will be issued: get_batch_sizes_to_capture
+        already applies the attention-tp alignment and the req_to_token_pool clamp,
+        which a second derivation from cuda_graph_config would miss.
+        """
+        rows = self._captured_decode_rows()
+        return rows[-1] if rows else None
 
     def _decode_autotune_num_tokens(self, batch_size: int) -> int:
         mr = self.model_runner
