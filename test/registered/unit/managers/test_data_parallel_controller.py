@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from contextlib import nullcontext
+from http import HTTPStatus
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -38,6 +39,8 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    AdvanceEpochReqInput,
+    AdvanceEpochReqOutput,
     TokenizedGenerateReqInput,
     WorkerPortHandshake,
 )
@@ -790,6 +793,34 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
     return applied
 
 
+class TestAdvanceEpochRouting(CustomTestCase):
+    def test_pinned_advance_and_unpinned_or_draining_errors(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.send_to_tokenizer = MagicMock()
+        pinned = AdvanceEpochReqInput(
+            rid="pinned", group_id="g1", epoch=1, routed_dp_rank=1
+        )
+        ctl._dispatch_advance_epoch(pinned)
+        self.assertIs(ctl.workers[1].send_pyobj.call_args.args[0], pinned)
+
+        ctl._draining_slots.add(1)
+        for rank, status in (
+            (None, HTTPStatus.BAD_REQUEST),
+            (1, HTTPStatus.SERVICE_UNAVAILABLE),
+        ):
+            with self.subTest(rank=rank):
+                req = AdvanceEpochReqInput(
+                    rid=f"ctrl-{rank}", group_id="g1", epoch=2, routed_dp_rank=rank
+                )
+                ctl._dispatch_advance_epoch(req)
+                reply = ctl.send_to_tokenizer.send_pyobj.call_args.args[0]
+                self.assertIsInstance(reply, AdvanceEpochReqOutput)
+                self.assertEqual(reply.rid, req.rid)
+                self.assertEqual(reply.status_code, status)
+        ctl.workers[0].send_pyobj.assert_not_called()
+        ctl.workers[1].send_pyobj.assert_called_once()
+
+
 class TestDPAttentionAbortRoute(CustomTestCase):
     def test_abort_is_applied_after_its_request_on_the_owner_rank(self):
         """An accepted abort for a request on DP rank 1 must reach rank 1 after the
@@ -815,9 +846,13 @@ class TestDPAttentionAbortRoute(CustomTestCase):
                     stream=False,
                 )
                 abort = AbortReq(rid="victim")
+                advance = AdvanceEpochReqInput(
+                    rid="advance", group_id="g1", epoch=2, routed_dp_rank=1
+                )
 
                 ctl.round_robin_scheduler(gen)
                 ctl._request_dispatcher(abort)
+                ctl._request_dispatcher(advance)
                 sockets = [
                     [c.args[0] for c in worker.send_pyobj.call_args_list]
                     for worker in ctl.workers
@@ -830,7 +865,8 @@ class TestDPAttentionAbortRoute(CustomTestCase):
                     pulled_by_rank=[[], sockets[1]], local_control=local_control
                 )
 
-                self.assertEqual(first[1] + second[1], [gen, abort])
+                self.assertEqual(first[1] + second[1], [gen, abort, advance])
+                self.assertNotIn(advance, first[0] + second[0])
                 self.assertEqual((first[0] + second[0]).count(abort), 1)
 
 

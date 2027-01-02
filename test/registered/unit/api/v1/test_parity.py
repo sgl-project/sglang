@@ -175,6 +175,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "monotonic clock, which no client can read; a client's value moves "
         "only timing fields such as `meta_info.e2e_latency`.",
     ),
+    "request_group": (
+        RustServer.REFUSED,
+        "Python enforces epoch fences and bounds concurrent requests in the group.",
+    ),
     "return_bytes": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_entropy": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_flat_raw_output_top_logprobs": (RustServer.SUPPORTED, _FLAT_TOP_LOGPROBS),

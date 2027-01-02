@@ -77,6 +77,7 @@ def _handle_request(
     recv_req = MagicMock(
         session_params=None,
         session_id=None,
+        request_group=None,
         input_embeds=None,
         mm_inputs=None,
         return_logprob=False,
@@ -283,6 +284,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     input_text="",
                     mm_inputs=None,
                     session_id=None,
+                    request_group=None,
                     session_params=SimpleNamespace(
                         id="s",
                         rid=None,

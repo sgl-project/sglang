@@ -19,6 +19,7 @@ from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     AbortReq,
+    AdvanceEpochReqInput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     CheckpointReqInput,
@@ -268,8 +269,7 @@ class SchedulerRequestReceiver:
 
 
 def _split_work_and_control_reqs(recv_reqs: List) -> tuple[List, List]:
-    # An AbortReq arrives behind its request on this DP group's own socket;
-    # the work channel keeps that order, the broadcast from global rank 0 does not.
+    # Keep aborts and epoch advances in socket order with this DP group's requests.
     work_reqs, control_reqs = [], []
     for req in recv_reqs:
         if isinstance(
@@ -280,6 +280,7 @@ def _split_work_and_control_reqs(recv_reqs: List) -> tuple[List, List]:
                 BatchTokenizedGenerateReqInput,
                 BatchTokenizedEmbeddingReqInput,
                 AbortReq,
+                AdvanceEpochReqInput,
             ),
         ) or (
             isinstance(req, (FlushCacheReqInput, CheckpointReqInput)) and req.pp_probe

@@ -22,6 +22,7 @@ import time
 import traceback
 from collections.abc import Callable
 from enum import Enum, auto
+from http import HTTPStatus
 from multiprocessing.connection import Connection, wait
 
 import psutil
@@ -39,6 +40,8 @@ from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    AdvanceEpochReqInput,
+    AdvanceEpochReqOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
@@ -463,6 +466,7 @@ class DataParallelController:
                 # A scheduler ignores an abort for a rid it has not received yet,
                 # so every DP rank gets the abort on the socket its requests use.
                 (AbortReq, self.send_to_all_workers),
+                (AdvanceEpochReqInput, self._dispatch_advance_epoch),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
                 (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
@@ -1004,6 +1008,55 @@ class DataParallelController:
         chosen = routable[self.round_robin_counter % len(routable)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(routable)
         return chosen
+
+    def _dispatch_advance_epoch(self, req: AdvanceEpochReqInput) -> None:
+        # Route on the same worker socket as generate requests to preserve FIFO order.
+        if req.routed_dp_rank is not None:
+            try:
+                self.maybe_external_dp_rank_routing(req)
+            except DPRoutingUnavailable as exc:
+                self._reply_advance_epoch_error(
+                    req, str(exc), HTTPStatus.SERVICE_UNAVAILABLE
+                )
+            return
+        if self.max_dp_size == 1:
+            active = self._routable_workers()
+            if active:
+                sock_send(self.workers[active[0]], req)
+                return
+            self._reply_advance_epoch_error(
+                req,
+                "No active DP workers are available for routing.",
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        self._reply_advance_epoch_error(
+            req,
+            "Request groups require routed_dp_rank with data parallelism",
+            HTTPStatus.BAD_REQUEST,
+        )
+
+    def _reply_advance_epoch_error(
+        self, req: AdvanceEpochReqInput, message: str, status_code: HTTPStatus
+    ) -> None:
+        if self.send_to_tokenizer is None:
+            return
+        output = AdvanceEpochReqOutput(
+            rid=req.rid,
+            http_worker_ipc=req.http_worker_ipc,
+            group_id=req.group_id,
+            floor_epoch=0,
+            max_inflight=req.max_inflight,
+            abort_timestamp_ns=0,
+            error=message,
+            status_code=int(status_code),
+        )
+        try:
+            sock_send(self.send_to_tokenizer, output)
+        except Exception:
+            logger.exception(
+                "[DPC] could not report advance_epoch error for rid=%s", req.rid
+            )
 
     def _abort_undispatchable(self, recv_req, message: str) -> None:
         """Fail the request back to the tokenizer; dropped, its client waits forever."""
