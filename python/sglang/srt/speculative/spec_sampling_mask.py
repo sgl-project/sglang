@@ -50,7 +50,11 @@ def validate_spec_sampling_mask_request(
                 "of 1.0."
             )
         # Without the kernel DFlash verifies non-greedy rows by greedy argmax.
-        if req.sampling_params.top_k > 1 and not is_dflash_sampling_verify_available():
+        if (
+            not spec_algorithm.is_dspine2()
+            and req.sampling_params.top_k > 1
+            and not is_dflash_sampling_verify_available()
+        ):
             return (
                 "return_sampling_mask with non-greedy DFlash decoding requires "
                 "sampling verification support."

@@ -120,6 +120,7 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
                 "NGRAM",
                 "DFLASH",
                 "DSPARK",
+                "DSPINE2",
                 "DFLY",
                 "UNO",
                 "CLOVER",

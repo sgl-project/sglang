@@ -7,7 +7,7 @@ import msgspec
 
 from sglang.srt.configs.loop_plan import LoopPlan, get_full_stack_loop_builder
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec, get_model, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -184,6 +184,27 @@ def _resolve_dflash_aux_hidden_state(
     spec_algorithm: SpeculativeAlgorithm,
     is_draft_worker: bool,
 ) -> None:
+    if spec_algorithm.is_dspine2() and not is_draft_worker:
+        from sglang.srt.configs.dspine2 import Qwen4DSpine2Config
+        from sglang.srt.hf_transformers import get_config
+
+        spec = get_spec()
+        draft = Qwen4DSpine2Config.from_hf_config(
+            get_config(
+                spec.speculative_draft_model_path,
+                trust_remote_code=get_model().trust_remote_code,
+                revision=spec.speculative_draft_model_revision,
+            )
+        )
+        _check_dflash_target_hidden_size(
+            draft_target_hidden_size=draft.hidden_size,
+            target_hidden_size=model_config.hidden_size,
+        )
+        _check_capture_layer_ids_in_range(draft.target_layer_ids, model_config)
+        config.dflash_use_aux_hidden_state = True
+        config.dflash_target_layer_ids = list(draft.target_layer_ids)
+        return
+
     if spec_algorithm.is_dflash_family() and not is_draft_worker:
         from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 
