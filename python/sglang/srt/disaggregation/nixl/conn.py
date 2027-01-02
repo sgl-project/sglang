@@ -3425,6 +3425,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         indices_event=None,
         trace_ctx=None,
         speculative_zero_prefix: bool = False,
+        held_prefix_total_tokens: Optional[int] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -3444,6 +3445,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             wait_event=wait_event,
             indices_event=indices_event,
             speculative_zero_prefix=speculative_zero_prefix,
+            held_prefix_total_tokens=held_prefix_total_tokens,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return None

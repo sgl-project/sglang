@@ -16,10 +16,20 @@ import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+)
+from sglang.srt.disaggregation.mooncake.peer_info import (
+    TransferInfo as MooncakeTransferInfo,
+)
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
@@ -64,6 +74,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
 from sglang.test.test_utils import CustomTestCase, published_topology, run_in_child
 from sglang.test.tree_slots import tree_slots_of
@@ -1023,6 +1034,66 @@ class _Request(SimpleNamespace):
     __hash__ = object.__hash__
 
 
+class _PollingBootstrapQueue(PrefillBootstrapQueue):
+    def __init__(self, scheduler, kv_manager, allocator):
+        self.scheduler = scheduler
+        self.kv_manager = kv_manager
+        self.req_to_metadata_buffer_idx_allocator = allocator
+        self.move_bootstrapped = lambda dst: []
+
+
+class _PollingMooncakeKVManager(MooncakeKVManager):
+    def __init__(self, *, policy="early", page_size=64, enable_staging=False):
+        import threading as _threading
+
+        self.server_args = SimpleNamespace(enable_pd_role_switch=False)
+        self.customized_info_enabled = False
+        self.exchange_aux_item_lens = False
+        self.local_ip, self.rank_port = "prefill", 1
+        self.kv_args = SimpleNamespace(
+            aux_data_ptrs=[],
+            aux_item_lens=[],
+            page_size=page_size,
+            state_types=[],
+            state_sub_pools=[],
+            state_item_lens=[],
+        )
+        self.kv_item_lens_sum = 8
+        self.reports_transfer_latency = False
+        self._success_times = None
+        self.request_status = {}
+        self._status_lock = _threading.Lock()
+        self._closed_rooms = {}
+        self.failure_lock = _threading.Lock()
+        self.failure_records = {}
+        self.bootstrap_timeout = 5
+        self.req_to_decode_prefix_len = {}
+        self.transfer_infos = {}
+        self._deferred_ack_targets = {}
+        self._deferred_ack_poisoned_rooms = set()
+        self.defer_decode_allocation = policy != "early"
+        self.deferred_bootstrap = DeferredBootstrap(8) if policy != "early" else None
+        self.enable_trace = False
+        self.enable_staging = enable_staging
+        self.enable_room_queue_sharding = False
+        self.is_mla_backend = False
+        self._kv_replica_factor = 1
+        self.kv_shard_size = 1
+        self.kv_shard_rank = 0
+        self.kv_shard_state_peer_only = False
+        self.attn_cp_size = 1
+        self.attn_cp_rank = 0
+        self.enable_all_cp_ranks_for_transfer = False
+        self.is_dummy_cp_rank = False
+        self._staging_outstanding = {}
+        self._staging_lock = _threading.Lock()
+        self._send_multipart_locked = Mock()
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.puts = []
+        self.transfer_queues = [SimpleNamespace(put=self.puts.append)]
+        attach_mooncake_transport(self, Mock(), sessions=("peer:5000",))
+
+
 class TestCachedPrefixEarlySend(CustomTestCase):
     def test_batch_that_starts_a_hicache_load_back_does_not_early_send(self):
         """A request can match pages whose HiCache load-back was submitted in the same
@@ -1059,6 +1130,347 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     scheduler.send_kv.assert_called_once_with(req, end_idx=128)
                 else:
                     scheduler.send_kv.assert_not_called()
+
+    def _pending_prefix_setup(
+        self,
+        *,
+        policy="early",
+        prefix_len=128,
+        host_hit_length=0,
+        protected_len=None,
+        total_tokens=256,
+        page_size=64,
+        enable_staging=False,
+    ):
+        import numpy as _np
+
+        mgr = _PollingMooncakeKVManager(
+            policy=policy, page_size=page_size, enable_staging=enable_staging
+        )
+        scheduler = _EarlySendScheduler()
+        scheduler.enable_staging = enable_staging
+        scheduler.forward_stream = "fwd_stream"
+        scheduler.device_module = SimpleNamespace(
+            Event=_ForwardEvent,
+            current_stream=lambda: "sched_stream",
+        )
+        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=page_size,
+            storage=None,
+            translate_kv_indices_for_transfer=lambda x: x,
+        )
+        scheduler.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(total_tokens, dtype=torch.int32).view(1, -1)
+        )
+        scheduler.tree_cache = SimpleNamespace(supports_prefix_sharing=lambda: True)
+
+        sender = MooncakeKVSender(mgr, "prefill:8998", 1)
+        req = Req("pending-prefix", "", list(range(total_tokens)), SamplingParams())
+        req.pending_bootstrap = True
+        req.disagg_kv_sender = sender
+        req.prefix_len = prefix_len
+        req.host_hit_length = host_hit_length
+        req.kv.req_pool_idx = 0
+        req.kv.kv_allocated_len = total_tokens
+        req.kv.protect_prefix(prefix_len if protected_len is None else protected_len)
+        return scheduler, mgr, req, mgr.puts, _np
+
+    def test_pending_bootstrap_prefix_guards_hicache_alignment_clamping_and_gates(
+        self,
+    ):
+        # 1. HiCache load-back / PP linker load / pp_linker_verdict_pending must block staging.
+        for consumer_index, linker_load, verdict_pending, expect_held in (
+            (-1, False, False, True),
+            (0, False, False, False),
+            (-1, True, False, False),
+            (-1, False, True, False),
+        ):
+            with (
+                self.subTest(
+                    consumer_index=consumer_index,
+                    linker_load=linker_load,
+                    verdict_pending=verdict_pending,
+                ),
+                published_topology(
+                    disable_overlap_schedule=False,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            ):
+                scheduler, mgr, req, _, _ = self._pending_prefix_setup()
+                req.pp_linker_verdict_pending = verdict_pending
+                batch = SimpleNamespace(
+                    reqs=[req],
+                    add_inflight_step=Mock(),
+                    hicache_consumer_index=consumer_index,
+                    pp_linker_load=linker_load,
+                    extend_num_tokens=64,
+                    forward_mode=SimpleNamespace(
+                        is_prebuilt=lambda: False, is_extend=lambda: True
+                    ),
+                    chunked_req=None,
+                )
+                with self.assertRaises(_ForwardLaunched):
+                    Scheduler.run_batch(scheduler, batch)
+                self.assertEqual(req.cached_prefix_sent_on_transfer_info, expect_held)
+                self.assertEqual(mgr.send_counts(1), (int(expect_held), 0))
+
+        # 2. Page alignment and cache_protected_len clamping.
+        for prefix_len, host_hit_len, protected_len, expected_end in (
+            (128, 0, 128, 128),
+            (128, 64, 128, 64),
+            (128, 128, 128, None),
+            (96, 0, 96, None),  # unaligned prefix
+            (128, 0, 64, 64),  # clamped to aligned cache_protected_len
+            (128, 0, 96, None),  # clamped to unaligned cache_protected_len -> skipped
+            (256, 0, 256, None),  # full prompt length -> left for final send
+        ):
+            with (
+                self.subTest(
+                    prefix_len=prefix_len,
+                    host_hit_len=host_hit_len,
+                    protected_len=protected_len,
+                ),
+                published_topology(
+                    disable_overlap_schedule=False,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            ):
+                scheduler, mgr, req, puts, np_mod = self._pending_prefix_setup(
+                    prefix_len=prefix_len,
+                    host_hit_length=host_hit_len,
+                    protected_len=protected_len,
+                )
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                if expected_end is None:
+                    self.assertFalse(req.cached_prefix_sent_on_transfer_info)
+                    self.assertEqual(mgr.send_counts(1), (0, 0))
+                else:
+                    self.assertTrue(req.cached_prefix_sent_on_transfer_info)
+                    self.assertEqual(req.early_send_prefix_end, expected_end)
+                    mgr._on_transfer(
+                        MooncakeTransferInfo(
+                            room=1,
+                            endpoint="decode",
+                            dst_port=2,
+                            mooncake_session_id="peer:5000",
+                            dst_kv_indices=np_mod.arange(4, dtype=np_mod.int32),
+                            dst_aux_index=0,
+                            dst_state_indices=[],
+                            required_dst_info_num=1,
+                            is_dummy=False,
+                            decode_prefix_len=0,
+                        )
+                    )
+                    self.assertEqual(len(puts), 1)
+                    self.assertEqual(puts[0].num_kv_tokens, expected_end)
+
+        # 3. Policy, staging, PP, and unified-memory gates.
+        for policy, staging, pp_size, unified, expect_held in (
+            ("early", False, 1, False, True),
+            ("prefill_start", False, 1, False, True),
+            ("prefill_complete", False, 1, False, False),
+            ("early", True, 1, False, False),
+            ("early", False, 2, False, False),
+            ("early", False, 1, True, False),
+        ):
+            with (
+                self.subTest(
+                    policy=policy, staging=staging, pp_size=pp_size, unified=unified
+                ),
+                published_topology(
+                    pp_size=pp_size,
+                    enable_unified_memory=unified,
+                    disaggregation_decode_allocation_policy=policy,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            ):
+                scheduler, mgr, req, _, _ = self._pending_prefix_setup(
+                    policy=policy, enable_staging=staging
+                )
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self.assertEqual(req.cached_prefix_sent_on_transfer_info, expect_held)
+
+    def test_two_chunk_overlap_optimistic_prefill_completing_bootstrap_mid_chunk1(
+        self,
+    ):
+        """Cached prefix [0, 128) is staged before Chunk 1 [128, 192) launches;
+        bootstrap completes while Chunk 1's GPU forward is still in flight,
+        queueing the prefix immediately, then Chunk 1 [128, 192) and Chunk 2
+        [192, 256) transfer without overlap gaps or duplicate pages."""
+        import numpy as _np
+
+        for decode_prefix_len, exp_chunks in (
+            (
+                0,
+                [
+                    ([0, 1], slice(0, 2), False, 0),
+                    ([2], slice(2, 3), False, 1),
+                    ([3], slice(3, 4), True, None),
+                ],
+            ),
+            (
+                64,
+                [
+                    ([1], slice(0, 1), False, 0),
+                    ([2], slice(1, 2), False, 1),
+                    ([3], slice(2, 3), True, None),
+                ],
+            ),
+        ):
+            with self.subTest(decode_prefix_len=decode_prefix_len):
+                mgr = _PollingMooncakeKVManager(policy="early", page_size=64)
+                puts = mgr.puts
+
+                req = Req(
+                    "chunked-opt",
+                    "",
+                    list(range(256)),
+                    SamplingParams(max_new_tokens=4),
+                    bootstrap_host="10.0.0.1",
+                    bootstrap_room=1,
+                )
+                req.metadata_buffer_index = 0
+                req.pending_bootstrap = True
+                req.prefill_attempt_count = 1
+                req.prefix_len = 128
+                req.host_hit_length = 0
+                req.kv.req_pool_idx = 0
+                req.kv.kv_allocated_len = 256
+                req.kv.protect_prefix(128)
+
+                batches = [_batch(192, [req]), _batch(256, [req])]
+                results = {
+                    192: GenerationBatchResult(
+                        next_token_ids=torch.tensor([11]), copy_done=_Event()
+                    ),
+                    256: GenerationBatchResult(
+                        next_token_ids=torch.tensor([22]), copy_done=_Event()
+                    ),
+                }
+                launched_forwards = [0]
+
+                class _OrderedEvent:
+                    def __init__(self):
+                        self.after_forward = None
+
+                    def record(self, stream=None):
+                        if stream == "forward_stream":
+                            self.after_forward = launched_forwards[0]
+
+                    def synchronize(self):
+                        pass
+
+                test_case = self
+
+                class OverlapChunkScheduler(_Scheduler):
+                    send_kv = SchedulerDisaggregationPrefillMixin.send_kv
+                    _send_kv = SchedulerDisaggregationPrefillMixin._send_kv
+
+                    def run_batch(self, batch):
+                        end = int(batch.forward_iter)
+                        req.extend_end = end
+                        dst = (
+                            self.chunked_reqs
+                            if end < 256
+                            else self.prefill_launched_reqs
+                        )
+                        if req.owner_list is not dst:
+                            move([req], dst)
+                        batch.chunked_req = req if end < 256 else None
+                        # Run pre-forward cached-prefix hook before forward launch.
+                        for r in batch.reqs:
+                            self.maybe_send_cached_prefix(r, allow_send=True)
+                        launched_forwards[0] += 1
+                        res = super().run_batch(batch)
+                        if end == 192:
+                            # Mid-Chunk-1 (before Chunk 1's copy_done is ready),
+                            # decode's TransferInfo lands on the bootstrap thread.
+                            test_case.assertFalse(self.copy_events[192].ready)
+                            mgr._on_transfer(
+                                MooncakeTransferInfo(
+                                    room=1,
+                                    endpoint="decode",
+                                    dst_port=2,
+                                    mooncake_session_id="peer:5000",
+                                    dst_kv_indices=_np.arange(
+                                        100, 104, dtype=_np.int32
+                                    ),
+                                    dst_aux_index=0,
+                                    dst_state_indices=[],
+                                    required_dst_info_num=1,
+                                    is_dummy=False,
+                                    decode_prefix_len=decode_prefix_len,
+                                )
+                            )
+                            # Prefix chunk is already queued while Chunk 1 runs.
+                            test_case.assertEqual(len(puts), 1)
+                        return res
+
+                    def checkpoint_disagg_prefill(self, r):
+                        r.prefix_len = r.extend_end
+                        r.kv.protect_prefix(r.extend_end)
+
+                arrivals = [batches[0], batches[1], None, None, None, None]
+                scheduler = OverlapChunkScheduler(
+                    arrivals, results, ready_at={192: 2, 256: 4}
+                )
+                del scheduler.send_kv
+                scheduler.forward_stream = "forward_stream"
+                scheduler.device_module = SimpleNamespace(
+                    Event=_OrderedEvent,
+                    current_stream=lambda: "schedule_stream",
+                )
+                scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+                    page_size=64,
+                    storage=None,
+                    translate_kv_indices_for_transfer=lambda x: x,
+                )
+                scheduler.req_to_token_pool = SimpleNamespace(
+                    req_to_token=torch.arange(256, dtype=torch.int32).view(1, -1)
+                )
+                scheduler.tree_cache = SimpleNamespace(
+                    supports_prefix_sharing=lambda: True,
+                    flush_pending_backups=Mock(),
+                    finish=Mock(),
+                )
+                scheduler.kv_checksum_computer = None
+                scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=Mock())
+                scheduler.req_to_metadata_buffer_idx_allocator = (
+                    ReqToMetadataIdxAllocator(2)
+                )
+                scheduler.req_to_metadata_buffer_idx_allocator.free_slots.remove(0)
+                scheduler.disagg_prefill_bootstrap_queue = _PollingBootstrapQueue(
+                    scheduler, mgr, scheduler.req_to_metadata_buffer_idx_allocator
+                )
+
+                with (
+                    published_topology(),
+                    _single_rank_gloo_group(),
+                    envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                ):
+                    req.disagg_kv_sender = MooncakeKVSender(mgr, "prefill:8998", 1)
+                    scheduler.attn_cp_cpu_group = dist.group.WORLD
+                    scheduler.attn_tp_cpu_group = dist.group.WORLD
+                    _run_loop(scheduler, enabled=True)
+
+                self.assertFalse(req.pending_bootstrap)
+                self.assertEqual(list(req.output_ids), [22])
+                actual = [
+                    (
+                        (
+                            c.prefill_kv_indices.cpu().numpy().tolist()
+                            if isinstance(c.prefill_kv_indices, torch.Tensor)
+                            else _np.asarray(c.prefill_kv_indices).tolist()
+                        ),
+                        c.index_slice,
+                        c.is_last_chunk,
+                        None if c.wait_event is None else c.wait_event.after_forward,
+                    )
+                    for c in puts
+                ]
+                self.assertEqual(actual, exp_chunks)
 
 
 class _ForwardEvent:

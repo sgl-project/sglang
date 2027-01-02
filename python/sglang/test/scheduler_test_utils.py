@@ -45,6 +45,8 @@ class FakeReq(SimpleNamespace):
     exit_via = None
     send_via = None
     kv_sent_on_transfer_info = False
+    cached_prefix_sent_on_transfer_info = False
+    early_send_prefix_end = None
     finished_len = None
     sampling_params = SimpleNamespace(custom_params=None)
     # Req's reasoning boundary & token-accounting fields.

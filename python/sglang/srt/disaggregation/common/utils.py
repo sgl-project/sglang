@@ -41,6 +41,9 @@ class TransferKVChunk:
     # Built before transfer info arrived assuming decode_prefix_len == 0;
     # dropped if decode later reports a non-zero cached prefix.
     speculative_zero_prefix: bool = False
+    # Total prompt tokens for a cached-prefix chunk held while bootstrapping;
+    # sliced and filtered once decode's cached prefix length arrives.
+    held_prefix_total_tokens: Optional[int] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

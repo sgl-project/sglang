@@ -4281,7 +4281,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Set only after every PP stage votes for local results.
     pp_local_result_last_stage_layers: Optional[range] = None
 
-    def _on_transfer_info_ready_locked(self, bootstrap_room: int) -> int:
+    def _on_transfer_info_ready_locked(
+        self, bootstrap_room: int, failures: Optional[list] = None
+    ) -> int:
         if self.pp_local_result_last_stage_layers is not None:
             # Replicate before WaitingForInput so admission sees the same choice.
             self.request_status[pp_local_result_key(bootstrap_room)] = int(
@@ -4290,7 +4292,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     bootstrap_room, self.pp_local_result_last_stage_layers
                 )
             )
-        return super()._on_transfer_info_ready_locked(bootstrap_room)
+        return super()._on_transfer_info_ready_locked(bootstrap_room, failures)
 
     def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
         """Whether this stage registers a layout decode_pulls_last_pp_stage can
@@ -4346,6 +4348,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
         speculative_zero_prefix: bool = False,
+        held_prefix_total_tokens: Optional[int] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4379,6 +4382,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             wait_event=wait_event,
             indices_event=indices_event,
             speculative_zero_prefix=speculative_zero_prefix,
+            held_prefix_total_tokens=held_prefix_total_tokens,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return
