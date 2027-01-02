@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.vidu_s3_rope import (
 from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
     VIDU_S3_REFINER_SAGE_ATTENTION,
+    can_use_vidu_qkv_qk_rmsnorm_rope_npu_args,
+    can_use_vidu_refiner_residual_and_norm_npu,
     try_vidu_s3_refiner_sage_attention,
     vidu_qkv_qk_rmsnorm_rope,
     vidu_refiner_residual_and_norm,
@@ -198,21 +200,70 @@ class RefinerAttention(nn.Module):
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        if (
+        t_v = sum(video_counts)
+        audio_counts = (
+            sequence_counts(audio_rope.cos.shape[0], self.cp_group)
+            if audio is not None
+            else ()
+        )
+        t_a = sum(audio_counts) if audio is not None else 0
+        use_fused = (
             self._sgl_vidu_s3_fused_ops_enabled
-            and video.is_cuda
             and video.dtype == torch.bfloat16
             and video.shape[0] == 1
-        ):
-            t_v = sum(video_counts)
+            and (
+                video.is_cuda
+                or (
+                    video.device.type == "npu"
+                    and not (
+                        torch.is_grad_enabled()
+                        and any(p.requires_grad for p in self.x_qkv.parameters())
+                    )
+                    and can_use_vidu_qkv_qk_rmsnorm_rope_npu_args(
+                        video,
+                        self.head_dim,
+                        t_v,
+                        self.q_layernorm.weight,
+                        self.k_layernorm.weight,
+                        video_rope.cos,
+                        video_rope.sin,
+                        video_rope.widths,
+                        round_norm_before_rope=False,
+                    )
+                    and (
+                        audio is None
+                        or (
+                            audio.device == video.device
+                            and audio.shape[0] == 1
+                            and not (
+                                torch.is_grad_enabled()
+                                and any(
+                                    p.requires_grad for p in self.a_qkv.parameters()
+                                )
+                            )
+                            and can_use_vidu_qkv_qk_rmsnorm_rope_npu_args(
+                                audio,
+                                self.head_dim,
+                                t_a,
+                                self.a_q_layernorm.weight,
+                                self.a_k_layernorm.weight,
+                                audio_rope.cos,
+                                audio_rope.sin,
+                                audio_rope.widths,
+                                round_norm_before_rope=False,
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if use_fused:
             if self.cp_group is None:
                 qkv_v = self.x_qkv(video).view(t_v, self.heads, 3, self.head_dim)
             else:
                 qkv_v = self.project_qkv(video, self.x_qkv, video_counts).squeeze(2)
             h_local = qkv_v.shape[1]
             if audio is not None:
-                audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-                t_a = sum(audio_counts)
                 if self.cp_group is None:
                     qkv_a = self.a_qkv(audio).view(t_a, self.heads, 3, self.head_dim)
                 else:
@@ -291,7 +342,6 @@ class RefinerAttention(nn.Module):
             output_dtype=k.dtype,
         )
         if audio is not None:
-            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
             aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
             aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
             aq = apply_rotary(
@@ -396,11 +446,26 @@ class RefinerBlock(nn.Module):
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
             audio_input = refiner_affine(audio, audio_attn_scale)
         vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
-        if (
+        use_fused = (
             self._sgl_vidu_s3_fused_ops_enabled
-            and video.is_cuda
             and video.dtype == torch.bfloat16
-        ):
+            and (
+                video.is_cuda
+                or (
+                    video.device.type == "npu"
+                    and can_use_vidu_refiner_residual_and_norm_npu(
+                        vx, xg, video, xms, selector=selector
+                    )
+                    and (
+                        audio is None
+                        or can_use_vidu_refiner_residual_and_norm_npu(
+                            ax, ag, audio, ams
+                        )
+                    )
+                )
+            )
+        )
+        if use_fused:
             video, video_input = vidu_refiner_residual_and_norm(
                 vx, xg, video, xms, selector=selector
             )

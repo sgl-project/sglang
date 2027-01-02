@@ -19,7 +19,11 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from triton.language.extra.cuda import libdevice
+
+try:
+    from triton.language.extra.cuda import libdevice
+except ImportError:
+    libdevice = None
 
 
 @triton.jit(do_not_specialize=["M", "T"])
@@ -163,6 +167,16 @@ def vidu_refiner_residual_and_norm(
     eps: float = 1e-6,
 ) -> tuple[Tensor, Tensor]:
     """Fused residual add + next pre-norm for RefinerBlock."""
+    if update.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.norm.vidu_s3_fused_npu_triton import (
+                vidu_refiner_residual_and_norm_npu,
+            )
+
+            return vidu_refiner_residual_and_norm_npu(
+                update, gate_scale, residual, next_scale, selector=selector, eps=eps
+            )
+        raise ValueError("vidu_refiner_residual_and_norm does not support NPU compile")
     if not update.is_cuda or update.dtype != torch.bfloat16:
         raise ValueError("vidu_refiner_residual_and_norm requires CUDA BF16 input")
     c = update.shape[-1]
@@ -218,6 +232,14 @@ def vidu_dense_rms_affine(
     eps: float = 1e-6,
 ) -> Tensor:
     """Fused ``RMSNorm(x) * scale`` (or ``residual + RMSNorm(x) * scale``) for DenseBlock."""
+    if x.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.norm.vidu_s3_fused_npu_triton import (
+                vidu_dense_rms_affine_npu,
+            )
+
+            return vidu_dense_rms_affine_npu(x, scale, residual, eps=eps)
+        raise ValueError("vidu_dense_rms_affine does not support NPU compile")
     if not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("vidu_dense_rms_affine requires CUDA BF16 input")
     c = x.shape[-1]
@@ -257,6 +279,16 @@ def vidu_dense_residual_and_norm(
     eps: float = 1e-6,
 ) -> tuple[Tensor, Tensor]:
     """Fused ``new = res + norm(upd)*gate`` and ``next_in = norm(new)*next_scale``."""
+    if update.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.norm.vidu_s3_fused_npu_triton import (
+                vidu_dense_residual_and_norm_npu,
+            )
+
+            return vidu_dense_residual_and_norm_npu(
+                update, gate_scale, residual, next_scale, eps=eps
+            )
+        raise ValueError("vidu_dense_residual_and_norm does not support NPU compile")
     if not update.is_cuda or update.dtype != torch.bfloat16:
         raise ValueError("vidu_dense_residual_and_norm requires CUDA BF16 input")
     c = update.shape[-1]
