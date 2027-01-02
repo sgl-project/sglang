@@ -82,12 +82,25 @@ class Heuristic(NamedTuple):
         )
 
     def clip(
-        self, *, max_push_bytes: int, max_pull_bytes: int, world_size: int
+        self,
+        *,
+        max_push_bytes: int,
+        max_pull_bytes: int,
+        world_size: int,
+        clip_pull_thresholds: bool = True,
     ) -> "Heuristic":
         return Heuristic(
             one_shot_push_threshold=min(self.one_shot_push_threshold, max_push_bytes),
-            one_shot_pull_threshold=min(self.one_shot_pull_threshold, max_pull_bytes),
-            two_shot_pull_threshold=min(self.two_shot_pull_threshold, max_pull_bytes),
+            one_shot_pull_threshold=(
+                min(self.one_shot_pull_threshold, max_pull_bytes)
+                if clip_pull_thresholds
+                else self.one_shot_pull_threshold
+            ),
+            two_shot_pull_threshold=(
+                min(self.two_shot_pull_threshold, max_pull_bytes)
+                if clip_pull_thresholds
+                else self.two_shot_pull_threshold
+            ),
             mc=self.mc.clip(max_pull_bytes),
             two_shot_push_threshold=min(
                 self.two_shot_push_threshold,
@@ -150,9 +163,10 @@ class AllReduceConfig(NamedTuple):
     def max_pull_bytes(self) -> int:
         return max(self.graph.max_pull_bytes, self.eager.max_pull_bytes)
 
-    def clip(self, **kwargs) -> "AllReduceConfig":
+    def clip(self, *, clip_graph_pull: bool = True, **kwargs) -> "AllReduceConfig":
         return self._replace(
-            graph=self.graph.clip(**kwargs), eager=self.eager.clip(**kwargs)
+            graph=self.graph.clip(clip_pull_thresholds=clip_graph_pull, **kwargs),
+            eager=self.eager.clip(**kwargs),
         )
 
 
