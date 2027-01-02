@@ -9,6 +9,7 @@ from sglang.srt.arg_groups.model_override_base import (
     register_dspark_dp_a2a_backends,
     resolving_view,
 )
+from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils import is_flashinfer_available
@@ -38,7 +39,7 @@ def deepseek_v4_attention_is_tensor_parallel(cfg: Any) -> bool:
     return attn_tp_size > 1
 
 
-@_register_for("DeepseekV4ForCausalLM")
+@_register_for(*DSV4_TARGET_ARCHS)
 def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
     """Attention, page and MoE defaults; the rest lives in deepseek_v4_hook."""
     cfg = resolving_view(server_args)

@@ -17,10 +17,12 @@ from unittest.mock import patch
 
 from transformers import PretrainedConfig
 
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
+from sglang.srt.arg_groups.model_overrides import nex_n3 as nex_n3_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
@@ -1558,6 +1560,94 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
+
+    def test_gpt_oss_sm120_defaults_to_fa4_only_with_a_bf16_kv_cache(self):
+        """FA4 on SM120 can't read an FP8 KV cache, so gpt-oss defaults to it only
+        for checkpoints where the runner resolves kv_cache_dtype "auto" to BF16."""
+        import torch
+
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+        fp8_kv_checkpoint = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "kv_cache_scheme": {"type": "float", "num_bits": 8, "dynamic": False},
+        }
+        for config, quant_cls in (
+            ({"quant_method": "mxfp4"}, Mxfp4Config),
+            (fp8_kv_checkpoint, ModelOptFp4Config),
+        ):
+            _, kv_dtype = configure_kv_cache_dtype(
+                server_args_kv_cache_dtype="auto",
+                quant_config=quant_cls.from_config(config),
+                model_dtype=torch.bfloat16,
+                is_draft_worker=False,
+                is_dflash=False,
+                speculative_draft_attention_backend="",
+            )
+            args = SimpleNamespace(
+                dtype="auto",
+                kv_cache_dtype="auto",
+                moe_runner_backend="triton",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_algorithm=None,
+                speculative_draft_attention_backend=None,
+                speculative_draft_kv_cache_dtype=None,
+            )
+            with (
+                self.subTest(quant_method=config["quant_method"]),
+                override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
+            ):
+                declarations = collect_model_override_declarations(
+                    "GptOssForCausalLM",
+                    args,
+                    hf_config=SimpleNamespace(quantization_config=config),
+                )
+                declared = {k: v for _, d in declarations for k, v in d.items()}
+                self.assertEqual(
+                    declared["attention_backend"] == "fa4", kv_dtype == torch.bfloat16
+                )
+
+    def test_gpt_oss_sm120_drafts_fa4_cannot_serve_stay_on_triton(self):
+        """FA4 fails to start with a tree draft at page_size > 1 and with an FP8
+        draft KV cache. Only the tree draft moves the target to Triton too."""
+        for topk, draft_kv, expected in (
+            (1, None, ("fa4", None)),
+            (4, None, ("triton", None)),
+            (1, "fp8_e4m3", ("fa4", "triton")),
+        ):
+            args = SimpleNamespace(
+                dtype="auto",
+                kv_cache_dtype="bf16",
+                moe_runner_backend="triton",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_algorithm="EAGLE3",
+                speculative_eagle_topk=topk,
+                speculative_draft_attention_backend=None,
+                speculative_draft_kv_cache_dtype=draft_kv,
+            )
+            with (
+                self.subTest(topk=topk, draft_kv=draft_kv),
+                override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
+            ):
+                declarations = collect_model_override_declarations(
+                    "GptOssForCausalLM", args, hf_config=None
+                )
+                declared = {k: v for _, d in declarations for k, v in d.items()}
+                self.assertEqual(
+                    (
+                        declared["attention_backend"],
+                        declared.get("speculative_draft_attention_backend"),
+                    ),
+                    expected,
+                )
 
     def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
         from sglang.srt.arg_groups import overrides as overrides_module
@@ -3345,6 +3435,7 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
         server_args = SimpleNamespace(
             device="cpu" if arch == "cpu" else "cuda",
             swa_full_tokens_ratio=0.5,
+            mm_enable_dp_encoder=None,
             moe_a2a_backend="none",
             moe_runner_backend=moe_runner_backend,
             _model_config=SimpleNamespace(
@@ -3474,6 +3565,103 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
                 declare(device="cuda")
         with self.assertRaisesRegex(ValueError, "DP attention"):
             declare(attn_dp_size=2)
+
+
+class TestNexN3ModelOverrides(CustomTestCase):
+    def _run_overrides(self, *, bundled_dspark=False, **overrides):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            **{"tp_size": 8, "moe_a2a_backend": "none", **overrides},
+        )
+        text_config = SimpleNamespace(
+            n_dense_layers=3, dspark_block_size=8 if bundled_dspark else None
+        )
+        args._model_config = SimpleNamespace(hf_text_config=text_config)
+        with override_platform(is_cuda=True, is_hip=False):
+            return nex_n3_module._nex_n3_overrides(args, text_config)
+
+    def test_dense_ffn_is_replicated_only_at_attention_tp_1(self):
+        """Dense FFN layers run per rank when attention DP or a MoE all-to-all keeps
+        each rank on its own rows; a wider attention TP is left for the model build
+        to report."""
+        for kwargs, expected in (
+            (dict(attn_dp_size=8), {"moe_dense_tp_size": 1}),
+            (dict(tp_size=1, moe_a2a_backend="deepep"), {"moe_dense_tp_size": 1}),
+            (dict(attn_dp_size=2, moe_a2a_backend="deepep"), {}),
+            (dict(attn_dp_size=8, moe_dense_tp_size=8), {}),
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self._run_overrides(**kwargs), expected)
+
+    def test_speculative_decoding_needs_a_matching_draft(self):
+        """Only DSPARK may omit the draft path, and only on a checkpoint bundling its
+        own head, which is no NextN draft."""
+        for kwargs in (
+            dict(speculative_algorithm="DSPARK"),
+            dict(speculative_algorithm="NEXTN", bundled_dspark=True),
+        ):
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, "draft layers"),
+            ):
+                self._run_overrides(**kwargs)
+        self._run_overrides(speculative_algorithm="DSPARK", bundled_dspark=True)
+
+
+class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
+    """BF16 main-KV and index-K rows have their own kernels, so a feature that reads,
+    writes or ships the FP8 rows must be refused at startup."""
+
+    def _validate(self, *, arch="NexN3ForCausalLM", **overrides):
+        replay = overrides.pop("_resolved_overrides", [])
+        args = ServerArgs(
+            model_path=overrides.pop("model_path", "/models/nex-n3"),
+            device="cuda",
+            kv_cache_dtype=overrides.pop("kv_cache_dtype", "fp8_e4m3"),
+            dsv4_attn_backend="flashmla",
+            **overrides,
+        )
+        args._resolved_overrides = replay
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch])
+        )
+        with override_platform(is_cuda=True, is_sm120=False):
+            deepseek_v4_hook.validate_deepseek_v4_bf16_cache(args)
+
+    def test_bf16_rows_are_served_for_nex_n3_only(self):
+        v4 = dict(arch="DeepseekV4ForCausalLM", kv_cache_dtype="bfloat16")
+        self._validate(kv_cache_dtype="bfloat16", enable_bf16_indexer=True)
+        # Other architectures keep their own BF16 pools, and an instance connector
+        # has no hf_config to judge.
+        self._validate(arch="LlamaForCausalLM", kv_cache_dtype="bfloat16")
+        self._validate(model_path="instance://127.0.0.1:8000", **v4)
+        with self.assertRaisesRegex(ValueError, "DeepseekV4ForCausalLM"):
+            self._validate(**v4)
+
+    def test_refuses_readers_of_the_fp8_rows(self):
+        shared = (
+            ("speculative decoding", dict(speculative_algorithm="NEXTN")),
+            ("PD disaggregation", dict(disaggregation_mode="prefill")),
+            ("HiCache", dict(enable_hierarchical_cache=True)),
+            ("LMCache", dict(enable_lmcache=True)),
+            ("context parallel", dict(dcp_size=2)),
+        )
+        # A replay that resolution turned on is a declaration, not a record field.
+        replay = [("resolution", {"enable_decoder_swa_bounded_replay": True})]
+        for option, refused in (
+            (
+                dict(kv_cache_dtype="bfloat16"),
+                (*shared, ("SWA bounded replay", dict(_resolved_overrides=replay))),
+            ),
+            (dict(enable_bf16_indexer=True), shared),
+        ):
+            for feature, kwargs in refused:
+                with (
+                    self.subTest(option=option, feature=feature),
+                    self.assertRaisesRegex(ValueError, feature),
+                ):
+                    self._validate(**option, **kwargs)
 
 
 if __name__ == "__main__":

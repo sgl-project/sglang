@@ -367,7 +367,7 @@ struct FusedFp8QkvKvCache {
       const uint64_t total_work = static_cast<uint64_t>(num_tokens) * total_vecs;
       const bool slot_fits_u31 = (page_size == 1) || (S.unwrap() < (1LL << 31));
       if (total_vecs > 0 && total_work < (1ULL << 31) && slot_fits_u31) {
-        const auto flat_params = FusedQkvFlatParams{
+        auto flat_params = FusedQkvFlatParams{
             .q = q_ptr,
             .k = k.data_ptr(),
             .v = v.data_ptr(),
@@ -383,8 +383,6 @@ struct FusedFp8QkvKvCache {
             .k_cache_stride = k_cache_stride,
             .v_cache_stride = v_cache_stride,
             .reserved_skip_index = reserved_skip_index,
-            .page_size_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(page_size)),
-            .head_dim_vec_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(head_dim / 16)),
             .total_vecs_div = device::math::fast_mod_div_u32_t(total_vecs),
             .head_dim = static_cast<uint32_t>(head_dim),
             .num_tokens = num_tokens,
@@ -392,6 +390,10 @@ struct FusedFp8QkvKvCache {
             .kv_vecs = kv_vecs,
             .total_vecs_per_token = total_vecs,
         };
+        if (page_size > 1) {
+          flat_params.page_size_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(page_size));
+          flat_params.head_dim_vec_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(head_dim / 16));
+        }
         constexpr uint32_t kFlatBlockSize = 256u;
         const uint32_t blocks = static_cast<uint32_t>(div_ceil(total_work, static_cast<uint64_t>(kFlatBlockSize)));
         auto launch_flat = [&]<typename IdxT, bool kQuantizeQ>() {

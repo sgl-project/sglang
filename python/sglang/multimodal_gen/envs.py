@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_SYNC_STAGE_PROFILING: bool
     SGLANG_PERF_LOG_DIR: str | None
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool
+    SGLANG_AUTO_RESIDENCY_CACHE: bool
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool
@@ -209,7 +210,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_AITER_FP8_ATTN: bool
     SGLANG_MAGI2_FP8_ATTN: str
     SGLANG_MAGI2_SM90_EP_OVERLAP: bool
-    SGLANG_MAGI2_SM90_EP_DIRECT: bool
     SGLANG_MAGI2_SOL_ATTN_BETA: str
     SGLANG_MAGI2_SM103_EP_OVERLAP: bool
     SGLANG_MAGI2_BASE_TIER: str
@@ -385,6 +385,9 @@ _register_str("SGLANG_PERF_LOG_DIR")
 # under `--performance-mode auto` with server warmup. Set to disable the
 # promotion without giving up the rest of the auto performance policy.
 _register_bool("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY")
+# Enable the disk cache for auto-residency warmup calibration measurements.
+# Set to 0/false to force fresh probes without reading or writing cache files.
+_register_bool("SGLANG_AUTO_RESIDENCY_CACHE", "true")
 # Plan slots in the MiniMax-H3 --minimax-h3-adaln-online GPU slab
 # (9.25 MiB per slot-timestep; 64 x width 4 = 2.31 GiB). A request needs
 # up to num_inference_steps slots; the default covers the 50-step
@@ -606,7 +609,6 @@ _register_str("SGLANG_MAGI2_FP8_ATTN", "")
 # MAGI-2 Base: overlap NCCL all-to-all with independent experts on Hopper EP8
 # or B300 EP4. Enable the corresponding flag on all ranks.
 _register_bool("SGLANG_MAGI2_SM90_EP_OVERLAP")
-_register_bool("SGLANG_MAGI2_SM90_EP_DIRECT")
 # ROCm (gfx950): opt-in AITER Sol-Attn (arXiv 2607.24027) sparse+pooled routing
 # threshold beta for MAGI-2-Base in quality="high" (exact/lossless always stay
 # dense). Empty/0/false/off disables sparse routing; 1/true selects beta=1.0;

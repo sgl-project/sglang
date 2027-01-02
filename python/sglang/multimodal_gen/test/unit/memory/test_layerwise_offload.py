@@ -1770,7 +1770,7 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     assert [m.resident_layers for m in module.layerwise_offload_managers] == [1, 2]
     with pytest.raises(ValueError, match="group count"):
         module.set_layerwise_residency_layout((0,), (RESIDENCY_POLICY_LEADING,))
-    module.restore_layerwise_residency_layout(*previous)
+    module.set_layerwise_residency_layout(*previous)
     assert [m.resident_layers for m in module.layerwise_offload_managers] == [0, 0]
 
     assert module.set_layerwise_pinned_layers(((), (0, 1))) == ((), ())
@@ -1799,7 +1799,7 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
 
     module.release_layerwise_pins_outside(((), (1, 2)))
     assert module.layerwise_pinned_layers() == ((), (1,))
-    module.restore_layerwise_pinned_layers(((), ()))
+    module.set_layerwise_pinned_layers(((), ()))
     gc.collect()
     assert budget.committed_bytes == 0
 
@@ -2928,20 +2928,26 @@ def test_an_update_never_writes_into_a_tensor_it_was_handed(tmp_path, monkeypatc
     first = checkpoint(1.0)
     assert update(first).data_ptr() == first.data_ptr()
     assert not manager.cpu_weight_is_writable(name)
+    assert manager.mapped_layer_bytes() == {0: _BLOCK_BYTES}
     # a caller's tensor, then a device one, replace the mapping
     anonymous = torch.full((8, 8), 2.0)
     assert update(anonymous).data_ptr() == anonymous.data_ptr()
     assert not manager.cpu_weight_is_writable(name)
+    assert manager.mapped_layer_bytes() == {}
     if torch.cuda.is_available():
         own = update(torch.full((8, 8), 3.0, device="cuda"))
         assert manager.cpu_weight_is_writable(name)
+        assert manager.mapped_layer_bytes() == {}
         assert update(torch.full((8, 8), 4.0, device="cuda")) is own
         own.fill_(5.0)
         assert update(own) is own and manager.cpu_weight_is_writable(name)
+        assert manager.mapped_layer_bytes() == {}
     second = checkpoint(6.0)
     assert update(second).data_ptr() == second.data_ptr()
     assert not manager.cpu_weight_is_writable(name)
+    assert manager.mapped_layer_bytes() == {0: _BLOCK_BYTES}
     assert torch.equal(update(torch.full((8, 8), 7.0)), torch.full((8, 8), 7.0))
+    assert manager.mapped_layer_bytes() == {}
     assert torch.equal(first, torch.full((8, 8), 1.0))
     assert torch.equal(anonymous, torch.full((8, 8), 2.0))
     assert torch.equal(second, torch.full((8, 8), 6.0))
@@ -3213,23 +3219,56 @@ def test_a_non_contiguous_mapped_weight_keeps_its_layout(tmp_path, monkeypatch):
 
 
 def test_refitting_a_mapped_weight_updates_the_store(tmp_path, monkeypatch):
-    """A refit must reach a mapped weight without writing to the checkpoint."""
+    """A refit must reach a mapped weight without writing to the checkpoint,
+    and anonymous CPU or owned host replacements must leave mapped_layer_bytes."""
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
     path = tmp_path / "weights.bin.0"
     manager = _mapped_manager(
-        tmp_path, monkeypatch, available_gib=0.001, pin_budget_bytes=0
+        tmp_path, monkeypatch, available_gib=0.001, pin_budget_bytes=0, num_blocks=2
     )
-    name = "blocks.0.weight"
-    assert manager._weight_metadata[0][name]["mapped"] is True
+    name0 = "blocks.0.weight"
+    name1 = "blocks.1.weight"
+    assert manager._weight_metadata[0][name0]["mapped"] is True
+    assert manager.mapped_layer_bytes() == {0: _BLOCK_BYTES, 1: _BLOCK_BYTES}
     on_disk_before = path.read_bytes()
 
     new_weight = torch.full((8, 8), 3.0)
-    updated = manager.update_cpu_weights({name: new_weight})
+    updated = manager.update_cpu_weights({name0: new_weight})
 
-    assert updated == {name}
-    assert torch.equal(manager._mapped_cpu_weights[0][name], new_weight)
+    assert updated == {name0}
+    assert torch.equal(manager._mapped_cpu_weights[0][name0], new_weight)
     assert path.read_bytes() == on_disk_before, "the checkpoint was written to"
+    assert manager.mapped_layer_bytes() == {1: _BLOCK_BYTES}
+
+    # Replacing a mapped weight via a device tensor allocates a manager-owned
+    # host buffer; it must not remain counted as a file-backed mapping either.
+    owned_src = torch.full((8, 8), 4.0)
+    if torch.cuda.is_available():
+        gpu_update = owned_src.to("cuda")
+    else:
+
+        class _FakeDeviceTensor:
+            def __init__(self, data: torch.Tensor) -> None:
+                self._data = data
+                self.shape = data.shape
+                self.dtype = data.dtype
+                self.device = SimpleNamespace(type="cuda")
+
+            def detach(self):
+                return self
+
+            def is_contiguous(self) -> bool:
+                return True
+
+        gpu_update = _FakeDeviceTensor(owned_src)
+        monkeypatch.setattr(
+            manager, "_issue_host_copy", lambda dst, src: dst.copy_(src._data)
+        )
+    assert manager.update_cpu_weights({name1: gpu_update}) == {name1}
+    assert manager.cpu_weight_is_writable(name1)
+    assert torch.equal(manager._mapped_cpu_weights[1][name1], owned_src)
+    assert manager.mapped_layer_bytes() == {}
 
 
 def test_layerwise_tuning_defaults_match_the_group():
@@ -3399,6 +3438,76 @@ def test_parking_happens_when_the_headroom_is_small(monkeypatch):
     _headroom(monkeypatch, 0)
     comp.park_non_layer_weights()
     assert comp._parked_non_layer_weights
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "pin_fails", [False, True], ids=["pinned_async", "pin_fallback_sync"]
+)
+def test_non_layer_parking_pin_and_restore_mode(monkeypatch, pin_fails):
+    """Opt-in pinned parking pins copies for async restore and falls back to sync."""
+    comp = _ParkableResidentComponent(4).cuda()
+    comp.configure_layerwise_offload(
+        _server_args(performance_mode="memory", pin_cpu_memory=True)
+    )
+    comp.pin_parked_non_layer_weights = True
+    _headroom(monkeypatch, 0)
+    with torch.no_grad():
+        comp.non_layer.copy_(torch.tensor([1.5, -2.25], device=comp.non_layer.device))
+    original = comp.non_layer.detach().clone()
+
+    pin_attempts = 0
+    if pin_fails:
+
+        def fail_pin_memory(_tensor, *args, **kwargs):
+            nonlocal pin_attempts
+            pin_attempts += 1
+            raise RuntimeError("pinning unavailable")
+
+        monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin_memory)
+
+    comp.park_non_layer_weights()
+    host_tensor = comp._parked_non_layer_weights["non_layer"]
+    assert host_tensor.device.type == "cpu"
+    assert host_tensor.is_pinned() is (not pin_fails)
+    if pin_fails:
+        assert pin_attempts == 1
+
+    non_blocking_calls = []
+    original_to = torch.Tensor.to
+
+    def record_transfer(tensor, *args, **kwargs):
+        if tensor is host_tensor:
+            non_blocking_calls.append(bool(kwargs.get("non_blocking", False)))
+        return original_to(tensor, *args, **kwargs)
+
+    syncs = 0
+    orig_current_stream = torch.cuda.current_stream
+
+    class _StreamProxy:
+        def __init__(self, stream):
+            self._stream = stream
+
+        def synchronize(self):
+            nonlocal syncs
+            syncs += 1
+            return self._stream.synchronize()
+
+        def __getattr__(self, name):
+            return getattr(self._stream, name)
+
+    monkeypatch.setattr(torch.Tensor, "to", record_transfer)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device=None: _StreamProxy(orig_current_stream(device)),
+    )
+
+    comp.restore_non_layer_weights()
+    assert non_blocking_calls == [not pin_fails]
+    assert syncs == (0 if pin_fails else 1)
+    assert comp.non_layer.device == original.device
+    assert torch.equal(comp.non_layer, original)
 
 
 def test_host_copies_are_given_back_when_room_appears(monkeypatch):
