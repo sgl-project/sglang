@@ -370,6 +370,8 @@ export const config = (() => {
         } else {
           if (value === 'xeon') {
             next.strategy = ['tp'];
+          } else if (prev.hardware === 'xeon') {
+            next.strategy = options.strategy.items.filter(item => item.default).map(item => item.id);
           }
           if ((prev.reasoning || []).length === 0) {
             next.reasoning = options.reasoning.items.filter(item => item.default).map(item => item.id);

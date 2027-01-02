@@ -88,7 +88,7 @@ export const config = (() => {
         mi300x: { tp: 8 },
         mi325x: { tp: 8 },
         mi355x: { tp: 8 },
-        xeon: { tp: 3 }
+        xeon: { tp: 6 }
       },
       '20b': {
         baseName: '20b',

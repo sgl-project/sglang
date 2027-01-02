@@ -59,7 +59,7 @@ export const config = (() => {
       mi300x: { tp: 1 },
       mi325x: { tp: 1 },
       mi355x: { tp: 1 },
-      xeon: { tp: 3 }
+      xeon: { tp: 6 }
     }
   };
 
@@ -108,6 +108,10 @@ export const config = (() => {
 
     // TP setting
     cmd += ` \\\n  --tp ${hwConfig.tp}`;
+
+    if (isXeon && modelSize === '30b') {
+      cmd += ` \\\n  --mem-fraction-static 0.8`;
+    }
 
     // EP settings
     const ep = hwConfig.ep || (quantization === 'nvfp4' ? 1 : null);
