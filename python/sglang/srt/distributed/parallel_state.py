@@ -564,6 +564,14 @@ class GroupCoordinator:
         assert self.cpu_group is not None
         assert self.device_group is not None
 
+        self._npu_graph_staging = None
+        if _is_npu:
+            from sglang.srt.distributed.device_communicators.npu_tms_collectives import (
+                GraphCollectiveStaging,
+            )
+
+            self._npu_graph_staging = GraphCollectiveStaging(self.device_group)
+
         # Import communicators
         self.use_pynccl = use_pynccl
         self.use_mscclpp = use_mscclpp
@@ -1307,6 +1315,9 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if self._npu_graph_staging is not None:
+            self._npu_graph_staging.reduce_scatter_tensor(output, input)
+            return output
         if _is_npu and reduce_scatter_as_all_reduce(self, output, input):
             return output
 
@@ -1528,6 +1539,9 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        if self._npu_graph_staging is not None:
+            self._npu_graph_staging.all_gather_into_tensor(output, input)
+            return
         # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4
         # and partition-pair TP4/TP6/TP8.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
