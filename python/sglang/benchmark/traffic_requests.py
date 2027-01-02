@@ -895,6 +895,7 @@ async def async_request_truss(
 
         output = RequestFuncOutput.init_new(request_func_input)
 
+        usage_tracker = _StreamingUsageTracker(output, request_func_input.output_len)
         generated_text = ""
         st = time.perf_counter()
         timer = _TokenTimer(output, st)
@@ -909,8 +910,12 @@ async def async_request_truss(
                             continue
                         data = json.loads(payload_bytes)
 
-                        # A last usage-summary chunk may carry no text.
-                        text = data["choices"][0]["text"]
+                        # The final usage summary may have no text choices.
+                        choices = data["choices"]
+                        usage_tracker.record(data, choices)
+                        if not choices and isinstance(data.get("usage"), dict):
+                            continue
+                        text = choices[0]["text"]
                         if text:
                             timer.record()
                             generated_text += text
@@ -918,7 +923,7 @@ async def async_request_truss(
                     output.generated_text = generated_text
                     output.success = True
                     output.latency = latency
-                    output.output_len = request_func_input.output_len
+                    output.output_len = usage_tracker.output_len
                 else:
                     output.error = (
                         (response.reason or "") + ": " + (await response.text())

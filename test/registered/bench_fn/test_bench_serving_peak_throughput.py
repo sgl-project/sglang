@@ -25,6 +25,7 @@ from sglang.benchmark.traffic_requests import (
     async_request_openai_completions,
     async_request_openai_embeddings,
     async_request_sglang_generate,
+    async_request_truss,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -354,6 +355,37 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
             ),
         ]:
             self.assertFalse(bad.success)
+
+    def test_truss_uses_reported_completion_tokens(self):
+        path = "/v1/models/model:predict"
+        text = {"choices": [{"text": "Paris."}]}
+        usage = {"usage": {"completion_tokens": 3}}
+        for chunks in ([{**text, **usage}], [text, {"choices": [], **usage}]):
+            with self.subTest(chunks=chunks):
+                out = _run_sse_request(async_request_truss, path, chunks)
+                self.assertTrue(out.success, msg=out.error)
+                self.assertEqual(out.generated_text, "Paris.")
+                self.assertTrue(out.output_len_reported)
+                metrics, _ = calculate_metrics(
+                    None, [out], 1.0, _WordTokenizer(), "truss"
+                )
+                self.assertEqual(metrics.total_output, 3)
+
+    def test_truss_distinguishes_zero_from_missing_usage(self):
+        for usage, expected in [({"completion_tokens": 0}, 0), (None, 128)]:
+            with self.subTest(usage=usage):
+                body = {"choices": [{"text": ""}]}
+                if usage is not None:
+                    body["usage"] = usage
+                out = _run_json_request(
+                    async_request_truss,
+                    "/v1/models/model:predict",
+                    body,
+                    disable_stream=True,
+                )
+                self.assertTrue(out.success, msg=out.error)
+                self.assertEqual(out.output_len, expected)
+                self.assertEqual(out.output_len_reported, usage is not None)
 
     def test_native_stream_without_completion_tokens_and_token_only_timing(self):
         out_no_usage = _run_sse_request(
