@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
+_SMALL_FIELD_COPY_VECTORIZED = envs.SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED.get()
 
 
 def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
@@ -68,7 +69,11 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
             return
         from sglang.kernels.ops.memory.small_field_copy import cached_small_field_copy
 
-        if cached_small_field_copy(dsts, srcs):
+        if cached_small_field_copy(
+            dsts,
+            srcs,
+            vectorized=_SMALL_FIELD_COPY_VECTORIZED,
+        ):
             return
         from sglang.kernels.ops.memory.small_copy import try_small_copy
 

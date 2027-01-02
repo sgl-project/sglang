@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -297,8 +299,7 @@ struct FusedFp8QkvKvCache {
       int64_t reserved_skip_index) {
     using namespace host;
     const bool quantize_q = q.has_value();
-    RuntimeCheck(
-        quantize_q == q_out.has_value(), "fused_fp8_qkv_kv_cache: q and q_out must both be given or both omitted");
+    CHECK_HOST(quantize_q == q_out.has_value());
 
     auto N = SymbolicSize{"num_tokens"};
     auto Dkv = SymbolicSize{"kv_dim"};
@@ -335,15 +336,16 @@ struct FusedFp8QkvKvCache {
 
     const uint32_t num_tokens = static_cast<uint32_t>(N.unwrap());
     const uint32_t kv_dim = static_cast<uint32_t>(Dkv.unwrap());
+    const auto num_slots = S.unwrap();
     const int64_t k_stride = SK.unwrap();
     const int64_t v_stride = SV.unwrap();
     const int64_t k_cache_stride = SKC.unwrap();
     const int64_t v_cache_stride = SVC.unwrap();
-    RuntimeCheck(num_tokens > 0, "fused_fp8_qkv_kv_cache: num_tokens must be > 0, got ", num_tokens);
-    RuntimeCheck(
-        page_size >= 1 && head_dim >= 1 && kv_dim % head_dim == 0 &&
-            (page_size == 1 || (k_cache_stride == kv_dim && v_cache_stride == kv_dim)),
-        "fused_fp8_qkv_kv_cache: bad paged geometry");
+    CHECK_HOST(num_tokens > 0 && num_slots > 0) << num_tokens << ' ' << num_slots;
+    CHECK_HOST(page_size >= 1 && num_slots % page_size == 0) << page_size << ' ' << num_slots;
+    CHECK_HOST(head_dim >= 1 && kv_dim % head_dim == 0) << head_dim << ' ' << kv_dim;
+    CHECK_HOST(page_size == 1 || (k_cache_stride == kv_dim && v_cache_stride == kv_dim))
+        << k_cache_stride << ' ' << v_cache_stride << ' ' << kv_dim;
 
     auto fits = [&](int vec) {
       const int in_bytes = vec * static_cast<int>(sizeof(T));
@@ -365,7 +367,7 @@ struct FusedFp8QkvKvCache {
       const uint32_t kv_vecs = kv_dim / 16u;
       const uint32_t total_vecs = q_vecs + 2u * kv_vecs;
       const uint64_t total_work = static_cast<uint64_t>(num_tokens) * total_vecs;
-      const bool slot_fits_u31 = (page_size == 1) || (S.unwrap() < (1LL << 31));
+      const bool slot_fits_u31 = (page_size == 1) || (num_slots < (1LL << 31));
       if (total_vecs > 0 && total_work < (1ULL << 31) && slot_fits_u31) {
         auto flat_params = FusedQkvFlatParams{
             .q = q_ptr,

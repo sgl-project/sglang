@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -15,6 +16,8 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+_SUPPORTED_FUSED_ROPE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 @cache_once
@@ -64,6 +67,22 @@ def _jit_fused_rope_module(
     q_dtype: torch.dtype,
     q_out_dtype: Optional[torch.dtype] = None,
 ) -> Module:
+    if (
+        dtype not in _SUPPORTED_FUSED_ROPE_DTYPES
+        or q_dtype not in _SUPPORTED_FUSED_ROPE_DTYPES
+    ):
+        raise ValueError(
+            f"Unsupported fused RoPE dtypes: q={q_dtype}, k={dtype}; "
+            f"expected one of {_SUPPORTED_FUSED_ROPE_DTYPES}"
+        )
+    if q_out_dtype is not None:
+        if q_out_dtype not in (torch.float8_e4m3fn, q_dtype, dtype):
+            raise ValueError(
+                f"Unsupported q_out dtype {q_out_dtype}; "
+                f"expected float8_e4m3fn, {q_dtype}, or {dtype}"
+            )
+        if q_out_dtype == torch.float8_e4m3fn and current_arch().cuda is None:
+            raise RuntimeError("fused_rope fp8 q_out requires CUDA")
     # q_dtype supports a same-size mixed-dtype q, e.g. fp16 q with bf16 k;
     # k/v/caches use dtype. q_out_dtype (any size, e.g. fp8) is what run_rope_qout
     # writes the rotated q as.
@@ -137,18 +156,8 @@ def rotary_embedding(
     return query, key
 
 
-@dataclass
-class FusedSetKVBufferArg:
-    """
-    value : Optional[torch.Tensor]
-        Value tensor, shape: ``(nnz, num_v_heads * head_size)``.
-    k_buffer : Optional[torch.Tensor]
-        Buffer for keys, shape: ``(nnz, num_k_heads * head_size)``.
-    v_buffer : Optional[torch.Tensor]
-        Buffer for values, shape: ``(nnz, num_v_heads * head_size)``.
-    cache_loc : Optional[torch.Tensor]
-        Cache location tensor, used for indexing kv cache.
-    """
+class FusedSetKVBufferArg(msgspec.Struct):
+    """KV-cache targets for fused RoPE + KV store."""
 
     value: torch.Tensor
     k_buffer: torch.Tensor
@@ -156,7 +165,33 @@ class FusedSetKVBufferArg:
     cache_loc: torch.Tensor
 
 
-@register_custom_op(mutates_args=["q", "k"])
+@register_custom_op(op_name="apply_rope_inplace", mutates_args=["q", "k"])
+def _apply_rope_inplace(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    is_neox: bool,
+    rope_dim: int,
+) -> None:
+    module = _jit_fused_rope_module(is_neox, rope_dim, k.dtype, q.dtype)
+    module.run_rope(q, k, cos_sin_cache, positions)
+
+
+@register_custom_op(op_name="apply_rope_qout", mutates_args=["k", "q_out"])
+def _apply_rope_qout(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_out: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    is_neox: bool,
+    rope_dim: int,
+) -> None:
+    module = _jit_fused_rope_module(is_neox, rope_dim, k.dtype, q.dtype, q_out.dtype)
+    module.run_rope_qout(q, k, q_out, cos_sin_cache, positions)
+
+
 def apply_rope_inplace(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -186,15 +221,9 @@ def apply_rope_inplace(
     """
     rope_dim = rope_dim or cos_sin_cache.size(-1)
     if q_out is not None:
-        # The JIT fp8 casts cover e4m3 only (sgl_kernel/type.cuh).
-        assert q_out.dtype in (torch.float8_e4m3fn, q.dtype, k.dtype), q_out.dtype
-        module = _jit_fused_rope_module(
-            is_neox, rope_dim, k.dtype, q.dtype, q_out.dtype
-        )
-        module.run_rope_qout(q, k, q_out, cos_sin_cache, positions)
+        _apply_rope_qout(q, k, q_out, cos_sin_cache, positions, is_neox, rope_dim)
         return
-    module = _jit_fused_rope_module(is_neox, rope_dim, k.dtype, q.dtype)
-    module.run_rope(q, k, cos_sin_cache, positions)
+    _apply_rope_inplace(q, k, cos_sin_cache, positions, is_neox, rope_dim)
 
 
 @register_custom_op(mutates_args=["q", "k", "k_cache", "v_cache"])
@@ -266,7 +295,8 @@ def apply_rope_with_cos_sin_cache_inplace(
             apply_rope_inplace); not combined with fused_args.
     """
     if fused_args is not None:
-        assert q_out is None, "q_out is not supported with the fused KV store"
+        if q_out is not None:
+            raise ValueError("q_out is not supported with the fused KV store")
         apply_rope_inplace_with_kvcache(
             q,
             k,

@@ -89,8 +89,8 @@ __global__ void fixup_zero_kv_rows_kernel(
   if (tok >= tok_end) return;
 
   // Each block handles one token: zero out[tok] and set lse[tok] = -inf.
-  vec_zero_fill(out + tok * out_stride, out_stride);
-  vec_neginf_fill(lse + tok * lse_stride, lse_stride);
+  vec_zero_fill(out + static_cast<int64_t>(tok) * out_stride, out_stride);
+  vec_neginf_fill(lse + static_cast<int64_t>(tok) * lse_stride, lse_stride);
 }
 
 // -- host launcher ---------------------------------------------------------
@@ -108,22 +108,20 @@ void fixup_zero_kv_rows(
   auto total_tokens = SymbolicSize{"total_tokens"};
   auto num_heads = SymbolicSize{"num_heads"};
   auto v_head_dim = SymbolicSize{"v_head_dim"};
-  auto batch_size_plus_1 = SymbolicSize{"batch_size_plus_1"};
   auto device = SymbolicDevice{};
   device.set_options<kDLGPU>();
 
   TensorMatcher({total_tokens, num_heads, v_head_dim}).with_dtype<OutT>().with_device(device).verify(out);
   TensorMatcher({total_tokens, num_heads}).with_dtype<float>().with_device(device).verify(lse);
   TensorMatcher({batch_size}).with_dtype<int32_t>().with_device(device).verify(kv_lens);
-  TensorMatcher({batch_size_plus_1}).with_dtype<int32_t>().with_device(device).verify(cum_seq_lens);
+  const auto bs = batch_size.unwrap();
+  TensorMatcher({bs + 1}).with_dtype<int32_t>().with_device(device).verify(cum_seq_lens);
 
-  const int bs = static_cast<int>(batch_size.unwrap());
   const int nh = static_cast<int>(num_heads.unwrap());
   const int vd = static_cast<int>(v_head_dim.unwrap());
 
   // Grid: one block per (token, sequence). X = max tokens in any seq.
-  const int blocks_x = static_cast<int>(max_seq_len);
-  dim3 grid(blocks_x, bs);
+  dim3 grid(static_cast<uint32_t>(max_seq_len), static_cast<uint32_t>(bs));
   dim3 block(kFixupBlockSize);
 
   LaunchKernel(grid, block, device.unwrap())(

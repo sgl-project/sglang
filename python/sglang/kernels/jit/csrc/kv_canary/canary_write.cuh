@@ -1,7 +1,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck
+#include <sgl_kernel/utils.h>   // For CHECK_HOST
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
 
@@ -362,8 +362,8 @@ void canary_write_step_cuda(
     tvm::ffi::TensorView input_ids,
     tvm::ffi::TensorView positions,
     tvm::ffi::TensorView out_cache_loc,
-    int64_t kernel_kind,
-    int64_t enable_write_input_assert,
+    int32_t kernel_kind,
+    bool enable_write_input_assert,
     const tvm::ffi::Optional<tvm::ffi::TensorView> expected_input_tokens,
     const tvm::ffi::Optional<tvm::ffi::TensorView> expected_input_positions,
     tvm::ffi::TensorView violation_ring,
@@ -376,8 +376,8 @@ void canary_write_step_cuda(
     tvm::ffi::TensorView real_kv_buf_2,
     tvm::ffi::TensorView real_kv_buf_3,
     tvm::ffi::TensorView real_kv_source_params,
-    int64_t num_sources,
-    int64_t real_kv_hash_mode) {
+    int32_t num_sources,
+    int32_t real_kv_hash_mode) {
   using namespace host;
 
   SymbolicSize N_write_reqs = {"write_req_capacity"};
@@ -387,63 +387,61 @@ void canary_write_step_cuda(
 
   const LabelRows labels = match_label_rows(canary_buf, device_);
 
-  // write_offsets has shape [write_req_capacity + 1]; the length relationship is pinned by the
-  // RuntimeCheck below, this matcher pins dtype + device.
-  SymbolicSize N_write_offsets = {"write_offsets_len"};
-  TensorMatcher({N_write_offsets}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(write_offsets);
-  TensorMatcher({N_write_reqs}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(write_seed_slot_indices);
-  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(write_num_valid_reqs);
+  TensorMatcher({N_write_reqs})  //
+      .with_dtype<int64_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(write_seed_slot_indices);
+  const auto write_req_capacity = N_write_reqs.unwrap();
+  TensorMatcher({write_req_capacity + 1})  //
+      .with_dtype<int64_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(write_offsets);
+  TensorMatcher({1})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(write_num_valid_reqs)
+      .verify(violation_write_index)
+      .verify(enable_chain_position_assert);
 
-  TensorMatcher({N_tokens})
+  TensorMatcher({N_tokens})  //
       .with_dtype<int64_t>()
       .with_device<kDLGPU>(device_)
       .verify(input_ids)
       .verify(positions)
       .verify(out_cache_loc);
-  const bool enable_write_input_assert_bool = (enable_write_input_assert != 0);
-  RuntimeCheck(
-      enable_write_input_assert_bool == expected_input_tokens.has_value(),
-      "canary_write: expected_input_tokens presence must match enable_write_input_assert");
-  RuntimeCheck(
-      enable_write_input_assert_bool == expected_input_positions.has_value(),
-      "canary_write: expected_input_positions presence must match enable_write_input_assert");
-  if (enable_write_input_assert_bool) {
-    TensorMatcher({N_tokens})
+  CHECK_HOST(enable_write_input_assert == expected_input_tokens.has_value());
+  CHECK_HOST(enable_write_input_assert == expected_input_positions.has_value());
+  if (enable_write_input_assert) {
+    TensorMatcher({N_tokens})  //
         .with_dtype<int64_t>()
         .with_device<kDLGPU>(device_)
         .verify(expected_input_tokens.value())
         .verify(expected_input_positions.value());
   }
 
-  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(violation_write_index);
-  SymbolicSize N_ring = {"ring_capacity"};
-  TensorMatcher({N_ring, static_cast<int64_t>(kViolationFields)})
+  TensorMatcher({-1, kViolationFields})  //
       .with_dtype<int64_t>()
       .with_device<kDLGPU>(device_)
       .verify(violation_ring);
-  TensorMatcher({1})
+  TensorMatcher({1})  //
       .with_dtype<int64_t>()
       .with_device<kDLGPU>(device_)
       .verify(slot_run_counter)
       .verify(kernel_run_counter);
-  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(enable_chain_position_assert);
 
-  const int32_t write_req_capacity = static_cast<int32_t>(N_write_reqs.unwrap());
-  const int32_t ring_capacity = static_cast<int32_t>(N_ring.unwrap());
   const DLDevice device = device_.unwrap();
 
-  RuntimeCheck(
-      write_offsets.size(0) == static_cast<int64_t>(write_req_capacity) + 1,
-      "canary_write: write_offsets.size(0) must equal write_req_capacity + 1 (",
-      static_cast<int64_t>(write_req_capacity) + 1,
-      "), got ",
-      write_offsets.size(0));
-
   WriteKernelParams p{};
-  RuntimeCheck(observations.has_value() == prefix_lens.has_value(), "missing prefix observation inputs");
+  CHECK_HOST(observations.has_value() == prefix_lens.has_value());
   if (observations.has_value()) {
-    TensorMatcher({N_write_reqs, 2}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(observations.value());
-    TensorMatcher({N_write_reqs}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(prefix_lens.value());
+    TensorMatcher({N_write_reqs, 2})  //
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(observations.value());
+    TensorMatcher({N_write_reqs})  //
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(prefix_lens.value());
     p.observations = static_cast<int64_t*>(observations.value().data_ptr());
     p.prefix_lens = static_cast<const int64_t*>(prefix_lens.value().data_ptr());
   }
@@ -454,16 +452,15 @@ void canary_write_step_cuda(
   p.input_ids = static_cast<const int64_t*>(input_ids.data_ptr());
   p.positions = static_cast<const int64_t*>(positions.data_ptr());
   p.out_cache_loc = static_cast<const int64_t*>(out_cache_loc.data_ptr());
-  p.enable_write_input_assert = enable_write_input_assert_bool;
+  p.enable_write_input_assert = enable_write_input_assert;
   p.expected_input_tokens =
-      enable_write_input_assert_bool ? static_cast<const int64_t*>(expected_input_tokens.value().data_ptr()) : nullptr;
-  p.expected_input_positions = enable_write_input_assert_bool
-                                   ? static_cast<const int64_t*>(expected_input_positions.value().data_ptr())
-                                   : nullptr;
+      enable_write_input_assert ? static_cast<const int64_t*>(expected_input_tokens.value().data_ptr()) : nullptr;
+  p.expected_input_positions =
+      enable_write_input_assert ? static_cast<const int64_t*>(expected_input_positions.value().data_ptr()) : nullptr;
   p.violation_sink.ring = static_cast<int64_t*>(violation_ring.data_ptr());
   p.violation_sink.write_index = static_cast<int32_t*>(violation_write_index.data_ptr());
-  p.violation_sink.ring_capacity = ring_capacity;
-  p.violation_sink.kernel_kind = static_cast<int32_t>(kernel_kind);
+  p.violation_sink.ring_capacity = static_cast<int32_t>(violation_ring.size(0));
+  p.violation_sink.kernel_kind = kernel_kind;
   p.slot_run_counter = static_cast<int64_t*>(slot_run_counter.data_ptr());
   p.kernel_run_counter = static_cast<int64_t*>(kernel_run_counter.data_ptr());
   p.enable_chain_position_assert = static_cast<const int32_t*>(enable_chain_position_assert.data_ptr());
@@ -474,7 +471,7 @@ void canary_write_step_cuda(
       real_kv_source_params,
       num_sources,
       device_);
-  p.num_sources = static_cast<int32_t>(num_sources);
+  p.num_sources = num_sources;
   p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
 
   // Grid: one block per write req capacity slot; the kernel early-exits on r >= write_num_valid_reqs[0].

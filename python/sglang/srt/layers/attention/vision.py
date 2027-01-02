@@ -2154,11 +2154,10 @@ class VisionAttention(nn.Module):
 
         # internvl
         if self.qk_normalization and not self.qk_normalization_by_head_size:
+            head_dim_for_norm = head * self.head_size
             # The norm spans every head, so under TP it needs _apply_qk_norm's all-gather.
-            if self.tp_size == 1 and can_use_jit_qk_norm(self.head_size, q.dtype):
+            if self.tp_size == 1 and can_use_jit_qk_norm(head_dim_for_norm, q.dtype):
                 # q: [tokens, head, head_size]  ->  [tokens, embed_dim]
-                head_dim_for_norm = head * self.head_size
-
                 q, k = apply_qk_norm(
                     q=q,
                     k=k,

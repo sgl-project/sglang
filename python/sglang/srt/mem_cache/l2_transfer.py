@@ -8,7 +8,10 @@ from typing import Any, Callable, NamedTuple, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
+from sglang.srt.mem_cache.pool_host.base import (
+    hicache_block_quota_from_env,
+    shared_host_layout_domains,
+)
 from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
@@ -93,7 +96,6 @@ def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) ->
     from sglang.kernels.ops.kvcache.hicache import (
         DEFAULT_BLOCK_QUOTA,
         TMA_BLOCK_QUOTA,
-        hicache_block_quota_from_env,
     )
 
     arch = current_arch()

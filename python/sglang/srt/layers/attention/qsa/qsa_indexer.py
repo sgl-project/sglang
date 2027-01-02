@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
@@ -102,6 +103,17 @@ class QSAIndexer(MultiPlatformOp):
             self.index_head_dim, eps=getattr(config, "rms_norm_eps", 1e-6)
         )
         self._rope_axis_map_cache = None
+        arch = current_arch()
+        self._fused_prep_static_ok = (
+            (arch.cuda is not None or arch.hip is not None)
+            and self.index_head_dim in (64, 128, 256)
+            and self.rotary_emb.rotary_dim % 2 == 0
+            and not getattr(self.rotary_emb, "mrope_interleaved_glm", False)
+            and len(getattr(self.rotary_emb, "mrope_section", None) or ()) in (0, 3)
+        )
+        self._fused_compress_static_ok = (
+            self._fused_prep_static_ok and self.compress_ratio <= 16
+        )
 
     @staticmethod
     def _validate_config(config) -> None:
@@ -140,17 +152,15 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        if not self._fused_prep_static_ok:
+            return False
+        cache = getattr(self.rotary_emb, "cos_sin_cache", None)
         return (
-            not _is_npu
-            and tensor.is_cuda
+            tensor.is_cuda
             and tensor.dtype in (torch.bfloat16, torch.float16)
-            and self.index_head_dim in (64, 128, 256)
-            and self.rotary_emb.rotary_dim % 2 == 0
-            and not getattr(self.rotary_emb, "mrope_interleaved_glm", False)
-            and len(getattr(self.rotary_emb, "mrope_section", None) or ()) in (0, 3)
-            and getattr(self.rotary_emb, "cos_sin_cache", None) is not None
-            and self.rotary_emb.cos_sin_cache.is_cuda
-            and self.rotary_emb.cos_sin_cache.dtype == torch.float32
+            and cache is not None
+            and cache.is_cuda
+            and cache.dtype == torch.float32
         )
 
     def _rope_axis_map(self, device) -> torch.Tensor:
@@ -278,10 +288,10 @@ class QSAIndexer(MultiPlatformOp):
         return self.apply_rope(block_positions, normalized)
 
     def _use_fused_compress(self, pool) -> bool:
-        return getattr(
-            pool, "qsa_rope_position_buffer", None
-        ) is not None and self._use_fused_prep(
-            pool.get_qsa_key_state_buffer(self.layer_id)
+        return (
+            self._fused_compress_static_ok
+            and getattr(pool, "qsa_rope_position_buffer", None) is not None
+            and self._use_fused_prep(pool.get_qsa_key_state_buffer(self.layer_id))
         )
 
     def _fused_compress_store(

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -48,6 +49,8 @@ def _jit_qsa_indexer_module(
             f"Unsupported output dtype {out_dtype} for input dtype {dtype}. "
             "Supported: the input dtype, or float8_e4m3fn"
         )
+    if out_dtype == torch.float8_e4m3fn and current_arch().cuda is None:
+        raise RuntimeError("qsa_indexer fp8 output requires a CUDA device")
     if head_dim not in (64, 128, 256):
         raise RuntimeError(
             f"Unsupported index head_dim {head_dim}. Supported: 64, 128, 256"
@@ -104,24 +107,24 @@ def qsa_index_q_norm_rope_store(
     q_heads_padded  : output head count; heads >= num_q_heads are zero-filled
                       (defaults to num_q_heads)
     out_dtype       : dtype of the returned Q (default qk.dtype), fp8 e4m3 when
-                      the indexer cache is fp8
+                      the indexer cache is fp8 (CUDA only)
 
     Returns
     -------
     CUDA tensor [tokens, q_heads_padded, head_dim]: normed + rotated index Q.
     """
-    num_tokens = qk.shape[0]
     head_dim = weight.shape[0]
+    if out_dtype is None:
+        out_dtype = qk.dtype
+    module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
+    num_tokens = qk.shape[0]
     if q_heads_padded is None:
         q_heads_padded = num_q_heads
     if positions.ndim == 1:
         positions = positions.unsqueeze(0)
-    if out_dtype is None:
-        out_dtype = qk.dtype
     q_out = torch.empty(
         (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
     )
-    module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
     module.q_prep(
         qk,
         q_out,
@@ -129,7 +132,6 @@ def qsa_index_q_norm_rope_store(
         cos_sin_cache,
         axis_map,
         positions,
-        positions.shape[0],
         cache_loc,
         key_state_buffer,
         rope_position_buffer,
@@ -169,7 +171,7 @@ def qsa_index_k_compress_store(
     weight           : [head_dim] gemma norm weight (kernel applies 1 + w)
     write_locs       : CUDA int32 [groups] compressed-cache slots to write
     compressed_k_buffer : CUDA [compressed_slots, head_dim] (written), ring dtype
-                       or fp8 e4m3
+                       or fp8 e4m3 (CUDA only)
     compress_ratio   : raw keys per compressed key
     rotary_dim       : rotated prefix of each head row
     eps              : RMSNorm epsilon

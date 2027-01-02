@@ -66,12 +66,11 @@ __global__ void canary_info_kernel(const CanaryInfoKernelParams __grid_constant_
   p.canary_info_out[flat] = static_cast<int64_t>(splitmix64_mix3(prefix, token, sampling));
 }
 
-void canary_info_cuda(
+inline void canary_info_cuda(
     tvm::ffi::TensorView canary_buf,
     tvm::ffi::TensorView out_cache_loc,
     tvm::ffi::TensorView next_token_ids,
-    tvm::ffi::TensorView accept_lens,
-    int64_t has_accept_lens,
+    tvm::ffi::Optional<tvm::ffi::TensorView> accept_lens,
     tvm::ffi::TensorView temperatures,
     tvm::ffi::TensorView top_ps,
     tvm::ffi::TensorView top_ks,
@@ -85,22 +84,31 @@ void canary_info_cuda(
   device_.set_options<kDLGPU>();
 
   const LabelRows labels = match_label_rows(canary_buf, device_);
-  TensorMatcher({N_rows, N_draft_tokens})
+  TensorMatcher({N_rows, N_draft_tokens})  //
       .with_dtype<int64_t>()
       .with_device<kDLGPU>(device_)
       .verify(out_cache_loc)
       .verify(canary_info_out);
-  TensorMatcher({N_rows, N_draft_tokens}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(next_token_ids);
-  if (has_accept_lens != 0) {
-    TensorMatcher({N_rows}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(accept_lens);
+  TensorMatcher({N_rows, N_draft_tokens})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(next_token_ids);
+  if (accept_lens.has_value()) {
+    TensorMatcher({N_rows})  //
+        .with_dtype<int32_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(accept_lens.value());
   }
-  TensorMatcher({N_rows})
+  TensorMatcher({N_rows})  //
       .with_dtype<float>()
       .with_device<kDLGPU>(device_)
       .verify(temperatures)
       .verify(top_ps)
       .verify(min_ps);
-  TensorMatcher({N_rows}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(top_ks);
+  TensorMatcher({N_rows})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(top_ks);
 
   const int64_t num_rows = N_rows.unwrap();
   const int64_t num_draft_tokens = N_draft_tokens.unwrap();
@@ -115,7 +123,7 @@ void canary_info_cuda(
   p.labels = labels;
   p.out_cache_loc = static_cast<const int64_t*>(out_cache_loc.data_ptr());
   p.next_token_ids = static_cast<const int32_t*>(next_token_ids.data_ptr());
-  p.accept_lens = has_accept_lens != 0 ? static_cast<const int32_t*>(accept_lens.data_ptr()) : nullptr;
+  p.accept_lens = accept_lens.has_value() ? static_cast<const int32_t*>(accept_lens.value().data_ptr()) : nullptr;
   p.temperatures = static_cast<const float*>(temperatures.data_ptr());
   p.top_ps = static_cast<const float*>(top_ps.data_ptr());
   p.top_ks = static_cast<const int32_t*>(top_ks.data_ptr());

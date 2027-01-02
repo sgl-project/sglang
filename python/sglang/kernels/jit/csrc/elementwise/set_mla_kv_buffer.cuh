@@ -69,7 +69,6 @@ struct SetMlaKVBufferKernel {
       tvm::ffi::TensorView loc,
       tvm::ffi::TensorView k_nope,
       tvm::ffi::TensorView k_rope,
-      int64_t,
       int64_t reserved_skip_index,
       int64_t page_size,
       int64_t row_stride) {
@@ -111,7 +110,6 @@ struct SetMlaKVBufferKernel {
         .ensure_alignment(kAlignBuffer)
         .verify(kv_buffer);
     TensorMatcher({B})  //
-        .with_strides({-1})
         .with_dtype<int32_t, int64_t>(loc_dtype)
         .with_device(device_)
         .verify(loc);

@@ -9,28 +9,22 @@ field plus a C++ range check, so the per-call host cost stays small.
 
 from __future__ import annotations
 
-import logging
 from collections import OrderedDict
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
-
-logger = logging.getLogger(__name__)
 
 _MAX_FIELDS = 16
 _ENTRIES = 7
 _RAW_KIND = {1: 0, 2: 1, 4: 2, 8: 3}
 # (dst dtype, src dtype) -> width-cast kind
 _CAST_KIND = {(torch.int64, torch.int32): 4, (torch.int32, torch.int64): 5}
-# The 16-byte launch with a block per field (SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED), else the
-# per-element launch, its bitwise reference; read once, fixed per process.
-_VEC = envs.SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED.get()
 
 
 @cache_once
@@ -79,19 +73,21 @@ def _describe(
             if cols > 1 and (dst.stride(1) != 1 or src.stride(1) != 1):
                 return None
             src_stride, dst_stride = src.stride(0), dst.stride(0)
-            if rows > 1 and dst_stride < cols:
-                return None
         else:
             return None
+        if rows > 1 and dst_stride < cols:
+            return None
         if dst.dtype == src.dtype:
+            if dst.is_complex():
+                return None
             kind = _RAW_KIND.get(dst.element_size())
-            if kind is None or dst.is_neg() or src.is_neg() or dst.is_conj():
+            if kind is None:
                 return None
         else:
             kind = _CAST_KIND.get((dst.dtype, src.dtype))
             if kind is None:
                 return None
-        if dst.requires_grad or src.requires_grad:
+        if dst.requires_grad or src.requires_grad or dst.is_neg() or src.is_neg():
             return None
         desc += (
             src.data_ptr(),
@@ -114,16 +110,17 @@ class SmallFieldCopyPlan:
     against the first call, refresh the source pointers and hand the descriptor
     over as one tensor. The C++ overlap check still runs on every call."""
 
-    def __init__(self, allow_pinned_src: bool = False):
+    def __init__(self, allow_pinned_src: bool = False, vectorized: bool = False):
         self._sigs = None
         self._desc = None
         self._desc_view = None
         # Sources may also be page-locked host tensors; later calls must pass pinned ones there too.
         self._allow_pinned_src = allow_pinned_src
+        self._vectorized = vectorized
 
     def __call__(self, dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> bool:
         sigs = self._sigs
-        if sigs is not None and len(srcs) == len(sigs):
+        if sigs is not None and len(srcs) == len(sigs) and len(dsts) == len(sigs):
             view = self._desc_view
             for i, src in enumerate(srcs):
                 dtype, shape, stride, device = sigs[i]
@@ -132,13 +129,14 @@ class SmallFieldCopyPlan:
                     or src.shape != shape
                     or src.stride() != stride
                     or src.get_device() != device
+                    or (device < 0 and not src.is_pinned())
                     or src.requires_grad
                     or src.is_neg()
                 ):
                     break
                 view[_ENTRIES * i] = src.data_ptr()
             else:
-                return _run_host_desc(dsts[0], self._desc)
+                return _run_host_desc(dsts[0], self._desc, self._vectorized)
         desc = _describe(dsts, srcs, self._allow_pinned_src)
         if desc is None:
             self._sigs = None
@@ -146,12 +144,9 @@ class SmallFieldCopyPlan:
         self._desc = torch.tensor(desc, dtype=torch.int64, device="cpu")
         self._desc_view = self._desc.numpy()
         self._sigs = [(s.dtype, s.shape, s.stride(), s.get_device()) for s in srcs]
-        return _run_host_desc(dsts[0], self._desc)
+        return _run_host_desc(dsts[0], self._desc, self._vectorized)
 
 
-# The kernel is CUDA C++; ROCm builds keep the caller's stock copy.
-_CUDA_BUILD = torch.version.cuda is not None
-_KERNEL_OK: Optional[bool] = None
 _PLANS: OrderedDict = OrderedDict()
 _MAX_PLANS = 256
 # try_small_copy's per-field bound: a larger field copies faster through torch._foreach_copy_.
@@ -159,47 +154,47 @@ _MAX_PLAN_FIELD_NUMEL = 8192
 
 
 def small_field_copy_available() -> bool:
-    """Builds the kernel once (the graph-input registry calls this at startup); after a
-    failed build every caller keeps its stock copy instead of raising on replay."""
-    global _KERNEL_OK
-    if _KERNEL_OK is None:
-        _KERNEL_OK = _CUDA_BUILD
-        if _KERNEL_OK:
-            try:
-                _jit_small_field_copy_module()
-            except Exception as exc:  # noqa: BLE001 - any build failure keeps the stock copy
-                logger.warning(
-                    "Small-field copy kernel not built, using the stock copy: %s", exc
-                )
-                _KERNEL_OK = False
-    return _KERNEL_OK
+    """Return whether cached small-field copy is supported on this platform
+    (NVIDIA CUDA) and prebuild the JIT module once."""
+    if current_arch().cuda is None:
+        return False
+    _jit_small_field_copy_module()
+    return True
 
 
-def cached_small_field_copy(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> bool:
+def cached_small_field_copy(
+    dsts: List[torch.Tensor],
+    srcs: List[torch.Tensor],
+    *,
+    vectorized: bool = False,
+) -> bool:
     """One-launch copy through a SmallFieldCopyPlan per destination layout (pointer,
     shape, stride, dtype of every destination; least recently used evicted first);
     False when a field is not supported or the kernel is unavailable."""
-    if len(dsts) > _MAX_FIELDS or not small_field_copy_available():
+    if len(dsts) > _MAX_FIELDS or current_arch().cuda is None:
         return False
     for d in dsts:
         if d.numel() > _MAX_PLAN_FIELD_NUMEL:
             return False
-    key = tuple((d.data_ptr(), d.shape, d.stride(), d.dtype) for d in dsts)
+    key = (
+        vectorized,
+        tuple((d.data_ptr(), d.shape, d.stride(), d.dtype) for d in dsts),
+    )
     plan = _PLANS.get(key)
     if plan is None:
         if len(_PLANS) >= _MAX_PLANS:
             _PLANS.popitem(last=False)
-        plan = _PLANS[key] = SmallFieldCopyPlan()
+        plan = _PLANS[key] = SmallFieldCopyPlan(vectorized=vectorized)
     else:
         _PLANS.move_to_end(key)
     return plan(dsts, srcs)
 
 
-def _run_host_desc(anchor: torch.Tensor, desc: torch.Tensor) -> bool:
+def _run_host_desc(anchor: torch.Tensor, desc: torch.Tensor, vectorized: bool) -> bool:
     module = _jit_small_field_copy_module()
     run = (
         module.small_field_copy_host_desc_vec
-        if _VEC
+        if vectorized
         else module.small_field_copy_host_desc
     )
     return run(anchor, desc) == 0

@@ -55,11 +55,6 @@ class CanaryLaunchTag(IntEnum):
         return cls(band * len(CanaryPass) + canary_pass)
 
 
-def _assert_contiguous(tensor: torch.Tensor, name: str) -> None:
-    if not tensor.is_contiguous():
-        raise ValueError(f"kv-canary: {name} must be contiguous")
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RealKvSource:
     """One piece of real KV the canary folds into its fingerprint.
@@ -402,21 +397,6 @@ def launch_canary_verify_kernel(
     label_rows = as_label_rows(canary_buf)
     forward = isinstance(plan, ForwardChecks)
     slots = plan.verify_slot_indices
-    _assert_contiguous(slots, "plan.verify_slot_indices")
-    _assert_contiguous(plan.verify_expected_tokens, "plan.verify_expected_tokens")
-    if not forward:
-        _assert_contiguous(
-            plan.verify_expected_positions, "plan.verify_expected_positions"
-        )
-        _assert_contiguous(
-            plan.verify_prev_slot_indices, "plan.verify_prev_slot_indices"
-        )
-    _assert_contiguous(plan.verify_num_valid, "plan.verify_num_valid")
-    _assert_contiguous(plan.enable, "plan.enable")
-    _assert_contiguous(context.violation_ring, "violation_ring")
-    _assert_contiguous(context.violation_write_index, "violation_write_index")
-    _assert_contiguous(context.slot_run_counter, "slot_run_counter")
-    _assert_contiguous(context.kernel_run_counter, "kernel_run_counter")
 
     padded_bufs, source_params = _build_real_kv_source_abi(
         real_kv_sources=real_kv_sources, device=canary_buf.device

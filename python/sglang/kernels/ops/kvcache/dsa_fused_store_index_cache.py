@@ -1,18 +1,12 @@
-"""
-This module provides JIT-compiled CUDA kernels for fusing multiple tensor
-copy operations into single kernel launches, reducing kernel launch overhead
-and improving CUDA graph replay performance.
-
-The kernels are compiled on-demand using TVM FFI and cached for subsequent use.
-"""
+"""JIT CUDA kernel for fusing index-K FP8 quantization and paged cache store."""
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -24,19 +18,28 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-logger = logging.getLogger(__name__)
+_SUPPORTED_KEY_DTYPES = (torch.bfloat16, torch.float16)
+_SUPPORTED_INDICES_DTYPES = (torch.int32, torch.int64)
+
+
+def _is_valid_page_size(page_size: int) -> bool:
+    return page_size > 0 and (page_size & (page_size - 1)) == 0
 
 
 @cache_once
 def _jit_dsa_fused_store_module(
     key_dtype: torch.dtype, indices_dtype: torch.dtype, page_size: int
 ) -> Module:
-    """
-    Build a JIT module that exposes:
-      module.fused_store_index_k_cache(
-          input_bf16, index_k_with_scale_u8, loc_i64, dcp_size, dcp_rank
-      )
-    """
+    if key_dtype not in _SUPPORTED_KEY_DTYPES:
+        raise ValueError(
+            f"Unsupported key_dtype {key_dtype}. Supported: bfloat16, float16"
+        )
+    if indices_dtype not in _SUPPORTED_INDICES_DTYPES:
+        raise ValueError(
+            f"Unsupported indices_dtype {indices_dtype}. Supported: int32, int64"
+        )
+    if not _is_valid_page_size(page_size):
+        raise ValueError(f"page_size must be a positive power of 2, got {page_size}")
     args = make_cpp_args(key_dtype, indices_dtype, page_size, is_arch_support_pdl())
     return load_jit(
         "fused_store_index_k_cache",
@@ -45,9 +48,6 @@ def _jit_dsa_fused_store_module(
         cuda_wrappers=[
             (
                 "fused_store_index_k_cache",
-                # - Float  = bf16_t (sgl_kernel/type.cuh)
-                # - IndicesT = int64_t (out_cache_loc is int64 in SGLang SetKAndS)
-                # - kPageSize = 64 (CUDA DSA)
                 f"FusedStoreCacheIndexerKernel<{args}>::run",
             )
         ],
@@ -58,13 +58,17 @@ def _jit_dsa_fused_store_module(
 def can_use_dsa_fused_store(
     key_dtype: torch.dtype, indices_dtype: torch.dtype, page_size: int
 ) -> bool:
-    logger = logging.getLogger(__name__)
-    try:
-        _jit_dsa_fused_store_module(key_dtype, indices_dtype, page_size)
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load dsa fused store JIT kernel: {e}")
+    """Return True if the CUDA JIT fused index-K store kernel supports this
+    configuration, prebuilding the module before CUDA-graph capture."""
+    if (
+        current_arch().cuda is None
+        or key_dtype not in _SUPPORTED_KEY_DTYPES
+        or indices_dtype not in _SUPPORTED_INDICES_DTYPES
+        or not _is_valid_page_size(page_size)
+    ):
         return False
+    _jit_dsa_fused_store_module(key_dtype, indices_dtype, page_size)
+    return True
 
 
 @debug_kernel_api
@@ -76,38 +80,15 @@ def fused_store_index_k_cache(
     dcp_size: int = 1,
     dcp_rank: int = 0,
 ) -> None:
+    """Quantize key (num_tokens, 128) to FP8 E4M3 + FP32 scale and write into paged index-K cache.
+
+    key:                 (num_tokens, 128) contiguous bf16/fp16
+    index_k_with_scale:  (num_pages, page_size * 132) uint8; rows may be strided
+                         and are written in place
+    out_cache_loc:       (num_tokens,) contiguous int32/int64 token slots
+    dcp_size, dcp_rank:  under DCP, out_cache_loc holds widened slots; only this
+                         rank's own slots are stored, at slot // dcp_size
     """
-    Fused: quantize bf16 key (N,128) -> fp8 + fp32 scale and write into DSATokenToKVPool.index_k_with_scale_buffer.
-
-    key:            (num_tokens, 128) bf16 (or reshapeable to it)
-    index_k_with_scale:  (num_pages, 64*(128+4)) uint8, one row per page; rows
-                         may be strided and are written in place
-    out_cache_loc:       (num_tokens,) int64 token indices in TokenToKVPool
-    dcp_size, dcp_rank:  under DCP, out_cache_loc holds widened slots; only the
-                         rank's own slots are stored, at row slot // dcp_size
-    """
-    assert key.is_cuda
-    assert index_k_with_scale.is_cuda
-    assert out_cache_loc.is_cuda
-
-    # 1) normalize shapes
-    if key.dim() != 2:
-        key = key.view(-1, key.shape[-1])
-    assert key.shape[1] == 128, f"expected key last-dim=128, got {key.shape}"
-
-    # 2) dtypes
-    assert key.dtype == torch.bfloat16, f"{key.dtype=}"
-    assert index_k_with_scale.dtype == torch.uint8, f"{index_k_with_scale.dtype=}"
-    assert out_cache_loc.dtype == torch.int64, f"{out_cache_loc.dtype=}"
-
-    # 3) contiguity
-    if not key.is_contiguous():
-        key = key.contiguous()
-    if not out_cache_loc.is_contiguous():
-        out_cache_loc = out_cache_loc.contiguous()
-    # The cache is the destination: a contiguous copy would drop the writes.
-    assert index_k_with_scale.stride(-1) == 1, f"{index_k_with_scale.stride()=}"
-
     module = _jit_dsa_fused_store_module(key.dtype, out_cache_loc.dtype, page_size)
     module.fused_store_index_k_cache(
         key, index_k_with_scale, out_cache_loc, dcp_size, dcp_rank

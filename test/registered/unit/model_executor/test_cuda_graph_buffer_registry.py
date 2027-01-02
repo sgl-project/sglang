@@ -318,18 +318,19 @@ class TestFillFromAndExtract(unittest.TestCase):
 
 class TestFieldCopyPlan(unittest.TestCase):
     def test_one_plan_per_destination_layout(self):
+        from sglang.kernels.arch._cuda import CudaArch
         from sglang.kernels.ops.memory import small_field_copy
 
         dst, other = torch.zeros(4), torch.zeros(4)
         src = torch.ones(4)
         plans = []
 
-        def make_plan():
+        def make_plan(*, vectorized=False):
             plans.append(Mock(return_value=True))
             return plans[-1]
 
         with (
-            patch.object(small_field_copy, "_KERNEL_OK", True),
+            patch.object(small_field_copy, "current_arch", return_value=CudaArch()),
             patch.object(small_field_copy, "_PLANS", OrderedDict()),
             patch.object(small_field_copy, "SmallFieldCopyPlan", make_plan),
         ):
@@ -340,18 +341,19 @@ class TestFieldCopyPlan(unittest.TestCase):
 
     def test_least_recently_used_plan_is_evicted(self):
         """Eager fills with new layouts evict the coldest plan, not a layout in use."""
+        from sglang.kernels.arch._cuda import CudaArch
         from sglang.kernels.ops.memory import small_field_copy
 
         stable = torch.zeros(4)
         eager = [torch.zeros(n) for n in range(1, 8)]
         made = []
 
-        def make_plan():
+        def make_plan(*, vectorized=False):
             made.append(Mock(return_value=True))
             return made[-1]
 
         with (
-            patch.object(small_field_copy, "_KERNEL_OK", True),
+            patch.object(small_field_copy, "current_arch", return_value=CudaArch()),
             patch.object(small_field_copy, "_PLANS", OrderedDict()),
             patch.object(small_field_copy, "_MAX_PLANS", 3),
             patch.object(small_field_copy, "SmallFieldCopyPlan", make_plan),
@@ -363,11 +365,11 @@ class TestFieldCopyPlan(unittest.TestCase):
         self.assertEqual(made[0].call_count, len(eager))
 
     def test_non_cuda_build_keeps_the_stock_copy(self):
+        from sglang.kernels.arch.base import DeviceArch
         from sglang.kernels.ops.memory import small_field_copy
 
         with (
-            patch.object(small_field_copy, "_CUDA_BUILD", False),
-            patch.object(small_field_copy, "_KERNEL_OK", None),
+            patch.object(small_field_copy, "current_arch", return_value=DeviceArch()),
             patch.object(small_field_copy, "_jit_small_field_copy_module") as build,
             patch.object(small_field_copy, "SmallFieldCopyPlan") as plan,
         ):
@@ -379,38 +381,14 @@ class TestFieldCopyPlan(unittest.TestCase):
         build.assert_not_called()
         plan.assert_not_called()
 
-    def test_failed_kernel_build_keeps_the_stock_copy(self):
-        """A build failure warns once and is not retried; every call keeps the stock copy."""
-        from sglang.kernels.ops.memory import small_field_copy
-
-        with (
-            patch.object(small_field_copy, "_CUDA_BUILD", True),
-            patch.object(small_field_copy, "_KERNEL_OK", None),
-            patch.object(
-                small_field_copy,
-                "_jit_small_field_copy_module",
-                side_effect=RuntimeError("nvcc not found"),
-            ) as build,
-            patch.object(small_field_copy, "SmallFieldCopyPlan") as plan,
-            self.assertLogs(small_field_copy.logger, "WARNING") as logs,
-        ):
-            for _ in range(3):
-                self.assertFalse(
-                    small_field_copy.cached_small_field_copy(
-                        [torch.zeros(4)], [torch.ones(4)]
-                    )
-                )
-        build.assert_called_once()
-        plan.assert_not_called()
-        self.assertEqual(len(logs.records), 1)
-
     def test_large_or_many_fields_keep_the_stock_copy(self):
+        from sglang.kernels.arch._cuda import CudaArch
         from sglang.kernels.ops.memory import small_field_copy
 
         large = [torch.zeros(8193)]
         many = [torch.zeros(1) for _ in range(17)]
         with (
-            patch.object(small_field_copy, "_KERNEL_OK", True),
+            patch.object(small_field_copy, "current_arch", return_value=CudaArch()),
             patch.object(small_field_copy, "_PLANS", OrderedDict()),
             patch.object(small_field_copy, "SmallFieldCopyPlan") as plan,
         ):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,7 +14,6 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -34,6 +34,10 @@ GROUP_BYTES = (128, 64, 32, 16) if _is_hip else (128,)
 
 @cache_once
 def _jit_hicache_module(*, element_size: int, unroll: int, block_quota: int) -> Module:
+    if element_size <= 0:
+        raise ValueError(f"element_size must be positive, got {element_size}")
+    if block_quota <= 0:
+        raise ValueError(f"block_quota must be positive, got {block_quota}")
     args = make_cpp_args(
         element_size,
         unroll,
@@ -56,15 +60,12 @@ def _jit_hicache_module(*, element_size: int, unroll: int, block_quota: int) -> 
 
 
 @cache_once
-def _jit_hicache_staged_module(
-    *, element_size: int, unroll: int, block_quota: int
-) -> Module:
-    args = make_cpp_args(
-        element_size,
-        unroll,
-        block_quota,
-        1024,  # num_threads, kept for template compatibility
-    )
+def _jit_hicache_staged_module(*, element_size: int) -> Module:
+    if element_size <= 0 or element_size % 16 != 0:
+        raise ValueError(
+            f"element_size must be a positive multiple of 16, got {element_size}"
+        )
+    args = make_cpp_args(element_size)
     return load_jit(
         "hicache_staged",
         *args,
@@ -108,16 +109,12 @@ def hicache_host_link_block_quota() -> int:
     return 8 if err == driver.CUresult.CUDA_SUCCESS and c2c == 1 else 2
 
 
-def hicache_block_quota_from_env(env) -> int | None:
-    """An env field's CTA quota; None keeps the stock one."""
-    quota = env.get()
-    if quota is not None and quota <= 0:
-        raise ValueError(f"{env.name} must be a positive CTA count, got {quota}")
-    return quota
-
-
 @cache_once
 def _jit_hicache_tma_module(*, block_quota: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("hicache_tma requires CUDA SM90+")
+    if block_quota <= 0:
+        raise ValueError(f"block_quota must be positive, got {block_quota}")
     args = make_cpp_args(TMA_STAGE_BYTES, TMA_NUM_STAGES, TMA_STORE_WARPS, block_quota)
     return load_jit(
         "hicache_tma",
@@ -158,18 +155,23 @@ def use_hicache_tma_kernel(
     A chunk that straddles pages degrades to one bulk op per row, so pages must
     tile the chunk; `page_size=None` (caller unaware of paging) trusts the indices.
     """
-    if _is_hip or element_size % 16 != 0 or not current_arch().is_sm_at_least(9):
+    if (
+        _is_hip
+        or element_size <= 0
+        or element_size > TMA_STAGE_BYTES
+        or element_size % 16 != 0
+        or block_quota <= 0
+        or not current_arch().is_sm_at_least(9)
+    ):
         return False
-    if page_size is not None and page_size % hicache_tma_rows_per_chunk(element_size):
+    if page_size is not None and (
+        page_size <= 0 or page_size % hicache_tma_rows_per_chunk(element_size)
+    ):
         return False
-    try:
-        module = _jit_hicache_tma_module(block_quota=block_quota)
-    except Exception as e:
-        logging.getLogger(__name__).warning(
-            f"Failed to load the TMA HiCache kernel, using the register kernel: {e}"
-        )
+    if current_arch().smem_per_block_optin < TMA_STAGE_BYTES * TMA_NUM_STAGES:
         return False
-    return bool(module.fits_device(torch.cuda.current_device()))
+    module = _jit_hicache_tma_module(block_quota=block_quota)
+    return module.fits_device(torch.cuda.current_device())
 
 
 def can_use_hicache_jit_kernel(
@@ -179,7 +181,6 @@ def can_use_hicache_jit_kernel(
     block_quota: int | None = None,  # can be tuned for less interference
     page_size: int | None = None,
 ) -> bool:
-    logger = logging.getLogger(__name__)
     if use_hicache_tma_kernel(
         element_size=element_size,
         block_quota=block_quota or TMA_BLOCK_QUOTA,
@@ -188,48 +189,41 @@ def can_use_hicache_jit_kernel(
         return True
     unroll = unroll or _default_unroll(element_size)
     if not _tiles_across_lanes(element_size, unroll):
-        logger.warning(f"Unsupported {element_size = } for JIT HiCache kernel")
-        return False
-    try:
-        block_quota = block_quota or DEFAULT_BLOCK_QUOTA
-        _jit_hicache_module(
-            element_size=element_size,
-            unroll=unroll,
-            block_quota=block_quota,
+        logging.getLogger(__name__).warning(
+            f"Unsupported {element_size = } for JIT HiCache kernel"
         )
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load JIT HiCache kernel: {e}")
         return False
+    _jit_hicache_module(
+        element_size=element_size,
+        unroll=unroll,
+        block_quota=block_quota or DEFAULT_BLOCK_QUOTA,
+    )
+    return True
 
 
-def can_use_write_back_jit_kernel(
-    *,
-    element_size: int,
-    unroll: int | None = None,  # can be tuned for performance
-    block_quota: int | None = None,  # can be tuned for less interference
-) -> bool:
-    logger = logging.getLogger(__name__)
-    if element_size % 16 != 0:
-        logger.warning(f"Unsupported {element_size = } for staged JIT HiCache kernel")
-        return False
-    try:
-        unroll = unroll or _default_unroll(element_size)
-        block_quota = block_quota or DEFAULT_BLOCK_QUOTA
-        _jit_hicache_staged_module(
-            element_size=element_size,
-            unroll=unroll,
-            block_quota=block_quota,
+def can_use_write_back_jit_kernel(*, element_size: int) -> bool:
+    if element_size <= 0 or element_size % 16 != 0:
+        logging.getLogger(__name__).warning(
+            f"Unsupported {element_size = } for staged JIT HiCache kernel"
         )
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load staged JIT HiCache kernel: {e}")
         return False
+    _jit_hicache_staged_module(element_size=element_size)
+    return True
+
+
+def _is_gfx95() -> bool:
+    hip = current_arch().hip
+    return hip is not None and "gfx95" in hip.gcn_arch
 
 
 def _tiles_across_lanes(element_size: int, unroll: int) -> bool:
     """Mirror of pick_group_bytes() in kvcacheio/hicache.cuh."""
-    if unroll <= 0 or unroll > COPY_GROUP_THREADS or COPY_GROUP_THREADS % unroll != 0:
+    if (
+        element_size <= 0
+        or unroll <= 0
+        or unroll > COPY_GROUP_THREADS
+        or COPY_GROUP_THREADS % unroll != 0
+    ):
         return False
 
     lanes_per_worker = COPY_GROUP_THREADS // unroll
@@ -250,7 +244,7 @@ def _default_unroll(element_size: int) -> int:
         unroll = 1  # fallback: no unroll
     # gfx950's 16-64 B rounds tile rows such as the 656 B MLA row only with more
     # items per copy group.
-    if is_gfx95_supported() and not _tiles_across_lanes(element_size, unroll):
+    if _is_gfx95() and not _tiles_across_lanes(element_size, unroll):
         unroll = next(
             (
                 u
@@ -457,20 +451,14 @@ def transfer_hicache_all_layer_staged_lf_pf(
     *,
     page_size: int,
     element_size: int | None = None,
-    unroll: int | None = None,
-    block_quota: int | None = None,
 ) -> None:
-    element_dim = staging_k[0, 0].numel()
-    element_size = element_size or (element_dim * staging_k.element_size())
-    block_quota = block_quota or DEFAULT_BLOCK_QUOTA
-    unroll = unroll or _default_unroll(element_size)
-    src_page_indices = src_indices[::page_size].contiguous()
-    module = _jit_hicache_staged_module(
-        element_size=element_size,
-        unroll=unroll,
-        block_quota=block_quota,
-    )
+    if page_size <= 0:
+        raise ValueError(f"page_size must be positive, got {page_size}")
     staging_page_capacity = staging_k.shape[0] // page_size
+    element_dim = math.prod(staging_k.shape[2:])
+    element_size = element_size or (element_dim * staging_k.element_size())
+    src_page_indices = src_indices[::page_size].contiguous()
+    module = _jit_hicache_staged_module(element_size=element_size)
     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
@@ -503,20 +491,14 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
     *,
     page_size: int,
     element_size: int | None = None,
-    unroll: int | None = None,
-    block_quota: int | None = None,
 ) -> None:
-    element_dim = staging[0, 0].numel()
-    element_size = element_size or (element_dim * staging.element_size())
-    block_quota = block_quota or DEFAULT_BLOCK_QUOTA
-    unroll = unroll or _default_unroll(element_size)
-    src_page_indices = src_indices[::page_size].contiguous()
-    module = _jit_hicache_staged_module(
-        element_size=element_size,
-        unroll=unroll,
-        block_quota=block_quota,
-    )
+    if page_size <= 0:
+        raise ValueError(f"page_size must be positive, got {page_size}")
     staging_page_capacity = staging.shape[0] // page_size
+    element_dim = math.prod(staging.shape[2:])
+    element_size = element_size or (element_dim * staging.element_size())
+    src_page_indices = src_indices[::page_size].contiguous()
+    module = _jit_hicache_staged_module(element_size=element_size)
     staging = staging.view(staging.shape[0], staging.shape[1], -1)
     dst = dst.view(dst.shape[0], dst.shape[1], -1)
     for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
@@ -541,6 +523,8 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
 # here.
 @cache_once
 def _jit_hicache_page_unified_module(*, element_size: int, block_quota: int) -> Module:
+    if block_quota <= 0:
+        raise ValueError(f"block_quota must be positive, got {block_quota}")
     args = make_cpp_args(
         element_size,
         1,  # kUnroll: unread by this entry point, which always moves 16B per thread
@@ -570,9 +554,7 @@ def _use_page_unified_tma_kernel(*, group_bytes: int, block_quota: int) -> bool:
     # The page-unified TMA kernel caps chunks to a divisor of the page size,
     # including pages smaller than a stage. It does not need the legacy
     # page-size divisibility gate, which assumes a full stage of token rows.
-    return 0 < group_bytes <= TMA_STAGE_BYTES and use_hicache_tma_kernel(
-        element_size=group_bytes, block_quota=block_quota
-    )
+    return use_hicache_tma_kernel(element_size=group_bytes, block_quota=block_quota)
 
 
 def can_use_page_unified_load_back_jit_kernel(
@@ -580,23 +562,20 @@ def can_use_page_unified_load_back_jit_kernel(
     group_bytes: int,
     block_quota: int | None = None,  # can be tuned for less interference
 ) -> bool:
-    logger = logging.getLogger(__name__)
     if group_bytes <= 0 or group_bytes % 16 != 0:
-        logger.warning(f"Unsupported {group_bytes = } for page-unified JIT load-back")
+        logging.getLogger(__name__).warning(
+            f"Unsupported {group_bytes = } for page-unified JIT load-back"
+        )
         return False
     if _use_page_unified_tma_kernel(
         group_bytes=group_bytes, block_quota=block_quota or TMA_BLOCK_QUOTA
     ):
         return True
-    try:
-        _jit_hicache_page_unified_module(
-            element_size=group_bytes,
-            block_quota=block_quota or DEFAULT_BLOCK_QUOTA,
-        )
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load page-unified JIT load-back kernel: {e}")
-        return False
+    _jit_hicache_page_unified_module(
+        element_size=group_bytes,
+        block_quota=block_quota or DEFAULT_BLOCK_QUOTA,
+    )
+    return True
 
 
 @debug_kernel_api
@@ -707,8 +686,6 @@ def _transfer_hicache_one_layer_page_unified(
 ) -> None:
     if not src.is_contiguous():
         raise ValueError("The host pool must be contiguous")
-    if src.device.type != "cpu" and not src.is_cuda:
-        raise ValueError("Expected a CPU or CUDA-registered host pool")
     if group_bytes % 16:
         raise ValueError("Each copied token row must be 16-byte aligned")
     tma_quota = block_quota or TMA_BLOCK_QUOTA
@@ -757,16 +734,13 @@ def can_use_page_unified_write_back_jit_kernel(
     template instantiation under a different `cache_once` key, so a page_first
     probe says nothing about whether this one compiles.
     """
-    logger = logging.getLogger(__name__)
     if group_bytes <= 0 or group_bytes % 16 != 0:
-        logger.warning(f"Unsupported {group_bytes = } for page-unified write-back")
+        logging.getLogger(__name__).warning(
+            f"Unsupported {group_bytes = } for page-unified write-back"
+        )
         return False
-    try:
-        _jit_page_unified_write_back(group_bytes, is_mla=is_mla)
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load page-unified JIT write-back kernel: {e}")
-        return False
+    _jit_page_unified_write_back(group_bytes, is_mla=is_mla)
+    return True
 
 
 @debug_kernel_api

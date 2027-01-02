@@ -53,13 +53,18 @@ def covered(
     ssm_state_indices: torch.Tensor,
     num_q_heads: int,
 ) -> bool:
+    if not mixed_qkv.is_cuda:
+        return False
     B = mixed_qkv.shape[0]
+    if B < _MIN_BATCH or initial_state.ndim != 4:
+        return False
     HV, V, K = initial_state.shape[-3:]
     return (
-        B >= _MIN_BATCH
-        and K == 128
+        K == 128
         and V == 128
-        and HV % max(num_q_heads, 1) == 0
+        and num_q_heads > 0
+        and HV > 0
+        and HV % num_q_heads == 0
         # Per-K gate layout. A per-head scalar gate ([B, HV] / [HV], the GDN
         # shape) is a different kernel, not a slower input for this one.
         and a.dim() == 2
@@ -78,7 +83,10 @@ def covered(
         and b.stride(-1) == 1
         and initial_state.stride(-1) == 1
         and initial_state.stride(-2) == K
-        and initial_state.stride(-3) == V * K
+        and (HV == 1 or initial_state.stride(-3) == V * K)
+        # float4 state loads/stores require 16B-aligned base and slot pitch.
+        and initial_state.data_ptr() % 16 == 0
+        and (initial_state.shape[0] <= 1 or (initial_state.stride(0) * 4) % 16 == 0)
         and out.is_contiguous()
         and ssm_state_indices.is_contiguous()
     )
@@ -101,20 +109,18 @@ def kda_packed_decode(
     `ssm_state_indices` and writes attention output into `out` ([B, 1, HV, V]).
     Caller must have checked covered(); q/k l2-norm is always applied
     (matches the production dispatch)."""
-    B = mixed_qkv.shape[0]
-    HV, V, _ = initial_state.shape[-3:]
-    state = initial_state.view(-1, *initial_state.shape[-3:])
+    out_3d = out.squeeze(1) if out.ndim == 4 and out.shape[1] == 1 else out
     _jit_kda_packed_decode_module().run(
         mixed_qkv,
         a,
         b,
         A_log,
         dt_bias,
-        out.view(B, HV, V),
-        state,
+        out_3d,
+        initial_state,
         ssm_state_indices,
-        float(scale),
-        float(lower_bound) if lower_bound is not None else 0.0,
+        scale,
+        lower_bound if lower_bound is not None else 0.0,
         lower_bound is not None,
-        int(num_q_heads),
+        num_q_heads,
     )

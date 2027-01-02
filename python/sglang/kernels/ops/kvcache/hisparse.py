@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -53,21 +52,9 @@ def _spec_copy_workspace_for(
     A workspace stored on ``state`` was sized for the maximum batch at init.
     Replacing it would free a pointer that CUDA graphs may already have captured.
     """
-    need = _spec_copy_workspace_bytes(batch, capacity)
-    buf = state.copy_workspace
-    if buf is None:
-        return _take_spec_copy_workspace(device, batch, capacity)
-    if (
-        buf.dtype != torch.uint8
-        or not buf.is_contiguous()
-        or buf.device != device
-        or buf.numel() < need
-    ):
-        raise ValueError(
-            "HiSparse spec copy workspace must be a contiguous uint8 buffer "
-            f"of at least {need} bytes on {device}."
-        )
-    return buf
+    if state.copy_workspace is not None:
+        return state.copy_workspace
+    return _take_spec_copy_workspace(device, batch, capacity)
 
 
 def _take_spec_copy_workspace(
@@ -184,90 +171,12 @@ def load_cache_to_device_buffer_spec_mla(
     using the same hot/scratch state. ``host_binding`` supplies the runtime
     [host base address, row stride in bytes] for the shared HiCache host pool.
     """
-    _, num_steps, num_top_k = top_k_tokens.shape
-    if not 2 <= num_steps <= SPEC_SWAP_MAX_STEPS and not (
-        num_steps == 1 and device_locs is not None
-    ):
-        raise ValueError(
-            f"HiSparse speculative swap requires 2-{SPEC_SWAP_MAX_STEPS} steps, "
-            f"or one resident-device step; got {num_steps}."
-        )
+    batch_size, num_steps, num_top_k = top_k_tokens.shape
     hot_buffer_size = state.cache_policy.size(1)
     page_size = device_buffer_tokens.size(1) - hot_buffer_size
     item_size_bytes = device_buffer.stride(0) * device_buffer.element_size()
-    if host_cache is None and host_binding is None:
-        raise ValueError(
-            "HiSparse swap requires a host cache or a late-bound host address."
-        )
-    if (
-        req_pool_indices.numel() != top_k_tokens.shape[0]
-        or seq_lens.numel() != top_k_tokens.shape[0] * num_steps
-    ):
-        raise ValueError("HiSparse speculative request/query dimensions do not match.")
-    if device_locs is not None and (
-        device_locs.dtype != torch.int32
-        or device_locs.shape != host_cache_locs.shape
-        or device_locs.stride(1) != 1
-        or device_locs.device != device_buffer.device
-    ):
-        raise ValueError("device_locs must be a GPU int32 request-to-token table.")
-    if host_binding is not None and (
-        host_binding.dtype != torch.int64
-        or host_binding.shape != (2,)
-        or not host_binding.is_contiguous()
-        or host_binding.device != device_buffer.device
-    ):
-        raise ValueError("host_binding must be a contiguous GPU int64 pair.")
-    if host_binding is None and (
-        host_cache.stride(0) * host_cache.element_size() != item_size_bytes
-    ):
-        raise ValueError("Host and device KV row widths must match.")
-    if top_k_tokens.size(0) == 0:
-        return
-    record_miss_plan = miss_src is not None
-    if record_miss_plan:
-        if miss_dst is None or miss_count is None:
-            raise ValueError(
-                "miss_src, miss_dst, and miss_count must be provided together."
-            )
-        if miss_src.dtype != torch.int64 or miss_dst.dtype != torch.int32:
-            raise ValueError("miss_src must be int64 and miss_dst must be int32.")
-        if miss_count.dtype != torch.int32:
-            raise ValueError("miss_count must be int32.")
-        plan_capacity = num_steps * num_top_k
-        batch_size = top_k_tokens.size(0)
-        if (
-            miss_src.ndim != 2
-            or miss_dst.ndim != 2
-            or miss_src.size(0) < batch_size
-            or miss_dst.size(0) < batch_size
-            or miss_src.size(1) < plan_capacity
-            or miss_dst.size(1) < plan_capacity
-        ):
-            raise ValueError(
-                "speculative miss_src/miss_dst must have shape "
-                f"[batch, >= steps * top_k] (capacity {plan_capacity})."
-            )
-        if miss_count.ndim != 1 or miss_count.numel() < batch_size:
-            raise ValueError("speculative miss_count must have shape [batch].")
-        if miss_src.stride(0) != miss_dst.stride(0):
-            raise ValueError("miss_src/miss_dst row strides must match.")
-    else:
-        if miss_dst is not None or miss_count is not None:
-            raise ValueError(
-                "miss_src, miss_dst, and miss_count must be provided together."
-            )
-        empty = torch.empty(0)
-        miss_src = miss_dst = miss_count = empty
-
     workspace_capacity = min(
         SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5
-    )
-    copy_workspace = _spec_copy_workspace_for(
-        state,
-        device_buffer.device,
-        top_k_tokens.size(0),
-        workspace_capacity,
     )
     module = _jit_spec_module(
         item_size_bytes,
@@ -275,20 +184,24 @@ def load_cache_to_device_buffer_spec_mla(
         num_top_k,
         hot_buffer_size,
         num_steps,
-        record_miss_plan,
+        miss_src is not None,
         device_locs is not None,
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
         workspace_capacity,
     )
-    empty_device = torch.empty(0, device=device_buffer.device)
-
+    copy_workspace = _spec_copy_workspace_for(
+        state,
+        device_buffer.device,
+        batch_size,
+        workspace_capacity,
+    )
     module.load_cache_to_device_buffer_spec(
         top_k_tokens,
         device_buffer_tokens,
         host_cache_locs,
         device_buffer_locs,
-        host_cache if host_cache is not None else torch.empty(0),
+        host_cache,
         device_buffer,
         top_k_device_locs,
         req_pool_indices,
@@ -302,15 +215,14 @@ def load_cache_to_device_buffer_spec_mla(
         miss_src,
         miss_dst,
         miss_count,
-        device_locs if device_locs is not None else empty_device,
-        host_binding if host_binding is not None else empty_device,
+        device_locs,
+        host_binding,
         copy_workspace,
     )
 
 
-@functools.cache
+@cache_once
 def _jit_sparse_module(
-    item_size_bytes: int,
     block_size: int,
     num_top_k: int,
     hot_buffer_size: int,
@@ -336,23 +248,9 @@ def _jit_sparse_module(
         pass_through_device_locs,
         late_bound_host_base,
     )
-    cache_args = make_cpp_args(
-        item_size_bytes,
-        block_size,
-        num_top_k,
-        hot_buffer_size,
-        is_mla,
-        is_dsv4_layout,
-        top_k_block_size,
-        top_k_is_blocks,
-        record_miss_plan,
-        skip_io,
-        pass_through_device_locs,
-        late_bound_host_base,
-    )
     return load_jit(
         "sparse_cache",
-        *cache_args,
+        *template_args,
         cuda_files=["kvcacheio/hisparse.cuh"],
         cuda_wrappers=[
             (
@@ -363,7 +261,7 @@ def _jit_sparse_module(
     )
 
 
-@functools.cache
+@cache_once
 def _jit_copy_planned_module(
     block_size: int,
     is_mla: bool,
@@ -373,10 +271,7 @@ def _jit_copy_planned_module(
     template_args = make_cpp_args(block_size, is_mla, is_dsv4_layout, skip_io)
     return load_jit(
         "sparse_copy_planned",
-        block_size,
-        is_mla,
-        is_dsv4_layout,
-        skip_io,
+        *template_args,
         cuda_files=["kvcacheio/hisparse.cuh"],
         cuda_wrappers=[
             (
@@ -387,12 +282,12 @@ def _jit_copy_planned_module(
     )
 
 
-@functools.cache
+@cache_once
 def _jit_dsv4_transfer_module(block_size: int) -> Module:
     template_args = make_cpp_args(block_size)
     return load_jit(
         "sparse_cache_dsv4_transfer",
-        block_size,
+        *template_args,
         cuda_files=["kvcacheio/hisparse.cuh"],
         cuda_wrappers=[
             (
@@ -468,7 +363,6 @@ def _load_cache_to_device_buffer_mla(
     pass_through_device_locs = device_locs is not None
     late_bound_host_base = host_binding is not None
     module = _jit_sparse_module(
-        item_size_bytes,
         block_size,
         num_top_k,
         hot_buffer_size,
@@ -651,7 +545,6 @@ def load_blocks_to_device_buffer_mha(
     )
 
     module = _jit_sparse_module(
-        item_size_bytes,
         block_size,
         num_top_k_blocks,
         hot_buffer_size,

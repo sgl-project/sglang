@@ -256,14 +256,14 @@ def _set_mla_kv_buffer_impl(
 
     Two paths:
 
-    - SM90+ with TMA-compatible row widths: JIT CUDA kernel where each warp
-      loads one (nope, rope) row into shared memory and issues a single
-      ``cp.async.bulk.global.shared::cta`` store to scatter the row at
-      ``kv_buffer[loc[item]]``. It packs 4-8 items per CTA, so the CTA count
-      falls well below single-CTA-per-loc.
+    - SM90+ with 16-byte-aligned row widths and ``dcp_world_size == 1``: JIT
+      warp-vectorized kernel (``set_mla_kv_buffer``) where each warp loads one
+      (nope, rope) row and scatters it to ``kv_buffer[loc[item]]`` with PDL.
+      It packs 1-8 warps per CTA, so the CTA count falls well below
+      single-CTA-per-loc.
     - Otherwise: Triton kernel with ``BLOCK = next_pow2(nope_dim + rope_dim)``,
       i.e. one CTA per loc covering the entire row in one tile. This is the
-      path for SM<90 and for shapes that violate the TMA 16-byte alignment.
+      path for SM<90, DCP sharding, and shapes without 16-byte row alignment.
     - Platforms declaring ``capabilities.supports_triton=False``: the
       torch-native scatter, which no device-specific kernel backs.
 
@@ -343,9 +343,9 @@ def _set_mla_kv_buffer_impl(
     nope_bytes = cache_k_nope.shape[-1] * cache_k_nope.element_size()
     rope_bytes = cache_k_rope.shape[-1] * cache_k_rope.element_size()
     if (
-        is_arch_support_pdl()
+        dcp_world_size == 1
+        and is_arch_support_pdl()
         and can_use_set_mla_kv_buffer(nope_bytes, rope_bytes)
-        and dcp_world_size == 1
     ):
         jit_set_mla_kv_buffer(
             kv_buffer,

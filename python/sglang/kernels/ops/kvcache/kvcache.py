@@ -5,9 +5,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
+    is_musa_runtime,
     load_jit,
     make_cpp_args,
 )
@@ -53,17 +55,16 @@ def can_use_store_cache(
     k_row_bytes: int, v_row_bytes: int = 0, num_threads: int = 0
 ) -> bool:
     """Whether the JIT store_cache kernel can serve these row widths.
-    v_row_bytes=0 means symmetric, i.e. it defaults to k_row_bytes."""
-    v_row_bytes = v_row_bytes or k_row_bytes
-    try:
-        _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
-        return True
-    except Exception as e:
-        logger.warning(
-            f"Failed to load JIT KV-Cache kernel with "
-            f"k_row_bytes={k_row_bytes} v_row_bytes={v_row_bytes}: {e}"
-        )
+
+    Prebuilds the JIT module when eligible so callers invoking this in
+    ``__init__`` or warmup do not defer compilation into CUDA-graph capture.
+    ``v_row_bytes=0`` means symmetric, i.e. it defaults to ``k_row_bytes``.
+    """
+    arch = current_arch()
+    if arch.cuda is None and arch.hip is None and not is_musa_runtime():
         return False
+    _jit_kvcache_module(k_row_bytes, v_row_bytes or k_row_bytes, num_threads)
+    return True
 
 
 @register_custom_op(mutates_args=["k_cache", "v_cache"])
@@ -107,7 +108,7 @@ def store_cache(
     # renaming it changes the registered op schema, and a warm inductor cache
     # does not notice that -- it replays generated code carrying the old name.
     module = _jit_kvcache_module(row_bytes, v_row_bytes, num_split * _WARP_THREADS)
-    if size_limit <= 0:
+    if size_limit == 0:
         size_limit = k_cache.shape[0]
     module.store_cache(
         k,

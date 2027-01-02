@@ -10,6 +10,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
+#include <sgl_kernel/utils.h>   // For CHECK_HOST
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel
 
@@ -175,6 +176,7 @@ void get_block_table(
 
   const int n_token = static_cast<int>(token_num.unwrap());
   const int s_q_max = static_cast<int>(seqlen_q_max.unwrap());
+  CHECK_HOST(batch_size.unwrap() > 0 && s_q_max > 0) << batch_size.unwrap() << ' ' << s_q_max;
   const DLDevice dev = device.unwrap();
 
   constexpr int kThreadsPerBlock = 1024;

@@ -19,13 +19,17 @@ from sglang.kernels.ops.kv_canary.plan.utils import (
     _require_min_len,
     _require_same_device,
 )
-from sglang.kernels.ops.kv_canary.verify import _assert_contiguous
 from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 
 # Upper bound on bs for _plan_offsets_kernel's block-level cumsum. Reqs larger than this exceed Triton's
 # single-program tl.cumsum reach. Increase if real workloads ever push past it; the cap is intentionally
 # generous so the wrapper never silently truncates.
 _PLAN_BS_BLOCK_SIZE: int = 4096
+
+
+def _assert_contiguous(tensor: torch.Tensor, name: str) -> None:
+    if not tensor.is_contiguous():
+        raise ValueError(f"kv-canary: {name} must be contiguous")
 
 
 def launch_plan_offsets_kernel(

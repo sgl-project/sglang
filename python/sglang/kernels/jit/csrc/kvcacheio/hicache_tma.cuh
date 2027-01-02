@@ -39,8 +39,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cuda.h>
-#include <cudaTypedefs.h>
-#include <limits>
 
 namespace sglang {
 
@@ -405,11 +403,8 @@ struct HiCacheTmaKernel {
 
   // Whether the device can hold the smem ring in one CTA; sm_90+ parts with
   // small opt-in shared memory (consumer Blackwell) must keep the register kernel.
-  static bool fits_device(int64_t device_id) {
-    int max_smem = 0;
-    host::RuntimeDeviceCheck(
-        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, static_cast<int>(device_id)));
-    return static_cast<std::size_t>(max_smem) >= sizeof(Smem);
+  static bool fits_device(int32_t device_id) {
+    return host::runtime::get_max_smem_per_block(device_id, /*opt_in=*/true) >= sizeof(Smem);
   }
 
   // ceil(2^32 / units_per_row): (u * magic) >> 32 overestimates u / units_per_row
@@ -419,48 +414,21 @@ struct HiCacheTmaKernel {
     return ((uint64_t{1} << 32) + upr - 1) / upr;
   }
 
-  static auto encode_tiled_fn() -> PFN_cuTensorMapEncodeTiled_v12000 {
-    static const auto fn = [] {
-      void* sym = nullptr;
-      cudaDriverEntryPointQueryResult status;
-      host::RuntimeDeviceCheck(
-          cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
-      host::RuntimeCheck(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuTensorMapEncodeTiled unavailable");
-      return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(sym);
-    }();
-    return fn;
-  }
-
   // 2D view of a strided row buffer: [rows][row_bytes / 8] uint64 elements with
   // pitch `stride_bytes`; one box covers rows_per_chunk consecutive rows.
-  static void encode_src_map(CUtensorMap* map, const void* base, int64_t num_rows, uint32_t row_bytes, int64_t stride) {
-    const cuuint64_t gdim[2] = {row_bytes / 8, static_cast<cuuint64_t>(num_rows)};
-    const cuuint64_t gstride[1] = {static_cast<cuuint64_t>(stride)};
-    const cuuint32_t box[2] = {row_bytes / 8, rows_per_chunk(row_bytes)};
-    const cuuint32_t estride[2] = {1, 1};
-    const CUresult res = encode_tiled_fn()(
-        map,
+  static CUtensorMap encode_src_map(const void* base, int64_t num_rows, uint32_t row_bytes, int64_t stride) {
+    return host::tma::make_map(
+        base,
         CU_TENSOR_MAP_DATA_TYPE_UINT64,
-        2,
-        const_cast<void*>(base),
-        gdim,
-        gstride,
-        box,
-        estride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_NONE,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    host::RuntimeCheck(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", static_cast<int>(res));
+        {row_bytes / 8, static_cast<cuuint64_t>(num_rows)},
+        {static_cast<cuuint64_t>(stride)},
+        {row_bytes / 8, rows_per_chunk(row_bytes)},
+        {.l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_NONE});
   }
 
   template <bool kPageUnified = false>
   static void launch(const HicacheTmaParams& params, bool use_int32, DLDevice device) {
     using namespace host;
-    RuntimeCheck(params.row_bytes > 0 && params.row_bytes % 16 == 0, "HiCache TMA: row bytes must be a multiple of 16");
-    RuntimeCheck(params.row_bytes <= kStageBytes, "HiCache TMA: row bytes exceed the smem stage");
-    RuntimeCheck(
-        params.src_stride % 16 == 0 && params.dst_stride % 16 == 0, "HiCache TMA: strides must be multiples of 16");
     if (params.length == 0 || params.num_layers == 0) return;
 
     const uint32_t chunk_rows =
@@ -485,6 +453,7 @@ struct HiCacheTmaKernel {
         .with_strides({stride, 1})
         .with_dtype(dtype)
         .with_device<kDLGPU, kDLGPUHost, kDLCPU>()
+        .ensure_alignment(16)
         .verify(t);
   }
 
@@ -523,37 +492,42 @@ struct HiCacheTmaKernel {
     auto indices_dtype = SymbolicDType{};
     auto device_ = SymbolicDevice{};
 
-    TensorMatcher({-1, C}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(k_cache_dst);
+    TensorMatcher({-1, C})  //
+        .with_dtype(cache_dtype)
+        .with_device<kDLGPU>(device_)
+        .ensure_alignment(16)
+        .verify(k_cache_dst);
     if constexpr (!kIsMLA) {
-      TensorMatcher({-1, C}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(v_cache_dst);
+      TensorMatcher({-1, C})  //
+          .with_dtype(cache_dtype)
+          .with_device<kDLGPU>(device_)
+          .ensure_alignment(16)
+          .verify(v_cache_dst);
     }
-    TensorMatcher({-1, B}).with_dtype(cache_dtype).with_device<kDLCPU, kDLGPUHost, kDLGPU>().verify(src);
+    TensorMatcher({-1, B})  //
+        .with_dtype(cache_dtype)
+        .with_device<kDLCPU, kDLGPUHost, kDLGPU>()
+        .ensure_alignment(16)
+        .verify(src);
     verify_indices(src_indices, dst_indices, N, indices_dtype, device_);
 
+    const auto device = device_.unwrap();
+
     constexpr int64_t kComponents = kIsMLA ? 1 : 2;
-    RuntimeCheck(num_layers > 0 && num_groups > 0 && page_size > 0, "Page-unified TMA load-back: invalid dimensions");
-    RuntimeCheck(layer_id >= 0 && layer_id < num_layers, "Page-unified TMA load-back: layer id out of range");
-    RuntimeCheck(!kIsMLA || num_groups == 1, "Page-unified MLA TMA load-back: expected one latent group");
-    RuntimeCheck(
-        num_groups <= std::numeric_limits<uint32_t>::max() && page_size <= std::numeric_limits<uint32_t>::max() &&
-            N.unwrap() <= std::numeric_limits<uint32_t>::max(),
-        "Page-unified TMA load-back: dimensions exceed uint32 range");
-    const auto dtype_size = dtype_bytes(cache_dtype.unwrap());
-    const int64_t dst_stride = C.unwrap() * dtype_size;
-    RuntimeCheck(dst_stride % num_groups == 0, "Page-unified TMA load-back: device row must divide into head groups");
-    const int64_t group_bytes = dst_stride / num_groups;
-    RuntimeCheck(
-        group_bytes > 0 && group_bytes % 16 == 0 && group_bytes <= kStageBytes,
-        "Page-unified TMA load-back: group row must be 16-byte aligned and fit the smem stage");
-    const int64_t group_stride = num_layers * kComponents * page_size * group_bytes;
-    RuntimeCheck(
-        B.unwrap() * dtype_size == num_groups * group_stride, "Page-unified TMA load-back: page byte size mismatch");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(src.data_ptr()) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(k_cache_dst.data_ptr()) % 16 == 0 &&
-            (kIsMLA || reinterpret_cast<uintptr_t>(v_cache_dst.data_ptr()) % 16 == 0),
-        "Page-unified TMA load-back: buffers must be 16-byte aligned");
+    CHECK_HOST(num_layers > 0 && num_groups > 0 && page_size > 0)
+        << num_layers << ' ' << num_groups << ' ' << page_size;
+    CHECK_HOST(layer_id >= 0 && layer_id < num_layers) << layer_id << ' ' << num_layers;
+    CHECK_HOST(!kIsMLA || num_groups == 1) << num_groups;
+    const auto dtype_size = static_cast<int64_t>(dtype_bytes(cache_dtype.unwrap()));
+    const auto dst_stride = C.unwrap() * dtype_size;
+    CHECK_HOST(dst_stride % num_groups == 0) << dst_stride << ' ' << num_groups;
+    const auto group_bytes = dst_stride / num_groups;
+    CHECK_HOST(group_bytes > 0 && group_bytes % 16 == 0 && group_bytes <= kStageBytes) << group_bytes;
+    const auto group_stride = num_layers * kComponents * page_size * group_bytes;
+    CHECK_HOST(B.unwrap() * dtype_size == num_groups * group_stride) << B.unwrap();
     if (N.unwrap() == 0) return;
+
+    CHECK_HOST(src.size(0) > 0 && k_cache_dst.size(0) > 0 && (kIsMLA || v_cache_dst.size(0) > 0));
 
     const auto* raw = static_cast<const uint8_t*>(runtime::get_device_accessible_ptr(src));
     const auto* k_src = raw + layer_id * kComponents * page_size * group_bytes;
@@ -580,7 +554,7 @@ struct HiCacheTmaKernel {
         .src_page_stride = num_groups * group_stride,
         .src_group_stride = group_stride,
     };
-    launch<true>(params, indices_dtype.unwrap().bits == 32, device_.unwrap());
+    launch<true>(params, indices_dtype.unwrap().bits == 32, device);
   }
 
   // One layer, direct pointers. `v_*` are ignored when `has_v == false`.
@@ -608,35 +582,45 @@ struct HiCacheTmaKernel {
       verify_cache(v_cache_dst, D, M, cache_dtype);
     }
     verify_indices(indices_src, indices_dst, L, indices_dtype, indices_device);
+
+    const auto dtype_size = static_cast<int64_t>(dtype_bytes(cache_dtype.unwrap()));
+    const auto row_bytes = D.unwrap() * dtype_size;
+    const auto src_stride = N.unwrap() * dtype_size;
+    const auto dst_stride = M.unwrap() * dtype_size;
+    CHECK_HOST(row_bytes > 0 && row_bytes % 16 == 0 && row_bytes <= kStageBytes) << row_bytes << ' ' << kStageBytes;
+
+    const auto device = indices_device.unwrap();
+
     if (L.unwrap() == 0) return;
 
-    const auto dtype_size = dtype_bytes(cache_dtype.unwrap());
-    const auto row_bytes = static_cast<uint32_t>(D.unwrap() * dtype_size);
-    const auto src_stride = static_cast<int64_t>(N.unwrap() * dtype_size);
+    CHECK_HOST(
+        k_cache_src.size(0) > 0 && k_cache_dst.size(0) > 0 &&
+        (!has_v || (v_cache_src.size(0) > 0 && v_cache_dst.size(0) > 0)));
+
     HicacheTmaParams params{
-        .k_src = k_cache_src.data_ptr(),
-        .v_src = has_v ? v_cache_src.data_ptr() : nullptr,
-        .k_dst = k_cache_dst.data_ptr(),
-        .v_dst = has_v ? v_cache_dst.data_ptr() : nullptr,
+        .k_src = runtime::get_device_accessible_ptr(k_cache_src),
+        .v_src = has_v ? runtime::get_device_accessible_ptr(v_cache_src) : nullptr,
+        .k_dst = runtime::get_device_accessible_ptr(k_cache_dst),
+        .v_dst = has_v ? runtime::get_device_accessible_ptr(v_cache_dst) : nullptr,
         .indices_src = indices_src.data_ptr(),
         .indices_dst = indices_dst.data_ptr(),
         .src_stride = src_stride,
-        .dst_stride = static_cast<int64_t>(M.unwrap() * dtype_size),
-        .row_bytes = row_bytes,
+        .dst_stride = dst_stride,
+        .row_bytes = static_cast<uint32_t>(row_bytes),
         .length = static_cast<uint32_t>(L.unwrap()),
         .num_layers = 1,
-        .units_per_row_magic = units_per_row_magic(row_bytes),
+        .units_per_row_magic = units_per_row_magic(static_cast<uint32_t>(row_bytes)),
         .src_is_table = false,
         .dst_is_table = false,
         .has_v = has_v,
         .has_src_map = false,
     };
-    if (src_stride != row_bytes && row_bytes <= kHicacheTmaMaxMapRowBytes) {
+    if (src_stride > row_bytes && row_bytes <= kHicacheTmaMaxMapRowBytes) {
       params.has_src_map = true;
-      encode_src_map(&params.src_map[0], params.k_src, k_cache_src.shape()[0], row_bytes, src_stride);
-      if (has_v) encode_src_map(&params.src_map[1], params.v_src, v_cache_src.shape()[0], row_bytes, src_stride);
+      params.src_map[0] = encode_src_map(params.k_src, k_cache_src.size(0), params.row_bytes, src_stride);
+      if (has_v) params.src_map[1] = encode_src_map(params.v_src, v_cache_src.size(0), params.row_bytes, src_stride);
     }
-    launch(params, indices_dtype.unwrap().bits == 32, indices_device.unwrap());
+    launch(params, indices_dtype.unwrap().bits == 32, device);
   }
 
   // All layers through device-side pointer tables; strides and row bytes explicit.
@@ -667,6 +651,10 @@ struct HiCacheTmaKernel {
       verify_table(v_ptr_dst);
     }
     verify_indices(indices_src, indices_dst, L, indices_dtype, device_);
+
+    CHECK_HOST(row_bytes > 0 && row_bytes % 16 == 0 && row_bytes <= kStageBytes) << row_bytes << ' ' << kStageBytes;
+    CHECK_HOST(src_stride_bytes >= 0 && src_stride_bytes % 16 == 0) << src_stride_bytes;
+    CHECK_HOST(dst_stride_bytes >= 0 && dst_stride_bytes % 16 == 0) << dst_stride_bytes;
 
     const HicacheTmaParams params{
         .k_src = k_ptr_src.data_ptr(),

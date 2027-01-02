@@ -17,18 +17,20 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# FlashMLA's token-group bits (26..30) cap a group at 5 tokens and 64 packed rows.
+# FlashMLA's token-group bits (26..30) cap a group at 5 tokens, 64 packed rows,
+# and 2^26 physical KV slots.
 _MAX_GROUP = 5
 _MAX_PACKED_HEADS = 64
+MAX_PACKED_KV_SLOTS = 1 << 26
 
 
 @cache_once
-def _jit_module() -> Module:
+def precompile_flashmla_token_pack() -> Module:
+    """Compile and cache the prepare JIT module ahead of CUDA-graph capture."""
     return load_jit(
         "flashmla_token_pack",
         cuda_files=["dsa/flashmla_token_pack.cuh"],
         cuda_wrappers=[("prepare", "flashmla_token_pack_prepare")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
@@ -56,7 +58,7 @@ def flashmla_token_pack_prepare(
         packed_q = q.new_empty((groups, 1, group * heads, 576))
     packed_indices = indices.new_empty((groups, width))
     lengths = indices.new_empty((groups,))
-    _jit_module().prepare(
+    precompile_flashmla_token_pack().prepare(
         q,
         q_rope,
         indices,
@@ -68,31 +70,21 @@ def flashmla_token_pack_prepare(
     return packed_q, packed_indices, lengths
 
 
-def flashmla_kv_token_packed(q, q_rope, kv_cache, indices, sm_scale):
-    """Return [T, 1, H, 512], or None for unsupported widths/layouts.
+def flashmla_kv_token_packed(
+    q: torch.Tensor,
+    q_rope: Optional[torch.Tensor],
+    kv_cache: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+) -> torch.Tensor:
+    """Return [T, 1, H, 512] via token-packed V32 FlashMLA sparse decode.
 
-    The JIT launcher validates matching shapes, devices and index dtype.
+    Callers must satisfy the static V32 BF16/FP8/head-dim contract and keep
+    ``kv_cache`` within ``MAX_PACKED_KV_SLOTS``; the JIT launcher validates
+    tensor shapes, dtypes, devices, strides and 16-byte Q alignment.
     """
-    if (
-        q.dtype != torch.bfloat16
-        or q.shape[0] == 0
-        or not 1 <= q.shape[1] <= 32
-        or q.shape[2] != (512 if q_rope is not None else 576)
-        or kv_cache.dtype not in (torch.uint8, torch.float8_e4m3fn)
-        or kv_cache.shape[1:] != (64, 1, 656)
-        or kv_cache.shape[0] * 64 > 1 << 26
-        or not 1 <= indices.shape[1] <= 2048
-        or indices.stride(1) != 1
-    ):
-        return None
-    for part in (q, q_rope):
-        if part is not None and (
-            part.stride(-1) != 1
-            or part.stride(0) % 8
-            or part.stride(1) % 8
-            or part.data_ptr() % 16
-        ):
-            return None
+    if q.shape[0] == 0:
+        return q.new_empty((0, 1, q.shape[1], 512))
     from sglang.kernels.ops.attention import flash_mla_interface
 
     packed_q, packed_indices, lengths = flashmla_token_pack_prepare(q, q_rope, indices)

@@ -68,6 +68,11 @@ OUT_LAST_DIM = A_LAST_DIM + B_LAST_DIM
 
 DEVICE = "cuda"
 DTYPE = torch.bfloat16
+FP8 = torch.float8_e4m3fn
+requires_fp8_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="float8_e4m3fn requires CUDA SM89+",
+)
 
 # Test configurations
 NUM_TOKENS_LIST = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
@@ -135,6 +140,7 @@ def test_model_mha_k_concat_graph():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@requires_fp8_cuda
 def test_model_mha_k_concat_fa3_fp8():
     from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
 
@@ -225,13 +231,6 @@ def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
         buf[:, :heads], torch.cat([a, b], dim=-1), atol=0, rtol=0
     )
     assert not buf[:, heads:].any()
-
-
-FP8 = torch.float8_e4m3fn
-requires_fp8_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
-    reason="float8_e4m3fn concat_and_cast_q_fp8_heads requires CUDA SM89+",
-)
 
 
 @requires_fp8_cuda

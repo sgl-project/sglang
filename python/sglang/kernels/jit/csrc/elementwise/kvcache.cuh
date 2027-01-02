@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -9,6 +11,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 
@@ -145,10 +148,13 @@ struct StoreKVCacheKernel {
     const auto dtype_size = static_cast<int64_t>(dtype_bytes(dtype.unwrap()));
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     const auto device = device_.unwrap();
-    CHECK_HOST(kKBytes == dtype_size * DK.unwrap());
-    CHECK_HOST(kVBytes == dtype_size * DV.unwrap());
+    CHECK_HOST(kKBytes == dtype_size * DK.unwrap()) << kKBytes << ' ' << dtype_size * DK.unwrap();
+    CHECK_HOST(kVBytes == dtype_size * DV.unwrap()) << kVBytes << ' ' << dtype_size * DV.unwrap();
 
     if (batch_size == 0) return;
+
+    const auto cache_slots = std::min(k_cache.size(0), v_cache.size(0));
+    CHECK_HOST(size_limit > 0 && size_limit <= cache_slots) << size_limit << ' ' << cache_slots;
 
     const auto params = StoreKVCacheParams{
         .k = k.data_ptr(),

@@ -54,6 +54,7 @@ _MAX_POST_VERIFY_STATES = 256
 _MAX_UNPRESIZED_POST_VERIFY_STATES = 64
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
+_SMALL_FIELD_COPY_VECTORIZED = envs.SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED.get()
 
 
 # Headroom for the body's other large temporaries besides its fp32 vocab-wide buffers.
@@ -483,7 +484,12 @@ class _PostVerifyGraphs:
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
             slot.outputs = None
             slot.load_plan = (
-                SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
+                SmallFieldCopyPlan(
+                    allow_pinned_src=True,
+                    vectorized=_SMALL_FIELD_COPY_VECTORIZED,
+                )
+                if _ONE_LAUNCH_LOAD
+                else None
             )
         self._load(slot, inputs, sim_len)
         if sim_len is not None:

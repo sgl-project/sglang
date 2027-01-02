@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
@@ -24,6 +25,8 @@ DCP_FUSED_TOPK_WINDOW = (176, 336)
 
 @cache_once
 def _jit_dcp_fused_topk_module() -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError(f"dcp_fused_topk requires CUDA SM90+, got {current_arch()}")
     return load_jit(
         "dcp_fused_topk",
         cuda_files=["dsa/dcp_fused_topk.cuh"],

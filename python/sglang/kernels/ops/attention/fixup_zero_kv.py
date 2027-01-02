@@ -9,9 +9,15 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @cache_once
 def _jit_fixup_module(dtype: torch.dtype) -> Module:
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"fixup_zero_kv_rows requires out dtype in {_SUPPORTED_DTYPES}, got {dtype}"
+        )
     args = make_cpp_args(dtype)
     return load_jit(
         "fixup_zero_kv",
@@ -34,7 +40,7 @@ def fixup_zero_kv_rows(
     lse[tokens_i] = -inf.  Single CUDA kernel launch, no GPU-CPU sync.
 
     Args:
-        out:          [total_tokens, num_heads, v_head_dim]  bf16/fp16
+        out:          [total_tokens, num_heads, v_head_dim]  bf16/fp16/fp32
         lse:          [total_tokens, num_heads]               float32
         kv_lens:      [batch_size]                            int32
         cum_seq_lens: [batch_size + 1]                        int32

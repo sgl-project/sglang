@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
@@ -15,6 +16,8 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_dcp_topk_merge_module(num_ranks: int, topk: int, cand_k: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError(f"dcp_topk_merge requires CUDA SM90+, got {current_arch()}")
     args = make_cpp_args(num_ranks, topk, cand_k)
     return load_jit(
         "dcp_topk_merge",

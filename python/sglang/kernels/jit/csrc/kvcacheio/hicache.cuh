@@ -405,6 +405,14 @@ struct HiCacheKernel {
   static constexpr auto kernel_one_page_unified =
       hicache_transfer_per_layer_page_unified<T, kElementSize, kBlockSize, kIsMLA>;
 
+ private:
+  static constexpr uint32_t package_bytes() {
+    constexpr uint32_t kLanesPerWorker = device::copy_lanes_per_worker<kUnroll>();
+    constexpr uint32_t kGroupBytes = device::details::pick_group_bytes(kElementSize, kLanesPerWorker);
+    return kGroupBytes / kLanesPerWorker;
+  }
+
+ public:
   static void run_one(
       const tvm::ffi::TensorView k_cache_dst,
       const tvm::ffi::TensorView v_cache_dst,
@@ -422,16 +430,19 @@ struct HiCacheKernel {
     auto indices_dtype = SymbolicDType{};
     auto indices_device = SymbolicDevice{};
 
+    constexpr uint32_t kPackageBytes = package_bytes();
     TensorMatcher({-1, D})  //
         .with_strides({N, 1})
         .with_dtype(cache_dtype)
         .with_device<kDLGPU, kDLGPUHost, kDLCPU>()
+        .ensure_alignment(kPackageBytes)
         .verify(k_cache_src)
         .verify(v_cache_src);
     TensorMatcher({-1, D})  //
         .with_strides({M, 1})
         .with_dtype(cache_dtype)
         .with_device<kDLGPU, kDLGPUHost, kDLCPU>()
+        .ensure_alignment(kPackageBytes)
         .verify(k_cache_dst)
         .verify(v_cache_dst);
     TensorMatcher({L})  //
@@ -440,34 +451,36 @@ struct HiCacheKernel {
         .verify(indices_src)
         .verify(indices_dst);
 
-    // verify dimension match
-    const auto dtype_size = dtype_bytes(cache_dtype.unwrap());
+    const auto dtype_size = static_cast<int64_t>(dtype_bytes(cache_dtype.unwrap()));
     const auto element_bytes = D.unwrap() * dtype_size;
-    RuntimeCheck(kElementSize == element_bytes, "HicacheKernel: cache dimension mismatch.");
+    CHECK_HOST(kElementSize == element_bytes) << kElementSize << ' ' << element_bytes;
 
     const auto device = indices_device.unwrap();
+
+    // A zero-block grid is cudaErrorInvalidValue; shard ranks can own no rows of a transfer.
+    if (L.unwrap() == 0) return;
+
+    CHECK_HOST(
+        k_cache_src.size(0) > 0 && v_cache_src.size(0) > 0 && k_cache_dst.size(0) > 0 && v_cache_dst.size(0) > 0);
+
     const auto k_cache_dst_ptr = runtime::get_device_accessible_ptr(k_cache_dst);
     const auto v_cache_dst_ptr = runtime::get_device_accessible_ptr(v_cache_dst);
     const auto k_cache_src_ptr = runtime::get_device_accessible_ptr(k_cache_src);
     const auto v_cache_src_ptr = runtime::get_device_accessible_ptr(v_cache_src);
-    const auto indices_dst_ptr = indices_dst.data_ptr();
-    const auto indices_src_ptr = indices_src.data_ptr();
+    const auto kv_cache_src_stride = N.unwrap() * dtype_size;
+    const auto kv_cache_dst_stride = M.unwrap() * dtype_size;
     const auto length = static_cast<uint32_t>(L.unwrap());
-    const auto kv_cache_src_stride = static_cast<int64_t>(N.unwrap() * dtype_size);
-    const auto kv_cache_dst_stride = static_cast<int64_t>(M.unwrap() * dtype_size);
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
 
-    // A zero-block grid is cudaErrorInvalidValue; shard ranks can own no rows of a transfer.
-    if (length == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
         .k_cache_dst = k_cache_dst_ptr,
         .v_cache_dst = v_cache_dst_ptr,
-        .indices_dst = indices_dst_ptr,
+        .indices_dst = indices_dst.data_ptr(),
         .k_cache_src = k_cache_src_ptr,
         .v_cache_src = v_cache_src_ptr,
-        .indices_src = indices_src_ptr,
+        .indices_src = indices_src.data_ptr(),
         .kv_cache_src_stride = kv_cache_src_stride,
         .kv_cache_dst_stride = kv_cache_dst_stride,
         .length = length,
@@ -505,27 +518,25 @@ struct HiCacheKernel {
         .verify(indices_src)
         .verify(indices_dst);
 
-    // verify dimension match
-    const auto k_cache_dst_ptr = k_ptr_dst.data_ptr();
-    const auto v_cache_dst_ptr = v_ptr_dst.data_ptr();
-    const auto k_cache_src_ptr = k_ptr_src.data_ptr();
-    const auto v_cache_src_ptr = v_ptr_src.data_ptr();
-    const auto indices_dst_ptr = indices_dst.data_ptr();
-    const auto indices_src_ptr = indices_src.data_ptr();
+    constexpr uint32_t kPackageBytes = package_bytes();
+    CHECK_HOST(kv_src_stride_bytes >= 0 && kv_src_stride_bytes % kPackageBytes == 0) << kv_src_stride_bytes;
+    CHECK_HOST(kv_dst_stride_bytes >= 0 && kv_dst_stride_bytes % kPackageBytes == 0) << kv_dst_stride_bytes;
+
+    if (L.unwrap() == 0 || N.unwrap() == 0) return;
+
     const auto length = static_cast<uint32_t>(L.unwrap());
     const auto use_int32 = dtype_.unwrap().bits == 32;
     const auto device = device_.unwrap();
 
-    if (length == 0 || N.unwrap() == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
-        .k_cache_dst = k_cache_dst_ptr,
-        .v_cache_dst = v_cache_dst_ptr,
-        .indices_dst = indices_dst_ptr,
-        .k_cache_src = k_cache_src_ptr,
-        .v_cache_src = v_cache_src_ptr,
-        .indices_src = indices_src_ptr,
+        .k_cache_dst = k_ptr_dst.data_ptr(),
+        .v_cache_dst = v_ptr_dst.data_ptr(),
+        .indices_dst = indices_dst.data_ptr(),
+        .k_cache_src = k_ptr_src.data_ptr(),
+        .v_cache_src = v_ptr_src.data_ptr(),
+        .indices_src = indices_src.data_ptr(),
         .kv_cache_src_stride = kv_src_stride_bytes,
         .kv_cache_dst_stride = kv_dst_stride_bytes,
         .length = length,
@@ -550,15 +561,18 @@ struct HiCacheKernel {
     auto indices_dtype = SymbolicDType{};
     auto indices_device = SymbolicDevice{};
 
+    constexpr uint32_t kPackageBytes = package_bytes();
     TensorMatcher({-1, D})  //
         .with_strides({N, 1})
         .with_dtype(cache_dtype)
         .with_device<kDLGPU, kDLGPUHost, kDLCPU>()
+        .ensure_alignment(kPackageBytes)
         .verify(cache_src);
     TensorMatcher({-1, D})  //
         .with_strides({M, 1})
         .with_dtype(cache_dtype)
         .with_device<kDLGPU, kDLGPUHost, kDLCPU>()
+        .ensure_alignment(kPackageBytes)
         .verify(cache_dst);
     TensorMatcher({L})  //
         .with_dtype<int32_t, int64_t>(indices_dtype)
@@ -566,30 +580,32 @@ struct HiCacheKernel {
         .verify(indices_src)
         .verify(indices_dst);
 
-    const auto dtype_size = dtype_bytes(cache_dtype.unwrap());
+    const auto dtype_size = static_cast<int64_t>(dtype_bytes(cache_dtype.unwrap()));
     const auto element_bytes = D.unwrap() * dtype_size;
-    RuntimeCheck(kElementSize == element_bytes, "HicacheKernel MLA: cache dimension mismatch.");
+    CHECK_HOST(kElementSize == element_bytes) << kElementSize << ' ' << element_bytes;
 
     const auto device = indices_device.unwrap();
+
+    if (L.unwrap() == 0) return;
+
+    CHECK_HOST(cache_src.size(0) > 0 && cache_dst.size(0) > 0);
+
     const auto cache_dst_ptr = runtime::get_device_accessible_ptr(cache_dst);
     const auto cache_src_ptr = runtime::get_device_accessible_ptr(cache_src);
-    const auto indices_dst_ptr = indices_dst.data_ptr();
-    const auto indices_src_ptr = indices_src.data_ptr();
+    const auto cache_src_stride = N.unwrap() * dtype_size;
+    const auto cache_dst_stride = M.unwrap() * dtype_size;
     const auto length = static_cast<uint32_t>(L.unwrap());
-    const auto cache_src_stride = static_cast<int64_t>(N.unwrap() * dtype_size);
-    const auto cache_dst_stride = static_cast<int64_t>(M.unwrap() * dtype_size);
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
 
-    if (length == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
         .k_cache_dst = cache_dst_ptr,
         .v_cache_dst = nullptr,
-        .indices_dst = indices_dst_ptr,
+        .indices_dst = indices_dst.data_ptr(),
         .k_cache_src = cache_src_ptr,
         .v_cache_src = nullptr,
-        .indices_src = indices_src_ptr,
+        .indices_src = indices_src.data_ptr(),
         .kv_cache_src_stride = cache_src_stride,
         .kv_cache_dst_stride = cache_dst_stride,
         .length = length,
@@ -623,24 +639,25 @@ struct HiCacheKernel {
         .verify(indices_src)
         .verify(indices_dst);
 
-    const auto cache_dst_ptr = ptr_dst.data_ptr();
-    const auto cache_src_ptr = ptr_src.data_ptr();
-    const auto indices_dst_ptr = indices_dst.data_ptr();
-    const auto indices_src_ptr = indices_src.data_ptr();
+    constexpr uint32_t kPackageBytes = package_bytes();
+    CHECK_HOST(src_stride_bytes >= 0 && src_stride_bytes % kPackageBytes == 0) << src_stride_bytes;
+    CHECK_HOST(dst_stride_bytes >= 0 && dst_stride_bytes % kPackageBytes == 0) << dst_stride_bytes;
+
+    if (L.unwrap() == 0 || N.unwrap() == 0) return;
+
     const auto length = static_cast<uint32_t>(L.unwrap());
     const auto use_int32 = dtype_.unwrap().bits == 32;
     const auto device = device_.unwrap();
 
-    if (length == 0 || N.unwrap() == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
-        .k_cache_dst = cache_dst_ptr,
+        .k_cache_dst = ptr_dst.data_ptr(),
         .v_cache_dst = nullptr,
-        .indices_dst = indices_dst_ptr,
-        .k_cache_src = cache_src_ptr,
+        .indices_dst = indices_dst.data_ptr(),
+        .k_cache_src = ptr_src.data_ptr(),
         .v_cache_src = nullptr,
-        .indices_src = indices_src_ptr,
+        .indices_src = indices_src.data_ptr(),
         .kv_cache_src_stride = src_stride_bytes,
         .kv_cache_dst_stride = dst_stride_bytes,
         .length = length,
@@ -693,35 +710,43 @@ struct HiCacheKernel {
 
     // The device pool binds the launch device: the source is host memory read
     // over its pinned mapping, so it cannot name a stream.
-    TensorMatcher({-1, C}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(k_cache_dst);
+    TensorMatcher({-1, C})  //
+        .with_dtype(cache_dtype)
+        .with_device<kDLGPU>(device_)
+        .ensure_alignment(16)
+        .verify(k_cache_dst);
     if constexpr (!kIsMLA) {
-      TensorMatcher({-1, C}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(v_cache_dst);
+      TensorMatcher({-1, C})  //
+          .with_dtype(cache_dtype)
+          .with_device<kDLGPU>(device_)
+          .ensure_alignment(16)
+          .verify(v_cache_dst);
     }
-    TensorMatcher({-1, B}).with_dtype(cache_dtype).with_device<kDLCPU, kDLGPUHost, kDLGPU>().verify(src);
-    TensorMatcher({N})
+    TensorMatcher({-1, B})  //
+        .with_dtype(cache_dtype)
+        .with_device<kDLCPU, kDLGPUHost, kDLGPU>()
+        .ensure_alignment(16)
+        .verify(src);
+    TensorMatcher({N})  //
         .with_dtype<int32_t, int64_t>(indices_dtype)
         .with_device<kDLGPU>(device_)
         .verify(src_indices)
         .verify(dst_indices);
 
+    const auto device = device_.unwrap();
+
     constexpr int64_t kComponents = kIsMLA ? 1 : 2;
-    RuntimeCheck(num_layers > 0 && num_groups > 0 && page_size > 0, "Page-unified load-back: invalid dimensions");
-    RuntimeCheck(layer_id >= 0 && layer_id < num_layers, "Page-unified load-back: layer id out of range");
-    RuntimeCheck(!kIsMLA || num_groups == 1, "Page-unified MLA load-back: expected one latent group");
-    const auto dtype_size = dtype_bytes(cache_dtype.unwrap());
-    RuntimeCheck(
-        B.unwrap() * dtype_size == num_groups * num_layers * kComponents * page_size * kElementSize,
-        "Page-unified load-back: page byte size mismatch");
-    RuntimeCheck(
-        C.unwrap() * dtype_size == num_groups * kElementSize, "Page-unified load-back: device row byte size mismatch");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(src.data_ptr()) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(k_cache_dst.data_ptr()) % 16 == 0 &&
-            (kIsMLA || reinterpret_cast<uintptr_t>(v_cache_dst.data_ptr()) % 16 == 0),
-        "Page-unified load-back: buffers must be 16-byte aligned");
-    if (N.unwrap() == 0) {
-      return;
-    }
+    CHECK_HOST(num_layers > 0 && num_groups > 0 && page_size > 0)
+        << num_layers << ' ' << num_groups << ' ' << page_size;
+    CHECK_HOST(layer_id >= 0 && layer_id < num_layers) << layer_id << ' ' << num_layers;
+    CHECK_HOST(!kIsMLA || num_groups == 1) << num_groups;
+    const auto dtype_size = static_cast<int64_t>(dtype_bytes(cache_dtype.unwrap()));
+    CHECK_HOST(B.unwrap() * dtype_size == num_groups * num_layers * kComponents * page_size * kElementSize)
+        << B.unwrap();
+    CHECK_HOST(C.unwrap() * dtype_size == num_groups * kElementSize) << C.unwrap();
+    if (N.unwrap() == 0) return;
+
+    CHECK_HOST(src.size(0) > 0 && k_cache_dst.size(0) > 0 && (kIsMLA || v_cache_dst.size(0) > 0));
 
     const auto params = HicachePageUnifiedKernelParams{
         .k_cache_dst = k_cache_dst.data_ptr(),
@@ -742,7 +767,7 @@ struct HiCacheKernel {
     const auto num_blocks = std::min(div_ceil(params.total_vecs, uint64_t{kBlockSize}), uint64_t{kBlockQuota});
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
     const auto kernel = use_int32 ? kernel_one_page_unified<int32_t, kIsMLA> : kernel_one_page_unified<int64_t, kIsMLA>;
-    LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, device_.unwrap())(kernel, params);
+    LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, device)(kernel, params);
   }
 };
 

@@ -11,7 +11,6 @@ from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.kernels.ops.kv_canary.label_rows import as_label_rows
 from sglang.kernels.ops.kv_canary.verify import (
     VerifyOrWriteContext,
-    _assert_contiguous,
     _build_real_kv_source_abi,
 )
 
@@ -204,31 +203,6 @@ def launch_canary_write_kernel(
         return
 
     label_rows = as_label_rows(canary_buf)
-    _assert_contiguous(plan.write_offsets, "plan.write_offsets")
-    _assert_contiguous(plan.write_seed_slot_indices, "plan.write_seed_slot_indices")
-    _assert_contiguous(plan.write_num_valid_reqs, "plan.write_num_valid_reqs")
-    _assert_contiguous(input_ids, "input_ids")
-    _assert_contiguous(positions, "positions")
-    _assert_contiguous(out_cache_loc, "out_cache_loc")
-    if enable_write_input_assert:
-        if expected_input_tokens is None or expected_input_positions is None:
-            raise ValueError(
-                "kv-canary: expected input tensors are required when enable_write_input_assert=True"
-            )
-        _assert_contiguous(expected_input_tokens, "expected_input_tokens")
-        _assert_contiguous(expected_input_positions, "expected_input_positions")
-    else:
-        if expected_input_tokens is not None or expected_input_positions is not None:
-            raise ValueError(
-                "kv-canary: expected input tensors must be None when enable_write_input_assert=False"
-            )
-    _assert_contiguous(context.violation_ring, "violation_ring")
-    _assert_contiguous(context.violation_write_index, "violation_write_index")
-    _assert_contiguous(context.slot_run_counter, "slot_run_counter")
-    _assert_contiguous(context.kernel_run_counter, "kernel_run_counter")
-    _assert_contiguous(
-        context.enable_chain_position_assert, "enable_chain_position_assert"
-    )
 
     padded_bufs, source_params = _build_real_kv_source_abi(
         real_kv_sources=real_kv_sources, device=canary_buf.device
@@ -246,7 +220,7 @@ def launch_canary_write_kernel(
         positions,
         out_cache_loc,
         int(context.kernel_kind),
-        int(enable_write_input_assert),
+        enable_write_input_assert,
         expected_input_tokens,
         expected_input_positions,
         context.violation_ring,

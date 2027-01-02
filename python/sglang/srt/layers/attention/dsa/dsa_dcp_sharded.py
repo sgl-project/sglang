@@ -224,8 +224,10 @@ class DcpTopKMerge:
         # the certificate counts rank q's keys as positions p % world == q
         assert group.rank_in_group == dcp_rank, (group.rank_in_group, dcp_rank)
 
-        if get_platform().is_gfx95:
-            print_info_once("DSA DCP top-k merge off: it needs NVLink multicast")
+        if not current_arch().is_sm_at_least(9):
+            print_info_once(
+                "DSA DCP top-k merge off: it needs SM90+ and NVLink multicast"
+            )
             return None
         world = group.world_size
         worlds = (8, 16) if megakernel_enabled() else (2, 4, 8)
