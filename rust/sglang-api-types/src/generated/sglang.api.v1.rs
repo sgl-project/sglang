@@ -4012,7 +4012,7 @@ pub struct HealthCheckResponse {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetModelInfoRequest {}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetModelInfoResponse {
     #[prost(string, tag = "1")]
     pub model_path: ::prost::alloc::string::String,
@@ -4040,6 +4040,64 @@ pub struct GetModelInfoResponse {
     pub model_type: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "11")]
     pub architectures: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Unset when no media processor of SGLang runs in this server.
+    #[prost(message, optional, tag = "12")]
+    pub media_settings: ::core::option::Option<MediaSettings>,
+}
+/// What the engine runs beyond the checkpoint's processor, its class defaults
+/// included and tokenizer options excluded, for media that sets no options of its
+/// own. A router applies it so that it counts media tokens as the engine does. A
+/// modality with a file, kind, rule or param that the router does not know is
+/// inexact to it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MediaSettings {
+    #[prost(message, optional, tag = "1")]
+    pub image: ::core::option::Option<ModalitySettings>,
+    #[prost(message, optional, tag = "2")]
+    pub video: ::core::option::Option<ModalitySettings>,
+    #[prost(message, optional, tag = "3")]
+    pub audio: ::core::option::Option<ModalitySettings>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ModalitySettings {
+    /// A JSON object: the name of each file under `tokenizer_path` to patch, and its
+    /// JSON merge patch (RFC 7396). The patches are for this modality only, although
+    /// another can read the same file.
+    #[prost(string, optional, tag = "1")]
+    pub config_patches: ::core::option::Option<::prost::alloc::string::String>,
+    /// The stages that the engine runs and the checkpoint's processor does not,
+    /// in media order.
+    #[prost(message, repeated, tag = "2")]
+    pub stages: ::prost::alloc::vec::Vec<MediaStage>,
+    /// The token count depends on something that these settings do not state.
+    #[prost(bool, tag = "3")]
+    pub inexact: bool,
+    /// A JSON merge patch (RFC 7396) on the serialized processor spec, for
+    /// values that no checkpoint file holds.
+    #[prost(string, optional, tag = "4")]
+    pub spec_patch: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MediaStage {
+    /// One of:
+    ///
+    /// * select: the frames that the engine keeps, in place of the processor's
+    ///   own sampling.
+    /// * fit: the size of each image or frame before the processor.
+    /// * reduce: the tokens that the engine drops after the processor.
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    /// The behavior that the stage runs, by the engine code that defines it:
+    ///
+    /// * uniform: `smart_nframes`, then evenly spaced frames.
+    /// * rate_walk: `glm_sample_frame_indices`.
+    /// * clip_pixel_budget: the frame resize of `preprocess_video_sync` and
+    ///   `sample_qwen3_vl_video`.
+    /// * token_pruning: EVS.
+    #[prost(string, tag = "2")]
+    pub rule: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "3")]
+    pub params: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetServerInfoRequest {}

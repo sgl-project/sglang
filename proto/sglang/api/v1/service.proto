@@ -259,6 +259,51 @@ message GetModelInfoResponse {
   // The HF config's `model_type` and `architectures`.
   optional string model_type = 10 [(sglang.json.v1.field_json).emit_null_when_absent = true];
   repeated string architectures = 11;
+  // Unset when no media processor of SGLang runs in this server.
+  MediaSettings media_settings = 12;
+}
+
+// What the engine runs beyond the checkpoint's processor, its class defaults
+// included and tokenizer options excluded, for media that sets no options of its
+// own. A router applies it so that it counts media tokens as the engine does. A
+// modality with a file, kind, rule or param that the router does not know is
+// inexact to it.
+message MediaSettings {
+  ModalitySettings image = 1;
+  ModalitySettings video = 2;
+  ModalitySettings audio = 3;
+}
+
+message ModalitySettings {
+  // A JSON object: the name of each file under `tokenizer_path` to patch, and its
+  // JSON merge patch (RFC 7396). The patches are for this modality only, although
+  // another can read the same file.
+  optional string config_patches = 1 [(sglang.json.v1.field_json).raw_json = true];
+  // The stages that the engine runs and the checkpoint's processor does not,
+  // in media order.
+  repeated MediaStage stages = 2;
+  // The token count depends on something that these settings do not state.
+  bool inexact = 3;
+  // A JSON merge patch (RFC 7396) on the serialized processor spec, for
+  // values that no checkpoint file holds.
+  optional string spec_patch = 4 [(sglang.json.v1.field_json).raw_json = true];
+}
+
+message MediaStage {
+  // One of:
+  // - select: the frames that the engine keeps, in place of the processor's
+  //   own sampling.
+  // - fit: the size of each image or frame before the processor.
+  // - reduce: the tokens that the engine drops after the processor.
+  string kind = 1;
+  // The behavior that the stage runs, by the engine code that defines it:
+  // - uniform: `smart_nframes`, then evenly spaced frames.
+  // - rate_walk: `glm_sample_frame_indices`.
+  // - clip_pixel_budget: the frame resize of `preprocess_video_sync` and
+  //   `sample_qwen3_vl_video`.
+  // - token_pruning: EVS.
+  string rule = 2;
+  optional string params = 3 [(sglang.json.v1.field_json).raw_json = true];
 }
 
 message GetServerInfoRequest {}

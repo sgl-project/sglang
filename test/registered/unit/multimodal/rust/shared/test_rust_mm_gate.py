@@ -8,11 +8,15 @@ processor and never match a Rust family, so growing the registry cannot
 silently reroute them.
 """
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from transformers.models.qwen2_vl import Qwen2VLVideoProcessor
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -24,10 +28,13 @@ from sglang.srt.managers.multimodal_processor import (  # noqa: E402
     get_mm_processor_cls,
     import_processors,
 )
+from sglang.srt.multimodal.token_space_mm_process import registry  # noqa: E402
 from sglang.srt.runtime_context import publish
+from sglang.srt.rust_server.media_settings import resolve_media_settings  # noqa: E402
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
     RustMmProcessor,
+    RustMmSpec,
     rust_mm_family_for,
 )
 from sglang.srt.server_args import ServerArgs
@@ -162,6 +169,173 @@ class TestRustMmGate(CustomTestCase):
 
             with envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(False):
                 self.assertIsNone(host.resolve_spec())
+
+
+INEXACT = {"inexact": True}
+
+
+def qwen_video(select=(), fit=()):
+    select = {
+        "fps": 2.0,
+        "min_frames": 4,
+        "max_frames": 768,
+        "count": {"floor_to_factor": 2},
+        "rounding": "trunc_f64_unique",
+        **dict(select),
+    }
+    fit = {
+        "min_pixels": 100352,
+        "max_pixels": 602112,
+        "total_pixels": 90316800,
+        "factor": 28,
+        "frame_factor": 2,
+        **dict(fit),
+    }
+    stages = [
+        {"kind": "select", "rule": "uniform", "params": select},
+        {"kind": "fit", "rule": "clip_pixel_budget", "params": fit},
+    ]
+    return {"stages": stages, "inexact": False}
+
+
+def resolve(
+    arch="Qwen3VLForConditionalGeneration",
+    *,
+    processor=None,
+    tokenizer_options=(),
+    files=None,
+    config=None,
+    mm_spec=None,
+    token_space=False,
+    model_type="qwen3_vl",
+    **fields,
+):
+    hf_config = SimpleNamespace(architectures=[arch], model_type=model_type, **fields)
+    model_config = SimpleNamespace(hf_config=hf_config)
+    processor = processor or Mock(video_processor=Qwen3VLVideoProcessor())
+    processor.tokenizer = Mock(init_kwargs=dict(tokenizer_options))
+    with tempfile.TemporaryDirectory() as path:
+        for name, body in (files or {}).items():
+            Path(path, name).write_text(json.dumps(body))
+        args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            tokenizer_path=path,
+            mm_process_config=config,
+            enable_token_space_processor=token_space,
+        )
+        publish(args, role="tokenizer")
+        settings = resolve_media_settings(
+            model_config=model_config, processor=processor, mm_spec=mm_spec
+        )
+    settings = json.loads(settings)
+    assert settings.pop("audio") == INEXACT
+    return settings
+
+
+class TestResolveMediaSettings(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        import_processors("sglang.srt.multimodal.processors")
+        registry.register_token_space_models()
+
+    def test_a_patch_lands_on_the_file_that_holds_the_config(self):
+        image, video = {"max_pixels": 1003520}, {"do_resize": False}
+        nested = {"image_processor": {}, "video_processor": {}}
+        flat = {"processor_config.json": {}, "preprocessor_config.json": {}}
+        video_file = "video_preprocessor_config.json"
+        flat_image = {"preprocessor_config.json": image}
+        cases = [
+            (
+                {"processor_config.json": nested},
+                {"processor_config.json": {"image_processor": image}},
+                {"processor_config.json": {"video_processor": video}},
+            ),
+            ({**flat, video_file: {}}, flat_image, {video_file: video}),
+            (flat, flat_image, {"preprocessor_config.json": video}),
+        ]
+        for files, image_patch, video_patch in cases:
+            with self.subTest(files=files):
+                got = resolve(files=files, config={"image": image}, token_space=True)
+                expected = {"config_patches": image_patch, "inexact": False}
+                self.assertEqual(got["image"], expected)
+                self.assertEqual(got["video"]["config_patches"], video_patch)
+
+    def test_qwen2_vl_has_the_size_of_the_loaded_processor(self):
+        size = {"shortest_edge": 3136, "longest_edge": 401408}
+        settings = resolve(
+            "Qwen2VLForConditionalGeneration",
+            model_type="qwen2_vl",
+            processor=Mock(
+                image_processor=Qwen2VLImageProcessor(size=size),
+                video_processor=Qwen2VLVideoProcessor(size=size),
+            ),
+            tokenizer_options={"size": size},
+        )
+        patch = {"size": None, "min_pixels": 3136, "max_pixels": 401408}
+        for got in settings.values():
+            self.assertEqual(got["config_patches"], {"preprocessor_config.json": patch})
+
+    def test_qwen_video(self):
+        # Above the token-space limit, which only that route applies.
+        config = {"fps": 1, "max_pixels": 2000000}
+        token_space_fit = {
+            "min_pixels": 131072,
+            "max_pixels": 786432,
+            "total_pixels": 117964800.0,
+            "factor": 32,
+        }
+        token_space_video = {
+            "config_patches": {"preprocessor_config.json": {"do_resize": False}},
+            **qwen_video({"fps": 1, "rounding": "round_f32"}, token_space_fit),
+        }
+        floor = {"min_pixels": 1000000, "max_pixels": 1050000}
+        cases = [
+            ({"token_space": True}, config, token_space_video),
+            ({"token_space": True, "model_type": "qwen2_5_vl"}, {}, qwen_video()),
+            ({}, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
+            ({}, {"min_pixels": 1000000}, qwen_video(fit=floor)),
+            ({}, {"nframes": 16}, INEXACT),
+            ({}, {"min_pixels": None}, INEXACT),
+            ({}, {"max_pixels": 0.5}, INEXACT),
+            ({}, {"fps": float("inf")}, INEXACT),
+            ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
+            ({"tokenizer_options": {"size": Qwen3VLVideoProcessor.size}}, {}, INEXACT),
+            ({"processor": Mock(spec=[])}, {}, INEXACT),
+            ({"model_type": "qwen2_5_vl"}, {}, INEXACT),
+        ]
+        for model, config, video in cases:
+            with self.subTest(model=model, config=config):
+                settings = resolve(config={"video": config}, **model)
+                self.assertEqual(settings["video"], video)
+
+    def test_glm_video(self):
+        params = {"fps": 2, "max_frames": 640, "step_divisor": 1, "sparse_clip": "walk"}
+        walk = {"kind": "select", "rule": "rate_walk", "params": params}
+        patches = {"preprocessor_config.json": {"do_sample_frames": True, "fps": 1}}
+        arch = "Glm4vForConditionalGeneration"
+        cases = [
+            ({"max_frames": 640}, {}, {"stages": [walk], "inexact": False}),
+            ({}, {"fps": 1}, {"config_patches": patches, "inexact": False}),
+            ({"max_tokens_per_frame": 256}, {}, INEXACT),
+            ({"max_image_tokens": 1024}, {}, INEXACT),
+        ]
+        for checkpoint, config, video in cases:
+            with self.subTest(checkpoint=checkpoint, config=config):
+                processor = Mock(video_processor=SimpleNamespace(fps=2, **checkpoint))
+                got = resolve(arch, processor=processor, config={"video": config})
+                self.assertEqual(got, {"image": {"inexact": False}, "video": video})
+
+    def test_nemotron_vl(self):
+        pruning = {"kind": "reduce", "rule": "token_pruning", "params": {"rate": 0.5}}
+        for rate, video in ((0.0, INEXACT), (0.5, {"stages": [pruning], **INEXACT})):
+            with self.subTest(rate=rate):
+                settings = resolve("NemotronH_Nano_VL_V2", video_pruning_rate=rate)
+                self.assertEqual(settings, {"image": INEXACT, "video": video})
+
+    def test_an_unlisted_processor_is_inexact(self):
+        settings = resolve("InklingForConditionalGeneration")
+        self.assertEqual(settings, {"image": INEXACT, "video": INEXACT})
 
 
 if __name__ == "__main__":

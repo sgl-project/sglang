@@ -21,11 +21,13 @@ pub(crate) struct ModelInfo {
     pub(crate) reasoning_parser: Option<String>,
     pub(crate) tool_call_parser: Option<String>,
     pub(crate) disaggregation_mode: DisaggregationMode,
-    // `api.v1` only; the HTTP body gets these keys from `launch_fields`.
+    // `api.v1` only; the HTTP body gets the first two from `launch_fields`.
     #[serde(skip)]
     pub(crate) model_type: Option<String>,
     #[serde(skip)]
     pub(crate) architectures: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(crate) media_settings: Option<sglang_api_types::api::v1::MediaSettings>,
     /// Python's launch-time `/model_info` fields, which the HTTP response
     /// carries after the fields above.
     #[serde(skip)]
@@ -33,7 +35,7 @@ pub(crate) struct ModelInfo {
 }
 
 impl ModelInfo {
-    /// The HTTP body: every field of this struct, then the launch-time fields.
+    /// The HTTP body: every serialized field, then the launch-time fields.
     pub(crate) fn to_json(&self) -> serde_json::Result<serde_json::Value> {
         let mut body = serde_json::to_value(self)?;
         if let serde_json::Value::Object(fields) = &mut body {

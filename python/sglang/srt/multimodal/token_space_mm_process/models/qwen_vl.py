@@ -14,6 +14,7 @@ from sglang.srt.multimodal.mrope_rope_index import (
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     FPS_MAX_FRAMES,
+    PRE_QWEN3_VL_MODEL_TYPES,
     QWEN_VIDEO_PREPROCESS_CONFIG_KEYS,
     VIDEO_MAX_PIXELS,
     VIDEO_MIN_PIXELS,
@@ -139,12 +140,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     # token IDs go to mm_token_expansion_params instead of MultimodalSpecialTokens.
     def __init__(self, hf_config, processor, *, mm_process_config=None):
         self.model_type = hf_config.model_type
-        # Qwen3-VL and later: the models with HF's Qwen3VLVideoProcessor.
-        self._qwen3_vl_family = self.model_type not in {
-            "qwen2_vl",
-            "qwen2_5_vl",
-            "qwen3_omni_moe",
-        }
+        self._qwen3_vl_family = self.model_type not in PRE_QWEN3_VL_MODEL_TYPES
         if self.model_type == "qwen3_omni_moe":
             hf_config = hf_config.thinker_config
 
