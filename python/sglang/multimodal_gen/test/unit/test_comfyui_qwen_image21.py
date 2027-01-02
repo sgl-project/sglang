@@ -96,6 +96,15 @@ class _RecordingExecutor(QwenImage21Executor):
         return self.adapter.unpack(x.flatten(2).transpose(1, 2), packed, x)
 
 
+def test_block_patch_access_gets_a_clear_error() -> None:
+    """Fun ControlNet reads diffusion_model.transformer_blocks before sampling
+    to size its block patches; that must fail with the unsupported-patch
+    guidance, not a bare AttributeError from the executor."""
+    ex = _RecordingExecutor()
+    with pytest.raises(ValueError, match="native ComfyUI loader"):
+        ex.transformer_blocks
+
+
 def test_reference_latents_reach_the_worker_and_key_the_cond_cache() -> None:
     """Edit workflows pass ref_latents: the executor must forward them, and two
     conds that differ only in their reference must not share a cached cond."""
