@@ -96,14 +96,16 @@ def test_saved_file_holds_the_returned_bytes(tmp_path, extension):
 
 @pytest.mark.parametrize("extension", ["jpg", "webp"])
 @pytest.mark.parametrize("output_compression", [None, 90])
+@pytest.mark.parametrize("channels", [0, 1, 3])
 def test_lossy_formats_keep_the_file_writer_bytes(
-    tmp_path, extension, output_compression
+    tmp_path, extension, output_compression, channels
 ):
-    frame = _frame(3)
+    """Equivalent grayscale layouts must produce identical encoded bytes."""
+    frame = _frame(channels)
     reference = tmp_path / f"reference.{extension}"
     imageio.imwrite(
         reference,
-        frame,
+        frame[..., 0] if channels == 1 else frame,
         quality=75 if output_compression is None else output_compression,
     )
 
