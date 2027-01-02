@@ -2518,6 +2518,11 @@ class Scheduler(
     def release_host_resources(self) -> None:
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
+        if (
+            self.mm_receiver is not None
+            and self.mm_receiver.prefill_kv_manager is not None
+        ):
+            self.mm_receiver.prefill_kv_manager.close_bootstrap_notify_worker()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:

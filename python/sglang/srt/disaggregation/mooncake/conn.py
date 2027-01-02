@@ -292,6 +292,7 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
+    generation_transport_ver = mooncake_v1.BOOTSTRAP_GENERATION_VER
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -4067,9 +4068,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return True
 
     def _on_abort_notification(self, notification: AbortNotification) -> None:
-        room = notification.room
-        status = self.request_status.get(room)
-        room_active = status is not None and status != KVPoll.Success
+        room_active = self._cancel_bootstrap_for_abort(notification)
 
         if self.enable_deferred_decode_kv_release:
             self._handle_deferred_abort_notification(notification, room_active)

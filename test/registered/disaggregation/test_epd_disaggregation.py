@@ -1,8 +1,16 @@
+import http.client
+import json
 import os
+import socket
 import threading
+import time
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openai
+import requests
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -14,6 +22,7 @@ from sglang.test.test_utils import (
     DEFAULT_SMALL_VLM_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 from sglang.test.vlm_utils import (
     IMAGE_MAN_IRONING_URL,
@@ -27,10 +36,58 @@ KIMI_VL_MODEL = "moonshotai/Kimi-VL-A3B-Instruct"
 register_cuda_ci(est_time=208, stage="extra-b", runner_config="4-gpu-h100")
 
 
+class _EncoderProxy(ThreadingHTTPServer):
+    def __init__(self, encoder_url):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+        self.failure = None
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                body = handler.rfile.read(int(handler.headers.get("Content-Length", 0)))
+                if handler.path in ("/encode", "/scheduler_receive_url"):
+                    if handler.path == (self.failure[0] if self.failure else "/encode"):
+                        self.entered.set()
+                    if not self.release.wait(timeout=60):
+                        handler.send_error(504)
+                        return
+                    if self.failure is not None:
+                        path, status = self.failure
+                        # Keep both halves of a failed handoff off the real encoder.
+                        handler.send_response(status if handler.path == path else 200)
+                        handler.send_header("Content-Type", "application/json")
+                        handler.end_headers()
+                        handler.wfile.write(b'{"message":"injected encoder failure"}')
+                        return
+
+                with requests.Session() as session:
+                    session.trust_env = False
+                    response = session.request(
+                        handler.command,
+                        encoder_url + handler.path,
+                        data=body,
+                        headers={"Content-Type": "application/json"},
+                        timeout=90,
+                    )
+                handler.send_response(response.status_code)
+                if "Content-Type" in response.headers:
+                    handler.send_header(
+                        "Content-Type", response.headers["Content-Type"]
+                    )
+                handler.end_headers()
+                handler.wfile.write(response.content)
+
+            do_GET = do_POST
+
+        super().__init__(("127.0.0.1", 0), Handler)
+
+
 class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
     """Regression test for Kimi-VL two-dimensional image grids in E/PD mode."""
 
     model = KIMI_VL_MODEL
+    policy = "early"
     model_args = [
         "--context-length=8192",
         "--dtype=bfloat16",
@@ -45,6 +102,15 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
         cls.encode_url = f"http://{cls.base_host}:{cls.encode_port}"
 
         cls.start_encode()
+        cls.proxy = _EncoderProxy(cls.encode_url)
+        cls.addClassCleanup(cls.proxy.server_close)
+        threading.Thread(target=cls.proxy.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.proxy.shutdown)
+        cls.pd_args = [
+            "--disaggregation-decode-allocation-policy",
+            cls.policy,
+            "--enable-metrics",
+        ]
         prefill_thread = threading.Thread(target=cls.start_prefill)
         decode_thread = threading.Thread(target=cls.start_decode)
         prefill_thread.start()
@@ -85,11 +151,12 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             "--trust-remote-code",
             "--language-only",
             "--encoder-urls",
-            cls.encode_url,
+            f"http://127.0.0.1:{cls.proxy.server_port}",
             "--encoder-transfer-backend",
             "zmq_to_scheduler",
             "--disaggregation-mode",
             "prefill",
+            *cls.pd_args,
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp",
@@ -114,6 +181,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             "--trust-remote-code",
             "--disaggregation-mode",
             "decode",
+            *cls.pd_args,
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp",
@@ -139,13 +207,12 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
         finally:
             if cls.process_encode:
                 try:
-                    kill_process_tree(cls.process_encode.pid)
+                    terminate_and_kill_process_tree(cls.process_encode)
                 except Exception as e:
                     print(f"Error killing encode process: {e}")
 
-    def test_multi_image_chat_completion(self):
-        client = openai.Client(api_key="sk-123456", base_url=f"{self.lb_url}/v1")
-        response = client.chat.completions.create(
+    def _chat_payload(self):
+        return dict(
             model="default",
             messages=[
                 {
@@ -171,6 +238,66 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             temperature=0,
             max_tokens=128,
         )
+
+    def _load(self, url):
+        response = requests.get(url + "/v1/loads?include=core,disagg,queues", timeout=5)
+        response.raise_for_status()
+        (load,) = response.json()["loads"]
+        return load
+
+    def _wait_load(self, url, condition):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            load = self._load(url)
+            if condition(load):
+                return
+            time.sleep(0.1)
+        self.fail(f"Unexpected load at {url}: {load}")
+
+    def _hold_encoder(self):
+        self.proxy.entered.clear()
+        self.proxy.release.clear()
+
+    def _check_decode_wait(self):
+        self.assertTrue(self.proxy.entered.wait(timeout=30))
+        self._wait_load(
+            self.decode_url,
+            lambda load: load["disaggregation"]["decode_prealloc_queue_reqs"] > 0,
+        )
+        for _ in range(5):
+            load = self._load(self.decode_url)
+            self.assertGreater(
+                load["disaggregation"]["decode_prealloc_queue_reqs"], 0, load
+            )
+            self.assertEqual(load["queues"]["prealloc_ready"], 0, load)
+            self.assertEqual(load["num_used_tokens"], 0, load)
+            time.sleep(0.1)
+
+    def test_multi_image_chat_completion(self):
+        with (
+            openai.Client(
+                api_key="sk-123456",
+                base_url=f"{self.lb_url}/v1",
+                timeout=90,
+                max_retries=0,
+            ) as client,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            self._hold_encoder()
+            try:
+                future = pool.submit(
+                    client.chat.completions.create, **self._chat_payload()
+                )
+                if self.policy == "early":
+                    self.assertTrue(self.proxy.entered.wait(timeout=30))
+                    self._wait_load(
+                        self.decode_url, lambda load: load["num_used_tokens"] > 0
+                    )
+                else:
+                    self._check_decode_wait()
+            finally:
+                self.proxy.release.set()
+            response = future.result(timeout=90)
 
         self.assertEqual(response.choices[0].message.role, "assistant")
         text = response.choices[0].message.content
@@ -203,6 +330,93 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
                 process.poll(),
                 f"{name} process exited with code {process.returncode}",
             )
+
+
+class TestEPDPrefillCompleteKimiVL(TestEPDDisaggregationKimiVL):
+    policy = "prefill_complete"
+
+    def _wait_idle_decode(self):
+        self._wait_load(
+            self.decode_url,
+            lambda load: (
+                load["disaggregation"]["decode_prealloc_queue_reqs"] == 0
+                and load["queues"]["prealloc_ready"] == 0
+                and load["num_used_tokens"] == 0
+            ),
+        )
+
+    def _wait_idle_prefill(self):
+        self._wait_load(
+            self.prefill_url,
+            lambda load: (
+                load["disaggregation"]["prefill_bootstrap_queue_reqs"] == 0
+                and load["disaggregation"]["prefill_inflight_queue_reqs"] == 0
+                and load["num_used_tokens"] == 0
+            ),
+        )
+
+    def test_encoder_failure_reaches_decode(self):
+        # Pair the workers directly so a router cancellation cannot mask a lost failure.
+        for path, injected, expected in (
+            ("/scheduler_receive_url", 504, 502),
+            ("/encode", 400, 400),
+        ):
+            with self.subTest(path=path), ThreadPoolExecutor(max_workers=2) as pool:
+                payload = dict(
+                    self._chat_payload(),
+                    model=self.model,
+                    bootstrap_host=self.base_host,
+                    bootstrap_port=int(self.bootstrap_port),
+                    bootstrap_room=uuid.uuid4().int & ((1 << 63) - 1),
+                )
+                self.proxy.entered.clear()
+                self.proxy.failure = (path, injected)
+                try:
+                    futures = [
+                        pool.submit(
+                            requests.post,
+                            url + "/v1/chat/completions",
+                            json=payload,
+                            timeout=30,
+                        )
+                        for url in (self.prefill_url, self.decode_url)
+                    ]
+                    for future in futures:
+                        response = future.result()
+                        self.assertEqual(response.status_code, expected, response.text)
+                    self.assertTrue(self.proxy.entered.is_set(), path)
+                finally:
+                    self.proxy.failure = None
+                self._wait_idle_decode()
+                self._wait_idle_prefill()
+
+    def test_mid_wait_cancellation(self):
+        conn = http.client.HTTPConnection(
+            self.lb_url.removeprefix("http://"), timeout=90
+        )
+        self._hold_encoder()
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(dict(self._chat_payload(), stream=True)),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer sk-123456",
+                },
+            )
+            self._check_decode_wait()
+            conn.sock.shutdown(socket.SHUT_RDWR)
+            conn.close()
+            self._wait_idle_decode()
+        finally:
+            self.proxy.release.set()
+            conn.close()
+        self._wait_idle_prefill()
+        response = requests.post(
+            self.lb_url + "/v1/chat/completions", json=self._chat_payload(), timeout=90
+        )
+        self.assertEqual(response.status_code, 200, response.text)
 
 
 class TestEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
