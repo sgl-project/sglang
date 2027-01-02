@@ -10,6 +10,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_gfx95_supported
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -26,6 +27,16 @@ _L20_CONFIGS = [
 ]
 
 
+# gfx950 (MI35x), ``_sparse_gqa_chunk_prefill`` only. The L20 table's 16-key,
+# 1-warp, 2-stage tile for long chunks is ~5x slower here on an FP8 pool;
+# 32-key tiles with 3 stages hide the gathered K/V loads best.
+_GFX95_CHUNK_CONFIGS = [
+    (128, (64, 4, 2)),
+    (256, (64, 2, 3)),
+    (float("inf"), (32, 1, 3)),
+]
+
+
 def _config_table():
     return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
 
@@ -34,6 +45,18 @@ def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
     return next(cfg for limit, cfg in _config_table() if total_q <= limit)
+
+
+def _chunk_config_table():
+    return _GFX95_CHUNK_CONFIGS if is_gfx95_supported() else _config_table()
+
+
+def _get_chunk_config(total_q: int):
+    """Tile config of ``_sparse_gqa_chunk_prefill``. The packed and paged
+    callers share it, so both stay bit-identical for the same entries."""
+    if is_batch_invariant_mode_enabled():
+        return (32, 4, 2)
+    return next(cfg for limit, cfg in _chunk_config_table() if total_q <= limit)
 
 
 @triton.jit
@@ -437,7 +460,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         # Host sync; callers that know the longest entry pass it instead.
         max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _get_chunk_config(total_q)
     out = torch.empty_like(q)
     _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
         q,
@@ -841,7 +864,7 @@ def sparse_gqa_paged_prefill_triton(
         num_warps=4,
     )
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _get_chunk_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -883,11 +906,11 @@ def sparse_gqa_paged_prefill_triton(
 def precompile_sparse_gqa_paged_prefill(
     k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype, offsets_dtype
 ) -> None:
-    """Run every tile config of ``_get_best_config`` once, on rows that select nothing."""
+    """Run every tile config of ``_get_chunk_config`` once, on rows that select nothing."""
     device = k_cache.device
     kv_lens = torch.zeros(1, dtype=torch.int32, device=device)
     slot_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
-    for total_q in [1] + [limit + 1 for limit, _ in _config_table()[:-1]]:
+    for total_q in [1] + [limit + 1 for limit, _ in _chunk_config_table()[:-1]]:
         sparse_gqa_paged_prefill_triton(
             torch.zeros((total_q, num_q_heads, head_dim), dtype=q_dtype, device=device),
             k_cache,
