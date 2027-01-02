@@ -1905,6 +1905,7 @@ class SchedulerPPMixin:
         if (
             batch.return_logprob
             or pp_outputs.tensors.get("sampling_mask_token_ids") is not None
+            or pp_outputs.tensors.get("empty_sampling_rows") is not None
         ):
             (
                 logits_output,

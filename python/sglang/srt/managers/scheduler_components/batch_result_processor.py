@@ -607,6 +607,7 @@ class SchedulerBatchResultProcessor:
                     should_commit_output
                     and discard_finish_reason is None
                     and empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
                     and empty_sampling_rows[i]
                 ):
                     discard_finish_reason = self.get_empty_sampling_row_finish_reason()
@@ -1264,8 +1265,8 @@ class SchedulerBatchResultProcessor:
                 stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
                 if (
-                    batch.spec_algorithm.is_none()
-                    and empty_sampling_rows is not None
+                    empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
                     and empty_sampling_rows[i]
                 ):
                     output_ids.append([])
@@ -1286,7 +1287,11 @@ class SchedulerBatchResultProcessor:
                 if req is batch.chunked_req:
                     output_ids.append([])
                     continue
-                if empty_sampling_rows is not None and empty_sampling_rows[i]:
+                if (
+                    empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
+                    and empty_sampling_rows[i]
+                ):
                     output_ids.append([])
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
@@ -1370,6 +1375,11 @@ class SchedulerBatchResultProcessor:
             return
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        empty_sampling_rows = self._materialize_empty_sampling_rows(
+            result.logits_output, result
+        )
+        if empty_sampling_rows is not None and any(empty_sampling_rows):
+            return
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         logits_output = result.logits_output
@@ -1585,7 +1595,11 @@ class SchedulerBatchResultProcessor:
                 sampling_mask_finish_reason = self.get_sampling_mask_finish_reason(
                     status=status
                 )
-            elif empty_sampling_rows is not None and empty_sampling_rows[i]:
+            elif (
+                empty_sampling_rows is not None
+                and i < len(empty_sampling_rows)
+                and empty_sampling_rows[i]
+            ):
                 sampling_mask_finish_reason = (
                     self.get_empty_sampling_row_finish_reason()
                 )

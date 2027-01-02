@@ -1837,6 +1837,11 @@ class SchedulerDisaggregationPrefillMixin:
             self.batch_result_processor.materialize_sampling_mask_output(
                 batch.reqs, logits_output
             )
+        empty_sampling_rows = (
+            self.batch_result_processor._materialize_empty_sampling_rows(
+                logits_output, result
+            )
+        )
 
         def advance_logprob_pt(i: int, req: Req) -> None:
             nonlocal logprob_pt
@@ -1879,6 +1884,13 @@ class SchedulerDisaggregationPrefillMixin:
                             status=status
                         )
                     )
+                elif (
+                    not batch.is_prefill_only
+                    and empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
+                    and empty_sampling_rows[i]
+                ):
+                    sampling_mask_finish_reason = self.batch_result_processor.get_empty_sampling_row_finish_reason()
                 if sampling_mask_finish_reason is not None:
                     req.request_finish(sampling_mask_finish_reason)
                     req.time_stats.trace_ctx.abort(

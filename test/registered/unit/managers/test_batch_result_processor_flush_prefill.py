@@ -18,9 +18,11 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.alloc.band import Band
@@ -28,6 +30,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -515,6 +518,8 @@ class TestEmptySamplingRowAbort(CustomTestCase):
                 lease_checkpoint_state_slots=lambda reqs: nullcontext(),
                 supports_swa=lambda: False,
                 supports_prefix_sharing=lambda: False,
+                supports_mamba=lambda: False,
+                request_mamba_only=False,
             ),
             hisparse_coordinator=None,
             request_retirer=release_only_retirer(
@@ -609,6 +614,167 @@ class TestEmptySamplingRowAbort(CustomTestCase):
         self.assertEqual(req_empty.output_ids, [7])
         self.assertEqual(req_empty.grammar.accepted, [])
         self.assertTrue(req_empty.grammar.finished)
+        self.assertIsInstance(req_empty.finished_reason, FINISH_ABORT)
+        self.assertEqual(req_empty.finished_reason.status_code, 500)
+        self.assertEqual(req_ok.output_ids, [7, 9])
+        self.assertEqual(req_ok.grammar.accepted, [9])
+        self.assertIn(("release", "r_empty", False), log)
+
+    def test_spec_decode_emit_before_retire_bails_out_on_empty_row_and_aborts(self):
+        req_empty = _decode_req("r_empty", max_new_tokens=8)
+        req_empty.grammar = _AcceptAllGrammar()
+        req_ok = _decode_req("r_ok", max_new_tokens=8)
+        req_ok.grammar = _AcceptAllGrammar()
+        batch = ScheduleBatch(
+            reqs=[req_empty, req_ok],
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        )
+        batch.has_grammar = True
+        copy_done = Mock()
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                empty_sampling_rows=torch.tensor([1, 0], dtype=torch.uint8),
+            ),
+            next_token_ids=torch.tensor([0, 0, 9, 10], dtype=torch.int32),
+            accept_lens=torch.tensor([1, 2], dtype=torch.int32),
+            speculative_num_draft_tokens=2,
+            copy_done=copy_done,
+        )
+        processor, log = self._make_processor_and_log()
+
+        with (
+            published_topology(),
+            patch(
+                f"{RETIRER}.release_kv_cache",
+                lambda req, tree, *, checkpoint: log.append(
+                    ("release", req.rid, checkpoint)
+                ),
+            ),
+        ):
+            self.assertTrue(processor._can_emit_before_retire(result, batch))
+            processor.emit_decode_output(result, batch)
+            copy_done.synchronize.assert_called_once()
+            self.assertFalse(result.output_emitted)
+            processor.output_streamer.stream_output.assert_not_called()
+            self.assertEqual(req_empty.output_ids, [7])
+            self.assertEqual(req_ok.output_ids, [7])
+
+            processor.process_batch_result_decode(batch, result)
+
+        self.assertEqual(result.output_ids, [[], [9, 10]])
+        self.assertEqual(req_empty.output_ids, [7])
+        self.assertEqual(req_empty.grammar.accepted, [])
+        self.assertEqual(req_empty.kv.kv_committed_len, PROMPT)
+        self.assertTrue(req_empty.grammar.finished)
+        self.assertIsInstance(req_empty.finished_reason, FINISH_ABORT)
+        self.assertEqual(req_empty.finished_reason.status_code, 500)
+        self.assertEqual(req_ok.output_ids, [7, 9, 10])
+        self.assertEqual(req_ok.grammar.accepted, [9, 10])
+        self.assertEqual(req_ok.kv.kv_committed_len, PROMPT + 2)
+        self.assertIn(("release", "r_empty", False), log)
+        processor.output_streamer.stream_output.assert_called_once()
+
+    def test_spec_decode_emit_before_retire_streams_early_when_all_rows_non_empty(self):
+        req_a = _decode_req("r_a", max_new_tokens=8)
+        req_a.grammar = _AcceptAllGrammar()
+        req_b = _decode_req("r_b", max_new_tokens=8)
+        req_b.grammar = _AcceptAllGrammar()
+        batch = ScheduleBatch(
+            reqs=[req_a, req_b],
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        )
+        batch.has_grammar = True
+        copy_done = Mock()
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                empty_sampling_rows=torch.tensor([0, 0], dtype=torch.uint8),
+            ),
+            next_token_ids=torch.tensor([8, 0, 9, 10], dtype=torch.int32),
+            accept_lens=torch.tensor([1, 2], dtype=torch.int32),
+            speculative_num_draft_tokens=2,
+            copy_done=copy_done,
+        )
+        processor, _ = self._make_processor_and_log()
+
+        with published_topology():
+            processor.emit_decode_output(result, batch)
+
+        copy_done.synchronize.assert_called_once()
+        self.assertTrue(result.output_emitted)
+        processor.output_streamer.stream_output.assert_called_once()
+        self.assertEqual(req_a.output_ids, [7, 8])
+        self.assertEqual(req_a.grammar.accepted, [8])
+        self.assertEqual(req_b.output_ids, [7, 9, 10])
+        self.assertEqual(req_b.grammar.accepted, [9, 10])
+
+    def test_pp_prep_batch_result_preserves_empty_sampling_rows_without_logprobs(self):
+        raw_result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                empty_sampling_rows=torch.tensor([1, 0], dtype=torch.uint8),
+            ),
+            next_token_ids=torch.tensor([0, 9], dtype=torch.int32),
+        )
+        pp_batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            return_logprob=False,
+            req_pool_indices=torch.tensor([0, 1]),
+            req_pool_indices_cpu=torch.tensor([0, 1]),
+            input_ids=torch.tensor([5, 6]),
+        )
+        tensors = Scheduler._pp_prepare_tensor_dict(
+            object.__new__(Scheduler), raw_result, pp_batch
+        )
+        receiver = object.__new__(Scheduler)
+        receiver.pp_group = SimpleNamespace(is_first_rank=True)
+        receiver.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(sampling_observer=None)
+        )
+        receiver.future_map = SimpleNamespace(stash=Mock())
+        output_result = Scheduler._pp_prep_batch_result(
+            receiver,
+            pp_batch,
+            PPBatchMetadata(can_run_cuda_graph=True),
+            PPProxyTensors(tensors),
+        )
+
+        self.assertIsNotNone(output_result.logits_output)
+        self.assertTrue(
+            torch.equal(
+                output_result.logits_output.empty_sampling_rows,
+                torch.tensor([1, 0], dtype=torch.uint8),
+            )
+        )
+
+        req_empty = _decode_req("r_empty", max_new_tokens=8)
+        req_empty.grammar = _AcceptAllGrammar()
+        req_ok = _decode_req("r_ok", max_new_tokens=8)
+        req_ok.grammar = _AcceptAllGrammar()
+        decode_batch = ScheduleBatch(
+            reqs=[req_empty, req_ok],
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        decode_batch.has_grammar = True
+        processor, log = self._make_processor_and_log()
+
+        with (
+            published_topology(),
+            patch(
+                f"{RETIRER}.release_kv_cache",
+                lambda req, tree, *, checkpoint: log.append(
+                    ("release", req.rid, checkpoint)
+                ),
+            ),
+        ):
+            processor.process_batch_result_decode(decode_batch, output_result)
+
+        self.assertEqual(req_empty.output_ids, [7])
+        self.assertEqual(req_empty.grammar.accepted, [])
         self.assertIsInstance(req_empty.finished_reason, FINISH_ABORT)
         self.assertEqual(req_empty.finished_reason.status_code, 500)
         self.assertEqual(req_ok.output_ids, [7, 9])
