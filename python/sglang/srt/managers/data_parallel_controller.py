@@ -904,6 +904,10 @@ class DataParallelController:
                 ]
             )
             for info in self._scheduler_init_infos:
+                if (limit := info.get("pd_warmup_input_limit")) is not None:
+                    init_info["pd_warmup_input_limit"] = min(
+                        limit, init_info.get("pd_warmup_input_limit", limit)
+                    )
                 if info.get("router_l3_layout"):
                     init_info["router_l3_layout"] = info["router_l3_layout"]
         if layout is not None:

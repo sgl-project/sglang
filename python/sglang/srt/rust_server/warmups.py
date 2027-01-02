@@ -22,8 +22,10 @@ import requests
 from sglang.srt.entrypoints.warmup import _rust_server_warmups, _warmup_registry
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.utils import compute_num_reserved_tokens
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.rust_extensions._server import Server
 
 logger = logging.getLogger(__name__)
@@ -100,7 +102,8 @@ class _WarmupsStopped(Exception):
 
 class _ListenerClient:
     """The slice of ``TokenizerManager`` a Rust-capable warmup uses: one
-    ``generate_request`` per request, sent to the listener's ``/generate``.
+    ``generate_request`` per request, sent to the listener's ``/generate``,
+    and the request limits warmups size their prompts to.
 
     With ``--api-key`` the listener requires it on ``/generate`` (a ``NORMAL``
     route, which ``--admin-api-key`` does not unlock), so the client sends it;
@@ -112,6 +115,7 @@ class _ListenerClient:
         timeout: float,
         api_key: Optional[str],
         is_draining: Callable[[], bool],
+        scheduler: Scheduler,
     ):
         self._url = f"{base_url}/generate"
         # Checked before each request: a warmup may send hundreds, and a
@@ -126,6 +130,12 @@ class _ListenerClient:
         # refuse or misroute it.
         self._session = requests.Session()
         self._session.trust_env = False
+        # The limits `TokenizerManager` carries, which `prefill_shapes` and
+        # `all` clamp their prompts to (`_max_warmup_input_len`).
+        self.context_len = scheduler.model_config.context_len
+        self.max_req_input_len = scheduler.max_req_input_len
+        self.pd_warmup_input_limit = scheduler.pd_warmup_input_limit
+        self.num_reserved_tokens = compute_num_reserved_tokens()
 
     @staticmethod
     def _payload(req: GenerateReqInput) -> Dict[str, Any]:
@@ -180,18 +190,25 @@ def _run_warmups(
     scheduler_loop_started: threading.Event,
     is_draining: Callable[[], bool],
     on_failure: Callable[[str], None],
+    scheduler: Scheduler,
 ) -> None:
     # What a failure names.
     stage = "startup"
     try:
-        client = _ListenerClient(
-            base_url, _warmup_timeout(disaggregation_mode), api_key, is_draining
-        )
         # Python runs them once the schedulers are up; each request's timeout
-        # must not count the rest of scheduler initialization.
+        # must not count the rest of scheduler initialization. The client reads
+        # the scheduler's limits, so it is built only after `init_disaggregation`
+        # has settled them.
         while not scheduler_loop_started.wait(timeout=1.0):
             if is_draining():
                 raise _WarmupsStopped()
+        client = _ListenerClient(
+            base_url,
+            _warmup_timeout(disaggregation_mode),
+            api_key,
+            is_draining,
+            scheduler,
+        )
         for name in warmup_names:
             stage = name
             logger.info(f"Running warmup {name}")
@@ -222,6 +239,7 @@ def start_rust_server_warmups(
     scheduler_loop_started: threading.Event,
     is_draining: Callable[[], bool],
     on_failure: Callable[[str], None],
+    scheduler: Scheduler,
 ) -> Optional[threading.Thread]:
     """Run the warmups off the scheduler thread, once ``scheduler_loop_started``
     is set; release health once they all finish, and call ``on_failure`` with
@@ -240,6 +258,7 @@ def start_rust_server_warmups(
             scheduler_loop_started,
             is_draining,
             on_failure,
+            scheduler,
         ),
         name="rust-server-warmups",
         daemon=True,
