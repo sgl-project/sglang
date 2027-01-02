@@ -1,8 +1,13 @@
 import unittest
+from unittest.mock import patch
 
 from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
     SpecRuntimeState,
+)
+from sglang.srt.speculative.adaptive_spec_params import (
+    DEFAULT_ADAPTIVE_CONFIG,
+    AdaptiveSpeculativeParams,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -76,6 +81,37 @@ class TestAdaptiveController(unittest.TestCase):
         controller.activate_step_by_batch(batch_size=8)
         controller.activate_step_by_batch(batch_size=8)
         self.assertEqual(worker.applied_steps, [3, 1])
+
+    def test_late_bonus_only_result_does_not_shorten_a_probe(self):
+        """A probe needs two draft observations even if the worker changes slots."""
+        config = {
+            "warmup_batches": 0,
+            "update_interval": 2,
+            "1": {"candidate_steps": [0, 1]},
+            "4": {"candidate_steps": [0]},
+        }
+        with patch.dict(DEFAULT_ADAPTIVE_CONFIG, config, clear=True):
+            policy = AdaptiveSpeculativeParams(initial_steps=0)
+        controller = AdaptiveController(_FakeWorker(initial_steps=0), policy)
+        controller.init_states()
+
+        def retire(width):
+            controller.on_verify_complete(
+                [0], batch_size=1, speculative_num_draft_tokens=width
+            )
+
+        retire(1)
+        retire(1)
+        self.assertEqual(policy.get_steps_for_batch(1), 1)
+
+        # One more BS 1 result was already in flight before the probe started.
+        controller.activate_step_by_batch(4)
+        retire(1)
+        controller.activate_step_by_batch(1)
+        retire(2)
+        self.assertEqual(policy.get_steps_for_batch(1), 1)
+        retire(2)
+        self.assertEqual(policy.get_steps_for_batch(1), 0)
 
     def test_missing_state_fails_loud(self):
         worker = _FakeWorker(initial_steps=3)

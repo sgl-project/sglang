@@ -137,9 +137,21 @@ class AdaptiveController:
             self._activate(target)
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        speculative_num_draft_tokens: int | None = None,
     ) -> None:
         """Feed verify results; switch runtime state if the policy requests it."""
+        # Overlap can retire one last bonus-only result after this slot starts
+        # probing. It had no drafts to reject. While still at zero steps these
+        # results must keep advancing the interval that triggers the next probe.
+        if (
+            speculative_num_draft_tokens == 1
+            and self.params.get_steps_for_batch(batch_size) > 0
+        ):
+            return
+
         new_step = self.params.on_verify_complete(
             num_correct_drafts_per_req, batch_size
         )

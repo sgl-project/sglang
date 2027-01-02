@@ -202,12 +202,15 @@ class BaseSpecWorker(ABC):
         return None
 
     def on_verify_complete_cpu(
-        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int = 0,
+        speculative_num_draft_tokens: int | None = None,
     ) -> None:
         """Hook called after verify finishes and accept counts are on CPU.
 
-        Default no-op. Adaptive-aware workers override this to feed the
-        controller without forcing a GPU→CPU sync in the worker hot path.
+        Counts cover rows still in the batch at retirement. The batch size
+        and verify width describe the original launch for adaptive routing.
         """
         pass
 
