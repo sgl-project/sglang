@@ -1242,3 +1242,50 @@ async fn openai_request_lines_carry_whitelisted_headers() {
         "{message}"
     );
 }
+
+#[test]
+fn load_chat_support_wires_hf_chat_template_name() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(std::env::temp_dir().join(format!("hf-tpl-name-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("config.json"), "{}").unwrap();
+    let tokenizer_config = json!({
+        "chat_template": [
+            {"name": "default", "template": "DEFAULT:{{ messages[0]['content'] }}"},
+            {"name": "tool_use", "template": "TOOL_USE:{{ messages[0]['content'] }}"}
+        ]
+    });
+    std::fs::write(
+        dir.0.join("tokenizer_config.json"),
+        tokenizer_config.to_string(),
+    )
+    .unwrap();
+    let request: sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest =
+        serde_json::from_value(json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .unwrap();
+    let load = |name: &str| {
+        let args = ServerArgs {
+            tokenizer_path: dir.0.to_string_lossy().into_owned(),
+            hf_chat_template_name: Some(name.to_owned()),
+            ..Default::default()
+        };
+        super::load_chat_support(&args).map(|fmt| {
+            super::render_chat_prompt(&fmt, &request, &Default::default())
+                .unwrap()
+                .prompt
+                .as_str()
+                .to_owned()
+        })
+    };
+    assert_eq!(load("tool_use").as_deref(), Some("TOOL_USE:hi"));
+    assert_eq!(load("missing"), None);
+}

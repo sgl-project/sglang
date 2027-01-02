@@ -208,6 +208,7 @@ def _build_server_args(
         log_level=get_observability().log_level,
         log_level_http=get_observability().log_level_http,
         chat_template=get_serving().chat_template,
+        hf_chat_template_name=get_serving().hf_chat_template_name or None,
         default_chat_template_kwargs=json.dumps(
             get_serving().default_chat_template_kwargs or {}
         ),
