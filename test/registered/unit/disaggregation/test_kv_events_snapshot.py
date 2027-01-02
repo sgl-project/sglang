@@ -1322,6 +1322,14 @@ class TestKVEventsConfig(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "publisher id"):
             KVEventsConfig.from_cli(json.dumps({**config, "format": "dynamo"}))
 
+    def test_suppressed_token_ids_refuse_a_snapshot_endpoint(self):
+        config = {"publisher": "zmq", "include_token_ids": False}
+        KVEventsConfig.from_cli(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "built from the token IDs"):
+            KVEventsConfig.from_cli(
+                json.dumps({**config, "snapshot_endpoint": "tcp://*:5559"})
+            )
+
     def test_snapshot_min_interval_is_shorter_than_a_request_may_wait(self):
         self.assertEqual(KVEventsConfig().snapshot_min_interval, 1.0)
         for interval in (0, 0.5, 29.9):
