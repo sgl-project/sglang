@@ -1875,7 +1875,7 @@ class _Attention(nn.Module):
         sol_force_mask_cache=None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
-        ssa2_partition: tuple[int, int, int] | None = None,
+        ssa2_partition: tuple[int, int] | None = None,
     ):
         q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
         on_npu = magi2_npu.is_npu_tensor(q)
@@ -2589,7 +2589,7 @@ class _Attention(nn.Module):
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
         nonvideo_span: tuple[int, int] | None = None,
-        ssa2_partition: tuple[int, int, int] | None = None,
+        ssa2_partition: tuple[int, int] | None = None,
     ):
         if self._asym_kv_capture is not None:
             gqa_ratio = self.num_heads // self.num_kv_heads
@@ -2783,7 +2783,7 @@ class _Attention(nn.Module):
         sol_force_mask_cache=None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
-        ssa2_partition: tuple[int, int, int] | None = None,
+        ssa2_partition: tuple[int, int] | None = None,
     ):
         sink = self.sinks.chunk(self.size)[self.rank]
         return self._call_attend_group(
@@ -3806,7 +3806,7 @@ class _Attention(nn.Module):
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
         nonvideo_span: tuple[int, int] | None = None,
-        ssa2_partition: tuple[int, int, int] | None = None,
+        ssa2_partition: tuple[int, int] | None = None,
     ):
         if (
             sol_modality_valid is not None or force_dense_video_ranges
@@ -4434,7 +4434,7 @@ class _Block(nn.Module):
         attn_nonvideo_span=None,
         moe_nonvideo_spans=None,
         cached_video_kv=None,
-        ssa2_partition: tuple[int, int, int] | None = None,
+        ssa2_partition: tuple[int, int] | None = None,
     ):
         projection = self.projection_pipeline
         with projection.bind(self.projection_index) if projection else nullcontext():
@@ -5552,7 +5552,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         plan_text_idx: torch.Tensor | None = None,
         plan_sol_modality_valid: torch.Tensor | None = None,
         plan_step_phase: tuple[bool, ...] = (),
-        ssa2_partition: tuple[int, int, int] | None = None,
+        ssa2_partition: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """Full padded rows on each rank, native ordering; text includes pad rows.
 

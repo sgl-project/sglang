@@ -82,17 +82,14 @@ def gqa_video_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    partition: tuple[int, int, int],
+    partition: tuple[int, int],
     dense,
     sinks: torch.Tensor,
 ) -> torch.Tensor:
-    """Ritz ordering, Q128/KV128 subblocks and focusEven with Sage or DECO."""
+    """Run SSA2 with the (prefix length, KV128 budget) from _ssa2_partition."""
     from sglang.srt.runtime_context import get_stream
 
-    n, k64, _ = partition
-    if n % 64 or not 0 < n < len(q) or not 0 < k64 < n // 64:
-        raise ValueError("Invalid SSA2 video prefix or selection budget")
-    keep = (k64 + 1) // 2
+    n, keep = partition
     with torch.cuda.device(q.device):
         chosen = _selected_kernel(
             envs.SGLANG_MAGI2_SSA2_BACKEND.strip().lower(),
@@ -102,11 +99,8 @@ def gqa_video_attention(
         aux = get_stream(f"ssa2_context_{q.device.index}")
         heads = q.shape[1]
         sinks = sinks.reshape(-1)
-        if not (
-            heads in (8, 16, 32, 64)
-            and sinks.numel() == heads
-            and k.shape == v.shape == (len(q), heads // 8, 128)
-        ):
+        # Slicing below would otherwise silently discard surplus KV heads or sinks.
+        if not (8 * k.shape[1] == 8 * v.shape[1] == heads == sinks.numel()):
             raise ValueError("Expected 8:1 GQA and one attention sink per query head")
         # Keep temporary tensors within signed 32-bit indexing. At long Ulysses-1
         # shapes, avoid retaining all heads of Q/K/V, context, selected Y and

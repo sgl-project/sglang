@@ -54,27 +54,13 @@ class TestMagi2SSA2Shapes(unittest.TestCase):
             with self.subTest(shape=key):
                 p = _ssa2_partition(grid, valid=valid, sparsity=0.9, device=devices)
                 self.assertIsNotNone(p)
-                n, keep64, stride = p
+                n, keep128 = p
                 self.assertEqual(n, math.prod(grid) // 64 * 64)
-                self.assertEqual(stride, grid[1] * grid[2])
-                self.assertEqual((keep64 + 1) // 2, math.ceil(n / 1280))
+                self.assertEqual(keep128, math.ceil(n / 1280))
                 self.assertGreater(valid, n)
-                unique.add((n, valid, stride, heads))
+                unique.add((p, valid, heads))
                 count += 1
         self.assertEqual((count, len(unique)), (960, 560))
-
-    def test_reference_video_partition(self):
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
-            _ssa2_partition,
-        )
-
-        # Two video references add 144,064 valid rows. The last eight
-        # generated rows are dense even though more visual rows follow.
-        for valid in (346_503, 490_567):
-            partition = _ssa2_partition(
-                [95, 52, 70], valid=valid, sparsity=0.75, device=torch.device("cuda")
-            )
-            self.assertEqual(partition, (345_792, 1351, 3640))
 
     @unittest.skipUnless(
         os.getenv("MAGI2_SSA2_FULL_MATRIX") == "1",

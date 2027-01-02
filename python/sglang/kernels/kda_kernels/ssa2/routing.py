@@ -256,29 +256,21 @@ def _pool32(
     nb,
     S: tl.constexpr,
     QUERY: tl.constexpr,
-    ALIGNED: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     j, h = tl.program_id(0), tl.program_id(1)
-    # Duplicate the final two subblocks for a half parent, exactly as mean128.
-    src = tl.minimum(j, n // 64 - 1) if ALIGNED else j
+    # Duplicate the final two subblocks for a half parent.
+    src = tl.minimum(j, n // 64 - 1)
     t = src * 64 + tl.arange(0, 64)
     if WIDE:
         t = t.to(tl.int64)
         h = h.to(tl.int64)
     d = tl.arange(0, 128)
     p = X + (t * S + h * 128)[:, None] + d[None, :]
-    if ALIGNED:
-        x = tl.load(p)
-    else:
-        x = tl.load(p, t[:, None] < n, 0.0)
+    x = tl.load(p)
     val = tl.sum(tl.reshape(x.to(tl.float32), (2, 32, 128)), axis=1)
     sub = j * 2 + tl.arange(0, 2)
-    if ALIGNED:
-        val *= 1.0 / 32.0
-    else:
-        count = tl.minimum(32, tl.maximum(1, n - sub * 32))
-        val = val / count[:, None]
+    val *= 1.0 / 32.0
     if QUERY:
         val *= 0.12751743082459868  # log2(e) / sqrt(128), before BF16 rounding
     tl.store(Means + (h * nb * 4 + sub[:, None]) * 128 + d[None, :], val)
@@ -293,7 +285,6 @@ def _pool(x, n, nb, query):
         nb,
         x.stride(0),
         query,
-        n % 64 == 0,
         len(x) * x.stride(0) >= 2**31,
         num_warps=2,
     )
@@ -301,27 +292,15 @@ def _pool(x, n, nb, query):
 
 
 @triton.jit
-def _log_weights(sub, n):
-    # Only unaligned tails need a correction. Give each nonempty subblock its
-    # fraction of the parent mass, normalized so the four weights sum to four.
-    count = tl.maximum(0, tl.minimum(32, n - sub * 32))
-    parent = tl.minimum(128, n - sub // 4 * 128)
-    # Avoid an all-minus-infinity reduction on wholly padded parents.
-    return tl.where(parent > 0, tl.log2((count * 4.0) / tl.maximum(1, parent)), 0.0)
-
-
-@triton.jit
 def _scores(
     Q,
     K,
     S,
-    n,
     nb,
     start,
     rows,
     pitch,
     chunk,
-    ALIGNED: tl.constexpr,
     M: tl.constexpr,
     PANELS: tl.constexpr,
 ):
@@ -345,8 +324,6 @@ def _scores(
             0.0,
         )
         z = tl.dot(a, bt)
-        if not ALIGNED:
-            z += _log_weights(col, n)[None, :]
         # Preserve the SM103 4x4 reduction tree, including the order of adds.
         k0, k1 = tl.split(tl.reshape(z, (M // 4, 4, 32, 2, 2)))
         c0, c2 = tl.split(k0)
@@ -356,8 +333,6 @@ def _scores(
             (tl.exp2(c0 - m1) + tl.exp2(c2 - m1))
             + (tl.exp2(c1 - m1) + tl.exp2(c3 - m1))
         )
-        if not ALIGNED:
-            sq += tl.reshape(_log_weights(row, n), (M // 4, 4, 1))
         sq4 = tl.reshape(tl.trans(sq, 0, 2, 1), (M // 4, 32, 2, 2))
         q0, q1 = tl.split(sq4)
         s0, s2 = tl.split(q0)
@@ -424,7 +399,7 @@ def _select(S, Ids, keep, nb, start, pitch, chunk, BLOCK: tl.constexpr):
 _SCORE_BYTES = 256 << 20
 
 
-def _route(qm, km, n, nb, keep):
+def _route(qm, km, nb, keep):
     h = qm.shape[0]
     # SM120 has a smaller shared-memory budget. Use one 64x128 panel there.
     small_tile = torch.cuda.get_device_capability(qm.device)[0] >= 12 or nb <= 64
@@ -432,10 +407,8 @@ def _route(qm, km, n, nb, keep):
     tile = m * panels // 4
     pitch = triton.cdiv(nb, 32) * 32
     width = max(32, triton.next_power_of_2(nb))
-    # Each chunk scores whole K rows. No approximation or top-k merge across
-    # chunks. The wide-row fallback also needs room for PyTorch sort indices.
-    budget = _SCORE_BYTES if width <= 8192 else _SCORE_BYTES // 4
-    chunk = min(nb, max(1, budget // (4 * h * pitch * tile)) * tile)
+    # Each chunk scores complete K rows so top-k needs no cross-chunk merge.
+    chunk = min(nb, max(1, _SCORE_BYTES // (4 * h * pitch * tile)) * tile)
     scores = qm.new_empty((h, chunk, pitch), dtype=torch.float32)
     ids = qm.new_empty((h, nb, keep), dtype=torch.int32)
     for start in range(0, nb, chunk):
@@ -444,34 +417,27 @@ def _route(qm, km, n, nb, keep):
             qm,
             km,
             scores,
-            n,
             nb,
             start,
             rows,
             pitch,
             chunk,
-            n % 64 == 0,
             m,
             panels,
             num_warps=warps,
             num_stages=1 if small_tile else 4,
         )
-        if width <= 8192:
-            _select[(rows, h)](
-                scores,
-                ids,
-                keep,
-                nb,
-                start,
-                pitch,
-                chunk,
-                width,
-                num_warps=1 if width <= 256 else (4 if width <= 2048 else 8),
-            )
-        else:
-            order = scores[:, :rows, :nb].argsort(dim=-1, descending=True, stable=True)
-            ids[:, start : start + rows].copy_(order[..., :keep].sort(dim=-1).values)
-            del order
+        _select[(rows, h)](
+            scores,
+            ids,
+            keep,
+            nb,
+            start,
+            pitch,
+            chunk,
+            width,
+            num_warps=1 if width <= 256 else (4 if width <= 2048 else 8),
+        )
     return ids
 
 
@@ -479,10 +445,15 @@ def _route(qm, km, n, nb, keep):
 def select128(qs, ks, n_video, keep):
     """Return ascending int32 K128 IDs [H, ceil(n_video/128), keep].
 
+    The video prefix must be a multiple of 64 tokens and span at most 8192 KV128 blocks.
     Pass (ceil(n_video/128) + 9) // 10 for 90% sparsity. Ties prefer lower IDs.
     """
     h = check_qkv(qs, ks, n_video)
+    if n_video % 64:
+        raise ValueError("n_video must be a multiple of 64")
     nb = triton.cdiv(n_video, 128)
+    if nb > 8192:
+        raise ValueError("select128 supports at most 8192 KV128 blocks")
     if type(keep) is not int or not 0 <= keep <= nb:
         raise ValueError("keep must be in [0, ceil(n_video/128)]")
     with torch.cuda.device(qs.device), torch.autocast("cuda", enabled=False):
@@ -491,4 +462,4 @@ def select128(qs, ks, n_video, keep):
             return indices.expand(h, nb, keep).contiguous()
         qm = _pool(qs, n_video, nb, True)
         km = _pool(ks, n_video, nb, False)
-        return _route(qm, km, n_video, nb, keep)
+        return _route(qm, km, nb, keep)

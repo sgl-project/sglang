@@ -314,13 +314,13 @@ Use `--quality high` with the following flags.
 ```
 
 The defaults are 80% sparsity and two initial dense steps. SSA2 rounds the
-selected budget up to whole KV parents and counts only valid tokens.
+selected budget up to whole KV blocks and counts only valid tokens.
 
-For both Sage and DECO, sparsity applies only within the generated video.
-The sparse prefix ends at its last complete 64-token block, even when
-reference videos or images immediately follow it. All reference tokens,
-audio, text and remaining target rows stay dense. Every sparse query reads
-this context in full, and context queries attend to all valid keys.
+Sparsity applies only within the generated video. The sparse prefix ends at
+its last complete 64-token block, even when reference videos or images
+immediately follow it. All reference tokens, audio, text and remaining
+target rows stay dense. Each sparse query attends to this entire context,
+and context queries attend to all valid keys.
 
 Sage computes the selected video blocks. On H200 it uses Triton with
 INT8 QK and FP8 PV. On B200, B300 and RTX PRO 6000 Blackwell, install
@@ -333,15 +333,14 @@ DECO approximations stay off. The default is `sage` on all supported GPUs,
 including H200. An explicit DECO request requires a supported device and
 the FlashInfer API.
 
-A reference image can use SSA2 with the settings above. A fixed first frame,
-rollout, Ring Attention, `exact` and `lossless` keep their dense paths.
+Requests with a fixed first frame, rollout, Ring Attention, `exact` or
+`lossless` use dense attention throughout.
 
 For a graph-compatible resident DiT, use `--enable-breakable-cuda-graph`
 with Cache-DiT off. Warm up the target resolution, frame count, prompt
 length and reference lengths at `high` quality. Dense and sparse steps use
-separate graphs.
-Each sparse replay selects blocks from the current inputs. Unmatched
-shapes run eagerly. Leave `--enable-torch-compile` off when using SSA2.
+separate graphs. Each sparse replay selects blocks from the current inputs.
+Unmatched shapes run eagerly. Leave `--enable-torch-compile` off when using SSA2.
 
 <a id="try-sol-on-four-nvidia-gpus" />
 

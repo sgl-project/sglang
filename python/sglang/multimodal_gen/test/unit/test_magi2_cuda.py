@@ -479,15 +479,15 @@ class TestMagi2BaseSSA2(CustomTestCase):
     def test_grouped_nonuniform_partial_block_sink_and_padding(self):
         # Check a complete parent, then a half parent with an odd keep64.
         for grid, expected in (
-            ([11, 15, 25], (4096, 16, 375)),
-            ([13, 17, 19], (4160, 17, 323)),
+            ([11, 15, 25], (4096, 8)),
+            ([13, 17, 19], (4160, 9)),
         ):
             with self.subTest(grid=grid):
                 self._check_attention(grid, expected, capture=False)
 
     @torch.inference_mode()
     def test_grouped_cuda_graph_replay(self):
-        self._check_attention([13, 17, 19], (4160, 17, 323), capture=True)
+        self._check_attention([13, 17, 19], (4160, 9), capture=True)
 
     def _check_attention(self, grid, expected_partition, *, capture):
         from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
@@ -530,7 +530,7 @@ class TestMagi2BaseSSA2(CustomTestCase):
         total = valid + 13
         partition = _ssa2_partition(grid, valid=valid, sparsity=0.75, device=device)
         self.assertEqual(partition, expected_partition)
-        n, keep, _ = partition
+        n, keep128 = partition
 
         q = (
             torch.randn(
@@ -589,7 +589,6 @@ class TestMagi2BaseSSA2(CustomTestCase):
                 self.assertTrue(torch.equal(sorted_x[:n], x[:n].gather(0, pos)))
                 self.assertTrue(torch.equal(sorted_x[n:], x[n:]))
 
-            keep128 = (keep + 1) // 2
             ids = select128(a, b, n, keep128)
             self.assertTrue((ids[..., 1:] > ids[..., :-1]).all().item())
             # Compare the scores of the winners, allowing equal-score IDs to
