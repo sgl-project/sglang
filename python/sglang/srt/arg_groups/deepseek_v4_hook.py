@@ -333,10 +333,6 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
 
 
 def validate_deepseek_v4_swa_recompute(server_args: ServerArgs) -> None:
-    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-        is_unified_kv_triton,
-    )
-
     cfg = resolving_view(server_args)
     if not cfg.enable_swa_recompute:
         return
@@ -360,7 +356,6 @@ def validate_deepseek_v4_swa_recompute(server_args: ServerArgs) -> None:
         ("pipeline parallelism", cfg.pp_size > 1),
         ("PD disaggregation", cfg.disaggregation_mode != "null"),
         ("the TRT-LLM attention backend", cfg.dsv4_attn_backend == "trtllm"),
-        ("the unified KV layout", is_unified_kv_triton()),
         ("unified memory", cfg.enable_unified_memory),
         ("online C128 compression", envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()),
         ("two-batch overlap", cfg.enable_two_batch_overlap),

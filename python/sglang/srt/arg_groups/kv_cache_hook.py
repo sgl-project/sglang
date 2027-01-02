@@ -713,6 +713,11 @@ def handle_cache_compatibility(server_args: Any) -> None:
         # Building the strategy checks its cost coefficients.
         StateCostStrategy(**(cfg.radix_eviction_policy_config or {}))
 
+    if cfg.enable_swa_recompute and cfg.disable_radix_cache:
+        raise ValueError(
+            "--enable-swa-recompute is incompatible with --disable-radix-cache"
+        )
+
     if cfg.enable_hierarchical_cache and cfg.disable_radix_cache:
         raise ValueError(
             "The arguments enable-hierarchical-cache and disable-radix-cache are mutually exclusive "

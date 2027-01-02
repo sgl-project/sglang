@@ -11,6 +11,11 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+    init_swa_recompute,
+    replay_window_host_hits,
+    swa_recompute_fits_chunk,
+)
 from sglang.srt.runtime_context import (
     get_schedule,
 )
@@ -65,11 +70,6 @@ from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingReques
 from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
-from sglang.srt.mem_cache.unified_cache.swa_recompute import (
-    init_swa_recompute,
-    replay_window_host_hits,
-    swa_recompute_fits_chunk,
-)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
@@ -566,10 +566,9 @@ class PrefillAdder:
             self.reprocessed_log_hit_tokens += sign * prefix_len
             self.reprocessed_log_input_tokens += sign * extend_input_len
 
-    @staticmethod
-    def _replay_len(req: Req, prefix_len: int, tree_cache: BasePrefixCache) -> int:
+    def _replay_len(self, req: Req, prefix_len: int) -> int:
         if req.swa_recompute_hit_length:
-            return tree_cache.swa_recompute_len
+            return self.tree_cache.swa_recompute_len
         return prefill_replay_len(req, prefix_len)
 
     def _account_prefill_cache_admission(self, req: Req, prefix_len: int) -> None:
@@ -1301,7 +1300,7 @@ class PrefillAdder:
                         extend_len=extend_len,
                         max_new_tokens=max_new_tokens,
                         is_chunked=is_chunked,
-                        replay_len=self._replay_len(req, prefix_len, self.tree_cache),
+                        replay_len=self._replay_len(req, prefix_len),
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
@@ -1418,7 +1417,7 @@ class PrefillAdder:
         # exact-chunk-fill, so a request whose ceiled length would spill is
         # not needlessly split into a second chunk.
         chunk_fit_tokens = extend_len if self.cuts.exact_fill else input_tokens
-        replay_len = self._replay_len(req, prefix_len, self.tree_cache)
+        replay_len = self._replay_len(req, prefix_len)
         chunk_limit = self.rem_chunk_tokens
         if block is not None and block.end is not None:
             # A bounded input can split even when ordinary chunking is off.

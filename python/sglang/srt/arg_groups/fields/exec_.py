@@ -232,9 +232,9 @@ class ExecFeatures(msgspec.Struct):
     ] = None
     enable_swa_recompute: A[
         bool,
-        "DeepSeek-V4 SWA recompute: when a cached prefix kept its full KV but lost "
-        "its sliding-window state, replay only the trailing dependency window "
-        "instead of prefilling the prefix again. Experimental; CUDA.",
+        Arg(
+            help="Rebuild evicted sliding-window KV on DeepSeek-V4 radix cache hits (experimental, CUDA only)."
+        ),
     ] = False
     enable_prefill_weight_versions: A[
         bool,

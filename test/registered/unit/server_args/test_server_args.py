@@ -573,6 +573,16 @@ class TestPrepareServerArgs(CustomTestCase):
                     resolution_result(args, "optimistic_prefill_attempts"), expected
                 )
 
+    def test_swa_recompute_requires_radix_cache(self):
+        """Without prefix matching, an evicted window can never be rebuilt."""
+        args = ServerArgs(
+            model_path="dummy", enable_swa_recompute=True, disable_radix_cache=True
+        )
+        with self.assertRaisesRegex(
+            ValueError, "--enable-swa-recompute.*--disable-radix-cache"
+        ):
+            handle_cache_compatibility(args)
+
     def test_radix_eviction_policy_explicitness_is_preserved(self):
         omitted = prepare_server_args(["--model-path", "dummy"])
         separated = prepare_server_args(

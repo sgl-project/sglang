@@ -701,7 +701,7 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-swa-recompute`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DeepSeek-V4 only. When a cached prefix kept its full KV but lost its sliding-window KV, rebuild the sliding-window KV by replaying the last tokens of the prefix instead of prefilling the prefix again. Experimental.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Rebuild evicted sliding-window KV by replaying the end of a cached prefix. Requires DeepSeek-V4 on CUDA with the radix cache enabled. Experimental.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
