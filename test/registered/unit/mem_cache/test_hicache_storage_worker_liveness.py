@@ -37,6 +37,7 @@ def _controller(cls=HiCacheController):
     """A controller with the state its storage workers and stop path read."""
     cc = cls.__new__(cls)
     cc.page_size = PAGE
+    cc.enable_storage_metrics = False
     cc.storage_stop_event = threading.Event()
     cc.prefetch_thread = cc.prefetch_io_aux_thread = None
     cc.prefetch_sync_thread = cc.backup_thread = None
@@ -70,6 +71,8 @@ def _tick_check(cc):
     """The tick's rank-local dead-worker check over a bare cache."""
     cache = object.__new__(UnifiedRadixCache)
     cache.tree_core = SimpleNamespace(enable_storage=True)
+    cache.enable_storage_metrics = False
+    cache.storage_metrics_collector = None
     cache.cache_controller = cc
     return cache._raise_if_storage_workers_died
 

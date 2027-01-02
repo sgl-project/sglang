@@ -269,6 +269,9 @@ class TestPiecePut(CustomTestCase):
             def __init__(self, backend):
                 self.storage_backend = backend
                 self.storage_config = backend.storage_config
+                self.enable_storage_metrics = (
+                    backend.storage_config.enable_storage_metrics
+                )
                 self.page_size = backend.mem_pool_host.page_size
                 self.storage_stop_event = threading.Event()
                 self.backup_queue = queue.SimpleQueue()
