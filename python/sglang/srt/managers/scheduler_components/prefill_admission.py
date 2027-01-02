@@ -244,11 +244,13 @@ class PrefillAdder:
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.estimator = estimator
+        self._num_mixed_decode_tokens = num_mixed_decode_tokens
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
 
         if self.has_chunk_budget:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        self._initial_chunk_tokens = self.rem_chunk_tokens
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -429,7 +431,16 @@ class PrefillAdder:
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
         admitted, limit = check(self._decode_bound(req))
-        return (admitted, limit) if admitted else check(self._decode_projection(req))
+        if admitted:
+            return admitted, limit
+        start_delay = (
+            self._chunk_decode_delay(
+                req, prefix_len=prefix_len, chunk_limit=chunk_limit
+            )
+            if block is None
+            else 0
+        )
+        return check(self._decode_projection(req, start_delay=start_delay))
 
     def _refused(self) -> AddReqResult:
         """A request the memory budget refused: it waits for memory, or is
@@ -884,7 +895,22 @@ class PrefillAdder:
         """The next chunk's length and the limit admission chose for it; None
         when it finds no room this pass. Past the first memory check it
         negotiates the prefill delayer."""
-        _rem_tokens = self.memory_budget.available_chunk_tokens(self.chunk_budget(req))
+        chunk_limit = self.chunk_budget(req)
+        if (
+            self._exact_length(req)
+            and self.memory_budget.projects_decodes
+            and not self.memory_budget.prices_by_demand
+        ):
+            effective_chunk = min(chunk_limit, chunk_tokens)
+            start_delay = self._chunk_decode_delay(
+                req, prefix_len=req.prefix_len, chunk_limit=effective_chunk
+            )
+            decode_projection = self._decode_projection(req, start_delay=start_delay)
+        else:
+            decode_projection = None
+        _rem_tokens = self.memory_budget.available_chunk_tokens(
+            self.chunk_budget(req), decode_projection=decode_projection
+        )
         if _rem_tokens is None:
             return None
         if self.kv_shard_granule:
@@ -963,17 +989,85 @@ class PrefillAdder:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
 
-    def _decode_projection(self, req: Req) -> DecodeProjection:
+    def _chunk_steps_per_pass(self) -> int:
+        is_mixed = self._num_mixed_decode_tokens > 0
+        decode_interval = 0
+        try:
+            schedule = get_schedule()
+            is_mixed = is_mixed or bool(schedule.enable_mixed_chunk)
+            decode_interval = schedule.prefill_decode_interval or 0
+        except ValueError:
+            pass
+        return int(is_mixed) + decode_interval
+
+    def _chunk_decode_delay(
+        self, req: Req, *, prefix_len: int, chunk_limit: Optional[int]
+    ) -> int:
+        """Decode steps that running requests execute while ``req`` finishes
+        prefilling its remaining chunks."""
+        if chunk_limit is None or chunk_limit <= 0:
+            return 0
+        remaining = len(req.full_untruncated_fill_ids) - prefix_len
+        chunk_fit = (
+            remaining if self.cuts.exact_fill else self.ceil_paged_tokens(remaining)
+        )
+        if chunk_fit <= chunk_limit:
+            return 0
+        steps_per_chunk = self._chunk_steps_per_pass()
+        if steps_per_chunk <= 0:
+            return 0
+        first_chunk = chunk_limit
+        if self.page_size > 1:
+            aligned = first_chunk // self.page_size * self.page_size
+            if aligned > 0:
+                first_chunk = aligned
+        rest = remaining - first_chunk
+        if rest <= 0:
+            return 0
+        per_pass = self._initial_chunk_tokens or chunk_limit
+        try:
+            is_mixed = self._num_mixed_decode_tokens > 0 or bool(
+                get_schedule().enable_mixed_chunk
+            )
+        except ValueError:
+            is_mixed = self._num_mixed_decode_tokens > 0
+        if is_mixed:
+            per_pass = max(1, per_pass - len(self.counted_reqs))
+        if self.page_size > 1:
+            aligned_pass = per_pass // self.page_size * self.page_size
+            if aligned_pass > 0:
+                per_pass = aligned_pass
+        extra_chunks = -(-rest // max(1, per_pass))
+        return extra_chunks * steps_per_chunk
+
+    def _decode_projection(self, req: Req, *, start_delay: int = 0) -> DecodeProjection:
         running, admitted = self._running_reqs(), [*self.counted_reqs, req]
         # Paths are read fresh for each candidate: an earlier candidate's
         # match may have split a node on a running path.
+        delays: dict[int, int] = {}
+        if start_delay > 0:
+            delays[id(req)] = start_delay
+        steps_per_chunk = self._chunk_steps_per_pass() if self.counted_reqs else 0
+        if steps_per_chunk > 0:
+            per_pass = self._initial_chunk_tokens or 1
+            if self.page_size > 1:
+                aligned_pass = per_pass // self.page_size * self.page_size
+                if aligned_pass > 0:
+                    per_pass = aligned_pass
+            for r in self.counted_reqs:
+                rest = len(r.full_untruncated_fill_ids) - r.extend_end
+                if rest > 0:
+                    delays[id(r)] = -(-rest // max(1, per_pass)) * steps_per_chunk
         return DecodeProjection(
-            requests=self._decoding_requests([*running, *admitted]),
+            requests=self._decoding_requests(
+                [*running, *admitted], start_delays=delays
+            ),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             upfront_tokens=self._estimated_tokens(running, running=True)
             + self._estimated_tokens(admitted, running=False),
             headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
         )
 
     def _decode_bound(self, req: Req) -> DecodeProjection:
@@ -990,23 +1084,35 @@ class PrefillAdder:
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
+        )
+
+    def _counted_rests(self) -> int:
+        return sum(
+            self._storage_tokens(rest, prefix_tokens=r.extend_end)
+            for r in self.counted_reqs
+            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
         )
 
     def _paged_input(self, req: Req) -> int:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
         its overhead and slot reserve, and each admitted or skipped chunk's
         rest."""
-        rests = sum(
-            self._storage_tokens(rest, prefix_tokens=r.extend_end)
-            for r in self.counted_reqs
-            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
-        )
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if (
+            self.page_size > 1
+            and not is_cp_sharded_padded()
+            and req.kv.req_pool_idx is not None
+        ):
+            # A started chunked request already owns the remainder of its last
+            # partial page; avoid rounding those tokens up a second time.
+            room = -req.prefix_len % self.page_size
+            prompt_tokens = max(prompt_tokens - room, 0)
         return (
             self._storage_tokens(prompt_tokens, prefix_tokens=0)
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
-            + rests
+            + self._counted_rests()
         )
 
     def _storage_tokens(self, tokens: int, *, prefix_tokens: int) -> int:
@@ -1033,14 +1139,33 @@ class PrefillAdder:
             and req.beam_group is None
         )
 
+    @staticmethod
+    def _known_output_tokens(req: Req) -> int:
+        # At admission time, a running request with k output_ids has committed
+        # prompt + k - 1 tokens when idle or prompt + k when a decode step is
+        # in flight (the newest output token has not been fed in yet).
+        return max(
+            len(req.output_ids),
+            req.kv.kv_committed_len - len(req.origin_input_ids) + 1,
+        )
+
     def _tokens_left(self, req: Req) -> int:
-        return req.sampling_params.max_new_tokens - len(req.output_ids)
+        max_new_tokens = req.sampling_params.max_new_tokens
+        # Last token in flight: keep 1 so the projection still frees its memory.
+        return max(
+            max_new_tokens - self._known_output_tokens(req),
+            min(max_new_tokens - len(req.output_ids), 1),
+        )
 
     def _exact_tokens(self, reqs: List[Req]) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
         reserve of each."""
         tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
-        return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
+        return sum(
+            self.memory_budget.ceil_paged_tokens(t + IGNORE_EOS_RESERVE_TOKENS)
+            for t in tokens_left
+            if t > 0
+        )
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
         """What the other ``reqs`` may decode, as the total budget charges
@@ -1055,7 +1180,9 @@ class PrefillAdder:
             if not self._exact_length(r)
         )
 
-    def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
+    def _decoding_requests(
+        self, reqs: List[Req], *, start_delays: Optional[Mapping[int, int]] = None
+    ) -> List[DecodingRequest]:
         """Only input prefixes are shared: the tree prefix is the lock's path;
         the rest of the prompt and the output are the request's own."""
         shares_prefixes = self.tree_cache.supports_prefix_sharing()
@@ -1064,6 +1191,7 @@ class PrefillAdder:
             if shares_prefixes
             else [()] * len(reqs)
         )
+        running_ids = {id(r) for r in self._running_reqs()}
         requests = []
         for r, path in zip(reqs, paths, strict=True):
             # With sharing, the tree owns [0, cache_protected_len); a prefix the
@@ -1076,10 +1204,14 @@ class PrefillAdder:
             requests.append(
                 DecodingRequest(
                     tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
-                    private_tokens=len(r.origin_input_ids)
-                    + len(r.output_ids)
+                    private_tokens=(
+                        r.kv.kv_committed_len
+                        if id(r) in running_ids
+                        else len(r.origin_input_ids) + len(r.output_ids)
+                    )
                     - tree_tokens,
                     prefix_path=path,
+                    start_delay=(start_delays.get(id(r), 0) if start_delays else 0),
                 )
             )
         return requests

@@ -19,6 +19,8 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
+import math
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
@@ -112,6 +114,9 @@ class DecodingRequest(NamedTuple):
     # The tree nodes its lock holds, (node, tokens), root first. A node several
     # requests hold is counted once and freed when its last user finishes.
     prefix_path: Tuple[Tuple[Hashable, int], ...] = ()
+    # Decode steps that other requests run before this request finishes
+    # prefilling and starts decoding (e.g., mixed chunks or decode intervals).
+    start_delay: int = 0
 
 
 class DecodeProjection(NamedTuple):
@@ -129,6 +134,7 @@ class DecodeProjection(NamedTuple):
     reserve_tokens: int
     upfront_tokens: float = 0
     headroom: float = 1.0
+    page_size: int = 1
 
     @classmethod
     def at_once(
@@ -138,11 +144,12 @@ class DecodeProjection(NamedTuple):
         paged_input: int,
         reserve_tokens: int,
         headroom: float = 1.0,
+        page_size: int = 1,
     ) -> "DecodeProjection":
         """Every decode charged upfront: ``decode_tokens`` sums each exact
         request's tokens left and reserve, and the upfront tokens. No
         projection of those requests at the same headroom peaks higher."""
-        return cls([], paged_input, reserve_tokens, decode_tokens, headroom)
+        return cls([], paged_input, reserve_tokens, decode_tokens, headroom, page_size)
 
     def peak_tokens(self) -> float:
         """The most tokens the decodes add beyond what is held now, reserve
@@ -150,7 +157,7 @@ class DecodeProjection(NamedTuple):
         first."""
         finishes = sorted(
             (r for r in self.requests if r.tokens_left > 0),
-            key=lambda r: r.tokens_left,
+            key=lambda r: r.start_delay + r.tokens_left,
         )
         # A node a request that does not decode holds is never freed here.
         held = {
@@ -167,13 +174,45 @@ class DecodeProjection(NamedTuple):
         released = [0] * len(finishes)
         for i, tokens in last_user.values():
             released[i] += tokens
+        page_size = self.page_size
+
+        def _ceil_page(tokens: float) -> float:
+            if page_size <= 1:
+                return tokens
+            return -(-int(math.ceil(tokens)) // page_size) * page_size
+
+        def _floor_page(tokens: int) -> int:
+            if page_size <= 1:
+                return tokens
+            return tokens // page_size * page_size
+
+        has_delay = any(r.start_delay > 0 for r in finishes)
+        delay_counts = Counter(r.start_delay for r in finishes) if has_delay else None
         peak, freed = 0, 0
         for i, r in enumerate(finishes):
             # tokens_left is conservative: the last token is never stored.
-            num_decoding = len(finishes) - i
-            stage = (r.tokens_left + self.reserve_tokens) * num_decoding - freed
+            # With page_size > 1, bound growth up to whole pages and credit
+            # only whole private/released pages so partial pages cannot
+            # undercount physical decode demand.
+            if delay_counts is None:
+                num_decoding = len(finishes) - i
+                added = _ceil_page(r.tokens_left + self.reserve_tokens) * num_decoding
+            else:
+                finish_step = r.start_delay + r.tokens_left
+                added = sum(
+                    count * _ceil_page(finish_step - delay + self.reserve_tokens)
+                    for delay, count in delay_counts.items()
+                    if finish_step > delay
+                )
+            stage = added - freed
             peak = max(peak, stage)
-            freed += r.private_tokens + released[i]
+            freed += _floor_page(r.private_tokens) + _floor_page(released[i])
+            if delay_counts is not None:
+                remaining = delay_counts[r.start_delay] - 1
+                if remaining:
+                    delay_counts[r.start_delay] = remaining
+                else:
+                    del delay_counts[r.start_delay]
         return self.headroom * (self.upfront_tokens + peak)
 
 
@@ -325,6 +364,13 @@ class PrefillBudget:
         return 0
 
     def has_capacity(self) -> bool:
+        # When decode projection is active, defer the future-decode check to
+        # per-candidate admission so exact-length waiters are not locked out
+        # while current KV rows remain free.
+        if self.projects_decodes:
+            if is_cp_sharded_padded():
+                return self.remaining_current >= 0
+            return self.remaining_current > 0
         if is_cp_sharded_padded():
             # CP can reuse padding in already reserved pages when fresh capacity is zero.
             return self.remaining_total >= 0 and self.remaining_current >= 0
@@ -480,9 +526,11 @@ class PrefillBudget:
             return (
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
             )
+        # The peak already charges each decode's last token, which is never
+        # stored, and the reserve, so a price equal to the room still fits.
         return (
             decode_projection.paged_input + decode_projection.peak_tokens()
-            < self.remaining_current
+            <= self.remaining_current
         )
 
     def _write_storage_tokens(self, write: PrefillWrite) -> int:
@@ -525,8 +573,21 @@ class PrefillBudget:
             self.remaining_current, self.remaining_total
         ) and self.state_slots_fit(demand.state_slots)
 
-    def available_chunk_tokens(self, chunk_limit: int) -> int | None:
-        available_tokens = int(self.remaining_total)
+    def available_chunk_tokens(
+        self,
+        chunk_limit: int,
+        *,
+        decode_projection: Optional[DecodeProjection] = None,
+    ) -> int | None:
+        if decode_projection is None:
+            available_tokens = int(self.remaining_total)
+        elif (
+            decode_projection.paged_input + decode_projection.peak_tokens()
+            <= self.remaining_current
+        ):
+            available_tokens = chunk_limit
+        else:
+            return None
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
         available = min(
@@ -808,14 +869,17 @@ class SWAPrefillBudget(PrefillBudget):
             return super().has_capacity() and self.remaining_window_tokens >= 0
         return super().has_capacity() and self.remaining_window_tokens > 0
 
-    def available_chunk_tokens(self, chunk_limit: int) -> int | None:
-        available_tokens = int(self.remaining_total)
-        if is_cp_sharded_padded():
-            available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
-        available = min(
-            chunk_limit,
-            available_tokens,
+    def available_chunk_tokens(
+        self,
+        chunk_limit: int,
+        *,
+        decode_projection: Optional[DecodeProjection] = None,
+    ) -> int | None:
+        available = super().available_chunk_tokens(
+            chunk_limit, decode_projection=decode_projection
         )
+        if available is None:
+            return None
         if not self.req_ring:
             available_tokens = int(self.remaining_window_tokens)
             if is_cp_sharded_padded():
@@ -1304,7 +1368,7 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
     def has_capacity(self) -> bool:
-        return self._fits(0, self._no_window_tokens())
+        return self._fits(0, self._no_window_tokens(), now=self.projects_decodes)
 
     def state_slots_fit(self, state_slots: int) -> bool:
         return not self.has_state_slots or self._fits(
@@ -1509,7 +1573,12 @@ class ChainPrefillBudget(PrefillBudget):
             granule or self.page_size,
         )
 
-    def available_chunk_tokens(self, chunk_limit: int) -> int | None:
+    def available_chunk_tokens(
+        self,
+        chunk_limit: int,
+        *,
+        decode_projection: Optional[DecodeProjection] = None,
+    ) -> int | None:
         return chunk_limit if chunk_limit > 0 else None
 
     def fit_chunk(self, req, **chunk) -> int | None:

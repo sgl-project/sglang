@@ -13,6 +13,7 @@ import torch
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_context
 from sglang.srt.hardware_backend.npu.ring_swa import RingRegionAllocator
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -716,6 +717,199 @@ class TestRunningDecodeReservation(CustomTestCase):
                 if not should_admit:
                     self.assertEqual(result.scan_verdict, AddReqResult.NO_TOKEN)
 
+    def test_ignore_eos_admission_and_chunk_continuation_use_decode_projection(self):
+        """When remaining_total is exhausted by exact-length decodes, exact
+        waiters keep the queue open and exact chunked continuations advance
+        while their own decode projection fits, while non-exact requests stay
+        gated on remaining_total and chunked requests whose full remaining
+        prompt plus decode projection do not fit still park."""
+
+        def make_req(rid, prompt_len, max_new, *, ignore_eos, base):
+            req = Req(
+                rid,
+                None,
+                array("q", [base + (i % 97) for i in range(prompt_len)]),
+                SamplingParams(max_new_tokens=max_new, ignore_eos=ignore_eos),
+            )
+            req.refresh_fill_ids()
+            return req
+
+        with published_topology():
+            # 1. Queue stays open after admitting r_a when r_b fits projection,
+            #    while a following non-ignore_eos request still returns NO_TOKEN.
+            alloc = TokenToKVPoolAllocator(2048, torch.bfloat16, "cpu", None, False)
+            cache = RadixCache.create_simulated(mock_allocator=alloc)
+            r1 = make_req("r1", 400, 500, ignore_eos=True, base=100)
+            r2 = make_req("r2", 400, 600, ignore_eos=True, base=300)
+            alloc.alloc(400)
+            alloc.alloc(400)
+            r_a = make_req("r_a", 64, 200, ignore_eos=True, base=500)
+            r_b = make_req("r_b", 64, 200, ignore_eos=True, base=700)
+            r_eos = make_req("r_eos", 64, 200, ignore_eos=False, base=900)
+            for req in (r_a, r_b, r_eos):
+                req.init_next_round_input(cache)
+            adder = PrefillAdder(
+                page_size=1,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=alloc,
+                running_batch=SimpleNamespace(reqs=[r1, r2]),
+                estimator=DecodeTokenEstimator.fixed(1.0),
+                rem_input_tokens=4096,
+                rem_chunk_tokens=4096,
+            )
+            out_a = adder.add_one_req(
+                r_a, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertTrue(out_a.admitted)
+            self.assertLess(adder.rem_total_tokens, 0)
+            self.assertIs(out_a.scan_verdict, AddReqResult.CONTINUE)
+            out_b = adder.add_one_req(
+                r_b, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertTrue(out_b.admitted)
+            self.assertIs(out_b.scan_verdict, AddReqResult.CONTINUE)
+            out_eos = adder.add_one_req(
+                r_eos, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertFalse(out_eos.admitted)
+            self.assertIs(out_eos.scan_verdict, AddReqResult.NO_TOKEN)
+
+            # 2. Chunked continuation advances within running-only headroom
+            #    while non-ignore_eos still parks.
+            alloc2 = TokenToKVPoolAllocator(3400, torch.bfloat16, "cpu", None, False)
+            cache2 = RadixCache.create_simulated(mock_allocator=alloc2)
+            c1 = make_req("c1", 400, 650, ignore_eos=True, base=100)
+            c2 = make_req("c2", 400, 700, ignore_eos=True, base=300)
+            c3 = make_req("c3", 400, 750, ignore_eos=True, base=500)
+            for _ in range(3):
+                alloc2.alloc(400)
+            long_req = make_req("long", 1000, 100, ignore_eos=True, base=900)
+            long_req.init_next_round_input(cache2)
+            long_req.prefix_len = 200
+            alloc2.alloc(200)
+            long_req.kv.req_pool_idx = 0
+            adder2 = PrefillAdder(
+                page_size=1,
+                tree_cache=cache2,
+                token_to_kv_pool_allocator=alloc2,
+                running_batch=SimpleNamespace(reqs=[c1, c2, c3]),
+                estimator=DecodeTokenEstimator.fixed(1.0),
+                rem_input_tokens=4096,
+                rem_chunk_tokens=512,
+            )
+            adder2.add_chunked_req(long_req, adder2.chunk_budget(long_req))
+            self.assertLess(adder2.rem_total_tokens, 0)
+            self.assertFalse(adder2.chunked_req_waits)
+            # Full remaining prompt (801) + projected peak (953) = 1754 <= 2000,
+            # so the continuation takes its full 512-token chunk without parking.
+            self.assertEqual(long_req.extend_end - long_req.prefix_len, 512)
+
+            long_eos = make_req("long_eos", 1000, 100, ignore_eos=False, base=900)
+            long_eos.init_next_round_input(cache2)
+            long_eos.prefix_len = 200
+            long_eos.kv.req_pool_idx = 1
+            adder2b = PrefillAdder(
+                page_size=1,
+                tree_cache=cache2,
+                token_to_kv_pool_allocator=alloc2,
+                running_batch=SimpleNamespace(reqs=[c1, c2, c3]),
+                estimator=DecodeTokenEstimator.fixed(1.0),
+                rem_input_tokens=4096,
+                rem_chunk_tokens=512,
+            )
+            adder2b.add_chunked_req(long_eos, adder2b.chunk_budget(long_eos))
+            self.assertTrue(adder2b.chunked_req_waits)
+            self.assertEqual(adder2b.can_run_list, [])
+
+            # 3. Short-output continuation must not credit freeing its prompt KV.
+            alloc3 = TokenToKVPoolAllocator(2000, torch.bfloat16, "cpu", None, False)
+            cache3 = RadixCache.create_simulated(mock_allocator=alloc3)
+            d1 = make_req("d1", 100, 1000, ignore_eos=True, base=100)
+            d2 = make_req("d2", 100, 1000, ignore_eos=True, base=200)
+            alloc3.alloc(100)
+            alloc3.alloc(100)
+            short_chunk = make_req("short_chunk", 800, 1, ignore_eos=True, base=500)
+            short_chunk.init_next_round_input(cache3)
+            short_chunk.prefix_len = 400
+            alloc3.alloc(400)
+            short_chunk.kv.req_pool_idx = 0
+            adder3 = PrefillAdder(
+                page_size=1,
+                tree_cache=cache3,
+                token_to_kv_pool_allocator=alloc3,
+                running_batch=SimpleNamespace(reqs=[d1, d2]),
+                estimator=DecodeTokenEstimator.fixed(1.0),
+                rem_input_tokens=4096,
+                rem_chunk_tokens=512,
+            )
+            adder3.add_chunked_req(short_chunk, adder3.chunk_budget(short_chunk))
+            self.assertTrue(adder3.chunked_req_waits)
+            self.assertEqual(adder3.can_run_list, [])
+
+            # 4. With page_size > 1, a request within the empty-pool door clip
+            #    (e.g. page 64, pool 640, prompt 64, max_new_tokens 500..511) is
+            #    admitted instead of returning NO_TOKEN forever.
+            from sglang.srt.mem_cache.allocator.paged import (
+                PagedTokenToKVPoolAllocator,
+            )
+
+            for max_new, should_admit in ((500, True), (511, True), (512, False)):
+                alloc4 = PagedTokenToKVPoolAllocator(
+                    640, 64, torch.bfloat16, "cpu", None, False
+                )
+                cache4 = RadixCache.create_simulated(mock_allocator=alloc4)
+                cache4.page_size = 64
+                door_req = make_req(
+                    f"door_{max_new}", 64, max_new, ignore_eos=True, base=1200
+                )
+                door_req.init_next_round_input(cache4)
+                adder4 = PrefillAdder(
+                    page_size=64,
+                    tree_cache=cache4,
+                    token_to_kv_pool_allocator=alloc4,
+                    running_batch=SimpleNamespace(reqs=[]),
+                    estimator=DecodeTokenEstimator.fixed(1.0),
+                    rem_input_tokens=4096,
+                    rem_chunk_tokens=4096,
+                )
+                out4 = adder4.add_one_req(
+                    door_req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(out4.admitted, should_admit)
+
+            # 5. Mixed chunks and prefill_decode_interval account for running
+            #    decode steps executed between a chunked request's chunks.
+            #    Running r1, r2 each have 100 left; cand has prompt 300 (3 chunks
+            #    of 100), max_new=10. Without inter-chunk decodes, peak before
+            #    cand frees is 11*3 = 33 (+301 paged_input = 334). With 2 extra
+            #    chunks and 4 decode steps per chunk (start_delay=8), r1 and r2
+            #    decode 18+1 tokens each before cand frees (peak=49, total=350).
+            for decode_interval, should_admit in ((0, True), (4, False)):
+                alloc5 = TokenToKVPoolAllocator(540, torch.bfloat16, "cpu", None, False)
+                cache5 = RadixCache.create_simulated(mock_allocator=alloc5)
+                m1 = make_req("m1", 100, 100, ignore_eos=True, base=2000)
+                m2 = make_req("m2", 100, 100, ignore_eos=True, base=2200)
+                alloc5.alloc(100)
+                alloc5.alloc(100)
+                cand = make_req("cand", 300, 10, ignore_eos=True, base=2500)
+                cand.init_next_round_input(cache5)
+                with get_context().override_server_args(
+                    prefill_decode_interval=decode_interval
+                ):
+                    adder5 = PrefillAdder(
+                        page_size=1,
+                        tree_cache=cache5,
+                        token_to_kv_pool_allocator=alloc5,
+                        running_batch=SimpleNamespace(reqs=[m1, m2]),
+                        estimator=DecodeTokenEstimator.fixed(1.0),
+                        rem_input_tokens=4096,
+                        rem_chunk_tokens=100,
+                    )
+                    out5 = adder5.add_one_req(
+                        cand, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertEqual(out5.admitted, should_admit)
+
     def test_next_pass_reserves_running_window_growth(self):
         # The last pass admitted A, which now decodes. The tree owns A's prompt
         # (`protect_prefix`), so A holds no window row of its own yet, but its
@@ -889,12 +1083,12 @@ class TestDecodeProjection(unittest.TestCase):
         node = ("prefix", 100)
         # The prefix stays held until the later of its users finishes.
         first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
-        self.assertTrue(self._fits(47, first, last))
-        self.assertFalse(self._fits(46, first, last))
+        self.assertTrue(self._fits(46, first, last))
+        self.assertFalse(self._fits(45, first, last))
         # It comes back once, not once per user.
         users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
-        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
-        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertTrue(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(190, *users, DecodingRequest(300, 5)))
 
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)
@@ -938,6 +1132,190 @@ class TestDecodeProjection(unittest.TestCase):
                     )
                 )
         self.assertGreater(bound_admits, 100)
+
+    def test_page_size_rounding_bounds_growth_and_credits_only_whole_pages(self):
+        """With page_size > 1, decode growth rounds up per request and freed
+        memory credits only whole pages, so the at-once bound stays valid."""
+        # 10 short requests each need 1 whole page (64), not 3 raw tokens.
+        proj = DecodeProjection(
+            [DecodingRequest(2, 50) for _ in range(10)],
+            paged_input=0,
+            reserve_tokens=1,
+            page_size=64,
+        )
+        self.assertEqual(proj.peak_tokens(), 640)
+        # First request frees floor(50/64)*64 = 0; second frees floor(133/64)*64 = 128.
+        staged = DecodeProjection(
+            [
+                DecodingRequest(10, 50),
+                DecodingRequest(20, 133),
+                DecodingRequest(100, 0),
+            ],
+            paged_input=0,
+            reserve_tokens=1,
+            page_size=64,
+        )
+        # Stage 0: 64*3=192; Stage 1: 64*2-0=128; Stage 2: 128*1-128=0.
+        self.assertEqual(staged.peak_tokens(), 192)
+        staged_late = DecodeProjection(
+            [DecodingRequest(10, 50), DecodingRequest(20, 133)],
+            paged_input=0,
+            reserve_tokens=1,
+            page_size=64,
+        )
+        self.assertEqual(staged_late.peak_tokens(), 128)
+        # With larger final decode, only whole pages freed earlier reduce peak.
+        staged_free = DecodeProjection(
+            [DecodingRequest(10, 50), DecodingRequest(130, 133)],
+            paged_input=0,
+            reserve_tokens=1,
+            page_size=64,
+        )
+        # Stage 0: 64*2=128; Stage 1: ceil(131/64)*64 - floor(50/64)*64 = 192 - 0 = 192.
+        self.assertEqual(staged_free.peak_tokens(), 192)
+        rng = random.Random(7)
+        for page_size in (1, 16, 64):
+            for _ in range(200):
+                requests = [
+                    DecodingRequest(
+                        rng.randint(1, 200),
+                        rng.randint(0, 300),
+                        start_delay=rng.choice((0, 0, rng.randint(1, 20))),
+                    )
+                    for _ in range(rng.randint(1, 8))
+                ]
+                exact_sum = sum(
+                    -(-(r.tokens_left + 1) // page_size) * page_size for r in requests
+                )
+                self.assertLessEqual(
+                    DecodeProjection(
+                        requests, paged_input=0, reserve_tokens=1, page_size=page_size
+                    ).peak_tokens(),
+                    DecodeProjection.at_once(
+                        exact_sum, paged_input=0, reserve_tokens=1, page_size=page_size
+                    ).peak_tokens(),
+                )
+
+    def test_peak_tokens_with_delays_matches_naive_reference(self):
+        rng = random.Random(19)
+        for page_size in (1, 16, 64):
+            for _ in range(100):
+                requests = [
+                    DecodingRequest(
+                        rng.randint(1, 200),
+                        rng.randint(0, 300),
+                        start_delay=rng.choice((0, 0, 0, 4, 8, rng.randint(1, 20))),
+                    )
+                    for _ in range(rng.randint(1, 12))
+                ]
+                finishes = sorted(
+                    (r for r in requests if r.tokens_left > 0),
+                    key=lambda r: r.start_delay + r.tokens_left,
+                )
+                naive_peak, freed = 0, 0
+                for i, r in enumerate(finishes):
+                    finish_step = r.start_delay + r.tokens_left
+                    added = sum(
+                        (
+                            finish_step - q.start_delay + 1
+                            if page_size <= 1
+                            else -(-(finish_step - q.start_delay + 1) // page_size)
+                            * page_size
+                        )
+                        for q in finishes[i:]
+                        if finish_step > q.start_delay
+                    )
+                    naive_peak = max(naive_peak, added - freed)
+                    freed += r.private_tokens // page_size * page_size
+                got = DecodeProjection(
+                    requests, paged_input=0, reserve_tokens=1, page_size=page_size
+                ).peak_tokens()
+                self.assertEqual(got, naive_peak)
+
+    def test_paged_input_credits_owned_partial_page_room(self):
+        allocator = _shared_allocator(page_size=64, pool_tokens=1024)
+        cache = SimpleNamespace(
+            **vars(_cache()),
+            supports_mamba=lambda: False,
+        )
+        adder = PrefillAdder(
+            page_size=64,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            estimator=DecodeTokenEstimator.fixed(1.0),
+            rem_input_tokens=1024,
+            rem_chunk_tokens=None,
+        )
+
+        # Started chunked req: page 64, prompt 500, prefix_len 278 (42 tokens
+        # free in owned last page). Remaining 222 - 42 = 180 -> 192 (3 pages).
+        started = SimpleNamespace(
+            full_untruncated_fill_ids=[0] * 500,
+            prefix_len=278,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=278, kv_committed_len=278),
+        )
+        overhead = adder.per_req_token_overhead
+        self.assertEqual(adder._paged_input(started), 192 + overhead)
+
+        # Unadmitted waiting req does not claim unowned partial-page room.
+        waiting = SimpleNamespace(
+            full_untruncated_fill_ids=[0] * 500,
+            prefix_len=278,
+            kv=ReqKvInfo(req_pool_idx=None, kv_allocated_len=0, kv_committed_len=0),
+        )
+        self.assertEqual(adder._paged_input(waiting), 256 + overhead)
+
+    def test_overlap_in_flight_decode_token_counted_once(self):
+        allocator = _shared_allocator(page_size=1, pool_tokens=1024)
+        cache = SimpleNamespace(**vars(_cache()), supports_mamba=lambda: False)
+        cache.supports_prefix_sharing = lambda: False
+        adder = PrefillAdder(
+            page_size=1,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            estimator=DecodeTokenEstimator.fixed(1.0),
+            rem_input_tokens=1024,
+            rem_chunk_tokens=None,
+        )
+        # At admission time, 100 prompt + 5 output_ids has kv_committed_len=105
+        # when a decode step is in flight, and 104 when idle.
+        in_flight = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 5,
+            sampling_params=SimpleNamespace(max_new_tokens=10, ignore_eos=True),
+            beam_group=None,
+            finished=lambda: False,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=105, kv_committed_len=105),
+        )
+        idle = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 5,
+            sampling_params=SimpleNamespace(max_new_tokens=10, ignore_eos=True),
+            beam_group=None,
+            finished=lambda: False,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=104, kv_committed_len=104),
+        )
+        last_in_flight = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 5,
+            sampling_params=SimpleNamespace(max_new_tokens=6, ignore_eos=True),
+            beam_group=None,
+            finished=lambda: False,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=105, kv_committed_len=105),
+        )
+        adder.running_batch = SimpleNamespace(reqs=[in_flight, idle, last_in_flight])
+        self.assertEqual(adder._tokens_left(in_flight), 4)
+        self.assertEqual(adder._tokens_left(idle), 5)
+        self.assertEqual(adder._tokens_left(last_in_flight), 1)
+        projected = adder._decoding_requests([in_flight, idle, last_in_flight])
+        self.assertEqual(projected[0].tokens_left, 4)
+        self.assertEqual(projected[0].private_tokens, 105)
+        self.assertEqual(projected[1].tokens_left, 5)
+        self.assertEqual(projected[1].private_tokens, 104)
+        self.assertEqual(projected[2].tokens_left, 1)
+        self.assertEqual(projected[2].private_tokens, 105)
 
 
 def _dllm_admission(allocator, cache, *, block_size):
