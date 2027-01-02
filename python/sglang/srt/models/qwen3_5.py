@@ -830,7 +830,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         padded_width = (sum(widths) + 63) // 64 * 64
         # The packed weight is laid out for that GEMM. Where apply_fp8_linear
         # would not take it (gfx1250), keep the two separate projections.
-        if not use_aiter_bpreshuffle_gemm(padded_width):
+        if not use_aiter_bpreshuffle_gemm(padded_width, input_size):
             return False
         weight = torch.zeros(
             (padded_width, projections[0].weight.shape[0]),
