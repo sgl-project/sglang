@@ -6585,6 +6585,16 @@ class Scheduler(
             if not req.finished()
         ]
 
+    def _get_running_loras(self) -> set[Optional[str]]:
+        reqs = (
+            self._get_all_pp_reqs()
+            if get_parallel().pp_size > 1
+            else self.running_batch.reqs
+        )
+        return {
+            req.lora_id for req in (*reqs, *self.chunked_reqs) if not req.finished()
+        }
+
     def request_lists(self) -> Dict[ListKind, ReqList]:
         """The lists that hold the live requests, by kind. A request is in at
         most one."""
@@ -7015,6 +7025,12 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, req_pool_indices
                             )
+                        elif (
+                            self.enable_lora
+                            and not self.enable_lora_overlap_loading
+                            and self.spec_algorithm.is_none()
+                        ):
+                            fwd_kwargs["running_loras"] = self._get_running_loras()
 
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.active_worker.forward_batch_generation(
@@ -7153,15 +7169,11 @@ class Scheduler(
                             return_hidden_states=batch.return_hidden_states,
                         )
             else:
-                kwargs = (
-                    {"pp_proxy_tensors": pp_proxy_tensors}
-                    if self.spec_algorithm.is_none()
-                    else {}
-                )
-                if self.enable_lora and get_parallel().pp_size > 1:
-                    kwargs["pp_loras"] = {
-                        req.lora_id for req in self._get_all_pp_reqs()
-                    }
+                kwargs = {}
+                if self.spec_algorithm.is_none():
+                    kwargs["pp_proxy_tensors"] = pp_proxy_tensors
+                    if self.enable_lora and not self.enable_lora_overlap_loading:
+                        kwargs["running_loras"] = self._get_running_loras()
                 self.resolve_forward_inputs(batch, self.future_map)
                 batch_result = self.active_worker.forward_batch_generation(
                     batch, **kwargs

@@ -498,12 +498,13 @@ class LoRAManager:
     def fetch_new_loras(
         self,
         new_loras: set[Optional[str]],
-        running_loras: set[Optional[str]] = set(),
-        pp_loras: Optional[set[Optional[str]]] = None,
+        running_loras: Optional[set[Optional[str]]] = None,
     ):
-        cur_uids = new_loras | running_loras
-        if pp_loras and self.validate_lora_batch(cur_uids | pp_loras):
-            cur_uids |= pp_loras
+        # Keep adapters of other live requests resident when they fit alongside
+        # this batch so LRU does not evict an active adapter over an idle one.
+        cur_uids = set(new_loras)
+        if running_loras and self.validate_lora_batch(cur_uids | running_loras):
+            cur_uids |= running_loras
 
         assert len(cur_uids) <= self.max_device_loras
         new_uids = {

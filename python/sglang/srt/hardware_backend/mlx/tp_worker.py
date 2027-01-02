@@ -141,6 +141,7 @@ class MlxTpModelWorker(TpModelWorker):
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
+        running_loras: Optional[set[Optional[str]]] = None,
     ) -> GenerationBatchResult:
         """Override to route through MLX model runner."""
         if batch is not None:
@@ -155,6 +156,7 @@ class MlxTpModelWorker(TpModelWorker):
             is_verify,
             skip_attn_backend_init,
             capture_hidden_mode=capture_hidden_mode,
+            running_loras=running_loras,
         )
 
     def _cleanup_stale_rids(self, forward_mode, current_rids: set[str]) -> None:
