@@ -210,6 +210,40 @@ class TestLocalMediaFiles(_PolicyTestCase):
         self.assertEqual(get_image_bytes(encoded), jpeg)
 
 
+class TestDataUrlEncoding(_PolicyTestCase):
+    """Media data: URLs must declare ;base64 (RFC 2397); dropping the header
+    check silently base64-decodes payloads of non-base64 data URLs."""
+
+    def test_non_base64_data_url_is_rejected(self):
+        payload = pybase64.b64encode(_image_bytes("PNG")).decode()
+        for fn in (get_image_bytes, load_audio, get_video_bytes):
+            with (
+                self.subTest(fn=fn),
+                self.assertRaisesRegex(ValueError, "base64"),
+            ):
+                fn(f"data:image/png;charset=utf-8,{payload}")
+
+    def test_base64_data_url_decodes(self):
+        png = _image_bytes("PNG")
+        encoded = pybase64.b64encode(png).decode()
+        for header in (
+            "data:image/png;base64,",
+            "data:image/png;BASE64,",
+            "data:;base64,",
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(get_image_bytes(header + encoded), png)
+        self.assertEqual(get_video_bytes("data:video/mp4;base64," + encoded), png)
+
+    def test_data_url_without_comma_is_rejected(self):
+        for fn in (get_image_bytes, load_audio, get_video_bytes):
+            with (
+                self.subTest(fn=fn),
+                self.assertRaisesRegex(ValueError, "comma"),
+            ):
+                fn("data:image/png;base64")
+
+
 class TestImageDecodeErrors(CustomTestCase):
     def test_decompression_bomb_on_the_artifact_path(self):
         processor = MediaArtifactCacheMixin()
