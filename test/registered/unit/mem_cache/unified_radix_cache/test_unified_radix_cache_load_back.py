@@ -1462,6 +1462,7 @@ class TestInflightAnchorStillLoads(CustomTestCase):
 
         cache = SimpleNamespace(
             buffer_pipeline=None,
+            cache_controller=None,
             linker=None,
             _mamba_host_only_checkpoint=lambda: False,
             ongoing_load_back={7: object()},
@@ -1499,6 +1500,7 @@ class TestInflightAnchorStillLoads(CustomTestCase):
             loads = []
             cache = SimpleNamespace(
                 buffer_pipeline=None,
+                cache_controller=None,
                 linker=None,
                 _mamba_host_only_checkpoint=lambda: True,
                 ongoing_load_back={7: [object()]},
