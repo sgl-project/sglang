@@ -627,12 +627,19 @@ def create_dummy_verify_input(
     elif spec_algorithm.uses_block_verify():
         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
-        # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
+        # Dummy warmup only needs shape metadata for linear DFlash; propagate
+        # custom_mask for target-side tree verify so FA4 tree capture stays valid.
+        use_tree_warmup = (
+            not is_draft_worker
+            and spec.speculative_dflash_selector == "tree"
+            and custom_mask is not None
+        )
         spec_info = DFlashVerifyInput(
             draft_token=None,
             positions=None,
             draft_token_num=spec.speculative_num_draft_tokens,
-            custom_mask=None,
+            custom_mask=custom_mask if use_tree_warmup else None,
+            is_tree=use_tree_warmup,
             capture_hidden_mode=(
                 CaptureHiddenMode.NULL if is_draft_worker else CaptureHiddenMode.FULL
             ),

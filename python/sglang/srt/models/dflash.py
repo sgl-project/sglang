@@ -2199,6 +2199,8 @@ def _score_edges(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    beta0: float = 1.0,
+    beta_deep: float = 1.0,
 ) -> torch.Tensor:
     keys = successor_table[candidate_ids]
     # Concatenate the ids and look them up once. Concatenating the looked-up rows
@@ -2209,9 +2211,19 @@ def _score_edges(
         dim=1,
     )
     predecessors = predecessor_table[predecessor_ids]
-    return unary_logits[:, :, None] + torch.einsum(
-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], keys
-    )
+    edge = torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], keys)
+    if beta0 == 1.0 and beta_deep == 1.0:
+        return unary_logits[:, :, None] + edge
+    # Scale the bilinear term in fp32 after einsum to avoid extra bf16 rounding.
+    edge_f32 = edge.float()
+    if beta0 == beta_deep:
+        scaled = edge_f32 * beta0
+    else:
+        scaled = torch.cat(
+            [edge_f32[:, :1] * beta0, edge_f32[:, 1:] * beta_deep],
+            dim=1,
+        )
+    return unary_logits[:, :, None].float() + scaled
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
@@ -2278,8 +2290,10 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        beta0: float = 1.0,
+        beta_deep: float = 1.0,
     ) -> torch.Tensor:
-        """score[b,e,p,c] = unary[b,e,c] + <A[pred[b,e,p]] * project(h[b,e]), B[c]>
+        """score[b,e,p,c] = unary[b,e,c] + beta_e * <A[pred[b,e,p]] * project(h[b,e]), B[c]>
 
         pred is cand[b,e-1], and the verified anchor for slot 0.
         """
@@ -2301,6 +2315,8 @@ class CandidateSelector(nn.Module):
             hidden=hidden,
             anchor_token_ids=anchor_token_ids,
             top_k=self.top_k,
+            beta0=beta0,
+            beta_deep=beta_deep,
         )
 
     def sample_path(
