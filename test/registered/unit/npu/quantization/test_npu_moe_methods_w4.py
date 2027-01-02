@@ -195,9 +195,10 @@ class TestW4A8MegaMoEWeights(CustomTestCase):
 
                 method.process_weights_after_loading(layer, prefix)
 
-                self.assertEqual(getattr(layer, f"{prefix}_weight").numel(), 0)
+                self.assertGreater(getattr(layer, f"{prefix}_weight").numel(), 0)
                 weights = getattr(layer, f"_mega_moe_{prefix}_weights")
-                for packed, original in zip(weights, source, strict=True):
+                self.assertEqual(len(weights.experts), experts)
+                for packed, original in zip(weights.experts, source, strict=True):
                     self.assertEqual(packed.dtype, torch.int32)
                     self.assertEqual(packed.untyped_storage().nbytes(), original.nbytes)
                     packed_bytes = packed.view(torch.int8)
