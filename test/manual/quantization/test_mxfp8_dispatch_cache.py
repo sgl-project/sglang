@@ -159,6 +159,27 @@ class DispatchCacheTest(unittest.TestCase):
             )
         self.assertIs(module._cute_dsl_gemm_mxfp8_runner, factory)
 
+    def test_b12x_memoizes_runner_without_skipping_alignment_validation(self):
+        """b12x memoizes _b12x_gemm_mxfp8_runner so AutoTuner preserves runner
+        identity, while always running full validation (skip_check=False) so
+        per-call 32-byte pointer alignment checks are never bypassed."""
+        module = SimpleNamespace(
+            _cute_dsl_gemm_mxfp8_runner=lambda *args: object(),
+            _b12x_gemm_mxfp8_runner=lambda *args: object(),
+        )
+        first = _module.Mxfp8DispatchCache(self.cache.raw_mm, module)
+        second = _module.Mxfp8DispatchCache(self.cache.raw_mm, module)
+        self.assertIs(first.b12x_runner_factory, second.b12x_runner_factory)
+        self.assertIs(module._b12x_gemm_mxfp8_runner, first.b12x_runner_factory)
+        runner = first.b12x_runner_factory(12, 1, True, "bf16")
+        self.assertIs(runner, second.b12x_runner_factory(12, 1, True, "bf16"))
+        self.assertIsNot(runner, second.b12x_runner_factory(12, 1, False, "bf16"))
+
+        self.kwargs["backend"] = "b12x"
+        for _ in range(2):
+            first(*self.args, **self.kwargs)
+        self.assertEqual(self.checks, [False, False])
+
 
 if __name__ == "__main__":
     unittest.main()
