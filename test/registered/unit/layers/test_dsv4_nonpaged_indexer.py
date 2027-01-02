@@ -258,6 +258,63 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
             )
         return metadata, deep_gemm, plan_topk_v2
 
+    def test_chunked_nonpaged_plans_topk_before_scoring(self):
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+
+        metadata, _, _ = self._build(num_rows=3, budget=None, use_topk_v2=True)
+        backend = MagicMock(
+            dsa_topk_backend=DSATopKBackend.SGL_KERNEL, hisparse_coordinator=None
+        )
+        backend.forward_metadata.indexer_metadata = metadata
+        core = backend.forward_metadata.core_metadata
+        core.positions = torch.arange(3)
+        core.c4_sparse_page_indices = torch.empty(3, 4, dtype=torch.int32)
+        core.c4_sparse_raw_indices = None
+        backend._forward_prepare_normal.return_value = (
+            torch.empty(3, 1, 4),
+            torch.empty(3, 1, 1),
+        )
+        backend._get_nonpaged_indexer_plan.return_value = SimpleNamespace(
+            query_rows=3, rows_per_chunk=2
+        )
+        events = []
+
+        def plan(lens):
+            events.append(("plan", lens.tolist()))
+            return lens.clone()
+
+        def score(*, rows, **kwargs):
+            events.append(("score", rows))
+            return torch.empty(rows.stop - rows.start, 4)
+
+        backend._nonpaged_mqa_logits.side_effect = score
+        with (
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),  # Use the forward decision.
+            patch(f"{_INDEXER}.plan_topk_v2", plan),
+            patch(f"{_INDEXER}.topk_transform_paged_v2") as transform,
+        ):
+            C4IndexerBackendMixin.forward_c4_indexer(
+                backend,
+                x=torch.empty(3, 4),
+                q_lora=torch.empty(3, 4),
+                c4_indexer=SimpleNamespace(use_fp4_indexer=False),
+                forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+            )
+        self.assertEqual(
+            events,
+            [
+                ("plan", [1, 2]),
+                ("score", slice(0, 2)),
+                ("plan", [3]),
+                ("score", slice(2, 3)),
+            ],
+        )
+        self.assertEqual(
+            [c.args[5].tolist() for c in transform.call_args_list], [[1, 2], [3]]
+        )
+
     def test_budget_splits_schedules_and_topk_plans_over_the_same_rows(self):
         num_rows, budget = 4096, 512 << 20
         metadata, deep_gemm, plan_topk_v2 = self._build(

@@ -1344,6 +1344,36 @@ def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
         _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
 
 
+@pytest.mark.skipif(
+    is_hip()
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="CUDA persistent cluster PDL path (sm90 / sm100)",
+)
+@torch.inference_mode()
+def test_topk_v2_persistent_cluster_indices_pdl_sync() -> None:
+    """A same-stream consumer must see the pool's indices without an epilogue."""
+    batch, seq, k = 40, 131072, 2048
+    torch.manual_seed(20260083)
+    scores = torch.randn(batch, seq, device="cuda")
+    lengths = torch.full((batch,), seq, dtype=torch.int32, device="cuda")
+    metadata = _plan(lengths)
+    assert metadata[0, 1].item() == batch
+    out = torch.full((batch, k), -1, dtype=torch.int32, device="cuda")
+    snapshot = torch.empty_like(out)
+    topk_transform_paged_v2(scores, lengths, None, out, PAGE_SIZE, metadata)
+    snapshot.copy_(out)
+    assert (snapshot >= 0).all()
+    _assert_topk_close(
+        scores.cpu(),
+        _reference(scores, lengths, k),
+        snapshot.tolist(),
+        batch,
+        lengths.cpu(),
+        k,
+    )
+
+
 if __name__ == "__main__":
     if "--mode-check" in sys.argv:
         _mode_check()
