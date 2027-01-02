@@ -897,7 +897,6 @@ def fused_sigmoid_gating_delta_rule_update(
     if (
         _is_sm90
         and not _is_hip
-        and q.device.type == "cuda"
         and disable_state_update
         and not is_kda
         and lower_bound is None

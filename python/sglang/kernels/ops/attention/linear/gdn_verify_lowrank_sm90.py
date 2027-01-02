@@ -126,8 +126,8 @@ def fused_sigmoid_gating_delta_rule_verify_lowrank_w4_kernel(
     IS_VARLEN: tl.constexpr,
     CACHE_RING: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
-    USE_GDC: tl.constexpr,
-    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
 ):
     """SM90 W=4 read-only GDN verify via low-rank algebra + 3-term bf16 hi/lo dots.
 
