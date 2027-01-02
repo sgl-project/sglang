@@ -9,9 +9,9 @@ It is designed for workloads whose accept length changes over time, where one st
 
 ## Current support
 
-- Only `--speculative-algorithm EAGLE` or `EAGLE3`
-- Only `--speculative-eagle-topk 1`
-- If either condition is not met, SGLang falls back to static speculative settings
+Use `--speculative-algorithm EAGLE`, `EAGLE3`, or a registered algorithm that opts in to adaptive decoding. Keep `--speculative-eagle-topk` at `1`. Unsupported configurations fall back to static speculative settings.
+
+If you maintain a plugin, return `True` from `CustomSpecAlgo.supports_adaptive()` only when your worker implements `AdaptiveSpecWorker`. The worker builds and applies per-tier runtime states with `build_adaptive_runtime_state()` and `apply_runtime_state()`. Call `AdaptiveController.activate_step_by_batch()` before drafting and `on_verify_complete()` after verification. SGLang reserves space for the widest tier across all batch sizes, using `steps + 1` draft tokens per tier.
 
 ## Why adaptive steps help
 
@@ -36,6 +36,8 @@ The adaptive mechanism has three pieces:
 The controller maintains **independent EMA trackers for each batch size range**, so observations at small BS don't pollute the large BS signal. Each BS range can have its own candidate steps, hysteresis thresholds, and ceiling coefficient.
 
 BS ranges are defined as lower bounds in the config file (e.g., keys `"1"` and `"8"` mean BS 1–7 uses one slot, BS 8+ uses another). `SpecRuntimeState` objects are shared across BS ranges with the same step count — each state owns CUDA graphs captured for the reachable padded batch sizes of that step.
+
+For a separate single-request tier, use keys `"1"` and `"2"`. With CUDA graphs enabled, include batch size `1` in the capture list because the policy selects a tier after padding the batch size.
 
 ```mermaid
 ---
