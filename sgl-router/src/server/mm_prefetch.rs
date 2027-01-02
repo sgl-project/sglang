@@ -1156,6 +1156,7 @@ struct MediaCache {
     tick: u64,
     entries: HashMap<String, CacheEntry>,
     lru: BTreeMap<u64, String>,
+    expiries: BTreeMap<(Instant, u64), String>,
     evicted_capacity: u64,
     evicted_expired: u64,
 }
@@ -1164,7 +1165,8 @@ struct MediaCache {
 struct CacheEntry {
     data_url: Arc<str>,
     raw_len: u64,
-    expires: Instant,
+    // Insertion tick breaks expiry ties and stays fixed across LRU hits.
+    expiry: (Instant, u64),
     tick: u64,
 }
 
@@ -1183,6 +1185,7 @@ impl MediaCache {
             tick: 0,
             entries: HashMap::new(),
             lru: BTreeMap::new(),
+            expiries: BTreeMap::new(),
             evicted_capacity: 0,
             evicted_expired: 0,
         }
@@ -1198,7 +1201,7 @@ impl MediaCache {
     }
 
     fn expired(&self, entry: &CacheEntry, now: Instant) -> bool {
-        now >= entry.expires
+        now >= entry.expiry.0
     }
 
     fn enabled(&self) -> bool {
@@ -1237,35 +1240,31 @@ impl MediaCache {
         let entry = CacheEntry {
             data_url,
             raw_len,
-            expires: now + lifetime,
+            expiry: (now + lifetime, self.tick),
             tick: self.tick,
         };
         let cost = entry.cost(key);
         if cost > self.capacity {
             return;
         }
-        while let Some((_, oldest)) = self.lru.first_key_value() {
-            if !self
-                .entries
-                .get(oldest)
-                .is_some_and(|e| self.expired(e, now))
-            {
+        while let Some(((expires, _), key)) = self.expiries.first_key_value() {
+            if *expires > now {
                 break;
             }
-            let oldest = oldest.clone();
-            self.remove(&oldest);
+            let key = key.clone();
+            self.remove(&key);
             self.evicted_expired += 1;
         }
         while self.used + cost > self.capacity {
-            let Some((_, oldest)) = self.lru.pop_first() else {
+            let Some((_, oldest)) = self.lru.first_key_value() else {
                 break;
             };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.used -= evicted.cost(&oldest);
-                self.evicted_capacity += 1;
-            }
+            let oldest = oldest.clone();
+            self.remove(&oldest);
+            self.evicted_capacity += 1;
         }
         self.used += cost;
+        self.expiries.insert(entry.expiry, key.to_owned());
         self.lru.insert(entry.tick, key.to_owned());
         self.entries.insert(key.to_owned(), entry);
     }
@@ -1273,6 +1272,7 @@ impl MediaCache {
     fn remove(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
             self.lru.remove(&entry.tick);
+            self.expiries.remove(&entry.expiry);
             self.used -= entry.cost(key);
         }
     }
