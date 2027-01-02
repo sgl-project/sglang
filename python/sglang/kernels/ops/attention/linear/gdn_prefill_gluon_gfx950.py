@@ -382,21 +382,22 @@ def _walk_issue(
     rows = gl.arange(0, BT, layout=gl.SliceLayout(1, key_copy))
     keys = gl.arange(0, K, layout=gl.SliceLayout(0, key_copy))
     key_mask = rows[:, None] < rows_left
+    # No `other`: masked elements then read out of bounds, which writes zeros.
+    # Triton without triton-lang/triton#11256 never writes `other`, leaving stale LDS.
     cdna4.async_copy.buffer_load_to_shared(
         w_ring.index(slot),
         w + (first * HV + head) * K,
         rows[:, None] * (HV * K) + keys[None, :],
         mask=key_mask,
-        other=0.0,
     )
     qk_base = (first * HQ + khead) * K
     qk_offsets = rows[:, None] * (HQ * K) + keys[None, :]
     cdna4.async_copy.buffer_load_to_shared(
-        k_ring.index(slot), kn + qk_base, qk_offsets, mask=key_mask, other=0.0
+        k_ring.index(slot), kn + qk_base, qk_offsets, mask=key_mask
     )
     if WRITE_OUTPUT:
         cdna4.async_copy.buffer_load_to_shared(
-            q_ring.index(slot), qn + qk_base, qk_offsets, mask=key_mask, other=0.0
+            q_ring.index(slot), qn + qk_base, qk_offsets, mask=key_mask
         )
         a_copy: gl.constexpr = _walk_copy_layout(BT, BT, NW)
         a_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, a_copy))
@@ -406,7 +407,6 @@ def _walk_issue(
             aqk + (first * HV + head) * BT,
             a_rows[:, None] * (HV * BT) + a_cols[None, :],
             mask=a_rows[:, None] < rows_left,
-            other=0.0,
         )
     u_copy: gl.constexpr = _walk_copy_layout(BT, BV, NW)
     u_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, u_copy))
@@ -421,7 +421,6 @@ def _walk_issue(
         u + (first * HV + head) * V,
         u_rows[:, None] * (HV * V) + value0 + u_cols[None, :],
         mask=u_mask,
-        other=0.0,
     )
     cdna4.async_copy.commit_group()
 
