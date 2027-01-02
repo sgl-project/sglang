@@ -1,9 +1,10 @@
-"""Unit tests for Mooncake Direct Linker MNNVL GPU identity resolution."""
+"""Unit tests for Mooncake Direct Linker GPU identity and load staging."""
 
 import os
 import unittest
 from unittest import mock
 
+from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker as linker
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     _configure_mnnvl_physical_gpu,
     _resolve_mnnvl_physical_gpu,
@@ -13,6 +14,65 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+class TestMooncakeLoadStaging(CustomTestCase):
+    def _make_linker(self, protocol, staging_mb):
+        params = mock.MagicMock(pp_rank=0, pp_size=1, attn_cp_rank=0, attn_cp_size=1)
+        storage = mock.MagicMock()
+        storage.config.protocol = protocol
+        storage.store.register_buffer.return_value = 0
+        with (
+            mock.patch.object(
+                linker, "get_parallel", return_value=mock.Mock(tp_size=1)
+            ),
+            mock.patch.object(linker, "get_model"),
+            mock.patch.object(linker, "resolve_hybrid_device_pool_group") as resolve,
+            mock.patch.object(
+                linker, "_configure_mnnvl_physical_gpu", return_value=None
+            ),
+            mock.patch.object(linker, "device_module") as device,
+            mock.patch.object(linker, "threading"),
+            mock.patch.object(
+                linker.torch.distributed, "is_initialized", return_value=False
+            ),
+        ):
+            resolve.return_value = mock.Mock(
+                entry_map={}, num_layers=1, rank_replicated=False
+            )
+            device.current_device.return_value = "cpu"
+            return linker.MooncakeDirectLinker(
+                mock.Mock(enable_linker_mla_dedup=False),
+                params,
+                components=[],
+                extra_config={
+                    "protocol": protocol,
+                    "linker_load_staging_mb": staging_mb,
+                },
+                storage=storage,
+            )
+
+    def test_registers_load_staging_for_nvlink_protocols(self):
+        for protocol in ("nvlink", "mnnvl", "nvlink_host"):
+            with self.subTest(protocol=protocol):
+                instance = self._make_linker(protocol, 1)
+                self.addCleanup(instance.load_io_executor.shutdown)
+                self.assertEqual(instance.staging.nbytes, 1 << 20)
+                instance.storage.store.register_buffer.assert_called_once_with(
+                    instance.staging.data_ptr(), 1 << 20
+                )
+
+    def test_rejects_load_staging_for_network_protocols(self):
+        for protocol in ("rdma", "tcp"):
+            with self.subTest(protocol=protocol):
+                with self.assertRaisesRegex(ValueError, "linker_load_staging_mb"):
+                    self._make_linker(protocol, 1)
+
+    def test_disabled_load_staging_skips_registration(self):
+        instance = self._make_linker("rdma", 0)
+        self.addCleanup(instance.load_io_executor.shutdown)
+        self.assertIsNone(instance.staging)
+        instance.storage.store.register_buffer.assert_not_called()
 
 
 class TestMooncakeMnnvlProtocolDetection(CustomTestCase):

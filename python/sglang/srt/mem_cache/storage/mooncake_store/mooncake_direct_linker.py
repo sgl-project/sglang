@@ -312,9 +312,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         staging_mb = int(extra_config.get("linker_load_staging_mb", 0))
         self.staging = None
         if staging_mb > 0:
-            if self.storage.config.protocol != "nvlink":
+            if self.storage.config.protocol not in {"nvlink", "mnnvl", "nvlink_host"}:
                 raise ValueError(
                     "linker_load_staging_mb requires protocol 'nvlink', "
+                    "'mnnvl' or 'nvlink_host', "
                     f"got {self.storage.config.protocol!r}."
                 )
             self.staging = torch.empty(
