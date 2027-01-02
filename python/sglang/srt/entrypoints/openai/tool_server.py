@@ -28,17 +28,21 @@ async def list_server_and_tools(server_url: str):
         return initialize_response, list_tools_response
 
 
-def trim_schema(schema: dict) -> dict:
+def trim_schema(schema: dict | bool) -> dict | bool:
     # Turn JSON Schema from MCP generated into Harmony's variant.
+    if isinstance(schema, bool):
+        return schema
     if "title" in schema:
         del schema["title"]
     if "default" in schema and schema["default"] is None:
         del schema["default"]
-    if "anyOf" in schema:
+    if "anyOf" in schema and all(
+        isinstance(branch, dict) and "type" in branch for branch in schema["anyOf"]
+    ):
         # Turn "anyOf": [{"type": "type-1"}, {"type": "type-2"}]
         # into "type": ["type-1", "type-2"]
         # if there's more than 1 types, also remove "null" type as Harmony will
-        # just ignore it
+        # just ignore it. Harmony ignores an "anyOf" that is left in place.
         types = [
             type_dict["type"]
             for type_dict in schema["anyOf"]
