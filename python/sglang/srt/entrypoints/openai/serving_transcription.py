@@ -98,7 +98,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         else:
             sampling_params = self._adapter.build_sampling_params(request)
         adapted_request = GenerateReqInput(
-            text=self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer),
+            text=self._render_prompt(request),
             audio_data=request.audio_data,
             sampling_params=sampling_params,
             stream=request.stream,
@@ -107,6 +107,25 @@ class OpenAIServingTranscription(OpenAIServingBase):
         )
 
         return adapted_request, request
+
+    def _render_prompt(self, request: TranscriptionRequest) -> str:
+        """The ASR prompt to send as the request text.
+
+        Speech LMs get their chat turn rendered here with the model's own chat
+        template, so the multimodal processor sees an ordinary audio prompt.
+        Adapters that build the text themselves return it as is; empty text
+        (Whisper, Qwen3-ASR) leaves the decoder prompt to the processor.
+        """
+        prompt = self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer)
+        if isinstance(prompt, str):
+            return prompt
+        mm_processor = self.tokenizer_manager.mm_processor
+        if mm_processor is None:
+            raise ValueError(
+                "Transcription needs the multimodal processor; launch the "
+                "server with multimodal enabled."
+            )
+        return mm_processor.render_transcription_prompt(prompt)
 
     @staticmethod
     def _get_audio_duration(audio_data: bytes) -> float:
@@ -411,17 +430,17 @@ class OpenAIServingTranscription(OpenAIServingBase):
             raise
 
         fused = getattr(request, "_fused_autodetect", False)
-        # Plain in-order concatenation: each chunk's model-emitted boundary
-        # whitespace (a leading space for spaced scripts, nothing for
-        # spaceless scripts like zh/ja/th) is the correct seam separator,
-        # so the fused path keeps it (strip=False) instead of inventing
-        # one. Only the full fused text is trimmed at the ends, matching
-        # the single-request fused response.
-        texts = [
-            self._finalize_text(request, ret.get("text", ""), strip=False)
-            for ret in rets
-        ]
-        text = "".join(texts)
+        # In-order concatenation. Whisper's model-emitted boundary whitespace
+        # (a leading space for spaced scripts, nothing for spaceless scripts
+        # like zh/ja/th) is the correct seam separator, so the fused path keeps
+        # it (strip=False) instead of inventing one; the adapter adds whatever a
+        # model that answers each chunk afresh leaves out. Only the full fused
+        # text is trimmed at the ends, matching the single-request fused response.
+        text = ""
+        for ret in rets:
+            chunk_text = self._finalize_text(request, ret.get("text", ""), strip=False)
+            if chunk_text:
+                text += self._adapter.chunk_separator(text, chunk_text) + chunk_text
         if fused:
             text = text.strip()
 
@@ -630,6 +649,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         finish_reason_type = None
         in_flight: Optional[GenerateReqInput] = None
         emitted_text = False
+        last_delta = ""
         try:
             for chunk_audio in request._audio_chunks:
                 if await raw_request.is_disconnected():
@@ -641,6 +661,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
                 visible_buffer = ""
                 chunk_finish_reason = None
                 strip_chunk = not emitted_text
+                needs_separator = emitted_text
                 async for content in self.tokenizer_manager.generate_request(
                     in_flight, raw_request
                 ):
@@ -693,8 +714,14 @@ class OpenAIServingTranscription(OpenAIServingBase):
                     delta = visible[len(visible_buffer) :]
                     visible_buffer = visible
                     if delta:
+                        if needs_separator:
+                            delta = (
+                                self._adapter.chunk_separator(last_delta, delta) + delta
+                            )
+                            needs_separator = False
                         yield _frame(delta)
                         emitted_text = True
+                        last_delta = delta
 
                 in_flight = None
                 if finish_reason_type in (None, "stop") and chunk_finish_reason:

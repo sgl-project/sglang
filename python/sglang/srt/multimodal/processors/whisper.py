@@ -3,6 +3,7 @@ from typing import Any, Dict, Optional
 
 from sglang.srt.entrypoints.openai.transcription_adapters.whisper import (
     FUSED_AUTODETECT_FLAG,
+    normalize_language_to_code,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.whisper import WhisperForConditionalGeneration
@@ -11,120 +12,6 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 
 logger = logging.getLogger(__name__)
-
-# ISO 639-1 supported languages for Whisper
-# From https://platform.openai.com/docs/guides/speech-to-text/supported-languages
-# Maps ISO 639-1 code -> Full language name
-ISO639_1_SUPPORTED_LANGS = {
-    "af": "Afrikaans",
-    "ar": "Arabic",
-    "hy": "Armenian",
-    "az": "Azerbaijani",
-    "be": "Belarusian",
-    "bs": "Bosnian",
-    "bg": "Bulgarian",
-    "ca": "Catalan",
-    "zh": "Chinese",
-    "hr": "Croatian",
-    "cs": "Czech",
-    "da": "Danish",
-    "nl": "Dutch",
-    "en": "English",
-    "et": "Estonian",
-    "fi": "Finnish",
-    "fr": "French",
-    "gl": "Galician",
-    "de": "German",
-    "el": "Greek",
-    "he": "Hebrew",
-    "hi": "Hindi",
-    "hu": "Hungarian",
-    "is": "Icelandic",
-    "id": "Indonesian",
-    "it": "Italian",
-    "ja": "Japanese",
-    "kn": "Kannada",
-    "kk": "Kazakh",
-    "ko": "Korean",
-    "lv": "Latvian",
-    "lt": "Lithuanian",
-    "mk": "Macedonian",
-    "ms": "Malay",
-    "mr": "Marathi",
-    "mi": "Maori",
-    "ne": "Nepali",
-    "no": "Norwegian",
-    "fa": "Persian",
-    "pl": "Polish",
-    "pt": "Portuguese",
-    "ro": "Romanian",
-    "ru": "Russian",
-    "sr": "Serbian",
-    "sk": "Slovak",
-    "sl": "Slovenian",
-    "es": "Spanish",
-    "sw": "Swahili",
-    "sv": "Swedish",
-    "tl": "Tagalog",
-    "ta": "Tamil",
-    "th": "Thai",
-    "tr": "Turkish",
-    "uk": "Ukrainian",
-    "ur": "Urdu",
-    "vi": "Vietnamese",
-    "cy": "Welsh",
-}
-
-# Reverse mapping: Full language name (lowercase) -> ISO 639-1 code
-LANG_NAME_TO_CODE = {
-    name.lower(): code for code, name in ISO639_1_SUPPORTED_LANGS.items()
-}
-
-
-def normalize_language_to_code(language: Optional[str]) -> Optional[str]:
-    """Convert a language input (full name or code) to ISO 639-1 code.
-
-    Args:
-        language: Language as full name (e.g., 'English', 'Spanish') or
-                  ISO 639-1 code (e.g., 'en', 'es'). Three-letter Whisper
-                  codes the model supports but that aren't in
-                  ISO639_1_SUPPORTED_LANGS (e.g., 'yue', 'haw', 'jw') are
-                  also accepted so that a code returned by fused autodetect
-                  round-trips cleanly when reused as ``language=`` later.
-
-    Returns:
-        Whisper language code or None if input is None
-    """
-    if language is None:
-        return None
-
-    language_lower = language.lower().strip()
-
-    # Check if it's already a valid ISO code
-    if language_lower in ISO639_1_SUPPORTED_LANGS:
-        return language_lower
-
-    # Check if it's a full language name
-    if language_lower in LANG_NAME_TO_CODE:
-        return LANG_NAME_TO_CODE[language_lower]
-
-    # Fused autodetect's FSM regex covers the full Whisper language-token
-    # vocab (see WHISPER_LANG_TOKEN_CODES), which is wider than the
-    # English-name-keyed ISO639_1_SUPPORTED_LANGS dict. Accept any code in
-    # that wider set too so that detection -> reuse-as-input round-trips.
-    # Lazy import to avoid top-level cycle with the openai entrypoint.
-    from sglang.srt.entrypoints.openai.transcription_adapters.whisper import (
-        WHISPER_LANG_TOKEN_CODES,
-    )
-
-    if language_lower in WHISPER_LANG_TOKEN_CODES:
-        return language_lower
-
-    # Not recognized
-    raise ValueError(
-        f"Language '{language}' not recognized. "
-        f"Use full name (e.g., 'English') or ISO 639-1 code (e.g., 'en')."
-    )
 
 
 class WhisperProcessor(BaseMultimodalProcessor):
