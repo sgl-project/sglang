@@ -2,10 +2,13 @@
 
 import heapq
 import math
+import os
 import random
-from dataclasses import asdict, replace
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from itertools import count
-from typing import Optional, Sequence, Union
+from typing import Iterable, Optional, Sequence, Union
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -17,7 +20,7 @@ from sglang_simulator.simulation.benchmark.routing_policy import (
     SelectionContext,
     Worker,
 )
-from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.manager import ConfigManager, Envs
 from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
 from sglang_simulator.simulation.types import RequestStats
 from sglang_simulator.simulation.utils import calc_metrics
@@ -38,6 +41,292 @@ logger = get_logger("sglang_simulator")
 DEFAULT_BOOTSTRAP_PORT = 30500
 
 _STAT_TIME_KEYS = ("created_time", "queue_start", "queue_end", "last_event_time")
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+@dataclass(frozen=True)
+class _HiCacheL3Snapshot:
+    runners: tuple[SGLangBenchmarkRunner, ...]
+    keys_path: str
+    is_sqlite: bool
+    saved_keys: tuple[str, ...]
+
+
+def _is_sqlite_file(path: str) -> bool:
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return False
+    with open(path, "rb") as f:
+        return f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+
+
+@contextmanager
+def _l3_sqlite_conn(path: str):
+    conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _l3_write_tx(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _snapshot_hicache_l3_keys(runners: Sequence) -> Optional[_HiCacheL3Snapshot]:
+    l3_runners = tuple(
+        r
+        for r in runners
+        if r.server_args.enable_hierarchical_cache
+        and r.server_args.hicache_storage_backend
+    )
+    if not l3_runners:
+        return None
+    keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
+    if not os.path.exists(keys_path) or os.path.getsize(keys_path) == 0:
+        return _HiCacheL3Snapshot(l3_runners, keys_path, False, ())
+    is_sqlite = _is_sqlite_file(keys_path)
+    if is_sqlite:
+        with _l3_sqlite_conn(keys_path) as conn:
+            rows = conn.execute("SELECT storage_key FROM hicache_entries").fetchall()
+            saved = tuple(row[0] for row in rows)
+    else:
+        with open(keys_path, encoding="utf-8", errors="ignore") as f:
+            saved = tuple(dict.fromkeys(s for line in f if (s := line.strip())))
+    return _HiCacheL3Snapshot(l3_runners, keys_path, is_sqlite, saved)
+
+
+def _restore_hicache_l3_keys(snapshot: Optional[_HiCacheL3Snapshot]) -> None:
+    if snapshot is None:
+        return
+    for runner in snapshot.runners:
+        runner.clear_hicache_storage()
+    if not snapshot.saved_keys:
+        return
+    if _is_sqlite_file(snapshot.keys_path) or snapshot.is_sqlite:
+        with _l3_sqlite_conn(snapshot.keys_path) as conn, _l3_write_tx(conn):
+            conn.executemany(
+                "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
+                ((k,) for k in snapshot.saved_keys),
+            )
+    else:
+        with open(snapshot.keys_path, "w", encoding="utf-8") as f:
+            f.writelines(f"{k}\n" for k in snapshot.saved_keys)
+
+
+@contextmanager
+def _offline_l3_clock_barrier(runners: Sequence, jobs: Sequence[tuple[int, list]]):
+    l3_instances = [
+        (
+            os.path.realpath(runners[index].output_dir),
+            min(float(req.custom_params.get("created_time", 0.0)) for req in reqs),
+            max(1, int(getattr(runners[index].server_args, "pp_size", 1) or 1)),
+        )
+        for index, reqs in jobs
+        if runners[index].server_args.enable_hierarchical_cache
+        and runners[index].server_args.hicache_storage_backend
+    ]
+    l3_entries = [
+        (
+            base_id if pp_rank == 0 else f"{base_id}#pp{pp_rank}",
+            init_clock,
+        )
+        for base_id, init_clock, pp_size in l3_instances
+        for pp_rank in range(pp_size)
+    ]
+    keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
+    if len(l3_instances) < 2 or not _is_sqlite_file(keys_path):
+        yield
+        return
+
+    with _l3_sqlite_conn(keys_path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS hicache_clock_frontier ("
+            "instance_id TEXT PRIMARY KEY, "
+            "clock REAL NOT NULL, "
+            "finished INTEGER NOT NULL DEFAULT 0, "
+            "owner_pid INTEGER NOT NULL DEFAULT 0"
+            ")"
+        )
+        with _l3_write_tx(conn):
+            conn.execute("DELETE FROM hicache_clock_frontier")
+            conn.executemany(
+                "INSERT INTO hicache_clock_frontier "
+                "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+                l3_entries,
+            )
+        try:
+            yield
+        finally:
+            cols = {
+                r[1]
+                for r in conn.execute("PRAGMA table_info(hicache_entries)").fetchall()
+            }
+            with _l3_write_tx(conn):
+                conn.execute("DELETE FROM hicache_clock_frontier")
+                if "ready_at" in cols:
+                    conn.execute(
+                        "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                    )
+
+
+def _prepare_workload_requests(
+    dataset: BaseDataset, *, id_prefix: str, role_label: str
+) -> list[GenericRequest]:
+    requests = [
+        replace(
+            req,
+            token_ids=None if req.token_ids is None else list(req.token_ids),
+            extra_args=dict(req.extra_args),
+            custom_params=dict(req.custom_params),
+        )
+        for req in dataset
+    ]
+    reserved = set()
+    for req in requests:
+        rid = req.extra_args.get("rid")
+        if rid is None:
+            continue
+        if not isinstance(rid, str) or not rid:
+            raise ValueError(
+                f"{role_label} request id must be a non-empty string: {rid!r}"
+            )
+        if rid in reserved:
+            raise ValueError(f"Duplicate {role_label} request id: {rid!r}")
+        reserved.add(rid)
+
+    spare = count(len(requests))
+    for index, req in enumerate(requests):
+        if req.extra_args.get("rid") is None:
+            rid = f"{id_prefix}-{index}"
+            while rid in reserved:
+                rid = f"{id_prefix}-{next(spare)}"
+            req.extra_args["rid"] = rid
+    return requests
+
+
+def _populate_synthetic_arrivals(
+    dataset: Iterable[GenericRequest], config: BenchmarkConfig
+) -> None:
+    if not config.ignore_request_timestamp:
+        return
+    arrival = 0.0
+    for req in dataset:
+        req.custom_params["created_time"] = arrival
+        arrival += np.random.exponential(1.0 / config.request_rate)
+
+
+def _rebase_stats_to_origin(stats: Sequence[RequestStats]) -> list[RequestStats]:
+    origin = min((stat.created_time for stat in stats), default=0.0)
+    return [
+        replace(
+            stat,
+            **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS},
+        )
+        for stat in stats
+    ]
+
+
+def _flush_runners_cache(runners: Sequence, timeout_s: float = 30.0) -> None:
+    for runner in runners:
+        engine = getattr(runner, "engine", None)
+        tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+        loop = getattr(engine, "loop", None)
+        if tokenizer_manager is not None and loop is not None:
+            res = loop.run_until_complete(
+                tokenizer_manager.flush_cache(timeout_s=timeout_s)
+            )
+            if not getattr(res, "success", True):
+                raise RuntimeError(f"Failed to flush simulator instance cache: {res!r}")
+        else:
+            runner.flush_cache()
+
+
+def _clear_runners_hicache_storage(runners: Sequence) -> None:
+    targets = [
+        r
+        for r in runners
+        if r.server_args.enable_hierarchical_cache
+        or getattr(r.server_args, "enable_lmcache", False)
+    ]
+    for runner in targets or runners:
+        runner.clear_hicache_storage()
+
+
+def _shutdown_runners(runners: Sequence) -> None:
+    errors = []
+    for runner in reversed(runners):
+        try:
+            runner.shutdown()
+        except Exception as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
+
+
+def _validate_routing_arrival(req, previous_arrival: float) -> float:
+    arrival = float(req.custom_params.get("created_time", 0))
+    if not math.isfinite(arrival) or arrival < previous_arrival:
+        raise ValueError("created_time must be finite, non-negative and non-decreasing")
+    if any(
+        req.custom_params.get(key) is not None
+        for key in ("routing_prefix", "routing_engine_loads")
+    ):
+        raise ValueError(
+            "Thin policies do not replay routing_prefix or routing_engine_loads"
+        )
+    return arrival
+
+
+def _run_instance_subsets(
+    runners: Sequence,
+    subsets: Sequence[list[GenericRequest]],
+    config: BenchmarkConfig,
+) -> tuple[list[Optional[dict]], dict[str, dict]]:
+    jobs = [(index, reqs) for index, reqs in enumerate(subsets) if reqs]
+    if not jobs:
+        return [None] * len(runners), {}
+
+    async def run_all():
+        return await _gather_with_cleanup(
+            *(
+                runners[index].async_benchmark(config, SimpleDataset(reqs=reqs))
+                for index, reqs in jobs
+            )
+        )
+
+    if len(jobs) == 1:
+        index, reqs = jobs[0]
+        results = [runners[index].benchmark(config, SimpleDataset(reqs=reqs))]
+    else:
+        # Every engine in this process shares one event loop.
+        with _offline_l3_clock_barrier(runners, jobs):
+            results = runners[jobs[0][0]].engine.loop.run_until_complete(run_all())
+
+    metrics: list[Optional[dict]] = [None] * len(runners)
+    stats: dict[str, dict] = {}
+    for (index, reqs), result in zip(jobs, results):
+        metrics[index] = result
+        if result is None:
+            continue
+        origin = min(req.custom_params.get("created_time", 0) for req in reqs)
+        for stat in runners[index].get_request_stats():
+            if stat.get("rid") is None:
+                continue
+            for key in _STAT_TIME_KEYS:
+                stat[key] += origin
+            for chunk in stat.get("kv_prefill_chunks", []):
+                chunk["t"] += origin
+            stats[stat["rid"]] = stat
+    return metrics, stats
 
 
 class _InstancePool:
@@ -133,19 +422,9 @@ class PDRouter:
         prefill_policy = ROUTING_POLICIES[self.prefill_policy]()
         decode_policy = ROUTING_POLICIES[self.decode_policy]()
         for req in requests:
-            arrival = float(req.custom_params.get("created_time", 0))
-            if not math.isfinite(arrival) or arrival < previous_arrival:
-                raise ValueError(
-                    "created_time must be finite, non-negative and non-decreasing"
-                )
-            previous_arrival = arrival
-            if any(
-                req.custom_params.get(key) is not None
-                for key in ("routing_prefix", "routing_engine_loads")
-            ):
-                raise ValueError(
-                    "Thin policies do not replay routing_prefix or routing_engine_loads"
-                )
+            arrival = previous_arrival = _validate_routing_arrival(
+                req, previous_arrival
+            )
             end = end_times.get(req.extra_args.get("rid"))
             p = prefill_policy.select(
                 prefill.workers_at(arrival), SelectionContext(req)
@@ -218,6 +497,9 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     and has no completion times, the workload runs ``routing_rounds`` times,
     each round routed with the completion times of the round before.
     """
+
+    prefill_runners: Sequence[SGLangBenchmarkRunner] = ()
+    decode_runners: Sequence[SGLangBenchmarkRunner] = ()
 
     def __init__(
         self,
@@ -401,81 +683,14 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         config: BenchmarkConfig,
         dataset: BaseDataset,
     ) -> tuple[list, dict]:
-        """Run each instance on its own requests; return metrics and stats.
-
-        An instance reports times relative to its own first arrival; they are
-        shifted back so that every instance shares the workload's timeline.
-        """
+        """Run each instance on its own requests; return metrics and stats."""
         subsets = [[] for _ in runners]
         for req in dataset:
             subsets[self.routes[req.extra_args["rid"]][role_index]].append(req)
-        jobs = [(index, reqs) for index, reqs in enumerate(subsets) if reqs]
-        if not jobs:
-            return [None] * len(runners), {}
-
-        async def run_all():
-            return await _gather_with_cleanup(
-                *(
-                    runners[index].async_benchmark(config, SimpleDataset(reqs=reqs))
-                    for index, reqs in jobs
-                )
-            )
-
-        if len(jobs) == 1:
-            index, reqs = jobs[0]
-            results = [runners[index].benchmark(config, SimpleDataset(reqs=reqs))]
-        else:
-            # Every engine in this process shares one event loop.
-            results = runners[jobs[0][0]].engine.loop.run_until_complete(run_all())
-
-        metrics = [None] * len(runners)
-        stats = {}
-        for (index, reqs), result in zip(jobs, results):
-            metrics[index] = result
-            origin = min(req.custom_params.get("created_time", 0) for req in reqs)
-            for stat in runners[index].get_request_stats():
-                if stat.get("rid") is None:
-                    continue
-                for key in _STAT_TIME_KEYS:
-                    stat[key] += origin
-                for chunk in stat.get("kv_prefill_chunks", []):
-                    chunk["t"] += origin
-                stats[stat["rid"]] = stat
-        return metrics, stats
+        return _run_instance_subsets(runners, subsets, config)
 
     def benchmark(self, benchmark_config: BenchmarkConfig, dataset: BaseDataset):
-        # A dataset may return the same record twice. Each occurrence owns its
-        # request ID, bootstrap metadata and simulated timestamps for both passes.
-        requests = [
-            replace(
-                req,
-                token_ids=None if req.token_ids is None else list(req.token_ids),
-                extra_args=dict(req.extra_args),
-                custom_params=dict(req.custom_params),
-            )
-            for req in dataset
-        ]
-        reserved = set()
-        for req in requests:
-            rid = req.extra_args.get("rid")
-            if rid is None:
-                continue
-            if not isinstance(rid, str) or not rid:
-                raise ValueError(f"PD request id must be a non-empty string: {rid!r}")
-            if rid in reserved:
-                raise ValueError(f"Duplicate PD request id: {rid!r}")
-            reserved.add(rid)
-
-        # Reserve the usual position-based IDs and use a separate range only
-        # when an explicit caller ID collides with one of them.
-        spare = count(len(requests))
-        for index, req in enumerate(requests):
-            if req.extra_args.get("rid") is None:
-                rid = f"pd-{index}"
-                while rid in reserved:
-                    rid = f"pd-{next(spare)}"
-                req.extra_args["rid"] = rid
-
+        requests = _prepare_workload_requests(dataset, id_prefix="pd", role_label="PD")
         workload = SimpleDataset(reqs=requests)
         self.assign_bootstrap_endpoints(workload)
         return self._benchmark_rounds(benchmark_config, workload)
@@ -483,19 +698,18 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def _benchmark_rounds(
         self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
     ) -> dict:
-        if benchmark_config.ignore_request_timestamp:
-            # Generate arrivals once for the whole workload, as a single
-            # instance would, before they are split across instances.
-            arrival = 0.0
-            for req in dataset:
-                req.custom_params["created_time"] = arrival
-                arrival += np.random.exponential(1.0 / benchmark_config.request_rate)
+        _populate_synthetic_arrivals(dataset, benchmark_config)
         # Every pass replays created_time: generated arrivals above, then each
         # request's prefill end on the decode pass.
         config = replace(benchmark_config, ignore_request_timestamp=False)
         arrivals = [req.custom_params.get("created_time", 0) for req in dataset]
         end_times = self.router.end_times
         rounds = self.routing_rounds if end_times is None else 1
+        l3_snapshot = (
+            _snapshot_hicache_l3_keys((*self.prefill_runners, *self.decode_runners))
+            if rounds > 1
+            else None
+        )
         for round_index in range(rounds):
             if round_index:
                 end_times = {
@@ -514,6 +728,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                     req.custom_params["created_time"] = arrival
                     req.custom_params.pop("kv_xfer_visible_s", None)
                 self.flush_cache()
+                _restore_hicache_l3_keys(l3_snapshot)
             previous = self.routes
             self.route_requests(dataset, end_times)
             if round_index:
@@ -565,16 +780,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 len(missing_decode),
             )
         self.request_stats = self.build_combined_request_stats(decode_dataset)
-        # Aggregate metrics start at the first arrival; the stats themselves keep
-        # the workload timeline that routing feedback reads.
-        origin = min((stat.created_time for stat in self.request_stats), default=0.0)
-        metric_stats = [
-            replace(
-                stat, **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS}
-            )
-            for stat in self.request_stats
-        ]
-        combined_metrics = calc_metrics(metric_stats)
+        combined_metrics = calc_metrics(_rebase_stats_to_origin(self.request_stats))
 
         return {
             **combined_metrics,
@@ -597,21 +803,16 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         return list(self.prefill_stats.values())
 
     def flush_cache(self):
-        for runner in self.prefill_runners + self.decode_runners:
-            runner.flush_cache()
+        _flush_runners_cache((*self.prefill_runners, *self.decode_runners))
+
+    def clear_hicache_storage(self):
+        _clear_runners_hicache_storage((*self.prefill_runners, *self.decode_runners))
 
     def shutdown(self):
         if self._shutdown:
             return
         self._shutdown = True
-        errors = []
-        for runner in reversed(self.prefill_runners + self.decode_runners):
-            try:
-                runner.shutdown()
-            except Exception as error:
-                errors.append(error)
-        if errors:
-            raise errors[0]
+        _shutdown_runners(self.prefill_runners + self.decode_runners)
 
 
 def _as_list(server_args) -> list:
