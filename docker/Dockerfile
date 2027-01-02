@@ -3,8 +3,8 @@
 ARG ENABLE_SGL_NVIDIA_MEGA=1
 
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
-# strided cache views, and the SGLang monokernel plugin.
-ARG MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+# strided cache views, and the SM107 decode indexer and NVFP4 dequant.
+ARG MSA_COMMIT=6cf16657b22e7bf9fdaf9e8f6dc9b07b09027a6b
 ARG CUDA_VERSION=13.4.1
 ARG UV_VERSION=latest
 ARG PYTHON_VERSION=3.12
@@ -28,9 +28,9 @@ ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
 ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
-ARG FLASHINFER_VERSION=0.7.7
+ARG FLASHINFER_VERSION=0.7.8
 ARG MOONCAKE_VERSION=0.3.14
-ARG MSCCLPP_VERSION=sglang-v0.10.1
+ARG MSCCLPP_VERSION=sglang-v0.10.4
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
@@ -272,11 +272,13 @@ FROM torch_deps AS hpc_ops_builder
 # HPC-Ops (https://github.com/Tencent/hpc-ops, MIT): fused attention / MoE /
 # RoPE kernels from the Tencent Hunyuan AI Infra team, consumed by the opt-in
 # hpc_ops attention and MoE runner backends.
-ARG HPC_OPS_COMMIT=ab1a402724635507037426068f6cddc3d30dc0a8
+ARG HPC_OPS_COMMIT=d26f3998ce5a6c04ae05f63759cbcb2151ac6392
 
 WORKDIR /build
 
-# The kernels target Hopper (sm90a) only, so skip non-x86_64 images.
+# Build Hopper (sm90a) and RTX PRO Blackwell (sm120a) modules into one wheel;
+# hpc picks the module for the running GPU at import time. SM_ARCH must be set
+# because the build stage has no GPU to probe. x86_64 only.
 # setup.py derives the version from `git rev-parse`, so keep the .git dir
 # (a source zip archive would not build).
 RUN mkdir -p /wheels && \
@@ -284,7 +286,7 @@ RUN mkdir -p /wheels && \
         git clone https://github.com/Tencent/hpc-ops.git && \
         cd hpc-ops && \
         git checkout ${HPC_OPS_COMMIT} && \
-        python3 setup.py bdist_wheel -d /wheels; \
+        SM_ARCH=90,120 python3 setup.py bdist_wheel -d /wheels; \
     fi
 
 ########################################################
@@ -426,7 +428,7 @@ WORKDIR /sgl-workspace
 # Copy artifacts from parallel builders
 # =============================================================================
 
-# Copy HPC-Ops wheel and install (empty on non-x86_64; kernels are sm90a-only)
+# Copy HPC-Ops wheel and install (empty on non-x86_64; kernels are sm90a / sm120a)
 COPY --from=hpc_ops_builder /wheels /tmp/wheels/hpc-ops
 RUN --mount=type=cache,target=/root/.cache/uv \
     if ls /tmp/wheels/hpc-ops/*.whl >/dev/null 2>&1; then \
@@ -698,15 +700,13 @@ ENV SGLANG_RUST_BUILD_MODE=never
 COPY --from=router_builder /build/sgl-router-bin /opt/sglang/bin/sgl-router
 
 # sgl-nvidia-mega: the NVIDIA megakernel plugin, inert unless a server passes
-# --enable-nvidia-megakernel. Installed with CUDA >= 12.9 only (its kernels are
+# --enable-megakernel (its kernels are
 # SM103, compiled at runtime); disable with --build-arg ENABLE_SGL_NVIDIA_MEGA=0.
 ARG ENABLE_SGL_NVIDIA_MEGA
 RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
     --mount=type=cache,target=/root/.cache/uv \
     if [ "${ENABLE_SGL_NVIDIA_MEGA}" != "1" ]; then \
         echo "[sgl-nvidia-mega] skip (ENABLE_SGL_NVIDIA_MEGA=${ENABLE_SGL_NVIDIA_MEGA})"; \
-    elif ! printf '%s\n' 12.9 "${CUDA_VERSION}" | sort -V -C; then \
-        echo "[sgl-nvidia-mega] skip (CUDA_VERSION=${CUDA_VERSION} < 12.9)"; \
     else \
         mkdir -p /sgl-workspace/sgl-nvidia-mega \
         && cp -a /tmp/mega-src/. /sgl-workspace/sgl-nvidia-mega/ \
@@ -720,8 +720,8 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
 
 # MiniMax MSA (https://github.com/MiniMax-AI/MSA, MIT), editable because prefill compiles
 # against its CUTLASS submodule; installed last so nothing overwrites its top-level packages.
-# Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-nvidia-megakernel, inert
-# unless a server passes the flag; commits that predate the plugin skip it.
+# MSA no longer ships an SGLang plugin; sgl-nvidia-mega serves --enable-megakernel
+# for MiniMax-M3.1.
 ARG MSA_COMMIT
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eu; \
@@ -739,13 +739,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         python3 -c "import importlib.metadata as m; d = m.packages_distributions(); \
 bad = {k: d.get(k) for k in ('inference', 'datas', 'msa_v1') if d.get(k) != ['minimax-msa']}; \
 assert not bad, f'MSA top-level packages are shadowed or missing: {bad}'"; \
-        if [ -f /sgl-workspace/minimax-msa/integrations/sglang/pyproject.toml ]; then \
-            python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa/integrations/sglang; \
-            python3 -c "from importlib.metadata import entry_points; \
-assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), 'MSA monokernel plugin not registered'"; \
-        else \
-            echo "MSA ${MSA_COMMIT} has no SGLang monokernel plugin; --enable-nvidia-megakernel has no MSA plugin" >&2; \
-        fi; \
     fi
 
 # Set workspace directory

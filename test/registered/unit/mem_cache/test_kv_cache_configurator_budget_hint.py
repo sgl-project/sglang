@@ -26,7 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -35,11 +35,23 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 SUGGESTION = re.compile(r"Raise --mem-fraction-static above (\d+\.\d+)")
 
 
-def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
+def profile(
+    mem_fraction_static,
+    *,
+    available,
+    pre,
+    mm_reservation,
+    draft_ring,
+    dfly_buffer=0.0,
+    indexpool_ring=0.0,
+    tp_size=1,
+    post_capture=False,
+):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
     configurator.gpu_id = 0
     configurator.mambaish_config = None
+    configurator.post_capture_kv_active = post_capture
     configurator.model_config = SimpleNamespace(is_multimodal=True)
     schedule = SimpleNamespace(
         mem_fraction_static=mem_fraction_static, prefill_max_requests=None
@@ -50,7 +62,9 @@ def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
             kcc,
             "get_parallel",
             return_value=SimpleNamespace(
-                launch_world_size=1, world_group=SimpleNamespace(cpu_group=None)
+                launch_world_size=1,
+                tp_size=tp_size,
+                world_group=SimpleNamespace(cpu_group=None),
             ),
         ),
         patch.object(kcc, "get_schedule", return_value=schedule),
@@ -64,8 +78,13 @@ def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
         patch.object(kcc, "mm_runtime_reservation_gb", return_value=mm_reservation),
         patch.object(
             kcc.KVCacheConfigurator,
-            "_dflash_draft_kv_ring_bytes",
-            new=lambda self: int(draft_ring * (1 << 30)),
+            "_draft_fixed_kv_overhead_bytes",
+            new=lambda self: int((draft_ring + dfly_buffer) * (1 << 30)),
+        ),
+        patch.object(
+            kcc.KVCacheConfigurator,
+            "_hy4_flash_indexpool_ring_bytes",
+            new=lambda self: int(indexpool_ring * (1 << 30)),
         ),
     ):
         return configurator._profile_available_bytes(pre)
@@ -92,6 +111,38 @@ class TestBudgetHint(CustomTestCase):
         self.assert_hint_is_the_minimum(
             0.10, available=40.0, pre=45.0, mm_reservation=0.0, draft_ring=0.5
         )
+
+    def test_hyv4_dfly_buffer(self):
+        self.assert_hint_is_the_minimum(
+            0.10,
+            available=40.0,
+            pre=45.0,
+            mm_reservation=0.0,
+            draft_ring=0.0,
+            dfly_buffer=0.5,
+        )
+
+    def test_hy4_flash_indexpool_ring(self):
+        self.assert_hint_is_the_minimum(
+            0.10,
+            available=40.0,
+            pre=45.0,
+            mm_reservation=0.0,
+            draft_ring=0.0,
+            indexpool_ring=0.5,
+        )
+
+    def test_symmetric_memory_prealloc(self):
+        """The pool is allocated after the KV cache is sized, so it needs room in
+        the budget. TP 1 frees it at once, and post-capture sizing already sees it."""
+        budget = dict(available=41.0, pre=45.0, mm_reservation=0.0, draft_ring=0.0)
+        with kcc.envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.override(4):
+            unreserved = profile(0.9, **budget)
+            self.assertEqual(unreserved - profile(0.9, tp_size=2, **budget), 4 << 30)
+            self.assertEqual(
+                profile(0.9, tp_size=2, post_capture=True, **budget), unreserved
+            )
+            self.assert_hint_is_the_minimum(0.10, tp_size=2, **budget)
 
 
 if __name__ == "__main__":

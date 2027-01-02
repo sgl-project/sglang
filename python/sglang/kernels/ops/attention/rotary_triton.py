@@ -10,6 +10,117 @@ import triton.language as tl
 
 
 @triton.jit
+def _native_bf16_rope_tensor(
+    x_ptr,
+    out_ptr,
+    row,
+    stride: tl.constexpr,
+    heads: tl.constexpr,
+    cos,
+    sin,
+    HD: tl.constexpr,
+    RD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.arange(0, BLOCK)
+    dim = offsets % HD
+    mask = offsets < heads * HD
+    x = tl.load(x_ptr + row * stride + offsets, mask=mask, other=0).to(tl.float32)
+    partner_dim = tl.where(dim < RD // 2, dim + RD // 2, dim - RD // 2)
+    partner = tl.load(
+        x_ptr + row * stride + offsets - dim + partner_dim,
+        mask=mask & (dim < RD),
+        other=0,
+    ).to(tl.float32)
+    # utils.apply_rotary_emb is eager BF16: EACH product rounds before add/sub.
+    # A fp32 FMA (or rounding only the output) is a different contract.
+    a = (x * cos).to(tl.bfloat16).to(tl.float32)
+    b = (partner * sin).to(tl.bfloat16).to(tl.float32)
+    rotated = tl.where(dim < RD // 2, a - b, a + b)
+    tl.store(
+        out_ptr + row * heads * HD + offsets, tl.where(dim < RD, rotated, x), mask=mask
+    )
+
+
+@triton.jit
+def _native_bf16_rope(
+    Q,
+    K,
+    QOut,
+    KOut,
+    Cache,
+    Positions,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
+    PS: tl.constexpr,
+    QH: tl.constexpr,
+    KH: tl.constexpr,
+    HD: tl.constexpr,
+    RD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pos = tl.load(Positions + row * PS)
+    lane = tl.arange(0, BLOCK) % HD % (RD // 2)
+    cos = tl.load(Cache + pos * RD + lane).to(tl.bfloat16).to(tl.float32)
+    sin = tl.load(Cache + pos * RD + RD // 2 + lane).to(tl.bfloat16).to(tl.float32)
+    if QH:
+        _native_bf16_rope_tensor(Q, QOut, row, QS, QH, cos, sin, HD, RD, BLOCK)
+    _native_bf16_rope_tensor(K, KOut, row, KS, KH, cos, sin, HD, RD, BLOCK)
+
+
+def native_bf16_rope(
+    positions: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_size: int = 256,
+    rotary_dim: int = 64,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Text-only neox RoPE with eager BF16 product rounding, optionally K-only.
+
+    CUDA BF16 [tokens, heads * 256], rotary_dim=64; rows may be strided.
+    Inputs are not modified. Outputs are contiguous, as in MRoPE.forward_native.
+    No attention-backend or block/verify-width assumption is made.
+    """
+    assert head_size == 256 and rotary_dim == 64
+    assert positions.ndim == 1 and positions.dtype in (torch.int32, torch.int64)
+    assert cos_sin_cache.is_contiguous() and cos_sin_cache.shape[1] == rotary_dim
+    assert cos_sin_cache.device == key.device == positions.device
+    for x in (key,) if query is None else (query, key):
+        assert x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2
+        assert x.shape[0] == positions.numel() and x.shape[1] % head_size == 0
+        assert x.stride(1) == 1 and x.device == key.device
+    qh = 0 if query is None else query.shape[1] // head_size
+    kh = key.shape[1] // head_size
+    q_out = (
+        None
+        if query is None
+        else torch.empty_like(query, memory_format=torch.contiguous_format)
+    )
+    k_out = torch.empty_like(key, memory_format=torch.contiguous_format)
+    if key.shape[0]:
+        _native_bf16_rope[(key.shape[0],)](
+            query,
+            key,
+            q_out,
+            k_out,
+            cos_sin_cache,
+            positions,
+            0 if query is None else query.stride(0),
+            key.stride(0),
+            positions.stride(0),
+            qh,
+            kh,
+            head_size,
+            rotary_dim,
+            triton.next_power_of_2(max(qh, kh) * head_size),
+            enable_fp_fusion=False,
+        )
+    return q_out, k_out
+
+
+@triton.jit
 def _triton_mrope_forward_fused(
     q_ptr,
     k_ptr,
@@ -24,66 +135,79 @@ def _triton_mrope_forward_fused(
     rd: tl.constexpr,
     pad_n_qh: tl.constexpr,
     pad_n_kh: tl.constexpr,
-    pad_hd: tl.constexpr,
+    pad_rd: tl.constexpr,
     mrope_section_t: tl.constexpr,
     mrope_section_h: tl.constexpr,
     mrope_section_w: tl.constexpr,
     is_interleaved: tl.constexpr,
-    is_interleaved_glm: tl.constexpr,
     is_neox_style: tl.constexpr,
+    use_axis_map: tl.constexpr,
     axis_map_ptr,
 ):
     pid = tl.program_id(0)
     q_ptr = q_ptr + pid * q_stride
     k_ptr = k_ptr + pid * k_stride
     half_rd = rd // 2
-    t = tl.load(positions_ptr + 0 * positions_stride + pid)
-    h = tl.load(positions_ptr + 1 * positions_stride + pid)
-    w = tl.load(positions_ptr + 2 * positions_stride + pid)
-    t_cos = cos_sin_cache_ptr + t * rd
-    h_cos = cos_sin_cache_ptr + h * rd
-    w_cos = cos_sin_cache_ptr + w * rd
-    t_sin = t_cos + half_rd
-    h_sin = h_cos + half_rd
-    w_sin = w_cos + half_rd
-    cos_offsets = tl.arange(0, pad_hd // 2)
-    if is_interleaved:
-        if is_interleaved_glm:
-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
-            t_mask = axes == 0
-            h_mask = axes == 1
-            w_mask = axes == 2
-        else:
-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
-            t_mask = ~(h_mask | w_mask)
+    cos_offsets = tl.arange(0, pad_rd // 2)
+    valid_rd = cos_offsets < half_rd
+    if use_axis_map:
+        axis = tl.load(axis_map_ptr + cos_offsets, mask=valid_rd, other=0)
+        pos = tl.load(
+            positions_ptr + axis * positions_stride + pid, mask=valid_rd, other=0
+        ).to(tl.int64)
+        cos_row = tl.load(
+            cos_sin_cache_ptr + pos * rd + cos_offsets, mask=valid_rd, other=0
+        )
+        sin_row = tl.load(
+            cos_sin_cache_ptr + pos * rd + half_rd + cos_offsets,
+            mask=valid_rd,
+            other=0,
+        )
     else:
-        t_end = mrope_section_t
-        h_end = t_end + mrope_section_h
-        t_mask = cos_offsets < mrope_section_t
-        h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end)
-        w_mask = (h_end <= cos_offsets) & (cos_offsets < half_rd)
-    t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
-    t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
-    h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
-    h_sin_row = tl.load(h_sin + cos_offsets, mask=h_mask, other=0)
-    w_cos_row = tl.load(w_cos + cos_offsets, mask=w_mask, other=0)
-    w_sin_row = tl.load(w_sin + cos_offsets, mask=w_mask, other=0)
-    cos_row = t_cos_row + h_cos_row + w_cos_row
-    sin_row = t_sin_row + h_sin_row + w_sin_row
+        t = tl.load(positions_ptr + 0 * positions_stride + pid)
+        h = tl.load(positions_ptr + 1 * positions_stride + pid)
+        w = tl.load(positions_ptr + 2 * positions_stride + pid)
+        t_cos = cos_sin_cache_ptr + t * rd
+        h_cos = cos_sin_cache_ptr + h * rd
+        w_cos = cos_sin_cache_ptr + w * rd
+        t_sin = t_cos + half_rd
+        h_sin = h_cos + half_rd
+        w_sin = w_cos + half_rd
+        if is_interleaved:
+            h_mask = (
+                ((cos_offsets % 3) == 1)
+                & (cos_offsets < 3 * mrope_section_h)
+                & valid_rd
+            )
+            w_mask = (
+                ((cos_offsets % 3) == 2)
+                & (cos_offsets < 3 * mrope_section_w)
+                & valid_rd
+            )
+            t_mask = ~(h_mask | w_mask) & valid_rd
+        else:
+            t_end = mrope_section_t
+            h_end = t_end + mrope_section_h
+            t_mask = (cos_offsets < mrope_section_t) & valid_rd
+            h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end) & valid_rd
+            w_mask = (h_end <= cos_offsets) & valid_rd
+        t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
+        t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
+        h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
+        h_sin_row = tl.load(h_sin + cos_offsets, mask=h_mask, other=0)
+        w_cos_row = tl.load(w_cos + cos_offsets, mask=w_mask, other=0)
+        w_sin_row = tl.load(w_sin + cos_offsets, mask=w_mask, other=0)
+        cos_row = t_cos_row + h_cos_row + w_cos_row
+        sin_row = t_sin_row + h_sin_row + w_sin_row
     if is_neox_style:
-        fhq = tl.arange(0, pad_n_qh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
-        fhk = tl.arange(0, pad_n_kh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
-        fqm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & (
-            tl.arange(0, pad_hd // 2)[None, :] < rd // 2
-        )
-        fkm = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & (
-            tl.arange(0, pad_hd // 2)[None, :] < rd // 2
-        )
+        fhq = tl.arange(0, pad_n_qh)[:, None] * hd + cos_offsets[None, :]
+        fhk = tl.arange(0, pad_n_kh)[:, None] * hd + cos_offsets[None, :]
+        fqm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & valid_rd[None, :]
+        fkm = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & valid_rd[None, :]
         q1 = tl.load(q_ptr + fhq, mask=fqm, other=0).to(sin_row.dtype)
         k1 = tl.load(k_ptr + fhk, mask=fkm, other=0).to(sin_row.dtype)
-        shq = fhq + (rd // 2)
-        shk = fhk + (rd // 2)
+        shq = fhq + half_rd
+        shk = fhk + half_rd
         q2 = tl.load(q_ptr + shq, mask=fqm, other=0).to(sin_row.dtype)
         k2 = tl.load(k_ptr + shk, mask=fkm, other=0).to(sin_row.dtype)
         tl.store(q_ptr + fhq, q1 * cos_row - q2 * sin_row, mask=fqm)
@@ -93,9 +217,9 @@ def _triton_mrope_forward_fused(
     else:
         bq = tl.arange(0, pad_n_qh)[:, None] * hd
         bk = tl.arange(0, pad_n_kh)[:, None] * hd
-        ei = 2 * tl.arange(0, pad_hd // 2)[None, :]
+        ei = 2 * cos_offsets[None, :]
         oi = ei + 1
-        im = tl.arange(0, pad_hd // 2)[None, :] < (rd // 2)
+        im = valid_rd[None, :]
         qm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & im
         km = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & im
         qe = tl.load(q_ptr + bq + ei, mask=qm, other=0).to(sin_row.dtype)
@@ -119,7 +243,7 @@ def triton_mrope_fused(
     mrope_interleaved: bool,
     mrope_interleaved_glm: bool,
     is_neox_style: bool,
-    axis_map: torch.Tensor,
+    axis_map: torch.Tensor | None = None,
 ) -> None:
     num_tokens, n_q_dim = q.shape
     n_k_dim = k.shape[1]
@@ -127,7 +251,7 @@ def triton_mrope_fused(
     n_kh = n_k_dim // head_size
     pad_n_qh = triton.next_power_of_2(n_qh)
     pad_n_kh = triton.next_power_of_2(n_kh)
-    pad_hd = triton.next_power_of_2(head_size)
+    pad_rd = triton.next_power_of_2(rotary_dim)
     _triton_mrope_forward_fused[(num_tokens,)](
         q,
         k,
@@ -142,13 +266,13 @@ def triton_mrope_fused(
         rotary_dim,
         pad_n_qh,
         pad_n_kh,
-        pad_hd,
+        pad_rd,
         mrope_section[0],
         mrope_section[1],
         mrope_section[2],
         mrope_interleaved,
-        mrope_interleaved_glm,
         is_neox_style,
+        axis_map is not None,
         axis_map,
     )
 

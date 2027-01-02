@@ -17,11 +17,9 @@ its penalty index.
 
 from __future__ import annotations
 
-import dataclasses
-import functools
-import operator
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+import msgspec
 import numpy as np
 import torch
 
@@ -130,7 +128,7 @@ class PenaltyStatePool:
         self.device = device
         self.num_indices = 0
         self.free_indices: List[int] = []
-        self.kinds: List[int] = []
+        self.kinds = np.empty(0, dtype=np.int32)
         self.pending_params: Dict[int, _RequestParams] = {}
         self.pending_init: Dict[int, List[int]] = {}
         self.tables = self._empty_tables()
@@ -155,11 +153,14 @@ class PenaltyStatePool:
                 continue
             if self.free_indices:
                 index = self.free_indices.pop()
-                self.kinds[index] = kinds
             else:
                 index = self.num_indices
                 self.num_indices += 1
-                self.kinds.append(kinds)
+                if index >= self.kinds.size:
+                    new_kinds = np.empty(max(16, self.kinds.size * 2), dtype=np.int32)
+                    new_kinds[:index] = self.kinds
+                    self.kinds = new_kinds
+            self.kinds[index] = kinds
             req.penalty_index = index
             params = req.sampling_params
             self.pending_params[index] = _RequestParams(
@@ -175,6 +176,8 @@ class PenaltyStatePool:
             )
 
     def reset_history(self, reqs: Sequence) -> None:
+        if self.num_indices == 0:
+            return
         for req in reqs:
             if req.penalty_index is not None:
                 self.pending_init[req.penalty_index] = list(req.output_ids)
@@ -192,7 +195,7 @@ class PenaltyStatePool:
         if len(self.free_indices) == self.num_indices:
             self.num_indices = 0
             self.free_indices.clear()
-            self.kinds.clear()
+            self.kinds = np.empty(0, dtype=np.int32)
             self.tables = self._empty_tables()
 
     def _flush(self) -> None:
@@ -212,18 +215,22 @@ class PenaltyStatePool:
                 params=params,
                 stop_token_ids=grown(tables.stop_token_ids, self.vocab_size),
             )
-        needed_stop_width = max(
-            (len(p.stop_token_ids) for p in self.pending_params.values()), default=0
-        )
-        if stop_width < needed_stop_width:
-            stop_token_ids = self.tables.stop_token_ids
-            self.tables = self.tables._replace(
-                stop_token_ids=_grown(
-                    stop_token_ids,
-                    (stop_token_ids.shape[0], max(needed_stop_width, 2 * stop_width)),
-                    self.vocab_size,
-                )
+        if self.pending_params:
+            needed_stop_width = max(
+                len(p.stop_token_ids) for p in self.pending_params.values()
             )
+            if stop_width < needed_stop_width:
+                stop_token_ids = self.tables.stop_token_ids
+                self.tables = self.tables._replace(
+                    stop_token_ids=_grown(
+                        stop_token_ids,
+                        (
+                            stop_token_ids.shape[0],
+                            max(needed_stop_width, 2 * stop_width),
+                        ),
+                        self.vocab_size,
+                    )
+                )
 
         if self.pending_params or self.pending_init:
             self._write_pending()
@@ -288,9 +295,14 @@ class PenaltyStatePool:
 
     def live_tables(self) -> Optional[PenaltyTables]:
         """The tables with queued writes applied, or None when no index is live."""
-        self._flush()
         if self.num_indices == 0:
             return None
+        if (
+            self.pending_params
+            or self.pending_init
+            or self.tables.stop_token_ids.shape[0] < self.num_indices
+        ):
+            self._flush()
         return self.tables
 
     def accumulate(
@@ -359,8 +371,7 @@ class _PenaltyParams(NamedTuple):
         )
 
 
-@dataclasses.dataclass
-class PenaltyRows:
+class PenaltyRows(msgspec.Struct, eq=False):
     pool: PenaltyStatePool
     batch_size: int
     rows: torch.Tensor
@@ -368,7 +379,7 @@ class PenaltyRows:
     kinds: int
     _logit_penalties: Optional[
         Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]
-    ] = dataclasses.field(default=None, init=False, repr=False, compare=False)
+    ] = None
 
     @classmethod
     def build(
@@ -382,7 +393,7 @@ class PenaltyRows:
         penalized = penalty_indices_host[penalty_indices_host >= 0]
         if penalized.size == 0:
             return None
-        kinds = functools.reduce(operator.or_, (pool.kinds[i] for i in penalized))
+        kinds = int(np.bitwise_or.reduce(pool.kinds[penalized]))
         rows = rows_where(penalty_indices >= 0, penalized.size)
         return cls(
             pool=pool,
@@ -395,7 +406,13 @@ class PenaltyRows:
     def for_another_launch(self) -> PenaltyRows:
         """A copy without this launch's built penalties: the copy builds its own
         from the counts at its launch."""
-        return dataclasses.replace(self)
+        return PenaltyRows(
+            self.pool,
+            self.batch_size,
+            self.rows,
+            self.penalty_indices,
+            self.kinds,
+        )
 
     def _params(self, tables: PenaltyTables) -> _PenaltyParams:
         uses_min_new_tokens = bool(self.kinds & _MIN_NEW_TOKENS)
@@ -617,16 +634,13 @@ def _tree_parents(next_child: torch.Tensor, next_sibling: torch.Tensor) -> torch
 
 
 def _stop_token_ids(req, vocab_size: int) -> List[int]:
-    stop_ids = (
-        (req.sampling_params.stop_token_ids or set())
-        | (req.eos_token_ids or set())
-        | (req.tokenizer.additional_stop_token_ids or set())
-        | (
-            {req.tokenizer.eos_token_id}
-            if req.tokenizer.eos_token_id is not None
-            else set()
-        )
-    )
+    stop_ids = set(req.sampling_params.stop_token_ids or ())
+    if not getattr(req.sampling_params, "stop_token_ids_only", False):
+        stop_ids.update(req.eos_token_ids or ())
+        if req.tokenizer is not None:
+            if req.tokenizer.eos_token_id is not None:
+                stop_ids.add(req.tokenizer.eos_token_id)
+            stop_ids.update(req.tokenizer.additional_stop_token_ids or ())
     # Out-of-vocab ids would index outside the penalty tensor.
     return [
         token_id

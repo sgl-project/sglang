@@ -17,6 +17,8 @@ vim /sgl-workspace/sglang/benchmark/hf3fs/hf3fs_config.json
 }
 ```
 
+Instances that share a `file_path_prefix` and metadata server must run the same model, page size and TP/PP layout. Page keys do not encode them, and the server keeps its tables across restarts, so after changing any of these, use a new `file_path_prefix` and a fresh metadata server (or persistence file).
+
 ## node1
 ```bash
 export SGLANG_HICACHE_HF3FS_CONFIG_PATH=/sgl-workspace/sglang/benchmark/hf3fs/hf3fs_config.json
