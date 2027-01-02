@@ -28,7 +28,9 @@ PLAIN = "w8a8_block_fp8_matmul_triton"
     "Requires MI350X and ROCm 7.2+ when AITER is enabled",
 )
 class TestGfx950BlockFp8Layout(unittest.TestCase):
-    def _prepare(self, family, n, k, keep_plain, backend, *, one_hot=False):
+    def _prepare(
+        self, family, n, k, keep_plain, backend, *, one_hot=False, block=BLOCK
+    ):
         layer = torch.nn.Module()
         layer.tp_group = None
         layer.keep_plain_weight_layout = keep_plain
@@ -39,7 +41,7 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
         ):
             if family == "native":
                 config = Fp8Config(
-                    is_checkpoint_fp8_serialized=True, weight_block_size=BLOCK
+                    is_checkpoint_fp8_serialized=True, weight_block_size=block
                 )
                 method = Fp8LinearMethod(config)
                 method.create_weights(*args)
@@ -47,7 +49,7 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
                 apply = method.apply
             else:
                 weight_quant = SimpleNamespace(
-                    strategy=QuantizationStrategy.BLOCK, block_structure=BLOCK
+                    strategy=QuantizationStrategy.BLOCK, block_structure=block
                 )
                 method = CompressedTensorsW8A8Fp8(weight_quant, False)
                 method.create_weights(*args, weight_loader=default_weight_loader)
@@ -68,9 +70,20 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
         return layer, apply, weight, dequantized
 
     @torch.inference_mode()
-    def _check(self, n, k, family, backend, kernel, keep_plain=False):
+    def _check(
+        self,
+        n,
+        k,
+        family,
+        backend,
+        kernel,
+        keep_plain=False,
+        *,
+        block=BLOCK,
+        sizes=None,
+    ):
         layer, apply, weight, dequantized = self._prepare(
-            family, n, k, keep_plain, backend
+            family, n, k, keep_plain, backend, block=block
         )
         self.assertEqual(getattr(layer, "aiter_bpreshuffled", False), kernel == CK)
         self.assertEqual(
@@ -83,7 +96,8 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
         )
         self.assertFalse(getattr(layer.weight, "is_shuffled", False))
 
-        sizes = (1, 2, 32, 128) if kernel != TUNED else (1, 2, 32, 128, 512)
+        if sizes is None:
+            sizes = (1, 2, 32, 128) if kernel != TUNED else (1, 2, 32, 128, 512)
         for m in sizes:
             rows = torch.arange(m, device="cuda")[:, None]
             cols = torch.arange(k, device="cuda")
@@ -116,6 +130,11 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
                     ) as gemm:
                         out = apply(layer, operand, bias)
                     gemm.assert_called_once()
+                    if kernel == TUNED:
+                        self.assertEqual(
+                            "config" in gemm.call_args.kwargs,
+                            m == 1 and fp8_utils.GFX950_M1_TRITON_WORKAROUND,
+                        )
                     _, _, gemm_scale = gemm.call_args.args[:3]
                     self.assertEqual(tuple(gemm_scale.shape), (m, (k + 127) // 128))
                     self.assertEqual(out.dtype, dtype)
@@ -368,6 +387,23 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
                         self._check(
                             128, k, family, fp8_utils.Fp8GemmRunnerBackend.AITER, kernel
                         )
+
+    def test_list_and_tuple_block_sizes(self):
+        cases = [(128, 272, PLAIN), (128, 288, PLAIN)]
+        if fp8_utils._use_aiter_bpreshuffle_gfx95:
+            cases.append((7168, 256, TUNED))
+        for block in (BLOCK, tuple(BLOCK)):
+            for n, k, kernel in cases:
+                with self.subTest(block=block, n=n, k=k):
+                    self._check(
+                        n,
+                        k,
+                        "compressed-tensors",
+                        fp8_utils.Fp8GemmRunnerBackend.AUTO,
+                        kernel,
+                        block=block,
+                        sizes=(1, 2, 32),
+                    )
 
 
 if __name__ == "__main__":

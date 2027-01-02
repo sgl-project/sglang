@@ -15,6 +15,7 @@ from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
     use_blackwell_fp8_block_gemv,
 )
 from sglang.kernels.ops.gemm.fp8_kernel import (
+    GFX950_M1_TRITON_WORKAROUND,
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
     w8a8_block_fp8_matmul_deepgemm,
@@ -2702,15 +2703,17 @@ def aiter_w8a8_block_fp8_linear(
     if output is None:
         gemm_kwargs = {}
         if (
-            _use_aiter_bpreshuffle_gfx95
+            GFX950_M1_TRITON_WORKAROUND
+            and _use_aiter_bpreshuffle_gfx95
             and use_triton
-            and block_size == [128, 128]
             and q_input.shape[0] == 1
+            and tuple(block_size) == (128, 128)
         ):
             from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
             config, _ = get_gemm_config("GEMM-A8W8_BLOCKSCALE", 1, n, k)
-            # Some pipelined schedules fail pointer canonicalization at M=1.
+            # AITER's (N=7168, K=256) schedule fails pointer canonicalization
+            # at both three and two stages, so use one for affected schedules.
             if config["num_stages"] > 2:
                 config = {**config, "num_stages": 1}
             gemm_kwargs["config"] = config
@@ -2801,9 +2804,6 @@ def triton_w8a8_block_fp8_linear(
         # gfx942 runs the cached BF16 weight on BF16 activations at every M, as
         # the group32 activation quant only exists to feed the FP8 kernel.
         return torch.nn.functional.linear(input, weight_bf16, bias)
-    conventional_gfx950 = (
-        _is_gfx95_supported and block_size == [128, 128] and not act_scale_ue8m0
-    )
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
         # its logical (M, cdiv(K, block_k)) per-group scale. Produced on HIP by
@@ -2824,7 +2824,7 @@ def triton_w8a8_block_fp8_linear(
             )
         else:
             k = input_2d.shape[-1]
-            if conventional_gfx950 and k % 128:
+            if _is_gfx95_supported and k % 128 and tuple(block_size) == (128, 128):
                 # The quantizer needs full groups. Zero-fill the last group
                 # and keep its scale. The GEMM masks K at its original width.
                 padded = torch.nn.functional.pad(input_2d, (0, -k % 128))
