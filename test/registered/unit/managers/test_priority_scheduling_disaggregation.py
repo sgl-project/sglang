@@ -10,6 +10,7 @@ import torch
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.decode import (  # noqa: E402
     DecodePreallocQueue,
+    DecodeRequest,
     SchedulerDisaggregationDecodeMixin,
 )
 from sglang.srt.disaggregation.prefill import (  # noqa: E402
@@ -250,14 +251,9 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             kv=ReqKvInfo(req_pool_idx=int(priority) % 8, cache_protected_len=0),
             time_stats=MagicMock(),
         )
-        return SimpleNamespace(
-            req=req,
-            waiting_for_input=True,
-            kv_receiver=MagicMock(),
-            metadata_buffer_index=-1,
-            is_rebootstrap=False,
-            host_staged=False,
-        )
+        receiver = MagicMock()
+        receiver.poll.return_value = KVPoll.WaitingForInput
+        return DecodeRequest(req=req, waiting_for_input=True, kv_receiver=receiver)
 
     def _new_queue(self, decode_reqs, *, low_priority_values_first: bool = False):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
@@ -269,7 +265,10 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         # that seeds it.
         queue._num_published_destinations = 0
         queue._resolve_pending_reqs = MagicMock()
-        queue._update_handshake_waiters = MagicMock()
+        queue.tp_rank, queue.gloo_group = 0, None
+        world_size = patch("torch.distributed.get_world_size", return_value=1)
+        world_size.start()
+        self.addCleanup(world_size.stop)
         queue._allocatable_tokens = MagicMock(return_value=1000)
 
         def pre_alloc_mock(req, prefix_indices=None, prefix_len=0, total_prefix_len=0):
