@@ -20,6 +20,7 @@ from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 class PaddleOCRVLImageProcessor(QwenVLImageProcessor):
     models = [PaddleOCRVLForConditionalGeneration]
     supports_packed_image_artifacts = False
+    supports_deferred_image_preprocess = False
     # `mm_tokens` carries a video token id only for the inherited Qwen position math.
     video_input_support = False
 

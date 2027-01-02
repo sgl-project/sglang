@@ -21,7 +21,6 @@ from sglang.srt.multimodal.cache import (
 )
 from sglang.srt.multimodal.cache.identity import next_uncached_identity
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
-    GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
     image_token_types,
     num_image_tokens,
@@ -29,6 +28,10 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     patchify_image_rust,
     prepare_image_gpu,
     unpack_patches,
+)
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DEFERRED_IMAGE_PREPROCESS_KEY,
+    DeferredDeepseekV41ResizeSpec,
 )
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
@@ -235,7 +238,9 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             patches, plan, h, w, lh, lw = next(patchified)
             metadata = {"n_vit_h": h, "n_vit_w": w}
             if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
+                metadata[DEFERRED_IMAGE_PREPROCESS_KEY] = (
+                    DeferredDeepseekV41ResizeSpec.from_plan(plan)
+                )
             if defer_reconstruction:
                 metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
             count = len(image_token_types(lh, lw))
@@ -346,7 +351,9 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             artifact = next(artifact_iter)
             metadata = {"n_vit_h": artifact.n_vit_h, "n_vit_w": artifact.n_vit_w}
             if artifact.plan is not None:
-                metadata[GPU_PLAN_KEY] = dict(artifact.plan)
+                metadata[DEFERRED_IMAGE_PREPROCESS_KEY] = (
+                    DeferredDeepseekV41ResizeSpec.from_plan(artifact.plan)
+                )
             elif artifact.packed:
                 metadata[PACKED_PATCHES_KEY] = True
             if defer_reconstruction:

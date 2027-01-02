@@ -64,6 +64,10 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    has_deferred_image_preprocess,
+    materialize_deferred_image_feature,
+)
 from sglang.srt.multimodal.packed_pixels import (
     get_packed_pixel_spec,
     unpack_pixel_patches,
@@ -1513,11 +1517,12 @@ class MultiModalMixin:
             return
         stream = torch.cuda.current_stream(feature.device)
         feature.record_stream(stream)
-        item.feature = feature.to("cpu", non_blocking=True)
+        host_feature = feature.to("cpu", non_blocking=True)
+        item.feature = host_feature
         copy_event = torch.cuda.Event()
         copy_event.record(stream)
         item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = copy_event
-        mm_schedule.host_offload_event = copy_event
+        mm_schedule.record_host_offload_event(copy_event, (host_feature,))
 
     def _encode_modality_items(
         self, modality_name: str, items: list[MultimodalDataItem]
@@ -1540,7 +1545,13 @@ class MultiModalMixin:
                     dtype=target_dtype,
                     device=target_device,
                 )
-                if packed_spec is not None:
+                if has_deferred_image_preprocess(item):
+                    feature = materialize_deferred_image_feature(
+                        item,
+                        device=target_device,
+                        dtype=target_dtype,
+                    )
+                elif packed_spec is not None:
                     feature = unpack_pixel_patches(
                         item.feature,
                         packed_spec,
@@ -1595,7 +1606,9 @@ class MultiModalMixin:
             and forward_batch.contains_mm_inputs()
         ):
             mm_inputs = forward_batch.mm_inputs
-            target_device = next(self.model.parameters()).device
+            first_param = next(self.model.parameters())
+            target_device = first_param.device
+            target_dtype = first_param.dtype
             # 5D features (num_images, num_patches, C, H, W) can't be flattened
             # here: anyres models pad num_patches per HF processor call, so a
             # flattened concat would leave stray padding rows once items with
@@ -1628,7 +1641,13 @@ class MultiModalMixin:
                                 item.modality.name.lower(), "pixel_values"
                             )
                             packed_spec = get_packed_pixel_spec(item)
-                            if packed_spec is not None:
+                            if has_deferred_image_preprocess(item):
+                                feature = materialize_deferred_image_feature(
+                                    item,
+                                    device=target_device,
+                                    dtype=target_dtype,
+                                )
+                            elif packed_spec is not None:
                                 feature = unpack_pixel_patches(
                                     item.feature,
                                     packed_spec,

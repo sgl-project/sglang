@@ -12,6 +12,7 @@ class POINTSV15ChatProcessor(QwenVLImageProcessor):
     video_input_support = False
     # process_mm_data_async below loads media without the preprocess cache.
     uses_preprocess_cache = False
+    supports_deferred_image_preprocess = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # Compatible with POINTSV15Chat

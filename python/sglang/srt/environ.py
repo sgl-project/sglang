@@ -2245,6 +2245,9 @@ class Envs:
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
+    # Defer eligible GPU image preprocessing from tokenizer GPU 0 to the owning
+    # vision rank on KV/ViT cache miss (Qwen-VL, GLM-V, Kimi-K3).
+    SGLANG_MM_DEFERRED_IMAGE_PREPROCESS = EnvBool(True)
 
     # ===================================================================
     # Unlimited-OCR v2

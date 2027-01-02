@@ -64,6 +64,24 @@ declare_models(
 )
 
 
+def _materialize_deferred_items(output, dtype):
+    """Materialize deferred uint8 image items via mm.resize_rgb for bitwise comparison."""
+    from sglang.srt.multimodal.deferred_image_preprocess import (
+        DEFERRED_IMAGE_PREPROCESS_KEY,
+        has_deferred_image_preprocess,
+    )
+    from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    for item in output.mm_items or ():
+        if not has_deferred_image_preprocess(item):
+            continue
+        item.feature = materialize_pixel_features(
+            [item], device=device, dtype=dtype
+        ).cpu()
+        item.model_specific_data.pop(DEFERRED_IMAGE_PREPROCESS_KEY, None)
+
+
 def _snapshot(value):
     if isinstance(value, torch.Tensor):
         tensor = value.detach().cpu().contiguous()
@@ -349,6 +367,10 @@ async def _capture(checkout, manifest_path, route):
                     )
                     boundary = len(previous_expanded_ids)
                     assert output.input_ids[:boundary] == previous_expanded_ids
+                _materialize_deferred_items(
+                    output,
+                    getattr(processor, "_pixel_values_dtype", None) or torch.float32,
+                )
                 model_inputs = msgspec.structs.asdict(output)
                 captures[case_id] = {
                     "unexpanded_input_ids": input_ids,

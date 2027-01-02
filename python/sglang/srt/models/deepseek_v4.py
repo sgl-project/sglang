@@ -237,11 +237,13 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
-    GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    materialize_image_gpu,
     num_image_tokens,
     unpack_patches,
+)
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    has_deferred_image_preprocess,
+    materialize_deferred_image_feature,
 )
 from sglang.srt.multimodal.mm_utils import (
     finalize_dp_encoder_item_pins,
@@ -5258,22 +5260,22 @@ def _encode_dsv41_image_features(
 ) -> torch.Tensor:
     item.reconstruct(device.index)
     h, w = int(item.n_vit_h), int(item.n_vit_w)
-    feature = item.feature
-    if isinstance(feature, torch.Tensor):
-        pixels = (
-            feature
-            if feature.device == device
-            else feature.to(device, non_blocking=True)
-        )
+    if has_deferred_image_preprocess(item):
+        patches = materialize_deferred_image_feature(item, device=device, dtype=dtype)
     else:
-        pixels = torch.as_tensor(feature, device=device)
-    plan = item.model_specific_data.get(GPU_PLAN_KEY)
-    if plan is not None:
-        patches = materialize_image_gpu(pixels, plan).to(dtype)
-    elif item.model_specific_data.get(PACKED_PATCHES_KEY):
-        patches = unpack_patches(pixels, dtype)
-    else:
-        patches = pixels.to(dtype)
+        feature = item.feature
+        if isinstance(feature, torch.Tensor):
+            pixels = (
+                feature
+                if feature.device == device
+                else feature.to(device, non_blocking=True)
+            )
+        else:
+            pixels = torch.as_tensor(feature, device=device)
+        if item.model_specific_data.get(PACKED_PATCHES_KEY):
+            patches = unpack_patches(pixels, dtype)
+        else:
+            patches = pixels.to(dtype)
     return model.aligner(model.vision(patches, h, w), h, w).to(dtype)
 
 

@@ -320,6 +320,61 @@ def _background(
     return torch.full((1, 1, 1), values[pattern], device=device)
 
 
+def materialize_kimi_k3_deferred_group(
+    group_items,
+    group_configs: list[KimiK3DeferredPreprocessing],
+    *,
+    expected_grids: torch.Tensor,
+    patch_size: int,
+    device: torch.device,
+    encoder_image_processor=None,
+) -> torch.Tensor:
+    """Materialize one backend-homogeneous group of Kimi-K3 deferred items."""
+    first_config = group_configs[0]
+    backend = first_config.backend
+    if backend == "gpu":
+        features = [item.feature for item in group_items]
+        resize_configs = [config.resize_config for config in group_configs]
+        if is_cuda():
+            from sglang.srt.multimodal.processors.kimi_k25 import (
+                _gpu_preprocess_images,
+            )
+
+            pixel_values, produced_grids = _gpu_preprocess_images(
+                features,
+                resize_configs,
+                image_mean=first_config.image_mean,
+                image_std=first_config.image_std,
+                patch_size=patch_size,
+                device=device,
+                to_hwc=k3_source_hwc,
+                composite=lambda rgba: composite_transparent_bg(
+                    rgba, first_config.transparent_bg_config
+                ),
+            )
+        else:
+            # mm.resize_rgb runs on NVIDIA CUDA only.
+            from sglang.srt.multimodal.kimi_float_image_preprocess import (
+                preprocess_k3_images,
+            )
+
+            pixel_values, produced_grids = preprocess_k3_images(
+                features,
+                resize_configs,
+                image_mean=first_config.image_mean,
+                image_std=first_config.image_std,
+                patch_size=patch_size,
+                transparent_bg_config=first_config.transparent_bg_config,
+                device=device,
+            )
+        if not torch.equal(produced_grids.cpu(), expected_grids):
+            raise ValueError("Kimi-K3 deferred GPU preprocessing produced wrong grids")
+        return pixel_values
+    if backend == "cpu":
+        return materialize_kimi_k3_cpu_features(group_items, encoder_image_processor)
+    raise ValueError(f"Unsupported Kimi-K3 deferred preprocessing backend: {backend}")
+
+
 def composite_transparent_bg(
     rgba: torch.Tensor, bg_config: Union[dict, None]
 ) -> torch.Tensor:

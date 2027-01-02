@@ -771,7 +771,7 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
     embeddings) to the host after its merge; mm_schedule waits on the event."""
     language_only = get_disagg().language_only
     stream = torch.cuda.current_stream(device)
-    offloaded = False
+    offloaded_tensors: List[torch.Tensor] = []
     for mm_input_obj in mm_inputs_list:
         if mm_input_obj is None:
             continue
@@ -783,8 +783,9 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
                 # allocator recycles it into the next scheduler allocation while
                 # the encoder read and this copy are still queued here.
                 feature.record_stream(stream)
-                mm_item.feature = feature.to("cpu", non_blocking=True)
-                offloaded = True
+                host_feature = feature.to("cpu", non_blocking=True)
+                mm_item.feature = host_feature
+                offloaded_tensors.append(host_feature)
             if language_only:
                 precomputed = mm_item.precomputed_embeddings
                 if (
@@ -793,14 +794,13 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
                     and not mm_item.keep_device_embedding
                 ):
                     precomputed.record_stream(stream)
-                    mm_item.precomputed_embeddings = precomputed.to(
-                        "cpu", non_blocking=True
-                    )
-                    offloaded = True
-    if offloaded:
-        if mm_schedule.host_offload_event is None:
-            mm_schedule.host_offload_event = torch.cuda.Event()
-        mm_schedule.host_offload_event.record(stream)
+                    host_precomputed = precomputed.to("cpu", non_blocking=True)
+                    mm_item.precomputed_embeddings = host_precomputed
+                    offloaded_tensors.append(host_precomputed)
+    if offloaded_tensors:
+        event = mm_schedule.acquire_host_offload_event()
+        event.record(stream)
+        mm_schedule.record_host_offload_event(event, offloaded_tensors)
 
 
 def require_vision_tower(tower: Any, model_name: str = "Model") -> Any:

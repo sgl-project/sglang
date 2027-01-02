@@ -326,7 +326,7 @@ def _resample_pass(
         pixel = tl.where(keep, pixel, restored)
     pixel = tl.where(inside, pixel, 0)
     if normalize:
-        value = tl.load(lut + lut_at + channel * 256 + pixel)
+        value = tl.load(lut + lut_at + channel * 256 + pixel).to(dst.dtype.element_ty)
     else:
         value = pixel.to(tl.uint8)
     out = dst + batch * dst_stride_batch
@@ -496,16 +496,21 @@ def resize_rgb(
     else:
         rows = canvas_h * canvas_w // (patch * patch)
         shape = (batch_size * rows, 3 * temporal * patch * patch)
-    dtype = torch.float32 if normalize else torch.uint8
+    default_dtype = torch.float32 if normalize else torch.uint8
+    allowed_out_dtypes = (
+        (torch.float32, torch.bfloat16, torch.float16) if normalize else (torch.uint8,)
+    )
     if out is None:
-        out = torch.empty(shape, dtype=dtype, device=image.device)
+        out = torch.empty(shape, dtype=default_dtype, device=image.device)
     elif (
         tuple(out.shape) != shape
-        or out.dtype != dtype
+        or out.dtype not in allowed_out_dtypes
         or out.device != image.device
         or not out.is_contiguous()
     ):
-        raise ValueError(f"out must be a contiguous {dtype} tensor of shape {shape}")
+        raise ValueError(
+            f"out must be a contiguous {allowed_out_dtypes} tensor of shape {shape}"
+        )
 
     source_h, source_w = image.shape[-3:-1]
     source_span = sum(
