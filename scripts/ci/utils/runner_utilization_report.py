@@ -990,7 +990,7 @@ def calculate_utilization(
         # Job count + queue stats stay label-specific (only jobs that
         # were dispatched under THIS label).
         jobs = label_jobs.get(label, [])
-        queue_times = [j["queue_time"] for j in jobs if j["queue_time"] > 0]
+        queue_times = [j["queue_time"] for j in jobs]
         avg_queue = sum(queue_times) / len(queue_times) if queue_times else 0
         max_queue = max(queue_times) if queue_times else 0
         # Outcome breakdown for this label (pass/fail/cancel/running/queued).
