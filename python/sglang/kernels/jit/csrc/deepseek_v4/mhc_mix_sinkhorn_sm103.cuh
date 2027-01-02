@@ -30,6 +30,7 @@ constexpr int32_t kPerSlice = kHidden / kSlices;
 constexpr int32_t kPaddedStride = kPerSlice + 8;
 constexpr int32_t kMaxRows = 256;
 constexpr int32_t kGemmWarps = 6;
+constexpr int32_t kTileRows = kGemmWarps * 16;
 constexpr int32_t kReduceWarps = 16;
 constexpr uint32_t kWBytes = static_cast<uint32_t>(48 * kPaddedStride * 2);
 constexpr uint32_t kSmemWBytes = (kWBytes + 127u) & ~127u;
@@ -70,7 +71,6 @@ __global__ void __launch_bounds__(kGemmWarps * 32, 2) hc_gemm_tma_kernel(
   int32_t const tid = static_cast<int32_t>(threadIdx.x);
   int32_t const warp = tid >> 5;
   int32_t const lane = tid & 31;
-  int32_t const m_pad = ((m + 15) / 16) * 16;
 
   // Overlap static weight TMA prefetch with any preceding PDL primary kernel.
   if (tid == 0) {
@@ -86,29 +86,7 @@ __global__ void __launch_bounds__(kGemmWarps * 32, 2) hc_gemm_tma_kernel(
 
   constexpr int32_t kVecsPerRow = kPerSlice / 8;
   constexpr int32_t kNumThreads = kGemmWarps * 32;
-  int32_t const total_vecs = m * kVecsPerRow;
   int32_t const k_offset = slice * kPerSlice;
-  for (int32_t idx = tid; idx < total_vecs; idx += kNumThreads) {
-    int32_t const row = idx / kVecsPerRow;
-    int32_t const col = (idx - row * kVecsPerRow) * 8;
-    uint16_t const* const src = x_ptr + static_cast<int64_t>(row) * kHidden + k_offset + col;
-    device::ptx::cp_async_16B(smem_x + row * kPaddedStride + col, src);
-  }
-
-  int32_t const pad_vecs = (m_pad - m) * kVecsPerRow;
-  for (int32_t idx = tid; idx < pad_vecs; idx += kNumThreads) {
-    int32_t const row = m + idx / kVecsPerRow;
-    int32_t const col = (idx - (row - m) * kVecsPerRow) * 8;
-    *reinterpret_cast<uint4*>(smem_x + row * kPaddedStride + col) = make_uint4(0u, 0u, 0u, 0u);
-  }
-
-  device::ptx::cp_async_wait_all();
-  if (tid == 0) {
-    device::ptx::mbar_wait_parity(mbar, 0u);
-  }
-  __syncthreads();
-
-  int32_t const m_tiles = m_pad / 16;
   int32_t const r0 = lane >> 2;
   int32_t const r1 = r0 + 8;
   int32_t const c0_idx = (lane & 3) * 2;
@@ -117,64 +95,98 @@ __global__ void __launch_bounds__(kGemmWarps * 32, 2) hc_gemm_tma_kernel(
   int32_t const ld_row_b = lane & 7;
   int32_t const ld_col_b = ((lane >> 3) & 1) * 8;
 
-  for (int32_t mt = warp; mt < m_tiles; mt += kGemmWarps) {
-    int32_t const m0 = mt * 16;
-    float h[3][4] = {};
-    float ml[3][4] = {};
-    float2 sq0 = make_float2(0.0f, 0.0f);
-    float2 sq1 = make_float2(0.0f, 0.0f);
-
-#pragma unroll
-    for (int32_t kt = 0; kt < kPerSlice; kt += 16) {
-      uint32_t a[4];
-      device::ptx::ldmatrix_x4(smem_x + (m0 + ld_row_a) * kPaddedStride + kt + ld_col_a, a);
-
-      float2 const v0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[0]));
-      float2 const v1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[2]));
-      float2 const v2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[1]));
-      float2 const v3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[3]));
-      sq0 = device::math::fma_f32x2(v0, v0, sq0);
-      sq0 = device::math::fma_f32x2(v1, v1, sq0);
-      sq1 = device::math::fma_f32x2(v2, v2, sq1);
-      sq1 = device::math::fma_f32x2(v3, v3, sq1);
-
-#pragma unroll
-      for (int32_t n = 0; n < 3; ++n) {
-        uint32_t b[2];
-        ldmatrix_x2(smem_w + (n * 8 + ld_row_b) * kPaddedStride + kt + ld_col_b, b);
-        device::ptx::mma_m16n8k16_bf16(h[n], a, b);
-      }
-#pragma unroll
-      for (int32_t n = 0; n < 3; ++n) {
-        uint32_t b[2];
-        ldmatrix_x2(smem_w + (24 + n * 8 + ld_row_b) * kPaddedStride + kt + ld_col_b, b);
-        device::ptx::mma_m16n8k16_bf16(ml[n], a, b);
-      }
+  // Tile smem_x in 96-row chunks so total SMEM stays <= 48.5 KB (2 CTAs/SM on SM120).
+  bool w_ready = false;
+  for (int32_t m_base = 0; m_base < m; m_base += kTileRows) {
+    if (m_base > 0) {
+      __syncthreads();
+    }
+    int32_t const chunk_m = (m - m_base < kTileRows) ? (m - m_base) : kTileRows;
+    int32_t const chunk_pad = ((chunk_m + 15) / 16) * 16;
+    int32_t const total_vecs = chunk_m * kVecsPerRow;
+    for (int32_t idx = tid; idx < total_vecs; idx += kNumThreads) {
+      int32_t const row = idx / kVecsPerRow;
+      int32_t const col = (idx - row * kVecsPerRow) * 8;
+      uint16_t const* const src = x_ptr + static_cast<int64_t>(m_base + row) * kHidden + k_offset + col;
+      device::ptx::cp_async_16B(smem_x + row * kPaddedStride + col, src);
     }
 
-    float sq_r0 = sq0.x + sq0.y;
-    float sq_r1 = sq1.x + sq1.y;
-    sq_r0 += __shfl_xor_sync(0xffffffffu, sq_r0, 1);
-    sq_r0 += __shfl_xor_sync(0xffffffffu, sq_r0, 2);
-    sq_r1 += __shfl_xor_sync(0xffffffffu, sq_r1, 1);
-    sq_r1 += __shfl_xor_sync(0xffffffffu, sq_r1, 2);
+    int32_t const pad_vecs = (chunk_pad - chunk_m) * kVecsPerRow;
+    for (int32_t idx = tid; idx < pad_vecs; idx += kNumThreads) {
+      int32_t const row = chunk_m + idx / kVecsPerRow;
+      int32_t const col = (idx - (row - chunk_m) * kVecsPerRow) * 8;
+      *reinterpret_cast<uint4*>(smem_x + row * kPaddedStride + col) = make_uint4(0u, 0u, 0u, 0u);
+    }
 
-    auto store_row = [&](int32_t const row_idx, int32_t const acc_off, float const sq_val) {
-      if (row_idx >= m) {
-        return;
+    device::ptx::cp_async_wait_all();
+    if (!w_ready) {
+      if (tid == 0) {
+        device::ptx::mbar_wait_parity(mbar, 0u);
       }
-      float* const dst = out_ptr + (static_cast<int64_t>(row_idx) * kSlices + slice) * 32;
+      w_ready = true;
+    }
+    __syncthreads();
+
+    if (warp < chunk_pad / 16) {
+      int32_t const local_m0 = warp * 16;
+      int32_t const m0 = m_base + local_m0;
+      float h[3][4] = {};
+      float ml[3][4] = {};
+      float2 sq0 = make_float2(0.0f, 0.0f);
+      float2 sq1 = make_float2(0.0f, 0.0f);
+
 #pragma unroll
-      for (int32_t n = 0; n < 3; ++n) {
-        dst[c0_idx + n * 8 + 0] = h[n][acc_off + 0] + ml[n][acc_off + 0];
-        dst[c0_idx + n * 8 + 1] = h[n][acc_off + 1] + ml[n][acc_off + 1];
+      for (int32_t kt = 0; kt < kPerSlice; kt += 16) {
+        uint32_t a[4];
+        device::ptx::ldmatrix_x4(smem_x + (local_m0 + ld_row_a) * kPaddedStride + kt + ld_col_a, a);
+
+        float2 const v0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[0]));
+        float2 const v1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[2]));
+        float2 const v2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[1]));
+        float2 const v3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&a[3]));
+        sq0 = device::math::fma_f32x2(v0, v0, sq0);
+        sq0 = device::math::fma_f32x2(v1, v1, sq0);
+        sq1 = device::math::fma_f32x2(v2, v2, sq1);
+        sq1 = device::math::fma_f32x2(v3, v3, sq1);
+
+#pragma unroll
+        for (int32_t n = 0; n < 3; ++n) {
+          uint32_t b[2];
+          ldmatrix_x2(smem_w + (n * 8 + ld_row_b) * kPaddedStride + kt + ld_col_b, b);
+          device::ptx::mma_m16n8k16_bf16(h[n], a, b);
+        }
+#pragma unroll
+        for (int32_t n = 0; n < 3; ++n) {
+          uint32_t b[2];
+          ldmatrix_x2(smem_w + (24 + n * 8 + ld_row_b) * kPaddedStride + kt + ld_col_b, b);
+          device::ptx::mma_m16n8k16_bf16(ml[n], a, b);
+        }
       }
-      if ((lane & 3) == 0) {
-        dst[24] = sq_val;
-      }
-    };
-    store_row(m0 + r0, 0, sq_r0);
-    store_row(m0 + r1, 2, sq_r1);
+
+      float sq_r0 = sq0.x + sq0.y;
+      float sq_r1 = sq1.x + sq1.y;
+      sq_r0 += __shfl_xor_sync(0xffffffffu, sq_r0, 1);
+      sq_r0 += __shfl_xor_sync(0xffffffffu, sq_r0, 2);
+      sq_r1 += __shfl_xor_sync(0xffffffffu, sq_r1, 1);
+      sq_r1 += __shfl_xor_sync(0xffffffffu, sq_r1, 2);
+
+      auto store_row = [&](int32_t const row_idx, int32_t const acc_off, float const sq_val) {
+        if (row_idx >= m) {
+          return;
+        }
+        float* const dst = out_ptr + (static_cast<int64_t>(row_idx) * kSlices + slice) * 32;
+#pragma unroll
+        for (int32_t n = 0; n < 3; ++n) {
+          dst[c0_idx + n * 8 + 0] = h[n][acc_off + 0] + ml[n][acc_off + 0];
+          dst[c0_idx + n * 8 + 1] = h[n][acc_off + 1] + ml[n][acc_off + 1];
+        }
+        if ((lane & 3) == 0) {
+          dst[24] = sq_val;
+        }
+      };
+      store_row(m0 + r0, 0, sq_r0);
+      store_row(m0 + r1, 2, sq_r1);
+    }
   }
 }
 
@@ -355,10 +367,11 @@ struct MhcMixSinkhornSm103 {
 
     int32_t const m = static_cast<int32_t>(m64);
     int32_t const m_pad = ((m + 15) / 16) * 16;
+    int32_t const smem_rows = (m_pad < kTileRows) ? m_pad : kTileRows;
     std::size_t const smem_bytes =
-        static_cast<std::size_t>(128u + kSmemWBytes + static_cast<uint32_t>(m_pad * kPaddedStride * 2));
+        static_cast<std::size_t>(128u + kSmemWBytes + static_cast<uint32_t>(smem_rows * kPaddedStride * 2));
     constexpr std::size_t kMaxSmemBytes =
-        static_cast<std::size_t>(128u + kSmemWBytes + static_cast<uint32_t>(kMaxRows * kPaddedStride * 2));
+        static_cast<std::size_t>(128u + kSmemWBytes + static_cast<uint32_t>(kTileRows * kPaddedStride * 2));
 
     DLDevice const device = dev.unwrap();
     host::runtime::set_max_dynamic_smem_per_device<hc_gemm_tma_kernel>(device, kMaxSmemBytes);

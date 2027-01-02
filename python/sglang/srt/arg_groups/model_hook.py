@@ -574,7 +574,13 @@ def handle_model_specific_adjustments(server_args: Any):
             # the SM120 kernels, and deep_gemm_wrapper.configurer validates them.
             envs.SGLANG_OPT_FP8_WO_A_GEMM.set_if_unset(False)
             envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set_if_unset(False)
-            envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set_if_unset(False)
+            if not (
+                get_platform().device_sm == 120
+                and getattr(model_config.hf_config, "model_type", None)
+                == "deepseek_v41"
+                and cfg.rl_on_policy_target is None
+            ):
+                envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set_if_unset(False)
             # Out of the box the indexer runs the TileLang kernel (works on
             # stock DeepGEMM); both knobs stay env-overridable so a DeepGEMM
             # build with SM120 attention support can opt into

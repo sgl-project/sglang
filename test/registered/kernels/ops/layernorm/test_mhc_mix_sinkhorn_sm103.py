@@ -14,8 +14,12 @@ register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
-    or not current_arch().is_sm(10, 3),
-    reason="SM103a-specific mHC HC-mix/Sinkhorn kernel requires SM103a",
+    or not (
+        current_arch().is_sm(9, 0)
+        or current_arch().is_sm(10, 3)
+        or current_arch().is_sm(12, 0)
+    ),
+    reason="128-slice TMA mHC HC-mix/Sinkhorn kernel requires SM90, SM103a, or SM120",
 )
 
 HIDDEN = 5120
@@ -37,7 +41,7 @@ def _hc_mix_inputs(m: int, *, large_logits: bool = False, seed: int = 100):
     return x, w, scale, base
 
 
-@pytest.mark.parametrize("m", [1, 16, 32, 33, 128, 256])
+@pytest.mark.parametrize("m", [1, 16, 32, 33, 96, 102, 128, 192, 256])
 @pytest.mark.parametrize("large_logits", [False, True])
 def test_hc_mix_sinkhorn_sm103_matches_fallback(m: int, large_logits: bool):
     from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
