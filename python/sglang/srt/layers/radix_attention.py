@@ -200,6 +200,11 @@ class RadixAttention(nn.Module):
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
             ):
+                # A backend whose kernel takes fp8 q gets it from the RoPE kernel.
+                q_dtype = get_attn_backend().fp8_query_dtype(self, forward_batch)
+                q_out = None if q_dtype is None else torch.empty_like(q, dtype=q_dtype)
+                # Passed only when set, so other callers and platforms see the old call.
+                rope_kwargs = {} if q_out is None else {"q_out": q_out}
                 q, k = self.rotary_emb(
                     positions,
                     q,
@@ -207,7 +212,10 @@ class RadixAttention(nn.Module):
                     fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
                         v, self, forward_batch
                     ),
+                    **rope_kwargs,
                 )
+                if q_out is not None:
+                    q = q_out
                 save_kv_cache = False
             else:
                 q, k = self.rotary_emb(positions, q, k)
