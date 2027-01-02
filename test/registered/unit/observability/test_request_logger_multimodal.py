@@ -127,6 +127,27 @@ class TestRequestLoggerMultimodal(CustomTestCase):
             },
         )
 
+    def test_input_ids_logging_does_not_mutate_live_request(self):
+        """Decode into the log copy only so special-token sentinels never
+        re-enter multimodal placeholder counting on the live request."""
+
+        class _Tokenizer:
+            def decode(self, ids, skip_special_tokens=False):
+                return "<image> describe"
+
+        req = GenerateReqInput(
+            text=None,
+            input_ids=[1, 2, 3],
+            image_data=IMAGE_URL,
+            rid="rid-decoded",
+        )
+        logger, target = _logger(level=2, fmt="json")
+        logger.log_received_request(req, _Tokenizer())
+        self.assertIsNone(req.text)
+        self.assertEqual(req.input_ids, [1, 2, 3])
+        (line,) = (json.loads(line) for line in _lines(target))
+        self.assertEqual(line["obj"]["text"], "<image> describe")
+
 
 if __name__ == "__main__":
     unittest.main()
