@@ -140,15 +140,28 @@ def loaded_tools(conversation: Any) -> list[Any]:
     ]
 
 
+def _declares_strict_tool(request: dict[str, Any]) -> bool:
+    declared = [request, *request["messages"]]
+    return any(
+        tool["function"].get("strict")
+        for item in declared
+        for tool in item.get("tools") or []
+    )
+
+
 def _replaced(conversation: Any, **fields: Any) -> Any:
-    """`conversation` with `fields` (messages, tools or response_schema) replaced."""
+    """`conversation` with `fields` (messages, tools, response_format or
+    response_schema) replaced."""
     recipe = load_deepseek_recipe()
+    response_format = fields.get("response_format", conversation.response_format)
     return recipe.Conversation(
         fields.get("messages", conversation.messages),
         thinking_mode=conversation.thinking_mode,
         tools=fields.get("tools", conversation.tools),
         tool_choice=conversation.tool_choice,
         reasoning_effort=conversation.reasoning_effort,
+        # The constructor derives "json_schema" from response_schema.
+        response_format="json_object" if response_format == "json_object" else "text",
         response_schema=fields.get("response_schema", conversation.response_schema),
     )
 
@@ -251,6 +264,20 @@ class DeepSeekRecipe:
         normalized = pre_normalize(body)
         if effort_budget is not None:
             normalized["reasoning_effort"] = BUDGET_TIER
+        if "response_format" in normalized and _declares_strict_tool(normalized):
+            # recipe refuses a response format next to strict tools, which SGLang's
+            # grammar enforces together. Convert each alone so both are validated.
+            answer = self.convert(
+                {**body, "tool_choice": "none"}, effort_budget=effort_budget
+            )
+            del normalized["response_format"]
+            return _replaced(
+                self._converted(
+                    recipe.ChatCompletionRequest, normalized, self._options
+                ).conversation,
+                response_format=answer.response_format,
+                response_schema=answer.response_schema,
+            )
         return self._converted(
             recipe.ChatCompletionRequest, normalized, self._options
         ).conversation
