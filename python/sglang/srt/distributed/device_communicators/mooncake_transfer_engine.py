@@ -170,6 +170,8 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
         """Batch register multiple memory regions."""
+        if not ptrs:
+            return
         if not hasattr(self.engine, "batch_register_memory"):
             raise RuntimeError(
                 "Mooncake's batch register requires a newer version of "
@@ -188,9 +190,20 @@ class MooncakeTransferEngine(KVTransferEngine):
             raise RuntimeError(f"Mooncake failed to register {what}") from exc
 
         if ret_value == _ERR_ADDRESS_OVERLAPPED:
-            # A resume after a failed deregister re-registers live regions; not fatal.
-            logger.error(
-                f"Mooncake reports {what} already registered (ret={ret_value})"
+            # Some regions may already be registered (e.g. KV pools exported by
+            # MooncakeRdmaPeerTransport before PD disaggregation registers KV +
+            # aux buffers, or a resume after partial deregister). Register any
+            # non-overlapping regions individually so none are silently skipped.
+            overlapped = 0
+            for ptr, length in zip(ptrs, lengths):
+                if not self.try_register(ptr, length):
+                    overlapped += 1
+            logger.info(
+                "Mooncake batch_register skipped %d/%d already-registered regions "
+                "and registered %d new regions.",
+                overlapped,
+                len(ptrs),
+                len(ptrs) - overlapped,
             )
         elif ret_value != 0:
             raise RuntimeError(
@@ -313,6 +326,69 @@ class MooncakeTransferEngine(KVTransferEngine):
         if ret < 0:
             logger.debug(
                 "Failed to batch transfer data. Buffers: %s, Session: %s, "
+                "Peer addresses: %s",
+                buffers,
+                session_id,
+                peer_buffer_addresses,
+            )
+        return ret
+
+    def transfer_sync_read(
+        self,
+        session_id: str,
+        buffer: int,
+        peer_buffer_address: int,
+        length: int,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """Synchronously RDMA-read data from the specified peer address."""
+        try:
+            ret = self.engine.transfer_sync_read(
+                session_id, buffer, peer_buffer_address, length
+            )
+        except Exception:
+            ret = -1
+
+        if ret < 0:
+            logger.debug(
+                "Failed to RDMA-read data from %s - %s into %s.",
+                session_id,
+                peer_buffer_address,
+                buffer,
+            )
+        return ret
+
+    def batch_transfer_sync_read(
+        self,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """Synchronously RDMA-read data from peer addresses in batches."""
+        if not buffers:
+            return 0
+        if hasattr(self.engine, "batch_transfer_sync_read"):
+            try:
+                ret = self.engine.batch_transfer_sync_read(
+                    session_id, buffers, peer_buffer_addresses, lengths
+                )
+            except Exception:
+                ret = -1
+        else:
+            ret = 0
+            for buf, peer_addr, length in zip(buffers, peer_buffer_addresses, lengths):
+                r = self.transfer_sync_read(
+                    session_id, buf, peer_addr, length, intent=intent
+                )
+                if r < 0:
+                    ret = r
+                    break
+
+        if ret < 0:
+            logger.debug(
+                "Failed to batch RDMA-read data. Buffers: %s, Session: %s, "
                 "Peer addresses: %s",
                 buffers,
                 session_id,

@@ -526,9 +526,11 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
     ``config["transport"]`` may be:
     - ``"nvlink_ipc"`` (default, alias ``"ipc"``): CUDA IPC via :class:`NVLinkTransport`.
     - ``"nvlink_fabric"`` (alias ``"fabric"``): CUDA VMM FABRIC via :class:`NVLinkTransport`.
+    - ``"mooncake_rdma"`` (alias ``"rdma"``) or a dict ``{"backend": "mooncake_rdma", ...}``:
+      cross-node GPUDirect RDMA via :class:`MooncakeRdmaPeerTransport`.
     - ``"dynamic"`` or a dict ``{"backend": "dynamic", "module_path": ...,
       "class_name": ..., "config": {...}}``: loads a custom :class:`PeerTransport`
-      subclass (e.g. AMD HIP/xGMI or RDMA).
+      subclass (e.g. AMD HIP/xGMI or custom RDMA).
     """
     backend = peer_transport_backend(config)
     if backend in ("nvlink_ipc", "nvlink_fabric"):
@@ -547,6 +549,27 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
         }
     else:
         extra_cfg = dict(spec)
+
+    if backend == "mooncake_rdma":
+        from sglang.srt.mem_cache.storage.supernode.rdma_transport import (
+            MooncakeRdmaPeerTransport,
+        )
+
+        if isinstance(spec, dict):
+            nested = spec.get("config")
+            if nested is not None and not isinstance(nested, dict):
+                raise ValueError(
+                    "Mooncake RDMA peer transport 'config' must be a JSON object"
+                )
+            flat = {k: v for k, v in spec.items() if k not in ("backend", "config")}
+            transport_cfg = {**flat, **(nested or {})}
+        else:
+            transport_cfg = extra_cfg.get("transport_config") or {}
+            if not isinstance(transport_cfg, dict):
+                raise ValueError(
+                    "Mooncake RDMA peer transport 'transport_config' must be a JSON object"
+                )
+        return MooncakeRdmaPeerTransport(device, dict(transport_cfg))
 
     if backend == "dynamic":
         module_path = extra_cfg.get("module_path") or extra_cfg.get(

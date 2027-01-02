@@ -74,6 +74,31 @@ class KVTransferEngine(ABC):
             session_id, [buffer], [peer_buffer_address], [length], intent
         )
 
+    def batch_transfer_sync_read(
+        self,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """RDMA-read peer addresses into local `buffers`; blocks until done."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement batch_transfer_sync_read"
+        )
+
+    def transfer_sync_read(
+        self,
+        session_id: str,
+        buffer: int,
+        peer_buffer_address: int,
+        length: int,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        return self.batch_transfer_sync_read(
+            session_id, [buffer], [peer_buffer_address], [length], intent
+        )
+
     @abstractmethod
     def send_probe(self, peer_session_id: str) -> int:
         """Return 0 if the peer is reachable."""
