@@ -391,6 +391,10 @@ class TestFlashRebalance(CustomTestCase):
             num_local_physical_experts=4,
             physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
         )
+        after = SimpleNamespace(
+            ep_size=2,
+            physical_to_logical_map_cpu=meta.physical_to_logical_map_cpu.flip(1),
+        )
         votes = []
 
         def gather(out, local):
@@ -412,7 +416,7 @@ class TestFlashRebalance(CustomTestCase):
                     {"SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS": str(log_here)},
                 ):
                     expert_location_updater._update_expert_weights_raw(
-                        tensors, meta, meta, [0], 1, 0
+                        tensors, meta, after, [0], 1, 0
                     )
                 self.assertEqual(stock.call_args.kwargs["log_metrics"], log_here)
             self.assertEqual(votes, [0, 1])

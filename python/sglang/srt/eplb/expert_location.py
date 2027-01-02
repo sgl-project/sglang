@@ -91,6 +91,9 @@ class ExpertLocationMetadata:
     ep_size: int
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
+    logical_to_rank_dispatch_physical_map_cpu: Optional[torch.Tensor] = field(
+        default=None, init=False, repr=False
+    )
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
     _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -128,6 +131,12 @@ class ExpertLocationMetadata:
             f"fan-out {num_physical_experts_1} narrower than the live width "
             f"{num_physical_experts_0}"
         )
+        # Static dispatch is chosen on CPU. Keep that result for sync-free updates.
+        rank_map = self.logical_to_rank_dispatch_physical_map
+        device = self.physical_to_logical_map.device
+        if rank_map is not None and device.type != "cpu":
+            self.logical_to_rank_dispatch_physical_map_cpu = rank_map.cpu()
+            self.logical_to_rank_dispatch_physical_map = rank_map.to(device)
 
     # -------------------------------- construction ------------------------------------
 
@@ -318,17 +327,20 @@ class ExpertLocationMetadata:
         logical_to_all_physical_map_num_valid = torch.count_nonzero(
             logical_to_all_physical_map != -1, dim=-1
         )
+        padded_cpu = logical_to_all_physical_map_padded.cpu()
 
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
-            logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
+            logical_to_all_physical_map_cpu=padded_cpu,
             logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
             ep_size=ep_size,
             logical_to_rank_dispatch_physical_map=(
                 compute_logical_to_rank_dispatch_physical_map(
-                    logical_to_all_physical_map=logical_to_all_physical_map,
+                    logical_to_all_physical_map=padded_cpu[
+                        ..., : logical_to_all_physical_map.shape[-1]
+                    ],
                     ep_size=ep_size,
                     num_physical_experts=num_physical_experts,
                     ep_rank=(
@@ -349,11 +361,9 @@ class ExpertLocationMetadata:
         other: ExpertLocationMetadata,
         update_layer_ids: List[int],
     ):
-        for field in [
-            "ep_size",
-        ]:
-            assert getattr(self, field) == getattr(other, field)
+        assert self.ep_size == other.ep_size
 
+        fields = []
         for field in [
             "physical_to_logical_map",
             "physical_to_logical_map_cpu",
@@ -361,29 +371,42 @@ class ExpertLocationMetadata:
             "logical_to_all_physical_map_cpu",
             "logical_to_all_physical_map_num_valid",
             "logical_to_rank_dispatch_physical_map",
+            "logical_to_rank_dispatch_physical_map_cpu",
         ]:
             other_field = getattr(other, field)
             self_field = getattr(self, field)
             assert (other_field is not None) == (self_field is not None)
             if self_field is not None:
-                mask_update = torch.tensor(
-                    [i in update_layer_ids for i in range(self.num_layers)]
-                )
-                mask_update = mask_update.view(*([-1] + [1] * (self_field.dim() - 1)))
-                mask_update = mask_update.to(self_field.device, non_blocking=True)
-                self_field[...] = torch.where(mask_update, other_field, self_field)
+                fields.append((self_field, other_field))
 
-        self._refresh_mega_gate_maps()
+        # Replica counts follow from the padded candidates. Static picks can change
+        # independently because the random draws span layers.
+        cpu_fields = [(dst, src) for dst, src in fields if dst.device.type == "cpu"]
+        ranges = []
+        for i in update_layer_ids:
+            if all(torch.equal(dst[i], src[i]) for dst, src in cpu_fields):
+                continue
+            if ranges and ranges[-1].stop == i:
+                ranges[-1] = slice(ranges[-1].start, i + 1)
+            else:
+                ranges.append(slice(i, i + 1))
 
-    def _refresh_mega_gate_maps(self) -> None:
+        for layers in ranges:
+            for dst, src in fields:
+                dst[layers].copy_(src[layers])
+            self._refresh_mega_gate_maps(layers)
+
+    def _refresh_mega_gate_maps(self, layers: slice = slice(None)) -> None:
         for algorithm, (to_physical_map, logical_count) in self._mega_gate_maps.items():
             if algorithm == "static":
-                to_physical_map[..., 0].copy_(
-                    self.logical_to_rank_dispatch_physical_map
+                to_physical_map[layers, ..., 0].copy_(
+                    self.logical_to_rank_dispatch_physical_map[layers]
                 )
             else:
-                to_physical_map.copy_(self.logical_to_all_physical_map)
-                logical_count.copy_(self.logical_to_all_physical_map_num_valid)
+                to_physical_map[layers].copy_(self.logical_to_all_physical_map[layers])
+                logical_count[layers].copy_(
+                    self.logical_to_all_physical_map_num_valid[layers]
+                )
 
     def adopt_scaled_in_place(self, other: ExpertLocationMetadata) -> None:
         """Adopt ``other``'s layout and ep_size; dispatch tensors stay in place."""
@@ -393,6 +416,7 @@ class ExpertLocationMetadata:
             "logical_to_all_physical_map_cpu",
             "logical_to_all_physical_map_num_valid",
             "logical_to_rank_dispatch_physical_map",
+            "logical_to_rank_dispatch_physical_map_cpu",
         ]:
             self_field = getattr(self, field)
             other_field = getattr(other, field)
