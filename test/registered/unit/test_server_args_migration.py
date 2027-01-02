@@ -146,6 +146,29 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         # `disable_cuda_graph` is still a field; only its flag was removed.
         reject_removed_kwargs(ServerArgs, {"disable_cuda_graph": True})
 
+    def test_help_percent_sign_does_not_crash_help_formatting(self):
+        """argparse %-expands help text, so a bare percent sign in field
+        help must not crash --help (issue #62238)."""
+        import dataclasses
+
+        from sglang.srt.arg_groups.arg_utils import (
+            A,
+            add_cli_args_from_dataclass,
+        )
+
+        @dataclasses.dataclass
+        class Args:
+            fraction: A[float, "Use 90% for static allocation."] = 0.9
+            note: A[str, "Default is %(default)s, 100% literal."] = "x"
+
+        parser = argparse.ArgumentParser()
+        add_cli_args_from_dataclass(parser, Args)
+        help_text = parser.format_help()
+        self.assertIn("90% for static allocation", help_text)
+        self.assertIn("100% literal", help_text)
+        # The full server parser help must format without raising too.
+        self.assertIn("--model", self.parser.format_help())
+
     def test_removed_choices_name_their_replacement(self):
         """A removed choice value stops the launch with a message naming the
         value to pass instead, not argparse's generic invalid-choice list.
