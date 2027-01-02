@@ -26,6 +26,12 @@ from sglang.srt.model_loader.weight_layout.steps import (
 )
 from sglang.srt.runtime_context import get_exec
 
+# What FusedMoE turns into FP4 when it fuses an FP8 shared expert with FP4 experts.
+_BECOMES_FP4 = {
+    "weight": (torch.float8_e4m3fn,),
+    "weight_scale_inv": (torch.float8_e8m0fnu, torch.float32),
+}
+
 
 class _ExpertParameter(Source):
     """One parameter of a FusedMoE, such as ``w13_weight``, filled projection by
@@ -111,20 +117,30 @@ class Experts(Source):
             raise Mismatch(f"{empty} slots get no {projection}")
 
         leaf = join(self.projections[projection], plain_name(field, rules))
+        fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
+        dtype_check = (
+            partial(_check_fp4_weight_dtype, tensor)
+            if fp4 and field == "weight"
+            else partial(check_dtype, tensor)
+        )
         # One check of the shape for all experts: each must be like the first.
-        checks = [
-            partial(check_dtype, tensor),
+        as_built = [
+            dtype_check,
             _SameShape(),
             partial(_check_sizes, projection, field, param),
         ]
+        as_fp4 = partial(_check_becomes_fp4, projection, field, param)
         for i, expert in enumerate(experts):
+            # FusedMoE makes FP4 of an FP8 shared expert itself. The file's tensor is
+            # then not what the parameter stores.
+            converted = fp4 and expert in shared and field in _BECOMES_FP4
             yield LoadStep(
                 fills=f"{param.path}[{i}].{projection}",
                 inputs=(join(expert, leaf),),
                 store=param.loader(
                     weight_name=param.path, shard_id=projection, expert_id=i
                 ),
-                checks=checks,
+                checks=[as_fp4] if converted else as_built,
                 skip="" if slots[i] else "belong to experts of other ranks",
                 # w1 and w3 share one input scale, and FusedMoE refuses two that differ.
                 serial=field == "input_scale",
@@ -223,3 +239,52 @@ def _check_sizes(
             f"{tuple(value.shape)} has {size} along the intermediate size, not "
             f"{min(sizes)}"
         )
+
+
+def _check_fp4_weight_dtype(param: nn.Parameter, value: torch.Tensor) -> None:
+    """Packed FP4 expert checkpoints may store raw bytes as uint8 or int8."""
+    if value.dtype == torch.uint8 and param.dtype == torch.int8:
+        return
+    check_dtype(param, value)
+
+
+def _check_becomes_fp4(
+    projection: str, field: str, param: ModelParam, value: torch.Tensor
+) -> None:
+    """Refuse what FusedMoE would not turn into FP4 of the sizes that were built.
+
+    It leaves the slot unset for another dtype, and fills a short weight with zeros.
+    """
+    if value.dtype not in _BECOMES_FP4[field]:
+        raise Mismatch(
+            f"a shared expert joins FP4 experts only as FP8 with an E8M0 or FP32 "
+            f"scale, and this {field} is {value.dtype}"
+        )
+    if value.dim() != 2:
+        raise Mismatch(f"{tuple(value.shape)} is not a matrix, as an expert has here")
+    rows, columns = value.shape
+    if field == "weight":
+        # FP4 has two values in a byte.
+        if columns % 2:
+            raise Mismatch(f"{tuple(value.shape)} has an odd number of columns for FP4")
+        columns //= 2
+    else:
+        # An FP8 scale is for a block of the weight. FP4 has one for 32 values of a row.
+        weight_block_size = getattr(
+            param.module.quant_config, "weight_block_size", None
+        )
+        if not weight_block_size:
+            raise Mismatch(
+                "FP8-to-FP4 shared expert conversion requires weight_block_size"
+            )
+        block_rows, block_columns = weight_block_size
+        if (columns * block_columns) % 32:
+            raise Mismatch(
+                f"{tuple(value.shape)} with block size {tuple(weight_block_size)} "
+                "does not align to 32-value FP4 scale blocks"
+            )
+        rows, columns = rows * block_rows, columns * block_columns // 32
+    try:
+        _check_sizes(projection, field, param, value.new_empty(rows, columns))
+    except Mismatch as e:
+        raise Mismatch(f"as FP4, {e}") from None

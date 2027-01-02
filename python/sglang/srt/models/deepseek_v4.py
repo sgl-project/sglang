@@ -196,6 +196,16 @@ from sglang.srt.model_loader.deepseek_v4_names import (
     remap_weight_name_to_dpsk_hf_format,
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
+from sglang.srt.model_loader.weight_layout import (
+    ByDtype,
+    Concat,
+    Experts,
+    Hook,
+    Init,
+    ModelLayout,
+    Shards,
+    weight_hook,
+)
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
@@ -5330,6 +5340,72 @@ class DeepseekV4ForCausalLM(
         "image_newline",
     )
 
+    # The released FP8 checkpoint. An export that is not quantized, or one in another
+    # format, loads as before. The longest key decides. What it does not name has the
+    # same name in the checkpoint.
+    weight_layout = ModelLayout(
+        when={
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "fp8"},
+        },
+        names={"weight_scale_inv": "scale"},
+        weights={
+            "model.embed_tokens": "embed",
+            "model.layers.{layer}": "layers.{layer}",
+            "model.layers.{layer}.input_layernorm": "layers.{layer}.attn_norm",
+            "model.layers.{layer}.post_attention_layernorm": "layers.{layer}.ffn_norm",
+            "model.layers.{layer}.self_attn": "layers.{layer}.attn",
+            "model.layers.{layer}.self_attn.wqkv_a": Concat(
+                "layers.{layer}.attn.wq_a", "layers.{layer}.attn.wkv"
+            ),
+            "model.layers.{layer}.self_attn.compressor.wkv_gate": Concat(
+                "layers.{layer}.attn.compressor.wkv",
+                "layers.{layer}.attn.compressor.wgate",
+            ),
+            # The checkpoint has FP8. The build keeps it where the kernel can.
+            "model.layers.{layer}.self_attn.wo_a.weight": ByDtype(
+                fp8="layers.{layer}.attn.wo_a.weight",
+                bf16=Hook(
+                    "deepseek_v4.dequant_fp8@1",
+                    "layers.{layer}.attn.wo_a.weight",
+                    "layers.{layer}.attn.wo_a.scale",
+                ),
+            ),
+            "model.layers.{layer}.self_attn.attn_mqa": Init(
+                "KV cache scales, not in this checkpoint"
+            ),
+            "model.layers.{layer}.mlp": "layers.{layer}.ffn",
+            "model.layers.{layer}.mlp.topk.tid2eid?": "layers.{layer}.ffn.gate.tid2eid",
+            "model.layers.{layer}.mlp.gate.e_score_correction_bias": "layers.{layer}.ffn.gate.bias",
+            "model.layers.{layer}.mlp.gate.e_score_correction_bias_vl?": "layers.{layer}.ffn.gate.bias_vl",
+            "model.layers.{layer}.mlp.experts": Experts(
+                "layers.{layer}.ffn.experts.{expert}",
+                shared="layers.{layer}.ffn.shared_experts",
+                w1="w1",
+                w2="w2",
+                w3="w3",
+            ),
+            "model.layers.{layer}.mlp.shared_experts.gate_up_proj": Shards(
+                {
+                    0: "layers.{layer}.ffn.shared_experts.w1",
+                    1: "layers.{layer}.ffn.shared_experts.w3",
+                }
+            ),
+            "model.layers.{layer}.mlp.shared_experts.down_proj": "layers.{layer}.ffn.shared_experts.w2",
+            "model.norm": "norm",
+            "lm_head": "head",
+            "vision?": "vision",
+            "vision.blocks.{block}.attn.qkv_proj": "vision.blocks.{block}.attn.wqkv",
+            "vision.blocks.{block}.attn.proj": "vision.blocks.{block}.attn.wo",
+            "aligner?": "aligner",
+            "image_start?": "image_start",
+            "image_end?": "image_end",
+            "image_newline?": "image_newline",
+        },
+        # The DSpark draft.
+        ignore=["mtp.*"],
+    )
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         if _is_quark_checkpoint(config):
@@ -6514,6 +6590,7 @@ class _DeepSeekV4QuantTargetMapper(WeightsMapper):
         return super()._map_name(mapped)
 
 
+@weight_hook("deepseek_v4.dequant_fp8@1")
 def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     from einops import rearrange
 

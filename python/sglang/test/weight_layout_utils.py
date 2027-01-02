@@ -8,6 +8,7 @@ A model test states a small config and the names and shapes of its checkpoint, a
 import contextlib
 import itertools
 import re
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -90,6 +91,11 @@ def one_rank(*, rank=0, size=1, ep_size=1, stage=0, stages=1, fused_shared=False
         ),
         get_model().override(shared_experts=shared),
         patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+        # DeepSeek's scaled position tables ask for an accelerator. A CPU runner has none.
+        patch(
+            "sglang.srt.layers.rotary_embedding.rope_variant.get_device",
+            return_value="cpu",
+        ),
     ):
         yield
 
@@ -97,7 +103,8 @@ def one_rank(*, rank=0, size=1, ep_size=1, stage=0, stages=1, fused_shared=False
 class WeightLayoutTestCase(CustomTestCase):
     def assert_same_weights(self, model_class, model_config, checkpoint=None):
         """Both paths leave the same bytes in every tensor that the model holds, also in
-        those that its hooks derive. Returns these, and the files that the layout read.
+        those that its hooks derive, and the same links between its modules. Returns the
+        tensors, and the files that the layout read.
 
         ``checkpoint`` replaces the file in the model's directory.
         """
@@ -109,6 +116,7 @@ class WeightLayoutTestCase(CustomTestCase):
             actual, files = self._load(
                 model_class, model_config, checkpoint, layout=True
             )
+        self.assertEqual(_links(expected), _links(actual))
         expected, actual = _contents(expected), _contents(actual)
         names = sorted(expected.keys() | actual.keys())
         self.assertEqual([n for n in names if expected.get(n) != actual.get(n)], [])
@@ -139,6 +147,8 @@ class WeightLayoutTestCase(CustomTestCase):
                 # FusedMoE compares an input scale with the 1 that it starts with.
                 if not name.endswith("input_scale"):
                     param.data.fill_(-7)
+            if isinstance(model, loader.SplitPostLoad):
+                model.bind_runtime = partial(self._bind, model, model.bind_runtime)
             return model
 
         with (
@@ -158,6 +168,23 @@ class WeightLayoutTestCase(CustomTestCase):
             )
         files = {Path(file).name for call in reads.mock_calls for file in call.args[0]}
         return model, files
+
+    def _bind(self, model, bind_runtime):
+        """The weights are finished by now, so binding adds and changes no tensor."""
+        before = _contents(model)
+        bind_runtime()
+        self.assertTrue(_contents(model) == before)
+
+
+def _links(model):
+    """The modules that a module refers to beside its own children, by their names."""
+    names = {module: name for name, module in model.named_modules()}
+    return {
+        f"{name}.{attribute}": names.get(value)
+        for module, name in names.items()
+        for attribute, value in vars(module).items()
+        if isinstance(value, torch.nn.Module)
+    }
 
 
 def _contents(model):
