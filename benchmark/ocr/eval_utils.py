@@ -50,13 +50,17 @@ def strip_markdown(text: str) -> str:
 # ── Matching helpers ──────────────────────────────────────────────────────────
 
 
-def fuzzy_contains(needle: str, haystack: str, threshold: float = 0.85) -> bool:
+def fuzzy_contains(
+    needle: str, haystack: str, threshold: float = 0.85, case_sensitive: bool = False
+) -> bool:
     """Check if needle appears in haystack using fuzzy sliding-window matching."""
     needle = normalize_text(strip_markdown(needle).strip())
     haystack = normalize_text(strip_markdown(haystack))
 
     # Fast exact check first
-    if needle.lower() in haystack.lower():
+    match_needle = needle if case_sensitive else needle.lower()
+    match_haystack = haystack if case_sensitive else haystack.lower()
+    if match_needle in match_haystack:
         return True
 
     n = len(needle)
@@ -66,7 +70,8 @@ def fuzzy_contains(needle: str, haystack: str, threshold: float = 0.85) -> bool:
     step = max(1, n // 4)
     for i in range(0, max(1, len(haystack) - n + 1), step):
         window = haystack[i : i + n]
-        ratio = SequenceMatcher(None, needle.lower(), window.lower()).ratio()
+        match_window = window if case_sensitive else window.lower()
+        ratio = SequenceMatcher(None, match_needle, match_window).ratio()
         if ratio >= threshold:
             return True
     return False
@@ -115,7 +120,9 @@ def eval_text_presence(test: dict, ocr_output: str) -> bool:
     # Fuzzy: compute similarity threshold from allowed diffs
     n = max(1, len(needle))
     threshold = max(0.6, (n - max_diffs) / n)
-    return fuzzy_contains(needle, haystack, threshold=threshold)
+    return fuzzy_contains(
+        needle, haystack, threshold=threshold, case_sensitive=case_sensitive
+    )
 
 
 def eval_text_absence(test: dict, ocr_output: str) -> bool:
@@ -137,7 +144,9 @@ def eval_text_absence(test: dict, ocr_output: str) -> bool:
     else:
         n = max(1, len(needle))
         threshold = max(0.6, (n - max_diffs) / n)
-        present = fuzzy_contains(needle, haystack, threshold=threshold)
+        present = fuzzy_contains(
+            needle, haystack, threshold=threshold, case_sensitive=case_sensitive
+        )
     return not present
 
 
