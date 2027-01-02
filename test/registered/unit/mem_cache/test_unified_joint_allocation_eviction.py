@@ -192,11 +192,11 @@ class TestUnifiedJointAllocationEviction(CustomTestCase):
                 )
                 self.check_prefixes(allocator, cache, records, range(expected, 96))
 
-    def test_storage_or_decode_reclaim_keeps_full_prefixes(self):
-        """Allocation reclaim evicts token entries first by default, and window
-        entries first with a HiCache storage backend or on a PD decode node."""
+    def _assert_first_reclaim_walk_follows_the_role(self, short_demand):
+        """``short_demand(allocator, owner, window)`` is the demand short now."""
         cases = (
             ({}, None, False),
+            ({}, "prefill", False),
             ({"enable_hierarchical_cache": True}, None, False),
             (
                 {"enable_hierarchical_cache": True, "hicache_storage_backend": "file"},
@@ -228,17 +228,32 @@ class TestUnifiedJointAllocationEviction(CustomTestCase):
                     stack.enter_context(
                         patch.object(cache, "_evict_units", side_effect=record)
                     )
-                    # Two FULL tokens past what the owner serves now.
-                    demand = KVDemand(
-                        largest_take(
-                            allocator, allocator.full_attn_allocator.sub_pool_name
-                        )
-                        + 2,
-                        {window: 0},
-                    )
+                    demand = short_demand(allocator, owner, window)
                     cache.evict_for_alloc(demand)
                     self.assertTrue(allocator.ensure_capacity(demand))
                     self.assertEqual(walks[0], {window} if windows_first else {owner})
+
+    def test_storage_or_decode_reclaim_keeps_full_prefixes(self):
+        """Allocation reclaim evicts token entries first by default, and window
+        entries first with a HiCache storage backend or on a PD decode node."""
+        # Two FULL tokens past what the owner serves now.
+        self._assert_first_reclaim_walk_follows_the_role(
+            lambda allocator, owner, window: KVDemand(
+                largest_take(allocator, owner) + 2, {window: 0}
+            )
+        )
+
+    def test_short_window_reclaims_token_leaves_first(self):
+        """A window demand short now still walks token leaves first by default
+        (their cascade frees their window entries; a window walk first would
+        leave FULL rows whose window ends are gone), and window entries first
+        with a HiCache storage backend or on a PD decode node."""
+        # Two window tokens past what the window serves now.
+        self._assert_first_reclaim_walk_follows_the_role(
+            lambda allocator, owner, window: KVDemand(
+                0, {window: largest_take(allocator, window) + 2}
+            )
+        )
 
     def test_page128_partial_extend_and_conservative_fallback(self):
         from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator

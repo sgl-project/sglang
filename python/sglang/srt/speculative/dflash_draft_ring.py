@@ -73,7 +73,6 @@ def draft_kv_ring_unsupported_reason(
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "mooncake",
     disaggregation_decode_host_receive_threshold: float = 1.0,
-    enable_unified_memory: bool = False,
     dcp_size: int = 1,
     attn_cp_size: int = 1,
     enable_cp_tp_group_sharing: bool = False,
@@ -93,8 +92,6 @@ def draft_kv_ring_unsupported_reason(
         )
     if disaggregation_decode_host_receive_threshold < 1:
         return "decode host KV buffering receives only SWA state"
-    if enable_unified_memory:
-        return "--enable-unified-memory places the draft KV in the target's pool"
     if draft_backend in DFLASH_MHA_RING_DRAFT_BACKENDS:
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,

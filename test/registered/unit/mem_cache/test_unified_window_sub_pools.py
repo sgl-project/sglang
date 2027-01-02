@@ -640,36 +640,49 @@ class TestThreeWindowTree(CustomTestCase):
                 self.assertLess(after[name], held[name])
                 self.assertEqual(storage.accounting_violations(), [])
 
-    def test_reclaim_evicts_a_further_window_for_its_own_demand(self):
+    def test_reclaim_order_for_a_further_window_demand(self):
+        """A window demand short now: reclaiming windows first (a PD decode node,
+        HiCache storage) takes the window's own entries, which suffice, so no
+        token entry goes; by default token leaves go first, since in one memory
+        a cached prefix whose window end is tombstoned keeps its FULL rows yet
+        can no longer match. `capacity.windows_reclaimed_first` picks the order
+        by role (`test_short_window_reclaims_token_leaves_first`)."""
         from sglang.srt.mem_cache.base_prefix_cache import InsertParams
         from sglang.srt.mem_cache.radix_cache import RadixKey
 
-        storage, cache = self._cache()
-        a = storage.allocator
-        # Fill the pool with cached prefixes.
-        start = 1000
-        while (ids := a.alloc(16)) is not None:
-            key = RadixKey(array("q", range(start, start + 16)))
-            cache.insert(InsertParams(key=key, value=ids.clone()))
-            start += 16
-        evictable = evictable_by_sub_pool(cache)
-        pages = next(
-            (
-                n
-                for n in range(1, 64)
-                if not a.units_fit({"window_4": n})
-                and a.admits(cache._units_demand({"window_4": n}), evictable=evictable)
-            ),
-            None,
-        )
-        self.assertIsNotNone(pages)
-        full_before = cache.full_evictable_size()
-        own_before = cache.window_evictable_size("window_4")
-        self.assertTrue(cache.reclaim({"window_4": pages}))
-        # The window's own entries go first and suffice: no token entry goes.
-        self.assertLess(cache.window_evictable_size("window_4"), own_before)
-        self.assertEqual(cache.full_evictable_size(), full_before)
-        self.assertEqual(storage.accounting_violations(), [])
+        for windows_first in (True, False):
+            with self.subTest(windows_first=windows_first):
+                storage, cache = self._cache()
+                a = storage.allocator
+                # Fill the pool with cached prefixes.
+                start = 1000
+                while (ids := a.alloc(16)) is not None:
+                    key = RadixKey(array("q", range(start, start + 16)))
+                    cache.insert(InsertParams(key=key, value=ids.clone()))
+                    start += 16
+                evictable = evictable_by_sub_pool(cache)
+                pages = next(
+                    (
+                        n
+                        for n in range(1, 64)
+                        if not a.units_fit({"window_4": n})
+                        and a.admits(
+                            cache._units_demand({"window_4": n}), evictable=evictable
+                        )
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(pages)
+                full_before = cache.full_evictable_size()
+                own_before = cache.window_evictable_size("window_4")
+                cache._reclaim({"window_4": pages}, windows_first=windows_first)
+                self.assertTrue(a.units_fit({"window_4": pages}))
+                self.assertLess(cache.window_evictable_size("window_4"), own_before)
+                if windows_first:
+                    self.assertEqual(cache.full_evictable_size(), full_before)
+                else:
+                    self.assertLess(cache.full_evictable_size(), full_before)
+                self.assertEqual(storage.accounting_violations(), [])
 
 
 class TestWindowCapacityThroughWrappers(CustomTestCase):

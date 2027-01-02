@@ -1,4 +1,5 @@
-"""Muse Spark unified KV + HiCache coverage with TRT-LLM and fused DFlash2."""
+"""Muse Spark unified KV + HiCache coverage with TRT-LLM and fused DFlash2
+(draft KV ring off)."""
 
 import json
 import os
@@ -28,6 +29,9 @@ DRAFT_MODEL_PATH = "RadixArk/Muse-Spark-Open-DFlash2"
 
 class TestMuseSparkUnifiedMemory(DefaultServerBase):
     timeout = 3600
+    # The draft is all sliding-window, so the ring is on by default; keep the
+    # fused draft this test covers.
+    server_env = {"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING": "0"}
     gsm8k_accuracy_thres = 0.93
     eval_top_p = 0.95
     eval_top_k = None
@@ -116,7 +120,10 @@ class TestMuseSparkUnifiedMemory(DefaultServerBase):
 
 
 class TestMuseSparkUnifiedMemorySparseVerify(TestMuseSparkUnifiedMemory):
-    server_env = {"SGLANG_OPT_DFLASH_SPARSE_VERIFY": "1"}
+    server_env = {
+        **TestMuseSparkUnifiedMemory.server_env,
+        "SGLANG_OPT_DFLASH_SPARSE_VERIFY": "1",
+    }
     # Sparse verify takes only sampled batches without top-p and with top_k <= 64;
     # 64 is the generation config's top_k.
     eval_top_p = 1.0

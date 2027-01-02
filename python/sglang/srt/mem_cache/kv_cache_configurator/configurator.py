@@ -212,6 +212,12 @@ def replayssm_ring_memory_charge(
     return 0, per_req_bytes
 
 
+def _draft_kv_outside_unified_arena() -> bool:
+    # A DFLASH draft KV ring is the draft's own pool, indexed by request slot
+    # and charged to the KV budget (`draft_kv_ring_overhead_bytes`).
+    return get_spec().speculative_dflash_draft_kv_ring
+
+
 def _pd_prefill_skips_mamba_spec_state() -> bool:
     # Prefill never runs TARGET_VERIFY, so the plain hybrid req pool skips the
     # verify-only snapshots; role-switch and unified-memory pools still allocate them.
@@ -883,7 +889,10 @@ class KVCacheConfigurator:
         # pool must be sized by that space.
         draft_virtual_id_space: Optional[int] = None
         if self.is_draft_worker and token_to_kv_pool_allocator is not None:
-            if token_to_kv_pool_allocator.hands_out_virtual_ids:
+            if (
+                token_to_kv_pool_allocator.hands_out_virtual_ids
+                and not _draft_kv_outside_unified_arena()
+            ):
                 alloc = token_to_kv_pool_allocator
                 placement = self._fused_draft_from_target_buffer(alloc)
                 if placement is not None:
@@ -1551,20 +1560,14 @@ class KVCacheConfigurator:
             )
         layer_types = get_dflash_layer_types(mc.hf_config)
         if layer_types is None:
-            return WindowMiss(
-                reason="the draft declares no layer_types", fixable_by_draft=True
-            )
+            return WindowMiss(reason="the draft declares no layer_types")
         if not len(layer_types) == mc.num_hidden_layers > 0:
             return WindowMiss(
                 reason=f"the draft declares {len(layer_types)} layer types for "
                 f"{mc.num_hidden_layers} layers",
-                fixable_by_draft=True,
             )
         if not all(kind == "sliding_attention" for kind in layer_types):
-            return WindowMiss(
-                reason="not every draft layer declares sliding_attention",
-                fixable_by_draft=True,
-            )
+            return WindowMiss(reason="not every draft layer declares sliding_attention")
         return None
 
     def _draft_window_layers(self) -> tuple:
@@ -1600,10 +1603,7 @@ class KVCacheConfigurator:
             return (
                 (),
                 None,
-                WindowMiss(
-                    reason=f"the draft's sliding window resolves to {window}",
-                    fixable_by_draft=True,
-                ),
+                WindowMiss(reason=f"the draft's sliding window resolves to {window}"),
             )
         return tuple(range(draft_model_config.num_hidden_layers)), window, None
 
@@ -1720,32 +1720,51 @@ class KVCacheConfigurator:
 
         if decision.placement is None:
             return decision
-        # PD transfer of a fused draft is validated only for drafts riding in
-        # the target's window sub-pools.
-        refusal = (
-            window_sharing_refusal(
-                placement=decision.placement,
-                profile=profile,
-                ctx=ctx,
-                window_miss=window_miss,
+        # PD carries a fused draft whose parts ride in the full sub-pool or in
+        # window sub-pools (the target's, or a draft-only window band): each is
+        # sent as a whole entry envelope with its own retained length.
+        refusal = None
+        if get_disagg().disaggregation_mode != "null":
+            refusal = window_sharing_refusal(placement=decision.placement, ctx=ctx)
+            parallel = get_parallel()
+            # Only drafts in the target's own window sub-pools were carried
+            # with attention DP or CP before.
+            leaves_target_windows = "full" in decision.placement.hosts() or bool(
+                decision.placement.own_bands(ctx.target_lifetimes)
             )
-            if get_disagg().disaggregation_mode != "null"
-            else None
-        )
+            if (
+                refusal is None
+                and leaves_target_windows
+                and (parallel.attn_dp_enabled or parallel.attn_cp_size != 1)
+            ):
+                refusal = (
+                    "attention DP is enabled."
+                    if parallel.attn_dp_enabled
+                    else f"attention CP size is {parallel.attn_cp_size}."
+                )
         if refusal is not None:
             return FusedDraftDecision(
                 declined=(
                     "PD disaggregation with unified memory supports a speculative "
-                    "draft only when all its layers share the target's "
-                    f"sliding-window sub-pools; {refusal}"
+                    "draft only when its layers ride in the full sub-pool or in "
+                    "sliding-window sub-pools (no recurrent state), without "
+                    f"attention DP or CP; {refusal}"
                 )
             )
+        note = decision.note
+        if (
+            note is None
+            and window_miss is not None
+            and "full" in decision.placement.hosts()
+        ):
+            note = f"the draft rides in the full sub-pool: {window_miss.reason}"
         return msgspec.structs.replace(
             decision,
             placement=msgspec.structs.replace(
                 decision.placement,
                 source=(draft_model_config.model_path, draft_model_config.revision),
             ),
+            note=note,
         )
 
     def _replayssm_spec_model(self) -> bool:
