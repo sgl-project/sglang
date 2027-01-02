@@ -2705,6 +2705,8 @@ class Envs:
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_FP8 = EnvBool(True)
+    # Coalesced single-pass gfx950 HIP segmented reduce for balanced full-layer verify; =0 falls back to Triton.
+    SGLANG_ROCM_MUSE_HIP_SEG_REDUCE = EnvBool(True)
     # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
     # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
