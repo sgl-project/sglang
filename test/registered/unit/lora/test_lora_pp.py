@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -26,8 +27,11 @@ maybe_stub_sgl_kernel()
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import EMPTY_SLOT, LoRAMemoryPool
 from sglang.srt.lora.utils import LoRAType
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
@@ -41,7 +45,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import FakeReq
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -89,6 +97,19 @@ class TestAllPPLoras(CustomTestCase):
         self.assertCountEqual(
             map(id, scheduler._get_all_pp_reqs()), map(id, [decoding, base, launched])
         )
+        scheduler.running_batch = _batch(
+            _req("single"), _req(None), _req("done", finished=True)
+        )
+        scheduler.chunked_reqs = [_req("chunked"), _req("chunked_done", finished=True)]
+        with get_parallel().override(pp_size=2):
+            self.assertEqual(
+                scheduler._get_running_loras(),
+                {"decoding", None, "launched", "chunked"},
+            )
+        with get_parallel().override(pp_size=1):
+            self.assertEqual(
+                scheduler._get_running_loras(), {"single", None, "chunked"}
+            )
 
         scheduler.enable_lora = True
         scheduler.tp_worker = SimpleNamespace(
@@ -234,7 +255,7 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         manager.fetch_new_loras({"live"})
         manager.fetch_new_loras({"idle"})
 
-        manager.fetch_new_loras({"new"}, pp_loras={"live"})
+        manager.fetch_new_loras({"new"}, retain_loras={"live"})
 
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"live", "new"})
 
@@ -242,9 +263,150 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         manager = _lora_manager(slots=2)
         manager.fetch_new_loras({"a", "b"})
 
-        manager.fetch_new_loras({"c", "d"}, pp_loras={"a", "b"})
+        manager.fetch_new_loras({"c", "d"}, retain_loras={"a", "b"})
 
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"c", "d"})
+
+    def test_mandatory_running_loras_asserts_on_overflow(self):
+        """Mandatory running_loras (used by overlap loading) must stay strict."""
+        manager = _lora_manager(slots=2)
+        manager.fetch_new_loras({"a", "b"})
+
+        with self.assertRaises(AssertionError):
+            manager.fetch_new_loras({"c"}, {"a", "b"})
+
+    def test_retain_loras_skips_non_resident_adapters_without_loading(self):
+        """Best-effort retention must not trigger H2D loads for non-resident hints."""
+        manager = _lora_manager(slots=3)
+        loads = []
+        manager.memory_pool.load_lora_weight_to_buffer = lambda uid, *_args: (
+            loads.append(uid)
+        )
+        manager.fetch_new_loras({"live", "idle"})
+        loads.clear()
+
+        manager.fetch_new_loras({"new"}, retain_loras={"live", "not_loaded"})
+
+        self.assertEqual(loads, ["new"])
+        self.assertEqual(
+            set(manager.memory_pool.uid_to_buffer_id), {"live", "idle", "new"}
+        )
+
+    def test_partial_fit_retains_resident_live_adapter_over_idle(self):
+        """When only a subset of live adapters fits alongside new_loras, keep
+        as many as fit rather than dropping all hints and keeping an idle slot."""
+        manager = _lora_manager(slots=3)
+        manager.fetch_new_loras({"live_a"})
+        manager.fetch_new_loras({"live_b"})
+        manager.fetch_new_loras({"idle"})
+
+        manager.fetch_new_loras({"new1", "new2"}, retain_loras={"live_a", "live_b"})
+
+        self.assertEqual(
+            set(manager.memory_pool.uid_to_buffer_id), {"live_a", "new1", "new2"}
+        )
+
+    def test_prefill_keeps_lexicographically_earlier_running_adapter(self):
+        """A prefill batch must not evict an adapter still needed by the paused
+        decode batch even when deterministic LRU ordering marked it older."""
+        manager = _lora_manager(slots=2)
+        loads = []
+        manager.memory_pool.load_lora_weight_to_buffer = lambda uid, *_args: (
+            loads.append(uid)
+        )
+
+        # Decode loads both adapters; lexicographic sort marks "long" older than "short0".
+        manager.fetch_new_loras({"long", "short0"})
+        self.assertEqual(loads, ["long", "short0"])
+
+        # "short0" finishes; prefill of "short1" must evict idle "short0", keeping "long".
+        manager.fetch_new_loras({"short1"}, retain_loras={"long"})
+        self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"long", "short1"})
+
+        # Next decode must not reload "long".
+        manager.fetch_new_loras({"long", "short1"})
+        self.assertEqual(loads.count("long"), 1)
+
+    def test_base_model_and_pinned_adapter_boundaries(self):
+        """Active base-model slots stay resident over idle adapters, idle base
+        slots yield to active adapters, and pinned slots cap retention."""
+        manager = _lora_manager(slots=2)
+        manager.fetch_new_loras({None, "idle"})
+        manager.fetch_new_loras({"new"}, retain_loras={None})
+        self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {None, "new"})
+
+        manager.fetch_new_loras({"next"}, retain_loras={"new"})
+        self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"new", "next"})
+
+        pinned_manager = _lora_manager(slots=2)
+        pinned_manager.lora_refs = {
+            "pinned": LoRARef("pinned", "pinned", "/p", pinned=True),
+            "live": LoRARef("live", "live", "/l", pinned=False),
+            "new": LoRARef("new", "new", "/n", pinned=False),
+        }
+        pinned_manager.num_pinned_loras = 1
+        pinned_manager.fetch_new_loras({"pinned", "live"})
+        pinned_manager.fetch_new_loras({"new"}, retain_loras={"live"})
+        self.assertEqual(
+            set(pinned_manager.memory_pool.uid_to_buffer_id), {"pinned", "new"}
+        )
+
+    def test_forward_batch_init_new_forwards_running_loras_to_pool(self):
+        """ForwardBatch.init_new must forward running_loras to fetch_new_loras
+        so single-stage prefills preserve paused decode adapters in the pool."""
+        manager = _lora_manager(slots=2)
+        manager.attn_dp_enabled = False
+        manager.prepare_lora_batch = lambda _fb: None
+        manager.fetch_new_loras({"long", "short0"})
+
+        req = Req("r1", "", array("q", range(4)), SamplingParams(max_new_tokens=4))
+        req.lora_id = "short1"
+        req.sampling_params.normalize(None)
+        req.refresh_fill_ids()
+        req.extend_end = 4
+        batch = ScheduleBatch(
+            reqs=[req],
+            device="cpu",
+            model_config=SimpleNamespace(is_encoder_decoder=False, is_matryoshka=False),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.arange(1),
+            req_pool_indices_cpu=torch.arange(1),
+            seq_lens=torch.tensor([4]),
+            seq_lens_cpu=torch.tensor([4]),
+            seq_lens_sum=4,
+            orig_seq_lens=torch.tensor([4]),
+            out_cache_loc=torch.arange(4),
+            prefix_lens=[0],
+            extend_lens=[4],
+            extend_num_tokens=4,
+            extend_logprob_start_lens=[0],
+        )
+        runner = SimpleNamespace(
+            device="cpu",
+            is_draft_worker=False,
+            model_config=SimpleNamespace(
+                requires_mm_token_modalities=False, model_is_mrope=False
+            ),
+            runner_ids=mock.MagicMock(),
+            prefill_attention_backend_str="torch_native",
+            ngram_embedding_manager=SimpleNamespace(enabled=False),
+            lora_manager=manager,
+            attn_backend=mock.MagicMock(),
+            attn_tp_sequence_sharded=lambda _: False,
+        )
+        with get_context().override_server_args(
+            device="cpu", enable_lora_overlap_loading=False
+        ):
+            ForwardBatch.init_new(
+                batch,
+                runner,
+                capture_hidden_mode=CaptureHiddenMode.NULL,
+                return_hidden_states_before_norm=False,
+                running_loras={"long"},
+            )
+        self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"long", "short1"})
 
 
 # A 4-layer model on two PP stages: the first holds embed_tokens and layers 0-1,
