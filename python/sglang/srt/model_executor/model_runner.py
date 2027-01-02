@@ -415,6 +415,8 @@ class ModelRunner:
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
     execution_config: Optional[ModelExecutionConfig] = None
+    # Keep every decode graph input out of the shared buffer pool.
+    private_graph_inputs: bool = False
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
@@ -526,6 +528,7 @@ class ModelRunner:
             get_spec().speculative_algorithm
         )
         self.capture_tail_hooks = []
+        self.dflash_verify_epilogue = None
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
         # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
