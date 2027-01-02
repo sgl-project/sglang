@@ -234,6 +234,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         created = int(time.time())
 
         # State tracking for streaming
+        response_ids = {}
         stream_offsets = {}
         n_prev_tokens = {}
         n_prev_token_ids = {}
@@ -261,6 +262,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 index = content.get("index", 0)
 
                 text = content["text"]
+                response_ids[index] = content["meta_info"]["id"]
                 prompt_tokens[index] = content["meta_info"].get("prompt_tokens", 0)
                 completion_tokens[index] = content["meta_info"].get(
                     "completion_tokens", 0
@@ -457,17 +459,14 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         )
                         yield f"data: {hidden_states_chunk.model_dump_json()}\n\n"
 
+            # Results arrive in any order; use choice 0, like the buffered response.
             sglext_routed = None
-            if request.return_routed_experts and routed_experts:
-                sglext_routed = next(
-                    (v for v in routed_experts.values() if v is not None), None
-                )
+            if request.return_routed_experts:
+                sglext_routed = routed_experts.get(0)
 
             sglext_cached_tokens_details = None
-            if request.return_cached_tokens_details and cached_tokens_details:
-                first_details = next(
-                    (v for v in cached_tokens_details.values() if v is not None), None
-                )
+            if request.return_cached_tokens_details:
+                first_details = cached_tokens_details.get(0)
                 if first_details is not None:
                     sglext_cached_tokens_details = cached_tokens_details_from_dict(
                         first_details
@@ -494,7 +493,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 ]
             ):
                 sglext_chunk = CompletionStreamResponse(
-                    id=content["meta_info"]["id"],
+                    id=response_ids[0],
                     created=created,
                     object="text_completion",
                     choices=[],  # sglext is at response level

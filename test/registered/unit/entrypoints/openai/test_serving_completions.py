@@ -587,6 +587,55 @@ class ServingCompletionTestCase(unittest.TestCase):
             },
         )
 
+    def test_streaming_batch_sglext_matches_buffered_response(self):
+        """The streamed sglext event describes choice 0 in any arrival order."""
+        req = CompletionRequest(
+            model="x",
+            prompt=["first", "second", "third"],
+            max_tokens=1,
+            stream=True,
+            return_routed_experts=True,
+            return_cached_tokens_details=True,
+        )
+        adapted_request, _ = self.sc._convert_to_internal_request(req)
+
+        for first_experts in ("cHJvbXB0LTA=", None):
+            ret = [
+                {
+                    "text": f"text-{index}",
+                    "meta_info": _cached_response_meta(
+                        id=f"cmpl-{index}",
+                        weight_version="default",
+                        cached_tokens_details={"device": index, "host": 0},
+                        routed_experts=experts,
+                    ),
+                    "index": index,
+                }
+                for index, experts in enumerate(
+                    [first_experts, "cHJvbXB0LTE=", "cHJvbXB0LTI="]
+                )
+            ]
+            buffered = self.sc._build_completion_response(req, ret, 0).model_dump()
+
+            for order in ((0, 1, 2), (1, 0, 2), (2, 1, 0)):
+                with self.subTest(first_experts=first_experts, order=order):
+
+                    async def mock_generate(*args, _order=order, **kwargs):
+                        for index in _order:
+                            yield ret[index]
+
+                    self.sc.tokenizer_manager.generate_request = mock_generate
+                    chunks = [
+                        json.loads(chunk[len("data: ") :])
+                        for chunk in self._collect_stream(adapted_request, req)
+                        if chunk.strip() != "data: [DONE]"
+                    ]
+                    events = [chunk for chunk in chunks if "sglext" in chunk]
+
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0]["id"], buffered["id"])
+                    self.assertEqual(events[0]["sglext"], buffered["sglext"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
