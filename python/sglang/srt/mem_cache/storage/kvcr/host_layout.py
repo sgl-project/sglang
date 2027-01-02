@@ -145,7 +145,13 @@ class StorageKeyAdapter:
 
 
 def resume_boundaries(page_exists: list[bool], *, trailing: int | None) -> list[int]:
-    """A missing checkpoint creates holes, not a monotonically shrinking prefix."""
+    """A missing checkpoint creates holes, not a monotonically shrinking prefix.
+
+    The trailing branch counts a run of consecutive hits ending at each page.
+    ``all(page_exists[end-trailing:end])`` is true exactly when that run reaches
+    the window length, so one pass replaces the per-end O(trailing) slice: the
+    whole function is O(N) instead of O(N * trailing).
+    """
     if trailing is None:
         boundary = next(
             (i for i, hit in enumerate(page_exists) if not hit), len(page_exists)
@@ -153,8 +159,13 @@ def resume_boundaries(page_exists: list[bool], *, trailing: int | None) -> list[
         return list(range(1, boundary + 1))
     if trailing < 1:
         raise ValueError("Trailing windows must contain at least one page")
-    return [
-        end
-        for end in range(1, len(page_exists) + 1)
-        if all(page_exists[max(0, end - trailing) : end])
-    ]
+
+    boundaries: list[int] = []
+    run = 0  # consecutive hits ending at the current page (1-indexed end)
+    for end in range(1, len(page_exists) + 1):
+        run = run + 1 if page_exists[end - 1] else 0
+        # The trailing window of the first (trailing-1) positions clamps to the
+        # prefix start; a run of ``end`` hits there covers the whole [0, end).
+        if run >= trailing or run >= end:
+            boundaries.append(end)
+    return boundaries
