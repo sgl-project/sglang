@@ -2734,6 +2734,12 @@ class Envs:
     # Row cap of the joint router + pooler GEMM; above 64 rows only the joint form (BM 128 row-major tile) serves.
     SGLANG_ROCM_MUSE_JOINT_ROUTER_MAX_ROWS = EnvInt(128)
     SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY = EnvBool(True)
+    # EP8 compact A4 verify experts at 16-128 rows (gfx950, 32 local experts, only the a4w4 preshuffled weights kept,
+    # pre-quantized input): narrower N tiles below 56 rows, one gate/up + down launch from 56; bitwise the default.
+    SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N = EnvBool(False)
+    # EP4 compact A4 verify experts at 16-136 rows (gfx950, 64 local experts, the same conditions): narrower N tiles
+    # at 16 rows, one gate/up + down launch from 24 with 1024-wide down K tiles; bitwise the default.
+    SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N_EP4 = EnvBool(False)
     SGLANG_ROCM_MUSE_A4W4_MOE = EnvBool(True)
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
@@ -2741,6 +2747,10 @@ class Envs:
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Overlap the Ulysses all-to-all chunks with QKV / O projections on a side stream.
     SGLANG_ROCM_MUSE_ULYSSES_PIPELINE = EnvBool(True)
+    # TP8 only, 16-88 rows (between the one-shot form below 16 and the two-stage form from 128, where the unfused
+    # pair runs): a column-split fused finalize + two-shot all-reduce. Bitwise the FlyDSL finalize plus a rank-order
+    # FP32 sum, which is what aiter's two-shot all-reduce computes at these sizes. Needs COMPACT_A4_VERIFY.
+    SGLANG_ROCM_MUSE_FINALIZE_AR_TWOSHOT = EnvBool(False)
     # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
     # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)

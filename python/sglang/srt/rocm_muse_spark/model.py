@@ -2723,6 +2723,15 @@ class MuseSparkTextForCausalLM(nn.Module):
                         "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
                         len(placed),
                     )
+            if mxfp4_moe.COMPACT_A4_SPLIT_N:
+                # Partially quantized checkpoints keep some MoE layers in BF16 (no a4w4 state).
+                mxfp4_moe.prepare_compact_a4_split_n(
+                    [
+                        moe
+                        for moe in moe_layers
+                        if isinstance(moe.experts, MuseSpark1xMxfp4Experts)
+                    ]
+                )
         for moe in moe_layers:
             for proj in (moe.pre_expert_proj, moe.post_expert_proj):
                 if proj is not None:
