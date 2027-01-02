@@ -41,7 +41,7 @@ def _server_args(conc: int) -> list:
         f"""
         --tp 2 --attention-backend aiter --trust-remote-code
         --model-loader-extra-config '{{"enable_multithread_load": true}}'
-        --watchdog-timeout 1200 --mem-fraction-static 0.8
+        --watchdog-timeout 1200 --mem-fraction-static 0.68
         --max-running-requests {conc}
         --kv-cache-dtype fp8_e4m3 --disable-radix-cache
         --speculative-algorithm EAGLE --speculative-num-steps 3

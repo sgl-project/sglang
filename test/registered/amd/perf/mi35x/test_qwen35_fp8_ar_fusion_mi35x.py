@@ -71,7 +71,7 @@ COMMON_ARGS: List[str] = [
     "--chunked-prefill-size",
     "8192",
     "--mem-fraction-static",
-    "0.8",
+    "0.68",
     "--disable-radix-cache",
     "--enable-aiter-allreduce-fusion",
     "--model-loader-extra-config",

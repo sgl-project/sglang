@@ -41,6 +41,7 @@ class TestGrok2EvalMI35x(unittest.TestCase):
             GROK2_MODEL_PATH,
             GROK2_TOKENIZER_PATH,
             int4_weight="0",
+            mem_fraction_static="0.72",
         )
 
 

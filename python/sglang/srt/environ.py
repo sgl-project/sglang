@@ -1467,14 +1467,6 @@ class Envs:
     # launch, which on the fixed-slot decode instance also MXFP8-quantizes the MoE input for
     # MegaMoEV2.forward_prequant (layers/moe/mega_moe_dsv4_router.py). Routing is bit-equal.
     SGLANG_HIP_DSV4_MEGA_MOE_ROUTER = EnvBool(False)
-    # Above 8192 tokens of context, aiter's non-static workspace is large enough
-    # that mem_fraction_static is scaled by 0.85 to leave room for it. Set this to
-    # honor an explicitly passed --mem-fraction-static instead. Off by default:
-    # the reserve is load-bearing, and skipping it OOMs long-context aiter serving
-    # that fits comfortably with it (67.32 GiB request against 47.40 GiB free on a
-    # 288 GB MI355 in nightly-4-gpu-mi35x-minimax-m3). Worth setting only when the
-    # scaled fraction is itself too small to hold the model weights.
-    SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION = EnvBool(False)
     # Select the AITER MLA kernel for decode: "asm" (aiter.mla.mla_decode_fwd),
     # "gluon" (aiter mla_gluon where prefer_mla_gluon_decode holds, else ASM) or
     # "triton" (aiter.ops.triton.attention.mla.mla_decode_fwd, not sglang's
@@ -3215,6 +3207,18 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
+    ),
+    # Opt-in that made aiter keep an explicit --mem-fraction-static. That is
+    # now unconditional: the 0.85 reserve applies only to the automatic
+    # fraction. Setting this (including to 0) does not restore the old scale
+    # of an explicit value; pass a smaller --mem-fraction-static instead.
+    "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION": _DeprecatedEnv(
+        note=(
+            "An explicit --mem-fraction-static is always used as-is with the "
+            "aiter backend. The 0.85 workspace reserve applies only when "
+            "--mem-fraction-static is left unset, and setting this variable "
+            "no longer changes that. Unset it."
+        ),
     ),
     "SGLANG_SWA_RETAIN_WINDOWS_ONLY": _DeprecatedEnv(
         note="Unpublished requests now retain each checkpoint window automatically."

@@ -303,7 +303,6 @@ export const agentxMi355x = {
               env: {
                 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM: "0",
                 MUSE_MOE_BACKEND: "flydsl",
-                SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION: "1",
                 SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS: "1",
                 SGLANG_TIMEOUT_KEEP_ALIVE: "900",
                 SGLANG_USE_AITER: "1",

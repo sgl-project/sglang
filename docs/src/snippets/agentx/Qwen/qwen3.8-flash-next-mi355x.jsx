@@ -128,7 +128,6 @@ export const agentxMi355x = {
           nodes_per_worker: 1,
           cmd: "sglang serve",
           env: {
-            SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION: "1",
             SGLANG_TIMEOUT_KEEP_ALIVE: "1800",
             SGLANG_USE_AITER: "1",
           },
@@ -319,7 +318,6 @@ export const agentxMi355x = {
           cmd: "sglang serve",
           env: {
             AITER_GDR_FLYDSL: "1",
-            SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION: "1",
             SGLANG_USE_AITER: "1",
           },
           args: [

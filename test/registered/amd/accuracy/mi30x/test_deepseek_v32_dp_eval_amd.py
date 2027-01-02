@@ -54,7 +54,7 @@ class TestDeepseekV32DP(CustomTestCase):
             "--chunked-prefill-size",
             "131072",
             "--mem-fraction-static",
-            "0.85",
+            "0.72",
             "--model-loader-extra-config",
             '{"enable_multithread_load": true}',
             "--watchdog-timeout",

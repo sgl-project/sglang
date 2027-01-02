@@ -77,7 +77,7 @@ COMMON_ARGS: List[str] = [
     "4",
     "--trust-remote-code",
     "--mem-fraction-static",
-    "0.765",
+    "0.65",
     "--disable-radix-cache",
     "--prefill-attention-backend",
     "aiter",
