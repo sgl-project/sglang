@@ -547,6 +547,13 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         )
         self._forward_method = self.dispatch_forward()
 
+    def __getstate__(self):
+        # Cached FP32 copies contain weak references and cannot be pickled.
+        state = super().__getstate__()
+        state.pop("_weight_fp32_cache", None)
+        state.pop("_bias_fp32_cache", None)
+        return state
+
     def _cached_fp32_param(
         self, attr: str, param: torch.Tensor | None, device: torch.device
     ) -> torch.Tensor | None:
