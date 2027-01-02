@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import threading
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -12,7 +13,10 @@ from transformers import Glm4vProcessor, Glm4vVideoProcessor, PreTrainedTokenize
 
 from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.mrope_rope_index import _glm4v_uses_mrope
+from sglang.srt.multimodal.mrope_rope_index import (
+    _glm4v_uses_mrope,
+    get_rope_index_glm4v,
+)
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
@@ -403,6 +407,306 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
     )
+
+
+def test_glm4v_build_input_ids_mixed_modalities_and_boundaries():
+    """Verify build_input_ids preserves modality order, IMAGE > VIDEO > AUDIO precedence, and boundary checks."""
+    processor = _processor()
+    processor.hf_config = SimpleNamespace(
+        vision_config=SimpleNamespace(spatial_merge_size=2)
+    )
+    processor.VIDEO_TOKEN_ID = 100
+    processor.audio_token_id = 103
+
+    assert processor.build_input_ids([]) == ([], [], [])
+    assert processor.build_input_ids([99]) == ([99], [], [])
+    assert processor.build_input_ids([99, 1, 2]) == ([99, 1, 2], [], [])
+
+    # Mixed video, audio, and image placeholders out of scan order.
+    prompt = [1, 10, 100, 11, 2, 12, 103, 13, 3, 14, 99, 15, 4]
+    input_ids, offsets, modality_list = processor.build_input_ids(
+        prompt,
+        img_grid_thw=torch.tensor([[1, 4, 4]]),
+        video_grid_thw=torch.tensor([[1, 2, 4]]),
+        audio_seq_lens=torch.tensor([3]),
+    )
+    assert input_ids == [
+        1,
+        10,
+        100,
+        100,
+        11,
+        2,
+        12,
+        103,
+        103,
+        103,
+        13,
+        3,
+        14,
+        99,
+        99,
+        99,
+        99,
+        15,
+        4,
+    ]
+    assert offsets == [(2, 3), (7, 9), (13, 16)]
+    assert modality_list == [Modality.VIDEO, Modality.AUDIO, Modality.IMAGE]
+
+    # Shared token ID precedence: IMAGE > VIDEO > AUDIO.
+    processor.IM_TOKEN_ID = processor.VIDEO_TOKEN_ID = processor.audio_token_id = 99
+    assert processor.build_input_ids(
+        [10, 99, 11], img_grid_thw=torch.tensor([[1, 2, 4]])
+    ) == ([10, 99, 99, 11], [(1, 2)], [Modality.IMAGE])
+
+    processor.IM_TOKEN_ID = None
+    assert processor.build_input_ids(
+        [10, 99, 11], video_grid_thw=torch.tensor([[1, 2, 4]])
+    ) == ([10, 99, 99, 11], [(1, 2)], [Modality.VIDEO])
+
+    # Adjacent media tokens violate cur_idx <= mm_start_idx.
+    processor.IM_TOKEN_ID = 99
+    processor.VIDEO_TOKEN_ID = 100
+    processor.audio_token_id = None
+    with pytest.raises(AssertionError):
+        processor.build_input_ids(
+            [10, 99, 99, 11], img_grid_thw=torch.tensor([[1, 2, 2], [1, 2, 2]])
+        )
+
+
+def _reference_get_rope_index_glm4v(
+    input_ids, hf_config, image_grid_thw, video_grid_thw, attention_mask=None
+):
+    image_token_id = hf_config.image_token_id
+    video_start_token_id = hf_config.video_start_token_id
+    video_end_token_id = hf_config.video_end_token_id
+    merge = hf_config.vision_config.spatial_merge_size
+
+    mask = (
+        torch.ones_like(input_ids)
+        if attention_mask is None
+        else attention_mask.to(input_ids.device)
+    )
+    position_ids = torch.ones(
+        (3, input_ids.shape[0], input_ids.shape[1]),
+        dtype=input_ids.dtype,
+        device=input_ids.device,
+    )
+    deltas = []
+    image_index = video_index = video_group_index = 0
+
+    for i, ids in enumerate(input_ids):
+        curr_mask = mask[i]
+        in_video = False
+        token_types = []
+        for token in ids[curr_mask == 1].tolist():
+            if token == video_start_token_id:
+                in_video = True
+            elif token == video_end_token_id:
+                in_video = False
+            token_types.append(
+                ("video" if in_video else "image")
+                if token == image_token_id
+                else "text"
+            )
+
+        llm_pos_ids_list = []
+        video_frame_num = 1
+        for modality, group in itertools.groupby(token_types):
+            st_idx = llm_pos_ids_list[-1].max().item() + 1 if llm_pos_ids_list else 0
+            if modality == "image":
+                t, h, w = (int(x) for x in image_grid_thw[image_index])
+                grid = torch.meshgrid(
+                    torch.arange(t),
+                    torch.arange(h // merge),
+                    torch.arange(w // merge),
+                    indexing="ij",
+                )
+                llm_pos_ids_list.append(
+                    torch.stack([g.reshape(-1) for g in grid]).to(
+                        device=input_ids.device, dtype=input_ids.dtype
+                    )
+                    + st_idx
+                )
+                image_index += 1
+                video_frame_num = 1
+            elif modality == "video":
+                t = video_frame_num
+                _, h, w = (int(x) for x in video_grid_thw[video_index])
+                grid = torch.meshgrid(
+                    torch.arange(t),
+                    torch.arange(h // merge),
+                    torch.arange(w // merge),
+                    indexing="ij",
+                )
+                llm_pos_ids_list.append(
+                    torch.stack([g.reshape(-1) for g in grid]).to(
+                        device=input_ids.device, dtype=input_ids.dtype
+                    )
+                    + st_idx
+                )
+                video_group_index += 1
+                if video_group_index >= int(video_grid_thw[video_index][0]):
+                    video_index += 1
+                    video_group_index = 0
+                video_frame_num += 1
+            else:
+                text_len = sum(1 for _ in group)
+                llm_pos_ids_list.append(
+                    torch.arange(
+                        text_len, device=input_ids.device, dtype=input_ids.dtype
+                    )
+                    .view(1, -1)
+                    .expand(3, text_len)
+                    + st_idx
+                )
+                video_frame_num = 1
+
+        llm_positions = torch.cat(llm_pos_ids_list, dim=1)
+        position_ids[:, i, curr_mask == 1] = llm_positions
+        deltas.append(llm_positions.max() + 1 - input_ids.shape[1])
+
+    return position_ids, torch.tensor(deltas, device=input_ids.device).unsqueeze(1)
+
+
+def _glm4v_rope_cfg(
+    image_token_id=99, video_start_token_id=101, video_end_token_id=102
+):
+    return SimpleNamespace(
+        image_token_id=image_token_id,
+        video_start_token_id=video_start_token_id,
+        video_end_token_id=video_end_token_id,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+
+@pytest.mark.parametrize(
+    "cfg, rows, mask, image_grid, video_grid",
+    [
+        pytest.param(
+            _glm4v_rope_cfg(),
+            [
+                [0, 0, 1, 2]
+                + [99] * 6
+                + [3, 101, 4]
+                + [99] * 4
+                + [5]
+                + [99] * 4
+                + [102, 6],
+                [101, 7, 99, 99, 8, 99, 99, 102, 9, 10, 99, 99]
+                + list(range(11, 20))
+                + [0, 0, 0],
+            ],
+            [[0, 0] + [1] * 22, [1] * 21 + [0, 0, 0]],
+            [[1, 4, 6], [1, 2, 4]],
+            [[2, 4, 4], [2, 2, 4]],
+            id="batched-left-right-padded",
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(),
+            [[1] + [99] * 6 + [2, 101, 3] + [99] * 4 + [4] + [99] * 4 + [102, 5]],
+            None,
+            [[1, 4, 6]],
+            [[2, 4, 4]],
+            id="unmasked-mixed",
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(), [[42]], None, [[1, 2, 2]], None, id="single-text"
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(), [[99]], None, [[1, 2, 2]], None, id="single-image"
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(),
+            [[102, 1, 101, 2, 101, 99, 99, 102, 3, 99, 99, 4, 101, 99, 99, 5]],
+            None,
+            [[1, 2, 4]],
+            [[1, 2, 4], [1, 2, 4]],
+            id="stray-nested-unclosed-video-markers",
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(video_start_token_id=101, video_end_token_id=101),
+            [[1, 101, 99, 99, 101, 99, 99, 2]],
+            None,
+            None,
+            [[2, 2, 4]],
+            id="video-end-equals-video-start",
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(video_start_token_id=99, video_end_token_id=102),
+            [[1, 99, 99, 102, 2]],
+            None,
+            None,
+            [[1, 2, 4]],
+            id="video-start-equals-image-token",
+        ),
+        pytest.param(
+            _glm4v_rope_cfg(video_start_token_id=101, video_end_token_id=99),
+            [[1, 101, 99, 2]],
+            None,
+            [[1, 2, 2]],
+            None,
+            id="video-end-equals-image-token",
+        ),
+    ],
+)
+def test_get_rope_index_glm4v_matches_reference(
+    cfg, rows, mask, image_grid, video_grid
+):
+    """Vectorized GLM-4V M-RoPE indexing must match the token-by-token reference."""
+    input_ids = torch.tensor(rows, dtype=torch.long)
+    attention_mask = torch.tensor(mask, dtype=torch.long) if mask is not None else None
+    image_grid_thw = (
+        torch.tensor(image_grid, dtype=torch.long) if image_grid is not None else None
+    )
+    video_grid_thw = (
+        torch.tensor(video_grid, dtype=torch.long) if video_grid is not None else None
+    )
+
+    pos, delta = get_rope_index_glm4v(
+        input_ids=input_ids,
+        hf_config=cfg,
+        image_grid_thw=image_grid_thw,
+        video_grid_thw=video_grid_thw,
+        attention_mask=attention_mask,
+    )
+    ref_pos, ref_delta = _reference_get_rope_index_glm4v(
+        input_ids=input_ids,
+        hf_config=cfg,
+        image_grid_thw=image_grid_thw,
+        video_grid_thw=video_grid_thw,
+        attention_mask=attention_mask,
+    )
+    assert torch.equal(pos, ref_pos)
+    assert torch.equal(delta, ref_delta)
+
+
+def test_get_rope_index_glm4v_all_masked_row():
+    """An all-masked batch row keeps position 1 and delta 1 - seq_len without affecting later rows."""
+    cfg = _glm4v_rope_cfg()
+    input_ids = torch.tensor([[1, 99, 99, 2], [3, 99, 99, 4]], dtype=torch.long)
+    attention_mask = torch.tensor([[0, 0, 0, 0], [1, 1, 1, 1]], dtype=torch.long)
+    image_grid_thw = torch.tensor([[1, 2, 4]], dtype=torch.long)
+
+    pos, delta = get_rope_index_glm4v(
+        input_ids=input_ids,
+        hf_config=cfg,
+        image_grid_thw=image_grid_thw,
+        video_grid_thw=None,
+        attention_mask=attention_mask,
+    )
+    assert torch.equal(pos[:, 0, :], torch.ones((3, 4), dtype=torch.long))
+    assert delta[0, 0].item() == 1 - 4
+    ref_pos, ref_delta = _reference_get_rope_index_glm4v(
+        input_ids=input_ids[1:2],
+        hf_config=cfg,
+        image_grid_thw=image_grid_thw,
+        video_grid_thw=None,
+        attention_mask=attention_mask[1:2],
+    )
+    assert torch.equal(pos[:, 1:2, :], ref_pos)
+    assert torch.equal(delta[1:2], ref_delta)
 
 
 @pytest.mark.parametrize(
