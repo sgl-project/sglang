@@ -82,6 +82,12 @@ class TestSamplingMaskValidation(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, "top_logprobs"):
                         self.manager._validate_one_request(req, req.input_ids)
 
+    def test_zero_token_generation_rejected_before_scheduler(self):
+        """Text that tokenizes to zero tokens must be a client error, not a crash."""
+        req = GenerateReqInput(text="", sampling_params={})
+        with self.assertRaisesRegex(ValueError, "input is empty"):
+            self.manager._validate_one_request(req, [])
+
     def test_packed_decision_layout_rejects_misaligned_reads_before_scheduling(self):
         self.manager.model_config.hf_config = SimpleNamespace(
             mask_token_id=100, state_end_token_id=101
