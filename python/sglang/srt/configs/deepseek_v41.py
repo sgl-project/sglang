@@ -1,6 +1,8 @@
-"""Translate DeepSeek V4.1 HF configs to the runtime's flat config schema."""
+"""DeepSeek V4 and V4.1 Hugging Face configs for the runtime's flat schema."""
 
 from transformers import DeepseekV3Config, PretrainedConfig
+
+DSV4_TARGET_ARCHS = ("DeepseekV4ForCausalLM", "NexN3ForCausalLM")
 
 _VISION_FIELDS = {
     "num_hidden_layers": "vision_n_layers",
@@ -38,6 +40,26 @@ def normalize_deepseek_v41_config(values):
     if values.get("architectures") == ["DeepseekV41ForCausalLM"]:
         values["architectures"] = ["DeepseekV4ForCausalLM"]
     return values
+
+
+class _DeepseekV4ConfigAlias(DeepseekV3Config):
+    model_type = "deepseek_v4"
+    hc_pre_from_prev_sublayer = False
+    # V4 normalizes each attention query head (weightless rmsnorm) before RoPE.
+    q_head_norm = True
+    kv_source_layer_ids = ()
+    index_source_layer_ids = ()
+    candidate_source_layer_id = -1
+    candidate_topk_blocks = 0
+    candidate_block_size = 0
+    engram_layer_ids = ()
+    engram_num_embeddings = ()
+    engram_max_ngram_size = 1
+    engram_vocab_size = 0
+    engram_n_heads = 0
+    engram_head_dim = 0
+    engram_pad_token_id = 2
+    engram_compressed_vocab_size = 0
 
 
 class DeepseekV41Config(DeepseekV3Config):
