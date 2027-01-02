@@ -607,13 +607,13 @@ class K2VLMultiModalProjector(nn.Module):
             self.hidden_size,
             self.hidden_size,
             bias=True,
-            prefix=add_prefix(prefix, "linear_1"),
+            prefix=add_prefix("linear_1", prefix),
         )
         self.linear_2 = ReplicatedLinear(
             self.hidden_size,
             config.text_hidden_size,
             bias=True,
-            prefix=add_prefix(prefix, "linear_2"),
+            prefix=add_prefix("linear_2", prefix),
         )
         self.act = nn.GELU()
 

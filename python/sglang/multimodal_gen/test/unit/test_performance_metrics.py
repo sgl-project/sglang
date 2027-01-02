@@ -758,7 +758,10 @@ def test_worker_releases_the_probe_pool_before_the_next_request(monkeypatch):
     import sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a as ipc_a2a_module
 
     calls = []
-    fake_device = SimpleNamespace(empty_cache=lambda: calls.append("empty_cache"))
+    fake_device = SimpleNamespace(
+        empty_cache=lambda: calls.append("empty_cache"),
+        is_available=lambda: False,
+    )
     monkeypatch.setattr(
         gpu_worker_module.torch, "get_device_module", lambda: fake_device
     )
@@ -785,7 +788,10 @@ def test_worker_releases_the_probe_pool_before_the_next_request(monkeypatch):
 
 def test_worker_keeps_the_pool_when_no_probe_ran(monkeypatch):
     calls = []
-    fake_device = SimpleNamespace(empty_cache=lambda: calls.append("empty_cache"))
+    fake_device = SimpleNamespace(
+        empty_cache=lambda: calls.append("empty_cache"),
+        is_available=lambda: False,
+    )
     monkeypatch.setattr(
         gpu_worker_module.torch, "get_device_module", lambda: fake_device
     )
@@ -1106,6 +1112,7 @@ def _residency_report_worker(
     worker.rank = 0
     worker.is_output_rank = True
     worker._auto_residency_reference_request_duration_ns = None
+    worker._auto_residency_reference_probe_duration_ns = None
     worker._auto_residency_reference_peak_bytes = None
     worker._auto_residency_reference_phase_peaks = {}
     worker._auto_residency_reference_stage_duration_ns = {}
@@ -1627,6 +1634,7 @@ class _StubLayerwiseHintManager:
         self.layers_attr_str = layers_attr_str
         self._tensors = layer_tensors
         self.num_layers = len(layer_tensors)
+        self.prefetch_size = 1
         self.resident_layers = resident_layers
         self.residency_policy = "leading"
         self.pin_budget = HostPinBudget(available_bytes=0, reserve_bytes=0)
@@ -1714,7 +1722,7 @@ def _residency_manager_stubs():
             gpu_worker_module,
             "get_global_component_residency_manager",
             return_value=SimpleNamespace(
-                components_with_mixed_use_dtypes=lambda *_args: set()
+                component_use_dtypes=lambda *_args: {},
             ),
         ),
         patch.object(
