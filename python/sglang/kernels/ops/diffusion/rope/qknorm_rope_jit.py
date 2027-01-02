@@ -45,6 +45,7 @@ def _jit_qknorm_rope_module(
     out_of_place: bool = False,
     half_warp: bool = True,
     copy_v: bool = False,
+    pack_sdma: bool = False,
 ) -> Module:
     """``half_warp=False`` keeps the one-row-per-warp kernel where the two-rows
     variant would apply; tests use it as the bit-exactness oracle."""
@@ -63,7 +64,9 @@ def _jit_qknorm_rope_module(
         round_norm_before_rope,
         cache_has_full_width,
     ]
-    if pack_kv:
+    if pack_sdma:
+        op_name, kernel_name = "qknorm_rope_pack_sdma_qkv", "QKNormRopePackSdmaQKVKernel"
+    elif pack_kv:
         op_name, kernel_name = "qknorm_rope_pack_kv", "QKNormRopePackKVKernel"
     elif copy_v:
         op_name, kernel_name = (
@@ -74,7 +77,7 @@ def _jit_qknorm_rope_module(
         op_name, kernel_name = "qknorm_rope_out_of_place", "QKNormRopeOutOfPlaceKernel"
     else:
         op_name, kernel_name = "qknorm_rope", "QKNormRopeKernel"
-    if not pack_kv:
+    if not pack_kv and not pack_sdma:
         template_args.append(half_warp)
     args = make_cpp_args(*template_args)
     return load_jit(
@@ -358,5 +361,76 @@ def fused_qknorm_rope_pack_kv(
         batch_size,
         prefix_tokens,
         suffix_tokens,
+        eps,
+    )
+
+
+@register_custom_op(mutates_args=["q_send", "k_send", "v_send", "own_q", "own_k", "own_v"])
+def fused_qknorm_rope_pack_sdma_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_send: torch.Tensor,
+    k_send: torch.Tensor,
+    v_send: torch.Tensor,
+    own_q: torch.Tensor,
+    own_k: torch.Tensor,
+    own_v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    world_size: int,
+    rank: int,
+    head_offset: int,
+    group_heads: int,
+    local_heads: int,
+    is_neox: bool,
+    eps: float = 1e-6,
+    head_dim: int = 0,
+    rope_dim: int = 0,
+    round_norm_before_rope: bool = False,
+    cache_has_full_width: bool = False,
+) -> None:
+    """Single-launch bit-exact QK-norm + RoPE + V copy into SDMA peer send buffers
+    and this rank's own local receive slot."""
+    head_dim = head_dim or q.size(-1)
+    if not rope_dim:
+        cache_width = cos_sin_cache.size(-1)
+        rope_dim = cache_width // 2 if cache_has_full_width else cache_width
+    module = _jit_qknorm_rope_module(
+        head_dim,
+        rope_dim,
+        is_neox,
+        q.dtype,
+        cos_sin_cache.dtype,
+        round_norm_before_rope,
+        False,
+        cache_has_full_width,
+        False,
+        True,
+        False,
+        True,
+    )
+    module.qknorm_rope_pack_sdma_qkv(
+        q,
+        k,
+        v,
+        q_send,
+        k_send,
+        v_send,
+        own_q,
+        own_k,
+        own_v,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        world_size,
+        rank,
+        head_offset,
+        group_heads,
+        local_heads,
         eps,
     )

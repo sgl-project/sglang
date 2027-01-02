@@ -115,6 +115,27 @@ def _temporal_position_span(temporal_length: int) -> float:
     return float(spans.sum())
 
 
+
+def _rocm_packed_alignment(used: int) -> int:
+    # Only promote alignment to 1024 on ROCm SP >= 4 when doing so adds <= 128
+    # extra rows (avoids wasting ~900 GEMM rows when used is just above a 1024 boundary).
+    base = MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
+    if torch.version.hip is not None and used >= 2048:
+        try:
+            from sglang.multimodal_gen.runtime.server_args import (
+                get_global_server_args,
+            )
+
+            sp_ws = int(getattr(get_global_server_args(), "sp_degree", 1) or 1)
+            if sp_ws >= 4 and ((-used) % 1024) <= 128:
+                return max(1024, base)
+            if sp_ws == 2 and ((-used) % 512) <= 128:
+                return max(512, base)
+        except Exception:
+            pass
+    return base
+
+
 def minimax_h3_packed_sequence(
     *,
     text_len: int,
@@ -146,11 +167,8 @@ def minimax_h3_packed_sequence(
     video_rows = latent_t * frame_rows
     audio_rows = audio_t * audio_channel
     used = text_len + cond_rows + audio_rows + video_rows
-    seq_len = (
-        (used + MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT - 1)
-        // MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
-        * MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
-    )
+    _align = _rocm_packed_alignment(used)
+    seq_len = (used + _align - 1) // _align * _align
 
     text_sl = slice(0, text_len)
     cond_sl = slice(text_len, text_len + cond_rows)
@@ -387,9 +405,9 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     used = text_len + keyframe_rows + ref_rows + audio_rows + video_rows
     if seq_len is None:
         seq_len = (
-            (used + MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT - 1)
-            // MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
-            * MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
+            (used + _rocm_packed_alignment(used) - 1)
+            // _rocm_packed_alignment(used)
+            * _rocm_packed_alignment(used)
         )
     if seq_len < used:
         raise ValueError(f"seq_len {seq_len} < used rows {used}")
