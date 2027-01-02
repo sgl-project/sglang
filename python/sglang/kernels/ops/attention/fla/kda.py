@@ -1142,7 +1142,7 @@ def chunk_kda_fwd(
     _H_pr = q.shape[-2]
     _B = q.shape[0]
     _small_grid = _is_small_kda_grid(_B * _NT_pr * _H_pr)
-    w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
+    w, u, _, kg, Aqk, Akk = chunk_kda_fwd_intra(
         q=q,
         k=k,
         v=v,
@@ -1156,6 +1156,7 @@ def chunk_kda_fwd(
         fuse_diagonal=_small_grid,
         fuse_recompute=_small_grid,
     )
+    del Akk
 
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=kg,
