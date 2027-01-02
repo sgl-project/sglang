@@ -101,20 +101,6 @@ class HiCacheNixl(HiCacheStorage):
 
         use_direct_io = nixlconfig.get_use_direct_io()
 
-        # Might be better to be unified across HiCache backends and moved to HiCacheController
-        storage_dirs = _parse_storage_dirs(
-            envs.SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR.get() or file_path
-        )
-        self.file_manager = (
-            NixlFileManager(storage_dirs, use_direct_io=use_direct_io)
-            if plugin not in NixlBackendSelection.OBJ_PLUGINS
-            else None
-        )
-        # Runs even with O_DIRECT on: that probe keeps O_DIRECT on EACCES, and
-        # buffered I/O is its fallback, so an unwritable directory must fail here.
-        if self.file_manager is not None:
-            self.file_manager.check_buffered_io()
-
         tp_rank, tp_size, model_name = (
             storage_config.tp_rank,
             storage_config.tp_size,
@@ -165,6 +151,20 @@ class HiCacheNixl(HiCacheStorage):
         if not self.backend_selector.create_backend(self.agent):
             raise RuntimeError("Failed to create NIXL backend")
 
+        if self.backend_selector.mem_type == "FILE":
+            # Might be better to be unified across HiCache backends and moved to HiCacheController
+            storage_dirs = _parse_storage_dirs(
+                envs.SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR.get() or file_path
+            )
+            self.file_manager = NixlFileManager(
+                storage_dirs, use_direct_io=use_direct_io
+            )
+            # Runs even with O_DIRECT on: that probe keeps O_DIRECT on EACCES, and
+            # buffered I/O is its fallback, so an unwritable directory must fail here.
+            self.file_manager.check_buffered_io()
+        else:
+            self.file_manager = None
+
         self.registry = NixlRegistry(
             self.agent,
             self.backend_selector.mem_type,
@@ -173,7 +173,9 @@ class HiCacheNixl(HiCacheStorage):
         # O_DIRECT requires OS-page-aligned I/O buffers on all file-based backends
         # (POSIX, GDS, GDS_MT, 3FS). OBJ backends never open files so they are exempt
         # (file_manager is None for OBJ).
-        self.needs_page_alignment = nixlconfig.needs_page_alignment()
+        self.needs_page_alignment = (
+            self.backend_selector.mem_type == "FILE" and use_direct_io
+        )
         if self.needs_page_alignment:
             logger.info(
                 "HiCacheNixl: O_DIRECT requested with a file-based backend (%s); "
