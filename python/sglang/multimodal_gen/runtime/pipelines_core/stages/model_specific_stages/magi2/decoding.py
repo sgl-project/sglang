@@ -20,7 +20,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     Req,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     ActiveTargetCompiledCallable,
@@ -187,24 +186,12 @@ def _video_decoder_name(use_turbo: bool) -> str:
 def _to_thwc_uint8(pixels: torch.Tensor):
     """A torch tensor would instead be read as (C, T, H, W) float and PIL would reject the frame count as a channel count."""
     clip = pixels[0].detach().permute(1, 2, 3, 0)
-    non_blocking = clip.is_cuda and current_platform.is_cuda()
-    if non_blocking:
-        try:
-            frames = torch.empty(
-                clip.shape, dtype=torch.uint8, device="cpu", pin_memory=True
-            )
-        except RuntimeError:
-            non_blocking = False
-    if not non_blocking:
-        frames = torch.empty(clip.shape, dtype=torch.uint8, device="cpu")
-
+    frames = torch.empty(clip.shape, dtype=torch.uint8, device="cpu")
     chunk_size = 16
     scratch = clip.new_empty(clip[:chunk_size].shape, dtype=torch.float32)
     for src, dst in zip(clip.split(chunk_size), frames.split(chunk_size)):
         chunk = scratch[: src.shape[0]]
         chunk.copy_(src)
         chunk.clamp_(-1, 1).add_(1).mul_(127.5).round_()
-        dst.copy_(chunk.to(torch.uint8), non_blocking=non_blocking)
-    if non_blocking:
-        torch.cuda.current_stream(clip.device).synchronize()
+        dst.copy_(chunk.to(torch.uint8))
     return frames.numpy()
