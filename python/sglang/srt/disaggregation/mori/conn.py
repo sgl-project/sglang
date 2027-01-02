@@ -1043,7 +1043,7 @@ class MoriKVManager(CommonKVManager):
         if len(src_keys) == len(dst_keys):
             return src_keys, dst_keys, num_local_layers
 
-        src_layer_ids = getattr(self.kv_args, "kv_layer_ids", None) or []
+        src_layer_ids = self.kv_args.kv_layer_ids
         if src_layer_ids or dst_kv_layer_ids:
             dst_indices = resolve_dcp_dst_entry_indices(
                 src_layer_ids,
@@ -1056,6 +1056,18 @@ class MoriKVManager(CommonKVManager):
                 [dst_keys[i] for i in dst_indices],
                 num_local_layers,
             )
+
+        mla_ratios = self.kv_args.mla_compression_ratios
+        if mla_ratios:
+            sliced_src_keys, sliced_dst_keys = self._mla_slice_ptrs_for_pp(
+                src_keys, dst_keys, mla_ratios
+            )
+            if len(sliced_dst_keys) != num_local_layers:
+                raise RuntimeError(
+                    "MoRI compressed-MLA PP descriptor mapping is incomplete: "
+                    f"expected {num_local_layers}, got {len(sliced_dst_keys)}"
+                )
+            return sliced_src_keys, sliced_dst_keys, num_local_layers
 
         start_layer = self.kv_args.prefill_start_layer
         end_layer = start_layer + num_local_layers

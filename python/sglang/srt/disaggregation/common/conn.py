@@ -3085,6 +3085,18 @@ class CommonKVManager(BaseKVManager):
             )
             return src_kv_ptrs, sliced_dst
 
+        # Split-index pools register [C4 KV, index K, index scale, C128 KV].
+        if (
+            state_type is None
+            and c128_full
+            and len(dst_kv_ptrs) == 3 * c4_full + c128_full
+        ):
+            dst = []
+            for offset in (0, c4_full, 2 * c4_full):
+                dst.extend(dst_kv_ptrs[offset + c4_off_s : offset + c4_off_e])
+            dst.extend(dst_kv_ptrs[3 * c4_full + c128_off_s : 3 * c4_full + c128_off_e])
+            return src_kv_ptrs, dst
+
         # NPU DSV4 main pool registers three regions per C4 layer: [C4 KV, index K, index scale].
         if state_type is None and c4_full and len(dst_kv_ptrs) == 3 * c4_full:
             dst = []
