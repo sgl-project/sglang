@@ -691,7 +691,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 del loaded_per_rank
 
     def test_a_shared_load_stays_in_the_memory_of_the_model(self):
-        """The last tensor is larger than the windows and needs their memory too."""
+        """The last tensor is larger than the windows, which are freed before it."""
         mib = 1 << 20
         path = f"{self.tmp.name}/large.safetensors"
         save_file(
@@ -700,13 +700,15 @@ class TestParallelSafetensorsParity(CustomTestCase):
         ranks = ThreadRanks(world_size=1)
         gc.collect()
         torch.cuda.empty_cache()
-        torch.empty(48 * mib, dtype=torch.uint8, device="cuda")
+        torch.cuda.reset_peak_memory_stats()
         reserved = torch.cuda.memory_reserved()
-        with mock.patch.object(parallel_safetensors, "WINDOW_BYTES", 4 * mib):
+        with mock.patch.object(parallel_safetensors, "WINDOW_BYTES", 6 * mib):
             (loaded,) = ranks.run(lambda: dict(stage_safetensors_on_gpu([path], ranks)))
         self.assertEqual(list(loaded), ["a", "b", "c"])
         # The rest is the segment of the small tensors.
-        self.assertLessEqual(torch.cuda.memory_reserved(), reserved + 2 * mib)
+        self.assertLessEqual(
+            torch.cuda.max_memory_reserved(), reserved + (48 + 2) * mib
+        )
 
     def test_late_gpu_work_does_not_corrupt_weights(self):
         """Copies into a tensor may still be queued when it is yielded, and work on it

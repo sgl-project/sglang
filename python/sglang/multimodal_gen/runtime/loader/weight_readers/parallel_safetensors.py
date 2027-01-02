@@ -10,8 +10,8 @@ A rank that reads alone fills its tensors directly, or only the parts of them th
 parameters take (read_parts). In a load group the stream moves
 through two windows on every GPU: each rank fills 1/N of a window, the shares are
 all-gathered in place over the device fabric (xGMI / NVLink), and the window is copied into
-the tensors, so a replicated component is read from storage once per node. The last tensors
-take over the memory of the windows, and every rank reads those itself.
+the tensors, so a replicated component is read from storage once per node. The windows are
+freed before the last tensors, which every rank reads itself.
 """
 
 import ctypes
@@ -884,39 +884,13 @@ def allocated_bytes(tensor: StreamTensor) -> int:
 
 def count_shared(tensors: list[StreamTensor], staging_bytes: int) -> int:
     """How many tensors go through the windows. The others take at least the memory of
-    the windows, so that a load needs no memory besides its tensors."""
+    the windows, which is free by then, so a load needs no memory besides its tensors."""
     room = staging_bytes
     for index in range(len(tensors) - 1, -1, -1):
         room -= allocated_bytes(tensors[index])
         if room <= 0:
             return index
     return 0
-
-
-def allocate_windows(
-    staging_bytes: int, load_bytes: int, device: torch.device
-) -> torch.Tensor:
-    """Take the end of the free memory that the load fills. The last tensors get it
-    together with what is still free in front of it, so one of them can be larger than
-    the windows."""
-    largest_free_bytes = max(
-        (
-            block["size"]
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == device.index
-            for block in segment["blocks"]
-            if block["state"] == "inactive"
-        ),
-        default=0,
-    )
-    in_front = torch.empty(
-        max(min(largest_free_bytes, load_bytes) - staging_bytes, 0),
-        dtype=torch.uint8,
-        device=device,
-    )
-    windows = torch.empty(staging_bytes, dtype=torch.uint8, device=device)
-    del in_front
-    return windows
 
 
 def read_together(
@@ -926,13 +900,13 @@ def read_together(
     staging_bytes: int,
     group: dist.ProcessGroup,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Share the reads among the ranks of the group. The last tensors take over the
-    memory of the staging windows, and every rank reads those itself."""
+    """Share the reads among the ranks of the group, except those of the last tensors."""
     shared = count_shared(tensors, staging_bytes)
-    load_bytes = sum(map(allocated_bytes, tensors))
     yield from read_through_windows(
-        tensors[:shared], ranges, reader, staging_bytes, load_bytes, group
+        tensors[:shared], ranges, reader, staging_bytes, group
     )
+    # A last tensor that is larger than the windows cannot reuse their cached memory.
+    torch.cuda.empty_cache()
     error = None
     try:
         yield from read_into_tensors(tensors[shared:], ranges, reader)
@@ -946,7 +920,6 @@ def read_through_windows(
     ranges: list[FileRange],
     reader: StreamReader,
     staging_bytes: int,
-    load_bytes: int,
     group: dist.ProcessGroup,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Read the stream up to the last of the tensors through the staging windows,
@@ -955,7 +928,7 @@ def read_through_windows(
     rank = dist.get_rank(group)
     status_buf = torch.zeros(1, dtype=torch.int64, device=reader.device)
     with checkpoint_metadata_check(reader.device, group):
-        staging = allocate_windows(staging_bytes, load_bytes, reader.device)
+        staging = torch.empty(staging_bytes, dtype=torch.uint8, device=reader.device)
     stream_bytes = tensors[-1].end if tensors else 0
     window_count = max(1, -(-stream_bytes // WINDOW_BYTES))
     windows = staging.chunk(WINDOW_COUNT)
