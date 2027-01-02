@@ -37,6 +37,7 @@ def _fwd_kernel(
     B_Start_Loc,
     B_Seqlen,
     Out,
+    Sink,
     stride_qbs,
     stride_qh,
     stride_kbs,
@@ -50,6 +51,9 @@ def _fwd_kernel(
     BLOCK_DMODEL: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    HAS_SINK: tl.constexpr,
     Lk: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
@@ -87,8 +91,13 @@ def _fwd_kernel(
     v_ptrs = V + off_v
 
     # initialize pointer to m and l
-    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    if HAS_SINK:
+        # The sink contributes one logit to the normalizer and no value.
+        m_i = tl.full([BLOCK_M], tl.load(Sink + cur_head).to(tl.float32), tl.float32)
+        l_i = tl.full([BLOCK_M], 1.0, tl.float32)
+    else:
+        m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
 
     block_mask = tl.where(block_start_loc < cur_batch_seq_len, 1, 0)
@@ -98,7 +107,12 @@ def _fwd_kernel(
         if not IS_CAUSAL
         else tl.minimum((start_m + 1) * BLOCK_M, cur_batch_seq_len)
     )
-    for start_n in range(0, block_mask * end_n, BLOCK_N):
+    begin_n = 0
+    if WINDOW_LEFT >= 0:
+        begin_n = tl.maximum(block_start_loc - WINDOW_LEFT, 0) // BLOCK_N * BLOCK_N
+    if WINDOW_RIGHT >= 0:
+        end_n = tl.minimum(end_n, block_start_loc + BLOCK_M + WINDOW_RIGHT)
+    for start_n in range(begin_n, block_mask * end_n, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         # -- compute qk ----
         k = tl.load(
@@ -112,20 +126,21 @@ def _fwd_kernel(
         qk += tl.dot(q, k)
         qk *= sm_scale
 
+        cols = start_n + offs_n[None, :]
+        keep = cols < cur_batch_seq_len
         if IS_CAUSAL:
-            qk += tl.where(
-                (start_n + offs_n[None, :] < cur_batch_seq_len)
-                & (offs_m[:, None] >= (start_n + offs_n[None, :])),
-                0,
-                float("-inf"),
-            )
-        else:
-            qk += tl.where(
-                (start_n + offs_n[None, :]) < cur_batch_seq_len, 0, float("-inf")
-            )
+            keep = keep & (cols <= offs_m[:, None])
+        if WINDOW_LEFT >= 0:
+            keep = keep & (cols >= offs_m[:, None] - WINDOW_LEFT)
+        if WINDOW_RIGHT >= 0:
+            keep = keep & (cols <= offs_m[:, None] + WINDOW_RIGHT)
+        qk += tl.where(keep, 0, float("-inf"))
 
         # -- compute m_ij, p, l_ij
         m_ij = tl.max(qk, 1)
+        if WINDOW_LEFT >= 0 or WINDOW_RIGHT >= 0 or HAS_SINK:
+            # A row can miss this whole tile, including before its first valid key.
+            m_ij = tl.maximum(m_ij, -3.4028234663852886e38)
         p = tl.exp(qk - m_ij[:, None])
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
@@ -135,10 +150,13 @@ def _fwd_kernel(
         l_i_new = alpha * l_i + beta * l_ij
         # -- update output accumulator --
         # scale p
-        p_scale = beta / l_i_new
+        denom = l_i_new
+        if WINDOW_LEFT >= 0 or WINDOW_RIGHT >= 0 or HAS_SINK:
+            denom = tl.where(l_i_new == 0, 1.0, l_i_new)
+        p_scale = beta / denom
         p = p * p_scale[:, None]
         # scale acc
-        acc_scale = l_i / l_i_new * alpha
+        acc_scale = l_i / denom * alpha
         acc = acc * acc_scale[:, None]
         # update acc
         v = tl.load(
@@ -165,7 +183,17 @@ def _fwd_kernel(
 
 
 def context_attention_fwd(
-    q, k, v, o, b_start_loc, b_seq_len, max_input_len, is_causal=True, sm_scale=None
+    q,
+    k,
+    v,
+    o,
+    b_start_loc,
+    b_seq_len,
+    max_input_len,
+    is_causal=True,
+    sm_scale=None,
+    window_size=(-1, -1),
+    s_aux=None,
 ):
     """
     q, k, v: [b * s, head, head_dim]
@@ -198,6 +226,7 @@ def context_attention_fwd(
         b_start_loc,
         b_seq_len,
         o,
+        s_aux.contiguous() if s_aux is not None else None,
         q.stride(0),
         q.stride(1),
         k.stride(0),
@@ -211,6 +240,9 @@ def context_attention_fwd(
         BLOCK_DMODEL=triton.next_power_of_2(Lk),
         BLOCK_N=BLOCK,
         IS_CAUSAL=is_causal,
+        WINDOW_LEFT=window_size[0],
+        WINDOW_RIGHT=window_size[1],
+        HAS_SINK=s_aux is not None,
         num_warps=num_warps,
         num_stages=1,
         Lk=Lk,
