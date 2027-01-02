@@ -5,6 +5,10 @@ from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
+from flashinfer.utils import (
+    get_device_sm_count,
+    get_trtllm_gen_multi_ctas_kv_counter_bytes,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
@@ -221,6 +225,7 @@ class MockModelRunner:
                 "qk_rope_head_dim": self.config["qk_rope_head_dim"],
                 "qk_nope_head_dim": self.config["qk_nope_head_dim"],
                 "hf_config": hf_config,
+                "hf_text_config": hf_config,
             },
         )()
 
@@ -1528,6 +1533,45 @@ class TestDSAIndexer(CustomTestCase):
                 expected_blocks = (seq_len + 63) // 64
                 self.assertEqual(page_table.shape[0], batch_size)
                 self.assertGreaterEqual(page_table.shape[1], expected_blocks)
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+class TestTrtllmPrefillSetup(CustomTestCase):
+    """32 heads at attention TP4, so 8 per rank in the sparse layers."""
+
+    @classmethod
+    def setUpClass(cls):
+        server_args = ServerArgs(model_path="dummy")
+        server_args.dsa_prefill_backend = "trtllm"
+        server_args.dsa_decode_backend = "trtllm"
+        set_global_server_args_for_scheduler(server_args)
+
+    def _backend(self, *, attention_sinks, swa_heads=32):
+        runner = MockModelRunner()
+        config = runner.model_config
+        config.num_attention_heads = 32
+        config.has_attention_sinks = attention_sinks
+        config.hf_text_config.swa_num_attention_heads = swa_heads
+        with get_parallel().override(tp_size=4, attn_tp_size=4, moe_tp_size=4):
+            return DeepseekSparseAttnBackend(runner)
+
+    def test_attention_sinks_turn_off_the_row_split(self):
+        """The split path returns without folding a layer's attention sink."""
+        for sinks in (False, True):
+            with self.subTest(attention_sinks=sinks):
+                backend = self._backend(attention_sinks=sinks)
+                self.assertEqual(backend._trtllm_prefill_shard_q, not sinks)
+
+    def test_kv_counter_fits_wider_sliding_window_layers(self):
+        """FlashInfer rejects a counter smaller than the calling layer needs."""
+        for swa_heads in (64, None):
+            with self.subTest(swa_heads=swa_heads):
+                backend = self._backend(attention_sinks=True, swa_heads=swa_heads)
+                counter = backend._multi_ctas_kv_counter_for(16_383)
+                needed = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                    16_383, (swa_heads or 32) // 4, get_device_sm_count(counter.device)
+                )
+                self.assertGreaterEqual(counter.numel(), needed)
 
 
 if __name__ == "__main__":
