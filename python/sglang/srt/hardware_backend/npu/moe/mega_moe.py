@@ -39,8 +39,9 @@ _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
+_MASK_CACHE: dict[tuple, Optional[torch.Tensor]] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
+_MASK_CACHE_CAPTURING = False
 
 
 def _mega_moe_ops():
@@ -554,12 +555,15 @@ def _compact_index_window_fits(
 
 
 def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
-    key = (device, rows)
+    # Keep old buckets alive for captured graphs that still read them.
+    capacity = 1 << (rows - 1).bit_length()
+    key = (device, capacity)
     index = _ROW_INDICES.get(key)
     if index is None:
-        index = torch.arange(rows, dtype=torch.int32, device=device)
-        _ROW_INDICES[key] = index
-    return index
+        index = torch.arange(capacity, dtype=torch.int32, device=device)
+        if not _is_npu_stream_capturing(device):
+            _ROW_INDICES[key] = index
+    return index[:rows]
 
 
 def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
@@ -579,14 +583,21 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
     owner = get_forward_context().moe_num_token_non_padded
     if owner is None:
         return None
-    global _MASK_CACHE, _MASK_CACHE_OWNER
-    if _MASK_CACHE_OWNER is None or _MASK_CACHE_OWNER() is not owner:
+    global _MASK_CACHE_OWNER, _MASK_CACHE_CAPTURING
+    # A capture inside an eager forward must record its own mask operations.
+    capturing = is_npu() and torch.npu.is_current_stream_capturing()
+    if (
+        _MASK_CACHE_OWNER is None
+        or _MASK_CACHE_OWNER() is not owner
+        or _MASK_CACHE_CAPTURING != capturing
+    ):
         try:
             ref = weakref.ref(owner)
         except TypeError:
             return None
         _MASK_CACHE_OWNER = ref
-        _MASK_CACHE = {}
+        _MASK_CACHE_CAPTURING = capturing
+        _MASK_CACHE.clear()
     return _MASK_CACHE
 
 
@@ -612,6 +623,20 @@ def _get_active_mask(
     if cache is not None:
         cache[key] = mask
     return mask
+
+
+@lru_cache(maxsize=None)
+def get_padding_expert_ids(
+    topk: int, device: torch.device, *, expert_start: int, num_experts: int
+) -> torch.Tensor:
+    # Dispatch needs distinct physical IDs even for zero-weight rows.
+    ids = torch.arange(
+        expert_start, expert_start + topk, dtype=torch.int32, device=device
+    )
+    # When a shard is narrower than Top-K, wrap the last rank onto rank zero.
+    if expert_start + topk > num_experts:
+        ids.remainder_(num_experts)
+    return ids
 
 
 def _is_npu_stream_capturing(device: torch.device) -> bool:

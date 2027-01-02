@@ -3110,10 +3110,13 @@ class LowRatioCompressAscendBackendMixin:
                 has_cmp_kv=ratio > 0,
             )
             key = f"kernel_metadata_{attention_type}"
+            # Warmup needs a valid schedule even for zero-length rows:
+            # MQSMLA only clears empty rows assigned to a core.
             buf = self.graph_metadata.get(key)
             if buf is None or buf.shape != probe.shape:
-                buf = torch.zeros_like(probe)
+                buf = torch.empty_like(probe)
                 self.graph_metadata[key] = buf
+            buf.copy_(probe)
             metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
         for ratio in self._dsv41_low_ratios():
             probe = ds41.quant_lightning_indexer_metadata_dsl(
@@ -3695,6 +3698,11 @@ class DeepseekV4AscendAttnBackend(
                 topk_blocks,
             )
 
+    def _prefill_fits_kv_capacity(self, seq_lens_cpu: Optional[torch.Tensor]) -> bool:
+        if seq_lens_cpu is None or seq_lens_cpu.numel() == 0:
+            return True
+        return int(seq_lens_cpu.max()) <= self.max_kv_len
+
     def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
         if not self._dsv4_has_low_ratio:
             return True
@@ -3709,22 +3717,14 @@ class DeepseekV4AscendAttnBackend(
             return False
         if forward_batch.forward_mode.is_idle():
             return True
-        seq_lens_cpu = forward_batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
-                return False
-        return True
+        return self._prefill_fits_kv_capacity(forward_batch.seq_lens_cpu)
 
     def vote_prefill_cuda_graph(self, batch) -> bool:
         if not self._dsv4_has_low_ratio:
             return True
         if batch.forward_mode.is_mixed():
             return False
-        seq_lens_cpu = batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
-                return False
-        return True
+        return self._prefill_fits_kv_capacity(batch.seq_lens_cpu)
 
     def _validate_spec_support(self, spec_algorithm) -> None:
         """The gate for every speculative-decoding constraint of this backend.

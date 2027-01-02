@@ -41,9 +41,12 @@ def _mega_gate_platform_supported() -> bool:
 
 
 def mega_gate_supported(moe) -> bool:
+    return _mega_gate_platform_supported() and mega_gate_config_supported(moe)
+
+
+def mega_gate_config_supported(moe) -> bool:
     if (
-        not _mega_gate_platform_supported()
-        or moe.config.model_type != "deepseek_v41"
+        moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
@@ -89,7 +92,9 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
-def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
+def should_use_mega_gate(
+    moe, hidden_states: torch.Tensor, forward_batch, *, max_rows: int | None = None
+) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
         return False
     mode = forward_batch.forward_mode
@@ -97,8 +102,9 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
         from sglang.srt.hardware_backend.sail.moe.mega_gate import batch_supported
 
         return batch_supported(moe, hidden_states, mode)
-    # The routing and the Mega-mHC input go to MegaMoE's buffer, sized to its token cap.
-    max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if max_rows is None:
+        # GPU routing and Mega-mHC share the MegaMoE buffer.
+        max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     return (mode.is_decode() or mode.is_extend()) and _mega_gate_batch_supported(
         moe, hidden_states, max_rows
     )
@@ -114,7 +120,7 @@ def _mega_gate_batch_supported(moe, hidden_states, max_rows):
     )
 
 
-def _captures_routed_experts(moe) -> bool:
+def captures_routed_experts(moe) -> bool:
     return (
         not moe.is_hash
         and moe.topk.topk_config.allow_routed_experts_capture
@@ -127,7 +133,7 @@ def _ones(num_experts: int, device: torch.device) -> torch.Tensor:
     return torch.ones(num_experts, dtype=torch.int32, device=device)
 
 
-def _physical_dispatch_maps(info) -> tuple[torch.Tensor, torch.Tensor]:
+def physical_dispatch_maps(info) -> tuple[torch.Tensor, torch.Tensor]:
     if info.mega_gate_maps is not None:
         return info.mega_gate_maps
     if info.ep_dispatch_algorithm == "static":
@@ -190,17 +196,34 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
     return valid, image
 
 
-def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None
-) -> Optional[MegaGateRouting]:
+def resolve_routing_inputs(moe, input_ids: torch.Tensor | None):
+    """Return the row bound and placement, or None to use the regular router."""
+    if moe.is_hash and input_ids is None:
+        return None
     bound, dispatch_info = moe.topk.routing_inputs()
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
         "lp",
         "fake",
     ):
         return None
-    if moe.is_hash and input_ids is None:
+    return bound, dispatch_info
+
+
+def hash_topk_ids(moe, input_ids, num_tokens, valid_mask):
+    """Use a safe lookup index for padded tokens. The gate masks their routes."""
+    token_ids = input_ids[:num_tokens]
+    if valid_mask is not None:
+        token_ids = torch.where(valid_mask, token_ids, 0)
+    return moe.topk.tid2eid[token_ids].to(torch.int64)
+
+
+def run_mega_gate(
+    moe, hidden_states, input_ids, buf=None, forward_batch=None
+) -> Optional[MegaGateRouting]:
+    routing_inputs = resolve_routing_inputs(moe, input_ids)
+    if routing_inputs is None:
         return None
+    bound, dispatch_info = routing_inputs
     num_tokens = hidden_states.shape[0]
     use_image = (
         not moe.is_hash
@@ -215,21 +238,16 @@ def run_mega_gate(
         hidden_states.device,
         forward_batch,
     )
-    hash_ids = None
-    if moe.is_hash:
-        token_ids = input_ids[:num_tokens]
-        if valid is not None:
-            token_ids = torch.where(valid, token_ids, 0)
-        hash_ids = moe.topk.tid2eid[token_ids].to(torch.int64)
+    hash_ids = hash_topk_ids(moe, input_ids, num_tokens, valid) if moe.is_hash else None
 
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
-    in_buffer = buf is not None and not _captures_routed_experts(moe)
+    in_buffer = buf is not None and not captures_routed_experts(moe)
     to_physical_map = logical_count = None
     if in_buffer and dispatch_info is not None:
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
-        to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
+        to_physical_map, logical_count = physical_dispatch_maps(dispatch_info)
     weights, ids = bf16_mega_gate(
         hidden_states,
         moe.gate.weight,

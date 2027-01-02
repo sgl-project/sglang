@@ -272,6 +272,11 @@ else:
     _hip_act = None
     _hip_moe = None
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.moe import mega_gate as npu_mega_gate
+else:
+    npu_mega_gate = None
+
 if _is_cuda:
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 elif _is_npu:
@@ -1920,9 +1925,18 @@ class DeepseekV2MoE(nn.Module):
             sbo_enabled_flag and SboFlags.enable_combine_shared_two_stream_overlap()
         )
 
-        if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+        router_logits = None
+        if hidden_states.shape[0] == 0:
+            topk_output = self.topk.empty_topk_output(hidden_states.device)
+        else:
+            topk_output = None
+            if npu_mega_gate is not None and self.moe_a2a_backend.is_ascend_ops():
+                topk_output = npu_mega_gate.try_mega_gate(
+                    self, hidden_states, input_ids_global, forward_batch
+                )
+            if topk_output is None:
+                router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
@@ -1939,6 +1953,9 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
+
+        # Keep the shared FFN between projection and Top-K on the regular path.
+        if router_logits is not None:
             topk_kwargs = (
                 {"input_ids": input_ids_global}
                 if getattr(self, "is_hash", False)
@@ -1948,10 +1965,6 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 router_logits,
                 **topk_kwargs,
-            )
-        else:
-            topk_output = self.topk.empty_topk_output(
-                hidden_states.device,
             )
 
         if sbo_overlap_dispatch_flag:
@@ -2281,6 +2294,9 @@ class DeepseekV2MoE(nn.Module):
 
     @cached_property
     def mega_gate_supported(self) -> bool:
+        if npu_mega_gate is not None:
+            return npu_mega_gate.mega_gate_supported(self)
+
         from sglang.srt.layers.moe.mega_gate import mega_gate_supported
 
         return mega_gate_supported(self)
