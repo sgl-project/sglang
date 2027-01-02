@@ -1,4 +1,4 @@
-# docker build -t sglang:xpu -f xpu.Dockerfile --build-arg http_proxy=${http_proxy} --build-arg https_proxy=${https_proxy} --build-arg no_proxy=${no_proxy} --no-cache .
+# docker build -t sglang:xpu -f docker/xpu.Dockerfile --build-arg http_proxy=${http_proxy} --build-arg https_proxy=${https_proxy} --build-arg no_proxy=${no_proxy} --no-cache .
 
 # Use Intel deep learning essentials base image with Ubuntu 24.04
 FROM intel/deep-learning-essentials:2026.1.3-devel-ubuntu24.04
@@ -272,4 +272,8 @@ RUN cd /sgl-workspace/sglang/sgl-router && \
     install -m 0755 /tmp/sgl-router-target/release/sgl-router /usr/local/bin/sgl-router && \
     rm -rf /tmp/sgl-router-target
 
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["bash"]
