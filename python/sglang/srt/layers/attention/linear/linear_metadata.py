@@ -14,6 +14,8 @@ class BailingLinearMetadata(ForwardMetadata):
     batch_size: int
     has_initial_states: torch.Tensor
     q_lengths: torch.Tensor
+    track_lens: torch.Tensor | None = None
+    track_state_indices: torch.Tensor | None = None
 
     @staticmethod
     def prepare_decode(

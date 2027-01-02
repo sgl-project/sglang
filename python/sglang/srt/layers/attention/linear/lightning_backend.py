@@ -110,6 +110,7 @@ class LightningAttentionBackend(MambaAttnBackendBase):
 
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.BLOCK = 256
+        self._graph_q_lengths: dict[int, torch.Tensor] = {}
         config = model_runner.model_config.hf_config
         total_num_heads = getattr(
             config, "num_linear_key_value_heads", config.num_attention_heads
@@ -155,6 +156,13 @@ class LightningAttentionBackend(MambaAttnBackendBase):
             bs,
             forward_batch.seq_lens,
         )
+        # Captured kernels retain this pointer. Padding and ragged verify can
+        # change the offsets between replays of the same bucket.
+        lengths = self.forward_metadata.q_lengths
+        buffer = self._graph_q_lengths.setdefault(bs, lengths)
+        if buffer is not lengths:
+            buffer.copy_(lengths)
+            self.forward_metadata.q_lengths = buffer
         self._carry_request_source(metadata)
         self.forward_metadata.mamba_track_indices = metadata.mamba_track_indices
 
@@ -172,6 +180,11 @@ class LightningAttentionBackend(MambaAttnBackendBase):
         self.forward_metadata.track_ssm_final_src = metadata.track_ssm_final_src
         self.forward_metadata.track_ssm_final_dst = metadata.track_ssm_final_dst
         self.forward_metadata.has_mamba_track_mask = metadata.has_mamba_track_mask
+        if not forward_batch.forward_mode.is_target_verify():
+            md = self.forward_metadata
+            md.track_lens, md.track_state_indices = self._prepare_seg_la_track_store(
+                forward_batch, md
+            )
 
     def _carry_request_source(self, metadata) -> None:
         # Verify writers and commits read the request source off this metadata.
@@ -319,13 +332,11 @@ class LightningAttentionBackend(MambaAttnBackendBase):
         track_lens=None,
         track_state_indices=None,
     ):
-        q_offsets = metadata.query_start_loc
-
         seg_meta = SegLaMeta(
             batch_size=metadata.batch_size,
             q_offsets=metadata.query_start_loc,
             s_offsets=state_indices_tensor,
-            q_lengths=q_offsets.diff(),
+            q_lengths=metadata.q_lengths,
             s_scales=metadata.has_initial_states,
             max_q_length=None,
             mask=mask,
@@ -441,11 +452,6 @@ class LightningAttentionBackend(MambaAttnBackendBase):
                 if forward_batch.forward_mode.is_target_verify()
                 else None
             )
-            track_lens, track_state_indices = (
-                (None, None)
-                if forward_batch.forward_mode.is_target_verify()
-                else self._prepare_seg_la_track_store(forward_batch, metadata)
-            )
             o = self._linear_attention_entry(
                 q,
                 k,
@@ -460,8 +466,8 @@ class LightningAttentionBackend(MambaAttnBackendBase):
                     else None
                 ),
                 intermediate_state_indices=intermediate_state_indices,
-                track_lens=track_lens,
-                track_state_indices=track_state_indices,
+                track_lens=metadata.track_lens,
+                track_state_indices=metadata.track_state_indices,
             )
         else:
             raise ValueError(
