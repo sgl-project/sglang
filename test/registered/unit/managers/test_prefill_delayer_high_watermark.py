@@ -1,5 +1,6 @@
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
@@ -11,8 +12,9 @@ from sglang.srt.managers.prefill_delayer import (
     _NegotiateOutput,
     _State,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -62,25 +64,23 @@ class TestPrefillDelayerHighWatermark(CustomTestCase):
         self.assertLess(tracker.max_prefill_bs, 10)
 
 
-def _delayer(**fields):
+def _delayer(*, max_delay_passes=100, queue_min_ratio=0.5):
     """A non-coalescing delayer whose gather the test states."""
-    delayer = PrefillDelayer.__new__(PrefillDelayer)
-    delayer.__dict__.update(
-        _max_delay_passes=100,
-        _token_usage_low_watermark=None,
-        _queue_min_ratio=0.5,
-        _max_delay_ms=500,
-        _queue_trigger_enabled=True,
-        _prefill_max_requests=4,
-        _metrics_collector=None,
-        _debug_log_enabled=False,
-        _curr_state=None,
-        attn_dp_enabled=False,
-        num_dp_ranks=1,
-        skip_first_delayer=False,
-        coalesce=False,
-    )
-    delayer.__dict__.update(fields)
+    group = SimpleNamespace(cpu_group=None, device_group=None, device="cpu")
+    with (
+        published_topology(
+            prefill_delayer_queue_min_ratio=queue_min_ratio,
+            prefill_delayer_max_delay_ms=500,
+            prefill_max_requests=4,
+        ),
+        get_parallel().override(tp_group=group),
+    ):
+        delayer = PrefillDelayer(
+            max_delay_passes=max_delay_passes,
+            token_usage_low_watermark=None,
+            debug_log_enabled=False,
+        )
+    delayer.skip_first_delayer = False
     return delayer
 
 
@@ -121,10 +121,9 @@ class TestPrefillDelayerDecision(CustomTestCase):
         ):
             with self.subTest(case):
                 delayer = _delayer(
-                    _max_delay_passes=max_delay_passes,
-                    _queue_trigger_enabled=False,
-                    _gather_info=MagicMock(return_value=torch.tensor(gathered)),
+                    max_delay_passes=max_delay_passes, queue_min_ratio=None
                 )
+                delayer._gather_info = MagicMock(return_value=torch.tensor(gathered))
                 for passes in range(1, max_delay_passes + 1):
                     executor = PrefillDelayerSinglePassExecutor(
                         delayer, token_usage=0.8
