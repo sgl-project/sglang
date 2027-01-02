@@ -1,9 +1,9 @@
 import json
 import logging
 import re
-from typing import Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Set, Union
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -27,10 +27,16 @@ from sglang.srt.function_call.muse_glimmer_format import (
     has_atem_markers,
     partial_marker_len,
 )
+from sglang.srt.parser.answer_frame import muse_forced_calls_structural_tag
+
+if TYPE_CHECKING:
+    from xgrammar import StructuralTag
 
 logger = logging.getLogger(__name__)
 
 _INVOKE_OPEN_RE = re.compile(r'<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)"[^>]*?>')
+# Names that the chat template writes unescaped.
+_PLAIN_NAME_RE = re.compile(r"[\w.:/-]+", re.ASCII)
 _PARAM_RE = re.compile(
     r'<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>(?P<value>.*?)'
     r"</atem:parameter>",
@@ -255,6 +261,30 @@ class MuseGlimmerDetector(BaseFormatDetector):
         """The model only ever emits ATEM tool calls, so the JSON-array grammar
         the default required/named path forces cannot parse its output."""
         return True
+
+    def get_structural_tag(
+        self,
+        tools: Optional[List[Tool]] = None,
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]] = "auto",
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ) -> Optional["StructuralTag"]:
+        """The turn of a required or named choice, from its first token: Muse may
+        skip the reasoning, so nothing else marks where the calls start."""
+        if tool_choice == "auto":
+            return None
+        names = [tool.function.name for tool in tools or []]
+        if isinstance(tool_choice, ToolChoice):
+            names = [name for name in names if name == tool_choice.function.name]
+        if not names or not all(
+            _PLAIN_NAME_RE.fullmatch(name) and _is_tool_channel(name) for name in names
+        ):
+            return None
+        from xgrammar import StructuralTag
+
+        return StructuralTag.model_validate(
+            muse_forced_calls_structural_tag(names, parallel=parallel_tool_calls)
+        )
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
