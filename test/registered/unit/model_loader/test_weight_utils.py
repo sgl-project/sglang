@@ -1,5 +1,6 @@
 """Unit tests for weight loading, shard indexes, and GGUF tensor decoding."""
 
+import inspect
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 import weakref
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -24,6 +26,7 @@ from sglang.srt.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     gguf_quant_weights_iterator,
     initialize_dummy_weights,
+    select_indexed_safetensors_shards,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -107,6 +110,143 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_single_layer_nextn_checkpoint_prefix(self):
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+        from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
+        from sglang.srt.models.glm4_moe_lite_nextn import Glm4MoeLiteForCausalLMNextN
+        from sglang.srt.models.glm4_moe_nextn import Glm4MoeForCausalLMNextN
+        from sglang.srt.models.nextn_utils import get_nextn_weight_prefix
+
+        for cls in (
+            DeepseekV3ForCausalLMNextN,
+            GlmMoeDsaForCausalLMNextN,
+            Glm4MoeForCausalLMNextN,
+            Glm4MoeLiteForCausalLMNextN,
+        ):
+            with self.subTest(model=cls.__name__):
+                self.assertIs(
+                    cls.__dict__["required_weight_prefix"].fget, get_nextn_weight_prefix
+                )
+
+        class Draft:
+            required_weight_prefix = property(get_nextn_weight_prefix)
+
+            def __init__(self, layers):
+                self.config = SimpleNamespace(
+                    num_hidden_layers=layers, num_nextn_predict_layers=1
+                )
+
+        class UnadaptedDraft(Draft):
+            pass
+
+        for layers, prefix in (
+            (1, "model.layers.0."),
+            (61, "model.layers.61."),
+            (78, "model.layers.78."),
+        ):
+            with self.subTest(layers=layers):
+                self.assertEqual(Draft(layers).required_weight_prefix, prefix)
+                self.assertIsNone(UnadaptedDraft(layers).required_weight_prefix)
+
+    def test_other_nextn_models_do_not_opt_in_to_one_prefix(self):
+        from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+        from sglang.srt.models.glm5_next_nextn import (
+            Glm5NextForConditionalGenerationNextN,
+        )
+        from sglang.srt.models.glm_ocr_nextn import GlmOcrForConditionalGenerationNextN
+
+        for cls in (
+            DeepseekV4ForCausalLMNextN,
+            Glm5NextForConditionalGenerationNextN,
+            GlmOcrForConditionalGenerationNextN,
+        ):
+            with self.subTest(model=cls.__name__):
+                self.assertIsNone(
+                    inspect.getattr_static(cls, "required_weight_prefix", None)
+                )
+        self.assertIsNone(
+            Glm5NextForConditionalGenerationNextN.__dict__["required_weight_prefix"]
+        )
+
+    def test_dspark_checkpoint_prefix_includes_all_stages(self):
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        _write_index(
+            self.folder,
+            {
+                "embed.weight": "target.safetensors",
+                "head.weight": "target.safetensors",
+                "mtp.0.embed.weight": "stage0.safetensors",
+                "mtp.1.attn.wo_a.scale": "stage1.safetensors",
+                "mtp.2.markov_head.head.weight": "stage2.safetensors",
+            },
+        )
+        stage0, stage1, stage2, target = [
+            _touch(self.folder, f"{name}.safetensors")
+            for name in ("stage0", "stage1", "stage2", "target")
+        ]
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                [stage2, target, stage0, stage1],
+                self.folder,
+                DeepseekV4ForCausalLMDSpark.required_weight_prefix,
+                index_file=INDEX_NAME,
+            ),
+            [stage2, stage0, stage1],
+        )
+
+    def test_indexed_shard_selection_preserves_order(self):
+        _write_index(
+            self.folder,
+            {
+                "model.layers.7.a": "a.safetensors",
+                "model.layers.70.a": "b.safetensors",
+                "model.layers.7.b": "c.safetensors",
+            },
+        )
+        a, b, c = [
+            _touch(self.folder, f"{name}.safetensors") for name in ("a", "b", "c")
+        ]
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                [c, b, a], self.folder, "model.layers.7.", index_file=INDEX_NAME
+            ),
+            [c, a],
+        )
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                [a, b], self.folder, "model.layers.7.", index_file=INDEX_NAME
+            ),
+            [a, b],
+        )
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                [a, b, c], self.folder, "model.layers.8.", index_file=INDEX_NAME
+            ),
+            [a, b, c],
+        )
+
+    def test_indexed_shard_selection_without_index(self):
+        shards = [_touch(self.folder, "a.safetensors")]
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                shards, self.folder, "model.layers.7.", index_file=INDEX_NAME
+            ),
+            shards,
+        )
+
+    def test_indexed_shard_selection_with_unindexed_shard(self):
+        _write_index(self.folder, {"model.layers.7.a": "a.safetensors"})
+        shards = [
+            _touch(self.folder, name) for name in ("a.safetensors", "mtp.safetensors")
+        ]
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                shards, self.folder, "model.layers.7.", index_file=INDEX_NAME
+            ),
+            shards,
+        )
 
     def _write_two_shard_index(self):
         _write_index(
