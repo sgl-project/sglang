@@ -14,9 +14,10 @@ in arrival order, and dispatches it once the KV cache is back. A pause or a
 continue is held with it: a retract pause leaves its requests in the waiting
 queue through the release, so a continue applied now would schedule them over
 unmapped memory, and one dropped would leave the scheduler paused after the
-resume. The other control requests pass, since the release and the resume are
-among them. A held request is in no scheduler list: it counts as neither load
-nor work, and its queue timeout starts when it is dispatched.
+resume. A retirement request waits behind the held generation it names.
+Other controls, including the release and resume, pass. A held request is
+in no scheduler list: it counts as neither load nor work, and its queue
+timeout starts when it is dispatched.
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ from typing import Iterator, List, Set
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.managers.io_struct import (
     AbortReq,
+    CancellationRetirementReq,
     ContinueGenerationReqInput,
     PauseGenerationReqInput,
+    TokenizedGenerateReqInput,
     tokenized_requests,
 )
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -51,6 +54,16 @@ class KVReleaseGate:
 
     def holds_inputs(self) -> bool:
         return bool(self._held)
+
+    def _holds_target(self, control: CancellationRetirementReq) -> bool:
+        target_rid = control.generation_rid
+        return any(
+            isinstance(req, TokenizedGenerateReqInput)
+            and req.rid == target_rid
+            and req.request_instance_id == control.request_instance_id
+            for held in self._held
+            for req in tokenized_requests(held)
+        )
 
     def admit(self, recv_reqs: List) -> Iterator:
         """The inputs to dispatch, in order, consulting the KV cache before
@@ -90,6 +103,10 @@ class KVReleaseGate:
                     "it is resumed (/resume_memory_occupation or /checkpoint/restore)",
                     type(req).__name__,
                 )
+                self._held.append(req)
+            elif isinstance(req, CancellationRetirementReq) and self._holds_target(req):
+                # Dispatch only once, after admission. An early lookup would
+                # cache "unknown" and prevent the replay from cancelling it.
                 self._held.append(req)
             else:
                 if isinstance(req, AbortReq) and self._held:
