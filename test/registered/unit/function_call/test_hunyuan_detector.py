@@ -139,6 +139,62 @@ class TestHunyuanDetectorDetectAndParse(CustomTestCase):
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 0)
 
+    def test_closing_tag_inside_open_arg_value_is_value_text(self):
+        """Ending the call at the first closing tool_call tag, even inside an
+        open arg_value, drops the argument; the tag must stay value text."""
+        embedded = self.detector.tool_call_end_token
+        text = (
+            "<tool_calls><tool_call>get_weather<tool_sep>"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "<arg_key>date</arg_key>"
+            f"<arg_value>docs about {embedded} tags</arg_value>"
+            "</tool_call></tool_calls>"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"city": "Beijing", "date": f"docs about {embedded} tags"},
+        )
+
+    def test_omitted_arg_value_close_falls_back_to_call_close(self):
+        """When the model omits the value-closing tag, _find_call_end must
+        still end the call at the first call-closing tag; returning -1 for
+        the never-closed value drops the whole call."""
+        d = self.detector
+        text = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}tomorrow"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(json.loads(result.calls[0].parameters), {"city": "Beijing"})
+
+    def test_quoted_whole_call_inside_closed_value_kept(self):
+        """A start tag inside a value that does close later is literal content:
+        the omitted-value-close fallback must not end the call at the literal
+        closing tag that precedes it."""
+        d = self.detector
+        quoted = f"Use {d.tool_call_start_token}ls{d.tool_call_end_token} here."
+        text = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}{quoted}{d.arg_value_end_token}"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"city": "Beijing", "date": quoted},
+        )
+
 
 class TestHunyuanDetectorArgDeserialization(CustomTestCase):
     """Test type-aware argument deserialization."""
@@ -320,6 +376,157 @@ class TestHunyuanDetectorStreaming(CustomTestCase):
         collected = _collect_streamed_tool_calls(all_calls)
         args = json.loads(collected[0]["parameters"])
         self.assertEqual(args["city"], "San Francisco")
+
+    def test_streaming_closing_tag_inside_open_arg_value_is_value_text(self):
+        """Char-by-char streaming must keep a closing tool_call tag inside an
+        open arg_value as value text instead of completing the call early."""
+        detector = self._new_detector()
+        embedded = detector.tool_call_end_token
+        full = (
+            "<tool_calls><tool_call>get_weather<tool_sep>"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "<arg_key>date</arg_key>"
+            f"<arg_value>docs about {embedded} tags</arg_value>"
+            + embedded
+            + "</tool_calls>"
+        )
+        all_calls = []
+        for ch in full:
+            all_calls.extend(detector.parse_streaming_increment(ch, self.tools).calls)
+
+        collected = _collect_streamed_tool_calls(all_calls)
+        self.assertEqual(
+            json.loads(collected[0]["parameters"]),
+            {"city": "Beijing", "date": f"docs about {embedded} tags"},
+        )
+
+    def test_streaming_omitted_arg_value_close_completes_at_finish(self):
+        """With the value-closing tag omitted, finish() must complete the
+        call with the value up to the call-closing tag and closed JSON;
+        treating the open value as never-ending leaks the closing tags into
+        the streamed string and leaves the JSON unterminated."""
+        detector = self._new_detector()
+        d = detector
+        full = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}tomorrow"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        all_calls = []
+        for ch in full:
+            all_calls.extend(detector.parse_streaming_increment(ch, self.tools).calls)
+        all_calls.extend(detector.finish(self.tools).calls)
+
+        collected = _collect_streamed_tool_calls(all_calls)
+        self.assertEqual(
+            json.loads(collected[0]["parameters"]),
+            {"city": "Beijing", "date": "tomorrow"},
+        )
+
+    def test_streaming_omitted_arg_value_close_with_second_call(self):
+        """A new call-start tag after an unclosed value must end the first
+        call at its own closing tag; waiting for the value-closing tag
+        merges the second call into the first call's value."""
+        detector = self._new_detector()
+        d = detector
+        first = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}tomorrow"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        second = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Tokyo{d.arg_value_end_token}"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        all_calls = []
+        for ch in first + second:
+            all_calls.extend(detector.parse_streaming_increment(ch, self.tools).calls)
+        all_calls.extend(detector.finish(self.tools).calls)
+
+        collected = _collect_streamed_tool_calls(all_calls)
+        self.assertEqual(len(collected), 2)
+        self.assertEqual(
+            json.loads(collected[0]["parameters"]),
+            {"city": "Beijing", "date": "tomorrow"},
+        )
+        self.assertEqual(json.loads(collected[1]["parameters"]), {"city": "Tokyo"})
+
+    def test_streaming_quoted_whole_call_inside_closed_value_kept(self):
+        """The quoted-whole-call value must survive every chunking with the
+        JSON closed; cutting at the literal closing tag truncated the value
+        and left the streamed JSON unterminated."""
+        d = self._new_detector()
+        quoted = f"Use {d.tool_call_start_token}ls{d.tool_call_end_token} here."
+        full = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}{quoted}{d.arg_value_end_token}"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        for chunks in ([full], list(full)):
+            with self.subTest(chunks=len(chunks)):
+                detector = self._new_detector()
+                all_calls = []
+                for chunk in chunks:
+                    all_calls.extend(
+                        detector.parse_streaming_increment(chunk, self.tools).calls
+                    )
+                all_calls.extend(detector.finish(self.tools).calls)
+                collected = _collect_streamed_tool_calls(all_calls)
+                self.assertEqual(len(collected), 1)
+                self.assertEqual(
+                    json.loads(collected[0]["parameters"]),
+                    {"city": "Beijing", "date": quoted},
+                )
+
+    def test_streaming_omitted_close_after_literal_start_tag_keeps_json_prefix(self):
+        """When the fallback resolves the call end while the open value holds
+        a literal start tag, the committed value must not shrink below the
+        already-streamed prefix, or the JSON string never closes."""
+        d = self._new_detector()
+        partial = f"Use {d.tool_call_start_token}ls"
+        first = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}{partial}"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        second = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Tokyo{d.arg_value_end_token}"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        for chunks in ([first + second], list(first + second)):
+            with self.subTest(chunks=len(chunks)):
+                detector = self._new_detector()
+                all_calls = []
+                for chunk in chunks:
+                    all_calls.extend(
+                        detector.parse_streaming_increment(chunk, self.tools).calls
+                    )
+                all_calls.extend(detector.finish(self.tools).calls)
+                collected = _collect_streamed_tool_calls(all_calls)
+                self.assertEqual(len(collected), 2)
+                self.assertEqual(
+                    json.loads(collected[0]["parameters"]),
+                    {"city": "Beijing", "date": partial},
+                )
+                self.assertEqual(
+                    json.loads(collected[1]["parameters"]), {"city": "Tokyo"}
+                )
 
 
 _S = ":opensource"
