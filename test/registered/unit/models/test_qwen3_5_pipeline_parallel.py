@@ -125,6 +125,76 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
             self._load_shared_expert_into_stub(num_fused_shared_experts=0), []
         )
 
+    def test_mtp_reports_only_the_params_it_loaded(self):
+        """A checkpoint tensor with no matching parameter is skipped, so the
+        loader must not list it among the loaded parameters."""
+        model = self._make_mtp_weight_loader_stub()
+
+        loaded = model.load_weights(
+            [
+                ("model.embed_tokens.weight", torch.zeros(4, 3)),
+                ("mtp.layers.0.post_attention_layernorm.weight", torch.ones(3)),
+                ("mtp.norm.weight", torch.ones(3)),
+            ]
+        )
+
+        self.assertEqual(loaded, {"model.embed_tokens.weight"})
+
+    def _make_fused_shared_expert_stub(self, param_names):
+        model = self._make_mtp_weight_loader_stub()
+        model.config = SimpleNamespace(num_experts=4)
+        model.num_fused_shared_experts = 1
+        experts = torch.nn.Module()
+        for param_name in param_names:
+            param = torch.nn.Parameter(torch.empty(1))
+            param.weight_loader = lambda param, weight, name, shard_id, expert_id: None
+            experts.register_parameter(param_name, param)
+        layer = torch.nn.Module()
+        layer.mlp = torch.nn.Module()
+        layer.mlp.experts = experts
+        model.model.layers = torch.nn.ModuleList([layer])
+        return model
+
+    def test_mtp_fused_shared_expert_without_a_param_fails_to_load(self):
+        """When the draft fuses its shared expert, a shared-expert tensor that
+        maps to no parameter must stop the load instead of leaving the slot unset."""
+        cases = [
+            (
+                (),
+                "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+                "model.layers.0.mlp.experts.4.up_proj.weight",
+            ),
+            (
+                ("w13_weight", "w2_weight"),
+                "mtp.layers.0.mlp.shared_expert.down_proj.weight_scale_inv",
+                "model.layers.0.mlp.experts.4.down_proj.weight_scale_inv",
+            ),
+        ]
+        for param_names, checkpoint_name, resolved_name in cases:
+            with self.subTest(checkpoint_name=checkpoint_name):
+                model = self._make_fused_shared_expert_stub(param_names)
+                with self.assertRaises(ValueError) as ctx:
+                    model.load_weights([(checkpoint_name, torch.ones(1))])
+                self.assertEqual(
+                    str(ctx.exception),
+                    "Required MTP shared-expert parameter could not be loaded: "
+                    f"{checkpoint_name} (resolved as {resolved_name})",
+                )
+
+    def test_mtp_fused_shared_expert_skips_ignored_quant_tensors(self):
+        """A quantization tensor the loader deliberately ignores (here an input
+        scale the MoE layer has no parameter for) must not stop the load."""
+        model = self._make_fused_shared_expert_stub(("w13_weight", "w2_weight"))
+
+        loaded = model.load_weights(
+            [
+                ("mtp.layers.0.mlp.shared_expert.gate_proj.weight", torch.ones(1)),
+                ("mtp.layers.0.mlp.shared_expert.gate_proj.input_scale", torch.ones(1)),
+            ]
+        )
+
+        self.assertEqual(loaded, {"model.layers.0.mlp.experts.w13_weight"})
+
     def test_mtp_loads_vl_target_embedding_for_last_pp_stage(self):
         model = self._make_mtp_weight_loader_stub()
         expected = torch.arange(12, dtype=torch.float32).reshape(4, 3)
