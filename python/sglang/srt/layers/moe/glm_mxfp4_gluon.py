@@ -297,6 +297,9 @@ class GlmMxfp4GluonMoeBackend(GluonMoeBackend):
             "GLM Gluon weights must be prepared before CUDA graph capture",
         )
         routed = self._routed_weights()
+        if self.parameters is not None:
+            self._refill_packed(routed)
+            return
         if self.fuse_shared_expert:
             packed = list(routed)
         else:
@@ -326,6 +329,14 @@ class GlmMxfp4GluonMoeBackend(GluonMoeBackend):
             *packed,
         )
         self.native_shared = not self.fuse_shared_expert
+
+    def _refill_packed(self, routed) -> None:
+        """Write reloaded weights into the tensors captured graphs read."""
+        for packed_value, routed_value in zip(self.parameters[2:], routed):
+            destination = packed_value[: routed_value.shape[0]]
+            # The serialized experts are views of the packed tensors already.
+            if destination.data_ptr() != routed_value.data_ptr():
+                destination.copy_(routed_value)
 
     def forward(
         self,

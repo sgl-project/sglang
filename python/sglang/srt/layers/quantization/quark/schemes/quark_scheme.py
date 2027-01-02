@@ -97,6 +97,10 @@ class QuarkMoEScheme(BaseMoEScheme):
         """
         raise NotImplementedError
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        """Undo in-place post-processing so checkpoint weights can be loaded again."""
+        return
+
     @abstractmethod
     def apply_weights(
         self,
