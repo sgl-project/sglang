@@ -17,7 +17,7 @@ import flydsl.expr as fx
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
-from ._isa import CM_NT, ld_vec
+from ._isa import CM_NT, ld_i32, ld_vec
 
 
 def _i32(v):
@@ -41,6 +41,35 @@ def perm(hi, lo, sel):
 # The lane's 16 weight bytes: K ``128 step + 32 q ..`` of a row of k_bytes bytes.
 def weight_load(w, row, k_bytes, q, step):
     return ld_vec(w, row * (k_bytes // 4) + 16 * step + 4 * q, 4, CM_NT)
+
+
+# The same 16 bytes in AITER's preshuffled layout (shuffle_weight 16 x 16): a tile of 16
+# rows x 128 K is a KiB, 32 K of all 16 rows after another, so a wave reads it in order.
+def preshuffled_weight_load(w, row, k_bytes, q, step):
+    tile = (row // 16) * (4 * k_bytes)
+    return ld_vec(w, tile + 256 * step + 64 * q + 4 * (row % 16), 4, CM_NT)
+
+
+# The row's scale codes for K ``128 step + 32 q ..`` of steps ``first .. first + n - 1``
+# as (dword, bit offset of the code), from either layout. The preshuffled one
+# (e8m0_shuffle) keeps 32 rows x 256 K in 64 dwords: a dword has 2 steps of 2 tiles.
+def scale_codes(s, row, steps, q, first, n, preshuffled):
+    if not preshuffled:
+        words = ld_vec(s, row * steps + first, n, CM_NT)
+        return [(words[i], q * 8) for i in range(n)]
+    pair_rows = (row // 32) * (64 * ((steps + 1) // 2)) + 16 * q + row % 16
+    tile = (row // 16) % 2
+    pairs = range(first // 2, (first + n + 1) // 2)
+    words = {h: ld_i32(s, pair_rows + 64 * h, CM_NT) for h in pairs}
+    return [
+        (words[st // 2], (2 * (st % 2) + tile) * 8) for st in range(first, first + n)
+    ]
+
+
+# The byte tables of one of those codes.
+def code_tables(code):
+    word, shift = code
+    return tables((fx.Int32(word) >> shift) & 0xFF)
 
 
 # The lane's byte tables under an E8M0 code: (lo0, lo1, hi0, hi1).
