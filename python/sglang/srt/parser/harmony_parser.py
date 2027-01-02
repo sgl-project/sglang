@@ -85,28 +85,13 @@ def iter_tokens(text: str, start_pos: int = 0) -> Iterator[Token]:
                 pos = len(text)
                 break
             else:
-                # Unknown token like <|weird|> ...
+                # Unknown token like <|weird|> or unmatched literal "<|"
                 has_unknown_tokens = True
                 # Emit the "<|" as a TEXT token first
                 yield Token("TEXT", marker_pos, marker_pos + 2)
-
-                # Try to find a closing "|>" for this unknown token
-                close_pos = text.find("|>", marker_pos + 2)
-                if close_pos != -1:
-                    # Look ahead to the next structural token after the unknown close
-                    next_marker = text.find("<|", close_pos + 2)
-                    if next_marker != -1:
-                        # Emit the unknown body + any following plain text up to next marker
-                        yield Token("TEXT", marker_pos + 2, next_marker)
-                        pos = next_marker
-                    else:
-                        # Emit until the end
-                        yield Token("TEXT", marker_pos + 2, len(text))
-                        pos = len(text)
-                        break
-                else:
-                    # No closing; advance past "<|" and continue scanning
-                    pos = marker_pos + 2
+                # Advance past "<|" and continue scanning so a following
+                # real marker (e.g., "<|call|>") is never swallowed.
+                pos = marker_pos + 2
 
     # Emit any remaining text
     if pos < len(text):
