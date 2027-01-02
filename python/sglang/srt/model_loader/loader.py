@@ -1579,6 +1579,7 @@ class DefaultModelLoader(BaseModelLoader):
             if isinstance(model, SplitPostLoad):
                 # The second step is in load_model, after the packing.
                 model.transform_weights()
+                clear_vision_geometry_caches(model)
             else:
                 post_load_weights(model)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":

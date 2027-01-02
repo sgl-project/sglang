@@ -328,5 +328,11 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         super().post_load_weights(is_nextn=True, weight_names=weight_names)
 
+    def transform_weights(self, is_nextn=False) -> None:
+        super().transform_weights(is_nextn=True)
+
+    def bind_runtime(self) -> None:
+        pass
+
 
 EntryClass = [DeepseekV4ForCausalLMNextN]

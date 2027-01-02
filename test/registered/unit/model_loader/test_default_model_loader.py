@@ -290,7 +290,10 @@ class TestDefaultModelLoader(CustomTestCase):
 
                 loader = loader_class(LoadConfig())
                 model = Mock(quant_config=None)
-                model.modules.return_value = ()
+                vision_cache = SimpleNamespace(
+                    clear_geometry_cache=lambda: events.append("clear_cache")
+                )
+                model.modules.return_value = (vision_cache,)
                 model.eval.return_value = model
                 model.load_weights.side_effect = lambda weights: events.append(
                     ("load", list(weights))
@@ -369,12 +372,19 @@ class TestDefaultModelLoader(CustomTestCase):
                     expected[:2] = [
                         "plan",
                         "transform",
+                        "clear_cache",
                         "release",
                         "postprocess",
                         "bind",
                     ]
                 elif by_layout:
-                    expected[:2] = ["plan", "hook", "release", "postprocess"]
+                    expected[:2] = [
+                        "plan",
+                        "hook",
+                        "clear_cache",
+                        "release",
+                        "postprocess",
+                    ]
                 self.assertEqual(events, expected)
                 get_weights.assert_called_once_with(
                     resolved_source.source,
