@@ -1961,7 +1961,14 @@ def _bf16_scratch(workspace, name, rows, cols, device):
     if workspace is None:
         return torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
     buf = workspace.get(name)
-    if buf is None or buf.size(0) < rows or buf.size(1) != cols or buf.device != device:
+    if (
+        buf is None
+        or buf.dtype != torch.bfloat16
+        or buf.ndim != 2
+        or buf.size(0) < rows
+        or buf.size(1) != cols
+        or buf.device != device
+    ):
         buf = torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
         workspace[name] = buf
     return buf[:rows]
@@ -1971,8 +1978,28 @@ def _i32_scratch(workspace, name, size, device):
     if workspace is None:
         return torch.empty((size,), dtype=torch.int32, device=device)
     buf = workspace.get(name)
-    if buf is None or buf.numel() < size or buf.device != device:
+    if (
+        buf is None
+        or buf.dtype != torch.int32
+        or buf.numel() < size
+        or buf.device != device
+    ):
         buf = torch.empty((size,), dtype=torch.int32, device=device)
+        workspace[name] = buf
+    return buf[:size]
+
+
+def _f32_scratch(workspace, name, size, device):
+    if workspace is None:
+        return torch.empty((size,), dtype=torch.float32, device=device)
+    buf = workspace.get(name)
+    if (
+        buf is None
+        or buf.dtype != torch.float32
+        or buf.numel() < size
+        or buf.device != device
+    ):
+        buf = torch.empty((size,), dtype=torch.float32, device=device)
         workspace[name] = buf
     return buf[:size]
 
@@ -1992,6 +2019,7 @@ def _grouped_experts(
     dn_cfg,
     base,
     workspace=None,
+    compact_sm120=False,
 ):
     m_max, d = a.shape
     n2, inter = w13.shape[1], w13.shape[1] // 2
@@ -2071,7 +2099,16 @@ def _grouped_experts(
             and limit == 7.0
             and is_cuda_sm(10, dev)
         )
-        _up_swiglu_bf16_ws_kernel[(_NUM_SMS,)](
+        # The smaller tiles help 32 GiB cards with four local GPTQ heads.
+        narrow = (
+            sm120
+            and compact_sm120
+            and torch.cuda.get_device_properties(dev).total_memory <= (32 << 30)
+        )
+        up_grid = 2 * _NUM_SMS if narrow else _NUM_SMS
+        up_bk = 32 if sm120 and not narrow else min(64, d)
+        up_warps = 4 if narrow else (8 if base else warps)
+        _up_swiglu_bf16_ws_kernel[(up_grid,)](
             a,
             w13,
             blk_e,
@@ -2081,22 +2118,18 @@ def _grouped_experts(
             w13.shape[0] * n2,
             alpha,
             limit,
-            NUM_SMS=_NUM_SMS,
+            NUM_SMS=up_grid,
             K=d,
             N2=n2,
             BM=bm,
-            BN=256,
-            # SM120 has a smaller SMEM budget and no warp-group MMA.
-            BK=32 if sm120 else min(64, d),
+            BN=64 if narrow else 256,
+            BK=up_bk,
             WS=not sm120,
             TANH=not base,
             BASE=base,
             FAST_RCP=base_sm10x or is_cuda_sm(9, dev),
             BASE_SM10X=base_sm10x,
-            # Base's 512-wide up projection and exact SwiGLU7 epilogue
-            # also benefit from eight warps on Blackwell. SM100 (B200) prefers
-            # 4 pipeline stages (+5-8% lossless over 3), while SM103 keeps 3.
-            num_warps=8 if base else warps,
+            num_warps=up_warps,
             num_stages=2
             if sm120
             else (3 if base_sm10x and cuda_device_capability(dev) == (10, 3) else 4),
@@ -2115,9 +2148,9 @@ def _grouped_experts(
             N=d,
             BM=bm,
             BN=128 if sm120 else eff_dn_bn,
-            BK=32 if sm120 else dn_bk,
+            BK=up_bk if sm120 else dn_bk,
             num_warps=warps,
-            num_stages=2 if sm120 else 3,
+            num_stages=2 if sm120 and not narrow else 3,
         )
     else:
         raise ValueError(
@@ -2152,6 +2185,8 @@ def magi2_moe_bf16_ranked(
     own_rank=-1,
     t_local=0,
     id_offset=0,
+    gptq_heads=0,
+    prefetched=False,
 ):
     """Routed experts for ids that ``magi2_route_tokens(..., with_ranks=True)``
     already histogrammed: one scan gives the block offsets and one scatter writes
@@ -2234,8 +2269,14 @@ def magi2_moe_bf16_ranked(
     chunk = len(a)
     small = []
     if base:
-        # At most 2 GiB of BF16 SwiGLU intermediates per head.
-        chunk = (2 << 30) // (w13.size(1) * eff_bm) * eff_bm
+        # Leave room for prefetched experts on memory-constrained SM120 cards.
+        streaming = (
+            prefetched
+            and gptq_heads in (4, 8)
+            and cuda_device_capability(a.device) == (12, 0)
+        )
+        scratch_bytes = (512 << 20) if streaming else (2 << 30)
+        chunk = scratch_bytes // (w13.size(1) * eff_bm) * eff_bm
         # On Hopper the grouped down GEMM already matches cuBLAS at every count.
         if exact_small and not is_cuda_sm(9, a.device):
             start = 0
@@ -2263,6 +2304,7 @@ def magi2_moe_bf16_ranked(
             dn_cfg,
             base,
             workspace,
+            compact_sm120=gptq_heads == 4,
         )
         # cuBLAS changes the down reduction for small M on Blackwell. Each
         # such expert occupies a single tile, so its original shape is intact.
@@ -2316,13 +2358,13 @@ def _ranked_permute(
         # FP8 inputs occupy the upper half of the BF16 down-projection buffer.
         # After rows [0, end) are consumed by up GEMM on this stream, down can
         # write 2*end bytes per feature before the next unread input (m_max+end).
-        y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
+        y = _bf16_scratch(workspace, "permuted", m_max, d, dev)
         a = y.view(torch.float8_e4m3fn).view(2, m_max, d)[1]
     else:
         a = _bf16_scratch(workspace, "permuted", m_max, d, dev)
     pos = _i32_scratch(workspace, "pos", n * top_k, dev)
     blk_e = _i32_scratch(workspace, "blk_e", m_max // bm, dev)
-    row_scale = torch.empty(m_max, dtype=torch.float32, device=dev) if dynamic else None
+    row_scale = _f32_scratch(workspace, "row_scale", m_max, dev) if dynamic else None
     R = 8 if dynamic else 16
     tok_src = tokens if tokens.stride(1) == 1 else tokens.contiguous()
     _scatter_bf16_kernel[(triton.cdiv(n, R),)](
@@ -2449,6 +2491,7 @@ def magi2_moe_sm103_fp8_ranked(
     out,
     sm90=False,
     tanh=False,
+    workspace=None,
 ):
     """One Base head with ranked local ids and FP8 per-row expert weights.
 
@@ -2483,7 +2526,7 @@ def magi2_moe_sm103_fp8_ranked(
     )
     bm = 256 if use_2cta else 128
     a, blk_e, npp, pos, y, sa = _ranked_permute(
-        tokens, topk_ids, ranks, counts, bm, w8a8=True, dynamic=sm90
+        tokens, topk_ids, ranks, counts, bm, workspace, w8a8=True, dynamic=sm90
     )
     chunk = 1 << (19 if sm90 else 20)  # Bound the intermediate to 1 or 2 GiB.
     h = a.new_empty((min(chunk, len(a)), 2048))

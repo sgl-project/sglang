@@ -635,6 +635,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
+    pieceput = None
 
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
@@ -1014,6 +1015,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"suffix; got spans {self.unified_chunk_spans} for "
                     f"suffixes {self.unified_suffixes}."
                 )
+            self.unified_sidecar_chunks: dict[
+                str, tuple[List[str], List[Tuple[int, int]]]
+            ] = {}
 
             self.registered_pools = {}
 
@@ -1174,6 +1178,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
             self.use_probe_key = False
 
+    @property
+    def begin_shared_backup(self):
+        return self.pieceput.begin_backup if self.pieceput is not None else None
+
+    def on_host_pools_registered(self, *, tp_group=None) -> None:
+        from .pieceput import select_tp_pages
+
+        self.pieceput = select_tp_pages(self, tp_group)
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
@@ -1187,11 +1200,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("Failed to register buffer to Mooncake Store: %s", err)
             raise TypeError("Mooncake Store Register Buffer Error.") from err
 
+    def register_unified_sidecar(
+        self,
+        pool_name: str,
+        suffixes: List[str],
+        chunk_spans: List[Tuple[int, int]],
+    ) -> None:
+        self.unified_sidecar_chunks[str(pool_name)] = (suffixes, chunk_spans)
+
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # KV anchor memory is already registered via register_mem_pool_host().
         # v2 here only registers additional hybrid pools.
         if host_pool_name == PoolName.KV:
             return
+        if self.pieceput is not None:
+            raise RuntimeError(
+                "Detach Mooncake before adding pools to a PiecePut layout"
+            )
         if host_pool_name == PoolName.DRAFT:
             self.registered_pools[host_pool_name] = host_pool
             super().register_buffer(host_pool.kv_buffer)
@@ -1207,6 +1232,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             super().register_buffer(buf)
 
     def _tag_keys(self, keys: List[str]) -> List[str]:
+        if self.pieceput is not None:
+            return self.pieceput.keys(keys)
         if self.config_prefix is None:
             return keys
         return [f"{self.config_prefix}_{key}" for key in keys]
@@ -1394,11 +1421,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 suffixes
             )
         if self.unified_suffixes is not None:
-            # Rank-suffixed sidecar keys would break the topology-free contract.
-            raise NotImplementedError(
-                "The unified key scheme does not support hybrid pools: "
-                f"{transfer.name} has no unified keys."
-            )
+            chunks = self.unified_sidecar_chunks.get(str(transfer.name))
+            if chunks is None:
+                # Rank-suffixed sidecar keys would break the topology-free contract.
+                raise NotImplementedError(
+                    "The unified key scheme does not support hybrid pools: "
+                    f"{transfer.name} has no unified keys."
+                )
+            suffixes = chunks[0]
+            return [
+                f"{page_key}_{suffix}" for page_key in page_keys for suffix in suffixes
+            ], len(suffixes)
         host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
         if host_pool is None:
             raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
@@ -1681,25 +1714,40 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             key_strs = self._tag_keys(key_strs)
             start = len(all_key_strs)
             all_key_strs.extend(key_strs)
+            chunk_spans = (
+                self.unified_sidecar_chunks[str(transfer.name)][1]
+                if self.unified_suffixes is not None
+                else None
+            )
             buffer_requests.append(
-                (host_pool, host_indices, key_strs, key_multiplier, start)
+                (host_pool, host_indices, key_strs, key_multiplier, start, chunk_spans)
             )
             if is_set and self._can_use_group_semantics():
                 all_group_ids.extend(
                     self._expand_group_ids(tagged_keys, key_multiplier)
                 )
-            prepared.append((transfer.name, key_multiplier, start, len(all_key_strs)))
+            prepared.append(
+                (transfer.name, key_multiplier, start, len(all_key_strs), keys)
+            )
 
         if not prepared:
             return {}
 
         exist_result = self._batch_exist(all_key_strs) if is_set else None
-        for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
+        for (
+            host_pool,
+            host_indices,
+            key_strs,
+            key_multiplier,
+            start,
+            chunk_spans,
+        ) in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
                 host_indices=host_indices,
                 key_strs=key_strs,
                 key_multiplier=key_multiplier,
+                chunk_spans=chunk_spans,
                 exist_states=(
                     exist_result[start : start + len(key_strs)]
                     if exist_result is not None
@@ -1723,6 +1771,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             io_results = [0 if state == 1 else -1 for state in exist_result]
             missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
             if missing_idx:
+                start_time = time.perf_counter()
                 put_results = self._put_batch_zero_copy_impl(
                     [all_key_strs[i] for i in missing_idx],
                     [all_ptrs[i] for i in missing_idx],
@@ -1736,21 +1785,107 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         else None
                     ),
                 )
+                end_time = time.perf_counter()
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+                if self.enable_storage_metrics:
+                    # Only objects the store confirmed count; a failed put
+                    # moved no bytes.
+                    stored_idx = [i for i in missing_idx if io_results[i] == 0]
+                    self._record_v2_io_metrics(
+                        num_pages=self._count_v2_io_pages(
+                            prepared,
+                            delivered_idx=[
+                                i for i, res in enumerate(io_results) if res == 0
+                            ],
+                            moved_idx=stored_idx,
+                        ),
+                        num_bytes=self._sum_v2_io_bytes(
+                            [all_sizes[i] for i in stored_idx]
+                        ),
+                        elapsed=end_time - start_time,
+                        is_set=True,
+                    )
         else:
+            start_time = time.perf_counter()
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
             )
+            end_time = time.perf_counter()
+            if self.unified_suffixes is not None:
+                # Mooncake succeeds when reading a shorter object into a larger buffer;
+                # reject short reads so the rest of the chunk span never keeps stale bytes.
+                io_results = [
+                    result if result == size else -1
+                    for result, size in zip(io_results, all_sizes)
+                ]
+            if self.enable_storage_metrics:
+                # batch_get_into* reports bytes read per object and negative
+                # on failure; a failed read moved no data.
+                read_idx = [i for i, res in enumerate(io_results) if res > 0]
+                self._record_v2_io_metrics(
+                    num_pages=self._count_v2_io_pages(
+                        prepared, delivered_idx=read_idx, moved_idx=read_idx
+                    ),
+                    num_bytes=sum(io_results[i] for i in read_idx),
+                    elapsed=end_time - start_time,
+                    is_set=False,
+                )
 
         results: dict = {}
-        for name, key_multiplier, start, end in prepared:
+        for name, key_multiplier, start, end, _ in prepared:
             results[name] = self._batch_postprocess(
                 io_results[start:end],
                 is_set_operate=is_set,
                 key_multiplier=key_multiplier,
             )
         return results
+
+    @staticmethod
+    def _sum_v2_io_bytes(sizes: List[Any]) -> int:
+        # Entries are either per-object byte counts or, after multi-buffer
+        # packing, per-object lists of element sizes; set-path placeholders
+        # for already-existing objects are scalar zeros.
+        total = 0
+        for size in sizes:
+            if isinstance(size, Sequence):
+                total += sum(size)
+            else:
+                total += size
+        return total
+
+    @staticmethod
+    def _count_v2_io_pages(prepared, delivered_idx, moved_idx) -> int:
+        # A page counts as moved only when every component object landed (the
+        # caller sees a hit) and at least one of them was moved by this batch.
+        # The same logical page in several pools counts once, matching v1.
+        delivered = set(delivered_idx)
+        moved = set(moved_idx)
+        pages = set()
+        for _, key_multiplier, start, end, page_keys in prepared:
+            for page_idx, page_start in enumerate(range(start, end, key_multiplier)):
+                components = range(page_start, min(page_start + key_multiplier, end))
+                if any(i in moved for i in components) and all(
+                    i in delivered for i in components
+                ):
+                    pages.add(page_keys[page_idx])
+        return len(pages)
+
+    def _record_v2_io_metrics(
+        self, num_pages: int, num_bytes: int, elapsed: float, is_set: bool
+    ):
+        # Same units as the v1 path: logical pages per batch (deduped across
+        # pools) and GB/s of bytes moved. A batch that completed no page is
+        # not a bandwidth sample.
+        if elapsed <= 0 or num_pages <= 0 or num_bytes <= 0:
+            return
+        bandwidth_gbps = num_bytes / elapsed / (1 << 30)
+        if is_set:
+            self.backup_pgs.append(num_pages)
+            self.backup_bandwidth.append(bandwidth_gbps)
+        else:
+            self.prefetch_pgs.append(num_pages)
+            self.prefetch_bandwidth.append(bandwidth_gbps)
 
     def _build_pool_buffer_meta(
         self,
@@ -1759,6 +1894,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         key_strs: List[str],
         key_multiplier: int,
         exist_states: Optional[List[int]],
+        chunk_spans: Optional[List[Tuple[int, int]]] = None,
     ) -> Tuple[List[Any], List[Any]]:
         # Only pages the store is missing need per-layer addresses. Zero
         # placeholders keep result and group offsets aligned for the rest.
@@ -1792,6 +1928,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         selected_keys = [key_strs[i] for i in object_indices]
         ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
+        if chunk_spans is not None:
+            # One run per page block; each unified chunk is a span of it.
+            element_size_list = [length for _ in ptr_list for _, length in chunk_spans]
+            ptr_list = [
+                page_ptr + offset for page_ptr in ptr_list for offset, _ in chunk_spans
+            ]
         if len(ptr_list) != len(selected_keys):
             ptr_list, element_size_list = self._pack_multi_buffer_meta(
                 selected_keys, ptr_list, element_size_list
@@ -1972,6 +2114,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
             return [True] * len(keys)
 
+        if self.pieceput is not None:
+            return self._pieceput_io(keys, host_indices, extra_info, write=False)
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 
@@ -1999,6 +2143,27 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             ]
         return self._batch_postprocess(get_results, is_set_operate=False)
 
+    def _pieceput_io(self, keys, host_indices, extra_info, *, write):
+        if not keys:
+            return []
+        pages = self.pieceput
+        if len(host_indices) != len(keys) * pages.pool.page_size:
+            raise ValueError("Expected one full host page per key")
+        with self.request_context(**self._request_context_from_extra_info(extra_info)):
+            keys = pages.keys(keys)
+            if write:
+                ok, count, elapsed = pages.put(
+                    keys, host_indices, getattr(extra_info, "target", None)
+                )
+            else:
+                ok, count, elapsed = pages.get(keys, host_indices)
+        if self.enable_storage_metrics and count and elapsed > 0:
+            page_counts = self.backup_pgs if write else self.prefetch_pgs
+            bandwidth = self.backup_bandwidth if write else self.prefetch_bandwidth
+            page_counts.append(count)
+            bandwidth.append(count * pages.rank_bytes / (1 << 30) / elapsed)
+        return ok
+
     def batch_set_v1(
         self,
         keys: List[str],
@@ -2009,6 +2174,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
             return [True] * len(keys)
 
+        if self.pieceput is not None:
+            return self._pieceput_io(keys, host_indices, extra_info, write=True)
         # Write path carries the request context: the backup op's
         # caller_id/caller_role and -- when the hicache span was exported --
         # its trace_id/span_id reach the bridge so backup spans correlate to
@@ -2196,10 +2363,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
-        # Apply config prefix if available.
         keys = self._tag_keys(keys)
-
-        if self.unified_suffixes is not None:
+        if self.pieceput is not None:
+            query_keys = keys
+            key_multiplier = 1
+        elif self.unified_suffixes is not None:
             # A page is a hit only when every chunk this rank owns exists.
             query_keys = self._unified_object_keys(keys)
             key_multiplier = len(self.unified_suffixes)

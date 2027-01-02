@@ -750,6 +750,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }));
   const overlayDimSpecs = config.overlayDims || [];
   const commandBuilder = config.commandBuilder || null;
+  const supportsKvGather = Boolean(
+    commandBuilder
+    && ("kv_gather_degree" in (commandBuilder.defaultSelection || {})
+      || commandBuilder.resource?.supportsKvGather),
+  );
+  const builderTopologyKeys = supportsKvGather
+    ? ["tp_size", "ulysses_degree", "ring_degree", "kv_gather_degree"]
+    : ["tp_size", "ulysses_degree", "ring_degree"];
   const isDynamic = typeof config.resolveCommand === "function";
   // DIMENSIONS is ordered by priority — higher-index dims adapt to lower-index
   // picks, never the reverse. Drives the grey-out/snap logic below.
@@ -1149,7 +1157,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const PARALLELISM_ANCHORS = new Set([
         "--attn-dp-size", "--attention-data-parallel-size",
         "--dp-size", "--dp", "--tp-size", "--tp",
-        "--sp-degree", "--ulysses-degree", "--ring-degree",
+        "--sp-degree", "--ulysses-degree", "--ring-degree", "--kv-gather-degree",
       ]);
       let i = flags.reduce(
         (last, flag, index) => PARALLELISM_ANCHORS.has(flag.split(/[\s=]/)[0]) ? index : last,
@@ -1173,6 +1181,34 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
       }
     }
+
+    const resolveFlag = (flag) => interpolate(flag, envValues || {}, modelName).trim();
+    const isDefaultPort = (flag) => /^--port(?:=|\s+)30000$/.test(resolveFlag(flag));
+    const isDefaultHost = (flag) => /^--host(?:=|\s+)127\.0\.0\.1$/.test(resolveFlag(flag));
+    const isHostFlag = (flag) => flag.split(/[\s=]/)[0] === "--host";
+    const formatCommandBuilderFlags = (dockerBridge) => {
+      if (!commandBuilder) return flags;
+      const out = [];
+      let hasHost = false;
+      for (const f of flags) {
+        if (isDefaultPort(f)) continue;
+        if (isHostFlag(f)) {
+          if (isDefaultHost(f)) {
+            if (dockerBridge) {
+              out.push("--host 0.0.0.0");
+              hasHost = true;
+            }
+            continue;
+          }
+          hasHost = true;
+        }
+        out.push(f);
+      }
+      // Bridge-networked Docker (-p port:port) cannot reach a server bound to
+      // container loopback 127.0.0.1; bind 0.0.0.0 unless a non-loopback host is set.
+      if (dockerBridge && !hasHost) out.push("--host 0.0.0.0");
+      return out;
+    };
 
     let cmd;
     if (mode === "docker") {
@@ -1302,11 +1338,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         "  --ipc=host",
         `  ${image}`,
         `  ${dockerRunCommand}`,
-        ...flags.map((f) => "    " + f),
+        ...formatCommandBuilderFlags(!hostNetwork).map((f) => "    " + f),
       ];
       cmd = dockerLines.join(" \\\n");
     } else {
-      const flagBlock = flags.map((f) => "  " + f).join(" \\\n");
+      const flagBlock = formatCommandBuilderFlags(false).map((f) => "  " + f).join(" \\\n");
       const envBlock = cellEnv.length ? cellEnv.join(" \\\n") + " \\\n" : "";
       const pythonSetupCommand = typeof config.pythonSetupCommand === "function"
         ? config.pythonSetupCommand(sel)
@@ -1341,6 +1377,55 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       cmd = `${header}\n${cmd}`;
     }
     return cmd;
+  };
+
+  const applyBuilderTopologyEdit = (prev, key, value) => {
+    const parsed = Math.max(1, Number.parseInt(value, 10) || 1);
+    const baseTopology =
+      prev.topology_mode === "manual"
+        ? prev
+        : (commandBuilder.resolveDeployment(prev).builder.topology || {});
+    const next = {
+      ...prev,
+      ...Object.fromEntries(
+        builderTopologyKeys.map((k) => [k, Number(baseTopology[k]) || 1]),
+      ),
+      topology_mode: "manual",
+      [key]: parsed,
+    };
+    // Ring and K/V-gather share the outer sequence-sharding slot and cannot
+    // both exceed 1 (ServerArgs rejects ring_degree > 1 with kv_gather_degree > 1).
+    if (supportsKvGather && parsed > 1) {
+      if (key === "kv_gather_degree") next.ring_degree = 1;
+      else if (key === "ring_degree") next.kv_gather_degree = 1;
+    }
+    return next;
+  };
+
+  const commandHeaderModeDisplay = (
+    modes,
+    activeMode,
+    isBuilder = Boolean(commandBuilder),
+    dynamicMode = isDynamic,
+  ) => {
+    if (modes.length > 1) {
+      return {
+        kind: "tabs",
+        tabs: modes.map((mode) => ({
+          mode,
+          label: mode === "docker" ? "Docker" : (isBuilder ? "Shell" : "Python"),
+        })),
+      };
+    }
+    if (isBuilder) {
+      return activeMode === "docker"
+        ? { kind: "label", label: "Docker" }
+        : { kind: "none", label: null };
+    }
+    return {
+      kind: "label",
+      label: dynamicMode ? "Shell" : (activeMode === "docker" ? "Docker" : "Python"),
+    };
   };
   // ==== end COMMAND ENGINE ====
 
@@ -1588,6 +1673,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           tp_size: activeTopology.tp_size ?? sel.tp_size,
           ulysses_degree: activeTopology.ulysses_degree ?? sel.ulysses_degree,
           ring_degree: activeTopology.ring_degree ?? sel.ring_degree,
+          ...(supportsKvGather
+            ? { kv_gather_degree: activeTopology.kv_gather_degree ?? sel.kv_gather_degree }
+            : {}),
         }
       : sel;
 
@@ -1601,11 +1689,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
 
     const exactEntry = entries.find((e) => e && matchesPartial(effectiveSel, e.match)) || null;
+    const sglangVersion = exactEntry?.sglang_version ?? benchmarks.sglang_version;
+    const weightsRevision = exactEntry?.weights_revision ?? benchmarks.weights_revision;
     const sameHwGpu = entries.filter(
       (e) =>
         e && e.match &&
         String(e.match.hw) === String(sel.hw) &&
-        String(e.match.gpus_per_node) === String(sel.gpus_per_node),
+        String(e.match.gpus_per_node) === String(sel.gpus_per_node) &&
+        (e.match.nodes == null || String(e.match.nodes) === String(sel.nodes)),
     );
     const sameHwSecondary = sameHwGpu.filter((e) => {
       const primaryDim = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims[0] : null;
@@ -1635,6 +1726,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         scalarPatch.topology_mode = "auto";
         if (!("ulysses_degree" in scalarPatch)) scalarPatch.ulysses_degree = 1;
         if (!("ring_degree" in scalarPatch)) scalarPatch.ring_degree = 1;
+        if (supportsKvGather && !("kv_gather_degree" in scalarPatch)) scalarPatch.kv_gather_degree = 1;
       }
       setSel((prev) =>
         reseatHiddenPicks(
@@ -1662,8 +1754,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
     const summaryDimIds = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims : workloadDimIds;
     const omitSummary = benchmarks.omitSummaryValues || {};
+    const hwCountPrefix = Number(sel.nodes) > 1
+      ? `${sel.nodes}×${sel.gpus_per_node} ${activeHwLabel || sel.hw}`
+      : `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`;
     const selectionHumanSummary = [
-      `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`,
+      hwCountPrefix,
       ...summaryDimIds
         .filter((dimId) => sel[dimId] != null && String(sel[dimId]) !== String(omitSummary[dimId]))
         .map((dimId) => humanOptLabel(dimId)),
@@ -2062,15 +2157,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
           </div>
           <div style={s.benchHeaderRight} className="sg-bench-right">
-            {benchmarks.sglang_version && (
+            {sglangVersion && (
               <div style={s.benchVersion} className="sg-bench-ver">
                 <span>Measured on</span>
-                <code>{benchmarks.sglang_version}</code>
+                <code>{sglangVersion}</code>
               </div>
             )}
-            {benchmarks.weights_revision && (
+            {weightsRevision && (
               <div style={s.benchVersion} className="sg-bench-ver">
-                <code>{benchmarks.weights_revision}</code>
+                <code>{weightsRevision}</code>
               </div>
             )}
           </div>
@@ -2791,7 +2886,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           values[0])
         : bounded;
     }
-    for (const key of ["tp_size", "ulysses_degree", "ring_degree"]) {
+    for (const key of builderTopologyKeys) {
       const value = Number.parseInt(out[key], 10);
       out[key] = Number.isFinite(value) && value > 0 ? value : 1;
     }
@@ -4091,6 +4186,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             ring_degree: resourcesFollowPlatformDefault
               ? (nextRecipe?.ring_degree ?? 1)
               : next.ring_degree,
+            ...(supportsKvGather
+              ? {
+                  kv_gather_degree: resourcesFollowPlatformDefault
+                    ? (nextRecipe?.kv_gather_degree ?? 1)
+                    : next.kv_gather_degree,
+                }
+              : {}),
             // Placement and encoder are per-hardware recipe facts just like
             // the resource shape: keeping the previous card's picks produces
             // a command the new card cannot run (e.g. a resident 61.7 GB DiT
@@ -4314,11 +4416,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
   const editBuilderTopology = (key, value) => {
     if (!commandBuilder) return;
-    setSel((prev) => normalizeBuilderSelection({
-      ...prev,
-      topology_mode: "manual",
-      [key]: Number.parseInt(value, 10) || 1,
-    }));
+    setSel((prev) => normalizeBuilderSelection(applyBuilderTopologyEdit(prev, key, value)));
   };
 
   const writeClipboard = async (text) => {
@@ -4647,6 +4745,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         tp_size: recommendedRecipe.tp_size,
         ulysses_degree: recommendedRecipe.ulysses_degree,
         ring_degree: recommendedRecipe.ring_degree,
+        ...(supportsKvGather
+          ? { kv_gather_degree: recommendedRecipe.kv_gather_degree ?? 1 }
+          : {}),
         ...(serveDims.some((dim) => dim.id === "placement")
           ? { placement: recommendedRecipe.placement || "auto" }
           : {}),
@@ -4664,6 +4765,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       Number(topology.tp_size) > 1 && `TP ${topology.tp_size}`,
       Number(topology.ulysses_degree) > 1 && `Ulysses ${topology.ulysses_degree}`,
       Number(topology.ring_degree) > 1 && `Ring ${topology.ring_degree}`,
+      Number(topology.kv_gather_degree) > 1 && `K/V gather ${topology.kv_gather_degree}`,
     ].filter(Boolean);
     const activeTopoText = activeFactors.join(", ");
     const deviceLabel = config.hardware?.find((hw) => hw.id === sel.hw)?.vendor === "npu" ? "NPU" : "GPU";
@@ -5118,6 +5220,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         ["tp_size", "Tensor parallel", [1, 2, 4, 8]],
                         ["ulysses_degree", "Ulysses", [1, 2, 4, 8, 16]],
                         ["ring_degree", "Ring", [1, 2, 4, 8]],
+                        ...(supportsKvGather ? [["kv_gather_degree", "K/V gather", [1, 2, 4, 8]]] : []),
                       ].map(([key, label, values]) => {
                         const currentVal = Number(sel.topology_mode === "manual" ? sel[key] : (topology[key] || 1));
                         const isOpen = openTopologySelect === key;
@@ -5329,41 +5432,45 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   >
                     <span>{VERIFY_LABEL[serveStatus]}</span>
                   </div>
-                  {runModes.length > 1 ? (
-                    <div style={s.runModeWrap} role="tablist" aria-label="Output format">
-                      {runModes.map((mode, index) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          className="sg-command-visualizer-tab"
-                          tabIndex={activeRunMode === mode ? 0 : -1}
-                          style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
-                          onClick={() => setRunMode(mode)}
-                          onKeyDown={(e) => {
-                            if (runModes.length < 2) return;
-                            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
-                            e.preventDefault();
-                            const nextIdx = e.key === "Home" ? 0
-                              : e.key === "End" ? runModes.length - 1
-                              : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
-                            setRunMode(runModes[nextIdx]);
-                            const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
-                            if (btns && btns[nextIdx]) btns[nextIdx].focus();
-                          }}
-                          role="tab"
-                          id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
-                          aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
-                          aria-selected={activeRunMode === mode}
-                        >
-                          <span>{mode === "docker" ? "Docker" : "Python"}</span>
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <span style={s.commandFormatLabel}>
-                      {activeRunMode === "docker" ? "Docker" : "Python"}
-                    </span>
-                  )}
+                  {(() => {
+                    const headerMode = commandHeaderModeDisplay(runModes, activeRunMode, true, false);
+                    if (headerMode.kind === "tabs") {
+                      return (
+                        <div style={s.runModeWrap} role="tablist" aria-label="Output format">
+                          {headerMode.tabs.map(({ mode, label }, index) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              className="sg-command-visualizer-tab"
+                              tabIndex={activeRunMode === mode ? 0 : -1}
+                              style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
+                              onClick={() => setRunMode(mode)}
+                              onKeyDown={(e) => {
+                                if (runModes.length < 2) return;
+                                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                                e.preventDefault();
+                                const nextIdx = e.key === "Home" ? 0
+                                  : e.key === "End" ? runModes.length - 1
+                                  : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
+                                setRunMode(runModes[nextIdx]);
+                                const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                                if (btns && btns[nextIdx]) btns[nextIdx].focus();
+                              }}
+                              role="tab"
+                              id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                              aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
+                              aria-selected={activeRunMode === mode}
+                            >
+                              <span>{label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    }
+                    return headerMode.kind === "label" ? (
+                      <span style={s.commandFormatLabel}>{headerMode.label}</span>
+                    ) : null;
+                  })()}
                 </div>
                 <div className="sg-cmd-head-actions" style={s.iconRow}>
                   <button

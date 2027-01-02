@@ -531,6 +531,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             ),
         )
 
+    def _record_in_graph_metadata_prep_done(self):
+        if (
+            self._runtime_optimization
+            and self.draft_extend_attn_backend.shared_read_ends(self.forward_mode)
+            is SharedReadEnds.IN_REPLAY
+            and not self._pd_reuse_needs_full_replay
+        ):
+            super()._record_in_graph_metadata_prep_done()
+
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
         """The model runner's capture tail hooks, after the draft-extend forward of a
         captured batch size (under the runner's own attention backend)."""
@@ -670,14 +679,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             return ret
 
         def run_once():
-            self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
-            if (
-                self._runtime_optimization
-                and self.draft_extend_attn_backend.shared_read_ends(self.forward_mode)
-                is SharedReadEnds.IN_REPLAY
-                and not self._pd_reuse_needs_full_replay
-            ):
-                self._record_in_graph_metadata_prep_done()
+            self._prepare_capture_forward(self.draft_extend_attn_backend, forward_batch)
 
             # Clean intermediate result cache for DP attention
             forward_batch.dp_local_start_pos = forward_batch.dp_local_num_tokens = None

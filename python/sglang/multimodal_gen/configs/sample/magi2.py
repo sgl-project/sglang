@@ -191,6 +191,9 @@ class Magi2SamplingParams(SamplingParams):
         return kwargs
 
 
+# The refiner uses a padded 1088-row canvas internally.
+MAGI2_REFINED_SIZE = (1920, 1080)
+
 # Native MAGI-2 presets are VAE-aligned buckets, not literal short-edge sizes.
 MAGI2_BASE_SIZES = {
     "720p": {
@@ -209,6 +212,7 @@ MAGI2_BASE_SIZES = {
         "1:1": (720, 720),
         "21:9": (1120, 480),
     },
+    "1080p": {"16:9": MAGI2_REFINED_SIZE},
 }
 
 
@@ -262,6 +266,13 @@ class Magi2BaseSamplingParams(SamplingParams):
     negative_prompt: str = ""
     magi2_chunk_count: int = 1
     reference_groups: list[dict[str, str]] | str | None = None
+    refiner_num_inference_steps: ClassVar[int] = (
+        Magi2SamplingParams.refiner_num_inference_steps
+    )
+    refiner_guidance_scale: ClassVar[float] = Magi2SamplingParams.refiner_guidance_scale
+    refiner_audio_guidance_scale: ClassVar[float] = (
+        Magi2SamplingParams.refiner_audio_guidance_scale
+    )
 
     def __post_init__(self):
         self.adjust_frames = False
@@ -307,6 +318,8 @@ class Magi2BaseSamplingParams(SamplingParams):
         super()._validate()
         if self.fps != 25:
             raise ValueError("Use target.fps to select the MAGI-2 Base frame rate")
+        if (self.width, self.height) == MAGI2_REFINED_SIZE and self._target_fps != 25:
+            raise ValueError("MAGI-2 1080p output requires 25 fps")
         base_decoded_frames(self.num_frames, self._target_fps)
         if (self.width, self.height) not in self.resolutions:
             raise ValueError(f"MAGI-2 expects one of {self.resolutions}")
@@ -341,6 +354,32 @@ class Magi2BaseSamplingParams(SamplingParams):
             raise ValueError("MAGI-2 requires at least one video output")
         if not self.generate_audio:
             raise ValueError("MAGI-2 always generates synchronized audio")
+
+    @staticmethod
+    def _npu_dit_quantization(server_args) -> str | None:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if not current_platform.is_npu():
+            return None
+        return (
+            server_args.component_quantizations.get("transformer")
+            or server_args.quantization
+        )
+
+    def _adjust(self, server_args: Any) -> None:
+        quantization = self._npu_dit_quantization(server_args)
+        if quantization is not None and self.quality != "high":
+            raise ValueError(
+                f"MAGI-2 on Ascend with {quantization} DiT weights requires "
+                f"quality='high', got {self.quality!r}. Use BF16 for stricter quality."
+            )
+        super()._adjust(server_args)
+        refine = (self.width, self.height) == MAGI2_REFINED_SIZE
+        if refine and not server_args.component_paths.get("transformer_2"):
+            raise ValueError(
+                "MAGI-2 1080p requires --component-paths.transformer_2 "
+                "pointing to the MAGI-2-preview refiner directory"
+            )
 
     @staticmethod
     def _quantized_tier() -> str | None:
@@ -402,7 +441,10 @@ class Magi2BaseSamplingParams(SamplingParams):
 
     def prepare_synthetic_warmup_request_for_queue(self, req, server_args):
         self.prepare_video_request_for_queue(req)
-        if self._quantized_tier() is not None:
+        if (
+            self._quantized_tier() is not None
+            or self._npu_dit_quantization(server_args) is not None
+        ):
             self.quality = "high"
         # The server caps video probes at an arbitrary frame count. Restore
         # the causal decoder's frame grid even when the request skips _adjust.

@@ -25,8 +25,10 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.diffusion.common.platform import platform_key
-from sglang.kernels.ops.diffusion.sites.quality_gate import QualityGatedFusion
+from sglang.kernels.ops.diffusion.sites.quality_gate import (
+    LinearQualityGatedFusion,
+    is_unquantized_linear,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 # Minimum matrix extents where the SM100 2-CTA (256x256) persistent epilogue
@@ -42,7 +44,7 @@ def _load_quack_swiglu():
     try:
         from quack.gemm_config import GemmConfig
         from quack.gemm_interface import gemm_gated
-    except Exception:
+    except ImportError:
         return None
     # 2-CTA Blackwell persistent GEMM with raster swizzle 8 keeps L2 reuse high
     # on large [2*N, K] MLP weights and avoids DRAM-power throttling under TDP.
@@ -91,17 +93,6 @@ def fused_linear_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return postact.view(*x.shape[:-1], weight.shape[0] // 2)
 
 
-def _is_unquantized(linear: Any) -> bool:
-    if getattr(linear, "quant_config", None) is not None:
-        return False
-    quant_method = getattr(linear, "quant_method", None)
-    if quant_method is None:
-        return True
-    from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
-
-    return isinstance(quant_method, UnquantizedLinearMethod)
-
-
 def _static_reject_reason(linear: Any) -> str | None:
     """Input-independent guards: whether ``linear`` may ever use fused SwiGLU."""
     from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
@@ -110,7 +101,7 @@ def _static_reject_reason(linear: Any) -> str | None:
         linear = linear.base_layer
     if _load_quack_swiglu() is None:
         return "quack gemm_gated unavailable"
-    if not _is_unquantized(linear):
+    if not is_unquantized_linear(linear):
         return "quantized linear"
     if getattr(linear, "bias", None) is not None:
         return "bias present"
@@ -154,11 +145,7 @@ def can_use_linear_swiglu(linear: Any, x: torch.Tensor) -> bool:
     from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 
     if not (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and x.dim() >= 2
-        and x.is_contiguous()
-        and x.numel() > 0
+        x.is_cuda and x.dtype == torch.bfloat16 and x.dim() >= 2 and x.is_contiguous()
     ):
         return False
     if isinstance(linear, BaseLayerWithLoRA):
@@ -170,20 +157,17 @@ def can_use_linear_swiglu(linear: Any, x: torch.Tensor) -> bool:
     weight = getattr(base, "weight", None)
     if (
         weight is None
-        or not weight.is_cuda
         or weight.device != x.device
-        or weight.dtype != torch.bfloat16
         or weight.dim() != 2
         or not weight.is_contiguous()
     ):
         return False
     n2, k = weight.shape
-    m = x.numel() // x.shape[-1]
     if (
         x.shape[-1] != k
-        or m < _MIN_M
         or k < _MIN_K
         or n2 < _MIN_N2
+        or x.numel() // k < _MIN_M
         or (k & 15) != 0
         or (n2 & 31) != 0
     ):
@@ -201,24 +185,10 @@ def _site_reject_reason(site: nn.Module) -> str | None:
     return "missing linear" if linear is None else _static_reject_reason(linear)
 
 
-class _LinearSwiGLUFusion(QualityGatedFusion):
-    def mark(self, module: nn.Module, metadata: Any = True) -> None:
-        if platform_key() in ("npu", "musa"):
-            return
-        super().mark(module, metadata)
-
-    def mount(self, root: nn.Module) -> bool:
-        _VERDICTS.clear()
-        return super().mount(root)
-
-    def unmount(self, root: nn.Module) -> None:
-        _VERDICTS.clear()
-        super().unmount(root)
-
-
-FUSED_LINEAR_SWIGLU = _LinearSwiGLUFusion(
+FUSED_LINEAR_SWIGLU = LinearQualityGatedFusion(
     name="fused linear+SwiGLU",
     marker_attr="_sgl_fused_swiglu_linear_attr",
     enabled_attr="_sgl_fused_swiglu_enabled",
+    verdicts=_VERDICTS,
     reject_reason=_site_reject_reason,
 )

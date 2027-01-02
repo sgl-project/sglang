@@ -13,6 +13,7 @@ import regex as re
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.embeddings.nvfp4_embedding import nvfp4_embedding_lookup
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import (
@@ -121,6 +122,7 @@ except ImportError:
 
 # Initialize logger for the module
 logger = logging.getLogger(__name__)
+_is_cuda = is_cuda()
 
 
 def _sglang_fp4_gemm_fake(
@@ -785,6 +787,10 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
     ):
         self.params_dtype = params_dtype
         group_size = self.quant_config.group_size
+        if group_size <= 0 or group_size % 2 != 0:
+            raise ValueError(
+                f"NVFP4 embedding needs a positive even group_size, got {group_size}."
+            )
         if input_size_per_partition % group_size != 0:
             raise ValueError(
                 f"NVFP4 embedding needs embedding_dim divisible by {group_size}, "
@@ -842,6 +848,17 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
         )
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        group_size = self.quant_config.group_size
+        if _is_cuda and input_.is_cuda:
+            return nvfp4_embedding_lookup(
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_scale_2,
+                input_,
+                group_size=group_size,
+                output_dtype=self.params_dtype,
+            )
+
         index_shape = input_.shape
         flat = input_.reshape(-1)
         packed = layer.weight[flat]  # [T, H/2] uint8
@@ -856,7 +873,6 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
         mag = layer.e2m1_lut[(codes & 0x7).long()]
         vals = torch.where(codes & 0x8 != 0, -mag, mag)
 
-        group_size = self.quant_config.group_size
         eff = scale.float() * layer.weight_scale_2.float()
         out = vals.view(rows, hidden // group_size, group_size) * eff.unsqueeze(-1)
         return out.view(*index_shape, hidden).to(self.params_dtype)
@@ -1026,13 +1042,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             packed_modules_mapping=packed_modules_mapping,
             use_mxfp8=True,
         )
-        # On CUDA GPUs other than Blackwell no dense GEMM takes 1x32 MXFP8 scales
-        # (DeepGEMM asserts on them on Hopper), so dense MXFP8 layers are
-        # converted to block-FP8 [128,128] at load. MoE keeps the MXFP8 config.
         mxfp8_linear_config = mxfp8_config
         if is_cuda() and not get_platform().is_blackwell:
             mxfp8_linear_config = copy.copy(mxfp8_config)
             mxfp8_linear_config.convert_mxfp8_to_block_fp8 = True
+        if is_cuda() and not get_platform().is_sm100:
+            mxfp8_config = copy.copy(mxfp8_config)
+            mxfp8_config.convert_mxfp8_to_block_fp8 = True
         # Block-FP8 (FP8_PB_WO / FP8_BLOCK_SCALES): fp8 weight with a per-block
         # weight_scale_inv; the block size comes from the checkpoint's
         # group_size (128 by default). One config serves Linear and FusedMoE.

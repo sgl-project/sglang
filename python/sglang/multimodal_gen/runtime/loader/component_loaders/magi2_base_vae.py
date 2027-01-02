@@ -23,6 +23,11 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_world_rank,
     world_group_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    resolve_magi2_base_audio_stats_path,
+    resolve_magi2_base_ear_vae_file,
+    resolve_magi2_base_override_path,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
     _Magi2WeightsLoader,
     remap_wan_pth_state_dict,
@@ -33,7 +38,6 @@ from sglang.multimodal_gen.runtime.models.vaes.magi2_audio_vae import (
 from sglang.multimodal_gen.runtime.models.vaes.magi2_ear import Magi2EarVAE
 from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import Magi2TurboVAE
 from sglang.multimodal_gen.runtime.models.vaes.magi2_wan import Magi2WanEncoder
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision_override,
@@ -256,9 +260,13 @@ class _BaseVAELoader(_Magi2WeightsLoader):
             world.world_size,
         )
 
-    def _load_local(self, path, device):
+    def _build_vae(self, path, server_args):
+        del server_args
+        return self.load_vae(path)
+
+    def _load_local(self, path, device, server_args=None):
         return (
-            self.load_vae(path)
+            self._build_vae(path, server_args)
             .to(device=device, dtype=self.dtype)
             .eval()
             .requires_grad_(False)
@@ -282,6 +290,7 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         device: torch.device,
         component_name: str,
         bcast_info: _BroadcastInfo,
+        server_args=None,
     ) -> nn.Module:
         bcast_group, bcast_device, ctrl_group, ctrl_device, rank, src_rank, ws = (
             bcast_info
@@ -298,7 +307,7 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         tensors: list[torch.Tensor] = []
         if rank == 0:
             try:
-                model = self._load_local(path, device)
+                model = self._load_local(path, device, server_args)
                 m0, m1 = self._extract_broadcast_meta(model)
                 tensors, total_bytes, digest_i64 = _collect_state_layout(
                     model, component_name
@@ -393,14 +402,31 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         device = self.target_device(
             server_args.should_start_component_on_cpu(component_name)
         )
-        path = Path(component_model_path)
+        weight_override = self.resolve_component_weight_override(
+            server_args, component_name
+        )
+        if weight_override is not None:
+            resolved_override = (
+                component_model_path
+                if Path(component_model_path).is_file()
+                else resolve_magi2_base_override_path(
+                    weight_override, module_name=component_name
+                )
+            )
+            path = Path(resolved_override)
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"MAGI-2 {component_name} weight override not found: {path}"
+                )
+        else:
+            path = Path(component_model_path)
         bcast_info = self._resolve_world_broadcast(device)
         if bcast_info is not None:
             model = self._load_via_world_broadcast(
-                path, device, component_name, bcast_info
+                path, device, component_name, bcast_info, server_args
             )
         else:
-            model = self._load_local(path, device)
+            model = self._load_local(path, device, server_args)
         self._post_load_optimize(model, device)
         return model
 
@@ -428,6 +454,9 @@ class Magi2BaseWanLoader(_BaseVAELoader):
     supports_world_broadcast = True
     dtype = torch.float32
 
+    def resolve_component_weight_override(self, server_args, component_name):
+        return server_args.component_weights_paths.get(component_name)
+
     @staticmethod
     def _extract_broadcast_meta(model: nn.Module) -> tuple[int, int]:
         return (0, 0) if isinstance(model, _MissingWanEncoder) else (1, 0)
@@ -452,7 +481,7 @@ class Magi2BaseWanLoader(_BaseVAELoader):
 
     @staticmethod
     def load_vae(path):
-        checkpoint = path / "Wan2.2_VAE.pth"
+        checkpoint = path if path.is_file() else path / "Wan2.2_VAE.pth"
         if not checkpoint.is_file():
             # Text and audio-only requests can use a decoder-only installation.
             return _MissingWanEncoder()
@@ -477,12 +506,8 @@ class Magi2BaseWanLoader(_BaseVAELoader):
         )
 
         maybe_optimize_wan_vae(model)
-        if (
-            current_platform.is_rocm()
-            and device.type == "cuda"
-            and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
-        ):
-            # Pre-compile MIOpen conv plans and verify exact norm+SiLU post-ops
+        if should_warmup_magi2_vae_on_load(device):
+            # Pre-compile GPU conv plans and verify exact norm+SiLU post-ops
             # for the primary aspect buckets so the first multi-ref request is warm.
             with torch.no_grad():
                 for h, w in ((1024, 1024), (768, 1360), (1360, 768)):
@@ -502,6 +527,9 @@ class Magi2EarLoader(_BaseVAELoader):
     supports_world_broadcast = True
     dtype = torch.float32
 
+    def resolve_component_weight_override(self, server_args, component_name):
+        return server_args.component_weights_paths.get(component_name)
+
     @staticmethod
     def _extract_broadcast_meta(model: nn.Module) -> tuple[int, int]:
         del model
@@ -520,14 +548,18 @@ class Magi2EarLoader(_BaseVAELoader):
             .requires_grad_(False)
         )
 
+    def _build_vae(self, path, server_args):
+        return self.load_vae(path, server_args=server_args)
+
     @staticmethod
-    def load_vae(path):
+    def load_vae(path, *, server_args=None):
         weights = torch.load(
-            path / "pretrained_weight" / "ear_vae_44k.pyt",
+            resolve_magi2_base_ear_vae_file(path),
             map_location="cpu",
             weights_only=True,
         )
-        stats = load_file(path.parent / "base" / "audio_latent_stats.safetensors")
+        stats_path = resolve_magi2_base_audio_stats_path(path, server_args=server_args)
+        stats = load_file(stats_path)
         with torch.device("meta"):
             model = Magi2EarVAE()
         model.load_state_dict(_ear_state(weights, stats), strict=True, assign=True)
@@ -539,11 +571,7 @@ class Magi2EarLoader(_BaseVAELoader):
             model.fold_weight_norm()
             if torch.cuda.is_available():
                 model.enable_gpu_fast_path()
-                if (
-                    current_platform.is_rocm()
-                    and device.type == "cuda"
-                    and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
-                ):
+                if should_warmup_magi2_vae_on_load(device):
                     model.warmup_gpu()
 
 
@@ -603,9 +631,18 @@ class Magi2BaseTurboLoader(_BaseVAELoader):
     def _post_load_optimize(model: nn.Module, device: torch.device) -> None:
         if isinstance(model, Magi2TurboVAE) and torch.cuda.is_available():
             model.enable_gpu_ndhwc_fast_path()
-            if (
-                current_platform.is_rocm()
-                and device.type == "cuda"
-                and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
-            ):
+            if should_warmup_magi2_vae_on_load(device):
                 model.warmup_gpu()
+
+
+def should_warmup_magi2_vae_on_load(device: torch.device) -> bool:
+    """Whether to warm GPU conv plans and Triton kernels when loading a resident VAE.
+
+    Keep ``SGLANG_MAGI2_ROCM_VAE_WARMUP`` strictly scoped to ROCm/HIP; NVIDIA CUDA
+    warms resident VAEs directly without consulting any ``ROCM_*`` knob.
+    """
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    if torch.version.hip is not None:
+        return envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
+    return True

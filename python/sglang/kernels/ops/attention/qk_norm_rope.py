@@ -70,7 +70,8 @@ def qk_norm_rope(
     Returns a separate contiguous Q; modifies K in its original storage and
     leaves Q unchanged. Q/K are [tokens, heads * head_dim] with aligned row
     strides and contiguous columns. Weights have the activation dtype, the
-    table is contiguous FP32, and int32/int64 positions index valid table rows.
+    table is contiguous FP32, and int32/int64 positions index valid table rows
+    (negative values clamp to 0).
     Q/K may share packed QKV storage, but their elements must not overlap.
     Normalized values are rounded before rotation, as in separate CUDA kernels.
     """
