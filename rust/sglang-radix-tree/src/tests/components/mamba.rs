@@ -1448,6 +1448,23 @@ fn internal_mamba_resume_ignores_an_unrelated_backup_marker() {
 }
 
 #[test]
+fn internal_mamba_resume_ignores_an_unrelated_load_back_marker() {
+    let (mut tc, parent, leaf) = internal_write_back_fixture();
+    request_internal_mamba_backup(&mut tc, parent);
+    let idx = tc.arena.resolve(parent).unwrap();
+    tc.arena.node_mut(idx).load_back_pending_id = Some(leaf);
+    let step = tc.finish_mamba_state_eviction(parent);
+    assert_eq!(step.tracker, HashMap::from([(MAMBA, 1)]));
+    assert!(step.device_frees[&MAMBA][0].equal(&Tensor::from_slice(&[7i64])));
+    assert!(!tc.arena.has_device_value(idx, MAMBA));
+    assert!(tc.arena.has_device_value(idx, FULL));
+    assert_eq!(tc.arena.node(idx).load_back_pending_id, Some(leaf));
+    tc.evict_device_end(MAMBA);
+    tc.arena.node_mut(idx).load_back_pending_id = None;
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
 fn internal_mamba_abandonment_and_repeated_calls_never_free_twice() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 

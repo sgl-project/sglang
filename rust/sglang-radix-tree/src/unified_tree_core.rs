@@ -3001,11 +3001,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let node = self.arena.node(node_idx);
         // Own-component locks protect DMA sources; another component's
         // transfer may mark this node without using its restored state.
-        // Match the Mamba walk's load-back guard. SWA can be independently
-        // evicted outside a pending Full load-back's restored SWA window.
+        // Only skip when this node itself is the pending load-back anchor,
+        // not when a descendant's Full KV load-back pins this ancestor.
         if !node.has_device_value(component_type)
             || self.arena.device_lock_ref(node_idx, component_type) > 0
-            || (is_state && node.is_load_back_pending())
+            || (is_state && node.load_back_pending_id == Some(node_id))
             || !self.device_lru_list(component_type).in_list(Some(node_idx))
         {
             return result;

@@ -3259,6 +3259,75 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+def test_mamba_rebackup_during_child_load_back(backend):
+    from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    with (
+        get_context().override_server_args(
+            _mamba_cache_chunk_size=256, mamba_max_states_per_path=-1
+        ),
+        envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override(backend),
+    ):
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=Mock(spec=HybridReqToTokenPool),
+                token_to_kv_pool_allocator=None,
+                page_size=1,
+                tree_slots=tree_slots_of(
+                    (ComponentType.FULL, ComponentType.MAMBA),
+                    checkpoint_interval=256,
+                ),
+            )
+        )
+    core = cache.tree_core
+    parent = _mamba_insert(core, [1, 2], [101, 102], 201).last_device_node
+    child = _mamba_insert(core, [1, 2, 3, 4], [101, 102, 103, 104], 202).last_device_node
+    loaded_full = torch.tensor([301, 302, 303, 304])
+
+    core.set_hicache_enabled()
+    core.is_write_back = True
+    _complete_backup(core, parent)
+    _complete_backup(core, child)
+    for node in (child, parent):
+        _accumulate_step(core.demote(node), {}, {}, {})
+
+    host_lock = core.inc_host_lock_ref(child).to_dec_params()
+    before_lock = core.inc_lock_ref(child).to_dec_params()
+    kv, aux = core.build_load_back_spec(child)
+    for transfers in aux.values():
+        for transfer in transfers:
+            transfer.device_indices = transfer.host_indices + 2000
+    core.dec_lock_ref(child, before_lock)
+    core.commit_load_back(child, loaded_full, kv, aux)
+    pending_lock = core.inc_lock_ref(child).to_dec_params()
+
+    # Restore parent's Mamba state on device, then reclaim its redundant host copy.
+    _mamba_insert(core, [1, 2], [301, 302], 203)
+    ct = ComponentType.MAMBA
+    _accumulate_step(core.drive_host_eviction(ct, 1), {}, {}, {})
+
+    core.evict_device_start(ct, 1)
+    next_step = core.evict_device_next_node(ct, {})
+    assert next_step.mamba_backup_node_id == parent
+    _complete_backup(core, parent)
+    step = core.finish_mamba_state_eviction(parent)
+    tracker, device_frees, host_frees = {}, {}, {}
+    _accumulate_step(step, tracker, device_frees, host_frees)
+    assert tracker.get(ct, 0) == 1
+    assert [v.tolist() for v in device_frees.get(ct, [])] == [[203]]
+    assert core.get_component_device_value(parent, ct) is None
+    assert core.get_component_device_value(child, ct) is not None
+    core.evict_device_end(ct)
+
+    core.dec_lock_ref(child, pending_lock)
+    core.dec_host_lock_ref(child, host_lock)
+    core.finish_load_back(child)
+    core.sanity_check([], [])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
 @pytest.mark.parametrize("pin_ancestor", [False, True])
 def test_full_load_back_does_not_pin_restored_ancestor_aux(

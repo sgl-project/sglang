@@ -2040,7 +2040,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             or node.component_data[component_type].lock_ref > 0
             or (
                 component_type == self.slot_id(TREE_STATE)
-                and node.load_back_pending_id is not None
+                and node.load_back_pending_id == node_id
             )
             or not lru.in_list(node)
         ):
