@@ -30,6 +30,7 @@ def run_profile(
     profile_prefix: Optional[str] = None,
     start_step: Optional[int] = None,
     admin_api_key: Optional[str] = None,
+    record_execution_trace: bool = False,
 ) -> str:
     if output_dir is None:
         output_dir = PROFILER_DIR
@@ -61,6 +62,7 @@ def run_profile(
         "profile_by_stage": profile_by_stage,
         "merge_profiles": merge_profiles,
         "profile_prefix": profile_prefix,
+        "record_execution_trace": record_execution_trace,
     }
     if start_step is not None:
         json_data["start_step"] = str(start_step)
@@ -151,6 +153,13 @@ if __name__ == "__main__":
         default=None,
         help="The server's --admin-api-key, which /start_profile requires (default: SGLANG_ADMIN_API_KEY).",
     )
+    parser.add_argument(
+        "--export-et-trace",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Whether to also capture a PyTorch Execution Trace (ET) next to the "
+        "chrome trace, saved as *.et.json (CUDA/ROCm/CPU/XPU only; ignored on NPU and MPS)",
+    )
 
     args = parser.parse_args()
     activities = []
@@ -174,4 +183,5 @@ if __name__ == "__main__":
         profile_prefix=args.profile_prefix,
         merge_profiles=args.merge_profiles,
         admin_api_key=args.admin_api_key,
+        record_execution_trace=args.export_et_trace,
     )

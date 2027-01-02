@@ -72,6 +72,9 @@ class SchedulerProfilerManager:
         # gathered hold of the last step, and the step id the window ends on.
         self._dp_decode_hold: Optional[tuple[int, bool]] = None
         self._dp_decode_end_step_id: Optional[int] = None
+        # The registered torch ExecutionTraceObserver, if any. torch keeps one
+        # per process, so it is released whenever the torch profiler is torn down.
+        self._et_observer = None
         if envs.SGLANG_PROFILE_V2.get():
             self._profile_manager = ProfileManager(
                 cpu_group=self.dp_tp_cpu_group,
@@ -95,6 +98,7 @@ class SchedulerProfilerManager:
         self.profile_in_progress: bool = False
         self.merge_profiles = False
         self.detailed_annotations: bool = False
+        self.record_execution_trace: bool = False
 
         # For ROCM
         self.rpd_profiler = None
@@ -114,6 +118,7 @@ class SchedulerProfilerManager:
         profile_prefix: str = "",
         detailed_annotations: bool = False,
         profile_stages: Optional[List[str]] = None,
+        record_execution_trace: bool = False,
     ) -> ProfileReqOutput:
         if uses_roctx_profiler(activities) and get_parallel().pp_size > 1:
             return ProfileReqOutput(
@@ -122,6 +127,11 @@ class SchedulerProfilerManager:
             )
 
         if envs.SGLANG_PROFILE_V2.get():
+            if record_execution_trace:
+                return ProfileReqOutput(
+                    success=False,
+                    message="Execution trace recording is not supported with SGLANG_PROFILE_V2 yet.",
+                )
             res = self._profile_manager.configure(
                 output_dir=output_dir,
                 start_step=start_step,
@@ -166,6 +176,7 @@ class SchedulerProfilerManager:
         self.profile_id = profile_id
         self.profile_prefix = profile_prefix
         self.detailed_annotations = detailed_annotations
+        self.record_execution_trace = record_execution_trace
 
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.get_forward_ct() + 1)
@@ -317,6 +328,7 @@ class SchedulerProfilerManager:
             self.profile_in_progress = True
         elif torchprof_activities:
             try:
+                et_observer = self._register_et_observer(stage)
                 profiler = torch.profiler.profile(
                     activities=torchprof_activities,
                     with_stack=with_stack if with_stack is not None else True,
@@ -343,6 +355,14 @@ class SchedulerProfilerManager:
                             gc_detect_threshold=None,
                         )
                     ),
+                    # Patched profilers (torch_npu, Metal) do not take this
+                    # kwarg; the observer is None there, so it is only passed
+                    # when set.
+                    **(
+                        {"execution_trace_observer": et_observer}
+                        if et_observer is not None
+                        else {}
+                    ),
                 )
                 profiler.start()
             except Exception as e:
@@ -364,6 +384,7 @@ class SchedulerProfilerManager:
                             exc_info=True,
                         )
                     self.torch_profiler = None
+                self._release_et_observer()
                 if err := self._unwind_native_profiler(first_rank=first_rank):
                     logger.warning("Failed to unwind native profiler: %s", err)
                 self.profile_in_progress = False
@@ -386,6 +407,61 @@ class SchedulerProfilerManager:
 
         self._apply_detailed_annotations(self.detailed_annotations)
         return ProfileReqOutput(success=True, message="Succeeded")
+
+    def _rank_filename_parts(self) -> List[str]:
+        """The profile id and the rank of every parallel dimension wider than
+        one, in the order the per-rank trace filenames have always used."""
+        parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
+        if get_parallel().num_dp_ranks > 1:
+            parts.append(f"DP-{get_parallel().dp_rank}")
+        if get_parallel().pp_size > 1:
+            parts.append(f"PP-{get_parallel().pp_rank}")
+        if get_parallel().moe_ep_size > 1:
+            parts.append(f"EP-{get_parallel().moe_ep_rank}")
+        return parts
+
+    def _register_et_observer(self, stage: Optional[ForwardMode]):
+        """Register a torch ExecutionTraceObserver writing ``*.et.json`` next
+        to the chrome trace, or return None when ET capture is off or unsupported.
+
+        torch keeps a single process-global observer: a second registration is
+        ignored and its file is never written, so the observer must be released
+        with ``_release_et_observer`` whenever the torch profiler is torn down.
+        """
+        if not self.record_execution_trace:
+            return None
+        if _is_npu or _is_mps:
+            logger.warning(
+                "Execution trace capture is unsupported on NPU and MPS; skipping it."
+            )
+            return None
+        if not hasattr(torch.profiler, "ExecutionTraceObserver"):
+            logger.warning(
+                "This torch build has no ExecutionTraceObserver; "
+                "skipping execution trace capture."
+            )
+            return None
+        self.torch_profiler_output_dir.mkdir(parents=True, exist_ok=True)
+        stage_prefix = f"{self.profile_prefix}-" if self.profile_prefix else ""
+        stage_suffix = f"-{stage.name}" if stage else ""
+        et_file = os.path.join(
+            self.torch_profiler_output_dir,
+            stage_prefix
+            + "-".join(self._rank_filename_parts())
+            + stage_suffix
+            + ".et.json",
+        )
+        observer = torch.profiler.ExecutionTraceObserver()
+        observer.register_callback(et_file)
+        self._et_observer = observer
+        logger.info(f"Profiler will save execution trace to {et_file}")
+        return observer
+
+    def _release_et_observer(self) -> None:
+        if self._et_observer is None:
+            return
+        self._et_observer.unregister_callback()
+        self._et_observer = None
 
     def _unwind_native_profiler(self, *, first_rank: bool) -> Optional[str]:
         active = self._native_profiler_active
@@ -462,20 +538,9 @@ class SchedulerProfilerManager:
             else:
                 emit_staged_seq_lens(wait=True)
                 self.torch_profiler.stop()
-                # Build filename with only non-zero ranks to maintain backward compatibility
-                filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
-
-                # Only add other ranks if parallelism is enabled (size > 1)
-                if get_parallel().num_dp_ranks > 1:
-                    filename_parts.append(f"DP-{get_parallel().dp_rank}")
-                if get_parallel().pp_size > 1:
-                    filename_parts.append(f"PP-{get_parallel().pp_rank}")
-                if get_parallel().moe_ep_size > 1:
-                    filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
-
                 filename = (
                     stage_prefix
-                    + "-".join(filename_parts)
+                    + "-".join(self._rank_filename_parts())
                     + stage_suffix
                     + ".trace.json.gz"
                 )
@@ -483,6 +548,9 @@ class SchedulerProfilerManager:
                 self.torch_profiler.export_chrome_trace(
                     os.path.join(self.torch_profiler_output_dir, filename)
                 )
+            # The torch profiler's stop finalized the *.et.json; releasing the
+            # process-global observer lets the next profile register its own.
+            self._release_et_observer()
             torch.distributed.barrier(self.dp_tp_cpu_group)
 
         if self.rpd_profiler is not None:
@@ -654,6 +722,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                     recv_req.profile_stages,
+                    recv_req.record_execution_trace,
                 )
             else:
                 init_output = self._init_profile(
@@ -669,6 +738,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                     recv_req.profile_stages,
+                    recv_req.record_execution_trace,
                 )
                 if not init_output.success:
                     return init_output

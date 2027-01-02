@@ -33,6 +33,7 @@ class TestDiffusionProfilerContext(unittest.TestCase):
             profile_all_stages=True,
             num_profiled_timesteps=2,
             num_inference_steps=2,
+            record_execution_trace=False,
         )
 
     def context(self):

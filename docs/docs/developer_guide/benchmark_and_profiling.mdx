@@ -210,6 +210,7 @@ curl -X POST http://127.0.0.1:30000/start_profile \
 - `activities` (optional): List of activities to profile, e.g., `["CPU", "GPU"]`. Default is `["CPU", "GPU"]`
 - `merge_profiles` (optional): Whether to merge distributed traces. Default is `false`
 - `detailed_annotations` (optional): Whether to fold per-iteration request and KV-length aggregates into the trace's `step[...]` markers, for detailed analysis. Default is `false`. See [Detailed annotations](#detailed-annotations) below.
+- `record_execution_trace` (optional): Whether to also capture a PyTorch Execution Trace (ET) for graph-level debuggability, written next to the chrome trace as `*.et.json`. Needs the torch profiler activities (`CPU`/`GPU`), is ignored on NPU and MPS, and is not yet supported with `SGLANG_PROFILE_V2`. Default is `false`
 
 **Note on step ranges:** Profiling starts at `start_step` (inclusive) and continues for `num_steps` iterations. For example, with `start_step=3` and `num_steps=10`, profiling captures steps 3, 4, 5, 6, 7, 8, 9, 10, 11, and 12 (10 steps total, starting from step 3).
 
@@ -346,7 +347,8 @@ python -m sglang.profiler \
   --cpu \
   --gpu \
   --output-dir /tmp/profiles \
-  --merge-profiles # optional argument to merge profile traces (default=False)
+  --merge-profiles \
+  --export-et-trace # optional: --merge-profiles merges the rank traces, --export-et-trace also captures a PyTorch Execution Trace as *.et.json (both default=False)
 ```
 
 #### Output Files
@@ -354,6 +356,7 @@ python -m sglang.profiler \
 The profile merger generates:
 - Individual rank trace files: `{profile_id}-TP-{tp}-DP-{dp}-PP-{pp}-EP-{ep}.trace.json.gz`
 - Merged trace file: `merged-{profile_id}.trace.json.gz`
+- With `--export-et-trace`, one execution trace per rank next to its trace file: `{profile_id}-TP-{tp}-DP-{dp}-PP-{pp}-EP-{ep}.et.json` (not merged)
 
 ### Profile the CUDA graph capture phase
 

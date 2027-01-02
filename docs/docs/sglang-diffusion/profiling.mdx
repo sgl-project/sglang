@@ -43,6 +43,19 @@ sglang generate \
 **Parameters:**
 - `--profile-all-stages`: Used with `--profile`, profile all pipeline stages instead of just denoising
 
+### Execution Trace Capture
+
+Add `--export-et-trace` to any `--profile` run to also record a PyTorch Execution Trace (ET) for graph-level debugging. It is written next to the chrome trace, in the same output location, as `<request_id>-rank-<rank>.et.json`. ET capture is skipped on Ascend NPU and Apple MPS.
+
+```bash
+sglang generate \
+  --model-path Qwen/Qwen-Image \
+  --prompt "A Logo With Bold Large Text: SGL Diffusion" \
+  --seed 0 \
+  --profile \
+  --export-et-trace
+```
+
 ### Image API requests
 
 For an already running image server, enable profiling on an individual request.
