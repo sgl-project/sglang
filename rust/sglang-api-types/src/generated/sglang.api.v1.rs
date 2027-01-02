@@ -1305,6 +1305,12 @@ pub struct GenerateRequest {
     /// kept separate from `require_reasoning` (grammar gate).
     #[prost(string, optional, tag = "42")]
     pub initial_reasoning_state: ::core::option::Option<::prost::alloc::string::String>,
+    /// Return output_ids and metadata without decoding generated text. This is
+    /// request-local and cannot be combined with return_text_in_logprobs.
+    /// Rust server only: the Python server rejects `true` with a 400 instead of
+    /// returning decoded text.
+    #[prost(bool, optional, tag = "43")]
+    pub skip_detokenize: ::core::option::Option<bool>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.
