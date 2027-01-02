@@ -2191,6 +2191,10 @@ class BatchEmbeddingOutput(BaseBatchReq, kw_only=True):
     # Tensor-format embeddings use a separate typed field because msgspec does not
     # allow a custom type such as torch.Tensor in a union with other value types.
     tensor_embeddings: Optional[List[Optional[torch.Tensor]]] = None
+    # The same embeddings as one (N, ...) tensor, row i for rids[i]. Set instead of
+    # tensor_embeddings when every request returns a tensor of one shape and dtype,
+    # so the batch is serialized once rather than once per request.
+    tensor_embeddings_stacked: Optional[torch.Tensor] = None
     # Each request is output once, so every row carries its stats.
     request_stats: List[RequestOutputStats]
     # Placeholder token info

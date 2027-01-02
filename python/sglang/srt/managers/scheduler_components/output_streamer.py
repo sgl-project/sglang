@@ -13,6 +13,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Tuple,
 )
 
 import torch
@@ -40,6 +41,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import BaseFinishReason
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.runtime_context import (
     get_observability,
@@ -84,6 +86,36 @@ def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[flo
     if time_stats.enable_metrics and 0.0 < stamp <= now:
         return now - stamp
     return None
+
+
+def _pack_tensor_embeddings(
+    tensors: List[Optional[torch.Tensor]],
+) -> Tuple[Optional[List[Optional[torch.Tensor]]], Optional[torch.Tensor]]:
+    """Return ``(per_request, stacked)`` for ``BatchEmbeddingOutput``; one is None.
+
+    Rows are usually views of one host batch tensor, and pickling a view
+    serializes its whole storage. Same-shape rows are stacked into one tensor;
+    otherwise each view gets its own storage.
+    """
+    first = tensors[0]
+    if (
+        len(tensors) > 1
+        and first is not None
+        and all(
+            t is not None and t.shape == first.shape and t.dtype == first.dtype
+            for t in tensors
+        )
+    ):
+        return None, torch.stack(tensors)
+    return [
+        t.clone() if t is not None and t.untyped_storage().nbytes() > t.nbytes else t
+        for t in tensors
+    ], None
+
+
+def _drops_outputs(sender) -> bool:
+    """Whether ``sender`` discards what it is given (ranks other than rank 0)."""
+    return isinstance(sender, SenderWrapper) and sender.socket is None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -438,6 +470,15 @@ class SchedulerOutputStreamer:
                 # Non-stacked: some requests don't have PHS (None entries).
                 stacked_phs = phs_list
 
+        per_request_tensors = stacked_tensors = None
+        if has_tensor_embeddings:
+            if _drops_outputs(self.send_to_detokenizer):
+                per_request_tensors = tensor_embeddings
+            else:
+                per_request_tensors, stacked_tensors = _pack_tensor_embeddings(
+                    tensor_embeddings
+                )
+
         self.send_to_detokenizer.send_output(
             BatchEmbeddingOutput(
                 rids=rids,
@@ -447,9 +488,8 @@ class SchedulerOutputStreamer:
                 request_stats=request_stats,
                 placeholder_tokens_idx=None,
                 placeholder_tokens_val=None,
-                tensor_embeddings=(
-                    tensor_embeddings if has_tensor_embeddings else None
-                ),
+                tensor_embeddings=per_request_tensors,
+                tensor_embeddings_stacked=stacked_tensors,
                 pooled_hidden_states=stacked_phs,
             )
         )

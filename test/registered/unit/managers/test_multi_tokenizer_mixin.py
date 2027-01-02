@@ -432,6 +432,27 @@ class TestMultiTokenizerMixin(CustomTestCase):
             self.assertEqual(len(split.pooled_hidden_states), 1)
             self.assertEqual(split.pooled_hidden_states[0].tolist(), row)
 
+    def test_embedding_split_takes_an_owned_row_of_stacked_tensor_embeddings(self):
+        output = _make_batch_embedding_output()
+        output.tensor_embeddings_stacked = torch.tensor([[1.0, 1.5], [2.0, 2.5]])
+
+        for index, row in enumerate(([1.0, 1.5], [2.0, 2.5])):
+            split = _handle_output_by_index(output, index)
+            self.assertIsNone(split.tensor_embeddings)
+            stacked = split.tensor_embeddings_stacked
+            self.assertEqual(stacked.tolist(), [row])
+            # The row is not a view, so it does not pickle the whole stack.
+            self.assertEqual(stacked.untyped_storage().nbytes(), stacked.nbytes)
+
+    def test_embedding_split_indexes_per_request_tensor_embeddings(self):
+        output = _make_batch_embedding_output()
+        output.tensor_embeddings = [torch.tensor([1.0]), None]
+
+        self.assertEqual(
+            _handle_output_by_index(output, 0).tensor_embeddings[0].tolist(), [1.0]
+        )
+        self.assertEqual(_handle_output_by_index(output, 1).tensor_embeddings, [None])
+
     def test_router_keys_on_rid_not_tokenizer_worker_ipc(self):
         output = _make_batch_str_output()
         output.http_worker_ipcs = ["worker-a", None]

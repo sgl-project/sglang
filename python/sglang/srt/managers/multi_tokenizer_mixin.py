@@ -258,6 +258,7 @@ _NOT_SPLIT_FIELDS = frozenset(
         "output_ids_flat",
         "output_ids_offsets",
         "pooled_hidden_states",
+        "tensor_embeddings_stacked",
     }
 )
 
@@ -281,6 +282,11 @@ def _handle_output_by_index(output, i):
     if isinstance(output, BatchEmbeddingOutput):
         split_fields["pooled_hidden_states"] = _extract_pooled_hidden_states_by_index(
             output, i
+        )
+        stacked = output.tensor_embeddings_stacked
+        # Clone so the split output does not serialize the whole stacked batch.
+        split_fields["tensor_embeddings_stacked"] = (
+            None if stacked is None else stacked[i : i + 1].clone()
         )
     else:
         split_fields.update(_extract_output_ids_by_indices(output, [i]))
