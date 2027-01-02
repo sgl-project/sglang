@@ -255,12 +255,23 @@ def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
         time.sleep(1)
 
 
-async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data: "):
-    """Each non-empty line of a streamed response body, without its SSE prefix."""
+_SSE_NON_PAYLOAD_FIELDS = frozenset((b"", b"data", b"event", b"id", b"retry"))
+
+
+async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data:"):
+    """Each non-empty payload line of a streamed response body, without SSE framing."""
     async for line in response.content:
         line = line.strip()
-        if line:
-            yield line[len(prefix) :] if line.startswith(prefix) else line
+        if not line:
+            continue
+        if line.startswith(prefix):
+            payload = line[len(prefix) :]
+            if payload.startswith(b" "):
+                payload = payload[1:]
+            if payload:
+                yield payload
+        elif line.partition(b":")[0] not in _SSE_NON_PAYLOAD_FIELDS:
+            yield line
 
 
 class _TokenTimer:
