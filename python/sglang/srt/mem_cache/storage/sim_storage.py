@@ -215,18 +215,22 @@ class SimHiCacheStorage(HiCacheStorage):
     ) -> dict[str, List[bool]]:
         results: dict[str, List[bool]] = {}
         num_bytes = 0
+        written_keys = []
         for t in transfers:
             t_keys = t.keys or []
             if t.host_indices is not None:
                 num_bytes += self._pool_bytes(t.name, len(t.host_indices))
             scoped = [self._scoped(t.name, k) for k in t_keys]
-            with self._lock:
-                if record:
-                    self._keys.update(scoped)
-                    results[t.name] = [True] * len(t_keys)
-                else:
+            if record:
+                written_keys.extend(scoped)
+                results[t.name] = [True] * len(t_keys)
+            else:
+                with self._lock:
                     results[t.name] = [k in self._keys for k in scoped]
         self._sleep_io(num_bytes, gbps)
+        if record:
+            with self._lock:
+                self._keys.update(written_keys)
         return results
 
     def batch_get_v2(
