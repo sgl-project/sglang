@@ -53,7 +53,7 @@ class _KimiK3StreamWire(OpenAIChatWire):
         code = finish_reason["status_code"]
         if not stream_started and code < 500:
             raise HTTPException(
-                status_code=code.value,
+                status_code=int(code),
                 detail=finish_reason.get("message", "Generation aborted."),
             )
 
