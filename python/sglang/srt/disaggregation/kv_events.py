@@ -38,7 +38,7 @@ import zmq
 from pydantic import BaseModel, model_validator
 
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.utils.network import NetworkAddress, is_zmq_endpoint_ipv6
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,22 @@ def parse_advertisable_tcp(endpoint: Optional[str]) -> Optional[tuple[str, int]]
         return None
     host = f"[{addr.host}]" if addr.is_ipv6 else addr.host
     return host, addr.port
+
+
+def _endpoint_should_bind(endpoint: str) -> bool:
+    """Infer bind vs connect for a ZMQ PUB endpoint when ``bind`` is unset."""
+    if endpoint.startswith(("ipc://", "inproc://")):
+        return True
+    if not endpoint.startswith("tcp://"):
+        return False
+    body = endpoint[len("tcp://") :]
+    if body.endswith(":*"):
+        return True
+    try:
+        addr = NetworkAddress.parse(body)
+    except ValueError:
+        return False
+    return addr.host in _BIND_WILDCARD_HOSTS
 
 
 def parse_bindable_tcp(endpoint: Optional[str]) -> Optional[tuple[str, int]]:
@@ -1193,21 +1209,16 @@ class ZmqEventPublisher(EventPublisher):
         if self._pub is None:
             self._pub = self._ctx.socket(zmq.PUB)
             self._pub.set_hwm(self._hwm)
-            # Default heuristic: bind if wildcard / * present, else connect.
-            # bind stable, connect volatile convention.
+            if is_zmq_endpoint_ipv6(self._endpoint):
+                self._pub.setsockopt(zmq.IPV6, 1)
+            # Default heuristic: bind wildcard/ephemeral/local endpoints, else connect.
             # ``0.0.0.0`` is the IPv4 bind-all wildcard alongside ``*``
             # and ``::``; ``/server_info`` advertises it as a wildcard,
             # so the publisher must bind it for the advertised endpoint
             # to actually be listening.
             should_bind = self._bind
             if should_bind is None:
-                should_bind = (
-                    "*" in self._endpoint
-                    or "::" in self._endpoint
-                    or "0.0.0.0" in self._endpoint
-                    or self._endpoint.startswith("ipc://")
-                    or self._endpoint.startswith("inproc://")
-                )
+                should_bind = _endpoint_should_bind(self._endpoint)
             if should_bind:
                 logger.debug(
                     f"ZmqEventPublisher socket publisher_endpoint bind to {self._endpoint}"
@@ -1225,6 +1236,8 @@ class ZmqEventPublisher(EventPublisher):
             self._replay = self._ctx.socket(zmq.ROUTER)
             # Default ROUTER sends silently drop messages at the peer's HWM.
             self._replay.setsockopt(zmq.ROUTER_MANDATORY, 1)
+            if is_zmq_endpoint_ipv6(self._replay_endpoint):
+                self._replay.setsockopt(zmq.IPV6, 1)
             logger.debug(
                 f"ZmqEventPublisher socket replay_endpoint bind to {self._replay_endpoint}"
             )
@@ -1244,6 +1257,8 @@ class ZmqEventPublisher(EventPublisher):
         # read keeps its snapshot pending (at most MAX_PENDING_SNAPSHOTS) until
         # the idle timeout, instead of parking all of it in zmq.
         self._snapshot.setsockopt(zmq.SNDHWM, self.SNAPSHOT_SEND_HWM)
+        if is_zmq_endpoint_ipv6(self._snapshot_endpoint):
+            self._snapshot.setsockopt(zmq.IPV6, 1)
         self._snapshot.bind(self._snapshot_endpoint)
         self._local_snapshot_endpoint = self._bound_endpoint(self._snapshot)
 

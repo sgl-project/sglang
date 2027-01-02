@@ -11,6 +11,7 @@ import atexit
 import json
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -32,10 +33,11 @@ from sglang.srt.disaggregation.kv_events import (
     KVEventBatch,
     StorageMedium,
     ZmqEventPublisher,
+    _endpoint_should_bind,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
-from sglang.srt.utils.network import get_free_port
+from sglang.srt.utils.network import get_free_port, is_zmq_endpoint_ipv6
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -96,6 +98,8 @@ class TestLocalKvEventSource(CustomTestCase):
 
     def _assert_event_received(self, publisher, source):
         with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
+            if is_zmq_endpoint_ipv6(source["endpoint"]):
+                subscriber.setsockopt(zmq.IPV6, 1)
             subscriber.setsockopt_string(zmq.SUBSCRIBE, source["topic"])
             subscriber.connect(source["endpoint"])
             deadline = time.monotonic() + 5
@@ -110,6 +114,72 @@ class TestLocalKvEventSource(CustomTestCase):
                     break
             else:
                 self.fail("No event received from the advertised local source")
+
+    def test_endpoint_should_bind_distinguishes_ipv6_wildcard_from_concrete_hosts(self):
+        """Concrete IPv6 endpoints must default to connect, not wildcard bind."""
+        for endpoint in (
+            "tcp://*:5557",
+            "tcp://0.0.0.0:5557",
+            "tcp://[::]:5557",
+            "tcp://[::]:*",
+            "tcp://[::1]:*",
+            "ipc:///tmp/kv-events",
+            "inproc://kv-events",
+        ):
+            with self.subTest(bind=True, endpoint=endpoint):
+                self.assertTrue(_endpoint_should_bind(endpoint))
+
+        for endpoint in (
+            "tcp://[::1]:5557",
+            "tcp://[2001:db8::1]:5557",
+            "tcp://127.0.0.1:5557",
+            "tcp://[2001:db8::2]:0;[2001:db8::1]:5557",
+        ):
+            with self.subTest(bind=False, endpoint=endpoint):
+                self.assertFalse(_endpoint_should_bind(endpoint))
+
+    def test_ipv6_bind_and_connect_deliver_events(self):
+        """ZmqEventPublisher binds IPv6 wildcard/router endpoints and connects
+        to concrete IPv6 endpoints."""
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+        except OSError:
+            self.skipTest("IPv6 loopback is unavailable in this environment")
+
+        publisher = self._publisher(
+            endpoint="tcp://[::]:*",
+            replay_endpoint="tcp://[::1]:*",
+            snapshot_endpoint="tcp://[::1]:*",
+            topic="kv6",
+        )
+        source = publisher.describe_local_source(64)
+        self.assertIsNotNone(source)
+        self.assertTrue(source["endpoint"].startswith("tcp://[::1]:"))
+        self.assertTrue(source["replay_endpoint"].startswith("tcp://[::1]:"))
+        self.assertTrue(source["snapshot_endpoint"].startswith("tcp://[::1]:"))
+        self._assert_event_received(publisher, source)
+
+        with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
+            subscriber.setsockopt(zmq.IPV6, 1)
+            subscriber.setsockopt_string(zmq.SUBSCRIBE, "kv6")
+            subscriber.bind("tcp://[::1]:*")
+            sub_endpoint = subscriber.getsockopt_string(zmq.LAST_ENDPOINT)
+
+            connect_pub = self._publisher(endpoint=sub_endpoint, topic="kv6")
+            self.assertIsNone(connect_pub.describe_local_source(64))
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                connect_pub.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+                if subscriber.poll(100):
+                    topic, _, payload = subscriber.recv_multipart()
+                    self.assertEqual(topic, b"kv6")
+                    batch = msgspec.msgpack.decode(payload, type=KVEventBatch)
+                    self.assertEqual(batch.events, [AllBlocksCleared()])
+                    break
+            else:
+                self.fail("No event received from IPv6 connect-style publisher")
 
     def test_private_socket_carries_the_stream_for_the_rust_server(self):
         """The private socket the Rust server relays carries the published batches;
