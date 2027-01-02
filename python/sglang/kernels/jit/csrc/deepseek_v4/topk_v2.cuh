@@ -139,6 +139,8 @@ struct TopKPagedParams {
   const int32_t* __restrict__ out_offsets;
   uint32_t pool_bits;
   uint32_t out_cols;
+  const int32_t* __restrict__ row_starts = nullptr;
+  const int32_t* __restrict__ page_table_row_index = nullptr;
 
   SGL_DEVICE const GlobalMetadata& global() const {
     return *reinterpret_cast<const GlobalMetadata*>(metadata);
@@ -154,8 +156,10 @@ struct TopKPagedParams {
   }
   template <TopKMode kMode>
   SGL_DEVICE PageTransform get_transform(uint32_t batch_id) const {
+    const auto table_row =
+        page_table_row_index == nullptr ? batch_id : static_cast<uint32_t>(page_table_row_index[batch_id]);
     auto transform = PageTransform{
-        page_table == nullptr ? nullptr : page_table + batch_id * page_table_stride,
+        page_table == nullptr ? nullptr : page_table + static_cast<int64_t>(table_row) * page_table_stride,
         page_bits,
         raw_indices == nullptr ? nullptr : raw_indices + batch_id * static_cast<int64_t>(topk)};
     if constexpr (kMode == TopKMode::KPOOL) {
@@ -234,7 +238,7 @@ SGL_DEVICE void trivial_transform(const TopKProblem& problem, const PageTransfor
   }
   for_each_item(problem.topk, [&](uint32_t tx, uint32_t) {
     if constexpr (kMode == TopKMode::INDICES) {
-      problem.out[tx] = tx < problem.seq_len ? static_cast<int32_t>(tx) : -1;
+      problem.out[tx] = tx < problem.seq_len ? static_cast<int32_t>(tx) + problem.bias : -1;
     } else {
       problem.out[tx] = tx < problem.seq_len ? transform.page_to_indices(tx) : -1;
       if constexpr (kMode == TopKMode::DUAL_OUTPUT) {
@@ -361,8 +365,8 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
   const auto bx = blockIdx.x;
   // issue all metadata prefetch ahead of time
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
-  const auto offset = params.out_offsets[bx];
-  const auto row_start = params.row_starts == nullptr ? 0u : params.row_starts[bx];
+  const auto offset = params.out_offsets == nullptr ? 0 : params.out_offsets[bx];
+  const auto row_start = params.row_starts == nullptr ? 0u : static_cast<uint32_t>(params.row_starts[bx]);
   const auto topk = params.topk;
   const auto out = params.topk_indices + bx * static_cast<int64_t>(topk);
 
@@ -717,6 +721,8 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
   const auto bx = blockIdx.x;
   const auto by = blockIdx.y;
   auto problem = params.problem(bx);
+  const auto orig_seq_len = problem.seq_len;
+  const int32_t offset = (kMode == TopKMode::INDICES && params.out_offsets != nullptr) ? params.out_offsets[bx] : 0;
   // The kMaxTopK buffer is dynamic smem: shared memory over 48 KB per block must be dynamic (CUDA Programming Guide);
   // enable_smem_spilling() is omitted, because the PTX ISA forbids it in kernels that use dynamic smem.
   extern __shared__ __align__(16) int32_t s_topk_dyn[];
@@ -726,21 +732,42 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
 
   // randomly elect one worker rank to avoid workload imbalance
   const auto worker_rank = bx % kClusterSize;
-  if (problem.seq_len <= problem.topk) {
+  if (orig_seq_len <= problem.topk) {
     if (by != worker_rank) return;
+    problem.bias = offset;
     return trivial_transform<kPDL, kMode>(problem, params.get_transform<kMode>(bx));
+  }
+
+  constexpr uint32_t kVecSize = impl::TopKStreaming::kVecSize;
+  const uint32_t row_start = params.row_starts == nullptr ? 0u : static_cast<uint32_t>(params.row_starts[bx]);
+  const uint32_t rem = row_start % kVecSize;
+  const uint32_t widened_len = orig_seq_len + rem;
+  if (row_start != 0 || offset != 0) {
+    using device::topk::broadcast;
+    problem.in = params.scores + bx * params.score_stride + (row_start - rem);
+    problem.seq_len = widened_len;
+    problem.bias = broadcast(offset - static_cast<int32_t>(rem));
+    problem.input_start = broadcast(rem);
   }
 
   if constexpr (kNeedStaging) {
     problem.out = s_topk_indices;  // write into stage buffer in smem first
   }
+  constexpr uint32_t kMaxClusterLen = impl::kDeterministic ? 1u << impl::kDeterministicIdxBits : UINT32_MAX;
   // for small batch, we will fuse in the cluster case
-  if (problem.seq_len <= kReg4MaxSeqLen) {
+  if (widened_len <= params.static_cluster_floor || widened_len > kMaxClusterLen) {
     if (by != worker_rank) return;
-    Register4::forward<kPDL>(problem, &smem);
-  } else if (problem.seq_len <= params.static_cluster_floor) {
-    if (by != worker_rank) return;
-    Streaming::forward<kPDL>(problem, &smem);
+    if (rem != 0) {
+      device::PDLWaitPrimary<kPDL>();
+      if (const auto tx = threadIdx.x; tx < rem) {
+        const_cast<score_t*>(problem.in)[tx] = static_cast<score_t>(impl::padding_value());
+      }
+    }
+    if (widened_len <= kReg4MaxSeqLen) {
+      Register4::forward<kPDL>(problem, &smem);
+    } else {
+      Streaming::forward<kPDL>(problem, &smem);
+    }
   } else {
     // Where each rank's selected slots go. INDICES: straight to the output. PAGE_TABLE /
     // DUAL_OUTPUT: the rank's own buffer, transformed by the rank itself, so the row ends without
@@ -758,11 +785,13 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     device::PDLTriggerSecondary<kPDL>();
     if constexpr (kOwnTransform) {
       __syncthreads();
+      problem.seq_len = orig_seq_len;
       return paged_transform_owned<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
     } else if constexpr (kNeedStaging) {
       cluster.sync();
       if (by != 0) return;
       problem.out = s_topk_indices;
+      problem.seq_len = orig_seq_len;
       return paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
     } else {
       return;
@@ -772,6 +801,7 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
   device::PDLTriggerSecondary<kPDL>();
   if constexpr (kNeedStaging) {
     __syncthreads();
+    problem.seq_len = orig_seq_len;
     paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
   }
 }
@@ -1507,70 +1537,87 @@ struct TopKKernel {
     }
   }
 
+#if SUPPORT_CLUSTER
+  /// Launches the small-batch cluster kernel (C16 or C8) for `params` without needing a plan.
+  /// Returns true if launched, false if the batch or row width falls outside the small-batch cluster regime.
   template <TopKMode kMode>
-  static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
+  static bool
+  launch_small_batch_cluster(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
     using namespace host;
     const auto batch_size = params.batch_size;
-#if SUPPORT_CLUSTER
     // B200/B300, top-k 512, at most two of 33 C8 clusters free: C8 is up to 1.14x Streaming at 16385-20480
     // columns. Once wider scores launch C8, splitting 18432-column rows is 0.77-0.89x Streaming.
     const bool fills_c8 = params.topk <= 512 && batch_size + 2 >= kNumPersistentClusters;
     const uint32_t launch_floor =
         fills_c8 ? std::max(params.static_cluster_floor, 20480u) : params.static_cluster_floor;
-    const bool use_cluster = (max_seq_len > launch_floor) && (batch_size <= kClusterMaxBatch);
-    if (use_cluster) {
-      if constexpr (kMaxCluster16BatchSize > 0) {
-        if (batch_size <= kMaxCluster16BatchSize) {
-          constexpr uint32_t kClusterSize = 16;
-          // Widths above 8 are non-portable; the launch is rejected without this.
-          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
-          const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
-          runtime::init_per_device(device, [kernel_ptr] {
-            CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-            CHECK_CUDA(
-                ::cudaFuncSetAttribute(
-                    kernel_ptr,
-                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
-          });
-          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
-              .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel, params);
-        }
-      }
+    if (batch_size == 0 || max_seq_len <= launch_floor) return false;
 
-      if constexpr (kNumPersistentClusters > 0) {
-        if (batch_size <= kNumPersistentClusters) {
-          constexpr uint32_t kClusterSize = 8;
-          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
-          const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
-          runtime::init_per_device(device, [kernel8_ptr] {
-            CHECK_CUDA(
-                ::cudaFuncSetAttribute(
-                    kernel8_ptr,
-                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
-          });
-          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
-              .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel8, params);
-        } else {
-          // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
-          // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
-          // 0.65-0.94x C8 for 34-256 rows of 64K-256K, but 1.2-1.7x C8 when only a few rows of
-          // 256K-1M go to the pool (one row's latency ~ L / width).
-          // TODO(perf): claiming items dynamically (a work counter) helps only when the tail is more
-          // than half a wave: 96 x 256K 38.6 vs 44.4 us, 99 x 256K 42.2 vs 53.8; 40 x 512K 36.6 vs 30.8.
-          constexpr uint32_t kClusterSize = 8;
-          const uint32_t num_clusters = std::min(batch_size, kNumPersistentClusters);
-          LaunchKernel({num_clusters, kClusterSize}, kBlockSize, device)
-              .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(topk_persistent_cluster_kernel<kUsePDL, kClusterSize>, params);
-          LaunchKernel(batch_size, kBlockSize, device)
-              .config({.use_pdl = kUsePDL})
-              .launch(topk_main_kernel<kUsePDL, /*kLevel=*/3, kMode>, params);
-          return void();
-        }
+    if constexpr (kMaxCluster16BatchSize > 0) {
+      if (batch_size <= kMaxCluster16BatchSize) {
+        constexpr uint32_t kClusterSize = 16;
+        // Widths above 8 are non-portable; the launch is rejected without this.
+        const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
+        const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
+        runtime::init_per_device(device, [kernel_ptr] {
+          CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+          CHECK_CUDA(
+              ::cudaFuncSetAttribute(
+                  kernel_ptr,
+                  ::cudaFuncAttributeMaxDynamicSharedMemorySize,
+                  static_cast<int>(kMaxTopK * sizeof(int32_t))));
+        });
+        LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(kernel, params);
+        return true;
+      }
+    }
+    if constexpr (kNumPersistentClusters > 0) {
+      if (batch_size <= kNumPersistentClusters) {
+        constexpr uint32_t kClusterSize = 8;
+        const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
+        const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
+        runtime::init_per_device(device, [kernel8_ptr] {
+          CHECK_CUDA(
+              ::cudaFuncSetAttribute(
+                  kernel8_ptr,
+                  ::cudaFuncAttributeMaxDynamicSharedMemorySize,
+                  static_cast<int>(kMaxTopK * sizeof(int32_t))));
+        });
+        LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(kernel8, params);
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
+
+  template <TopKMode kMode>
+  static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
+    using namespace host;
+    const auto batch_size = params.batch_size;
+#if SUPPORT_CLUSTER
+    if (launch_small_batch_cluster<kMode>(params, max_seq_len, device)) return;
+    if constexpr (kNumPersistentClusters > 0) {
+      if (batch_size > kNumPersistentClusters && batch_size <= kClusterMaxBatch &&
+          max_seq_len > params.static_cluster_floor) {
+        // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
+        // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
+        // 0.65-0.94x C8 for 34-256 rows of 64K-256K, but 1.2-1.7x C8 when only a few rows of
+        // 256K-1M go to the pool (one row's latency ~ L / width).
+        // TODO(perf): claiming items dynamically (a work counter) helps only when the tail is more
+        // than half a wave: 96 x 256K 38.6 vs 44.4 us, 99 x 256K 42.2 vs 53.8; 40 x 512K 36.6 vs 30.8.
+        constexpr uint32_t kClusterSize = 8;
+        const uint32_t num_clusters = std::min(batch_size, kNumPersistentClusters);
+        LaunchKernel({num_clusters, kClusterSize}, kBlockSize, device)
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(topk_persistent_cluster_kernel<kUsePDL, kClusterSize>, params);
+        LaunchKernel(batch_size, kBlockSize, device)
+            .config({.use_pdl = kUsePDL})
+            .launch(topk_main_kernel<kUsePDL, /*kLevel=*/3, kMode>, params);
+        return void();
       }
     }
 #endif
@@ -1855,7 +1902,7 @@ struct TopKKernel {
       const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
-      const tvm::ffi::TensorView out_offsets,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
       const tvm::ffi::TensorView topk_indices) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
@@ -1874,14 +1921,18 @@ struct TopKKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(seq_lens);
-    TensorMatcher({B})  // out_offsets
-        .with_dtype<int32_t>()
-        .with_device(device_)
-        .verify(out_offsets);
     TensorMatcher({B, K})  // topk_indices
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(topk_indices);
+    const int32_t* out_offsets_ptr = nullptr;
+    if (out_offsets.has_value()) {
+      TensorMatcher({B})  // out_offsets
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(out_offsets.value());
+      out_offsets_ptr = static_cast<const int32_t*>(out_offsets.value().data_ptr());
+    }
     const int32_t* row_starts_ptr = nullptr;
     if (row_starts.has_value()) {
       TensorMatcher({B})  // row_starts
@@ -1894,17 +1945,49 @@ struct TopKKernel {
     RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
     const auto topk = static_cast<uint32_t>(K.unwrap());
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    const auto batch_size = static_cast<uint32_t>(B.unwrap());
+    if (batch_size == 0) return;
+    const auto max_seq_len = static_cast<uint32_t>(L.unwrap());
+    const auto device = device_.unwrap();
+
+#if SUPPORT_CLUSTER
+    if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
+      if (reinterpret_cast<uintptr_t>(scores.data_ptr()) % 16 == 0) {
+        const auto cluster_params = TopKPagedParams{
+            .scores = static_cast<const score_t*>(scores.data_ptr()),
+            .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+            .page_table = nullptr,
+            .page_indices = static_cast<int32_t*>(topk_indices.data_ptr()),
+            .raw_indices = nullptr,
+            .metadata = nullptr,
+            .score_stride = S.unwrap(),
+            .page_table_stride = 0,
+            .topk = topk,
+            .page_bits = 0,
+            .static_cluster_floor = get_static_cluster_floor(batch_size),
+            .batch_size = batch_size,
+            .out_stride = static_cast<int64_t>(topk),
+            .token_seq_lens = nullptr,
+            .out_offsets = out_offsets_ptr,
+            .pool_bits = 0,
+            .out_cols = topk,
+            .row_starts = row_starts_ptr,
+        };
+        if (launch_small_batch_cluster<TopKMode::INDICES>(cluster_params, max_seq_len, device)) return;
+      }
+    }
+#endif
 
     const auto params = TopKRaggedParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .row_starts = row_starts_ptr,
-        .out_offsets = static_cast<const int32_t*>(out_offsets.data_ptr()),
+        .out_offsets = out_offsets_ptr,
         .topk_indices = static_cast<int32_t*>(topk_indices.data_ptr()),
         .score_stride = S.unwrap(),
         .topk = topk,
     };
-    LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
+    LaunchKernel(batch_size, kBlockSize, device)
         .config({.use_pdl = kUsePDL})
         .launch(topk_ragged_kernel<kUsePDL>, params);
   }
@@ -1933,13 +2016,14 @@ struct TopKKernel {
       const uint32_t pool_size) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
+    auto L = SymbolicSize{"max_seq_len"};
     auto S = SymbolicSize{"score_stride"};
     auto C = SymbolicSize{"out_cols"};
     auto O = SymbolicSize{"out_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<score_t>().with_device(device_).ensure_alignment(16).verify(
+    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<score_t>().with_device(device_).ensure_alignment(16).verify(
         scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(pool_lens);
     TensorMatcher({B, C}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(out);
@@ -1971,24 +2055,62 @@ struct TopKKernel {
     const auto topk = (out_cols - tail_cols) / pool_size;
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "pool-level topk must be in (0, 2048]");
 
+    const auto batch_size = static_cast<uint32_t>(B.unwrap());
+    if (batch_size == 0) return;
+    const auto max_seq_len = static_cast<uint32_t>(L.unwrap());
+    const auto device = device_.unwrap();
+    const auto row_starts_ptr = optional_rows(row_starts);
+    const auto token_seq_lens_ptr = optional_rows(token_seq_lens);
+    const auto page_table_row_index_ptr = optional_rows(page_table_row_index);
+    const auto out_offsets_ptr = optional_rows(out_offsets);
+    const auto page_bits = static_cast<uint32_t>(std::countr_zero(page_size));
+    const auto pool_bits = static_cast<uint32_t>(std::countr_zero(pool_size));
+
+#if SUPPORT_CLUSTER
+    if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
+      const auto cluster_params = TopKPagedParams{
+          .scores = static_cast<const score_t*>(scores.data_ptr()),
+          .seq_lens = static_cast<const int32_t*>(pool_lens.data_ptr()),
+          .page_table = page_table_ptr,
+          .page_indices = static_cast<int32_t*>(out.data_ptr()),
+          .raw_indices = nullptr,
+          .metadata = nullptr,
+          .score_stride = S.unwrap(),
+          .page_table_stride = page_table_stride,
+          .topk = topk,
+          .page_bits = page_bits,
+          .static_cluster_floor = get_static_cluster_floor(batch_size),
+          .batch_size = batch_size,
+          .out_stride = O.unwrap(),
+          .token_seq_lens = token_seq_lens_ptr,
+          .out_offsets = out_offsets_ptr,
+          .pool_bits = pool_bits,
+          .out_cols = out_cols,
+          .row_starts = row_starts_ptr,
+          .page_table_row_index = page_table_row_index_ptr,
+      };
+      if (launch_small_batch_cluster<TopKMode::KPOOL>(cluster_params, max_seq_len, device)) return;
+    }
+#endif
+
     const auto params = TopKRaggedKpoolParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),
         .pool_lens = static_cast<const int32_t*>(pool_lens.data_ptr()),
-        .row_starts = optional_rows(row_starts),
-        .token_seq_lens = optional_rows(token_seq_lens),
+        .row_starts = row_starts_ptr,
+        .token_seq_lens = token_seq_lens_ptr,
         .page_table = page_table_ptr,
-        .page_table_row_index = optional_rows(page_table_row_index),
-        .out_offsets = optional_rows(out_offsets),
+        .page_table_row_index = page_table_row_index_ptr,
+        .out_offsets = out_offsets_ptr,
         .out = static_cast<int32_t*>(out.data_ptr()),
         .score_stride = S.unwrap(),
         .page_table_stride = page_table_stride,
         .out_stride = O.unwrap(),
         .topk = topk,
-        .page_bits = static_cast<uint32_t>(std::countr_zero(page_size)),
-        .pool_bits = static_cast<uint32_t>(std::countr_zero(pool_size)),
+        .page_bits = page_bits,
+        .pool_bits = pool_bits,
         .out_cols = out_cols,
     };
-    LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
+    LaunchKernel(batch_size, kBlockSize, device)
         .config({.use_pdl = kUsePDL})
         .launch(topk_ragged_kpool_kernel<kUsePDL>, params);
   }
@@ -2288,6 +2410,41 @@ struct TopKKernel {
     const auto topk = static_cast<uint32_t>(K.unwrap());
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
 
+    const auto batch_size = static_cast<uint32_t>(B.unwrap());
+    if (batch_size == 0) return;
+    const auto max_seq_len = static_cast<uint32_t>(L.unwrap());
+    const auto device = device_.unwrap();
+    const auto page_bits = static_cast<uint32_t>(std::countr_zero(page_size));
+
+#if SUPPORT_CLUSTER
+    if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
+      if (reinterpret_cast<uintptr_t>(scores.data_ptr()) % 16 == 0) {
+        const auto cluster_params = TopKPagedParams{
+            .scores = static_cast<const score_t*>(scores.data_ptr()),
+            .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+            .page_table = static_cast<const int32_t*>(page_table.data_ptr()),
+            .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
+            .raw_indices = nullptr,
+            .metadata = nullptr,
+            .score_stride = S.unwrap(),
+            .page_table_stride = page_table.stride(0),
+            .topk = topk,
+            .page_bits = page_bits,
+            .static_cluster_floor = get_static_cluster_floor(batch_size),
+            .batch_size = batch_size,
+            .out_stride = static_cast<int64_t>(topk),
+            .token_seq_lens = nullptr,
+            .out_offsets = nullptr,
+            .pool_bits = 0,
+            .out_cols = topk,
+            .row_starts = static_cast<const int32_t*>(row_starts.data_ptr()),
+            .page_table_row_index = row_to_batch_ptr,
+        };
+        if (launch_small_batch_cluster<TopKMode::PAGE_TABLE>(cluster_params, max_seq_len, device)) return;
+      }
+    }
+#endif
+
     const auto params = TopKPackedParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
@@ -2298,9 +2455,9 @@ struct TopKKernel {
         .score_stride = S.unwrap(),
         .page_table_stride = page_table.stride(0),
         .topk = topk,
-        .page_bits = static_cast<uint32_t>(std::countr_zero(page_size)),
+        .page_bits = page_bits,
     };
-    LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
+    LaunchKernel(batch_size, kBlockSize, device)
         .config({.use_pdl = kUsePDL})
         .launch(topk_packed_kernel<kUsePDL>, params);
   }

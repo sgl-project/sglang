@@ -671,7 +671,8 @@ struct TopKRadixBase : TopKConfig {
   }
 
   template <uint32_t N = 1, typename F>
-  SGL_DEVICE static void for_each_input(const score_t* __restrict__ in_, uint32_t seq_len, F&& fn) {
+  SGL_DEVICE static void
+  for_each_input(const score_t* __restrict__ in_, uint32_t seq_len, F&& fn, uint32_t input_start = 0) {
     // Only the one-block paths: the cluster scan measured slower with LDG than LD.E.
     const auto in = N == 1 ? assume_global(in_) : in_;
     constexpr auto kStride = N * kBlockSize;
@@ -683,6 +684,12 @@ struct TopKRadixBase : TopKConfig {
     if (vi < num_full) {
       vec_t next_vec;
       load_scores(next_vec, in, vi);
+      if (vi == 0 && input_start != 0) {
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize - 1; ++j) {
+          if (j < input_start) next_vec[j] = padding_value();
+        }
+      }
 #pragma unroll 1
       do {
         const auto cur = next_vec;
@@ -703,7 +710,7 @@ struct TopKRadixBase : TopKConfig {
       load_scores(cur, in, vi);
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j) {
-        if (base + j < seq_len) fn(cur[j], base + j);
+        if (base + j >= input_start && base + j < seq_len) fn(cur[j], base + j);
       }
     }
   }
@@ -1445,46 +1452,69 @@ struct TopKCluster : TopKRadixBase<11> {
     return (tx % kChunk) + blockIdx.y * kChunk + (tx / kChunk) * (kClusterSize * kChunk);
   }
 
-  /// for_each_input<kClusterSize> by whole vectors: fn_vec(vec, idx of vec[0]) for each of the
-  /// first `num_vecs` vectors, a partial last one included (pad_tail).
+  /// for_each_input<kClusterSize> by whole vectors: fn_vec(vec, idx of vec[0]) for each vector
+  /// in `[input_start, seq_len)`. Head lanes `< input_start` on vector 0 and tail lanes
+  /// `>= seq_len % 4` on the single partial last vector are masked with `padding_value()` in
+  /// registers (never mutating `in`), leaving the hot loop branch-free.
   template <typename FV>
-  SGL_DEVICE static void for_each_vec(const score_t* __restrict__ in, uint32_t num_vecs, FV&& fn_vec) {
+  SGL_DEVICE static void
+  for_each_vec(const score_t* __restrict__ in, uint32_t seq_len, uint32_t input_start, FV&& fn_vec) {
+    const uint32_t num_full = seq_len / kVecSize;
     auto vi = scan_start();
-    if (vi < num_vecs) {
+    if (vi < num_full) {
       vec_t next_vec;
       load_scores(next_vec, in, vi);
+      if (vi == 0 && input_start != 0) {
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize - 1; ++j) {
+          if (j < input_start) next_vec[j] = padding_value();
+        }
+      }
 #pragma unroll 1
       do {
         const auto cur = next_vec;
         vi += kScanStride;
-        if (vi < num_vecs) load_scores(next_vec, in, vi);
+        if (vi < num_full) load_scores(next_vec, in, vi);
         fn_vec(cur, (vi - kScanStride) * kVecSize);
-      } while (vi < num_vecs);
+      } while (vi < num_full);
+    }
+    if (vi == num_full) {
+      const uint32_t num_valid = seq_len % kVecSize;
+      if (num_valid != 0) {
+        vec_t cur;
+        load_scores(cur, in, vi);
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j) {
+          if (j >= num_valid || (vi == 0 && j < input_start)) cur[j] = padding_value();
+        }
+        fn_vec(cur, vi * kVecSize);
+      }
     }
   }
 
-  /// Fills the partial last vector of the row with NaN in place, so both scans read whole
-  /// vectors: NaN is never collected, and its histogram count is taken back here. Only the
-  /// thread that scans that vector writes it, so its own program order covers its later loads.
-  /// Needs the row's storage to reach the next multiple of 4 scores (score_stride % 4 == 0).
+  /// Subtracts the padding lanes masked in registers by `for_each_vec` from each rank's
+  /// local histogram so every rank's bin sum equals its exact valid element count.
   SGL_DEVICE static void pad_tail(const TopKProblem& problem, Smem* smem) {
     const auto last = problem.seq_len / kVecSize;
     const auto num_valid = problem.seq_len % kVecSize;
     const auto start = scan_start();
-    if (num_valid == 0 || last < start || (last - start) % kScanStride != 0) return;
-    const auto tail = const_cast<score_t*>(problem.in) + last * kVecSize;
-#pragma unroll
-    for (uint32_t j = 1; j < kVecSize; ++j) {  // a runtime trip count here spills on C8
-      if (j >= num_valid) tail[j] = static_cast<score_t>(padding_value());
+    uint32_t masked = 0;
+    if (start == 0 && problem.input_start != 0) {
+      masked += problem.input_start;
     }
-    atomicSub(&smem->histogram[extract_coarse_bin<kHistBits>(padding_value())], kVecSize - num_valid);
+    if (num_valid != 0 && last >= start && (last - start) % kScanStride == 0) {
+      masked += kVecSize - num_valid;
+    }
+    if (masked != 0) {
+      atomicSub(&smem->histogram[extract_coarse_bin<kHistBits>(padding_value())], masked);
+    }
   }
 
   /// The collect pass: fn(val, idx) on every score that may be at or above v_lo. A whole
   /// vector is tested first (its max below v_lo: none is), which most vectors are.
   template <typename F>
   SGL_DEVICE static void collect_scan(const TopKProblem& problem, float v_lo, F&& fn) {
-    for_each_vec(problem.in, div_ceil(problem.seq_len, kVecSize), [&](const vec_t& v, uint32_t base) {
+    for_each_vec(problem.in, problem.seq_len, problem.input_start, [&](const vec_t& v, uint32_t base) {
       if (fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])) < v_lo) return;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j) {
@@ -1660,7 +1690,7 @@ struct TopKCluster : TopKRadixBase<11> {
     pad_tail(problem, smem);
     // Phase 1: histogram over this rank's interleaved chunks.
     // Bin -0.0 as +0.0 (x + 0 under round-to-nearest), as fp32 compares see it.
-    for_each_vec(problem.in, div_ceil(problem.seq_len, kVecSize), [&](const vec_t& v, uint32_t) {
+    for_each_vec(problem.in, problem.seq_len, problem.input_start, [&](const vec_t& v, uint32_t) {
       const auto [b0, b1] = coarse_bins2(v[0], v[1]);
       const auto [b2, b3] = coarse_bins2(v[2], v[3]);
       atomicAdd(&smem->histogram[b0], 1);
@@ -1737,14 +1767,15 @@ struct TopKCluster : TopKRadixBase<11> {
     {
       // The counts promise holes only for NaN scores; fill them with legal entries.
       const auto got_gt = smem->count_gt, got_eq = smem->count_eq;
+      const uint32_t idx_base = problem.input_start;
       if (got_gt < my_gt) [[unlikely]] {
         for (uint32_t t = got_gt + tx; t < my_gt; t += kBlockSize) {
-          problem.emit(base_gt + t, base_gt + t);  // a slot index is < topk < seq_len
+          problem.emit(base_gt + t, idx_base + base_gt + t);  // a slot index is < topk < seq_len
         }
       }
       if (got_eq < tie_cap) [[unlikely]] {
         for (uint32_t t = got_eq + tx; t < tie_cap; t += kBlockSize) {
-          const auto v = TieValue{-infinity_value(), base_eq + t};
+          const auto v = TieValue{-infinity_value(), idx_base + base_eq + t};
           if (this_rank == 0) {
             smem->tie_values[t] = v;
           } else {
@@ -1945,21 +1976,25 @@ struct TopKCluster : TopKRadixBase<11> {
     }
     __syncthreads();
     // Pass 1: above as on the normal path; members into the fine histogram.
-    for_each_input<kClusterSize>(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
-      if (val >= v_hi) {
-        const auto pos = atomicAdd(&smem->count_gt, 1);
-        if (pos < my_gt) [[likely]] {
-          problem.emit(base_gt + pos, idx);
-        }
-      } else if (val >= v_lo) {
-        atomicAdd(&smem->refine_hist[(extract_tie_key(val) - key_lo) >> shift], 1);
-        if (const auto pos = atomicAdd(&smem->member_count, 1); pos < kMaxNumTie) smem->members[pos] = {val, idx};
-      }
-    });
+    for_each_input<kClusterSize>(
+        problem.in,
+        problem.seq_len,
+        [&](float val, uint32_t idx) {
+          if (val >= v_hi) {
+            const auto pos = atomicAdd(&smem->count_gt, 1);
+            if (pos < my_gt) [[likely]] {
+              problem.emit(base_gt + pos, idx);
+            }
+          } else if (val >= v_lo) {
+            atomicAdd(&smem->refine_hist[(extract_tie_key(val) - key_lo) >> shift], 1);
+            if (const auto pos = atomicAdd(&smem->member_count, 1); pos < kMaxNumTie) smem->members[pos] = {val, idx};
+          }
+        },
+        problem.input_start);
     __syncthreads();
     if (const auto got_gt = smem->count_gt; got_gt < my_gt) {
       for (uint32_t t = got_gt + tx; t < my_gt; t += kBlockSize) {
-        problem.emit(base_gt + t, base_gt + t);
+        problem.emit(base_gt + t, problem.input_start + base_gt + t);
       }
     }
     // F1: group sums, all-gathered. As in phase 2a: warp w sums groups 2w and 2w + 1 (two
@@ -2131,7 +2166,7 @@ struct TopKCluster : TopKRadixBase<11> {
         pass2(m.value, m.idx);
       }
     } else {
-      for_each_input<kClusterSize>(problem.in, problem.seq_len, pass2);
+      for_each_input<kClusterSize>(problem.in, problem.seq_len, pass2, problem.input_start);
     }
     __syncthreads();
     if (this_rank == 0) {
@@ -2284,14 +2319,18 @@ struct TopKCluster : TopKRadixBase<11> {
       }
     };
 
-    for_each_input<kClusterSize>(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
-      // NaN-safe: a NaN upper edge (inf bin) puts nothing above and +inf in the bin.
-      if (val >= v_hi) {
-        emit_above(idx);
-      } else if (val >= v_lo) {
-        atomicAdd(&smem->refine_hist[static_cast<uint32_t>(comp(val, idx) >> shift)], 1);
-      }
-    });
+    for_each_input<kClusterSize>(
+        problem.in,
+        problem.seq_len,
+        [&](float val, uint32_t idx) {
+          // NaN-safe: a NaN upper edge (inf bin) puts nothing above and +inf in the bin.
+          if (val >= v_hi) {
+            emit_above(idx);
+          } else if (val >= v_lo) {
+            atomicAdd(&smem->refine_hist[static_cast<uint32_t>(comp(val, idx) >> shift)], 1);
+          }
+        },
+        problem.input_start);
     Key bucket_lo = 0;
     Key bucket_mask = (static_cast<Key>(span - 1) << kIdxBits) | ((Key(1) << kIdxBits) - 1);
     uint32_t remain = 0;
@@ -2337,28 +2376,36 @@ struct TopKCluster : TopKRadixBase<11> {
       if (shift == 0 || match.equal_count <= kMaxNumTie) break;
       if constexpr (kIsRank0) __syncthreads();  // all have read refine_match before the next find rewrites it
       shift = shift > kRefineBits ? shift - kRefineBits : 0;
-      for_each_input<kClusterSize>(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
-        if (!(val >= v_lo && !(val >= v_hi))) return;
-        const Key d = comp(val, idx) - bucket_lo;
-        if (d <= bucket_mask) atomicAdd(&smem->refine_hist[static_cast<uint32_t>(d >> shift)], 1);
-      });
+      for_each_input<kClusterSize>(
+          problem.in,
+          problem.seq_len,
+          [&](float val, uint32_t idx) {
+            if (!(val >= v_lo && !(val >= v_hi))) return;
+            const Key d = comp(val, idx) - bucket_lo;
+            if (d <= bucket_mask) atomicAdd(&smem->refine_hist[static_cast<uint32_t>(d >> shift)], 1);
+          },
+          problem.input_start);
     }
 
     __syncthreads();  // everyone has read the histogram before tie_values overwrite it
     if (remain != 0) {
-      for_each_input<kClusterSize>(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
-        if (!(val >= v_lo && !(val >= v_hi))) return;
-        const Key rel = comp(val, idx);
-        if (rel < bucket_lo) return;
-        if (rel - bucket_lo > bucket_mask) {
-          emit_above(idx);
-        } else {
-          const auto pos = atomicAdd(&smem->count_eq, 1);
-          if (pos < kMaxNumTie) [[likely]] {
-            smem->tie_values[pos] = {val, idx};
-          }
-        }
-      });
+      for_each_input<kClusterSize>(
+          problem.in,
+          problem.seq_len,
+          [&](float val, uint32_t idx) {
+            if (!(val >= v_lo && !(val >= v_hi))) return;
+            const Key rel = comp(val, idx);
+            if (rel < bucket_lo) return;
+            if (rel - bucket_lo > bucket_mask) {
+              emit_above(idx);
+            } else {
+              const auto pos = atomicAdd(&smem->count_eq, 1);
+              if (pos < kMaxNumTie) [[likely]] {
+                smem->tie_values[pos] = {val, idx};
+              }
+            }
+          },
+          problem.input_start);
     }
     __syncthreads();
     if constexpr (!kIsRank0) {

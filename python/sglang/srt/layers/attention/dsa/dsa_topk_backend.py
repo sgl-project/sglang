@@ -327,7 +327,7 @@ def topk_unfused_v2(
         logits,
         lengths,
         topk,
-        torch.zeros_like(lengths),
+        None,
         None if row_starts is None else row_starts.to(torch.int32),
     )
 
@@ -525,7 +525,7 @@ def _topk_transform_v2_packed(
         topk_transform_ragged_v2(
             logits,
             lengths,
-            out_offsets=torch.zeros(num_rows, dtype=torch.int32, device=logits.device),
+            out_offsets=None,
             out_indices=out,
             row_starts=row_starts.to(torch.int32),
             deterministic=True,
@@ -562,7 +562,7 @@ def _topk_transform_v2_ragged(
     logits: torch.Tensor,
     lengths: torch.Tensor,
     topk: int,
-    topk_indices_offset: torch.Tensor,
+    topk_indices_offset: Optional[torch.Tensor],
     row_starts: Optional[torch.Tensor],
 ) -> torch.Tensor:
     """Fused ragged top-k via the DeepSeek-V4 v2 JIT kernel.

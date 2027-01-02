@@ -184,33 +184,36 @@ def topk_transform_ragged_v2(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
     *,
-    out_offsets: torch.Tensor,
+    out_offsets: Optional[torch.Tensor] = None,
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
     deterministic: bool = False,
 ) -> None:
-    """Ragged (prefill) fused top-k for a contiguous-KV score matrix.
+    """Ragged fused top-k for a contiguous-KV or unfused score matrix.
 
     Row ``i`` selects the top-k of ``scores[i, ks : ks + seq_lens[i]]`` (``ks =
     row_starts[i]``, 0 when ``row_starts`` is omitted) and writes
-    ``selected_position + out_offsets[i]`` into ``out_indices``, ``-1`` padded.
-    With the production convention ``out_offsets == row_starts`` that is the
-    column index itself, i.e. the token's slot in the batch's flattened KV.
+    ``selected_position + out_offsets[i]`` (0 when ``out_offsets`` is omitted)
+    into ``out_indices``, ``-1`` padded. With the production convention
+    ``out_offsets == row_starts`` that is the column index itself, i.e. the
+    token's slot in the batch's flattened KV.
 
-    Unlike :func:`topk_transform_paged_v2` this needs no page table and no plan
-    (the cluster path only pays off for very few rows, and prefill has many).
+    Unlike :func:`topk_transform_paged_v2` this needs no page table and no plan.
+    On Blackwell (SM100+), small batches with long rows automatically split
+    across a thread-block cluster over DSMEM.
 
-    NOTE: ``scores`` is written in place -- the <= 3 columns ahead of each
-    row's window that the 16-byte-aligned read base pulls in are masked out.
-    They are invalid for that row and the buffer must have no other consumer.
-    ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
+    NOTE: ``scores`` may be written in place on the single-block path -- the <= 3
+    columns ahead of each row's window that the 16-byte-aligned read base pulls
+    in are masked out. They are invalid for that row and the buffer must have no
+    other consumer. ``seq_lens`` entries must be NON-NEGATIVE, as for the paged
+    entry point.
     """
     if is_xpu():
         torch.ops.sgl_kernel.topk_transform_ragged(
             scores,
             seq_lens,
             out_indices,
-            out_offsets,
+            torch.zeros_like(seq_lens) if out_offsets is None else out_offsets,
             row_starts,
         )
         return
