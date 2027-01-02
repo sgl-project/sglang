@@ -126,6 +126,10 @@ The maintained tests define the supported first-version scope:
   BLOCKING serving through `sgl-router`, plus OFFLINE 1P1D, 2P1D, 1P2D,
   2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
+- [`test/test_hicache_shared_l3.py`](test/test_hicache_shared_l3.py):
+  cross-process shared L3 HiCache key store, `rank-suffix` / `unified`
+  deployment key scoping across folded TP/CP/DCP lanes, and cross-instance
+  KV cache reuse.
 
 From `tools/sglang-simulator`:
 
@@ -471,6 +475,18 @@ eviction and host-cache hits with a deployment, read `max_total_num_tokens`
 from its `/server_info`, pass that value to the simulator's `--max-total-tokens`,
 and verify that the simulator reports the same capacity. Set the host-to-device
 cache size ratio with the native `--hicache-ratio` option.
+
+For shared L3 store simulation, enable `--enable-hierarchical-cache` with any
+registered `--hicache-storage-backend` (for example `file` or `mooncake`),
+optionally combined with `--hicache-write-policy write_through` and
+`--hicache-storage-key-scheme unified`. Processes sharing
+`SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH` coordinate through one persistent
+SQLite WAL key store without materializing KV payloads, preserving SGLang's
+`rank-suffix` and `unified` key scoping across folded TP/CP/DCP lanes. When
+sharing `unified` keys across deployments with different TP or PP widths, pass
+matching `--hicache-storage-head-partition` /
+`--hicache-storage-layer-partition` values so every deployment targets the
+same chunk grid.
 
 Supported predictors:
 
