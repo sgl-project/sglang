@@ -177,5 +177,23 @@ class TestRocmGroupedVerifyIndexerGate(CustomTestCase):
         self.assertFalse(self._grouped(gfx95=False, gfx942=True, score_type="lse"))
 
 
+class TestRocmDenseMetadataGate(CustomTestCase):
+    def test_only_all_sparse_models_on_gfx950_and_gfx942_skip_dense_metadata(self):
+        from sglang.srt.layers.attention.minimax_sparse import rocm_backend
+
+        for gfx95, gfx942 in ((True, False), (False, True), (False, False)):
+            with (
+                self.subTest(gfx95=gfx95, gfx942=gfx942),
+                patch.object(rocm_backend, "is_gfx95_supported", return_value=gfx95),
+                patch.object(rocm_backend, "is_gfx942_supported", return_value=gfx942),
+            ):
+                backend = SimpleNamespace(dense_layer_ids=[])
+                self.assertEqual(
+                    rocm_backend.dense_metadata_unused(backend), gfx95 or gfx942
+                )
+                backend.dense_layer_ids = [0]
+                self.assertFalse(rocm_backend.dense_metadata_unused(backend))
+
+
 if __name__ == "__main__":
     unittest.main()

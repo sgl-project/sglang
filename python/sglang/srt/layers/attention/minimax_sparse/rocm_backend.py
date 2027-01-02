@@ -66,8 +66,10 @@ def verify_num_draft(backend, forward_batch: ForwardBatch) -> Optional[int]:
 
 def dense_metadata_unused(sparse_backend) -> bool:
     # With every layer sparse (M3.1) the dense backend serves no layer, so its
-    # per-forward metadata is dead work; validated on gfx950 only.
-    return is_gfx95_supported() and not sparse_backend.dense_layer_ids
+    # per-forward metadata is dead work.
+    return (
+        is_gfx95_supported() or is_gfx942_supported()
+    ) and not sparse_backend.dense_layer_ids
 
 
 class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
