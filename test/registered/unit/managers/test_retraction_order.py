@@ -10,11 +10,12 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def _req(output_len: int, input_len: int = 8, priority=None):
+def _req(output_len: int, input_len: int = 8, priority=None, max_new_tokens: int = 128):
     return SimpleNamespace(
         output_ids=[0] * output_len,
         origin_input_ids=[0] * input_len,
         priority=priority,
+        sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
     )
 
 
@@ -52,6 +53,19 @@ class TestRetractionOrder(CustomTestCase):
     def test_priority_ties_fall_back_to_length(self):
         reqs = [_req(1, priority=1), _req(5, priority=1)]
         self.assertEqual(_order(reqs, _args("priority", low_first=True)), [1, 0])
+
+    def test_expected_remaining_retracts_most_tokens_left_first(self):
+        # Tokens left: 90, 10, 15. The length policy would retract index 2 first.
+        reqs = [
+            _req(10, max_new_tokens=100),
+            _req(50, max_new_tokens=60),
+            _req(5, max_new_tokens=20),
+        ]
+        self.assertEqual(_order(reqs, _args("expected_remaining")), [1, 2, 0])
+
+    def test_expected_remaining_ties_fall_back_to_length(self):
+        reqs = [_req(1, max_new_tokens=11), _req(5, max_new_tokens=15)]
+        self.assertEqual(_order(reqs, _args("expected_remaining")), [1, 0])
 
 
 if __name__ == "__main__":
