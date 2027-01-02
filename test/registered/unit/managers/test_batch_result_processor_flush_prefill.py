@@ -229,6 +229,56 @@ class TestFlushPrefill(CustomTestCase):
             ],
         )
 
+    def test_prefill_grammar_error_on_eos_aborts_instead_of_stop(self):
+        """Without overlap scheduling (result.output_ids is None), a grammar
+        error on the first sampled token must abort with HTTP 500 even when the
+        sampled token is EOS."""
+        eos = 7
+        params = SamplingParams(max_new_tokens=8, stop_token_ids=[eos])
+        params.normalize(None)
+        req = Req("r_err", "", array("q", range(100, 100 + PROMPT)), params)
+        req.kv.req_pool_idx = 0
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = PROMPT
+
+        class _ErroredGrammar:
+            def __init__(self):
+                self.finished = False
+
+            def accept_token(self, token_id: int):
+                raise ValueError("lexer error: too many expressions constructed")
+
+            def is_terminated(self) -> bool:
+                return False
+
+        req.grammar = _ErroredGrammar()
+        batch = ScheduleBatch(reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE)
+        result = _result(batch)
+        kwargs = _processor_kwargs(
+            token_to_kv_pool_allocator=Mock(),
+            tree_cache=SimpleNamespace(
+                lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+                supports_swa=lambda: False,
+                supports_prefix_sharing=lambda: False,
+            ),
+            request_retirer=release_only_retirer(tree_cache=Mock()),
+            output_streamer=Mock(),
+        )
+        memory = SimpleNamespace(enable_hisparse=False)
+        with (
+            published_topology(),
+            patch(f"{RETIRER}.release_kv_cache"),
+            patch(f"{BRP}.checkpoint_kv_cache"),
+            patch(f"{BRP}.get_memory", lambda: memory),
+        ):
+            SchedulerBatchResultProcessor(**kwargs).process_batch_result_prefill(
+                batch, result
+            )
+
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertEqual(req.finished_reason.status_code, 500)
+        self.assertIn("lexer error", req.finished_reason.message)
+        self.assertTrue(req.grammar.finished)
+
 
 class TestPrebuiltFirstToken(CustomTestCase):
     def test_running_requests_send_the_prefill_token_only_at_admission(self):
