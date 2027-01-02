@@ -384,6 +384,8 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
     residency events) and drains after the Rust events.
     """
 
+    uses_native_hash: bool = False
+
     def __init__(
         self,
         binding,
