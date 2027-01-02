@@ -158,8 +158,17 @@ class OllamaServing:
                 delta = text[len(previous_text) :]
                 previous_text = text
 
+                # The finishing chunk can carry text, which goes before the done frame.
+                if delta or not is_done:
+                    response = OllamaChatStreamResponse(
+                        model=model_name,
+                        created_at=self._get_timestamp(),
+                        message=OllamaMessage(role="assistant", content=delta),
+                        done=False,
+                    )
+                    yield dumps_json(response.model_dump()) + b"\n"
+
                 if is_done:
-                    # Final chunk
                     response = OllamaChatStreamResponse(
                         model=model_name,
                         created_at=self._get_timestamp(),
@@ -167,15 +176,7 @@ class OllamaServing:
                         done=True,
                         done_reason="stop",
                     )
-                else:
-                    response = OllamaChatStreamResponse(
-                        model=model_name,
-                        created_at=self._get_timestamp(),
-                        message=OllamaMessage(role="assistant", content=delta),
-                        done=False,
-                    )
-
-                yield dumps_json(response.model_dump()) + b"\n"
+                    yield dumps_json(response.model_dump()) + b"\n"
 
         return StreamingResponse(
             generate_stream(),
@@ -275,6 +276,16 @@ class OllamaServing:
                 delta = text[len(previous_text) :]
                 previous_text = text
 
+                # The finishing chunk can carry text, which goes before the done frame.
+                if delta or not is_done:
+                    response = OllamaGenerateStreamResponse(
+                        model=model_name,
+                        created_at=self._get_timestamp(),
+                        response=delta,
+                        done=False,
+                    )
+                    yield dumps_json(response.model_dump()) + b"\n"
+
                 if is_done:
                     response = OllamaGenerateStreamResponse(
                         model=model_name,
@@ -283,15 +294,7 @@ class OllamaServing:
                         done=True,
                         done_reason="stop",
                     )
-                else:
-                    response = OllamaGenerateStreamResponse(
-                        model=model_name,
-                        created_at=self._get_timestamp(),
-                        response=delta,
-                        done=False,
-                    )
-
-                yield dumps_json(response.model_dump()) + b"\n"
+                    yield dumps_json(response.model_dump()) + b"\n"
 
         return StreamingResponse(
             generate_stream(),
