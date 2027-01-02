@@ -14,18 +14,47 @@ from sglang.srt.utils.device import (
 logger = logging.getLogger(__name__)
 
 
-def _assert_draft_needs_no_conv_sidecar(draft_model_runner) -> None:
-    """Refuse a multi-step draft decode backend for a draft with conv layers."""
-    from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+def is_short_conv_hybrid_config(hf_config) -> bool:
+    """Whether ``hf_config`` is a short-conv hybrid that needs a conv-state sidecar."""
+    if hf_config is None:
+        return False
 
-    if isinstance(
-        draft_model_runner.model_config.hf_config,
-        (InklingModelConfig, InklingMMConfig),
-    ):
+    from sglang.srt.configs.lfm2 import Lfm2Config
+    from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
+    from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
+    from sglang.srt.configs.zaya import ZayaConfig
+
+    return isinstance(
+        hf_config,
+        (Lfm2Config, Lfm2MoeConfig, Lfm2VlConfig, ZayaConfig),
+    )
+
+
+def _assert_draft_needs_no_conv_sidecar(
+    draft_model_runner, *, allow_inkling: bool = False
+) -> None:
+    """Refuse a draft attention backend for a draft that needs a conv-state sidecar."""
+    model_config = getattr(draft_model_runner, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return
+
+    if not allow_inkling:
+        from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+
+        if isinstance(hf_config, (InklingModelConfig, InklingMMConfig)):
+            raise NotImplementedError(
+                "Inkling's draft model runs its own short convs, which need the "
+                "conv-state sidecar the multi-step draft decode backend cannot carry. "
+                "Use --enable-multi-layer-eagle."
+            )
+
+    if is_short_conv_hybrid_config(hf_config):
         raise NotImplementedError(
-            "Inkling's draft model runs its own short convs, which need the "
-            "conv-state sidecar the multi-step draft decode backend cannot carry. "
-            "Use --enable-multi-layer-eagle."
+            f"Short-conv hybrid draft model ({type(hf_config).__name__}) requires "
+            "a conv-state sidecar (conv_state_metadata) that speculative draft "
+            "attention backends do not carry. Use an attention-only draft model "
+            "or disable speculative decoding."
         )
 
 
@@ -125,6 +154,11 @@ class DraftBackendFactory:
     def create_draft_extend_backend(self):
         if self.qsa_profile is not None:
             return self._create_qwen_qsa_draft_extend_backend()
+
+        # Inkling's draft-extend backend is wrapped by
+        # attn_backend_wrapper_for_draft_extend below; other short-conv hybrids
+        # have no draft conv-state sidecar support.
+        _assert_draft_needs_no_conv_sidecar(self.draft_model_runner, allow_inkling=True)
 
         backend_map = {
             "mlu": self._create_mlu_prefill_backend,
