@@ -1,5 +1,6 @@
 """Check environment configurations and dependency versions."""
 
+import csv
 import importlib.metadata
 import os
 import platform
@@ -250,12 +251,12 @@ class HIPEnv(BaseEnv):
                     "--csv",
                 ]
             )
-            versions = set(output.decode().strip().split("\n"))
-            versions.discard("name, value")
-            ver = versions.pop()
-            ver = ver.replace('"Driver version", ', "").replace('"', "")
-
-            return {"ROCM Driver Version": ver}
+            for row in csv.reader(output.decode().splitlines(), skipinitialspace=True):
+                if len(row) == 2 and row[0].strip() == "Driver version":
+                    version = row[1].strip()
+                    if version:
+                        return {"ROCM Driver Version": version}
+            return {"ROCM Driver Version": "Not Available"}
         except (subprocess.SubprocessError, OSError):
             return {"ROCM Driver Version": "Not Available"}
 
