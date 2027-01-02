@@ -49,3 +49,58 @@ python3 benchmark/simulator/server_traffic.py \
 
 The timestamp trace uses the simulator-owned Autobench JSONL contract. Its
 `timestamp` values are request-arrival times in milliseconds.
+
+## Compare OFFLINE serving costs
+
+Replay the same prompts, arrivals and output lengths into separate OFFLINE
+directories. From the repository root, compare the resulting deployments
+using only the Python standard library.
+
+```bash
+python3 tools/sglang-simulator/examples/compare_cost.py \
+  --run /tmp/baseline 12 2 --run /tmp/candidate 15 2 \
+  --ttft-ms 500 --tpot-ms 50 --target-goodput 80 \
+  --capacity-fraction 0.8 --hours 720
+```
+
+Each `--run` gives a directory, the **whole deployment's** hourly cost in a
+common currency, and its instance count. The example rates are hypothetical.
+For hardware total cost of ownership (TCO), include amortized hardware,
+energy, networking and operations in each hourly rate, or use the equivalent
+rental cost. Do not charge for the same resource twice.
+
+- Run cost uses logical `duration` from `metrics.json`, including idle time.
+  The two token costs divide that spend by millions of logical input plus
+  output tokens (including cached input), or by millions of output tokens.
+- A request meets the service level objective (SLO) if its time to first
+  token and mean subsequent token gap in `request.jsonl` both meet the
+  inclusive limits. Single-token responses only need to meet the first
+  limit. All requests contribute to cost, including misses and retries.
+- Optionally pass `--successful-tasks 30 32` for externally evaluated counts
+  in run order. Count each task once across retries. The simulator cannot
+  infer task success from request completion. Missing or zero successes give
+  a null cost per successful task.
+- Goodput is qualifying requests per simulated second. To estimate capacity,
+  divide target goodput by the budgeted fraction of observed goodput and
+  round up to **whole deployments**. Multiply by instance count for capacity
+  or by hourly cost and hours for projected fleet cost. This assumes a
+  representative saturated replay and linear scaling across independent
+  copies. Use this fraction to reserve headroom. It does not measure GPU utilization.
+- For a KV cache comparison, vary only cache settings and their cost. Check
+  `prefix_cache_reused_ratio` to see how much of the prompt was reused.
+  Each candidate reports two break-even amounts per deployment per hour.
+  For equal cost per SLO request, multiply the baseline rate by the ratio of
+  candidate to baseline goodput and subtract the candidate rate. For equal
+  fleet cost, use the ratio of baseline to candidate **deployment counts**
+  instead. Negative values indicate the discount needed. Zero goodput leaves
+  costs per qualifying request, sizing and affected break-even amounts null.
+
+For example, if goodput doubles at the rates above, the candidate can cost
+another 9 per hour at equal cost per SLO request (12 × 2 − 15). If one
+deployment of either configuration meets demand, the candidate needs a
+discount of 3 per hour to match the baseline fleet cost (12 × 1 − 15).
+
+Use fresh, complete profiles from a single OFFLINE deployment per directory.
+The script cross-checks counts, duration and request length distributions.
+It cannot verify prompt identity or arrival times. Do not use individual
+prefill or decode stage directories as end-to-end profiles.
