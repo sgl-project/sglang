@@ -27,8 +27,8 @@ from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
     aiter_takes_fp8_group_input,
     boundary_checks_sp_entry,
+    cuda_block_fp8_norm_quant_format,
     deepgemm_prefers_bf16_input,
-    deepgemm_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
     norm_read_uses_sp,
 )
@@ -617,7 +617,10 @@ class Qwen3DecoderLayer(nn.Module):
         # after weight loading (when preshuffle / UE8M0 scale packing finishes).
         self._decode_quant_formats = (
             None
-            if ((_use_aiter and _is_gfx95) or (_is_cuda and get_platform().is_sm100))
+            if (
+                (_use_aiter and _is_gfx95)
+                or (_is_cuda and (get_platform().is_sm100 or get_platform().is_sm120))
+            )
             else ("", "")
         )
 
@@ -660,11 +663,7 @@ class Qwen3DecoderLayer(nn.Module):
                 )
             else:
                 self._decode_quant_formats = tuple(
-                    "fp8_ue8m0"
-                    if deepgemm_takes_fp8_group_input(linear)
-                    and linear.params_dtype == torch.bfloat16
-                    else ""
-                    for linear in linears
+                    cuda_block_fp8_norm_quant_format(linear) for linear in linears
                 )
                 self._checks_sp_entry = boundary_checks_sp_entry(self.attn_boundary)
         if not any(self._decode_quant_formats) or not fp8_group_quant_fusion_allowed():

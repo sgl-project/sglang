@@ -1994,8 +1994,11 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
     # pad_tensor() on mat_a / scales_a short-circuits (saves 2x fill + 2x cat
     # kernels per GEMM). weight_scale.T is left as a K-major view because the
     # kernel requires scales_b.stride(0) == 1 and materializes it internally.
+    # SM120 swapAB handles m <= 128 directly without row padding; only m > 128
+    # needs 4-row alignment for the 128x128 non-swapAB TMA scale descriptor.
+    row_alignment = 4 if input_2d.shape[0] > 128 else 1
     q_input, x_scale = sglang_per_token_group_quant_fp8_row_padded(
-        input_2d, block_size[1]
+        input_2d, block_size[1], row_alignment=row_alignment
     )
     output = fp8_blockwise_scaled_mm(
         q_input, weight.T, x_scale, weight_scale.T, out_dtype=input_2d.dtype

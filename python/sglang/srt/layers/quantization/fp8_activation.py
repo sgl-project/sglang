@@ -104,6 +104,59 @@ def deepgemm_takes_fp8_group_input(linear) -> bool:
     )
 
 
+def cutlass_takes_fp8_group_input(linear) -> bool:
+    """Whether ``linear`` runs SM120 CUTLASS [128, 128] FP32-scale block-FP8
+    and can consume a pre-quantized ``(fp8, col_major_fp32_scale)`` tuple."""
+    if not (is_cuda() and get_platform().is_sm120):
+        return False
+
+    from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
+        is_supported_rmsnorm_fp8_group_quant_hidden_size,
+    )
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import (
+        cutlass_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    method = getattr(linear, "quant_method", None)
+    weight = getattr(linear, "weight", None)
+    weight_scale = getattr(linear, "weight_scale_inv", None)
+    if not (
+        type(method) is Fp8LinearMethod
+        and method.weight_block_size == [128, 128]
+        and method.quant_config.activation_scheme == "dynamic"
+        and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+        and weight is not None
+        and weight.ndim == 2
+        and weight.shape[0] % 128 == 0
+        and weight.shape[1] % 128 == 0
+        and weight_scale is not None
+        and weight_scale.dtype == torch.float32
+        and is_supported_rmsnorm_fp8_group_quant_hidden_size(weight.shape[1])
+        and not hasattr(linear, "base_layer")
+    ):
+        return False
+    backend = method.w8a8_block_fp8_linear
+    if isinstance(backend, partial):
+        if backend.args or backend.keywords:
+            return False
+        backend = backend.func
+    return backend is cutlass_w8a8_block_fp8_linear_with_fallback
+
+
+def cuda_block_fp8_norm_quant_format(linear) -> str:
+    """Return the fused RMSNorm+1x128 FP8 quant format ``linear`` accepts on CUDA."""
+    from sglang.srt.layers.linear import LinearBase
+
+    if not isinstance(linear, LinearBase) or linear.params_dtype != torch.bfloat16:
+        return ""
+    if deepgemm_takes_fp8_group_input(linear):
+        return "fp8_ue8m0"
+    if cutlass_takes_fp8_group_input(linear):
+        return "fp8_cutlass"
+    return ""
+
+
 def boundary_checks_sp_entry(boundary) -> bool:
     """Whether ``boundary`` enters the layer stack with a SEQUENCE_PARALLEL path."""
     from sglang.srt.layers.layer_boundary.contracts import BatchVariant
@@ -180,15 +233,13 @@ def resolve_deepgemm_norm_quant_formats(
         )
 
         cache = tuple(
-            "fp8_ue8m0"
+            cuda_block_fp8_norm_quant_format(linear)
             if norm is not None
             and linear is not None
             and isinstance(
                 getattr(getattr(boundary, "plan", None), "read", NORM_QUANT_READOUT),
                 NormQuantReadout,
             )
-            and deepgemm_takes_fp8_group_input(linear)
-            and linear.params_dtype == torch.bfloat16
             else ""
             for norm, boundary, linear in zip(norms, boundaries, linears)
         )
@@ -244,10 +295,12 @@ class DenseSiluAndMulQuant:
         # ROCm: whether down_proj's weights turned out per-tensor, without a
         # static input scale; known only once they have loaded.
         self._per_tensor = None
+        self._scale_ue8m0 = True
         if _is_hip:
             self.enabled = self._rocm_candidate(down_proj)
             return
-        if not (is_cuda() and get_platform().is_sm100):
+        platform = get_platform() if is_cuda() else None
+        if platform is None or not (platform.is_sm100 or platform.is_sm120):
             return
 
         from sglang.srt.layers import deep_gemm_wrapper
@@ -255,6 +308,7 @@ class DenseSiluAndMulQuant:
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
         from sglang.srt.layers.quantization.fp8_utils import (
             _deepgemm_block_fp8_supported,
+            cutlass_w8a8_block_fp8_linear_with_fallback,
             deepgemm_w8a8_block_fp8_linear_with_fallback,
         )
 
@@ -265,7 +319,6 @@ class DenseSiluAndMulQuant:
             and method.weight_block_size == [128, 128]
             and method.quant_config.activation_scheme == "dynamic"
             and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
-            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             and down_proj.input_is_parallel
         ):
             return
@@ -276,12 +329,21 @@ class DenseSiluAndMulQuant:
             backend = backend.func
         # The supported loader preserves matrix geometry, not tensor identity/device.
         self.weight_shape = (down_proj.output_size, down_proj.input_size_per_partition)
-        self.enabled = (
-            backend is deepgemm_w8a8_block_fp8_linear_with_fallback
-            and _deepgemm_block_fp8_supported(
-                self.weight_shape, method.weight_block_size, torch.bfloat16
+        if platform.is_sm100:
+            self.enabled = (
+                deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and backend is deepgemm_w8a8_block_fp8_linear_with_fallback
+                and _deepgemm_block_fp8_supported(
+                    self.weight_shape, method.weight_block_size, torch.bfloat16
+                )
             )
-        )
+        elif platform.is_sm120:
+            self._scale_ue8m0 = False
+            self.enabled = (
+                backend is cutlass_w8a8_block_fp8_linear_with_fallback
+                and self.weight_shape[0] % 128 == 0
+                and self.weight_shape[1] % 128 == 0
+            )
 
     def _rocm_candidate(self, down_proj: RowParallelLinear) -> bool:
         from sglang.srt.layers.linear import RowParallelLinear
@@ -398,6 +460,7 @@ class DenseSiluAndMulQuant:
             or not x.is_cuda
             or x.ndim != 2
             or x.shape[0] == 0
+            or (not self._scale_ue8m0 and x.shape[0] > 256)
             or (
                 getattr(down_proj, "small_m_w8a16", False)
                 and down_proj.bias is None
@@ -414,6 +477,23 @@ class DenseSiluAndMulQuant:
         from sglang.kernels.ops.quantization.per_token_group_quant import (
             per_token_group_quant,
         )
+
+        if not self._scale_ue8m0:
+            m = x.shape[0]
+            k = self.weight_shape[1]
+            output_q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
+            output_s = torch.empty(
+                (k // 128, m), device=x.device, dtype=torch.float32
+            ).transpose(0, 1)
+            return per_token_group_quant(
+                x,
+                output_q=output_q,
+                output_s=output_s,
+                group_size=128,
+                scale_ue8m0=False,
+                fuse_silu_and_mul=True,
+                silu_and_mul_mode="dense",
+            )
 
         return per_token_group_quant(
             x,

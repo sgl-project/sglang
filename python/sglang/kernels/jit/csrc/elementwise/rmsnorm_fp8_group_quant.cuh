@@ -25,23 +25,29 @@ struct RMSNormFP8GroupQuantParams {
   const void* __restrict__ weight;
   void* __restrict__ residual;        // fused_add only: residual in, T(x + residual) out
   fp8_e4m3_t* __restrict__ output_q;  // contiguous [num_tokens, kDim] fp8_e4m3
-  int32_t* __restrict__ output_s;     // col-major packed UE8M0 [num_tokens, ceil(G/4)], stride=(1, padded_m)
+  void* __restrict__ output_s;        // col-major packed int32 UE8M0 or float32 [num_tokens, G]
   int64_t input_stride;
   int64_t residual_stride;
   int64_t output_q_stride;
-  int64_t scale_group_stride;  // stride(1) of output_s (== padded_m)
+  int64_t scale_group_stride;  // stride(1) of output_s
   uint32_t num_tokens;
   float eps;
 };
 
-// Fused (optional residual-add +) RMSNorm + 1x128 UE8M0 FP8 group quantization
-// emitting DeepGEMM's native TMA-aligned column-major packed int32 UE8M0 scales.
+// Fused (optional residual-add +) RMSNorm + 1x128 FP8 group quantization:
+//   - kScaleUE8M0 == true: DeepGEMM TMA-aligned column-major packed int32 UE8M0 scales.
+//   - kScaleUE8M0 == false: CUTLASS SM120 column-major float32 [num_tokens, kDim / 128] scales.
 //
-// Each 32-thread warp owns 4 contiguous 128-element groups (= 512 elements = 1 packed
-// int32 scale word): 8 consecutive lanes per group, each lane loading/storing 16 BF16/FP16
-// elements (32B load, 16B FP8 store). The row stays in registers from residual-add through
-// RMSNorm and 1x128 group quantization, eliminating the intermediate BF16 HBM round-trip.
-template <typename T, int64_t kDim, bool kFusedAdd, bool kUsePDL, uint32_t kWarpsPerRow, uint32_t kRowsPerCTA>
+// Each 32-thread warp owns 4 contiguous 128-element groups (= 512 elements): 8 consecutive
+// lanes per group, each lane loading/storing 16 BF16/FP16 elements (32B load, 16B FP8 store).
+template <
+    typename T,
+    int64_t kDim,
+    bool kFusedAdd,
+    bool kUsePDL,
+    uint32_t kWarpsPerRow,
+    uint32_t kRowsPerCTA,
+    bool kScaleUE8M0 = true>
 __global__ __launch_bounds__(kWarpsPerRow* device::kWarpThreads* kRowsPerCTA) void rmsnorm_fp8_group_quant_kernel(
     const RMSNormFP8GroupQuantParams __grid_constant__ params) {
   using namespace device;
@@ -206,49 +212,80 @@ __global__ __launch_bounds__(kWarpsPerRow* device::kWarpThreads* kRowsPerCTA) vo
     }
     const auto amax2 = cast<fp32x2_t>(warp::reduce_max<kLanesPerGroup>(local_amax2));
     const float amax = math::max(math::max(amax2.x, amax2.y), 1e-10f);
-    const int32_t exp = device::fp8::cast_to_ue8m0(amax * kFP8MaxInv);
-    const float quant_scale = device::fp8::inv_scale_ue8m0(exp);
 
     out_vec_t q_out;
-    if constexpr (std::is_same_v<T, bf16_t>) {
-      // Exact power-of-two scale multiplication in BF16.
-      const auto scale2 = cast<T2>(fp32x2_t{quant_scale, quant_scale});
+    if constexpr (kScaleUE8M0) {
+      const int32_t exp = device::fp8::cast_to_ue8m0(amax * kFP8MaxInv);
+      const float quant_scale = device::fp8::inv_scale_ue8m0(exp);
+      if constexpr (std::is_same_v<T, bf16_t>) {
+        // Exact power-of-two scale multiplication in BF16.
+        const auto scale2 = cast<T2>(fp32x2_t{quant_scale, quant_scale});
 #pragma unroll
-      for (uint32_t j = 0; j < kPacks; ++j) {
-        q_out[j] = static_cast<fp8x2_e4m3_t>(__hmul2(y[j], scale2));
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          q_out[j] = static_cast<fp8x2_e4m3_t>(__hmul2(y[j], scale2));
+        }
+      } else {
+        const fp32x2_t scale2{quant_scale, quant_scale};
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          const auto sv = math::mul_f32x2(cast<fp32x2_t>(y[j]), scale2);
+          q_out[j] = device::fp8::pack_fp8<false>(sv.x, sv.y);
+        }
+      }
+
+      if (valid && group_idx < kNumGroups) {
+        q_out.store(output_q_ptr, vec_idx);
+      }
+
+      // Pack the 4 UE8M0 scale bytes of this warp into a single coalesced int32 store.
+      const uint32_t my_byte = (group_idx < kNumGroups) ? static_cast<uint32_t>(exp & 0xFF) : 0u;
+      const uint32_t b0 = warp::broadcast(my_byte, 0);
+      const uint32_t b1 = warp::broadcast(my_byte, 8);
+      const uint32_t b2 = warp::broadcast(my_byte, 16);
+      const uint32_t b3 = warp::broadcast(my_byte, 24);
+      if (valid && lane_id == 0 && packed_g < kPackedGroups) {
+        const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        static_cast<int32_t*>(params.output_s)[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] =
+            static_cast<int32_t>(packed);
       }
     } else {
+      const float raw_scale = amax * kFP8MaxInv;
+      const float quant_scale = __fdividef(kFP8E4M3Max, amax);
       const fp32x2_t scale2{quant_scale, quant_scale};
 #pragma unroll
       for (uint32_t j = 0; j < kPacks; ++j) {
         const auto sv = math::mul_f32x2(cast<fp32x2_t>(y[j]), scale2);
-        q_out[j] = device::fp8::pack_fp8<false>(sv.x, sv.y);
+        if constexpr (std::is_same_v<T, bf16_t>) {
+          q_out[j] = fp8x2_e4m3_t{sv};
+        } else {
+          q_out[j] = device::fp8::pack_fp8<false>(sv.x, sv.y);
+        }
       }
-    }
-
-    if (valid && group_idx < kNumGroups) {
-      q_out.store(output_q_ptr, vec_idx);
-    }
-
-    // Pack the 4 UE8M0 scale bytes of this warp into a single coalesced int32 store.
-    const uint32_t my_byte = (group_idx < kNumGroups) ? static_cast<uint32_t>(exp & 0xFF) : 0u;
-    const uint32_t b0 = warp::broadcast(my_byte, 0);
-    const uint32_t b1 = warp::broadcast(my_byte, 8);
-    const uint32_t b2 = warp::broadcast(my_byte, 16);
-    const uint32_t b3 = warp::broadcast(my_byte, 24);
-    if (valid && lane_id == 0 && packed_g < kPackedGroups) {
-      const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-      params.output_s[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] = static_cast<int32_t>(packed);
+      if (valid && group_idx < kNumGroups) {
+        q_out.store(output_q_ptr, vec_idx);
+        if (lane_id % kLanesPerGroup == 0) {
+          static_cast<float*>(params.output_s)[static_cast<int64_t>(group_idx) * params.scale_group_stride + row] =
+              raw_scale;
+        }
+      }
     }
   }
 
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <typename T, int64_t kDim, bool kFusedAdd, bool kUsePDL, uint32_t kWarpsPerRow, uint32_t kRowsPerCTA>
+template <
+    typename T,
+    int64_t kDim,
+    bool kFusedAdd,
+    bool kUsePDL,
+    uint32_t kWarpsPerRow,
+    uint32_t kRowsPerCTA,
+    bool kScaleUE8M0 = true>
 struct RMSNormFP8GroupQuantKernel {
   static constexpr uint32_t kNumThreads = kWarpsPerRow * device::kWarpThreads * kRowsPerCTA;
-  static constexpr auto kernel = rmsnorm_fp8_group_quant_kernel<T, kDim, kFusedAdd, kUsePDL, kWarpsPerRow, kRowsPerCTA>;
+  static constexpr auto kernel =
+      rmsnorm_fp8_group_quant_kernel<T, kDim, kFusedAdd, kUsePDL, kWarpsPerRow, kRowsPerCTA, kScaleUE8M0>;
 
   static void
   run(const tvm::ffi::TensorView input,
@@ -259,7 +296,8 @@ struct RMSNormFP8GroupQuantKernel {
       const float eps) {
     using namespace host;
     constexpr int64_t D = kDim;
-    constexpr int64_t kPackedGroups = div_ceil(D / 128, int64_t{4});
+    constexpr int64_t kNumGroups = D / 128;
+    constexpr int64_t kPackedGroups = div_ceil(kNumGroups, int64_t{4});
     auto N = SymbolicSize{"num_tokens"};
     auto S_stride = SymbolicSize{"scale_group_stride"};
     auto device_sym = SymbolicDevice{};
@@ -278,17 +316,25 @@ struct RMSNormFP8GroupQuantKernel {
         .with_device(device_sym)
         .ensure_alignment(16)
         .verify(output_q);
-    TensorMatcher({N, kPackedGroups})
-        .with_strides({1, S_stride})
-        .with_dtype<int32_t>()
-        .with_device(device_sym)
-        .verify(output_s);
+    if constexpr (kScaleUE8M0) {
+      TensorMatcher({N, kPackedGroups})
+          .with_strides({1, S_stride})
+          .with_dtype<int32_t>()
+          .with_device(device_sym)
+          .verify(output_s);
+    } else {
+      TensorMatcher({N, kNumGroups})
+          .with_strides({1, S_stride})
+          .with_dtype<float>()
+          .with_device(device_sym)
+          .verify(output_s);
+    }
 
     RMSNormFP8GroupQuantParams params{};
     params.input = input.data_ptr();
     params.weight = weight.data_ptr();
     params.output_q = static_cast<fp8_e4m3_t*>(output_q.data_ptr());
-    params.output_s = static_cast<int32_t*>(output_s.data_ptr());
+    params.output_s = output_s.data_ptr();
     params.input_stride = input.stride(0);
     params.output_q_stride = output_q.stride(0);
     params.scale_group_stride = S_stride.unwrap();

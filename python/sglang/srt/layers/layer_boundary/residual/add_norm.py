@@ -54,6 +54,7 @@ _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
 _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
+_is_sm120_supported = _is_cuda and get_platform().is_sm120
 _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -267,12 +268,19 @@ def _update_and_read_residual_aiter_fp8_per_token(
 
 
 def _update_and_read_residual_cuda_fp8_group(
-    norm, hidden_states, residual, post_residual_addition
+    norm,
+    hidden_states,
+    residual,
+    post_residual_addition,
+    *,
+    scale_ue8m0: bool = True,
 ):
-    """Blackwell (SM100/SM103) fused (residual-add +) RMSNorm + 1x128 UE8M0
-    FP8 group quant emitting DeepGEMM's native packed int32 column-major scales."""
+    """Blackwell fused (residual-add +) RMSNorm + 1x128 FP8 group quant:
+    packed int32 UE8M0 scales on SM100/SM103 DeepGEMM, or column-major FP32
+    scales on SM120 CUTLASS blockwise FP8 GEMM."""
     from sglang.kernels.fused_op import get_fused_op_backend
     from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
+        fused_rmsnorm_fp8_group_quant_fp32,
         fused_rmsnorm_fp8_group_quant_ue8m0,
         is_supported_rmsnorm_fp8_group_quant_hidden_size,
     )
@@ -286,6 +294,7 @@ def _update_and_read_residual_cuda_fp8_group(
 
     if (
         post_residual_addition is not None
+        or (not scale_ue8m0 and hidden_states.shape[0] > 256)
         or type(norm) is not RMSNorm
         or not norm.has_weight
         or norm.cast_x_before_out_mul
@@ -329,11 +338,28 @@ def _update_and_read_residual_cuda_fp8_group(
         return _update_and_read_residual_plain(
             norm, hidden_states, residual, post_residual_addition
         )
-    return fused_rmsnorm_fp8_group_quant_ue8m0(
+    fused_fn = (
+        fused_rmsnorm_fp8_group_quant_ue8m0
+        if scale_ue8m0
+        else fused_rmsnorm_fp8_group_quant_fp32
+    )
+    return fused_fn(
         hidden_states,
         norm.weight.data,
         norm.variance_epsilon,
         residual=residual,
+    )
+
+
+def _update_and_read_residual_cuda_fp8_group_fp32(
+    norm, hidden_states, residual, post_residual_addition
+):
+    return _update_and_read_residual_cuda_fp8_group(
+        norm,
+        hidden_states,
+        residual,
+        post_residual_addition,
+        scale_ue8m0=False,
     )
 
 
@@ -346,6 +372,8 @@ def _norm_quant_kernel(quant_format: str):
         return _update_and_read_residual_plain
     if _is_sm100_supported and quant_format == "fp8_ue8m0":
         return _update_and_read_residual_cuda_fp8_group
+    if _is_sm120_supported and quant_format == "fp8_cutlass":
+        return _update_and_read_residual_cuda_fp8_group_fp32
     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
         return _update_and_read_residual_aiter_mxfp4
     if _use_aiter and _is_gfx95_supported and quant_format == "fp8":

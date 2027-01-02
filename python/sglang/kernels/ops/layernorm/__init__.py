@@ -44,6 +44,12 @@ register_op(
     spec.CUDA_SM10X,
     module="rmsnorm_fp8_group_quant",
 )
+register_op(
+    "layernorm.fused_rmsnorm_fp8_group_quant_fp32",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    module="rmsnorm_fp8_group_quant",
+)
 register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
 
 # One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels

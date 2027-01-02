@@ -7,6 +7,7 @@ import torch
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm, rmsnorm
 from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
+    fused_rmsnorm_fp8_group_quant_fp32,
     fused_rmsnorm_fp8_group_quant_ue8m0,
     is_supported_rmsnorm_fp8_group_quant_hidden_size,
 )
@@ -345,6 +346,108 @@ class TestRMSNormFP8GroupQuant(CustomTestCase):
             backend=KernelBackend.JIT,
         )
         self.assertIs(spec.load(), fused_rmsnorm_fp8_group_quant_ue8m0)
+
+
+@unittest.skipUnless(
+    get_device_sm() in (120, 121), "SM120 FP32-scale RMSNorm+FP8 quant kernel"
+)
+class TestRMSNormFP8GroupQuantFP32Sm120(CustomTestCase):
+    @torch.inference_mode()
+    def test_fp32_scale_parity_and_cutlass_consumption(self):
+        from sglang.srt.layers.linear import ColumnParallelLinear
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.fp8_utils import (
+            cutlass_w8a8_block_fp8_linear_with_fallback,
+        )
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+        from sglang.test.layer_ut_utils import init_single_process_dist
+
+        init_single_process_dist()
+        torch.manual_seed(42)
+        eps = 1e-6
+        for dim in (128, 512, 2048, 4096):
+            weight = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+            for m in (0, 1, 3, 4, 16, 127, 128, 129, 512):
+                for fused_add in (False, True):
+                    x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
+                    res = (
+                        torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
+                        if fused_add
+                        else None
+                    )
+                    res_fused = res.clone() if fused_add else None
+                    (q_out, s_out), r_out = fused_rmsnorm_fp8_group_quant_fp32(
+                        x, weight, eps, residual=res_fused
+                    )
+                    self.assertEqual(q_out.shape, (m, dim))
+                    self.assertEqual(s_out.shape, (m, dim // 128))
+                    self.assertEqual(s_out.dtype, torch.float32)
+                    if m == 0:
+                        continue
+                    self.assertEqual(s_out.stride(), (1, m))
+                    if fused_add:
+                        x_ref = x.clone()
+                        r_ref = res.clone()
+                        fused_add_rmsnorm(x_ref, r_ref, weight, eps)
+                    else:
+                        x_ref = torch.empty_like(x)
+                        rmsnorm(x, weight, out=x_ref, eps=eps)
+                        r_ref = x
+                    q_ref, s_ref = sglang_per_token_group_quant_fp8(
+                        x_ref,
+                        group_size=128,
+                        column_major_scales=True,
+                        scale_tma_aligned=False,
+                        scale_ue8m0=False,
+                    )
+                    torch.testing.assert_close(r_out, r_ref, rtol=0, atol=0)
+                    torch.testing.assert_close(s_out, s_ref, rtol=1e-5, atol=1e-6)
+                    torch.testing.assert_close(
+                        q_out.float(), q_ref.float(), rtol=0, atol=0
+                    )
+
+        dim, out_dim = 2048, 512
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        with set_default_torch_dtype(torch.bfloat16):
+            linear = ColumnParallelLinear(
+                dim, out_dim, bias=False, quant_config=config, gather_output=False
+            ).cuda()
+        with torch.no_grad():
+            w = (
+                torch.randn(linear.weight.shape, device="cuda", dtype=torch.bfloat16)
+                * 0.02
+            )
+            linear.weight.copy_(w.to(torch.float8_e4m3fn))
+            linear.weight_scale_inv.fill_(0.01)
+            linear.quant_method.process_weights_after_loading(linear)
+
+        norm = RMSNorm(dim).cuda().to(torch.bfloat16)
+        for m in (1, 3, 16, 128, 256):
+            x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
+            res = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
+            out_tuple, r_upd = NORM_QUANT_READOUT.update_and_read(
+                PLAIN_ADD, x.clone(), res.clone(), norm, quant_format="fp8_cutlass"
+            )
+            self.assertIsInstance(out_tuple, tuple)
+            actual = cutlass_w8a8_block_fp8_linear_with_fallback(
+                out_tuple[0],
+                linear.weight,
+                [128, 128],
+                linear.weight_scale_inv,
+                input_scale=out_tuple[1],
+            )
+            x_ref = x.clone()
+            r_ref = res.clone()
+            fused_add_rmsnorm(x_ref, r_ref, norm.weight.data, norm.variance_epsilon)
+            expected = cutlass_w8a8_block_fp8_linear_with_fallback(
+                x_ref, linear.weight, [128, 128], linear.weight_scale_inv
+            )
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(r_upd, r_ref, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -289,7 +289,9 @@ class Qwen2DecoderLayer(nn.Module):
             (ffn, self.post_attention_layernorm),
         )
         self._quant_formats_cache = (
-            None if (is_cuda() and get_platform().is_sm100) else ("", "")
+            None
+            if (is_cuda() and (get_platform().is_sm100 or get_platform().is_sm120))
+            else ("", "")
         )
 
     @classmethod
