@@ -1,9 +1,9 @@
 ---
 title: OpenAI API
 sidebarTitle: OpenAI API
-description: OpenAI-compatible image and video APIs, SGLang action generation APIs, and LoRA adapter management.
+description: OpenAI-compatible image and video APIs, SGLang action generation and feature extraction APIs, and LoRA adapter management.
 ---
-The SGLang Diffusion server supports image, video, audio, and action generation. It provides OpenAI-compatible image and video APIs, plus SGLang extensions for [action generation](#action-generation-sglang-extension), mesh generation, and LoRA adapter management. Audio output depends on the selected model's audio/video pipeline; action endpoints are not part of the OpenAI API standard.
+The SGLang Diffusion server supports image, video, audio, and action generation. It provides OpenAI-compatible image and video APIs, plus SGLang extensions for [action generation](#action-generation-sglang-extension), [feature extraction](#feature-extraction-sglang-extension), mesh generation, and LoRA adapter management. Audio output depends on the selected model's audio/video pipeline; action and feature endpoints are not part of the OpenAI API standard.
 
 ## Prerequisites
 
@@ -564,6 +564,16 @@ Each worker retains up to 32 sessions, evicting the least recently used first.
 `--action-session-gpu-budget-mib` optionally limits retained session tensors,
 not transient inference allocations. A failed worker forward does not advance
 the episode. Start a new episode after eviction or a worker restart.
+
+### Feature extraction (SGLang extension)
+
+Vision encoders use `/v1/features`. The [DINOv3 recipe](/cookbook/diffusion/Meta/DINOv3)
+describes the request, the response, and the request limits.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /v1/features/extractions` | Extract image features synchronously using JSON or msgpack. |
+| `GET /v1/features/metadata` | Discover the served encoder's feature size, patch size, default image size, and request limits. |
 
 ### LoRA Management
 

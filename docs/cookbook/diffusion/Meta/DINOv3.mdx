@@ -1,0 +1,134 @@
+---
+title: DINOv3
+description: Serve Meta's DINOv3 vision encoders and get class-token and dense patch features for each image.
+tag: NEW
+modalities: [image]
+use_cases: [embeddings, robotics]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=embeddings">Embeddings</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/meta-models/dinov3.jsx";
+
+## 1. Quick start
+
+Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation). The `facebook/dinov3-*` repositories are gated: accept the license on the model page and run `hf auth login` on the serving host.
+
+<Deployment config={config} />
+
+## 2. Model capabilities
+
+DINOv3 is a self-supervised vision encoder. It turns an image into one class token, which suits retrieval and classification, and one feature vector per 16 × 16 pixel patch, which suits segmentation, depth, correspondence, and tracking. Perception and robotics stacks use these features without fine-tuning the encoder.
+
+Choose it when you need image features rather than generated media. It has no text input, so it cannot compare an image with a caption. SGLang serves the ViT backbones; the ConvNeXt backbones and the checkpoints with task heads are not supported.
+
+| Checkpoint | Hidden size | Weights in FP32 |
+| --- | --- | --- |
+| `facebook/dinov3-vits16-pretrain-lvd1689m` | 384 | 0.1 GB |
+| `facebook/dinov3-vits16plus-pretrain-lvd1689m` | 384 | 0.1 GB |
+| `facebook/dinov3-vitb16-pretrain-lvd1689m` | 768 | 0.3 GB |
+| `facebook/dinov3-vitl16-pretrain-lvd1689m`, `facebook/dinov3-vitl16-pretrain-sat493m` | 1024 | 1.2 GB |
+| `facebook/dinov3-vith16plus-pretrain-lvd1689m` | 1280 | 3.4 GB |
+| `facebook/dinov3-vit7b16-pretrain-lvd1689m`, `facebook/dinov3-vit7b16-pretrain-sat493m` | 4096 | 27 GB |
+
+The `lvd1689m` checkpoints were trained on web images and the `sat493m` checkpoints on satellite images.
+
+## 3. Serving options
+
+To serve a local directory whose name does not contain `dinov3-vit`, add `--pipeline-class-name DINOv3Pipeline`.
+
+**Precision.** Weights are served in FP32, which follows the Transformers implementation. On NVIDIA GPUs the server also turns cuDNN TF32 off for this model; `--allow-cudnn-tf32 true` turns it back on. BF16 halves the weight memory. Its features differ from FP32, for single patches clearly, so check them on your task first. To use it, pass `--pipeline-config-path bf16.json` with this file. Returned features are float32 in both modes.
+
+```json
+{"materialize_dtype": "bf16"}
+```
+
+**Several GPUs.** The model runs on one GPU. Serve one replica per GPU with `--num-gpus 2 --dp-size 2`; any other use of several GPUs is refused at startup.
+
+## 4. Feature API
+
+`POST /v1/features/extractions` takes JSON or msgpack.
+
+| Request field | Meaning |
+| --- | --- |
+| `images` | List of images: an HTTP(S) URL, a data URL, a base64 string, `{"b64_json": "..."}`, or `[H][W][3]` uint8 pixels. Paths on the server follow `--allow-local-media-files` and `--allowed-local-media-paths`. |
+| `parameters.outputs` | Any of `cls`, `patch`, and `registers`. Default: `["cls", "patch"]`. |
+| `parameters.size` | `[height, width]` that every image is resized to, in multiples of 16. Default: the checkpoint's size, 224 × 224. |
+| `parameters.layers` | 0-based block indices; negative values count from the end. Default: the final output only. |
+| `runtime.return_timing` | Return stage timings. Default: `true`. |
+| `request_id` | Returned as the response `id`. |
+
+Images are resized to `size` without a crop and without keeping the aspect ratio, like the Transformers image processor.
+
+| Response field | Shape | Meaning |
+| --- | --- | --- |
+| `data[i].cls` | `[D]` | Class token |
+| `data[i].patch` | `[height / 16, width / 16, D]` | Patch features, row by row |
+| `data[i].registers` | `[R, D]` | Register tokens |
+| `parameters` | | The resolved `size`, `patch_grid`, `layers`, and serving `dtype` |
+| `usage` | | `images` and `tokens` of the request, counted as in the limits below |
+
+With `layers`, every array gets a leading axis with one entry per listed block, in the order given. The final LayerNorm is applied to each of them, so the entry for the last block equals the final output.
+
+`GET /v1/features/metadata` returns `D`, `R`, the patch size, the number of blocks, the default size, and the request limits. A request over a limit gets HTTP 400 with the reason.
+
+| Limit | Default | What it counts |
+| --- | --- | --- |
+| `max_images_per_request` | 64 | Images |
+| `max_request_tokens` | 65536 | Images × listed blocks × tokens per image |
+
+One image has `(height / 16) × (width / 16)` patch tokens, plus 1 class token and `R` register tokens. They count whether or not `outputs` names them. With 4 register tokens, 64 images of 496 × 496 stay within the limit.
+
+One very large image takes much longer than many small ones with the same number of tokens. On an A100, ViT-7B needs about 150 seconds for one image of 4080 × 4096 in FP32, and about 18 seconds in BF16. A replica works on one request at a time, so set a lower `max_request_tokens` in the `--pipeline-config-path` file when several clients share the server.
+
+Patch features are large. Use msgpack to carry them as raw float32 arrays instead of JSON lists. Images can then be sent as uint8 `[H, W, 3]` arrays; other dtypes are refused.
+
+```python
+import msgpack
+import numpy as np
+import requests
+
+
+def pack(value):
+    if isinstance(value, np.ndarray):
+        return {
+            b"__ndarray__": True,
+            b"data": value.tobytes(),
+            b"dtype": value.dtype.str,
+            b"shape": value.shape,
+        }
+    return value
+
+
+def unpack(value):
+    if value.get(b"__ndarray__"):
+        return np.ndarray(
+            buffer=value[b"data"],
+            dtype=np.dtype(value[b"dtype"]),
+            shape=value[b"shape"],
+        )
+    return value
+
+
+frames = [np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(4)]
+response = requests.post(
+    "http://127.0.0.1:30000/v1/features/extractions",
+    data=msgpack.packb(
+        {"images": frames, "parameters": {"size": [448, 592], "layers": [-4, -1]}},
+        default=pack,
+    ),
+    headers={"Content-Type": "application/msgpack"},
+)
+response.raise_for_status()
+body = msgpack.unpackb(response.content, object_hook=unpack)
+patch = body["data"][0]["patch"]  # float32 [2, 28, 37, D]: blocks -4 and -1
+```
+
+A JSON request with `Accept: application/msgpack` gets a msgpack response.
+
+## 5. Limitations
+
+- All images of a request are resized to one `size`.
+- Images of one request run as one batch; separate requests are not batched together.
+- `/v1/models` and `/model_info` report the task type `VLA_ACTION`, because feature requests share the action request path. `/v1/actions` is not served for this model.

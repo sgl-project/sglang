@@ -251,6 +251,7 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",
     "flux-3-action": "Flux3ActionPipeline",
+    "dinov3-vit": "DINOv3Pipeline",
     "praxis-1-droid": "PraxisPipeline",
     "praxis-1-yam": "PraxisPipeline",
     "herzogenhorn/f3-image-small": "Flux3ImagePipeline",

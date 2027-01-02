@@ -96,6 +96,8 @@
   "/v1/decisions": "normal",
   "/v1/detokenize": "normal",
   "/v1/embeddings": "normal",
+  "/v1/features/extractions": "normal",
+  "/v1/features/metadata": "normal",
   "/v1/images/edits": "normal",
   "/v1/images/generations": "normal",
   "/v1/images/{image_id}/content": "normal",

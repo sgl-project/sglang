@@ -1089,6 +1089,14 @@ def maybe_download_model(
             for path in required_files
             if not os.path.isfile(os.path.join(local_path, path))
         ]
+        # A snapshot cached with the configs only must not count as a hit for the weights.
+        missing_required_files.extend(
+            pattern
+            for pattern in allow_patterns or ()
+            if glob.has_magic(pattern)
+            and pattern.endswith(".safetensors")
+            and not _snapshot_has_files(glob.escape(local_path), f"**/{pattern}")
+        )
         pipeline_path = (
             os.path.join(local_path, model_subfolder)
             if model_subfolder is not None
