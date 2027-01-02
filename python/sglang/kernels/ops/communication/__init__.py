@@ -64,8 +64,10 @@ for _mod, _fns in (
 del _mod, _fns, _fn
 
 
-# Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn in [
+    ("attn_tp_push_comm", "attn_tp_push_all_gather"),
+    ("attn_tp_push_comm", "attn_tp_push_reduce_scatter"),
+    # Kernels introduced with Kimi-K3, inventoried by logical operator group.
     ("gemm_ag", "gemm_ag_up_proj"),
     ("moe_front_ag", "moe_front_all_gather"),
     ("sp_collective", "reduce_scatter_res"),
