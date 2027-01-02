@@ -3,12 +3,11 @@
 The server layout depends on the workload and the concurrency. The model runs
 as two jobs, so that each fits the harness's time budget:
 
-* ``dsv4-pro-1k1k-8k1k``, 1K/1K and 8K/1K: conc 64-128 on TP4 with DP4 attention
-  (``1k1k-tp4-dp4``), 256-1024 on TP8 with DP8 attention (``1k1k-tp8-dp8``);
-  ``8k1k-*`` likewise. --max-running-requests is the cell's highest
-  concurrency. Conc 2-32 on TP4 without DP attention (``1k1k-tp4``,
-  ``8k1k-tp4``) and conc 128 of ``8k1k-tp4-dp4`` are left out until they pass
-  (see ``SHORT_CONTEXT_CELLS``).
+* ``dsv4-pro-1k1k-8k1k``, 1K/1K and 8K/1K: conc 2-32 on TP4 (``1k1k-tp4``),
+  64-128 on TP4 with DP4 attention (``1k1k-tp4-dp4``), 256-1024 on TP8 with
+  DP8 attention (``1k1k-tp8-dp8``); ``8k1k-*`` likewise.
+  --max-running-requests is the cell's highest concurrency. Conc 128 of
+  ``8k1k-tp4-dp4`` is left out until it passes (see ``SHORT_CONTEXT_CELLS``).
 * ``dsv4-pro-70k300``, 70K/300: conc 2-4 on TP8 (``70k300-tp8``), 8-32 on TP8
   with DP8 attention (``70k300-tp8-dp8``); both with --max-running-requests
   64.
@@ -173,14 +172,13 @@ def _long_context_cell(attn_dp: int, mem_fraction: str, concs: tuple) -> Cell:
     )
 
 
-# Left out until they pass on main, so the job is not red every run:
-# * 1k1k-tp4 and 8k1k-tp4 (conc 2-32, TP4 without DP attention): the server
-#   crashes during the GSM8K gate on an aiter error
-#   (gemm_a8w8_blockscale_bpreshuffle: "view size is not compatible").
-# * 8k1k-tp4-dp4 at conc 128: the server ran out of device memory.
 SHORT_CONTEXT_CELLS = {
+    "1k1k-tp4": _short_context_cell(WORKLOAD_1K1K, 4, 1, (2, 4, 8, 16, 32)),
     "1k1k-tp4-dp4": _short_context_cell(WORKLOAD_1K1K, 4, 4, (64, 128)),
     "1k1k-tp8-dp8": _short_context_cell(WORKLOAD_1K1K, 8, 8, (256, 512, 1024)),
+    "8k1k-tp4": _short_context_cell(WORKLOAD_8K1K, 4, 1, (2, 4, 8, 16, 32)),
+    # Conc 128 runs out of device memory here; it stays out until it passes,
+    # so the job is not red every run.
     "8k1k-tp4-dp4": _short_context_cell(WORKLOAD_8K1K, 4, 4, (64,)),
     "8k1k-tp8-dp8": _short_context_cell(WORKLOAD_8K1K, 8, 8, (256, 512, 1024)),
 }
