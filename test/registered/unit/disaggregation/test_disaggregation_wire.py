@@ -5320,15 +5320,50 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self.assertEqual(buffers.get_customized_info(0), value)
 
     def test_metadata_buffer_takes_an_early_sent_first_token(self):
-        # A PP early send writes the sampled token before the result appends it.
+        # A PP early send's token is written by the GPU: the row's own writes, before
+        # or after it, must leave that slot alone.
         buffers = self._make_buffers()
         req = self._make_req(None)
         req.output_ids = []
-        buffers.set_buf(req, first_output_id=7)
+        buffers.queue_first_outputs([0], [1], torch.tensor([5, 7]))
+        buffers.set_buf(req, first_token_queued=True)
         self.assertEqual(int(buffers.output_ids[0][0]), 7)
         req.output_ids = [101]
         buffers.set_buf(req)
         self.assertEqual(int(buffers.output_ids[0][0]), 101)
+
+    def test_early_sent_draft_rows_match_the_result_path(self):
+        """A wrong draft row only lowers decode's first accept length, so compare
+        what is queued at launch with what the result writes."""
+        seeds = torch.tensor([[4, 5, 6], [7, 8, 9]], dtype=torch.int32)
+        for dsa_topk_indices in (seeds, None):
+            draft = SimpleNamespace(
+                topk_p=torch.tensor([[0.5], [0.25]]),
+                topk_index=torch.tensor([[11], [12]]),
+                hidden_states=torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+                dsa_topk_indices=dsa_topk_indices,
+            )
+            early, result = self._make_buffers(), self._make_buffers()
+            for row, token in enumerate((101, 102)):
+                seed = None if dsa_topk_indices is None else dsa_topk_indices[row]
+                req = self._make_req(seed, metadata_buffer_index=1 - row)
+                req.output_ids = [token]
+                req.output_topk_p = draft.topk_p[row]
+                req.output_topk_index = draft.topk_index[row]
+                req.hidden_states_tensor = draft.hidden_states[row]
+                result.set_buf(req)
+            early.queue_first_outputs([1, 0], [0, 1], torch.tensor([101, 102]), draft)
+            for name in (
+                "output_ids",
+                "output_topk_p",
+                "output_topk_index",
+                "output_hidden_states",
+                "output_dsa_topk_indices",
+            ):
+                with self.subTest(name, dsa=dsa_topk_indices is not None):
+                    self.assertTrue(
+                        torch.equal(getattr(early, name), getattr(result, name))
+                    )
 
     def test_customized_info_capacity_override_and_overflow(self):
         with patch.dict(os.environ, SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES="8192"):

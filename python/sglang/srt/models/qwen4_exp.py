@@ -1883,20 +1883,29 @@ class Qwen4ExpPLELayer(nn.Module):
         output_view = prefetched.view(lookup_tokens, self.ple_embedding.ngram_heads, -1)
         offloaded_embedding = self.ple_embedding.ngram_embedding
 
-        stream = self._prefetch_stream
-        stream.wait_stream(torch.get_device_module().current_stream())
-        lookup_ids.record_stream(stream)
+        current_stream = torch.get_device_module().current_stream()
+        if (
+            get_parallel().pp_size > 1
+            and _get_ple_forward_mode(forward_batch) == ForwardMode.EXTEND
+        ):
+            # A PP stage queues several prefills. A side stream would stay parked behind
+            # them, and on H100 and H200 a parked stream delays every kernel start.
+            stream = current_stream
+        else:
+            stream = self._prefetch_stream
+            stream.wait_stream(current_stream)
+            lookup_ids.record_stream(stream)
         with torch.get_device_module().stream(stream):
             offloaded_embedding.gather(lookup_ids, out=output_view)
-        self._prefetch_state = prefetched, semantic_tokens, physical_tokens
+        self._prefetch_state = prefetched, semantic_tokens, physical_tokens, stream
 
     def _consume_prefetched_embeddings(
         self, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         if self._prefetch_state is None:
             raise RuntimeError("PLE prefetch state is missing")
-        embeddings, semantic_tokens, physical_tokens = self._prefetch_state
-        torch.get_device_module().current_stream().wait_stream(self._prefetch_stream)
+        embeddings, semantic_tokens, physical_tokens, stream = self._prefetch_state
+        torch.get_device_module().current_stream().wait_stream(stream)
         embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
         if not self.ple_embedding.is_nvfp4_ngram:
             embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
@@ -1912,7 +1921,7 @@ class Qwen4ExpPLELayer(nn.Module):
     def drop_prefetch(self) -> None:
         if self._prefetch_state is not None:
             torch.get_device_module().current_stream().wait_stream(
-                self._prefetch_stream
+                self._prefetch_state[-1]
             )
             self._prefetch_state = None
 

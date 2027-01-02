@@ -215,7 +215,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         scheduler.disagg_metadata_buffers = Mock(
             spec=MetadataBuffers,
             on_device=True,
-            set_buf=lambda *_: order.append("row"),
+            set_buf=lambda *_, **__: order.append("row"),
         )
         with patch(
             "sglang.srt.disaggregation.prefill.get_memory",

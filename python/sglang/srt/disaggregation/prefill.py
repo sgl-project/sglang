@@ -253,7 +253,6 @@ def _may_send_last_chunk_early(req: Req) -> bool:
     return (
         not req.return_logprob
         and not req.return_sampling_mask
-        and req.grammar is None
         and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
         # Without host indices the send would read them on this thread.
         and _sender_takes_host_indices(req.disagg_kv_sender)
@@ -1891,8 +1890,17 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 req.output_ids.append(next_token_id)
+                sends_early = (
+                    self.disagg_prefill_early_send_on
+                    and _may_send_last_chunk_early(req)
+                )
                 # A prefill-only batch sampled no token for its grammar to accept.
-                if req.grammar is not None and not batch.is_prefill_only:
+                # Decode alone accepts a token that left before this result.
+                if (
+                    req.grammar is not None
+                    and not batch.is_prefill_only
+                    and not sends_early
+                ):
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -1913,9 +1921,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                if self.disagg_prefill_early_send_on and _may_send_last_chunk_early(
-                    req
-                ):
+                if sends_early:
                     self._checkpoint_holding_frees(req)
                 else:
                     self.checkpoint_disagg_prefill(req)
@@ -2654,14 +2660,14 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler,
         req: Req,
         end_idx: int,
-        first_output_id: Optional[int] = None,
+        first_token_queued: bool = False,
         send_aux: bool = True,
     ) -> None:
         """Send the request's KV from start_send_idx up to end_idx to decode. A
         send ending before the input does stops at the protected prefix and a
         page boundary; the last send, ending at the input's end, carries all KV
-        not yet sent, with its metadata and state. An early send supplies the
-        first token or leaves aux to the last PP stage with send_aux=False."""
+        not yet sent, with its metadata and state. An early send has queued
+        its first token or leaves aux to the last PP stage with send_aux=False."""
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -2722,10 +2728,9 @@ class SchedulerDisaggregationPrefillMixin:
                     disaggregation_mode=self.disaggregation_mode,
                     transfer_backend=self.transfer_backend,
                 ):
-                    if first_output_id is not None:
-                        self.disagg_metadata_buffers.set_buf(req, first_output_id)
-                    else:
-                        self.disagg_metadata_buffers.set_buf(req)
+                    self.disagg_metadata_buffers.set_buf(
+                        req, first_token_queued=first_token_queued
+                    )
             except CustomizedInfoError as exc:
                 # customized_info may be unserializable or exceed the transfer buffer.
                 req.customized_info = None

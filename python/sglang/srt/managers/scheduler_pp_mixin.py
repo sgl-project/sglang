@@ -73,12 +73,13 @@ from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import async_d2h, is_cuda, is_npu
+from sglang.srt.utils.device import is_confidential_compute, is_cuda, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -106,11 +107,18 @@ if TYPE_CHECKING:
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 
-# Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
-# on: no transferred state but these, and no MLA beside them. Others keep the
-# result path.
-# Mamba's send reads the request's own slot, which only its release frees.
-_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
+# Layouts SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND takes: no transferred state but
+# these, and no MLA beside Mamba. Others keep the result path.
+# Mamba and pending QSA rows are the request's own, which only its release frees.
+# DSA and compressed QSA use the KV's own pages, written by the same forward.
+_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset(
+    {
+        StateType.MAMBA,
+        StateType.DSA,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+    }
+)
 
 
 def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
@@ -448,13 +456,22 @@ class SchedulerPPMixin:
             and self.kv_checksum_computer is None
             and not self.enable_staging
             and not self.enable_unified_cache_external_linker
-            and not self.spec_algorithm.is_eagle()
+            # Only EAGLE's draft rows are queued at launch; the PP spec relay and
+            # the other EAGLE-family drafts keep the result path.
+            and not self._pp_spec_relay
+            and (
+                not self.spec_algorithm.is_eagle()
+                or self.spec_algorithm == SpeculativeAlgorithm.EAGLE
+            )
+            # Here the GPU cannot write the host metadata rows.
+            and not is_confidential_compute()
             and not _is_npu
         )
 
     def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
         """Whether req finishes its prefill in batch and its last chunk can leave
-        before the result: bootstrapped, not aborted, aux needs only the token."""
+        before the result: bootstrapped, not aborted, aux needs only the token and
+        draft rows."""
         return (
             req is not batch.chunked_req
             and req.extend_end >= len(req.origin_input_ids)
@@ -468,10 +485,8 @@ class SchedulerPPMixin:
     def _pp_pd_early_send_last_chunks(
         self: Scheduler, batch: ScheduleBatch, result, launch_event
     ) -> None:
-        """Send the last KV chunk of each request batch finishes when this stage's
-        forward of it ends, not when its result returns pp_size - 1 micro-batches
-        later. A non-last stage sends now, fenced on the forward, without aux; the
-        last stage sends with the first token once its D2H lands."""
+        """Queue final KV sends at launch. Only the last stage sends the first token
+        and draft rows."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -492,7 +507,7 @@ class SchedulerPPMixin:
                 if sender.kv_mgr.decode_pulls_last_pp_stage(
                     sender.bootstrap_room, last_stage_layers
                 ):
-                    self._pp_pd_send_last_chunk_early(req, launch_event, None)
+                    self._pp_pd_send_last_chunk_early(req, launch_event, send_aux=False)
             return
         logits_output = result.logits_output
         # Auxiliary output can add customized_info only when the result is
@@ -510,46 +525,59 @@ class SchedulerPPMixin:
             )
         ):
             return
-        with self.forward_stream_ctx:
-            first_tokens = async_d2h(result.next_token_ids)
-            ready = self.device_module.Event()
-            ready.record(self.device_module.current_stream())
-        self.disagg_prefill_early_send_pending.append(
-            (batch.forward_iter, ready, first_tokens, reqs)
-        )
+        draft_input = None
+        if self.spec_algorithm.is_eagle():
+            from sglang.srt.speculative.eagle_info import EagleDraftInput
 
-    def _pp_pd_flush_early_sends(
-        self: Scheduler, block_upto_forward_iter: Optional[int] = None
-    ) -> None:
-        """Last stage: send the queued last chunks whose first-token D2H landed;
-        wait for those launched at or before block_upto_forward_iter."""
+            # Row i of the draft extend's output belongs to batch.reqs[i].
+            draft_input = result.next_draft_input
+            if not isinstance(draft_input, EagleDraftInput):
+                return
+        with self.forward_stream_ctx:
+            # An aborted request's writes may land in a row already handed on. Rows
+            # are assigned before launch, so the next owner's are queued after them.
+            self.disagg_metadata_buffers.queue_first_outputs(
+                [req.metadata_buffer_index for _, req in reqs],
+                [i for i, _ in reqs],
+                result.next_token_ids,
+                draft_input,
+            )
+            token_event = self.device_module.Event()
+            token_event.record(self.device_module.current_stream())
+        if not all(_may_send_last_chunk_early(req) for req in batch.reqs):
+            # Sent now, these would return well before the batch's requests that
+            # wait for the result, and new arrivals would bunch up.
+            self.disagg_prefill_early_send_pending.append(
+                (batch.forward_iter, token_event, reqs)
+            )
+            return
+        for _, req in reqs:
+            self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
+
+    def _pp_pd_flush_early_sends(self: Scheduler, due_forward_iter: int = -1) -> None:
+        """Last stage: send the held last chunks of batches whose forward ended, or
+        whose result is processed next (up to due_forward_iter)."""
         pending = self.disagg_prefill_early_send_pending
         while pending:
-            forward_iter, ready, first_tokens, reqs = pending[0]
-            if (
-                block_upto_forward_iter is not None
-                and forward_iter <= block_upto_forward_iter
-            ):
-                ready.synchronize()
-            elif not ready.query():
+            forward_iter, token_event, reqs = pending[0]
+            if forward_iter > due_forward_iter and not token_event.query():
                 return
             pending.popleft()
-            for i, req in reqs:
+            for _, req in reqs:
                 # Aborted since launch: its result retires it instead.
                 if not is_aborted(req):
-                    self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
+                    self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
 
     def _pp_pd_send_last_chunk_early(
-        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
+        self: Scheduler, req: Req, wait_event, send_aux: bool
     ) -> None:
-        if wait_event is not None:
-            # Consumed by the first transfer chunk; the worker waits before reading.
-            req.disagg_kv_sender._next_send_wait_event = wait_event
+        # Consumed by the first transfer chunk; the worker waits before reading.
+        req.disagg_kv_sender._next_send_wait_event = wait_event
         self._send_kv(
             req,
             end_idx=len(req.origin_input_ids),
-            first_output_id=first_output_id,
-            send_aux=first_output_id is not None,
+            first_token_queued=send_aux,
+            send_aux=send_aux,
         )
         self.disagg_prefill_early_sent_rids.add(req.rid)
         stats = self.disagg_prefill_early_send_stats
@@ -604,7 +632,14 @@ class SchedulerPPMixin:
             and not batch.pp_linker_load
             and not batch.return_logprob
             and not any(
-                req.grammar is not None
+                # A token that does not leave early goes into every stage's grammar.
+                (
+                    req.grammar is not None
+                    and not (
+                        self.disagg_prefill_early_send_on
+                        and _may_send_last_chunk_early(req)
+                    )
+                )
                 or req.return_sampling_mask
                 or not req.disagg_pp_local_result
                 # No decode reads the aux: the first stage may stream this token as
@@ -622,7 +657,7 @@ class SchedulerPPMixin:
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
-            self.copy_stream.wait_stream(self.schedule_stream)
+            # The schedule stream may already wait for a later forward.
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             copy_pp_prefill_result_to_host(
@@ -692,9 +727,9 @@ class SchedulerPPMixin:
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
-            self.disagg_prefill_early_send_pending = deque()
             self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self.disagg_prefill_deferred_frees = {}
+            self.disagg_prefill_early_send_pending = deque()
             logger.info(
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
@@ -790,8 +825,7 @@ class SchedulerPPMixin:
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
                     if early_send:
-                        # Its early sends must be made first; the queue is in
-                        # launch order, so later forwards stay queued on the GPU.
+                        # The result path would send them again otherwise.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],

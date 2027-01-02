@@ -43,6 +43,11 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import (
+    async_h2d,
+    is_pin_memory_available,
+    tensor_from_pointer,
+)
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
 if TYPE_CHECKING:
@@ -968,9 +973,15 @@ class MetadataBuffers:
             if self.custom_mem_pool
             else nullcontext()
         ):
-            # We transfer the metadata of first output token to decode
-            # The minimal size for RDMA is 64Bytes, so we pad it to > 64Bytes
-            self.output_ids = torch.zeros((size, 16), dtype=torch.int32, device=device)
+            # RDMA requires 64-byte rows. Pinned host rows can be written by the GPU,
+            # as a PP early send does (queue_first_outputs).
+            pin_memory = device == "cpu" and is_pin_memory_available()
+            self.output_ids = torch.zeros(
+                (size, 16),
+                dtype=torch.int32,
+                device=device,
+                pin_memory=pin_memory,
+            )
             self.cached_tokens = torch.zeros(
                 (size, 16), dtype=torch.int32, device=device
             )
@@ -1012,13 +1023,16 @@ class MetadataBuffers:
                 )
             # For PD + spec decode
             self.output_topk_p = torch.zeros(
-                (size, 16), dtype=torch.float32, device=device
+                (size, 16), dtype=torch.float32, device=device, pin_memory=pin_memory
             )
             self.output_topk_index = torch.zeros(
-                (size, 16), dtype=torch.int64, device=device
+                (size, 16), dtype=torch.int64, device=device, pin_memory=pin_memory
             )
             self.output_hidden_states = torch.zeros(
-                (size, hidden_size), dtype=hidden_states_dtype, device=device
+                (size, hidden_size),
+                dtype=hidden_states_dtype,
+                device=device,
+                pin_memory=pin_memory,
             )
             if self.output_dsa_topk_indices_dim > 0:
                 self.output_dsa_topk_indices = torch.full(
@@ -1026,6 +1040,7 @@ class MetadataBuffers:
                     -1,
                     dtype=torch.int32,
                     device=device,
+                    pin_memory=pin_memory,
                 )
             else:
                 self.output_dsa_topk_indices = None
@@ -1181,13 +1196,46 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
-        # first_output_id: the sampled first token, for a send made before the
-        # request's result appends it to output_ids.
+    def queue_first_outputs(
+        self, rows: list[int], picks: list[int], tokens, draft_input=None
+    ) -> None:
+        """Queue ``picks`` of a batch's sampled tokens and, when the forward drafted,
+        of its EAGLE draft input into ``rows`` on the current stream before the early
+        send. One GPU write per buffer: a copy per request costs the scheduler 20 us."""
+        device = tokens.device
+        rows, picks = async_h2d([rows, picks], dtype=torch.int64, device=device)
+
+        def write(buffer, src):
+            if buffer.device != device:
+                # The pinned host rows, at the address the GPU writes them.
+                buffer = tensor_from_pointer(
+                    buffer.data_ptr(),
+                    buffer.nbytes,
+                    shape=buffer.shape,
+                    dtype=buffer.dtype,
+                    device_id=device.index,
+                )
+            src = src.index_select(0, picks).to(buffer.dtype)
+            buffer[:, : src.size(1)].index_copy_(0, rows, src)
+
+        write(self.output_ids, tokens.unsqueeze(1))
+        if draft_input is None:
+            return
+        write(self.output_topk_p, draft_input.topk_p)
+        write(self.output_topk_index, draft_input.topk_index)
+        write(self.output_hidden_states, draft_input.hidden_states)
+        if self.output_dsa_topk_indices is not None:
+            dsa_topk_indices = draft_input.dsa_topk_indices
+            if dsa_topk_indices is None:
+                dsa_topk_indices = tokens.new_full(
+                    (tokens.numel(), self.output_dsa_topk_indices_dim), -1
+                )
+            write(self.output_dsa_topk_indices, dsa_topk_indices)
+
+    def set_buf(self, req: Req, first_token_queued: bool = False):
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = (
-            req.output_ids[0] if first_output_id is None else first_output_id
-        )
+        if not first_token_queued:
+            self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.

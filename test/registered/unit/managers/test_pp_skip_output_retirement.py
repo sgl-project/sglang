@@ -45,6 +45,9 @@ class _Stream:
     def wait_event(self, event):
         self.waited.append(event)
 
+    def wait_stream(self, stream):
+        self.waited.append(stream)
+
 
 class _Event:
     def __init__(self):
@@ -87,6 +90,7 @@ class _Stage(SchedulerPPMixin):
         self.device = "cpu"
         self.device_module = _Device()
         self.enable_unified_cache_external_linker = False
+        self.disagg_prefill_early_send_on = False
 
 
 def _batch():
@@ -244,6 +248,7 @@ def _local_batch(reqs=None, **overrides):
     fields = dict(
         forward_mode=ForwardMode.EXTEND,
         reqs=[_local_req()] if reqs is None else reqs,
+        chunked_req=None,
         pp_linker_load=False,
         return_logprob=False,
         spec_info=object(),
@@ -256,7 +261,6 @@ def _local_stage(is_last_rank):
     stage._pp_pd_local_result_on = True
     stage.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
     copy_stream = _Stream("copy")
-    copy_stream.wait_stream = lambda stream: None
     stage.copy_stream = copy_stream
     stage.copy_stream_ctx = stage.device_module.stream(copy_stream)
     stage.schedule_stream = _Stream("schedule")
@@ -321,7 +325,6 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage.model_config.hf_config = hf_config or SimpleNamespace()
     device = stage.device_module = _Device()
     forward_stream, copy_stream = _Stream("forward"), _Stream("copy")
-    copy_stream.wait_stream = lambda stream: None
     stage.forward_stream_ctx = device.stream(forward_stream)
     stage.copy_stream, stage.copy_stream_ctx = copy_stream, device.stream(copy_stream)
     stage.pp_comm_stream_ctx = contextlib.nullcontext()
@@ -439,7 +442,7 @@ class TestLocalResult(CustomTestCase):
         self.assertEqual(prepared, [kept])
         self.assertEqual(result.next_token_ids.tolist(), [7])
         self.assertEqual(stage._pp_local_outputs, {})
-        # Behind the copy out of the forward's buffers and the forward itself.
+        # Completion must be independent of later work on the schedule stream.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
 
@@ -771,6 +774,22 @@ class TestLocalResult(CustomTestCase):
         ):
             with self.subTest(name):
                 self.assertFalse(stage._pp_pd_local_result(batch))
+        # Decode accepts an early-sent token into the grammar; no stage needs it.
+        stage.disagg_prefill_early_send_on = True
+        for takes_host_indices in (True, False):
+            req = _local_req(
+                grammar=object(),
+                return_logprob=False,
+                disagg_kv_sender=SimpleNamespace(
+                    supports_host_tensor_indices=takes_host_indices,
+                    kv_mgr=SimpleNamespace(
+                        kv_shard_size=1, enable_all_cp_ranks_for_transfer=False
+                    ),
+                ),
+            )
+            self.assertIs(
+                stage._pp_pd_local_result(_local_batch(reqs=[req])), takes_host_indices
+            )
         stage._pp_pd_local_result_on = False
         self.assertFalse(stage._pp_pd_local_result(_local_batch()))
 
@@ -879,6 +898,7 @@ class TestLocalResultBootstrap(CustomTestCase):
         manager.is_mla_backend = False
         peer = mock.Mock()
         peer.layout.kv_layer_ids = list(range(8))
+        peer.layout.num_draft_entries = None
         info = SimpleNamespace(is_dummy=False)
         # A dummy rank takes neither KV nor aux from this stage.
         dummy = SimpleNamespace(is_dummy=True)
