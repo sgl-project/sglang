@@ -178,10 +178,13 @@ def bind_or_assign(target, source):
 
 
 def linear_accepts_fp8_tuple(linear: torch.nn.Module) -> bool:
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
     quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
-        getattr(quant_method, "block_quant", False)
-        or getattr(quant_method, "use_mxfp8", False)
+    return (
+        type(quant_method) is Fp8LinearMethod
+        and quant_method.block_quant
+        and quant_method.w8a8_block_fp8_linear is not None
     )
 
 

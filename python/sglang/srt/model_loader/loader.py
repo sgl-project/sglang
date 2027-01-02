@@ -1931,6 +1931,17 @@ def _checkpoint_shard_rank() -> int:
     return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
+def _check_no_gfx1250_native_mxfp8(model: nn.Module, op_name: str) -> None:
+    for mod in model.modules():
+        backend = getattr(
+            getattr(mod, "quant_method", None), "mxfp8_dense_backend", None
+        )
+        if backend is not None and backend.is_gfx1250_mxfp8_native():
+            raise NotImplementedError(
+                f"{op_name} is not supported for gfx1250 native preshuffled MXFP8 weights."
+            )
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
@@ -2035,6 +2046,7 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
+                _check_no_gfx1250_native_mxfp8(model, "sharded_state loading")
                 padded_weights = {}
                 for module_name, module in model.named_modules():
                     quant_method = getattr(module, "quant_method", None)
@@ -2083,6 +2095,8 @@ class ShardedStateLoader(BaseModelLoader):
         padded_weights: Dict[str, tuple[torch.Size, int, int]],
     ) -> None:
         from safetensors.torch import safe_open
+
+        _check_no_gfx1250_native_mxfp8(model, "sharded_state loading")
 
         rank = _checkpoint_shard_rank()
         pattern = os.path.join(
@@ -2368,6 +2382,38 @@ class PreshardedModelLoader(DefaultModelLoader):
             # FlashInfer stores FC1 up-first and SM90-interleaved; the structural
             # signature only sees the pre-load shapes, which match native.
             shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
+        if shard_config["structural_signature"] is None:
+            from sglang.srt.utils import is_gfx1250_supported, is_hip
+
+            if is_hip() and is_gfx1250_supported():
+                from sglang.srt.layers.quantization.fp8 import (
+                    Fp8Config,
+                    should_convert_mxfp8_to_block_fp8,
+                )
+                from sglang.srt.layers.quantization.fp8_utils import (
+                    resolve_mxfp8_dense_gemm_backend,
+                )
+
+                try:
+                    quant_config = self.model_quant_config(model_config)
+                except Exception:
+                    shard_config["mxfp8_dense_backend"] = "unavailable"
+                else:
+                    # Composite configs (e.g. QuarkConfig) can wrap inner MXFP8 linears.
+                    may_have_mxfp8 = quant_config is not None and (
+                        not isinstance(quant_config, Fp8Config)
+                        or quant_config.use_mxfp8
+                    )
+                    if may_have_mxfp8:
+                        if should_convert_mxfp8_to_block_fp8(quant_config):
+                            shard_config["mxfp8_dense_backend"] = "block_fp8_128"
+                        else:
+                            try:
+                                shard_config["mxfp8_dense_backend"] = (
+                                    resolve_mxfp8_dense_gemm_backend().value
+                                )
+                            except (RuntimeError, ValueError):
+                                shard_config["mxfp8_dense_backend"] = "unavailable"
         return shard_config
 
     @staticmethod
@@ -2440,6 +2486,24 @@ class PreshardedModelLoader(DefaultModelLoader):
                     (name, tuple(t.shape), str(t.dtype))
                     for name, t in state_dict.items()
                 )
+                from sglang.srt.utils import is_gfx1250_supported, is_hip
+
+                if is_hip() and is_gfx1250_supported():
+                    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+                    mxfp8_layouts = set()
+                    for mod in meta_model.modules():
+                        qm = getattr(mod, "quant_method", None)
+                        if not (isinstance(qm, Fp8LinearMethod) and qm.use_mxfp8):
+                            continue
+                        if qm.convert_mxfp8_to_block:
+                            mxfp8_layouts.add("block_fp8_128")
+                        elif qm.mxfp8_dense_backend is not None:
+                            mxfp8_layouts.add(qm.mxfp8_dense_backend.value)
+                    if mxfp8_layouts:
+                        sig_input.append(
+                            ("__mxfp8_dense_layouts__", tuple(sorted(mxfp8_layouts)))
+                        )
             del meta_model
             return self._hash_structural_signature(sig_input)
         except Exception as e:
@@ -3768,6 +3832,8 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
 
+        _check_no_gfx1250_native_mxfp8(model, "remote_instance loading")
+
         from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
 
         if get_moe_runner_backend() == MoeRunnerBackend.LORA_CUTEDSL:
@@ -4052,6 +4118,7 @@ class RemoteModelLoader(BaseModelLoader):
     def _load_model_from_remote_kv(
         self, model: nn.Module, model_config: ModelConfig, client
     ):
+        _check_no_gfx1250_native_mxfp8(model, "remote KV loading")
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:

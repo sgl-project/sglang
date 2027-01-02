@@ -66,6 +66,15 @@ class RemoteInstanceWeightTransporter:
             and self.engine is not None
             and self.weight_info is None
         ):
+            for module in self.model.modules():
+                backend = getattr(
+                    getattr(module, "quant_method", None), "mxfp8_dense_backend", None
+                )
+                if backend is not None and backend.is_gfx1250_mxfp8_native():
+                    raise NotImplementedError(
+                        "TransferEngine weight export is not supported for gfx1250 "
+                        "native preshuffled MXFP8 weights."
+                    )
             # Register memory and upstream the transfer engine info to the bootstrap server
             self.weight_info = register_memory_region(self.model, self.engine)
             self._register_to_engine_info_bootstrap()

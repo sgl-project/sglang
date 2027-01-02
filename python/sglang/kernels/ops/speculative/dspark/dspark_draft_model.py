@@ -389,6 +389,8 @@ def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
     # on gfx950 only the aiter MXFP8 route stacks (the Triton block kernel's ue8m0 activation
     # quant is CUDA-only); the others serve 32x32-block weights through apply()
     backend = getattr(quant_method, "mxfp8_dense_backend", None)
+    if backend is not None and backend.is_gfx1250_mxfp8_native():
+        return False
     if backend is not None and backend.is_gfx95():
         if not (
             backend.is_gfx95_mxfp8_aiter()
