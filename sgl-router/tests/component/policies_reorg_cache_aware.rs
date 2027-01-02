@@ -636,6 +636,89 @@ async fn local_prefix_wins_within_group_and_threshold_misses_use_load() {
 }
 
 #[tokio::test]
+async fn shared_partial_prefix_allows_a_cold_worker_to_warm_up() {
+    let engines = [engine("a", 8), engine("b", 9), engine("cold", 0)];
+    let model = ModelId("m".into());
+    for (left, right, ratio, expected) in [
+        (4, 4, None, "cold"),
+        (4, 3, None, "a"),
+        (7, 4, None, "a"),
+        (5, 5, None, "a"),
+        (4, 4, Some(0.2), "a"),
+    ] {
+        let policy = CacheAwarePolicy::new(
+            local(&[(&engines[0], left), (&engines[1], right)]),
+            EngineReportedLoadTable::new(),
+            AffinityConfig {
+                cache_affinity_min_match_ratio: ratio,
+                ..config()
+            },
+        )
+        .unwrap();
+        for stage in [Stage::Plain, Stage::Prefill] {
+            let req = PickRequest {
+                stage,
+                ..request(&model)
+            };
+            let pick = policy.pick(&engines, &req).await.unwrap();
+            assert_eq!(
+                pick.engine.id.0, expected,
+                "{stage:?} {left} {right} {ratio:?}"
+            );
+            if expected == "cold" {
+                assert_eq!(pick.reason, "affinity_load");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_prefix_keeps_owner_when_cold_engine_ties_or_fails_admission() {
+    let engines = [engine("a", 2), engine("b", 2), engine("cold", 2)];
+    let model = ModelId("m".into());
+    let mut policy = CacheAwarePolicy::new(
+        local(&[(&engines[0], 4), (&engines[1], 4)]),
+        EngineReportedLoadTable::new(),
+        config(),
+    )
+    .unwrap();
+    let pick = policy.pick(&engines, &request(&model)).await.unwrap();
+    assert_eq!(pick.engine.id.0, "a");
+    engines[1].active_requests.store(3, Ordering::Relaxed);
+    let pick = policy.pick(&engines, &request(&model)).await.unwrap();
+    assert_eq!(pick.engine.id.0, "cold");
+    engines[2].active_requests.store(0, Ordering::Relaxed);
+    policy.admission = Reject::new("cold");
+    let pick = policy.pick(&engines, &request(&model)).await.unwrap();
+    assert_eq!(pick.engine.id.0, "a");
+}
+
+#[tokio::test]
+async fn cold_engine_without_reports_competes_on_local_load_with_every_owner() {
+    let engines = [
+        engine("a", 8),
+        engine("b", 0),
+        engine("c", 9),
+        engine("cold", 1),
+    ];
+    let table = EngineReportedLoadTable::new();
+    let now = Instant::now();
+    for (i, engine) in engines[..3].iter().enumerate() {
+        report(&table, engine, i as u64, 0, now);
+    }
+    let policy = CacheAwarePolicy::new(
+        local(&[(&engines[0], 4), (&engines[1], 4), (&engines[2], 4)]),
+        table,
+        config(),
+    )
+    .unwrap();
+    let model = ModelId("m".into());
+    // Reports rank a first, but b has less local work than the unreported engine.
+    let pick = policy.pick(&engines, &request(&model)).await.unwrap();
+    assert_eq!(pick.engine.id.0, "a");
+}
+
+#[tokio::test]
 async fn remote_urls_are_exact_duplicate_depths_merge_and_block_counts_are_capped() {
     let engines = [engine("a", 9), engine("b", 0)];
     let (source, _) = remote(

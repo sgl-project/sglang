@@ -213,8 +213,9 @@ coordinates (`--replica-index`/`--replica-count`, or peer-discovered via
 URL-sorted pool using Router-local in-flight load alone (unified `(pod, rank)`
 striping for unkeyed `--dp-aware` round-robin prefills on uniform multi-rank
 pools); unpositioned replicas fall back to `power_of_two`. With
-`--affinity-mode prefer` (default) the preferred engine wins whenever it is
-admitted. With `--affinity-mode balanced` the router also checks an
+`--affinity-mode prefer` (default) an admitted owner wins except during
+[shared-prefix warm-up](EXAMPLES.md#prefer-or-balanced) in `cache_aware`.
+With `--affinity-mode balanced` the router also checks an
 alternative and switches only when the preferred engine's load exceeds both
 `alternative * --affinity-load-factor` (default 4) and
 `alternative + --affinity-load-gap`, measured by `--affinity-balanced-by`
