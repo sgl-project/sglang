@@ -401,8 +401,13 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             // HiCache: a host-only tombstone is a valid match boundary too
             // — load_back will restore SWA from host before use.
             if !node.has_device_value(SWA) && (match_device_only || !node.has_host_value(SWA)) {
+                if swa_req_ring {
+                    // The per-request SWA ring, not the tree, holds the window,
+                    // so a tree hole does not restart the window count.
+                    return node.backuped() || !node.evicted();
+                }
                 contiguous_len = 0;
-                return swa_req_ring && (node.backuped() || !node.evicted());
+                return false;
             }
             contiguous_len = contiguous_len.saturating_add(node.key.atom_len());
             contiguous_len >= sliding_window_size
