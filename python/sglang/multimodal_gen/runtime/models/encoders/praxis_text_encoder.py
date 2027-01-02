@@ -18,6 +18,11 @@ from safetensors import safe_open
 from transformers import AutoTokenizer
 
 from sglang.multimodal_gen.configs.models.encoders.qwen3_5 import Qwen3_5EncoderConfig
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_encoder_call
+from sglang.multimodal_gen.runtime.distributed import (
+    get_tp_group,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.loader.utils import set_default_torch_dtype
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.encoders.qwen3_5 import Qwen3_5Model
@@ -37,7 +42,7 @@ def _language_weights(path: Path) -> Iterator[tuple[str, torch.Tensor]]:
 
 
 class PraxisTextEncoder:
-    """Encodes a prompt to ``(1, S, 2048)`` states; the result of a prompt is cached."""
+    """Encodes a prompt to ``(1, S, 2048)`` states, kept in the conditioning cache."""
 
     def __init__(
         self,
@@ -60,15 +65,22 @@ class PraxisTextEncoder:
         self._tokenizer = AutoTokenizer.from_pretrained(
             str(path), local_files_only=True
         )
-        self._cache: dict[str, torch.Tensor] = {}
 
     @torch.no_grad()
     def encode(self, prompt: str) -> torch.Tensor:
         """States of the prompt tokens ``(1, S, 2048)``; a blank prompt is one space."""
         text = prompt if prompt.strip() else " "
-        if text not in self._cache:
-            self._cache[text] = self._encode(text)
-        return self._cache[text]
+        # an episode repeats its prompt every step; the shared cache bounds the
+        # entries by bytes and drops them when the encoder weights change
+        return cached_encoder_call(
+            self.model,
+            (text,),
+            {},
+            lambda: self._encode(text),
+            get_tp_group() if model_parallel_is_initialized() else None,
+            namespace=self,
+            share_in_group=True,
+        )
 
     def _encode(self, text: str) -> torch.Tensor:
         batch = self._tokenizer(
