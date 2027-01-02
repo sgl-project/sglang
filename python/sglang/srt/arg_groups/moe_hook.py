@@ -7,6 +7,7 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.mega_moe_hook import _AUTO_MAX_REQUESTS_PER_WORKER
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     record_of,
@@ -34,7 +35,11 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import (
+    attn_dp_enabled_of,
+    attn_tp_size_of,
+    get_platform,
+)
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import (
@@ -1376,6 +1381,95 @@ def validate_flashinfer_a2a_token_budget(server_args: Any) -> None:
             "or unset it to size from --chunked-prefill-size, or lower "
             "--chunked-prefill-size / the CUDA graph max batch sizes."
         )
+
+
+def _nixl_ranks_sharing_decode_batch(view: Any) -> int:
+    """Ranks that split one attention-DP worker's decode batch before dispatch.
+
+    An a2a MoE dispatches only this rank's attention-TP slice of the rows.
+    --disable-attn-tp-gather without attention DP skips the padding to
+    attn_tp_size, and a batch that does not divide stays whole on every rank
+    (layer_boundary.layout.batches_are_unpadded)."""
+    if view.disable_attn_tp_gather and not attn_dp_enabled_of(view):
+        return 1
+    return attn_tp_size_of(view)
+
+
+def handle_nixl_dispatch_token_budget(server_args: Any) -> None:
+    """Keep NIXL low-latency decode batches within the per-rank dispatch limit.
+
+    The eager warmup forward and the scheduler both size decode batches from
+    max_running_requests, and NIXL's low-latency dispatch asserts once one rank
+    sends more than SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK tokens.
+    Cap an unset max_running_requests whose automatic value may not fit, and
+    reject an explicit value that cannot.
+    """
+    view = resolved_view(server_args)
+    if view.moe_a2a_backend != "nixl" or view.deepep_mode == "normal":
+        return
+    if view.disaggregation_mode == "prefill":
+        return
+
+    limit = envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    tokens_per_req = (
+        max_speculative_num_draft_tokens(server_args) or 1
+        if view.speculative_algorithm
+        else 1
+    )
+    if tokens_per_req > limit:
+        raise ValueError(
+            "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK="
+            f"{limit} cannot hold one decode step of {tokens_per_req} tokens "
+            "per request. Raise it (at most 1024) or lower "
+            "--speculative-num-draft-tokens."
+        )
+    # A multiple of the ranks that share the batch, so the eager warmup's
+    # round-up to attn_tp_size stays in budget.
+    per_worker_cap = limit // tokens_per_req * _nixl_ranks_sharing_decode_batch(view)
+    cap = per_worker_cap * view.attn_dp_size
+
+    requested = server_args.max_running_requests
+    if requested is not None:
+        per_worker = max(1, requested // view.attn_dp_size)
+        if per_worker > per_worker_cap:
+            raise ValueError(
+                "NIXL low-latency dispatch cannot hold the largest decode "
+                f"batch: --max-running-requests {requested} gives {per_worker} "
+                f"requests x {tokens_per_req} tokens per attention-DP worker, "
+                f"but at most {per_worker_cap} requests fit "
+                "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK="
+                f"{limit}. Lower --max-running-requests to {cap} or less, or "
+                "raise the env var (at most 1024)."
+            )
+        return
+
+    resolved = view.max_running_requests
+    if resolved is not None:
+        # An earlier hook's default.
+        per_worker = max(1, resolved // view.attn_dp_size)
+    else:
+        # The most KVCacheConfigurator.resolve_max_num_reqs picks on its own.
+        # Post-capture KV sizing also caps it at the decode graph max_bs; its
+        # recorded decision fails at KV setup if a later hook declares more.
+        per_worker = _AUTO_MAX_REQUESTS_PER_WORKER
+        if server_args._auto_kv_sizing_decision.active:
+            per_worker = min(per_worker, view.cuda_graph_config.decode.max_bs)
+    if per_worker <= per_worker_cap:
+        return
+    declare_resolution(
+        server_args,
+        "handle_nixl_dispatch_token_budget",
+        max_running_requests=cap,
+    )
+    logger.warning(
+        "Setting max_running_requests to %d (%d per attention-DP worker) so "
+        "NIXL low-latency decode batches fit "
+        "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=%d. Pass "
+        "--max-running-requests to choose a smaller value.",
+        cap,
+        per_worker_cap,
+        limit,
+    )
 
 
 def _resolve_mori_ep_v2(server_args: Any) -> bool:

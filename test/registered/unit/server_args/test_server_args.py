@@ -27,7 +27,10 @@ from sglang.srt.arg_groups.attention_hook import (
     handle_attention_backend_compatibility,
     handle_deterministic_inference,
 )
-from sglang.srt.arg_groups.auto_kv_sizing import AutoKVSizingDecision
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    AutoKVSizingDecision,
+    record_auto_kv_sizing,
+)
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     WATERMARK_ALGORITHM_CHOICES,
@@ -76,6 +79,7 @@ from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
     handle_a2a_moe,
     handle_moe_kernel_config,
+    handle_nixl_dispatch_token_budget,
     validate_deepep_v2_dispatch_token_budget,
     validate_deepep_v2_speculative_draft,
 )
@@ -5353,6 +5357,117 @@ class TestDeepEPv2Args(CustomTestCase):
         args._resolved_overrides = [("test", {"moe_a2a_backend": "deepep"})]
         with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(1):
             validate_deepep_v2_dispatch_token_budget(args)
+
+
+class TestNixlEPDispatchTokenBudget(CustomTestCase):
+    """max_running_requests against NIXL's low-latency per-rank dispatch limit."""
+
+    def _args(self, **overrides):
+        server_args = ServerArgs(model_path="dummy", moe_a2a_backend="nixl")
+        server_args._resolved_overrides = []
+        # TP2 x attention-DP2, as in test_elastic_scale.py (issue #56481).
+        defaults = {"tp_size": 2, "attn_dp_size": 2, "deepep_mode": "low_latency"}
+        valid = {f.name for f in msgspec.structs.fields(ServerArgs)}
+        for key, value in {**defaults, **overrides}.items():
+            # Reject stale field names before setattr silently accepts them.
+            assert key in valid, f"{key} is not a ServerArgs field"
+            setattr(server_args, key, value)
+        # handle_mem_fraction_static records this before the hook runs.
+        record_auto_kv_sizing(server_args, AutoKVSizingDecision(False, "test"))
+        return server_args
+
+    def _resolve(self, limit, **overrides):
+        args = self._args(**overrides)
+        with envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(limit):
+            handle_nixl_dispatch_token_budget(args)
+        return args
+
+    def test_unset_resolves_to_limit_per_worker(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for mode in ("low_latency", "auto"):
+            args = self._resolve(1024, deepep_mode=mode)
+            # The user's field stays unset; the hook declares the value.
+            self.assertIsNone(args.max_running_requests)
+            self.assertEqual(resolved_view(args).max_running_requests, 2048)
+
+    def test_attn_tp_ranks_split_the_decode_batch(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # TP8 without attention DP: each rank dispatches 1/8 of the rows, so
+        # 128 tokens per rank hold 1024 requests.
+        tp8 = {"tp_size": 8, "attn_dp_size": 1}
+        args = self._resolve(128, **tp8)
+        self.assertEqual(resolved_view(args).max_running_requests, 1024)
+        for requested in (512, 1024):
+            args = self._resolve(128, max_running_requests=requested, **tp8)
+            self.assertEqual(resolved_view(args).max_running_requests, requested)
+        # 1025 pads to 1032 rows, 129 per rank.
+        with self.assertRaisesRegex(ValueError, "to 1024 or less"):
+            self._resolve(128, max_running_requests=1025, **tp8)
+
+    def test_unpadded_batches_count_whole(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # Without attention DP, --disable-attn-tp-gather leaves a batch that
+        # does not divide over attention TP whole on every rank.
+        unpadded = {"tp_size": 8, "attn_dp_size": 1, "disable_attn_tp_gather": True}
+        args = self._resolve(128, **unpadded)
+        self.assertEqual(resolved_view(args).max_running_requests, 128)
+        with self.assertRaisesRegex(ValueError, "to 128 or less"):
+            self._resolve(128, max_running_requests=512, **unpadded)
+        # Attention DP pads regardless of the flag: 2 workers x 4 ranks x 128.
+        args = self._resolve(128, **{**unpadded, "attn_dp_size": 2})
+        self.assertEqual(resolved_view(args).max_running_requests, 1024)
+
+    def test_unset_stays_unset_when_the_automatic_limit_fits(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # TP8 at 1024 holds 8192 requests; automatic sizing stops at 4096.
+        args = self._resolve(1024, tp_size=8, attn_dp_size=1)
+        self.assertIsNone(resolved_view(args).max_running_requests)
+
+    def test_unset_keeps_the_auto_kv_sizing_decision(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # Post-capture sizing caps an unset limit at the decode graph max_bs
+        # and turns off, failing at KV setup, for a declared value above it.
+        for limit, active, expected in (
+            (1024, True, None),
+            (128, True, 256),
+            (1024, False, 2048),
+        ):
+            with self.subTest(limit=limit, active=active):
+                args = self._args(
+                    cuda_graph_config=CudaGraphConfig(
+                        decode=PhaseConfig(backend=Backend.FULL, max_bs=512)
+                    )
+                )
+                record_auto_kv_sizing(args, AutoKVSizingDecision(active, "test"))
+                with envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
+                    limit
+                ):
+                    handle_nixl_dispatch_token_budget(args)
+                self.assertEqual(resolved_view(args).max_running_requests, expected)
+
+    def test_speculative_tokens_count_per_request(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        spec = {"speculative_algorithm": "EAGLE3", "speculative_num_draft_tokens": 4}
+        args = self._resolve(128, max_running_requests=64, **spec)
+        self.assertEqual(resolved_view(args).max_running_requests, 64)
+        with self.assertRaisesRegex(ValueError, "to 64 or less"):
+            self._resolve(128, max_running_requests=66, **spec)
+        with self.assertRaisesRegex(ValueError, "cannot hold one decode step"):
+            self._resolve(3, **spec)
+
+    def test_normal_mode_and_other_backends_untouched(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for overrides in ({"deepep_mode": "normal"}, {"moe_a2a_backend": "deepep"}):
+            with self.subTest(**overrides):
+                args = self._resolve(128, **overrides)
+                self.assertIsNone(resolved_view(args).max_running_requests)
 
 
 class TestHandleCrashDumpEnv(CustomTestCase):
