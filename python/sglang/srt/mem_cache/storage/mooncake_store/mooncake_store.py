@@ -837,6 +837,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
             self.local_rank = storage_config.tp_rank
             self.hbm_segment = self._mount_hbm_segment()
+            # Lease pages unless warmup confirms that the master supports probes.
+            self.use_probe_key = False
             # Warmup stages bytes through the local buffer; a zero-copy-only
             # client (e.g. NVLink without fabric, which rejects host memory) has none.
             if self.config.local_buffer_size > 0:

@@ -290,6 +290,23 @@ def _make_store(
 
 
 class TestMooncakeGroupSemantics(CustomTestCase):
+    def test_zero_local_buffer_uses_leased_lookup_without_warmup(self):
+        cfg = _make_config(extra_backend_tag="tag", is_mla_model=True)
+        cfg.extra_config["local_buffer_size"] = 0
+        store, fake = _make_store(storage_config=cfg)
+        self.assertEqual(fake.objects, {})
+
+        store.mem_pool_host = types.SimpleNamespace(kv_buffer=None)
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.SWA)
+        fake.existing_keys.add("tag_page0__swa")
+        transfer = PoolTransfer(
+            name=PoolName.SWA, keys=["w0"], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        result = store.batch_exists_v2(["page0", "page1"], [transfer])
+
+        self.assertEqual(result.kv_hit_pages, 1)
+        self.assertEqual(fake.batch_exist_calls, [["tag_page0__swa", "tag_page1__swa"]])
+
     def test_c128_query_restores_only_complete_block_boundaries(self):
         for pages, endpoints, expected in (
             (0, (), []),
