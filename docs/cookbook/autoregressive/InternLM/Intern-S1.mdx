@@ -13,7 +13,7 @@ import { config } from "/src/snippets/configs/internlm/intern-s1.jsx";
 
 ## 1. Model Introduction
 
-Intern-S1 includes the large **Intern-S1** MoE model and the smaller **Intern-S1-mini** dense model. The command generator below covers BF16 and FP8 serving on NVIDIA H100/H200/B200/B300 platforms.
+Intern-S1 includes the large **Intern-S1** MoE model and the smaller **Intern-S1-mini** dense model. The command generator below covers BF16 and FP8 serving on NVIDIA H100/H200/B200/B300 platforms and Intel Xeon CPUs.
 
 ## 2. SGLang Installation
 
@@ -31,6 +31,7 @@ uv pip install --prerelease=allow 'git+https://github.com/sgl-project/sglang.git
 
 ### 3.2 Configuration Tips
 
+- On Xeon, Intern-S1 and Intern-S1-FP8 use `--tp 4`, even on hosts with six NUMA nodes. The vision MLP intermediate size (12800) and the text model's attention head count (64) are not divisible by six. Choose TP based on model sharding constraints, not just the NUMA node count. Intern-S1-mini remains unsharded.
 - FP8 checkpoints use the matching BF16 checkpoint as tokenizer path.
 - B300 deployments use `--attention-backend flashinfer`.
 - Enable `--reasoning-parser interns1` and `--tool-call-parser interns1` when your workload needs structured reasoning or tool-call parsing.
