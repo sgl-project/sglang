@@ -80,7 +80,12 @@ def recipes_for_this_machine(model: str) -> list[dict]:
     hardware = _hardware_ids(device_name)
     matching = [r for r in recipes if r["hw"] in hardware and r["gpus"] == gpus]
     if not matching:
-        machine = f"{gpus}x {device_name}" if gpus else "this machine (no GPU)"
+        if device_name:
+            machine = f"{gpus}x {device_name}"
+        elif gpus:
+            machine = f"{gpus} mixed or unknown GPUs"
+        else:
+            machine = "this machine (no GPU)"
         available = ", ".join(sorted({f"{r['gpus']}x {r['hw']}" for r in recipes}))
         devices_env = "HIP_VISIBLE_DEVICES" if is_hip() else "CUDA_VISIBLE_DEVICES"
         _log(
@@ -365,7 +370,13 @@ def _load_recipes(model: str) -> list[dict]:
 
 def _detect_gpus() -> tuple[str | None, int]:
     count = get_device_count()
-    return (get_device_name() if count else None), count
+    if not count:
+        return None, count
+    device_name = get_device_name()
+    hardware = _hardware_ids(device_name)
+    if any(_hardware_ids(get_device_name(i)) != hardware for i in range(1, count)):
+        return None, count
+    return device_name, count
 
 
 _A100_80GB_RE = re.compile(r"\bA100(?![0-9])\b.*\b80\s*GB\b")
