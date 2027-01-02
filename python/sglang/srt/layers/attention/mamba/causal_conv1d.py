@@ -98,7 +98,11 @@ def causal_conv1d_fn(
     )
     if use_triton:
         if "seq_lens_cpu" not in kwargs:
-            kwargs["seq_lens_cpu"] = _get_seq_lens_cpu(query_start_loc, x)
+            kwargs["seq_lens_cpu"] = (
+                None
+                if kwargs.get("block_table") is not None
+                else _get_seq_lens_cpu(query_start_loc, x)
+            )
         return _causal_conv1d_fn_triton(
             x,
             weight,

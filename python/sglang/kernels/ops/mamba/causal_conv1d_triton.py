@@ -721,6 +721,9 @@ def _causal_conv1d_fn_triton(
             triton.cdiv(dim, META["BLOCK_N"]),
         )
 
+    if src_start_loc is not None:
+        src_start_loc = src_start_loc.contiguous()
+
     _causal_conv1d_fwd_kernel[grid](
         # Pointers to matrices
         x_ptr,
