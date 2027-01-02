@@ -33,6 +33,7 @@ Why do we need attention access rules?
   combination is unsupported.
 """
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -784,7 +785,12 @@ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
         device: Optional[str] = None,
         page_size: Optional[int] = None,
     ):
-        pass
+        # Without Inductor the reference rounds log2 in BF16 before taking ceil.
+        self._use_fused_store = (
+            torch.version.cuda is not None
+            and not torch._dynamo.config.disable
+            and os.environ.get("TORCHDYNAMO_DISABLE") != "1"
+        )
 
     def create_buffers(
         self, size: int, head_num: int, head_dim: int, layer_num: int, device: str
@@ -853,6 +859,34 @@ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
         native_k_scale_buffer=None,
         native_v_scale_buffer=None,
     ) -> None:
+        if (
+            self._use_fused_store
+            and cache_k.is_cuda
+            and cache_k.dtype == cache_v.dtype == torch.bfloat16
+            and cache_k.shape[-1] in (64, 128, 256)
+            and cache_k.stride(-1) == cache_v.stride(-1) == 1
+            and loc.is_cuda
+            and loc.dtype in (torch.int32, torch.int64)
+            and loc.is_contiguous()
+        ):
+            from sglang.kernels.ops.quantization.fp4_compressed_kv import (
+                store_compressed_kv_fp4_pair,
+            )
+
+            _, heads, dim = cache_k.shape
+            scale_shape = (-1, heads, dim // self.SCALE_BLOCK_SIZE)
+            store_compressed_kv_fp4_pair(
+                cache_k,
+                cache_v,
+                loc,
+                k_buffer,
+                k_scale_buffer.view(scale_shape),
+                v_buffer,
+                v_scale_buffer.view(scale_shape),
+                mx_block16=True,
+            )
+            return
+
         from sglang.srt.layers.quantization.kvfp4_tensor import (
             FP4MXBlock16KVQuantizeUtil,
         )
