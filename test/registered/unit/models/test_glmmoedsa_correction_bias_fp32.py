@@ -5,9 +5,9 @@ that magnitude, so downcasting collapses the ~174 distinct biases to ~3 levels,
 which scrambles top-k expert routing (noaux_tc picks experts by sigmoid-score +
 bias, and the ~34 bias dominates the [0, 1] sigmoid term). The fix keeps the bias
 in fp32 for GlmMoeDsa at both the parameter-construction site (MoEGate) and the
-aiter routing boundary (layers/moe/topk.py). GLM-5.3-Flash (glm5_next_text) keeps
-it fp32 as well, and select_experts hands an fp32 bias to aiter unchanged. These
-tests are pure dtype / CPU logic -- no
+aiter routing boundary (layers/moe/topk.py). GLM-5.3-Flash (glm5_next_text) and
+GLM-5.4 (glm_loop) keep it fp32 as well, and select_experts hands an fp32 bias to
+aiter unchanged. These tests are pure dtype / CPU logic -- no
 server, no weight loading, no GPU required.
 """
 
@@ -90,6 +90,20 @@ class TestGlm5NextTextCorrectionBiasDtype(CustomTestCase):
             with self.subTest(quant=quant_name):
                 gate = _build_gate_for(GLM5_NEXT_TEXT, None, quant_name)
                 self.assertEqual(gate.e_score_correction_bias.dtype, torch.float32)
+
+
+GLM_LOOP_MODEL_TYPES = ("glm_loop", "glm_loop_text")  # GLM-5.4's config and text config
+
+
+class TestGlmLoopCorrectionBiasDtype(CustomTestCase):
+    """GLM-5.4 keeps the fp32 bias under every quantization that aiter downcasts."""
+
+    def test_glm_loop_keeps_fp32(self):
+        for model_type in GLM_LOOP_MODEL_TYPES:
+            for quant_name in AITER_DOWNCAST_QUANTS:
+                with self.subTest(model_type=model_type, quant=quant_name):
+                    gate = _build_gate_for(model_type, None, quant_name)
+                    self.assertEqual(gate.e_score_correction_bias.dtype, torch.float32)
 
 
 class _ReachedRouter(Exception):
