@@ -146,6 +146,126 @@ class TestKDAGateBetaCumsum(unittest.TestCase):
                         actual_state, expected_state, atol=0, rtol=0
                     )
 
+    @torch.inference_mode()
+    def test_chunk_kda_unbounded_strong_gate_matches_reference_and_large_grid(self):
+        """Unbounded strong-decay KDA prefill must match step-by-step recurrence across grid sizes."""
+        torch.manual_seed(23)
+        tokens, heads, dim = 64, 2, 64
+        scale = dim**-0.5
+        q, k, v, gate = [
+            torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+            for _ in range(4)
+        ]
+        beta = torch.randn(1, tokens, heads, device="cuda", dtype=torch.bfloat16)
+        # exp(A_log) ~ 200 matches Kimi-Linear-48B's first KDA layer (lower_bound=None).
+        a_log = torch.full((heads,), 5.3, device="cuda", dtype=torch.float32)
+        dt_bias = torch.randn(heads * dim, device="cuda", dtype=torch.float32)
+
+        def recurrent_ref(cu_seqlens, init_state):
+            q_f = q.float()
+            k_f = k.float()
+            q_f = q_f * torch.rsqrt((q_f * q_f).sum(dim=-1, keepdim=True) + 1e-6)
+            k_f = k_f * torch.rsqrt((k_f * k_f).sum(dim=-1, keepdim=True) + 1e-6)
+            v_f = v.float()
+            g_f = -torch.exp(a_log)[None, None, :, None] * torch.nn.functional.softplus(
+                gate.float() + dt_bias.view(1, 1, heads, dim)
+            )
+            beta_f = beta.float().sigmoid()
+            state_out = init_state.float().clone()
+            out = torch.empty_like(v_f)
+            ranges = (
+                [(0, tokens)]
+                if cu_seqlens is None
+                else [
+                    (int(cu_seqlens[i].item()), int(cu_seqlens[i + 1].item()))
+                    for i in range(cu_seqlens.numel() - 1)
+                ]
+            )
+            for seq_idx, (bos, eos) in enumerate(ranges):
+                s = state_out[seq_idx]
+                for t in range(bos, eos):
+                    s = s * torch.exp(g_f[0, t])[:, None, :]
+                    v_pred = (s * k_f[0, t, :, None, :]).sum(dim=-1)
+                    delta = beta_f[0, t, :, None] * (v_f[0, t] - v_pred)
+                    s = s + delta[:, :, None] * k_f[0, t, :, None, :]
+                    out[0, t] = scale * (s * q_f[0, t, :, None, :]).sum(dim=-1)
+                state_out[seq_idx] = s
+            return out, state_out
+
+        for cu_seqlens in (
+            None,
+            torch.tensor([0, 19, tokens], device="cuda", dtype=torch.int32),
+        ):
+            num_seqs = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
+            init_state = torch.randn(num_seqs, heads, dim, dim, device="cuda") * 0.05
+            indices = torch.arange(num_seqs, device="cuda", dtype=torch.int32)
+            with self.subTest(varlen=cu_seqlens is not None):
+                ref_out, ref_state = recurrent_ref(cu_seqlens, init_state)
+                actual_state = init_state.clone()
+                actual = chunk_kda(
+                    q=q.clone(),
+                    k=k.clone(),
+                    v=v.clone(),
+                    g=gate.clone(),
+                    beta=beta.clone(),
+                    beta_is_raw=True,
+                    scale=scale,
+                    use_qk_l2norm_in_kernel=True,
+                    initial_state=actual_state,
+                    initial_state_indices=indices,
+                    cu_seqlens=cu_seqlens,
+                    A_log=a_log,
+                    dt_bias=dt_bias,
+                    lower_bound=None,
+                )
+                torch.testing.assert_close(
+                    actual.float(), ref_out, atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(
+                    actual_state, ref_state, atol=1e-2, rtol=1e-2
+                )
+
+        # Also check batch invariance across the 256-CTA _is_small_kda_grid cutoff.
+        large_b = 129  # 129 * 1 * 2 = 258 CTAs > 256 (_small_grid=False)
+        small_state = torch.randn(1, heads, dim, dim, device="cuda") * 0.05
+        large_state = small_state.expand(large_b, -1, -1, -1).contiguous()
+        small_out = chunk_kda(
+            q=q.clone(),
+            k=k.clone(),
+            v=v.clone(),
+            g=gate.clone(),
+            beta=beta.clone(),
+            beta_is_raw=True,
+            scale=scale,
+            use_qk_l2norm_in_kernel=True,
+            initial_state=small_state,
+            initial_state_indices=torch.zeros(1, device="cuda", dtype=torch.int32),
+            A_log=a_log,
+            dt_bias=dt_bias,
+            lower_bound=None,
+        )
+        large_out = chunk_kda(
+            q=q.expand(large_b, -1, -1, -1).contiguous(),
+            k=k.expand(large_b, -1, -1, -1).contiguous(),
+            v=v.expand(large_b, -1, -1, -1).contiguous(),
+            g=gate.expand(large_b, -1, -1, -1).contiguous(),
+            beta=beta.expand(large_b, -1, -1).contiguous(),
+            beta_is_raw=True,
+            scale=scale,
+            use_qk_l2norm_in_kernel=True,
+            initial_state=large_state,
+            initial_state_indices=torch.arange(
+                large_b, device="cuda", dtype=torch.int32
+            ),
+            A_log=a_log,
+            dt_bias=dt_bias,
+            lower_bound=None,
+        )
+        torch.testing.assert_close(
+            small_out[0].float(), large_out[0].float(), atol=1e-3, rtol=1e-3
+        )
+        torch.testing.assert_close(small_state[0], large_state[0], atol=1e-3, rtol=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

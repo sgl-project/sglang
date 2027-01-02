@@ -8,9 +8,7 @@ import triton.language as tl
 from sglang.kernels.ops.attention.fla.chunk_intra_token_parallel import (
     chunk_kda_fwd_intra_token_parallel,
 )
-from sglang.kernels.ops.attention.fla.index import (
-    prepare_chunk_indices,
-)
+from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp2, gather
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
@@ -202,11 +200,12 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
             b_Akk10 += tl.dot(b_kg1, b_kgt)
 
             if FUSE_DIAGONAL:
-                b_gm1_d = tl.clamp(b_gn1[None, :] - b_g1, -126.0, 126.0)
-                b_gk1_d = tl.where(m_tc1[:, None], exp2(b_gm1_d), 0.0)
+                b_gm1_d = tl.clamp(b_g1 - b_gn1[None, :], -126.0, 126.0)
+                b_gq1_d = tl.where(m_tc1[:, None], exp2(b_gm1_d), 0.0)
+                b_gk1_d = tl.where(m_tc1[:, None], exp2(-b_gm1_d), 0.0)
                 b_kgt_d1 = tl.trans(b_k1 * b_gk1_d)
-                b_Aqk_d1 += tl.dot(b_q1 * b_gqn, b_kgt_d1)
-                b_Akk_d1 += tl.dot(b_k1 * b_gqn, b_kgt_d1)
+                b_Aqk_d1 += tl.dot(b_q1 * b_gq1_d, b_kgt_d1)
+                b_Akk_d1 += tl.dot(b_k1 * b_gq1_d, b_kgt_d1)
 
             if i_tc2 < T:
                 p_q2 = q + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :]
@@ -241,11 +240,12 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                 b_Akk21 += tl.dot(b_kg2, b_kgt)
 
                 if FUSE_DIAGONAL:
-                    b_gm2_d = tl.clamp(b_gn2[None, :] - b_g2, -126.0, 126.0)
-                    b_gk2_d = tl.where(m_tc2[:, None], exp2(b_gm2_d), 0.0)
+                    b_gm2_d = tl.clamp(b_g2 - b_gn2[None, :], -126.0, 126.0)
+                    b_gq2_d = tl.where(m_tc2[:, None], exp2(b_gm2_d), 0.0)
+                    b_gk2_d = tl.where(m_tc2[:, None], exp2(-b_gm2_d), 0.0)
                     b_kgt_d2 = tl.trans(b_k2 * b_gk2_d)
-                    b_Aqk_d2 += tl.dot(b_q2 * b_gqn2, b_kgt_d2)
-                    b_Akk_d2 += tl.dot(b_k2 * b_gqn2, b_kgt_d2)
+                    b_Aqk_d2 += tl.dot(b_q2 * b_gq2_d, b_kgt_d2)
+                    b_Akk_d2 += tl.dot(b_k2 * b_gq2_d, b_kgt_d2)
 
                 if i_tc3 < T:
                     p_q3 = q + (i_tc3 + o_i)[:, None] * (H * K) + o_k[None, :]
@@ -286,11 +286,12 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                     b_Akk32 += tl.dot(b_kg3, b_kgt)
 
                     if FUSE_DIAGONAL:
-                        b_gm3_d = tl.clamp(b_gn3[None, :] - b_g3, -126.0, 126.0)
-                        b_gk3_d = tl.where(m_tc3[:, None], exp2(b_gm3_d), 0.0)
+                        b_gm3_d = tl.clamp(b_g3 - b_gn3[None, :], -126.0, 126.0)
+                        b_gq3_d = tl.where(m_tc3[:, None], exp2(b_gm3_d), 0.0)
+                        b_gk3_d = tl.where(m_tc3[:, None], exp2(-b_gm3_d), 0.0)
                         b_kgt_d3 = tl.trans(b_k3 * b_gk3_d)
-                        b_Aqk_d3 += tl.dot(b_q3 * b_gqn3, b_kgt_d3)
-                        b_Akk_d3 += tl.dot(b_k3 * b_gqn3, b_kgt_d3)
+                        b_Aqk_d3 += tl.dot(b_q3 * b_gq3_d, b_kgt_d3)
+                        b_Akk_d3 += tl.dot(b_k3 * b_gq3_d, b_kgt_d3)
 
     ################################################################################
     # save off-diagonal Aqk blocks and prepare Akk
@@ -941,6 +942,8 @@ def chunk_kda_fwd_intra(
     V = v.shape[-1]
     BT = chunk_size
     BC = 16
+    # Factored diagonal matmuls require bounded per-subchunk gate decay.
+    fuse_diagonal = fuse_diagonal and safe_gate
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
