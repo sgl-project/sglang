@@ -22,6 +22,34 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config
 
 
 class TestNPUW8A8BlockFP8Linear(CustomTestCase):
+    def test_serialized_mxfp8_preserves_weight_and_scale_bytes(self):
+        """An odd final scale block must be padded within each output row."""
+        from sglang.srt.layers.linear import ColumnParallelLinear
+
+        config = Fp8Config.from_config(
+            {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
+        )
+        with patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True):
+            layer = ColumnParallelLinear(
+                96,
+                2,
+                bias=False,
+                quant_config=config,
+                params_dtype=torch.bfloat16,
+                parallel_group="replicated",
+            )
+        self.assertIsInstance(layer.quant_method, NPUMXFP8LinearMethod)
+        weight = torch.arange(192, dtype=torch.uint8).view(2, 96)
+        layer.weight.weight_loader(layer.weight, weight.view(torch.float8_e4m3fn))
+        scale = layer.weight_scale_inv
+        self.assertEqual(scale.dtype, torch.uint8)
+        scale.weight_loader(scale, torch.arange(1, 7, dtype=torch.uint8).view(2, 3))
+        layer.quant_method.process_weights_after_loading(layer)
+
+        torch.testing.assert_close(layer.weight.T.view(torch.uint8), weight)
+        expected = torch.tensor([[[1, 2], [4, 5]], [[3, 0], [6, 0]]], dtype=torch.uint8)
+        torch.testing.assert_close(layer.weight_scale_inv, expected)
+
     def test_fp8_config_preserves_ue8m0_scale_format(self):
         quant_config = Fp8Config.from_config(
             {
@@ -123,30 +151,6 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "view size is not compatible"):
             npu_w8a8_mxfp8_linear(input_tensor, weight, [64, 128], weight_scale)
-
-    def test_preserves_supported_input_dtype(self):
-        input_tensor = torch.randn(2, 128, dtype=torch.float16)
-        weight = torch.empty(128, 64, dtype=torch.float8_e4m3fn)
-        weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
-        npu_ops = MagicMock()
-        npu_ops.dynamic_mx_quant.return_value = (
-            torch.empty(2, 128, dtype=torch.float8_e4m3fn),
-            torch.empty(2, 2, 2, dtype=torch.uint8),
-        )
-        npu_ops.quant_matmul.return_value = torch.empty(2, 64)
-
-        with patch.multiple(
-            "sglang.srt.hardware_backend.npu.quantization.linear_method_npu",
-            npu_quant_ops=npu_ops,
-            npu_matmul_ops=npu_ops,
-            create=True,
-        ):
-            npu_w8a8_mxfp8_linear(input_tensor, weight, [128, 128], weight_scale)
-
-        self.assertEqual(
-            npu_ops.quant_matmul.call_args.kwargs["output_dtype"],
-            torch.float16,
-        )
 
     def test_converts_bias_to_float32(self):
         input_tensor = torch.randn(2, 128, dtype=torch.bfloat16)

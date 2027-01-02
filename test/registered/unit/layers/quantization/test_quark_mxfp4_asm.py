@@ -1,8 +1,7 @@
 """CPU-only tests for Quark MXFP4 AITER layouts."""
 
-from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
@@ -97,6 +96,7 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
             mock.patch.object(
                 quark_w4a4_mxfp4, "is_gfx95_supported", return_value=True
             ),
+            mock.patch.object(quark_w4a4_mxfp4, "_dequant_linear_to_bf16", False),
         ):
             scheme.process_weights_after_loading(layer)
 

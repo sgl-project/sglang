@@ -1078,6 +1078,13 @@ class QuarkConfig(QuantizationConfig):
 
         # Find the quant_scheme
         scheme = self._get_scheme_from_config(layer_quant_config)
+        if (
+            isinstance(scheme, QuarkW4A4MXFP4)
+            and self.model_type == "kimi_k3"
+            and ".shared_experts." in layer_name
+            and get_exec().kernel.enable_amd_monokernel
+        ):
+            scheme.dequantize_to_bf16 = True
 
         # Raise error if device does not support the scheme
         # (e.g. fp8 needs ada lovelace)

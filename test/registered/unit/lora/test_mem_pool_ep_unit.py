@@ -184,38 +184,6 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         self.assertEqual(self._prepare(forward), expected)
         self.assertEqual(self._prepare(reverse), expected)
 
-    @staticmethod
-    def _evict_after_touch(iteration_order):
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_device_loras = 4
-        pool.uid_to_buffer_id = {
-            None: 0,
-            "adapter-a": 1,
-            "adapter-b": 2,
-            "adapter-c": 3,
-        }
-        pool.buffer_id_to_uid = [None, "adapter-a", "adapter-b", "adapter-c"]
-        pool.eviction_policy = get_eviction_policy("lru")
-        for uid in ("adapter-a", "adapter-b", "adapter-c"):
-            pool.eviction_policy.mark_used(uid)
-        pool.load_lora_weight_to_buffer = lambda *_args: None
-        common = dict(
-            lora_adapters={},
-            lora_modules=[],
-            lora_refs={},
-            lora_embed_tokens_module=None,
-            lora_lm_head_module=None,
-        )
-
-        pool.prepare_lora_batch(
-            cur_uids=_IterationOrderedSet(
-                {"adapter-a", "adapter-b", "adapter-c"}, iteration_order
-            ),
-            **common,
-        )
-        pool.prepare_lora_batch(cur_uids={"adapter-d"}, **common)
-        return pool.uid_to_buffer_id, list(pool.eviction_policy.access_order)
-
 
 class TestBufferSlotClearing(unittest.TestCase):
     @staticmethod

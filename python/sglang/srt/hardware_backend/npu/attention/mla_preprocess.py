@@ -93,12 +93,14 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         v_head_dim,
         quant_config: Optional["QuantizationConfig"] = None,
         kv_quant_scheme=None,
+        q_b_proj_qrep_weight: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         self.qkv_a_proj = fused_qkv_a_proj_with_mqa
         self.q_a_layernorm = q_a_layernorm
         self.kv_a_layernorm = kv_a_layernorm
         self.q_b_proj = q_b_proj
+        self.q_b_proj_qrep_weight = q_b_proj_qrep_weight
         self.w_kc = w_kc.contiguous()
         self.rotary_emb = rotary_emb
         self.layer_id = layer_id
@@ -386,7 +388,10 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         elif self.weight_quant_mode in (0, 1):
             qkv_weight = self.qkv_a_proj.weight.data.transpose(0, 1)
             if self.weight_quant_mode == 0:
-                qb_weight = self.q_b_proj.weight.data.transpose(0, 1).contiguous()
+                qb_weight = self.q_b_proj_qrep_weight
+                if qb_weight is None:
+                    qb_weight = self.q_b_proj.weight.data
+                qb_weight = qb_weight.transpose(0, 1).contiguous()
             else:
                 qb_weight = self.q_b_proj.weight
         else:
@@ -402,6 +407,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         self.q_b_proj_weight = (
             qb_weight if self.weight_quant_mode == 1 else npu_format_cast(qb_weight)
         )
+        self.q_b_proj_qrep_weight = None
 
         # Dynamic INT8 keeps the original projections for extend and indexers.
         if self.weight_quant_mode != 2 and get_disagg().disaggregation_mode != "null":
@@ -449,7 +455,11 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
             )
             q = self.q_a_layernorm(q_lowrank)
-            q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+            if self.q_b_proj_qrep_weight is not None:
+                q = F.linear(q, self.q_b_proj_qrep_weight)
+            else:
+                q = self.q_b_proj(q)[0]
+            q = q.view(-1, self.num_local_heads, self.qk_head_dim)
         else:
             q = self.q_proj(hidden_states)[0].view(
                 -1, self.num_local_heads, self.qk_head_dim
@@ -720,26 +730,39 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         )
 
     def uses_mlaprolog(self) -> bool:
-        _is_dsa_mlaprolog = (
-            self.weight_quant_mode == 2
-            and get_token_to_kv_pool().index_head_dim is not None
+        return self._uses_mlaprolog(
+            self.weight_quant_mode, self.rotary_emb, self.quant_config, self.qkv_a_proj
         )
+
+    @staticmethod
+    def _uses_mlaprolog(
+        weight_quant_mode, rotary_emb, quant_config, qkv_a_proj
+    ) -> bool:
         return (
-            self.is_npu_arch35
-            or (self.no_rope_mlaprolog is not None and self.weight_quant_mode in (0, 2))
-            or _is_dsa_mlaprolog
+            is_npu_arch35()
+            or (rotary_emb is None and weight_quant_mode in (0, 2))
             or (
-                hasattr(self.quant_config, "ignore")
+                weight_quant_mode == 2
+                and get_token_to_kv_pool().index_head_dim is not None
+            )
+            or (
+                hasattr(quant_config, "ignore")
                 and any(
-                    re.fullmatch(r".*kv_b_proj", l) for l in self.quant_config.ignore
+                    re.fullmatch(r".*kv_b_proj", name) for name in quant_config.ignore
                 )
                 # Other ModelSlim projections retain the legacy MLAPO path.
                 and not (
-                    hasattr(self.qkv_a_proj.quant_method, "quantization_config")
-                    and self.qkv_a_proj.quant_method.quantization_config.get_name()
+                    hasattr(qkv_a_proj.quant_method, "quantization_config")
+                    and qkv_a_proj.quant_method.quantization_config.get_name()
                     == "modelslim"
                 )
             )
+        )
+
+    @classmethod
+    def uses_bf16_mlaprolog(cls, m) -> bool:
+        return m.q_b_proj.weight.dtype == torch.bfloat16 and cls._uses_mlaprolog(
+            0, m.rotary_emb, m.quant_config, m.fused_qkv_a_proj_with_mqa
         )
 
     def forward(

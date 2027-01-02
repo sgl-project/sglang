@@ -6,8 +6,7 @@ via its Understanding (UND) pathway, and the Generation (GEN) pathway
 cross-attends to the cached UND K/V at each denoising step.
 """
 
-import os
-
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -74,9 +73,7 @@ class Cosmos3Pipeline(LoRAPipeline, ComposedPipelineBase):
         scheduler = self.get_module("scheduler")
         sound_tokenizer = self.get_module("sound_tokenizer")
 
-        guardrails_disabled = (
-            os.environ.get("SGLANG_DISABLE_COSMOS3_GUARDRAILS", "0") == "1"
-        )
+        guardrails_disabled = envs.SGLANG_DISABLE_COSMOS3_GUARDRAILS
         guardrails_on = False
         if not guardrails_disabled:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_guardrails import (
