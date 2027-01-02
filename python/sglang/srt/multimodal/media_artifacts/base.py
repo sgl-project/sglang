@@ -56,13 +56,18 @@ from sglang.srt.multimodal.cache.preprocess_cache import (
     VIDEO_CACHE_MAX_ENTRY_FRACTION,
 )
 from sglang.srt.multimodal.media_budget import (
+    admit_image_pixels,
+    decoding_admitted_image_pixels,
     decoding_admitted_media,
+    get_image_pixel_budget,
     wait_for_all,
     worker_result,
 )
+from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     ImageData,
+    image_size_from_header,
     is_jpeg_with_cuda,
     load_image,
     load_video,
@@ -312,7 +317,13 @@ class MediaArtifactCacheMixin:
         if isinstance(data, np.ndarray):
             return torch.from_numpy(data)
         try:
-            with decoding_admitted_media(data):
+            # Lazy PIL pixels were admitted before snapshot/copy.
+            pixel_admission = (
+                decoding_admitted_image_pixels(data)
+                if isinstance(data, Image.Image)
+                else nullcontext()
+            )
+            with decoding_admitted_media(data), pixel_admission:
                 image, _ = load_image(
                     data,
                     self.gpu_image_decode,
@@ -346,11 +357,36 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
+        admission_source = source
+        if isinstance(source, Mapping) and "format" not in source:
+            if "url" in source:
+                admission_source = source["url"]
+            elif "image" in source:
+                admission_source = source["image"]
+        if isinstance(admission_source, Image.Image):
+            # Lazy PIL inputs can allocate their pixels during snapshot/copy.
+            admit_image_pixels(admission_source.size)
         return snapshot_media(
             source,
             modality=modality,
             apply_exif_orientation=self.apply_exif_orientation,
         )
+
+    def _snapshot_media_with_image_size(
+        self, source: Any, modality: Modality
+    ) -> tuple[MediaSnapshot, Optional[tuple[int, int]]]:
+        snapshot = self.snapshot_media_source(source, modality)
+        if not isinstance(snapshot.data, bytes):
+            return snapshot, None
+        try:
+            return snapshot, image_size_from_header(snapshot.data)
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            error, cause = media_load_error(ValueError, modality, source, e)
+            raise error from cause
+
+    def _decode_admitted_image_snapshot(self, snapshot, modality):
+        with decoding_admitted_image_pixels(snapshot.data):
+            return self.decode_media_snapshot(snapshot, modality)
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -582,6 +618,19 @@ class MediaArtifactCacheMixin:
                     continue
             load_indices.append(index)
 
+        # Each request pays for image misses before any shared cache claim.
+        pixel_budget = get_image_pixel_budget() if modality == Modality.IMAGE else None
+        admitted_snapshots = None
+        if pixel_budget is not None:
+            admitted_snapshots = await self._admit_image_pixels_before_claim(
+                media_data,
+                load_indices,
+                content_hashes=content_hashes,
+                featureless_hit_mask=featureless_hit_mask,
+                modality=modality,
+                pixel_budget=pixel_budget,
+            )
+
         # 2. one io job per other input: snapshot, look up, claim, decode a claim
         probes = await self._probe_media_inputs(
             media_data,
@@ -589,6 +638,8 @@ class MediaArtifactCacheMixin:
             content_hashes=content_hashes,
             featureless_hit_mask=featureless_hit_mask,
             modality=modality,
+            snapshots=admitted_snapshots,
+            pixel_admitted=admitted_snapshots is not None,
         )
 
         # 3. compute the misses this request claimed, retaining what is admitted
@@ -619,12 +670,21 @@ class MediaArtifactCacheMixin:
         probe = None
         resolved_by_key: dict[str, MediaArtifact] = {}
         if claimed:
-            await self._compute_shared_misses(claimed, resolved_by_key, modality)
+            await self._compute_shared_misses(
+                claimed,
+                resolved_by_key,
+                modality,
+                pixel_admitted=admitted_snapshots is not None,
+            )
             claimed.clear()
 
         # 4. wait for the claims other requests own
         await self._resolve_joined_claims(
-            probes, featureless_hit_mask, resolved_by_key, modality
+            probes,
+            featureless_hit_mask,
+            resolved_by_key,
+            modality,
+            pixel_admitted=admitted_snapshots is not None,
         )
 
         # 5. restore the original processor-input order
@@ -635,6 +695,74 @@ class MediaArtifactCacheMixin:
             raise RuntimeError("Artifact cache did not resolve every media item")
         return [artifact for artifact in artifacts if artifact is not None]
 
+    async def _admit_image_pixels_before_claim(
+        self,
+        media_data: Sequence[Any],
+        indices: Sequence[int],
+        *,
+        content_hashes: Sequence[Optional[str]],
+        featureless_hit_mask: Sequence[bool],
+        modality: Modality,
+        pixel_budget: Any,
+    ) -> dict[int, MediaSnapshot]:
+        """Snapshot and charge image misses before any shared cache claim."""
+        futures = {
+            index: self.io_executor.submit(
+                self._snapshot_media_with_image_size, media_data[index], modality
+            )
+            for index in indices
+        }
+        group = list(futures.values())
+        try:
+            await wait_for_all(group)
+            for future in group:
+                if future.done() and not future.cancelled() and future.exception():
+                    future.result()
+        except BaseException:
+            for future in group:
+                future.cancel()
+            raise
+
+        snapshots: dict[int, MediaSnapshot] = {}
+        image_sizes: dict[int, tuple[int, int]] = {}
+        admitted_indices: set[int] = set()
+        keys: dict[int, str] = {}
+        cached: dict[int, Optional[MediaArtifact]] = {}
+        for index, future in futures.items():
+            snapshot, image_size = await worker_result(future, group)
+            caller_hash = content_hashes[index]
+            if caller_hash is not None and caller_hash != snapshot.content_digest:
+                raise ValueError(
+                    f"content hash mismatch for media_data[{index}]: "
+                    f"expected {caller_hash}, got {snapshot.content_digest}"
+                )
+            snapshots[index] = snapshot
+            if isinstance(snapshot.data, Image.Image):
+                admitted_indices.add(index)
+            if image_size is not None:
+                image_sizes[index] = image_size
+            key = self._artifact_key(
+                snapshot.content_digest, media_data[index], modality=modality
+            )
+            keys[index] = key
+            cached[index] = self._get_cached_artifact(
+                key,
+                snapshot.content_digest,
+                modality,
+                allow_featureless=featureless_hit_mask[index],
+            )
+
+        first_index_by_key: dict[str, int] = {}
+        for index in indices:
+            if cached[index] is not None:
+                continue
+            first_index_by_key.setdefault(keys[index], index)
+        for index in first_index_by_key.values():
+            image_size = image_sizes.get(index)
+            if image_size is not None and index not in admitted_indices:
+                pixel_budget.charge(image_size)
+        return snapshots
+
     async def _probe_media_inputs(
         self,
         media_data: Sequence[Any],
@@ -643,6 +771,8 @@ class MediaArtifactCacheMixin:
         content_hashes: Sequence[Optional[str]],
         featureless_hit_mask: Sequence[bool],
         modality: Modality,
+        snapshots: Optional[Mapping[int, MediaSnapshot]] = None,
+        pixel_admitted: bool = False,
     ) -> dict[int, _MediaProbe]:
         """Probe inputs in io workers; on a failure, report it without waiting.
 
@@ -662,6 +792,8 @@ class MediaArtifactCacheMixin:
                     caller_hash=content_hashes[index],
                     allow_featureless=featureless_hit_mask[index],
                     claims=claims,
+                    snapshot=None if snapshots is None else snapshots[index],
+                    pixel_admitted=pixel_admitted,
                 )
                 futures[index] = future
                 group.append(future)
@@ -688,6 +820,8 @@ class MediaArtifactCacheMixin:
         caller_hash: Optional[str],
         allow_featureless: bool,
         claims: _RequestClaims,
+        snapshot: Optional[MediaSnapshot] = None,
+        pixel_admitted: bool = False,
     ) -> _MediaProbe:
         """Snapshot one input, look it up, and claim and decode it on a miss.
 
@@ -695,9 +829,10 @@ class MediaArtifactCacheMixin:
         the first claim, so it is decoded once. A decode failure reaches every
         request waiting on the claim.
         """
-        snapshot = self._snapshot_checked(
-            index=index, source=source, modality=modality, caller_hash=caller_hash
-        )
+        if snapshot is None:
+            snapshot = self._snapshot_checked(
+                index=index, source=source, modality=modality, caller_hash=caller_hash
+            )
         key = self._artifact_key(snapshot.content_digest, source, modality=modality)
 
         def _matches_identity(value: Any) -> bool:
@@ -745,7 +880,12 @@ class MediaArtifactCacheMixin:
                             snapshot.content_digest, key, modality, None
                         ),
                     )
-                media = self.decode_media_snapshot(snapshot, modality)
+                decode = (
+                    self._decode_admitted_image_snapshot
+                    if pixel_admitted
+                    else self.decode_media_snapshot
+                )
+                media = decode(snapshot, modality)
             except BaseException as error:
                 claims.fail(result, error)
                 raise
@@ -764,6 +904,7 @@ class MediaArtifactCacheMixin:
         featureless_hit_mask: Sequence[bool],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        pixel_admitted: bool = False,
     ) -> None:
         """Wait for claims other requests own, and claim again those abandoned."""
         joined = {
@@ -792,6 +933,7 @@ class MediaArtifactCacheMixin:
                 featureless_by_key=featureless_by_key,
                 resolved_by_key=resolved_by_key,
                 modality=modality,
+                pixel_admitted=pixel_admitted,
             )
 
     async def _wait_for_claims(
@@ -822,6 +964,7 @@ class MediaArtifactCacheMixin:
         featureless_by_key: Mapping[str, bool],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        pixel_admitted: bool = False,
     ) -> dict[str, int]:
         """Claim again the misses another request abandoned, and resolve them.
 
@@ -861,7 +1004,9 @@ class MediaArtifactCacheMixin:
                 else:
                     joined[key] = result
         if claimed:
-            await self._compute_shared_misses(claimed, resolved_by_key, modality)
+            await self._compute_shared_misses(
+                claimed, resolved_by_key, modality, pixel_admitted=pixel_admitted
+            )
         return await self._wait_for_claims(joined, resolved_by_key)
 
     async def _compute_shared_misses(
@@ -869,9 +1014,12 @@ class MediaArtifactCacheMixin:
         claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        pixel_admitted: bool = False,
     ) -> None:
         task = self.mm_preprocess_cache.create_background_task(
-            self._compute_cache_misses(claimed, resolved_by_key, modality)
+            self._compute_cache_misses(
+                claimed, resolved_by_key, modality, pixel_admitted=pixel_admitted
+            )
         )
         # Keep the caller's GPU request slot occupied until this shielded task
         # finishes even if the owner request is cancelled mid-preprocessing.
@@ -1195,6 +1343,7 @@ class MediaArtifactCacheMixin:
         claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        pixel_admitted: bool = False,
     ) -> None:
         """Preprocess claimed misses as one batch, then wake concurrent waiters.
 
@@ -1214,10 +1363,13 @@ class MediaArtifactCacheMixin:
             # 1. decode the claims taken again after an abandon; probes decoded
             # the others
             undecoded = [claim for claim in claimed if claim.media is None]
+            decode = (
+                self._decode_admitted_image_snapshot
+                if pixel_admitted
+                else self.decode_media_snapshot
+            )
             decodes = [
-                self.io_executor.submit(
-                    self.decode_media_snapshot, claim.snapshot, modality
-                )
+                self.io_executor.submit(decode, claim.snapshot, modality)
                 for claim in undecoded
             ]
             await wait_for_all(decodes)

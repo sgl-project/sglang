@@ -48,11 +48,14 @@ from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from sglang.srt.multimodal.media_budget import (
     MAX_DECODED_BYTES,
+    ImagePixelBudget,
+    ImagePixelBudgetExceeded,
     MediaBudgetExceeded,
     charge_base64,
     charge_media_buffer,
     charge_media_bytes,
     check_decoded_bytes,
+    get_image_pixel_budget,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
@@ -1041,7 +1044,14 @@ def _load_image(
     """
     if image_file != "":
         image_bytes = get_image_bytes(image_file)
-    if is_jpeg_with_cuda(image_bytes, gpu_image_decode):
+    pixel_budget = get_image_pixel_budget(image_bytes)
+    cuda_jpeg = is_jpeg_with_cuda(image_bytes, gpu_image_decode)
+    dvpp = not cuda_jpeg and is_npu() and gpu_image_decode is True
+    if pixel_budget is not None and (cuda_jpeg or dvpp):
+        pixel_budget.charge(image_size_from_header(image_bytes))
+        # The device path and its possible Pillow fallback decode the same image.
+        pixel_budget = None
+    if cuda_jpeg:
         try:
             if gpu_image_decode == "nvjpeg_fancy":
                 from sglang.srt.utils.nvjpeg_decoder import (
@@ -1060,7 +1070,7 @@ def _load_image(
                 _warn_fancy_jpeg_fallback(f"{type(e).__name__}: {e}")
             else:
                 _warn_gpu_jpeg_fallback(f"{type(e).__name__}: {e}")
-    elif is_npu() and gpu_image_decode is True:
+    elif dvpp:
         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
         from sglang.srt.hardware_backend.npu.jpeg import (
             decode_jpeg as decode_jpeg_with_dvpp,
@@ -1069,20 +1079,37 @@ def _load_image(
         image_tensor = decode_jpeg_with_dvpp(image_bytes)
         if image_tensor is not None:
             return image_tensor
+    image = _open_pil_image(image_bytes)
     try:
-        image = Image.open(BytesIO(image_bytes))
+        image = _fully_load_pil_image(image, pixel_budget)
+    except ImagePixelBudgetExceeded:
+        image.close()
+        raise
+    return _apply_exif_orientation(image) if apply_exif_orientation else image
+
+
+def _open_pil_image(image_bytes: bytes) -> Image.Image:
+    try:
+        return Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
         raise ImageDecodeError(f"Could not decode image: {e}") from e
-    image = _fully_load_pil_image(image)
-    return _apply_exif_orientation(image) if apply_exif_orientation else image
+
+
+def image_size_from_header(image_bytes: bytes) -> tuple[int, int]:
+    with _open_pil_image(image_bytes) as image:
+        return image.size
 
 
 class ImageDecodeError(ValueError):
     """Pillow could not decode the supplied image."""
 
 
-def _fully_load_pil_image(image: Image.Image) -> Image.Image:
+def _fully_load_pil_image(
+    image: Image.Image, pixel_budget: Optional[ImagePixelBudget]
+) -> Image.Image:
     """Force PIL's lazy decode while malformed input is still request-local."""
+    if pixel_budget is not None:
+        pixel_budget.charge(image.size)
     try:
         image.load()
     except (OSError, SyntaxError) as e:
@@ -1122,7 +1149,7 @@ def load_image(
     image = None
     image_size: Optional[tuple[int, int]] = None
     if isinstance(image_file, Image.Image):
-        image = _fully_load_pil_image(image_file)
+        image = _fully_load_pil_image(image_file, get_image_pixel_budget(image_file))
         if apply_exif_orientation:
             image = _apply_exif_orientation(image)
         image_size = (image.width, image.height)

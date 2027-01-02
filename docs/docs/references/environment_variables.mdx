@@ -541,6 +541,8 @@ MPS and does not read them.
 | --- | --- | --- |
 | `SGLANG_VLM_CACHE_SIZE_MB` | Size (MB) of the VLM feature cache. | `100` |
 | `SGLANG_IMAGE_MAX_PIXELS` | Maximum number of pixels per image before resizing. | `12845056` |
+| `SGLANG_IMAGE_DECODE_MAX_PIXELS` | Limit on original pixels per image in the shared Python image loader, checked before full decoding or resizing. A non-positive value disables this limit. | `0` |
+| `SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS` | Limit on the sum of original pixels across images decoded by the shared Python image loader within one media request. A non-positive value disables this limit. | `0` |
 | `SGLANG_RESIZE_RESAMPLE` | Resampling filter used when resizing images (e.g. `bilinear`, `bicubic`). | `""` |
 | `SGLANG_MM_RS_THREADS` | Thread count of the Rust multimodal preprocessing pool (decode, resize, patchify, hash). | `min(8, CPU cores)` |
 | `SGLANG_MM_SKIP_COMPUTE_HASH` | Skip computing multimodal-item hashes. | `false` |
