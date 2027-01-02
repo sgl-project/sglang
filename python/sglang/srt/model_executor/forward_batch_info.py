@@ -536,6 +536,14 @@ def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
     return (track_seqlen - prefix_len) // chunk_size * chunk_size
 
 
+def build_forward_lora_ids(batch: ScheduleBatch) -> List[Optional[str]]:
+    """Per-row LoRA adapter IDs for ForwardBatch, padding beam-tail rows with None."""
+    lora_ids = [req.lora_id for req in batch.reqs]
+    if batch.beam_tail is not None:
+        lora_ids.extend([None] * (len(batch.seq_lens) - len(lora_ids)))
+    return lora_ids
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -1231,7 +1239,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
-            lora_ids=[req.lora_id for req in batch.reqs],
+            lora_ids=build_forward_lora_ids(batch),
             rids=[req.rid for req in batch.reqs],
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
