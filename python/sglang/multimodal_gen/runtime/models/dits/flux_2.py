@@ -23,20 +23,17 @@ from diffusers.models.normalization import AdaLayerNormContinuous
 
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
-    FUSED_LINEAR_SWIGLU,
     BitExactFusionGate,
     can_defer_flux2_gated_residual,
     can_defer_xpu_gated_residual,
     can_use_flux2_gated_resnorm,
     can_use_flux2_strided_qknorm_rope,
     can_use_fused_layernorm_modulate,
-    can_use_linear_swiglu,
     can_use_xpu_layernorm_modulate,
     flux2_gated_resnorm_raw,
     flux2_strided_qknorm_rope,
     fused_layernorm_modulate_fp8_quant_raw,
     fused_layernorm_modulate_raw,
-    fused_linear_swiglu,
     fused_packed_silu_mul_bitexact,
     is_plain_layer_norm,
     residual_gate_add,
@@ -591,7 +588,6 @@ class Flux2FeedForward(nn.Module):
             prefix=f"{prefix}.linear_in" if prefix else "linear_in",
         )
         self.act_fn = Flux2SwiGLU()
-        FUSED_LINEAR_SWIGLU.mark(self, "linear_in")
         self.linear_out = RowParallelLinear(
             inner_dim,
             dim_out,
@@ -619,21 +615,6 @@ class Flux2FeedForward(nn.Module):
             FLUX2_NVFP4_SWIGLU_QUANT.mark(self)
 
     def _activate(self, x):
-        if (
-            type(self.act_fn) is Flux2SwiGLU
-            and FUSED_LINEAR_SWIGLU.is_enabled(self)
-            and can_use_linear_swiglu(self.linear_in, x, activation=self.act_fn)
-        ):
-            from sglang.multimodal_gen.runtime.layers.lora.linear import (
-                BaseLayerWithLoRA,
-            )
-
-            base = (
-                self.linear_in.base_layer
-                if isinstance(self.linear_in, BaseLayerWithLoRA)
-                else self.linear_in
-            )
-            return fused_linear_swiglu(x, base.weight)
         x, _ = self.linear_in(x)
         return self.act_fn(x)
 

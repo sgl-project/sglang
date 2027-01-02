@@ -26,7 +26,6 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
 )
 from sglang.multimodal_gen.runtime.layers.linear import MergedColumnParallelLinear
 from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
-from sglang.multimodal_gen.runtime.models.dits.flux_2 import Flux2FeedForward
 from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import HiDreamO1MLP
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     MiniMaxH3MLP,
@@ -136,7 +135,7 @@ def test_linear_swiglu_static_guards():
         (1027, 5376, 14336),  # odd M, MiniMax-H3 width (SM120 128pp path)
         (4128, 3840, 10240),  # Z-Image 1024x1024 production shape (SM120 192 path)
         (4129, 3840, 1056),  # odd M >= 4096, non-192-multiple 2N=2112
-        (4608, 3072, 9216),  # FLUX.2-klein 1024x1024 production shape
+        (4608, 3072, 9216),
         (9440, 5376, 14336),  # MiniMax-H3 4-GPU Ulysses shard (SM90 c2x1_s4)
         (18880, 5376, 7168),  # MiniMax-H3 4-GPU TP2xU2 shard (SM90 c2x1_s8)
         (24576, 5376, 14336),  # Large-M 1-GPU regime (SM90 c2x1_s8)
@@ -272,7 +271,7 @@ def test_minimax_h3_mlp_mounts_unmounts_lora_and_cuda_graph():
 
 
 @requires_supported_swiglu_gpu
-@pytest.mark.parametrize("site_kind", ["zimage", "flux2", "hidream"])
+@pytest.mark.parametrize("site_kind", ["zimage", "hidream"])
 @torch.no_grad()
 def test_dit_swiglu_sites_mount_cuda_graph_and_custom_act_bypass(site_kind: str):
     device = torch.device("cuda")
@@ -283,13 +282,6 @@ def test_dit_swiglu_sites_mount_cuda_graph_and_custom_act_bypass(site_kind: str)
         )
         act_attr = "act"
         linear_attr = "w13"
-    elif site_kind == "flux2":
-        mlp = Flux2FeedForward(dim=1024, inner_dim=1024, bias=False)
-        patch_target = (
-            "sglang.multimodal_gen.runtime.models.dits.flux_2.fused_linear_swiglu"
-        )
-        act_attr = "act_fn"
-        linear_attr = "linear_in"
     else:
         mlp = HiDreamO1MLP(hidden_size=1024, intermediate_size=1024, hidden_act="silu")
         patch_target = "sglang.multimodal_gen.runtime.models.dits.hidream_o1_image.fused_linear_swiglu"
