@@ -28,6 +28,10 @@ class TestPerTokenRecorder(unittest.TestCase):
         """Decode can exceed eight times the prefill chunk size."""
         self._check_batch(48, ForwardMode.DECODE)
 
+    def test_decode_with_unresolved_request_limit(self):
+        """Record a full decode batch before the request limit is resolved."""
+        self._check_batch(4096, ForwardMode.DECODE, max_running_requests=None)
+
     def test_speculative_verification(self):
         """Each request contributes five verification rows."""
         self._check_batch(
