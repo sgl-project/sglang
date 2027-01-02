@@ -3,10 +3,11 @@
 arm with its routing bookkeeping, the kernel arm with its slot table.
 
 Cold weights. A timed step runs LAYERS layers that each own their weights (128
-experts, 0.9 GB a layer), and reads the 7 MB of every expert it hits. Where a step
-hits few experts, consecutive steps route to disjoint pools of them, so that at every
-row count at least 3.9 GB of other weights go by between two reads of the same bytes:
-15 times MI300X's 256 MB Infinity Cache. A reported time is one step: LAYERS layers.
+experts, 0.9 GB a layer at TP4), and reads the 7 MB of every expert it hits; both are
+half that at TP8 and twice that at TP2. Where a step hits few experts, consecutive
+steps route to disjoint pools of them, so that other weights of several times MI300X's
+256 MB Infinity Cache go by between two reads of the same bytes. A reported time is one
+step: LAYERS layers.
 
 Routing: a row draws its 4 experts from a pool sized so that a step hits about as
 many experts as the decode steps of MiniMax-M3.1-Flash recorded under AgentX traffic
@@ -29,21 +30,28 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
 )
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=90, stage="base-a-jit-kernel-benchmark", runner_config="amd")
+register_amd_ci(est_time=180, stage="base-a-jit-kernel-benchmark", runner_config="amd")
 
 LAYERS = 10
-# MiniMax-M3.1 at TP4, the one shape the kernel covers.
-EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 128, 6144, 768, 4
+# MiniMax-M3.1 at TP8, TP4 and TP2 and Mistral-Large-4 at TP8 and TP4: the shapes the
+# kernel covers.
+EXPERTS, HIDDEN, INTERMEDIATES, TOP_K = 128, 6144, (384, 768, 1536), 4
 # rows of a step -> the pool its rows draw experts from, sized for the experts hit;
 # 8, 16 and 32 rows hit 19, 35 and 56, as 1, 2 and 4 recorded steps hit 20, 35, 55.
 POOLS = {1: 4, 2: 16, 4: 24, 8: 26, 16: 46, 32: 64, 64: 128}
+# (alpha, clamp limit): the clamped SwiGLU-OAI of MiniMax-M3.1, the plain SwiGLU of
+# Mistral-Large-4. Each has its own gate/up kernel.
+ACTIVATIONS = {"oai": (1.702, 7.0), "plain": (None, None)}
 
 
-# LAYERS schemes over random weights of the covered shape: (scheme, layer module).
-@functools.cache
-def _layers():
+# LAYERS schemes over random weights of a covered shape: (scheme, layer module). A layer
+# on AITER's weight layout keeps nothing for triton_kernels, so each arm builds its own.
+# The weights are the same for both activations.
+@functools.lru_cache(maxsize=2)
+def _layers(intermediate: int, activation: str, provider: str):
+    alpha, limit = ACTIVATIONS[activation]
     config = MoeRunnerConfig(
-        activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=TOP_K
+        activation="silu", gemm1_alpha=alpha, gemm1_clamp_limit=limit, top_k=TOP_K
     )
     built = []
     for seed in range(LAYERS):
@@ -56,13 +64,13 @@ def _layers():
 
         # Scales near the E8M0 bias keep the outputs finite.
         weights = {
-            "w13_weight": u8((EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2)),
-            "w2_weight": u8((EXPERTS, HIDDEN, INTERMEDIATE // 2)),
+            "w13_weight": u8((EXPERTS, 2 * intermediate, HIDDEN // 2)),
+            "w2_weight": u8((EXPERTS, HIDDEN, intermediate // 2)),
             "w13_weight_scale": u8(
-                (EXPERTS, 2 * INTERMEDIATE, HIDDEN // 32), low=116, high=122
+                (EXPERTS, 2 * intermediate, HIDDEN // 32), low=116, high=122
             ),
             "w2_weight_scale": u8(
-                (EXPERTS, HIDDEN, INTERMEDIATE // 32), low=116, high=122
+                (EXPERTS, HIDDEN, intermediate // 32), low=116, high=122
             ),
         }
         scheme = QuarkW4A4MXFp4MoE(
@@ -75,7 +83,10 @@ def _layers():
                 name, torch.nn.Parameter(tensor, requires_grad=False)
             )
         scheme.create_moe_runner(layer, config)
+        if provider == "triton":
+            scheme._prepare_w4a16_experts_gfx942 = lambda *args, **kwargs: None
         scheme.process_weights_after_loading(layer)
+        assert (scheme._w4a16_experts is None) == (provider == "triton")
         built.append((scheme, layer))
     return built
 
@@ -101,9 +112,12 @@ def _batch(rows: int, seed: int, turn: int) -> StandardDispatchOutput:
     )
 
 
+# The width and the activation are the outer axes: _layers keeps the weights of one pair.
+@marker.parametrize("intermediate", list(INTERMEDIATES))
+@marker.parametrize("activation", list(ACTIVATIONS))
 @marker.parametrize("rows", list(POOLS), [1, 8, 32])
 @marker.benchmark("provider", ["triton", "flydsl"], gate=["flydsl"])
-def benchmark(rows: int, provider: str):
+def benchmark(rows: int, activation: str, intermediate: int, provider: str):
     hip = current_arch().hip
     if hip is None or hip.gcn_arch != "gfx942":
         marker.skip("requires gfx942")
@@ -111,9 +125,7 @@ def benchmark(rows: int, provider: str):
         import triton_kernels  # noqa: F401
     except ImportError:
         marker.skip("requires triton_kernels")
-    layers = _layers()
-    kernels = [scheme._w4a16_experts for scheme, _ in layers]
-    assert all(kernel is not None for kernel in kernels)
+    layers = _layers(intermediate, activation, provider)
     turns = EXPERTS // POOLS[rows]
     batches = [
         [_batch(rows, seed=1000 * rows + i, turn=turn) for i in range(LAYERS)]
@@ -125,13 +137,7 @@ def benchmark(rows: int, provider: str):
         for (scheme, layer), batch in zip(layers, batches[next(calls) % turns]):
             scheme.apply_weights(layer, batch)
 
-    try:
-        for (scheme, _), kernel in zip(layers, kernels):
-            scheme._w4a16_experts = kernel if provider == "flydsl" else None
-        return marker.do_bench(step, disable_log_bandwidth=True)
-    finally:
-        for (scheme, _), kernel in zip(layers, kernels):
-            scheme._w4a16_experts = kernel
+    return marker.do_bench(step, disable_log_bandwidth=True)
 
 
 if __name__ == "__main__":
