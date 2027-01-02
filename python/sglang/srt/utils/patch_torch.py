@@ -83,6 +83,8 @@ def register_sgl_tp_rank(rank: int):
 
 def _reduce_tensor_modified(*args, **kwargs):
     output_fn, output_args = reductions._reduce_tensor_original(*args, **kwargs)
+    if output_fn is not reductions.rebuild_cuda_tensor:
+        return output_fn, output_args
     output_args = _modify_tuple(
         output_args, _REDUCE_TENSOR_ARG_DEVICE_INDEX, _device_to_uuid
     )
@@ -91,7 +93,11 @@ def _reduce_tensor_modified(*args, **kwargs):
 
 def _rebuild_cuda_tensor_modified(*args):
     args = _modify_tuple(args, _REDUCE_TENSOR_ARG_DEVICE_INDEX, _device_from_maybe_uuid)
-    return reductions._rebuild_cuda_tensor_original(*args)
+    # A receiver that did not apply the patch still has torch's own function.
+    rebuild = getattr(
+        reductions, "_rebuild_cuda_tensor_original", reductions.rebuild_cuda_tensor
+    )
+    return rebuild(*args)
 
 
 def _reduce_mlu_tensor(tensor):
