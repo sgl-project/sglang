@@ -255,7 +255,12 @@ def decode_chunks(
 
 
 @torch.no_grad()
-def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
+def stitch_tiles(
+    tiles: Sequence[torch.Tensor],
+    plan: TilePlan,
+    *,
+    use_cuda: bool = False,
+) -> torch.Tensor:
     """Hann-blend [C, T, H, W] tiles in frame chunks to bound memory."""
     height, width = plan.frame_hw
     scale = plan.tiling_scale
@@ -271,6 +276,45 @@ def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
         and first.dtype == torch.uint8
         and first.shape[-2:] == out.shape[-2:]
     )
+    if (
+        use_cuda
+        and not full_tile
+        and first.device.type == "cpu"
+        and first.dtype == torch.uint8
+        and torch.cuda.is_available()
+    ):
+        dev = torch.device("cuda", torch.cuda.current_device())
+        hr_h, hr_w = first.shape[2], first.shape[3]
+        out_h, out_w = height * scale, width * scale
+        window = tile_hann_window(hr_h, hr_w, dev)[None, None]
+        weight_acc = torch.zeros(1, 1, out_h, out_w, device=dev)
+        for top in plan.pixel_grid.tops:
+            for left in plan.pixel_grid.lefts:
+                y, x = top * scale, left * scale
+                weight_acc[:, :, y : y + hr_h, x : x + hr_w] += window
+        covered = weight_acc > 0
+        safe_weight = torch.where(covered, weight_acc, torch.ones_like(weight_acc))
+        gpu_chunk = max(STITCH_FRAME_CHUNK, 16)
+        for start in range(0, frames, gpu_chunk):
+            stop = min(start + gpu_chunk, frames)
+            pred_acc = torch.zeros(channels, stop - start, out_h, out_w, device=dev)
+            tile_idx = 0
+            for top in plan.pixel_grid.tops:
+                for left in plan.pixel_grid.lefts:
+                    y, x = top * scale, left * scale
+                    tile_gpu = (
+                        tiles[tile_idx][:, start:stop]
+                        .to(dev, non_blocking=True)
+                        .float()
+                    )
+                    pred_acc[:, :, y : y + hr_h, x : x + hr_w] += tile_gpu * window
+                    tile_idx += 1
+            blended = torch.where(
+                covered, pred_acc / safe_weight, torch.zeros_like(pred_acc)
+            )
+            out[:, start:stop].copy_(blended.clamp_(0, 255).to(torch.uint8).cpu())
+        return out
+
     if full_tile:
         # Preserve the FP32 multiply and divide: rounding before the uint8 cast
         # can make the blended pixel one less than the original value.

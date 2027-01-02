@@ -11,6 +11,7 @@ import torch
 from sglang.multimodal_gen.configs.sample.kandinsky6_sr_resolution import (
     resolve_target_hw,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_group_coordinator,
     get_local_torch_device,
@@ -22,6 +23,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.models.vaes.common import (
     can_install_spatial_shard_parallel_decode,
     has_decode_parallel_world,
+)
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_fast_path,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
@@ -346,6 +350,7 @@ class Kandinsky6SRDenoisingStage(DenoisingStage):
         ) as transformer:
             assert transformer is not None
             self.transformer = transformer
+            self._maybe_toggle_quality_fusions(batch)
             total = spec.num_steps * len(chunks)
             with self.progress_bar(
                 total=total, batch=batch, desc="Kandinsky6 SR denoising"
@@ -363,7 +368,10 @@ class Kandinsky6SRDenoisingStage(DenoisingStage):
                     spec=spec,
                     device=device,
                     step_context=lambda step: set_forward_context(
-                        current_timestep=step, attn_metadata=None, forward_batch=batch
+                        current_timestep=step,
+                        attn_metadata=None,
+                        forward_batch=batch,
+                        quality=batch.quality,
                     ),
                     on_step=on_step,
                 )
@@ -412,13 +420,14 @@ class Kandinsky6SRDecodeStage(PipelineStage):
         ) as vae:
             assert vae is not None
             self.vae = vae
-            tiles = decode_chunks(
-                denoised,
-                vae,
-                scaling_factor=vae.scaling_factor,
-                device=device,
-                group=group,
-            )
+            with use_vae_fast_path(vae, quality_allows(batch.quality, "lossless")):
+                tiles = decode_chunks(
+                    denoised,
+                    vae,
+                    scaling_factor=vae.scaling_factor,
+                    device=device,
+                    group=group,
+                )
         batch.extra[SR_TILES_KEY] = tiles
         return batch
 
@@ -438,7 +447,9 @@ class Kandinsky6SROutputStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         tiles = batch.extra.pop(SR_TILES_KEY)
         plan = batch.extra.pop(SR_PLAN_KEY)
-        video = stitch_tiles(tiles, plan)
+        video = stitch_tiles(
+            tiles, plan, use_cuda=quality_allows(batch.quality, "lossless")
+        )
         del tiles
 
         requested_hw = batch.extra.pop(SR_REQUESTED_HW_KEY, None)
