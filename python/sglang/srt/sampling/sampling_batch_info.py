@@ -12,7 +12,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     CustomLogitProcessor,
 )
-from sglang.srt.sampling.logit_bias import LogitBiasRows
+from sglang.srt.sampling.logit_bias import LogitBiasStage
 from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.interface import WatermarkPrefill, WatermarkRows
@@ -113,7 +113,7 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
     watermark: Optional[WatermarkRows] = None
     request_filtered_rows: Optional[torch.Tensor] = None
     # The rows' logit_bias entries, None unless some row has a logit_bias.
-    logit_bias: Optional[LogitBiasRows] = None
+    logit_bias: Optional[LogitBiasStage] = None
 
     # The stages' inputs, built from the step's requests.
     # The step's grammar objects, None when no request has one (see grammar_mask.py).
@@ -195,7 +195,7 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
         sampling_seeds: Optional[torch.Tensor] = None,
         penalties: Optional[PenaltyRows] = None,
         watermark: Optional[WatermarkRows] = None,
-        logit_bias: Optional[LogitBiasRows] = None,
+        logit_bias: Optional[LogitBiasStage] = None,
         facts: SamplingFacts = SamplingFacts(),
     ) -> SamplingBatchInfo:
         """Build one launch's sampling state from the pool-gathered columns and
