@@ -2613,6 +2613,21 @@ class OpenAIServingChat(OpenAIServingBase):
         if reasoning_effort is not None:
             request.reasoning_effort = reasoning_effort
 
+    def prepare_generations(
+        self, conversations: list[list[dict]], **options
+    ) -> list[GenerateReqInput]:
+        """Render independent conversations for the offline engine."""
+        options.setdefault("model", self.tokenizer_manager.served_model_name)
+        rendered = []
+        for messages in conversations:
+            request = ChatCompletionRequest(messages=messages, **options)
+            error = self._validate_request(request)
+            if error:
+                raise ValueError(error)
+            generation, _ = self._convert_to_internal_request(request)
+            rendered.append(generation)
+        return rendered
+
     def _convert_to_internal_request(
         self,
         request: ChatCompletionRequest,
