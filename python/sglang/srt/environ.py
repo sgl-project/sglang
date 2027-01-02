@@ -394,6 +394,13 @@ class Envs:
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
+    # ROCm gfx950: run each Qwen4 hyper-connection boundary of a batch of
+    # MIN..MAX rows as one fused Triton seam (combine + norm + low-rank mix).
+    # Validated up to 193 rows; the kernel accepts up to 256.
+    # With SGLANG_ROCM_GFX950_HC also set, the seam takes these rows and that path the rest.
+    SGLANG_ENABLE_QWEN4_HC_SEAM = EnvBool(False)
+    SGLANG_QWEN4_HC_SEAM_MIN_ROWS = EnvInt(1)
+    SGLANG_QWEN4_HC_SEAM_MAX_ROWS = EnvInt(193)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives

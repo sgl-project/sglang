@@ -12,6 +12,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill,
     hc_mix_prefill_supported,
 )
+from sglang.kernels.ops.gemm import hc_seam as _hc_seam
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -21,7 +22,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, print_info_once
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
@@ -88,6 +89,11 @@ class _PendingCombine(NamedTuple):
 @lru_cache(None)
 def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
+
+
+# Stands in for the normalized residual of a stage whose read ran the seam: the
+# residuals' gate slot then holds the finished fp32 combine gate, not partials.
+SEAM_NORMED = torch.empty(0)
 
 
 class _HcInjectLogits(NamedTuple):
@@ -388,6 +394,57 @@ class GatedResidual(nn.Module):
         # on NPU with compatible dependencies.
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+        # First and last row count the fused HC seam (kernels/ops/gemm/hc_seam.py)
+        # takes; None where it is off. gfx950 only, where it is validated.
+        self._seam_rows = None
+        if (
+            use_mix
+            and envs.SGLANG_ENABLE_QWEN4_HC_SEAM.get()
+            and self.hc_count == _hc_seam.HC
+            and self.hidden_size == _hc_seam.HS
+            and self.config.hc_lowrank == _hc_seam.LOWRANK
+            and self.config.hc_per_branch_norm
+            and is_gfx95_supported()
+        ):
+            self._seam_rows = (
+                envs.SGLANG_QWEN4_HC_SEAM_MIN_ROWS.get(),
+                envs.SGLANG_QWEN4_HC_SEAM_MAX_ROWS.get(),
+            )
+            print_info_once(f"Qwen4 HC seam on, row window {self._seam_rows}.")
+
+    def _seam_ok(self, hyper_input: torch.Tensor) -> bool:
+        if self._seam_rows is None or torch.compiler.is_compiling():
+            return False
+        rows = hyper_input.shape[0]
+        min_rows, max_rows = self._seam_rows
+        return min_rows <= rows <= max_rows and _hc_seam.hc_seam_supported(
+            rows, hyper_input
+        )
+
+    def _seam_weights(self):
+        inject = self.block_inject_weight
+        return (
+            self.hc_norm.weight,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            inject.weight if inject is not None else None,
+            self.config.rms_norm_eps,
+        )
+
+    def seam_combine_mix(
+        self,
+        block_output: torch.Tensor,
+        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+    ):
+        """The previous stage's combine fused with this stage's read, when the
+        previous stage's read ran the seam; None to take the separate path."""
+        hyper_input, normed, gate = residuals
+        if normed is not SEAM_NORMED or gate is None or not self._seam_ok(hyper_input):
+            return None
+        residual, mixed, gate = _hc_seam.hc_seam(
+            block_output.contiguous(), hyper_input, gate, *self._seam_weights()
+        )
+        return mixed, (residual, SEAM_NORMED, gate)
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -629,6 +686,11 @@ class GatedResidual(nn.Module):
         None makes ``mix`` compute whichever one its path needs.
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
+        if prepared_norm is None and self._seam_ok(hyper_input):
+            _, mixed_input, gate = _hc_seam.hc_seam(
+                None, hyper_input, None, *self._seam_weights()
+            )
+            return mixed_input, (hyper_input, SEAM_NORMED, gate)
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
@@ -827,7 +889,11 @@ class GatedResidual(nn.Module):
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
-        hyper_input, _, partials = residuals
+        hyper_input, normed, partials = residuals
+        # A seam read's gate slot holds its finished gate, not inject logits or
+        # gate partials: check the marker before the fused, SM100 and SM120 branches.
+        if normed is SEAM_NORMED:
+            return self.combine(block_output, residuals), None
         if isinstance(partials, (_HcInjectLogits, _HcCombineLogits)):
             return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
@@ -896,6 +962,12 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if hyper_input_normed is SEAM_NORMED:
+            if block_output.shape[0] == 0:
+                return hyper_input.to(self.params_dtype)
+            return _hc_seam.hc_gated_combine(
+                block_output.contiguous(), hyper_input, partials
+            )
         if isinstance(partials, _HcInjectLogits):
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
