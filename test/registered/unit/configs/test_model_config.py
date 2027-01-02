@@ -131,6 +131,25 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
 
 
 class TestDraftModelConfig(CustomTestCase):
+    def test_eagle3_llama_alias_maps_only_for_the_draft(self):
+        cases = [
+            # (is_draft_model, expected architecture)
+            (True, "LlamaForCausalLMEagle3"),
+            (False, "Eagle3LlamaForCausalLM"),
+        ]
+        with TemporaryDirectory() as checkpoint:
+            LlamaConfig(architectures=["Eagle3LlamaForCausalLM"]).save_pretrained(
+                checkpoint
+            )
+            for is_draft_model, expected in cases:
+                with self.subTest(is_draft_model=is_draft_model):
+                    config = ModelConfig(
+                        model_path=checkpoint,
+                        is_draft_model=is_draft_model,
+                        speculative_algorithm="EAGLE3",
+                    )
+                    self.assertEqual(config.hf_config.architectures, [expected])
+
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
         """A draft whose layer_types mix sliding and full layers keeps a single
         non-hybrid draft model config unless matched by the listed rules."""
