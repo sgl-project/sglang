@@ -28,7 +28,16 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from sglang.srt.arg_groups.choices import add_cp_kv_layout_choices
 from sglang.srt.live_update.lifecycle import Stage, mark_stage
@@ -158,6 +167,17 @@ class ContextParallelStrategy(ABC):
         stream: Optional[Any] = None,
     ) -> Any:
         """Gather rank-local KV payloads back to full token order."""
+
+    def gather_kv_cache_many(
+        self,
+        parts: Sequence[Any],
+        forward_batch: ForwardBatch,
+        stream: Optional[Any] = None,
+    ) -> Tuple[Any, ...]:
+        """Gather multiple rank-local KV/projection payloads in global token order."""
+        return tuple(
+            self.gather_kv_cache(part, forward_batch, stream) for part in parts
+        )
 
     def local_q_indices(self, num_tokens: int, forward_batch: ForwardBatch) -> Any:
         raise NotImplementedError(
