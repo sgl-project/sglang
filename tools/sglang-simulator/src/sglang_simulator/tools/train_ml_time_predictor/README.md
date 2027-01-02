@@ -19,24 +19,26 @@ For real data, replace `--data-root` with a [collection](../collect_baseline/REA
 directory. The trainer reads TP0 and the scheduler files tagged `-ADP<rank>`
 and joins records by collection directory and native forward step ID. One complete
 step contributes one label (the longest synchronized rank duration). Incomplete
-groups are counted and skipped. Older files without step IDs retain their original
-rank-local semantics. Repeat `--data-root` for more cases, or
+groups are counted and skipped. Native steps with IDs use the [attention DP](#attention-dp)
+model. Files without step IDs use rank-local batch training. Repeat `--data-root` for more cases, or
 pass explicit files for a different rank selection. Use data collected for the
 same target model, hardware and serving configuration.
 
-The default filter keeps EXTEND (`forward_mode=1`) steps with nonempty batches and
-finite latencies in `(0, 30]` seconds. Use `--forward-modes 1 2` to include DECODE,
+The trainer keeps nonempty steps with finite latencies in `(0, 30]` seconds.
+DP training includes EXTEND and DECODE by default. Rank-local training defaults
+to EXTEND. Use `--forward-modes 1 2` to select both,
 or `--forward-modes 1 2 3` to include EXTEND, DECODE, and MIXED batches, and
 `--max-latency` to change the upper bound. Malformed records fail with their
 file and line; skipped row counts are included in the summary.
 
-Training shares the simulator's feature extractor and uses monotonic
-HistGradientBoosting regressors. Choose the batch feature schema with
+### Rank-local batches
+
+Training shares the simulator's feature extractor. The default fit uses
+HistGradientBoosting regressors with monotonic constraints. Choose the batch feature schema with
 `--feature-schema`:
 
 - `v1` (default, 18 features): pooled batch totals (`batch_size`, `sum_extend`,
-  `sum_past`, attention FLOPs, `is_decode`, `is_prefill`; grouped attention-DP
-  collections add 6 rank/work features). Sufficient for pure prefill or pure
+  `sum_past`, attention FLOPs, `is_decode`, `is_prefill`). Sufficient for pure prefill or pure
   decode deployments.
 - `v2` (24 features): extends `v1` with 6 prefill/decode decomposition features
   (`num_decode_reqs`, `num_prefill_reqs`, `sum_decode_past`,
@@ -45,7 +47,7 @@ HistGradientBoosting regressors. Choose the batch feature schema with
   (mixed-batch) serving and high-cache-hit multi-turn workloads where a pure
   `EXTEND` step can have 1-token uncached tails.
 
-The new or empty output directory receives:
+With the default fit, the new or empty output directory receives:
 
 - `latency_model_hgbmono_l2.pkl`: squared-error model.
 - `latency_model_hgbmono_p50.pkl`: median-quantile model.
@@ -67,7 +69,7 @@ seconds. Use `--forward-modes 1 2 --fit phase-log` to fit separate log-latency
 models for decode and prefill. A verify step uses the decode model even when it
 checks multiple tokens per request. A mixed prefill/decode step uses prefill.
 Training and inference use the same `is_decode` feature to select the model.
-Phase fitting requires training samples of both kinds.
+`phase-log` requires training samples of both kinds.
 
 ```bash
 sglang-simulator-train \
@@ -120,3 +122,69 @@ into the simulator configuration:
 Use the same scikit-learn version for training and inference, and load only
 trusted joblib files. Before production use, validate the selected model on
 independent step data and complete simulator workloads.
+
+### Attention DP
+
+The trainer detects native DP records by `step_id` and groups all ranks,
+including idle ones. It trains one regressor per available phase and writes
+`latency_model_dp.pkl`. Retrain from the original JSONL when replacing an older
+DP model. The batch flags `--loss` and `--fit` do not apply to DP.
+
+```bash
+sglang-simulator-train --data-root /data/train --test-data-root /data/validation \
+  --out-dir /data/dp-model
+```
+
+Point the ML predictor's `database_path` at the resulting file. For disaggregated
+serving, train separately on each role's collection. Set `prefill_database_path`
+for prefill and `database_path` for decode. Use a single-phase model only for
+that phase.
+
+- Prefill and mixed steps use a nonnegative robust fit to token and attention
+  work, using both the total and the peak across ranks. Absolute-error trees
+  correct its residuals.
+- Decode uses total and peak per-rank request counts, mean KV length per
+  request, and the largest total KV length on any rank. Each request counts
+  once during speculative verification. Collect traces with the target
+  speculative settings and vary KV lengths across ranks at each batch size.
+
+### CUDA Graph buckets
+
+For attention DP, configure padding independently for Prefill and Decode.
+The collector omits buckets from JSONL. Query each GPU server before shutdown.
+
+```bash
+curl -fsS http://127.0.0.1:30000/server_info \
+  -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" | \
+  python -c '
+import json, sys
+info = json.load(sys.stdin)
+print("Prefill", info["cuda_graph_config"]["prefill"])
+print("Decode padding disabled", info["disable_cuda_graph_padding"])
+for worker in info["internal_states"]:
+    print("Decode", worker["decode_cuda_graph_bs"])'
+```
+
+- **Prefill** uses new tokens per rank. Check the configured `bs` against
+  the capture log for capacity limits and TP/CP alignment.
+- **Decode** uses requests per rank. Use the captured sizes if workers
+  agree and padding is enabled.
+
+Pass only the applicable flags. Omit a flag to use the actual peak for
+that phase, including when capture is disabled or sizes are unknown.
+
+```bash
+sglang-simulator-train --data-root /data/train --out-dir /data/dp-model \
+  --cuda-graph-bs-prefill 16 32 64 128 --cuda-graph-bs-decode 1 2 4
+```
+
+The trainer saves the buckets in `latency_model_dp.pkl` and `summary.json`.
+Simulation uses the saved buckets regardless of launch flags. Only the
+peak count rounds up on eligible steps. Totals and KV lengths stay unchanged.
+Collect examples across the full range of per-rank batch sizes.
+
+Include balanced loads, idle ranks, uneven final chunks and concentrated
+decode batches. Match the target hardware, model, parallel sizes, chunk limits
+and graph settings. Prefer independent request groups for `--test-data-root`.
+Without those data, the 50/50 split runs within each case and phase, keeping
+at least one training step per phase.

@@ -23,13 +23,18 @@ def prepare_chunk_indices(
 ) -> torch.LongTensor:
     if max_num_chunks is None and not torch.compiler.is_compiling():
         # Faster than the tensor-op table below for batches of a few sequences.
-        indices = torch.cat(
-            [
-                torch.arange(n)
-                for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
-            ]
+        chunk_counts = triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
+        if not chunk_counts:
+            # An empty batch has no chunks, and torch.cat would reject the empty list.
+            return cu_seqlens.new_empty((0, 2))
+        indices = torch.cat([torch.arange(n) for n in chunk_counts])
+        # Number chunks by sequence, so zero-length sequences keep their ids.
+        seq_ids = torch.repeat_interleave(
+            torch.arange(len(chunk_counts)),
+            torch.tensor(chunk_counts, dtype=torch.long),
+            output_size=indices.numel(),
         )
-        return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
+        return torch.stack([seq_ids, indices], 1).to(cu_seqlens)
 
     chunks_per_sequence = triton.cdiv(prepare_lens(cu_seqlens), chunk_size)
     index_dtype = torch.int64 if torch.compiler.is_compiling() else cu_seqlens.dtype

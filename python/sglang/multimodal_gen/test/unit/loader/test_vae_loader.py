@@ -45,8 +45,8 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     keep_checkpoint_mapped,
     load_model_state_dict,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_budget,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.models.vaes import wanvae
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_dc import AutoencoderDC
@@ -607,10 +607,11 @@ class TestVAELoader(unittest.TestCase):
         with (
             patch.dict(os.environ, {"SGLANG_USE_RUNAI_MODEL_STREAMER": "0"}),
             patch.object(vae_loader.current_platform, "is_cuda", return_value=True),
+            patch.object(torch.version, "hip", None),
             patch.object(
                 torch.cuda,
-                "get_device_name",
-                return_value="NVIDIA B200",
+                "get_device_capability",
+                return_value=(10, 0),
             ) as gpu,
         ):
             self.assertTrue(allows())
@@ -627,7 +628,13 @@ class TestVAELoader(unittest.TestCase):
                 self.assertFalse(allows())
             with patch.dict(args.component_weights_paths, vae="other"):
                 self.assertFalse(allows())
-            gpu.return_value = "NVIDIA GB200"
+            gpu.return_value = (10, 3)
+            self.assertTrue(allows())
+            with patch.object(torch.version, "hip", "6.3.0"):
+                self.assertFalse(allows())
+            gpu.return_value = (9, 0)
+            self.assertFalse(allows())
+            gpu.return_value = (12, 0)
             self.assertFalse(allows())
 
     def test_wan_partial_checkpoint_filter_only_skips_disabled_towers(self):

@@ -1173,6 +1173,9 @@ pub struct SamplingParams {
     /// /v1/messages when thinking is active).
     #[prost(bool, optional, tag = "30")]
     pub ignore_stop_in_reasoning: ::core::option::Option<bool>,
+    /// Stop only on stop_token_ids, ignoring model/tokenizer EOS token IDs.
+    #[prost(bool, optional, tag = "31")]
+    pub stop_token_ids_only: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {
@@ -1530,12 +1533,18 @@ pub struct GenerateStreamError {
     #[prost(uint32, optional, tag = "2")]
     pub index: ::core::option::Option<u32>,
 }
-/// One item of the gRPC Generate stream: a frame, or one request's failure
-/// (the stream continues — other batch items may still be running). On HTTP
-/// the same failure is an in-stream SSE error frame.
+/// Emitted once when prefill first schedules a single-request stream under
+/// deferred decode allocation (`prefill_start`), signaling external routers to
+/// dispatch decode. Batch Generate streams omit this notification.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefillStarted {}
+/// One item of the gRPC Generate stream: a frame, one request's failure
+/// (the stream continues — other batch items may still be running), or a
+/// prefill-start notification. On HTTP the failure is an in-stream SSE error
+/// frame and prefill-start notifications are not emitted.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenerateStreamItem {
-    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2")]
+    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2, 3")]
     pub item: ::core::option::Option<generate_stream_item::Item>,
 }
 /// Nested message and enum types in `GenerateStreamItem`.
@@ -1546,6 +1555,8 @@ pub mod generate_stream_item {
         Frame(super::GenerateResponse),
         #[prost(message, tag = "2")]
         Error(super::GenerateStreamError),
+        #[prost(message, tag = "3")]
+        PrefillStarted(super::PrefillStarted),
     }
 }
 /// One media item's source and per-item hints. Unknown keys are an error: a
@@ -3723,8 +3734,7 @@ pub struct WeightGroupResponse {
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
 }
-/// `/remote_instance_transfer_engine_info?rank=N` (and its deprecated alias
-/// `/get_remote_instance_transfer_engine_info`): the transfer-engine info a
+/// `/remote_instance_transfer_engine_info?rank=N`: the transfer-engine info a
 /// rank registered with this node's engine-info bootstrap server, proxied.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RemoteInstanceTransferEngineInfoRequest {
@@ -4013,7 +4023,7 @@ pub struct GetModelInfoResponse {
     #[prost(bool, tag = "4")]
     pub is_generation: bool,
     /// The launch-time `--preferred-sampling-params` object, or null when unset.
-    /// JSON carries the object itself (the HTTP `/get_model_info` shape); the
+    /// JSON carries the object itself (the HTTP `/model_info` shape); the
     /// protobuf field holds it as JSON text.
     #[prost(string, optional, tag = "5")]
     pub preferred_sampling_params: ::core::option::Option<::prost::alloc::string::String>,
@@ -4140,6 +4150,11 @@ pub struct DeploymentInfo {
     /// `KvEvents`: the block size, in tokens, of their block hashes.
     #[prost(uint32, optional, tag = "21")]
     pub grpc_kv_events_block_size: ::core::option::Option<u32>,
+    /// PD disaggregation decode KV allocation policy (`early`, `prefill_start`,
+    /// `prefill_complete`).
+    #[prost(string, optional, tag = "22")]
+    pub disaggregation_decode_allocation_policy:
+        ::core::option::Option<::prost::alloc::string::String>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.

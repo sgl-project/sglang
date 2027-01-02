@@ -3,11 +3,10 @@ export const config = {
   supportedHardware: ["h200", "h100", "rtx5090", "rtxpro6000", "xeon"],
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
-    { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "consumer" },
+    { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "blackwell" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
   ],
   runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
@@ -78,7 +77,9 @@ export const config = {
         : resource.autoTopology(s);
       const errors = resource.validateTopology(s, topology);
       const flags = ["--model-path {{MODEL_NAME}}"];
-      if (s.hw !== "xeon" && Number(s.gpus_per_node) > 1) flags.push(`--num-gpus ${s.gpus_per_node}`, "--tp-size 1", `--ulysses-degree ${topology.ulysses_degree}`, `--ring-degree ${topology.ring_degree}`);
+      if (s.hw !== "xeon" && Number(s.gpus_per_node) > 1) flags.push(`--num-gpus ${s.gpus_per_node}`);
+      if (s.hw !== "xeon" && topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
+      if (s.hw !== "xeon" && topology.ring_degree > 1) flags.push(`--ring-degree ${topology.ring_degree}`);
       if (s.hw !== "xeon" && (topology.cfg_degree || 1) > 1) flags.push(`--cfg-parallel-size ${topology.cfg_degree}`);
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
       return {

@@ -294,47 +294,6 @@ class TestBoundaryIntegrations(unittest.TestCase):
                         rows_seen, [3] * 4 if mode is ForwardMode.DECODE else []
                     )
 
-    @staticmethod
-    def _qwen3_decode_quant_formats(
-        qkv_proj, gate_up_proj, num_tokens, compiling=False
-    ):
-        from sglang.srt import batch_invariant_ops
-        from sglang.srt.layers.quantization import fp8_activation
-        from sglang.srt.models import qwen3
-
-        exec_ = SimpleNamespace(
-            deterministic=SimpleNamespace(
-                rl_on_policy_target=None, enable_deterministic_inference=False
-            )
-        )
-        boundary = SimpleNamespace(reads_quantized=lambda fb: True)
-        layer = SimpleNamespace(
-            attn_boundary=boundary,
-            ffn_boundary=boundary,
-            self_attn=SimpleNamespace(qkv_proj=qkv_proj),
-            mlp=SimpleNamespace(gate_up_proj=gate_up_proj),
-            _decode_quant_formats=None,
-        )
-        with (
-            patch.object(qwen3, "_use_aiter", True),
-            patch.object(qwen3, "_is_gfx95", True),
-            patch.object(qwen3, "aiter_takes_fp8_group_input", lambda linear: True),
-            patch.object(qwen3, "get_exec", lambda: exec_),
-            patch.object(fp8_activation, "get_exec", lambda: exec_),
-            patch.object(
-                fp8_activation, "get_lora", lambda: SimpleNamespace(enable_lora=False)
-            ),
-            patch.object(
-                batch_invariant_ops, "is_batch_invariant_mode_enabled", lambda: False
-            ),
-            patch("torch.compiler.is_compiling", lambda: compiling),
-        ):
-            return qwen3.Qwen3DecoderLayer._quant_formats(
-                layer,
-                SimpleNamespace(forward_mode=ForwardMode.DECODE),
-                torch.arange(num_tokens),
-            )
-
 
 if __name__ == "__main__":
     unittest.main()
