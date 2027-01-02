@@ -611,19 +611,31 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
         # Only those o_proj outputs come from the persistent symmetric
         # buffer; small push RS keeps the regular graph allocator.
         _sp_inner_o_proj_forward = o_proj.forward
+        has_apply_into = getattr(o_proj.quant_method, "apply_into", None) is not None
 
         def _sp_o_proj_forward(x, *args, **kwargs):
             output_rows = x.shape[0]
             if k3_sp_collective.requires_symmetric_rs(
                 output_rows, x.device, x.element_size()
             ):
-                output = k3_sp_collective.get_o_proj_output_buffer(
-                    output_rows, x.dtype, o_proj.output_size
-                )
-                result = _sp_inner_o_proj_forward(
-                    x, *args, output_tensor=output[: x.shape[0]], **kwargs
-                )
-                k3_sp_collective.register_o_proj_output(result[0], output)
+                if has_apply_into:
+                    output = k3_sp_collective.get_o_proj_output_buffer(
+                        output_rows, x.dtype, o_proj.output_size
+                    )
+                    result = _sp_inner_o_proj_forward(
+                        x, *args, output_tensor=output[:output_rows], **kwargs
+                    )
+                    k3_sp_collective.register_o_proj_output(result[0], output)
+                    return result
+                result = _sp_inner_o_proj_forward(x, *args, **kwargs)
+                if result[0].dtype == torch.bfloat16:
+                    output = k3_sp_collective.get_o_proj_output_buffer(
+                        output_rows, result[0].dtype, o_proj.output_size
+                    )
+                    dst = output[:output_rows]
+                    dst.copy_(result[0])
+                    k3_sp_collective.register_o_proj_output(dst, output)
+                    return (dst, *result[1:])
                 return result
             return _sp_inner_o_proj_forward(x, *args, **kwargs)
 
