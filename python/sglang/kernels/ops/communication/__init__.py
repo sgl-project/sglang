@@ -19,6 +19,14 @@ register_op(
     target="sglang.kernels.ops.communication.dspark_sharded_accept:accept_sampling_sharded",
 )
 
+# DeepSeek-V4.1-Flash routed experts with the EP4 gather and combine fused in (SM90).
+register_op(
+    "communication.dsv41_fused_comm_moe",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    target="sglang.kernels.ops.communication.dsv41_fused_comm_moe:run_split",
+)
+
 register_op(
     "communication.dcp_a2a_lse_reduce_hip",
     KernelBackend.JIT,
