@@ -1001,3 +1001,249 @@ def test_auto_residency_req_roundtrips_over_ipc_wire(action):
     req = AutoResidencyReq(action=action)
     decoded = decode_message(encode_message(req), local_types())
     assert decoded == req
+
+
+def test_ci_warmup_sampling_params_injection_shapes_and_overrides(tmp_path):
+    """CI server harness injects each case's representative workload shape for
+    auto-residency pipelines, preserves shared quality defaults without
+    clobbering explicit overrides, and skips pipelines that opt out."""
+    import json
+    import shlex
+
+    from sglang.multimodal_gen.test.server.testcase_configs import (
+        DiffusionSamplingParams,
+        DiffusionServerArgs,
+        DiffusionTestCase,
+        case_warmup_sampling_params,
+        inject_case_warmup_sampling_params,
+    )
+
+    wan_dir = tmp_path / "wan_model"
+    (wan_dir / "transformer").mkdir(parents=True)
+    (wan_dir / "vae").mkdir(parents=True)
+    (wan_dir / "model_index.json").write_text(
+        json.dumps({"_class_name": "WanPipeline", "_diffusers_version": "0.35.0"})
+    )
+
+    # Video case with omitted num_frames resolves seconds * fps and merges with
+    # a shared quality-only --warmup-sampling-params flag.
+    video_case = DiffusionTestCase(
+        id="wan_t2v",
+        server_args=DiffusionServerArgs(
+            model_path=str(wan_dir),
+            modality="video",
+        ),
+        sampling_params=DiffusionSamplingParams(
+            output_size="832x480",
+            seconds=2,
+            fps=16,
+            extras={"num_inference_steps": 20, "ignored_extra": True},
+        ),
+    )
+    injected = inject_case_warmup_sampling_params(
+        '--model-type diffusion --warmup-sampling-params \'{"quality":"lossless"}\'',
+        video_case,
+    )
+    tokens = shlex.split(injected)
+    payload = json.loads(tokens[tokens.index("--warmup-sampling-params") + 1])
+    assert payload == {
+        "width": 832,
+        "height": 480,
+        "num_frames": 32,
+        "fps": 16,
+        "num_inference_steps": 20,
+        "quality": "lossless",
+    }
+
+    # Explicit shape overrides are not clobbered by case defaults.
+    explicit = inject_case_warmup_sampling_params(
+        '--model-type diffusion --warmup-sampling-params \'{"width":512,"height":512}\'',
+        video_case,
+    )
+    explicit_tokens = shlex.split(explicit)
+    assert json.loads(
+        explicit_tokens[explicit_tokens.index("--warmup-sampling-params") + 1]
+    ) == {"width": 512, "height": 512}
+
+    # Image case sets num_frames=1 and preserves multi-image reference count.
+    image_case = DiffusionTestCase(
+        id="qwen_edit",
+        server_args=DiffusionServerArgs(
+            model_path="offline/qwen-image",
+            modality="image",
+            extras=["--pipeline-class-name", "QwenImagePipeline"],
+        ),
+        sampling_params=DiffusionSamplingParams(
+            output_size="1024x1024",
+            image_path=["a.png", "b.png"],
+        ),
+    )
+    image_params = case_warmup_sampling_params(image_case)
+    assert image_params["num_frames"] == 1
+    assert (
+        image_params["image_path"]
+        == [server_warmup.MINIMUM_PICTURE_BASE64_FOR_WARMUP] * 2
+    )
+
+    # 3D mesh case does not synthesize video num_frames from seconds * fps.
+    mesh_case = DiffusionTestCase(
+        id="mesh_case",
+        server_args=DiffusionServerArgs(
+            model_path=str(wan_dir),
+            modality="3d",
+        ),
+        sampling_params=DiffusionSamplingParams(
+            extras={"num_inference_steps": 30},
+        ),
+    )
+    mesh_params = case_warmup_sampling_params(mesh_case)
+    assert mesh_params["num_inference_steps"] == 30
+    assert "num_frames" not in mesh_params
+
+    # Pipelines with supports_auto_residency=False (e.g. JoyEcho) skip
+    # injection through both model-path and explicit pipeline-class resolution.
+    joy_echo_dir = tmp_path / "joyai-echo"
+    (joy_echo_dir / "transformer").mkdir(parents=True)
+    (joy_echo_dir / "vae").mkdir(parents=True)
+    (joy_echo_dir / "model_index.json").write_text(
+        json.dumps({"_class_name": "LTX2Pipeline", "_diffusers_version": "0.35.0"})
+    )
+    for opted_out_args in (
+        DiffusionServerArgs(model_path=str(joy_echo_dir), modality="video"),
+        DiffusionServerArgs(
+            model_path="offline/joy-echo",
+            modality="video",
+            extras=["--pipeline-class-name", "JoyEchoPipeline"],
+        ),
+    ):
+        opted_out_case = DiffusionTestCase(
+            id="joy_echo_t2v",
+            server_args=opted_out_args,
+            sampling_params=DiffusionSamplingParams(
+                output_size="832x480", num_frames=33
+            ),
+        )
+        assert (
+            inject_case_warmup_sampling_params("--model-type diffusion", opted_out_case)
+            == "--model-type diffusion"
+        )
+
+
+def test_nonparticipating_explicit_warmup_resolution_degrades_on_oom_and_skips_apply(
+    monkeypatch,
+):
+    """Nonparticipating explicit --warmup-resolutions must skip startup
+    auto-residency, retry smaller on warmup OOM, reach readiness without
+    aborting startup, and never send an apply RPC; opted-in pipelines still
+    calibrate."""
+    from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+    from sglang.multimodal_gen.runtime.entrypoints import http_server
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        AsyncSchedulerClient,
+    )
+    from sglang.multimodal_gen.runtime.server_args import auto_tune
+
+    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
+    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
+    monkeypatch.setattr(
+        auto_tune, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+    monkeypatch.setattr(
+        request_builder,
+        "get_model_sampling_defaults",
+        lambda _args: SamplingParams(width=1024, height=1024, num_inference_steps=28),
+    )
+
+    def _make_args(*, calibrate_explicit: bool) -> SimpleNamespace:
+        pipeline_config = PipelineConfig(
+            task_type=ModelTaskType.T2I,
+            calibrate_auto_residency_with_explicit_warmup_resolutions=(
+                calibrate_explicit
+            ),
+        )
+        return SimpleNamespace(
+            model_path="offline/test-image-model",
+            performance_mode="auto",
+            warmup_mode="server",
+            warmup_resolutions=["2048x2048"],
+            warmup_steps=1,
+            warmup_num_frames=None,
+            warmup_sampling_params=None,
+            bcg_extra_warmup_sampling_params=None,
+            disagg_role=RoleType.MONOLITHIC,
+            backend="sglang",
+            enable_breakable_cuda_graph=False,
+            enable_torch_compile=False,
+            enable_cfg_parallel=False,
+            batching_max_size=1,
+            num_gpus=1,
+            dp_size=1,
+            ltx2_two_stage_device_mode=None,
+            pipeline_class_name=None,
+            scheduler_endpoints=["replica-0"],
+            pipeline_config=pipeline_config,
+            is_arg_explicitly_set=lambda _name: False,
+        )
+
+    def _run_startup(args, forward_fn):
+        client = AsyncSchedulerClient()
+        client.forward = forward_fn
+        done = asyncio.Event()
+        app = SimpleNamespace(
+            state=SimpleNamespace(server_args=args, server_warmup_done=done)
+        )
+        with (
+            patch.object(http_server, "async_scheduler_client", client),
+            patch.object(http_server, "_backend_failure", return_value=None),
+            patch.object(http_server, "_wait_until_http_live", AsyncMock()),
+            patch.object(http_server.os, "kill") as kill,
+        ):
+            asyncio.run(http_server._run_server_warmup_after_http_live(app))
+        return client, done, kill
+
+    nonparticipating = _make_args(calibrate_explicit=False)
+    assert server_warmup.auto_residency_skip_reason(nonparticipating) is not None
+
+    seen_shapes: list[tuple[int, int]] = []
+    seen_actions: list[str] = []
+
+    async def forward_nonparticipating(req, *, replica=None):
+        del replica
+        if isinstance(req, AutoResidencyReq):
+            seen_actions.append(req.action)
+            return OutputBatch(output={"status": PLACEMENT_STATUS_SKIPPED})
+        seen_shapes.append((req.width, req.height))
+        if len(seen_shapes) == 1:
+            return OutputBatch(error="CUDA out of memory")
+        return OutputBatch()
+
+    client, done, kill = _run_startup(nonparticipating, forward_nonparticipating)
+
+    assert not kill.called
+    assert client.failure_reason is None
+    assert done.is_set()
+    assert len(seen_shapes) == 2
+    assert seen_shapes[0] == (2048, 2048)
+    assert seen_shapes[1][0] * seen_shapes[1][1] < 2048 * 2048
+    assert seen_actions == []
+
+    # Opted-in explicit warmup resolutions still run startup calibration.
+    opted_in = _make_args(calibrate_explicit=True)
+    assert server_warmup.auto_residency_skip_reason(opted_in) is None
+    opted_in_shapes: list[tuple[int, int]] = []
+    opted_in_actions: list[str] = []
+
+    async def forward_opted_in(req, *, replica=None):
+        del replica
+        if isinstance(req, AutoResidencyReq):
+            opted_in_actions.append(req.action)
+            return OutputBatch(output={"status": PLACEMENT_STATUS_SKIPPED})
+        opted_in_shapes.append((req.width, req.height))
+        return OutputBatch()
+
+    _, done_opt, kill_opt = _run_startup(opted_in, forward_opted_in)
+
+    assert not kill_opt.called
+    assert done_opt.is_set()
+    assert opted_in_shapes == [(2048, 2048), (2048, 2048)]
+    assert opted_in_actions == ["apply"]

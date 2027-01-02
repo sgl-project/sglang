@@ -2,7 +2,9 @@
 """Unit tests for warmup-calibrated auto residency adjustment."""
 
 import itertools
+from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,6 +14,11 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime import platforms as platforms_mod
+from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget_mod,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
 )
@@ -104,15 +111,42 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
+from sglang.multimodal_gen.runtime.server_args import server_args as server_args_mod
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
+    AUTO_RESIDENCY_TIMING_STEPS,
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
-    SERVER_WARMUP_VIDEO_STEPS,
     _resolve_auto_residency_warmup_shape,
     _resolve_warmup_num_frames,
     build_warmup_reqs,
 )
 
-PLANNER_UNAVAILABLE = "residency planner not available"
+
+@pytest.fixture(autouse=True)
+def _discrete_host_for_planner_tests():
+    # Pin discrete-GPU assumptions when this suite runs on unified-memory hosts.
+    # Patch each unique current_platform instance via patch.object so neither an
+    # earlier instance patch on pytest <9.2 nor a replaced module reference can
+    # shadow this override, and teardown never pollutes instance __dict__.
+    seen: set[int] = set()
+    with ExitStack() as stack:
+        for module in (
+            platforms_mod,
+            gpu_worker_mod,
+            targets_module,
+            host_memory_budget_mod,
+            layerwise_manager_module,
+            server_args_mod,
+            auto_tune_mod,
+        ):
+            plat = module.current_platform
+            if id(plat) in seen:
+                continue
+            seen.add(id(plat))
+            stack.enter_context(
+                patch.object(plat, "device_shares_host_memory", return_value=False)
+            )
+        yield
 
 
 def _record(
@@ -4712,7 +4746,7 @@ class TestAutoResidencySkipReason:
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
     @pytest.mark.parametrize(
         "overrides, fixed",
@@ -4758,17 +4792,16 @@ class TestAutoResidencySkipReason:
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
     def test_eligible_path_reaches_planner_gate(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args())
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
-    def test_eligible_server_warmup_runs_no_probe_or_step_floor(self, monkeypatch):
-        # no calibration consumer yet: one bounded warmup, not probe + 4-step floor
+    def test_eligible_server_warmup_runs_probe_and_step_floor(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
@@ -4800,9 +4833,20 @@ class TestAutoResidencySkipReason:
         reqs = build_warmup_reqs(
             args, warmup_resolutions=None, server_based_warmup=True
         )
-        assert len(reqs) == 1
-        assert not reqs[0].extra.get("auto_residency_full_shape_probe")
-        assert reqs[0].num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+        assert [
+            (
+                (req.width, req.height, req.num_frames),
+                req.num_inference_steps,
+                bool(req.extra.get("auto_residency_full_shape_probe")),
+            )
+            for req in reqs
+        ] == [
+            ((832, 480, 17), AUTO_RESIDENCY_TIMING_STEPS, False),
+            ((1280, 720, 81), AUTO_RESIDENCY_TIMING_STEPS, True),
+            ((832, 480, 17), 2, False),
+        ]
+        assert all(req.metrics.auto_residency_calibration for req in reqs)
+        assert all(not req.metrics.suppress_stage_breakdown for req in reqs)
 
 
 class TestEstimateAllocatorHeadroom:
