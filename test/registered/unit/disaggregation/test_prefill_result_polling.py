@@ -752,15 +752,17 @@ class TestPrefillResultPolling(CustomTestCase):
     def test_coarse_war_barrier_follows_previous_result_processing(self):
         steps = ("launch", "process_result", "inflight", "barrier")
         for coarse, polling, ready_at, expected in (
-            # A whole-forward barrier waits until the previous result is processed.
-            (True, False, 1, ["launch", "process_result", "inflight", "barrier"]),
-            (True, True, 1, ["launch", "process_result", "inflight", "barrier"]),
+            # A ready result can start its KV transfer before the next launch.
+            (True, False, 1, ["process_result", "launch", "inflight", "barrier"]),
+            (True, True, 1, ["process_result", "launch", "inflight", "barrier"]),
+            (True, False, 2, ["launch", "process_result", "inflight", "barrier"]),
             # Polling for an unfinished result still applies it before intake.
             (True, True, 2, ["launch", "barrier"]),
             # Transfer polling retires finished transfers before the barrier.
             (True, "transfers", 2, ["launch", "inflight", "barrier"]),
             # A read-done barrier keeps its place right after the launch.
-            (False, False, 1, ["launch", "barrier", "process_result", "inflight"]),
+            (False, False, 1, ["process_result", "launch", "barrier", "inflight"]),
+            (False, False, 2, ["launch", "barrier", "process_result", "inflight"]),
             (False, True, 2, ["launch", "barrier"]),
         ):
             with self.subTest(coarse=coarse, polling=polling, ready_at=ready_at):
@@ -777,7 +779,6 @@ class TestPrefillResultPolling(CustomTestCase):
                     polling == "transfers"
                 ):
                     _run_loop(scheduler, enabled=bool(polling))
-                # Step 1 launches batch 2 while batch 1's result is pending.
                 self.assertEqual(
                     [a[1] for a in scheduler.actions if a[0] == 1 and a[1] in steps],
                     expected,
