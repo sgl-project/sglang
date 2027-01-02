@@ -26,7 +26,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils.device import get_device_memory_capacity
+from sglang.srt.utils.device import get_device_memory_capacity, is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
@@ -356,7 +356,7 @@ def handle_mem_fraction_static(server_args: Any):
                 gpu_mem=gpu_mem,
             )
             # The KV sizer leaves the request table to non-static memory, where it would
-            # eat the encoder reserve. Speculative modes declare their 48 rows later.
+            # eat the encoder reserve. Speculative modes declare a bounded row cap later.
             if hy4_vl and cfg.speculative_algorithm is None:
                 mem_fraction_static -= (
                     _req_to_token_table_mb(cfg, model_config.context_len) / gpu_mem
@@ -369,10 +369,17 @@ def handle_mem_fraction_static(server_args: Any):
         )
 
     # aiter with a long context keeps attention workspace outside the static pool.
+    # gfx1250 runs non-MLA models on triton by default and keeps that reserve: the
+    # ROCm runtime allocates kernel scratch from free memory.
     model_config = model_config_of(server_args)
-    if (
-        resolved_view(server_args).attention_backend == "aiter"
-        and model_config.context_len > 8192
+    attention_backend = resolved_view(server_args).attention_backend
+    if model_config.context_len > 8192 and (
+        attention_backend == "aiter"
+        or (
+            attention_backend == "triton"
+            and is_gfx1250_supported()
+            and not caller_supplied(server_args, "mem_fraction_static")
+        )
     ):
         if (
             caller_supplied(server_args, "mem_fraction_static")

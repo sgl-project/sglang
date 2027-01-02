@@ -1270,13 +1270,21 @@ class _AudioVae(_M):
 
 
 def _validate_args(**overrides):
+    num_gpus = overrides.get("num_gpus", 4)
+    dp_size = overrides.get("dp_size", 1)
+    tp_size = overrides.get("tp_size", 1)
+    ring_degree = overrides.get("ring_degree", 1)
+    sp_degree = overrides.get("sp_degree", max(1, num_gpus // (dp_size * tp_size)))
     args = dict(
         enable_cfg_parallel=False,
         attention_backend=None,
-        dp_size=1,
-        tp_size=1,
-        ring_degree=1,
-        num_gpus=4,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        sp_degree=sp_degree,
+        ulysses_degree=sp_degree // ring_degree if ring_degree == 1 else 1,
+        ring_degree=ring_degree,
+        kv_gather_degree=1,
+        num_gpus=num_gpus,
         layerwise_offload_components=None,
         explicit_residency_mode=lambda component: None,
     )
@@ -1378,6 +1386,97 @@ class TestDecodedFps(_StageArgsTestCase):
                 batch.extra["magi2_enable_refiner"] = refined
                 batch.extra["magi2_preview_audio_latents"] = torch.zeros(3, 4)
                 self.assertEqual(stage.forward(batch, self.server_args).fps, want)
+
+    def test_decoding_stage_scopes_vae_quality_gate_for_video_and_audio(self):
+        """Preview and Refiner decode must disable video/audio fast paths under quality='exact'."""
+        from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+            VaeFastPathGate,
+            approximate_decode_enabled,
+            register_vae_fast_path_gate,
+        )
+
+        observed: list[tuple[str, bool, bool, bool]] = []
+
+        class _GatedVideoVae(_Vae):
+            def __init__(self, tag: str):
+                super().__init__()
+                self.tag = tag
+                self.gate = VaeFastPathGate()
+                self.gate.enabled = True
+                self.gate.high = True
+                register_vae_fast_path_gate(self, self.gate)
+
+            def decode(self, latents):
+                observed.append(
+                    (
+                        self.tag,
+                        self.gate.enabled,
+                        self.gate.high,
+                        approximate_decode_enabled(),
+                    )
+                )
+                return super().decode(latents)
+
+        class _GatedAudioVae(_AudioVae):
+            def __init__(self):
+                super().__init__()
+                self.gate = VaeFastPathGate()
+                self.gate.enabled = True
+                self.gate.high = True
+                register_vae_fast_path_gate(self, self.gate)
+
+            def decode(self, latents):
+                observed.append(
+                    (
+                        "audio",
+                        self.gate.enabled,
+                        self.gate.high,
+                        approximate_decode_enabled(),
+                    )
+                )
+                return super().decode(latents)
+
+        turbo_vae = _GatedVideoVae("turbo")
+        video_vae = _GatedVideoVae("video")
+        audio_vae = _GatedAudioVae()
+        stage = Magi2DecodingStage(
+            video_vae=video_vae,
+            audio_vae=audio_vae,
+            turbo_vae=turbo_vae,
+            latents_mean=(0.0,) * 48,
+            latents_std=(1.0,) * 48,
+        )
+
+        for use_turbo, vid_tag in ((True, "turbo"), (False, "video")):
+            self.config.use_turbo_vae = use_turbo
+            for refined in (False, True):
+                for quality, expected in (
+                    (None, (False, False, False)),
+                    ("exact", (False, False, False)),
+                    ("lossless", (True, False, False)),
+                    ("high", (True, True, True)),
+                ):
+                    observed.clear()
+                    params = Magi2SamplingParams(prompt="x")
+                    if quality is not None:
+                        params.quality = quality
+                    batch = Req(sampling_params=params)
+                    if quality is None:
+                        batch.sampling_params = None
+                    batch.raw_latent_shape = (1, 48, 1, 2, 2)
+                    batch.latents = torch.zeros(4, 48)
+                    batch.audio_latents = torch.zeros(3, 4)
+                    batch.extra["magi2_enable_refiner"] = refined
+                    batch.extra["magi2_preview_audio_latents"] = torch.zeros(3, 4)
+                    stage.forward(batch, self.server_args)
+                    self.assertEqual(
+                        observed,
+                        [(vid_tag, *expected), ("audio", *expected)],
+                    )
+                    # Gate defaults restore after decode completes.
+                    self.assertTrue(turbo_vae.gate.enabled and turbo_vae.gate.high)
+                    self.assertTrue(video_vae.gate.enabled and video_vae.gate.high)
+                    self.assertTrue(audio_vae.gate.enabled and audio_vae.gate.high)
 
 
 class TestDenoisingStageContract(_StageArgsTestCase):
