@@ -110,6 +110,46 @@ def test_nvfp4_moe_lowm_matches_dequantized_reference(layer, tokens, shared):
     )
 
 
+@pytest.mark.parametrize("on_input", [False, True])
+@torch.inference_mode()
+def test_nvfp4_moe_router_weight_placement(layer, monkeypatch, on_input):
+    """SM120 NVFP4 dispatch must apply each route's weight on the requested side of SwiGLU."""
+    from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
+    from sglang.srt.layers.quantization import unquant
+
+    # Make the batch eligible for SM120 low-M dispatch.
+    tokens = 4
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", tokens)
+    (w13, s13, g13, w2, s2, g2), raw = layer
+    gen = torch.Generator(device="cuda").manual_seed(43)
+    x = (torch.randn(tokens, H, device="cuda", generator=gen) * 0.5).bfloat16()
+    ids, weights = _routes(tokens, 3, gen)
+    out = fused_marlin_moe(
+        hidden_states=x,
+        w1=w13,
+        w2=w2,
+        w1_scale=s13,
+        w2_scale=s2,
+        w1_global_scale=g13,
+        w2_global_scale=g2,
+        gating_output=torch.zeros(tokens, E, device="cuda"),
+        topk_weights=weights,
+        topk_ids=ids,
+        num_bits=4,
+        apply_router_weight_on_input=on_input,
+    )
+
+    ref = torch.zeros_like(x, dtype=torch.float32)
+    for m, experts in enumerate(ids.tolist()):
+        for k, e in enumerate(experts):
+            weight = weights[m, k]
+            inp = x[m].float() * weight if on_input else x[m].float()
+            gate, up = (_dequant(*raw[:3], e) @ inp).chunk(2)
+            y = _dequant(*raw[3:], e) @ (torch.nn.functional.silu(gate) * up)
+            ref[m] += y if on_input else y * weight
+    assert (out.float() - ref).abs().max() <= 0.02 * ref.abs().max()
+
+
 # Expert id -1 (a padded token or a dropped route) must add zero and read no weights.
 @pytest.mark.parametrize("tokens", [4, 8])
 @torch.inference_mode()
