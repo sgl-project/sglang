@@ -86,11 +86,15 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         )
 
     def _assert_cached_content_matches_full_encoding(self, encoder, contents):
-        expected = [encoder._encode_content(content) for content in contents]
+        def run(content, cache=None):
+            try:
+                return ("ok", encoder._encode_content(content, prefix_cache=cache))
+            except ValueError as error:
+                return ("error", str(error))
+
+        expected = [run(content) for content in contents]
         cache = _RequestCache()
-        actual = [
-            encoder._encode_content(content, prefix_cache=cache) for content in contents
-        ]
+        actual = [run(content, cache) for content in contents]
         self.assertEqual(actual, expected)
 
     def test_state_tokens_are_reused_only_within_each_interleaved_request(self):
@@ -128,6 +132,55 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 sum('"state"' in call.args[0] for call in tokenize.call_args_list),
                 len(states),
             )
+
+    def test_cached_prefix_checks_only_tail_and_preserves_validation(self):
+        state = {"city": "Paris " * 100}
+        questions = {
+            "q1": SimpleNamespace(type="noul", instructions="First?", criteria=None),
+            "q2": SimpleNamespace(type="noul", instructions="Second?", criteria=None),
+            "q3": SimpleNamespace(type="noul", instructions="Third?", criteria=None),
+        }
+        encoder = self._separator_encoder()
+        expected = [encoder.encode(state, q, {}) for q in questions.values()]
+        actual = list(encoder.encode_questions(state, questions, {}))
+        self.assertEqual(actual, expected)
+
+        # Cached prefix hits must reject invalid tails with the same ValueError
+        # as full-prompt validation.
+        cases = (
+            (
+                "missing trailing mask",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+            (
+                "duplicate mask in tail",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}<SPECIAL_100><SPECIAL_100>"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+            (
+                "tokens after mask",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}<SPECIAL_100>extra"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+        )
+        bad_questions = {
+            "ok": SimpleNamespace(type="noul", instructions="First?", criteria=None),
+            "bad": SimpleNamespace(type="noul", instructions="Bad?", criteria=None),
+        }
+        for name, template, message in cases:
+            with self.subTest(case=name):
+                self.metadata["chat_template"] = template
+                bad_encoder = self._separator_encoder()
+                encoded = bad_encoder.encode_questions(state, bad_questions, {})
+                self.assertEqual(
+                    next(encoded), bad_encoder.encode(state, bad_questions["ok"], {})
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    next(encoded)
 
     def test_reuse_preserves_template_prefixes_and_added_token_whitespace(self):
         self.tokenizer.add_special_tokens(

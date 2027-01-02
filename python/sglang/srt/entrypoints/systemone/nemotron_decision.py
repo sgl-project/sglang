@@ -89,9 +89,7 @@ class NemotronDecisionEncoder:
                     if other_id != token_id
                 )
             )
-            self._check_prompt(
-                self._encode_content(dict(state=None, question="", options=[]))
-            )
+            self._encode_content(dict(state=None, question="", options=[]))
 
     def resolve_attention_layout(self, read_kwargs):
         options = read_kwargs or {}
@@ -203,7 +201,6 @@ class NemotronDecisionEncoder:
             dict(state=state, question=question.instructions, options=options),
             prefix_cache=prefix_cache,
         )
-        self._check_prompt(ids)
         if len(ids) > self.max_prompt_tokens:
             raise ValueError(
                 f"the prompt has {len(ids)} tokens, limit {self.max_prompt_tokens}; a bidirectional read cannot be chunked"
@@ -330,24 +327,31 @@ class NemotronDecisionEncoder:
             add_generation_prompt=False,
         )
         if prefix_cache is None or not self.can_reuse_state_prefix:
-            return self.tokenizer.encode(rendered, add_special_tokens=False)
+            ids = self.tokenizer.encode(rendered, add_special_tokens=False)
+            self._check_prompt(ids)
+            return ids
         # Another added token can contain the separator text.
         if rendered.count(self.state_end_token) != 1:
-            return self.tokenizer.encode(rendered, add_special_tokens=False)
+            ids = self.tokenizer.encode(rendered, add_special_tokens=False)
+            self._check_prompt(ids)
+            return ids
         prefix, separator, suffix = rendered.partition(self.state_end_token)
         cached = prefix_cache.prefix_ids.get(prefix) if separator else None
         if cached is not None:
             # Include the added token so its whitespace rules stay the same.
             tail = self.tokenizer.encode(separator + suffix, add_special_tokens=False)
             if tail and tail[0] == self.state_end_token_id:
-                return cached + tail[1:]
+                tail_ids = tail[1:]
+                self._check_prompt(tail_ids, cached_prefix=True)
+                return cached + tail_ids
         ids = self.tokenizer.encode(rendered, add_special_tokens=False)
-        if separator and ids.count(self.state_end_token_id) == 1:
+        self._check_prompt(ids)
+        if separator:
             boundary = ids.index(self.state_end_token_id) + 1
             prefix_cache.prefix_ids[prefix] = ids[:boundary]
         return ids
 
-    def _check_prompt(self, ids):
+    def _check_prompt(self, ids, *, cached_prefix: bool = False):
         if (
             not ids
             or ids[-1] != self.mask_token_id
@@ -356,13 +360,12 @@ class NemotronDecisionEncoder:
             raise ValueError(
                 "The Decision template must produce exactly one trailing mask token"
             )
-        if (
-            self.state_end_token_id is not None
-            and ids.count(self.state_end_token_id) != 1
-        ):
-            raise ValueError(
-                "The Decision template must preserve exactly one state-end token"
-            )
+        if self.state_end_token_id is not None:
+            expected = 0 if cached_prefix else 1
+            if ids.count(self.state_end_token_id) != expected:
+                raise ValueError(
+                    "The Decision template must preserve exactly one state-end token"
+                )
 
 
 def create_decision_encoder(model_config, tokenizer, max_prompt_tokens):
