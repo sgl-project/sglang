@@ -119,6 +119,9 @@ def _top_p_pass_kernel(
         )
         mass = tl.sum(mass, axis=0)
         target = 1.0 - tl.load(top_ps_ptr + row)
+        # Rounding can leave the row's whole mass below 1 - top_p. The pivot is
+        # then the largest probability, not the empty range above it.
+        target = tl.minimum(target, tl.max(mass, axis=0))
         # The last candidate is hi; if rounding leaves even it short, keep hi.
         first = tl.minimum(
             tl.min(tl.where(mass >= target, j, FANOUT), axis=0), FANOUT - 1
