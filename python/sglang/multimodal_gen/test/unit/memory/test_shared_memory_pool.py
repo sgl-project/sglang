@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,7 +21,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
     MiniMaxH3ImagePipelineConfig,
 )
-from sglang.multimodal_gen.runtime import platforms as platforms_mod
 from sglang.multimodal_gen.runtime.loader import utils as loader_utils_mod
 from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
@@ -85,7 +84,13 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     SHARED_POOL_CPU_ALLOCATOR_DEFAULTS,
     apply_shared_pool_cpu_allocator_defaults,
 )
-from sglang.multimodal_gen.test.unit.memory._helpers import _patch_fake_device
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    _patch_fake_device,
+    make_fake_device_module,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    patch_shared_memory_pool_platform as _shared_memory_pool_platform,
+)
 
 
 class _PoolManager:
@@ -304,35 +309,6 @@ def _shared_pool_worker(
 
 
 @contextmanager
-def _shared_memory_pool_platform(shared: bool):
-    """Override device_shares_host_memory on every bound current_platform instance.
-
-    Using patch.object on each unique instance overrides any shadowed instance
-    attribute left by earlier tests on pytest <9.2, covers modules whose
-    current_platform binding diverged, and leaves instance __dict__ clean on exit.
-    """
-    seen: set[int] = set()
-    with ExitStack() as stack:
-        for module in (
-            platforms_mod,
-            gpu_worker_mod,
-            targets_mod,
-            host_memory_budget,
-            layerwise_manager_mod,
-            args_module,
-            auto_tune_module,
-        ):
-            plat = module.current_platform
-            if id(plat) in seen:
-                continue
-            seen.add(id(plat))
-            stack.enter_context(
-                patch.object(plat, "device_shares_host_memory", return_value=shared)
-            )
-        yield
-
-
-@contextmanager
 def _patch_shared_pool_worker_env(
     monkeypatch,
     *,
@@ -340,10 +316,11 @@ def _patch_shared_pool_worker_env(
     reserved_device_bytes: int = 0,
     allocated_device_bytes: int = 2 * GIB_BYTES,
 ):
-    device_module = SimpleNamespace(
-        memory_reserved=lambda: reserved_device_bytes,
-        memory_allocated=lambda: allocated_device_bytes,
-        mem_get_info=lambda: (available_host_bytes, 128 * GIB_BYTES),
+    device_module = make_fake_device_module(
+        free_bytes=available_host_bytes,
+        total_bytes=128 * GIB_BYTES,
+        reserved_bytes=reserved_device_bytes,
+        allocated_bytes=allocated_device_bytes,
     )
     monkeypatch.setattr(
         gpu_worker_mod.torch, "get_device_module", lambda: device_module

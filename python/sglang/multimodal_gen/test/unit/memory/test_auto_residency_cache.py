@@ -75,14 +75,25 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.warmup import request_builder
 from sglang.multimodal_gen.runtime.warmup import server as server_warmup
-from sglang.multimodal_gen.test.unit.memory._helpers import _FakeDeviceModule
-from sglang.multimodal_gen.test.unit.memory.test_auto_residency_warmup import (
-    _make_controller,
-    _vae_promotion_report,
-    _warmup_args,
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    _FakeDeviceModule,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_residency_controller as _make_controller,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_vae_promotion_report as _vae_promotion_report,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_record,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_server_args as _warmup_args,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    patch_cuda_auto_residency_gate as _enable_cuda_startup_gate,
 )
 
 _TEST_HW = RuntimeHardwareInfo(
@@ -151,14 +162,22 @@ def _record(
     total_duration_ms: float = 3200.0,
     stage_duration_ms: dict[str, float] | None = None,
 ) -> WarmupMemoryRecord:
-    return WarmupMemoryRecord(
+    return make_warmup_record(
         width=width,
         height=height,
         num_frames=num_frames,
-        baseline_allocated_bytes=1 * GIB_BYTES,
-        peak_allocated_bytes=peak_bytes,
-        succeeded=succeeded,
+        baseline_bytes=1 * GIB_BYTES,
+        peak_bytes=peak_bytes,
         peak_reserved_bytes=peak_bytes + 512 * 1024**2,
+        succeeded=succeeded,
+        num_inference_steps=num_inference_steps,
+        total_duration_ms=total_duration_ms,
+        stage_duration_ms=(
+            stage_duration_ms
+            if stage_duration_ms is not None
+            else {"DenoisingStage": 2500.0}
+        ),
+        step_duration_ms=(700.0, 600.0, 600.0, 600.0),
         phase_peak_allocated_bytes=(
             phase_peaks
             if phase_peaks is not None
@@ -176,14 +195,6 @@ def _record(
             if layerwise_by_stage is not None
             else {"DenoisingStage": {"dit": {"blocks": (4, 4, 4)}}}
         ),
-        num_inference_steps=num_inference_steps,
-        total_duration_ms=total_duration_ms,
-        stage_duration_ms=(
-            stage_duration_ms
-            if stage_duration_ms is not None
-            else {"DenoisingStage": 2500.0}
-        ),
-        step_duration_ms=(700.0, 600.0, 600.0, 600.0),
     )
 
 
@@ -254,15 +265,6 @@ def _resident_report(
         current_active_weight_bytes_by_component=weights,
         target_workload_measured=True,
         candidates=candidates,
-    )
-
-
-def _enable_cuda_startup_gate(monkeypatch) -> None:
-    """Exercise the real default-on auto_residency_args_skip_reason on CPU CI."""
-    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
-    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
-    monkeypatch.setattr(
-        auto_tune_module, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
 
 

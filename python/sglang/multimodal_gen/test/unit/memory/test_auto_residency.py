@@ -2,9 +2,7 @@
 """Unit tests for warmup-calibrated auto residency adjustment."""
 
 import itertools
-from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,11 +12,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime import platforms as platforms_mod
-from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
-    host as host_memory_budget_mod,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
 )
@@ -110,8 +103,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
-from sglang.multimodal_gen.runtime.server_args import server_args as server_args_mod
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
     AUTO_RESIDENCY_TIMING_STEPS,
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
@@ -119,76 +110,24 @@ from sglang.multimodal_gen.runtime.warmup.request_builder import (
     _resolve_warmup_num_frames,
     build_warmup_reqs,
 )
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    StubResidencyServerArgs as _StubResidencyArgs,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_record,
+    patch_shared_memory_pool_platform,
+)
 
 
 @pytest.fixture(autouse=True)
 def _discrete_host_for_planner_tests():
     # Pin discrete-GPU assumptions when this suite runs on unified-memory hosts.
-    # Patch each unique current_platform instance via patch.object so neither an
-    # earlier instance patch on pytest <9.2 nor a replaced module reference can
-    # shadow this override, and teardown never pollutes instance __dict__.
-    seen: set[int] = set()
-    with ExitStack() as stack:
-        for module in (
-            platforms_mod,
-            gpu_worker_mod,
-            targets_module,
-            host_memory_budget_mod,
-            layerwise_manager_module,
-            server_args_mod,
-            auto_tune_mod,
-        ):
-            plat = module.current_platform
-            if id(plat) in seen:
-                continue
-            seen.add(id(plat))
-            stack.enter_context(
-                patch.object(plat, "device_shares_host_memory", return_value=False)
-            )
+    with patch_shared_memory_pool_platform(False):
         yield
 
 
-def _record(
-    *,
-    width=832,
-    height=480,
-    num_frames=17,
-    baseline_gib=10,
-    peak_gib=12,
-    peak_reserved_gib=None,
-    succeeded=True,
-    num_inference_steps=1,
-    total_duration_ms=0.0,
-    stage_duration_ms=None,
-    step_duration_ms=(),
-    step_duration_ms_by_stage=None,
-    phase_active_components=None,
-    phase_used_components=None,
-    phase_full_weight_transition_components=None,
-    layerwise_layer_uses=None,
-    layerwise_layer_uses_by_stage=None,
-) -> WarmupMemoryRecord:
-    return WarmupMemoryRecord(
-        width=width,
-        height=height,
-        num_frames=num_frames,
-        baseline_allocated_bytes=baseline_gib * GIB_BYTES,
-        peak_allocated_bytes=peak_gib * GIB_BYTES,
-        succeeded=succeeded,
-        peak_reserved_bytes=int((peak_reserved_gib or peak_gib) * GIB_BYTES),
-        num_inference_steps=num_inference_steps,
-        total_duration_ms=total_duration_ms,
-        stage_duration_ms=stage_duration_ms or {},
-        step_duration_ms=step_duration_ms,
-        step_duration_ms_by_stage=step_duration_ms_by_stage or {},
-        phase_active_components=phase_active_components or {},
-        phase_used_components=phase_used_components or {},
-        phase_full_weight_transition_components=(
-            phase_full_weight_transition_components or {}
-        ),
-        layerwise_layer_uses=layerwise_layer_uses or {},
-        layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage or {},
-    )
+def _record(**kwargs) -> WarmupMemoryRecord:
+    return make_warmup_record(default_reserved_to_peak=True, **kwargs)
 
 
 def _debug_messages(monkeypatch) -> list[str]:
@@ -2839,15 +2778,16 @@ class TestCollectResidencyTargets:
     @pytest.mark.parametrize("lifetime", ["forward", "permanent"])
     @pytest.mark.parametrize("policy", ["leading", "strided"])
     def test_lazy_frontier_uses_real_server_args_tuning(self, lifetime, policy):
-        args = ServerArgs.__new__(ServerArgs)
-        args.layerwise_prefetch_size = {"transformer": "1"}
-        args.layerwise_resident_layers = None
-        args.layerwise_residency_policy = {"transformer": policy}
-        args.layerwise_residency_lifetime = {"transformer": lifetime}
-        args.dit_offload_prefetch_size = 0.0
-        args.dit_layerwise_resident_layers = 0.0
-        args.dit_layerwise_residency_policy = "leading"
-        args.dit_layerwise_residency_lifetime = "forward"
+        args = ServerArgs(
+            model_path="offline/test-model",
+            layerwise_prefetch_size={"transformer": "1"},
+            layerwise_residency_policy={"transformer": policy},
+            layerwise_residency_lifetime={"transformer": lifetime},
+            dit_offload_prefetch_size=0.0,
+            dit_layerwise_resident_layers=0.0,
+            dit_layerwise_residency_policy="leading",
+            dit_layerwise_residency_lifetime="forward",
+        )
 
         candidates = self._collect(
             "transformer",
@@ -3778,29 +3718,6 @@ class TestCandidateRanking:
         assert [candidate.component_name for candidate in plan.changes] == [
             candidate.component_name for candidate in ranked
         ]
-
-
-class _StubResidencyArgs:
-    """Duck-typed stand-in for the ServerArgs hooks that apply and rollback use."""
-
-    def __init__(self, host_pin_budget=None):
-        self.auto_modes: dict[str, str] = {}
-        self._host_pin_budget = host_pin_budget
-
-    def auto_residency_mode(self, component_name):
-        return self.auto_modes.get(component_name)
-
-    def residency_mode(self, component_name):
-        return self.auto_modes.get(component_name, COMPONENT_OFFLOAD)
-
-    def set_auto_residency_mode(self, component_name, mode):
-        self.auto_modes[component_name] = mode
-
-    def clear_auto_residency_mode(self, component_name):
-        self.auto_modes.pop(component_name, None)
-
-    def host_pin_budget(self):
-        return self._host_pin_budget
 
 
 def _apply(args, modules, *changes, rank=None, **plan_fields):

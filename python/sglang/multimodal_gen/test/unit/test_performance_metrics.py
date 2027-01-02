@@ -77,6 +77,9 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     ToleranceConfig,
 )
 from sglang.multimodal_gen.test.test_utils import read_perf_logs
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_fake_device_module,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -1159,11 +1162,12 @@ def _residency_report_worker(
 def _mock_device_module(
     *, free_bytes: int, total_bytes: int, reserved: int, alloc: int
 ):
-    device_module = Mock()
-    device_module.mem_get_info.return_value = (free_bytes, total_bytes)
-    device_module.memory_reserved.return_value = reserved
-    device_module.memory_allocated.return_value = alloc
-    return device_module
+    return make_fake_device_module(
+        free_bytes=free_bytes,
+        total_bytes=total_bytes,
+        reserved_bytes=reserved,
+        allocated_bytes=alloc,
+    )
 
 
 def test_loaded_prequantized_checkpoint_can_use_auto_residency():
