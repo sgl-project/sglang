@@ -77,9 +77,13 @@ class _Adder(PrefillAdder):
         self.preempt_list = []
         self.new_chunked_req = None
         self.remaining_mm_patches = None
+        self.rem_input_tokens = 0
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
         self._chunked_hold = None
+        self.kv_shard_granule = 0
+        self.page_size = 1
+        self.cuts = SimpleNamespace(exact_fill=False)
 
     def add_chunked_req(
         self, req, chunk_tokens, truncation_align_size=None, *, expandable=False

@@ -12,6 +12,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
+    get_parallel,
     get_schedule,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
@@ -697,6 +698,24 @@ class PrefillAdder:
         return self._chunked_hold is not None
 
     @capacity_decision
+    def chunk_reservation_budget(self, req: Req) -> int:
+        """Limit the initial reservation and any expansion to this pass's budget."""
+        budget = self.chunk_budget(req)
+        # Sharded cuts have separate alignment and padding constraints.
+        if (
+            self.kv_shard_granule
+            or get_parallel().dcp_enabled
+            or is_cp_sharded_padded()
+        ):
+            return budget
+        # Mixed decode can leave a partial page. Match the compute charge in
+        # _update_prefill_budget, which rounds only outside exact chunk fill.
+        remaining = max(self.rem_input_tokens, 0)
+        if not self.cuts.exact_fill:
+            remaining = remaining // self.page_size * self.page_size
+        return min(budget, remaining)
+
+    @capacity_decision
     def add_chunked_req(
         self,
         req: Req,
@@ -763,7 +782,7 @@ class PrefillAdder:
             return False
 
         self._toggle_chunked_hold(hold, apply=False)
-        budget = self.chunk_budget(req)
+        budget = self.chunk_reservation_budget(req)
         if not self.cuts.exact_fill:
             # Page alignment keeps continuation boundaries allocator-compatible
             # and prevents ceiling-paged charges from exceeding rem_chunk_tokens.
@@ -927,6 +946,7 @@ class PrefillAdder:
             max_new_tokens=self.estimator.admitted_decode(req),
             chunk_limit=limit,
             chunk_align=self.cuts.grid if self.cuts.grid > 1 else None,
+            per_req_token_overhead=self.per_req_token_overhead,
         )
         if _rem_tokens is None:
             return None
