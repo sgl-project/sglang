@@ -9,8 +9,11 @@ import torch
 
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
+from sglang.srt.layers.attention.dots_hybrid_backend import DotsSWAMLAAttnBackend
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -218,6 +221,60 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
             backend.forward_decode_metadata.seq_lens_k.data_ptr(),
             captured[0].data_ptr(),
         )
+
+
+class _FakeChildBackend:
+    def __init__(self, name):
+        self.name = name
+        # Real backends always carry this (AttentionBackend class attribute).
+        self.needs_cpu_seq_lens = True
+        self.forward_metadata = None
+
+    def init_forward_metadata(self, forward_batch):
+        self.forward_metadata = (self.name, forward_batch.forward_mode)
+
+
+class TestHybridBackendForwardMetadata(CustomTestCase):
+    def test_forward_metadata_follows_the_serving_child(self):
+        """Restoring decode metadata must reselect decode without changing prefill."""
+        runner = SimpleNamespace(
+            kv_cache_dtype=None,
+            token_to_kv_pool=object(),
+            req_to_token_pool=object(),
+            runner_ids=None,
+        )
+        prefill = _FakeChildBackend("prefill")
+        decode = _FakeChildBackend("decode")
+        with get_context().override_server_args(speculative_attention_mode="prefill"):
+            split = HybridAttnBackend(runner, prefill, decode)
+        dots = DotsSWAMLAAttnBackend(split)
+        extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND, out_cache_loc=None)
+        step = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=None)
+        for backend in (split, dots):
+            with (
+                self.subTest(backend=type(backend).__name__),
+                patch.object(
+                    dots, "select_draft_step_out_cache_loc", return_value=None
+                ),
+                patch.object(dots, "_init_prefill_metadata"),
+            ):
+                backend.init_forward_metadata(step)
+                snapshot = backend.snapshot_forward_metadata()
+                backend.forward_metadata = None
+                self.assertIsNone(decode.forward_metadata)
+
+                backend.init_forward_metadata(extend)
+                self.assertEqual(
+                    backend.forward_metadata, ("prefill", ForwardMode.EXTEND)
+                )
+                backend.restore_forward_metadata(snapshot)
+                self.assertEqual(
+                    backend.forward_metadata, ("decode", ForwardMode.DECODE)
+                )
+                self.assertIs(split.forward_metadata, decode.forward_metadata)
+                self.assertEqual(
+                    prefill.forward_metadata, ("prefill", ForwardMode.EXTEND)
+                )
 
 
 if __name__ == "__main__":
