@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
 )
@@ -37,7 +38,13 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     # The fused RoPE writer cannot localize DCP slots or filter token owners.
     if get_parallel().dcp_enabled:
         return False
-    pool = get_token_to_kv_pool()
+    attn_backend = get_attn_backend()
+    # Direct MIS reads K/V views without writing to the KV pool.
+    if forward_batch.is_prefill_only and getattr(
+        getattr(attn_backend, "forward_metadata", None), "direct_mis_kv", False
+    ):
+        return False
+    pool = attn_backend.token_to_kv_pool
     return (
         _is_cuda
         and pool.dtype == torch.bfloat16

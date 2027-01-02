@@ -430,6 +430,7 @@ def test_flashinfer_context_and_preview_have_distinct_attention_masks(
         multi_item_params=None,
         swa_out_cache_loc=None,
         cp_wrapper=None,
+        direct_mis_kv=False,
     )
     layer_view = SimpleNamespace(kv=Mock(return_value=None), store=Mock())
     backend.runner_ids = SimpleNamespace(is_translating=False)

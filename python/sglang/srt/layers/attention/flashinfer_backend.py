@@ -3,9 +3,14 @@ from __future__ import annotations
 from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_disagg,
     get_exec,
+    get_memory,
+    get_observability,
     get_parallel,
     get_platform,
+    get_schedule,
+    get_serving,
 )
 
 """
@@ -178,6 +183,7 @@ class PrefillMetadata:
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
     ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
+    direct_mis_kv: bool = False
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -545,6 +551,9 @@ class FlashInferAttnBackend(AttentionBackend):
         self.use_paged = envs.SGLANG_FLASHINFER_USE_PAGED.get()
         # Read by prefill_cp_unsupported_reason; the CP strategy owns the check.
         self._model_config = model_runner.model_config
+        self.allow_direct_mis_kv = self.enable_mis and self._supports_direct_mis_kv(
+            model_runner.dtype
+        )
 
         # Allocate buffers
         # different from flashinfer zero_init_global_workspace_buffer
@@ -712,6 +721,42 @@ class FlashInferAttnBackend(AttentionBackend):
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
+
+    def _model_reads_kv_pool(self) -> bool:
+        text_config = getattr(self._model_config, "hf_text_config", None)
+        if text_config is None:
+            text_config = getattr(self._model_config, "hf_config", None)
+        if text_config is None:
+            return False
+        return (
+            getattr(text_config, "num_kv_shared_layers", 0) > 0
+            or getattr(text_config, "loop_config", None) is not None
+        )
+
+    def _supports_direct_mis_kv(self, dtype: torch.dtype) -> bool:
+        # Only skip writes when no cache consumer can outlive this forward.
+        parallel = get_parallel()
+        return (
+            type(self) is FlashInferAttnBackend
+            and self._model_config.head_dim == self._model_config.v_head_dim
+            and not self._model_reads_kv_pool()
+            and self.prefill_backend == "fa2"
+            and self.dispatch_reason is None
+            and self.page_size == 1
+            and dtype == self.flashinfer_kv_cache_dtype
+            and dtype in (torch.bfloat16, torch.float16)
+            and not self.prefill_uses_dequant_workspace
+            and parallel.attn_cp_size == 1
+            and parallel.attn_dcp_size == 1
+            and get_memory().disable_radix_cache
+            and not get_memory().enable_session_radix_cache
+            and not get_memory().enable_hierarchical_cache
+            and not get_serving().enable_streaming_session
+            and get_schedule().chunked_prefill_size == -1
+            and get_disagg().disaggregation_mode == "null"
+            and get_observability().kv_canary.strip().lower() == "none"
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -1312,6 +1357,25 @@ class FlashInferAttnBackend(AttentionBackend):
                 forward_batch, use_ragged
             )
 
+            direct_mis_kv = (
+                self.allow_direct_mis_kv
+                and multi_item_params.is_enabled()
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and forward_batch.is_prefill_only
+                and forward_batch.extend_prefix_lens_cpu is not None
+                and not any(forward_batch.extend_prefix_lens_cpu)
+                and forward_batch.seq_lens_sum == forward_batch.extend_num_tokens
+            )
+            # Full prompts are packed in request order. With one token per
+            # page, each logical page is the corresponding row of K and V.
+            kv_indices = self.dq_page_table
+            if direct_mis_kv:
+                kv_indices = torch.arange(
+                    forward_batch.seq_lens_sum,
+                    dtype=torch.int32,
+                    device=forward_batch.seq_lens.device,
+                )
+
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,
@@ -1326,7 +1390,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=forward_batch.cross_attention_custom_mask,
                 extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
-                custom_kv_indices=self.dq_page_table,
+                custom_kv_indices=kv_indices,
                 plan=forward_batch.iteration_ids,
             )
             self.forward_metadata = PrefillMetadata(
@@ -1335,6 +1399,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                direct_mis_kv=direct_mis_kv,
             )
 
     def init_cuda_graph_state(
@@ -1693,7 +1758,13 @@ class FlashInferAttnBackend(AttentionBackend):
 
         # We perform dequant for chunk prefill/cache reuse.
         pool = self.token_to_kv_pool
-        if self.prefill_uses_dequant_workspace:
+        if self.forward_metadata.direct_mis_kv:
+            # FA2 accepts the packed projection's row strides. Only add the
+            # singleton page-size dimension; do not retain K/V across layers.
+            assert k is not None and v is not None
+            kv_cache = (k.unsqueeze(1), v.unsqueeze(1))
+            save_kv_cache = False
+        elif self.prefill_uses_dequant_workspace:
             kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
                 layer,
                 self.req_to_token_pool.req_to_token,

@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.layers import radix_attention
 from sglang.srt.layers.attention import fused_set_kv_buffer
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -62,6 +63,54 @@ class TestRadixAttentionRopeStore(CustomTestCase):
                 can_fuse=args[1], enabled=args[2], rope=args[0] is not None
             ):
                 self.assertEqual(self._forward(*args), expected)
+
+    def test_enable_fused_set_kv_buffer_disabled_for_direct_mis_kv(self):
+        pool = SimpleNamespace(
+            dtype=torch.bfloat16,
+            layer_router=SimpleNamespace(sub_pool=lambda _kind: None),
+        )
+        cases = [
+            ("decode", False, SimpleNamespace(token_to_kv_pool=pool), True),
+            ("wrapper_no_metadata", True, SimpleNamespace(token_to_kv_pool=pool), True),
+            (
+                "direct_mis_false",
+                True,
+                SimpleNamespace(
+                    token_to_kv_pool=pool,
+                    forward_metadata=SimpleNamespace(direct_mis_kv=False),
+                ),
+                True,
+            ),
+            (
+                "direct_mis_true",
+                True,
+                SimpleNamespace(
+                    token_to_kv_pool=pool,
+                    forward_metadata=SimpleNamespace(direct_mis_kv=True),
+                ),
+                False,
+            ),
+        ]
+        for label, is_prefill_only, backend, expected in cases:
+            batch = SimpleNamespace(
+                is_prefill_only=is_prefill_only,
+                dcp_kv_mask=None,
+            )
+            with (
+                self.subTest(case=label),
+                forward_context(ForwardContext(attn_backend=backend)),
+                patch.object(fused_set_kv_buffer, "_is_cuda", True),
+                patch.object(fused_set_kv_buffer, "_is_hip", False),
+                patch.object(
+                    fused_set_kv_buffer,
+                    "get_parallel",
+                    return_value=SimpleNamespace(dcp_enabled=False),
+                ),
+                patch.object(fused_set_kv_buffer, "is_cp_active", return_value=False),
+            ):
+                self.assertEqual(
+                    fused_set_kv_buffer.enable_fused_set_kv_buffer(batch), expected
+                )
 
 
 if __name__ == "__main__":
