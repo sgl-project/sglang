@@ -896,6 +896,11 @@ def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> Traff
     args = TrafficArgs.from_cli_args(parser.parse_args())
     if args.rust_worker_threads is not None and not args.rust_client:
         parser.error("--rust-worker-threads requires --rust-client")
+    if args.dataset_name == "timed-trace" and not args.rust_client:
+        parser.error(
+            "--dataset-name timed-trace is implemented by the Rust client only; "
+            "add --rust-client, or run `python -m sglang.benchmark.rust_client`"
+        )
     if args.rust_client:
         # Checked here so an unsupported combination is a usage error rather
         # than a traceback; `run_benchmark` still raises for a programmatic

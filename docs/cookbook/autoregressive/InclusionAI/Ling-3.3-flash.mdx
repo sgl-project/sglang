@@ -295,37 +295,37 @@ Each cell shows median time to first token (TTFT) and median time per output tok
 
 ### H200 MXFP4 benchmarks
 
-On 4× H200 (TP4), we measured a source build of SGLang `7097e20d9fc` with [#63559](https://github.com/sgl-project/sglang/pull/63559) (`e807fc13d71`), `transformers==5.19.0` and `flashinfer==0.7.7`. The `lmsysorg/sglang:ling-3.3-flash` image includes this fix. FlashInfer selected SM90 CUTLASS W4A16 automatically. It pads the per-rank expert width from 320 to 384.
+On Hopper (SM90), the `lmsysorg/sglang:ling-3.3-flash` image with [#63559](https://github.com/sgl-project/sglang/pull/63559) (`f190fac904ba`) selects **Humming W4A8** automatically. No extra flags or environment variables are needed. We measured 4× H200 (TP4) from source at that revision with `transformers==5.19.0`, `flashinfer==0.7.7` and `humming-kernels==0.1.18`.
 
 **GSM8K.** Both modes used all 1,319 questions with `enable_thinking=false` and the same scoring and generation settings as the [B300 runs](#b300-mxfp4-benchmarks).
 
 <table style={{width: "100%", textAlign: "right"}}>
   <thead><tr><th style={{textAlign: "left"}}>Configuration</th><th>Correct</th><th>Accuracy</th><th>Stop rate</th></tr></thead>
   <tbody>
-    <tr><td style={{textAlign: "left"}}>TP4 standard</td><td>1,268/1,319</td><td>96.13%</td><td>99.09%</td></tr>
-    <tr><td style={{textAlign: "left"}}>TP4 DSpark</td><td>1,267/1,319</td><td>96.06%</td><td>99.32%</td></tr>
+    <tr><td style={{textAlign: "left"}}>TP4 standard</td><td>1,265/1,319</td><td>95.91%</td><td>99.17%</td></tr>
+    <tr><td style={{textAlign: "left"}}>TP4 DSpark</td><td>1,269/1,319</td><td>96.21%</td><td>99.32%</td></tr>
   </tbody>
 </table>
 
-**DSpark acceptance length.** Across six real code and math prompts, DSpark averaged **4.39 tokens per verification**, weighted by the number of verification steps per request.
+**DSpark acceptance length.** With block size 4 and 5 draft tokens, DSpark averaged **4.44 tokens per verification** across six code and math prompts, weighted by verification count.
 
 **Throughput.** Each cell shows **aggregate output tok/s** followed by **total (input + output) tok/s per GPU**. Each mode ran one `sglang.benchmark.server_traffic --flush-cache` sweep with 512 output tokens per request and N = 2 × C timed requests per point (two at concurrency 1).
 
 <table style={{width: "100%", textAlign: "right"}}>
   <thead><tr><th>Input</th><th>Clients</th><th>TP4 standard</th><th>TP4 DSpark</th></tr></thead>
   <tbody>
-    <tr><td>1K</td><td>1</td><td>91.557 / 68.668</td><td>160.386 / 120.289</td></tr>
-    <tr><td>1K</td><td>8</td><td>476.039 / 357.030</td><td>626.562 / 469.921</td></tr>
-    <tr><td>1K</td><td>16</td><td>728.836 / 546.627</td><td>932.889 / 699.667</td></tr>
-    <tr><td>1K</td><td>32</td><td>1105.828 / 829.371</td><td>960.830 / 720.623</td></tr>
-    <tr><td>8K</td><td>1</td><td>87.260 / 370.856</td><td>240.986 / 1024.188</td></tr>
-    <tr><td>8K</td><td>4</td><td>236.784 / 1006.332</td><td>381.907 / 1623.103</td></tr>
-    <tr><td>32K</td><td>1</td><td>70.254 / 1141.635</td><td>147.507 / 2396.990</td></tr>
-    <tr><td>32K</td><td>4</td><td>148.047 / 2405.767</td><td>210.914 / 3427.360</td></tr>
+    <tr><td>1K</td><td>1</td><td>108.460 / 81.345</td><td>332.357 / 249.268</td></tr>
+    <tr><td>1K</td><td>8</td><td>623.841 / 467.881</td><td>687.137 / 515.352</td></tr>
+    <tr><td>1K</td><td>16</td><td>952.334 / 714.250</td><td>1106.060 / 829.545</td></tr>
+    <tr><td>1K</td><td>32</td><td>1475.746 / 1106.810</td><td>1217.632 / 913.224</td></tr>
+    <tr><td>8K</td><td>1</td><td>104.384 / 443.630</td><td>242.121 / 1029.013</td></tr>
+    <tr><td>8K</td><td>4</td><td>299.298 / 1272.016</td><td>463.805 / 1971.173</td></tr>
+    <tr><td>32K</td><td>1</td><td>82.941 / 1347.784</td><td>172.336 / 2800.458</td></tr>
+    <tr><td>32K</td><td>4</td><td>174.581 / 2836.934</td><td>224.180 / 3642.918</td></tr>
   </tbody>
 </table>
 
-DSpark increased output throughput at seven of eight points. With 1K input tokens and 32 clients, DSpark reached its `max_running_requests=16` limit and queued the remaining requests. Median time to first token including queueing was 8.13 seconds with DSpark and 1.54 seconds with standard decoding.
+DSpark generated more tokens per second than standard decoding at seven of eight points. At 1K input and 32 clients, the 16-request DSpark limit caused queueing. Median time to first token was 6,655.059 ms with DSpark and 1,421.117 ms with standard decoding. At 1K input and one client, the two synthetic requests averaged 4.90 tokens per verification, so throughput may vary with prompt content.
 
 For repeated prefixes, see [HiCache](#hicache). To run prefill and decode on separate hosts, see [disaggregated serving](#prefill-and-decode-disaggregation).
 

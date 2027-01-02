@@ -253,7 +253,7 @@ class NomasDenoisingStage(PipelineStage):
             and batch.latents.dtype == torch.bfloat16
             and (cache.capacity == 0 or batch.norm_extrinsics is None)
             and model.quant_config is None
-            and model.attention_backend == "flex"
+            and model.attention_backend in ("flex", "fa3")
         ):
             return None
         runner = model.offline_graph(batch.is_warmup)
