@@ -192,6 +192,9 @@ class SchedulerOutputStreamer:
             spec_target_only_ct=(
                 0 if self.spec_algorithm.is_none() else req.spec_target_only_ct
             ),
+            spec_num_proposed_drafts=(
+                0 if self.spec_algorithm.is_none() else req.spec_num_proposed_drafts
+            ),
             # Embedding outputs carry no time stats. Generation time stats
             # are recorded for every request, so the finished row reports
             # them whether or not Prometheus metrics are enabled. With
@@ -228,6 +231,7 @@ class SchedulerOutputStreamer:
                 verify_ct=req.spec_verify_ct,
                 target_only_ct=req.spec_target_only_ct,
                 num_correct_drafts=req.spec_num_correct_drafts,
+                num_proposed_drafts=req.spec_num_proposed_drafts,
                 num_cap_tokens=req.spec_num_cap_tokens,
                 num_block_accept_tokens=req.spec_num_block_accept_tokens,
                 correct_drafts_histogram=req.spec_correct_drafts_histogram,

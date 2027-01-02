@@ -110,6 +110,7 @@ class _StreamedReq(FakeReq):
         self.prefill_weight_versions = None
         self.weight_version_events = []
         self.time_stats = time_stats
+        self.spec_num_proposed_drafts = 0
         (
             self.spec_verify_ct,
             self.spec_num_correct_drafts,

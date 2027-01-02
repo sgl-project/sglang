@@ -1927,6 +1927,8 @@ class RequestOutputStats(
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
     spec_target_only_ct: int = 0
+    # Req.spec_num_proposed_drafts; 0 = the server's width - 1 per draft round.
+    spec_num_proposed_drafts: int = 0
 
 
 def flat_top_logprobs_layout(

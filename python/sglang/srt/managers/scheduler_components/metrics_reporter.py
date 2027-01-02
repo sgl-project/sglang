@@ -295,6 +295,7 @@ class SchedulerMetricsReporter:
         # `*_correct_drafts` counts accepted draft proposals only.
         self.spec_num_accept_tokens = 0  # per-log-interval
         self.spec_num_correct_drafts = 0
+        self.spec_num_proposed_drafts = 0
         self.spec_num_forward_ct = 0
         self.spec_total_num_accept_tokens = 0  # lifetime
         self.spec_total_num_forward_ct = 0
@@ -572,11 +573,16 @@ class SchedulerMetricsReporter:
         bs: int,
         num_correct_drafts: int,
         num_accept_tokens: int,
+        num_drafts_per_round: Optional[int] = None,
         num_block_accept_tokens: int = 0,
         num_cap_tokens: int = 0,
     ):
+        """num_drafts_per_round: DSPARK's per-step width - 1; None = the server's
+        speculative_num_draft_tokens - 1, read when the interval is logged."""
         self.spec_num_accept_tokens += num_accept_tokens
         self.spec_num_correct_drafts += num_correct_drafts
+        if num_drafts_per_round is not None:
+            self.spec_num_proposed_drafts += bs * num_drafts_per_round
         self.spec_num_forward_ct += bs
         self.spec_num_block_accept_tokens += num_block_accept_tokens
         self.spec_num_cap_tokens += num_cap_tokens
@@ -737,6 +743,7 @@ class SchedulerMetricsReporter:
         self.num_generated_tokens = 0
         self.spec_num_accept_tokens = 0
         self.spec_num_correct_drafts = 0
+        self.spec_num_proposed_drafts = 0
         self.spec_num_forward_ct = 0
         self.spec_total_num_accept_tokens = 0
         self.spec_total_num_forward_ct = 0
@@ -1001,7 +1008,11 @@ class SchedulerMetricsReporter:
                 draft_per_round = get_spec().speculative_num_draft_tokens - 1
             else:
                 draft_per_round = get_spec().speculative_num_steps or 0
-            total_draft_tokens = self.spec_num_forward_ct * draft_per_round
+            # DSPARK counts each step's own width; the others use the server's.
+            total_draft_tokens = (
+                self.spec_num_proposed_drafts
+                or self.spec_num_forward_ct * draft_per_round
+            )
             spec_accept_rate = (
                 num_correct_drafts / total_draft_tokens if total_draft_tokens > 0 else 0
             )
@@ -1024,6 +1035,7 @@ class SchedulerMetricsReporter:
             self.spec_total_num_accept_tokens += self.spec_num_accept_tokens
             self.spec_total_num_forward_ct += self.spec_num_forward_ct
             self.spec_num_accept_tokens = self.spec_num_correct_drafts = 0
+            self.spec_num_proposed_drafts = 0
             self.spec_num_forward_ct = 0
             self.spec_num_block_accept_tokens = 0
             self.spec_num_cap_tokens = 0

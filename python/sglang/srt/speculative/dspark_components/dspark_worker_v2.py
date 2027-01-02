@@ -64,6 +64,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.speculative.dspark_components import dspark_adaptive_block
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -81,6 +82,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
     maybe_build_dspark_draft_kv_ring,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+    DraftSamplerBuffers,
     maybe_build_draft_sampler,
 )
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
@@ -243,6 +245,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _runtime = None
+    adaptive_controller = None
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return (self.draft_model_runner,) if self._hosts_draft else ()
@@ -736,6 +739,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self.draft_model.prune_to_ctx_kv_injection()
         self._publish_draft_weight_update_restriction()
         self._bind_runtime()
+        self.adaptive_controller = dspark_adaptive_block.build_adaptive_controller(self)
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -929,15 +933,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "DSpark prefill target-hidden projection runs before "
                 "sequence-parallel gather."
             )
-        verify_backend = self.model_runner.attn_backend.resolve(
-            ForwardMode.TARGET_VERIFY
-        )
-        self._commit_attention_state = verify_backend.commit_verify_state
-        self._commit_after_verify = (
-            self._commit_target_states_after_verify
-            if self._commit_attention_state is not None
-            else self._commit_target_mamba_states_after_verify
-        )
+        self._bind_verify_commit()
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1026,11 +1022,26 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+        if self.adaptive_controller is not None:
+            dspark_adaptive_block.init_block_states(self.adaptive_controller)
+
+    def cuda_graph_runners(self) -> list:
+        runners = super().cuda_graph_runners()
+        if self.adaptive_controller is not None:
+            # Every block keeps its own verify and draft graphs; the target worker
+            # reports and releases the verify graphs it holds.
+            held = {id(r) for r in self._target_worker.cuda_graph_runners()}
+            runners += [
+                r
+                for r in self.adaptive_controller.cuda_graph_runners()
+                if r is not None and id(r) not in held
+            ]
+        return runners
 
     def set_draft_sampler_buffers(self, buffers) -> None:
         self._draft_sampler_buffers = buffers
 
-    def _maybe_build_draft_sampler(self):
+    def _maybe_build_draft_sampler(self, buffers: Optional[DraftSamplerBuffers] = None):
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
             gamma=self.gamma,
@@ -1047,7 +1058,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if self._verify_epilogue is not None
                 else None
             ),
-            buffers=self._draft_sampler_buffers,
+            buffers=buffers if buffers is not None else self._draft_sampler_buffers,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
             fold_verify_ids=self._enable_ring_static_epilogue,
@@ -1149,6 +1160,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     return self._forward_dp_spec_prefill_coordination(
                         batch, plan, on_publish, pp_proxy_tensors
                     )
+            if self.adaptive_controller is not None:
+                dspark_adaptive_block.activate_launch_block(self.adaptive_controller)
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
@@ -1158,6 +1171,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
                 return result
+        if self.adaptive_controller is not None:
+            dspark_adaptive_block.activate_block_by_load(
+                self.adaptive_controller, global_num_tokens=batch.global_num_tokens
+            )
         return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
@@ -1951,6 +1968,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
             prefix_lens=seq_lens_pre_verify,
             commit_lens=accept_lens,
+        )
+
+    def _bind_verify_commit(self) -> None:
+        # From the target's current backend: adaptive DSpark rebinds it per block.
+        verify_backend = self.model_runner.attn_backend.resolve(
+            ForwardMode.TARGET_VERIFY
+        )
+        self._commit_attention_state = verify_backend.commit_verify_state
+        self._commit_after_verify = (
+            self._commit_target_states_after_verify
+            if self._commit_attention_state is not None
+            else self._commit_target_mamba_states_after_verify
         )
 
     def _commit_target_mamba_states_after_verify(

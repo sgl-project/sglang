@@ -416,6 +416,28 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         self.assertEqual(req.kv.kv_committed_len, 2)
 
 
+class TestDsparkResultsOfMixedWidths(CustomTestCase):
+    def test_each_result_settles_with_its_own_width(self):
+        """Adaptive DSPARK changes the block per step, so results of different widths
+        queue up: each one's tokens and proposed drafts follow its own width."""
+        req = _make_req(terminate_after=0)
+        req.grammar = None
+        proc = _make_processor()
+        batch = _FakeBatch([req])
+        batch.spec_algorithm = SpeculativeAlgorithm.DSPARK
+        token, committed = 100, []
+        for width, accept in ((6, 6), (4, 4), (4, 1), (6, 5), (4, 3)):
+            row = [token + i if i < accept else 7 for i in range(width)]
+            token += accept
+            committed += _decode_output_ids(
+                proc, _make_result(width, [accept], row), batch
+            )[0]
+
+        self.assertEqual(committed, list(range(100, 119)))
+        self.assertEqual(req.kv.kv_committed_len, 19)
+        self.assertEqual(req.spec_num_proposed_drafts, 5 + 3 + 3 + 5 + 3)
+
+
 class TestReasoningTokenAccounting(CustomTestCase):
     def test_reasoning_count_stops_before_lookahead(self):
         """The first tool token belongs to the call, including in batched decode."""

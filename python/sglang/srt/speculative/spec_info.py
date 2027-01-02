@@ -349,7 +349,8 @@ class SpeculativeAlgorithm(Enum):
         cfg = resolving_view(server_args)
         if cfg.speculative_num_draft_tokens is None:
             return None
-        if not cfg.speculative_adaptive:
+        # DSPARK's launch block is its longest adaptive block (DSparkBlockTiers).
+        if not cfg.speculative_adaptive or self.is_dspark():
             return cfg.speculative_num_draft_tokens
 
         from sglang.srt.speculative.adaptive_spec_params import (

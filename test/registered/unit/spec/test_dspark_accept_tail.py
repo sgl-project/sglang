@@ -262,6 +262,73 @@ class TestNativeStaticCommit(CustomTestCase):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestAdaptiveBlockAcceptWarmup(CustomTestCase):
+    def test_a_warmed_block_accepts_without_compiling(self):
+        """After the --speculative-adaptive start-up warm-up, a block's sampled and greedy accepts at any
+        batch size compile no Triton kernel, and the process RNG is where it was."""
+        import triton
+
+        from sglang.srt.speculative.dspark_components.dspark_adaptive_block import (
+            warm_accept_kernels,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            accept_draft_tokens,
+        )
+
+        # A vocab no other case compiles for; 256 requests reach the classic kernel on any GPU.
+        dev, vocab, gamma = torch.device("cuda"), 3001, 3
+        step_logits = torch.randn((256, gamma, vocab), dtype=torch.bfloat16, device=dev)
+
+        def accept(bs, sampling_info, block_verification):
+            accept_draft_tokens(
+                candidates=torch.randint(0, vocab, (bs, gamma + 1), device=dev),
+                target_logits=torch.randn(bs * (gamma + 1), vocab, device=dev),
+                draft_block=DraftBlockResult(
+                    draft_tokens=torch.randint(0, vocab, (bs, gamma), device=dev),
+                    corrected_logits=step_logits[:bs],
+                    greedy_mask=torch.zeros(bs, dtype=torch.bool, device=dev),
+                    temperatures=torch.ones(bs, device=dev),
+                    greedy_draft=False,
+                ),
+                sampling_info=sampling_info,
+                draft_input=None,
+                gamma=gamma,
+                verify_num_draft_tokens=gamma + 1,
+                block_verification=block_verification,
+            )
+
+        compiled, previous = [], triton.knobs.runtime.jit_post_compile_hook
+        for block_verification in (False, True):
+            rng = torch.cuda.get_rng_state(dev)
+            warm_accept_kernels(
+                gamma=gamma,
+                vocab_size=vocab,
+                device=dev,
+                block_verification=block_verification,
+                blockwise_rejection=False,
+                draft_step_logits=step_logits,
+            )
+            self.assertTrue(torch.equal(torch.cuda.get_rng_state(dev), rng))
+            triton.knobs.runtime.jit_post_compile_hook = lambda *, repr, **_: (
+                compiled.append(repr)
+            )
+            try:
+                for bs in (7, 32, 256):
+                    sampled = SamplingBatchInfo(
+                        vocab_size=vocab,
+                        device=dev,
+                        temperatures=torch.ones((bs, 1), device=dev),
+                    )
+                    greedy = SamplingBatchInfo.greedy(bs, vocab_size=vocab, device=dev)
+                    for sampling_info in (sampled, greedy):
+                        accept(bs, sampling_info, block_verification)
+                torch.cuda.synchronize()
+            finally:
+                triton.knobs.runtime.jit_post_compile_hook = previous
+            self.assertEqual(compiled, [], block_verification)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestSimBonusSharedLength(CustomTestCase):
     def test_a_stride_0_view_of_the_shared_length_reads_like_a_full_tensor(self):
         """The simulated bonus takes the one shared length as expand(bs) of its [1]

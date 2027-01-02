@@ -239,6 +239,7 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                         grammar=None,
                         spec_verify_ct=0,
                         spec_num_correct_drafts=0,
+                        spec_num_proposed_drafts=0,
                         update_spec_correct_drafts_histogram=Mock(),
                         kv=ReqKvInfo(),
                     )
