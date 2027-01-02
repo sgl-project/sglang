@@ -54,18 +54,41 @@ class TestAdaptivePrefill(CustomTestCase):
             self.assertEqual(s.adaptive_prefill.interval, 1)
 
     def test_budget_and_feedback(self):
+        # Before any decode sample, a mixed chunk stays at one page
+        # regardless of token_ms: decode_ms's 0.0 default has not been
+        # verified yet, so sizing off it (and off an unverified token_ms)
+        # would overgrant the same way vLLM's calibration_cap bug did.
         self.assertEqual(
             AdaptivePrefillController(token_ms=1e-320).chunk_budget(128, 16, True),
-            128,
+            16,
         )
         c = AdaptivePrefillController(target_ms=40, token_ms=1)
-        self.assertEqual(c.chunk_budget(128, 16, True), 32)
+        self.assertEqual(c.chunk_budget(128, 16, True), 16)
         c.observe(200, 20)
         self.assertEqual(c.interval, 2)
+        # Still no decode sample (that observe() was a prefill sample), so
+        # the gate still applies; page_size (16) happens to match what the
+        # post-calibration formula would also give here.
         self.assertEqual(c.chunk_budget(128, 16, True), 16)
         self.assertEqual(c.chunk_budget(128, 16, False), 128)
         c.observe(100, 0)
         self.assertEqual(c.chunk_budget(128, 16, True), 16)
+
+    def test_mixed_chunk_gated_until_decode_calibrated(self):
+        # An uncalibrated decode_ms (default 0.0) must not let the first
+        # mixed chunk size itself off the full target_ms budget as if
+        # decode had no cost - that is exactly the unverified-default
+        # overgrant vLLM's reviewer-reported calibration bug produced.
+        c = AdaptivePrefillController(target_ms=40, token_ms=0.001)
+        for _ in range(5):
+            self.assertEqual(c.chunk_budget(4096, 16, True), 16)
+        # A prefill-only observation calibrates token_ms but says nothing
+        # about decode cost, so the gate must still hold.
+        c.observe(5, 5000)
+        self.assertEqual(c.chunk_budget(4096, 16, True), 16)
+        # Only a real decode sample lifts the gate.
+        c.observe(1, 0)
+        self.assertGreater(c.chunk_budget(4096, 16, True), 16)
 
     def test_cadence_bounded_under_overload_and_recovers(self):
         c = AdaptivePrefillController(max_decode_rounds=3)

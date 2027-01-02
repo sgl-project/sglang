@@ -17,10 +17,17 @@ class AdaptivePrefillController:
         self.floor = floor
         self.max_decode_rounds = max_decode_rounds
         self.interval = floor
+        self._has_decode_sample = False
 
     def chunk_budget(self, configured, page_size, has_decode):
         if not has_decode:
             return configured
+        if not self._has_decode_sample:
+            # No decode-cost measurement yet: decode_ms's default of 0.0 would
+            # let this first mixed chunk use the full target_ms budget as if
+            # decode had no cost, sizing it off an unverified token_ms too.
+            # Stay at one page until a real decode sample calibrates both.
+            return min(configured, page_size)
         available_ms = max(self.target_ms * 0.1, self.target_ms - self.decode_ms)
         tokens = int(min(configured, available_ms / self.token_ms))
         # One page permits progress even when it exceeds the soft time target.
@@ -38,3 +45,4 @@ class AdaptivePrefillController:
                 self.interval = max(self.floor, self.interval - 1)
         else:
             self.decode_ms = max(elapsed_ms, 0.9 * self.decode_ms + 0.1 * elapsed_ms)
+            self._has_decode_sample = True
