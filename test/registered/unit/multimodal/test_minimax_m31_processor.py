@@ -91,7 +91,6 @@ class _ProcessorCase(CustomTestCase):
         processor.video_fps = 1.0
         processor.video_frame_max_size = None
         processor.video_max_frames = None
-        processor._requests_in_flight = 0
         processor._processor = SimpleNamespace(
             image_processor=self.image_processor,
             video_processor=SimpleNamespace(
@@ -109,7 +108,9 @@ class _ProcessorCase(CustomTestCase):
         processor.process_and_combine_mm_data_async = AsyncMock(
             side_effect=process_and_combine
         )
-        processor.io_executor = MediaThreadPool(max_workers=1)
+        processor.io_executor = MediaThreadPool(
+            max_workers=1, thread_name_prefix="sglang-mm-io"
+        )
         self.addCleanup(processor.io_executor.shutdown)
         processor.video_preprocess_executor = MediaThreadPool(
             max_workers=1, thread_name_prefix="sglang-mm-video"
@@ -234,9 +235,8 @@ class TestVideoLimits(_ProcessorCase):
 
 class TestMediaWorkOffTheEventLoop(_ProcessorCase):
     def test_resize_and_frame_decode_leave_the_event_loop_free(self):
-        """With another request in flight, resizing images and decoding video
+        """Even as a lone multimodal request, resizing images and decoding video
         frames must not hold the tokenizer's event loop."""
-        self.processor._requests_in_flight = 1
         resize = self.processor._resize_images_for_request
         decoder = FakeDecoder(30, 10.0, 56, 56)
         decode = decoder.get_frames_as_tensor.side_effect
@@ -274,36 +274,42 @@ class TestMediaWorkOffTheEventLoop(_ProcessorCase):
 
                 asyncio.run(main())
 
-    def test_lone_request_does_its_media_work_on_the_loop(self):
-        """Alone, a request keeps the media work on the loop thread: a worker round
-        trip only adds to its latency."""
+    def test_lone_request_offloads_media_work_off_the_loop(self):
+        """A lone multimodal request still shares the tokenizer event loop with
+        concurrent text streams and health checks, so it must offload to workers."""
         loop_thread = threading.get_ident()
-        threads = []
+        seen = {}
         resize = self.processor._resize_images_for_request
         decoder = FakeDecoder(30, 10.0, 56, 56)
         decode = decoder.get_frames_as_tensor.side_effect
 
         def record_resize(*args):
-            threads.append(threading.get_ident())
+            seen["image"] = (
+                threading.get_ident(),
+                threading.current_thread().name,
+            )
             return resize(*args)
 
         def record_decode(*args):
-            threads.append(threading.get_ident())
+            seen["video"] = (
+                threading.get_ident(),
+                threading.current_thread().name,
+            )
             return decode(*args)
 
         self.processor._resize_images_for_request = record_resize
         decoder.get_frames_as_tensor.side_effect = record_decode
         self.run_processor([_image(64, 48)], [ImageData(url="a")])
         self.run_processor(videos=[decoder], video_data=["v"])
-        self.assertTrue(threads)
-        self.assertEqual(set(threads), {loop_thread})
-        self.assertEqual(self.processor._requests_in_flight, 0)
+        self.assertNotEqual(seen["image"][0], loop_thread)
+        self.assertTrue(seen["image"][1].startswith("sglang-mm-io"))
+        self.assertNotEqual(seen["video"][0], loop_thread)
+        self.assertTrue(seen["video"][1].startswith("sglang-mm-video"))
 
     def test_video_requests_take_turns_on_the_video_thread(self):
         """A video request holds the decode slot from its decode until its processor
         call returns and drops its frames, so with one slot the next video waits for
         it; image-only requests stay on the I/O pool."""
-        self.processor._requests_in_flight = 1
         events, threads, outputs = [], {}, {}
         decoders = {name: FakeDecoder(30, 10.0, 56, 56) for name in ("a", "b")}
         for name, decoder in decoders.items():
@@ -408,14 +414,12 @@ class TestMediaWorkOffTheEventLoop(_ProcessorCase):
         asyncio.run(main())
         self.assertTrue(threads["a"].startswith("sglang-mm-video"), threads)
         self.assertTrue(threads["b"].startswith("sglang-mm-video"), threads)
-        self.assertEqual(self.processor._requests_in_flight, 0)
 
     def test_a_cancelled_video_request_keeps_its_slot_until_its_processor_call_returns(
         self,
     ):
         """A video request cancelled during its processor call keeps the decode slot
         until that call returns, so the next video does not decode beside its frames."""
-        self.processor._requests_in_flight = 2
         workers = MultimodalProcessorExecutor(lambda: None, max_workers=2)
         self.addCleanup(workers.shutdown)
         events, outputs = [], {}
