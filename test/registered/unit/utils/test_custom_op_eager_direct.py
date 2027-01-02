@@ -5,6 +5,7 @@ function modes, the profiler, autograd, tensor subclasses, host tensors and a na
 registered by another function first all keep the registered op.
 """
 
+import os
 import sys
 
 import pytest
@@ -12,17 +13,26 @@ import torch
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_mlu_ci,
+)
 
 register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
+register_mlu_ci(est_time=16, suite="extra-test-1-mlu")
 
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = pytest.mark.skipif(
+    current_platform.device_type not in ("cuda", "mlu"),
+    reason="CUDA or MLU required",
+)
 
 calls = []  # (function, its caller's frame name)
 
@@ -39,7 +49,7 @@ def eager_direct_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return x + y
 
 
-def _operands(device="cuda"):
+def _operands(device=current_platform.device_type):
     return torch.randn(8, device=device), torch.randn(8, device=device)
 
 
@@ -136,13 +146,26 @@ def test_compile_traces_the_registered_op():
 
 
 @torch.no_grad()
+def test_jit_trace_preserves_registered_op():
+    """TorchScript must retain the registered op in the graph for replay."""
+    traced = torch.jit.trace(eager_direct_add, _operands())
+    assert traced.graph.findNode("sglang::test_eager_direct_add") is not None
+    x, y = _operands()
+    assert torch.equal(traced(x, y), x + y)
+
+
+@torch.no_grad()
 def test_explicit_dispatch_key_respects_registration():
     @register_custom_op(get_dispatch_key=lambda: "CPU", out_shape="x")
     def eager_cpu_only_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        assert x.is_cpu and y.is_cpu
         return x + y
 
     a, b = _operands("cpu")
     assert torch.equal(eager_cpu_only_add(a, b), a + b)
     x, y = _operands()
+    if x.device.type == "mlu" and os.getenv("ENABLE_FALLBACK_TO_CPU", "1") == "1":
+        assert torch.equal(eager_cpu_only_add(x, y), x + y)
+        return
     with pytest.raises(NotImplementedError):
         eager_cpu_only_add(x, y)
