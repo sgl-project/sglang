@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_schedule,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
@@ -559,6 +565,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
+    # Cached prefill-only scoring readout flags populated by prepare_for_extend().
+    has_token_indices_to_pool: Optional[bool] = None
+    has_mis_delimiters: Optional[bool] = None
 
     # Speculative decoding
     spec_algorithm: SpeculativeAlgorithm = None
@@ -860,6 +869,36 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 continue
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
+    def _resolve_prefill_scoring_flags(self) -> None:
+        """Populate cached prefill-only scoring readout flags once per extend batch."""
+        reqs = self.reqs
+        if not (self.is_prefill_only and reqs):
+            self.has_token_indices_to_pool = False
+            self.has_mis_delimiters = False
+            return
+        self.has_token_indices_to_pool = all(
+            r.token_indices_to_pool is not None for r in reqs
+        )
+        if get_exec().features.enable_mis:
+            any_mis = any(r.multi_item_delimiter_indices is not None for r in reqs)
+            if any_mis:
+                assert all(r.multi_item_delimiter_indices is not None for r in reqs), (
+                    "MIS batch must have delimiter indices on every request"
+                )
+            self.has_mis_delimiters = any_mis
+        else:
+            self.has_mis_delimiters = False
+
+    def _should_skip_input_logprob_token_ids(self) -> bool:
+        """Return True when LogitsProcessor will not read extend_input_logprob_token_ids."""
+        if not (self.return_logprob and self.is_prefill_only and self.reqs):
+            return False
+        if self.has_token_indices_to_pool and check_cuda_graph_backend(
+            Phase.PREFILL, Backend.DISABLED
+        ):
+            return True
+        return bool(self.has_mis_delimiters)
+
     def prepare_for_extend(self):
         self.forward_mode = ForwardMode.EXTEND
 
@@ -923,6 +962,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         has_replace_embeds = False
         input_id_pointer = 0
         input_id_lens = [len(input_id) for input_id in input_ids]
+        if self.is_prefill_only:
+            self._resolve_prefill_scoring_flags()
+            skip_input_logprob_token_ids = self._should_skip_input_logprob_token_ids()
+        else:
+            skip_input_logprob_token_ids = False
         extend_input_logprob_token_ids = []
         multimodal_inputs = []
 
@@ -993,7 +1037,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 req.already_computed = seq_len
             req.is_retracted = False
 
-            if self.return_logprob:
+            if self.return_logprob and not skip_input_logprob_token_ids:
                 # Find input logprob token ids.
                 # First, find a global index within origin_input_ids and slide it by 1
                 # to compute input logprobs. It is because you need the next token
@@ -1035,7 +1079,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     )
                 )
 
-        if self.return_logprob:
+        if self.return_logprob and not skip_input_logprob_token_ids:
             # Pin so the non_blocking H2D copy in ForwardBatch.init_new is stream-ordered
             extend_input_logprob_token_ids = torch.tensor(
                 extend_input_logprob_token_ids,
