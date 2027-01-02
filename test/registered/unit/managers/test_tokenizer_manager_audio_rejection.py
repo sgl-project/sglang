@@ -1,5 +1,5 @@
 """
-Unit tests for early audio rejection in TokenizerManager._tokenize_one_request.
+Unit tests for audio rejection in TokenizerManager._tokenize_one_request.
 
 A request carrying audio for a model whose config explicitly disables the
 audio tower (audio_config present but null, e.g. a non-audio variant of a
@@ -8,25 +8,15 @@ per-request error at tokenization time. Without the guard, the audio items
 reach the scheduler, where get_audio_feature() raises inside model.forward
 and kills the scheduler process.
 
-Covers:
-  - audio + audio-declaring processor + explicit null audio_config
-    -> ValueError naming the served model, raised before validation/dispatch
-  - empty audio payloads (None, [], [None], [[None]]) are not rejected
-  - audio + audio-capable model proceeds
-  - models whose processor does not declare audio (or have no processor)
-    keep their existing behavior and are not rejected
-  - audio_config absent from the config (Phi-4 MM layout: the tower is
-    built from embd_layer) is not rejected - absence is not "disabled"
-  - audio_config living in other fields (MiDashengLM layout:
-    audio_encoder_config) is not rejected
-  - audio_config present as a plain dict (Dots3 layout) is allowed
-  - the --language-model-only message takes precedence over the audio one
+Also covers requests whose multimodal processor silently discards audio.
+Text and images still pass tokenization, including image requests with empty
+audio slots, and processors that produce audio items still accept audio.
 """
 
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -34,7 +24,15 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
+from sglang.srt.managers.req_types import (  # noqa: E402
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
+from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
+    CudaIpcTensorTransportProxy,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -73,14 +71,15 @@ def _make_request(audio_data):
     return GenerateReqInput(input_ids=[1, 2, 3], audio_data=audio_data)
 
 
-def _run_tokenize(tm, request, language_model_only=False):
+def _run_tokenize(tm, request, language_model_only=False, language_only=False):
     async def drive():
         with patch(
             "sglang.srt.managers.tokenizer_manager.get_disagg",
             return_value=SimpleNamespace(
                 language_model_only=language_model_only,
-                language_only=False,
+                language_only=language_only,
                 encoder_transfer_backend="zmq_to_scheduler",
+                disaggregation_mode="null",
             ),
         ):
             return await tm._tokenize_one_request(request)
@@ -88,16 +87,18 @@ def _run_tokenize(tm, request, language_model_only=False):
     return asyncio.run(drive())
 
 
-def _stub_pipeline_past_guard(tm: TokenizerManager, sentinel: object) -> None:
-    """Stub the pipeline past the audio guard so these tests assert on the
-    guard boundary without a live runtime context (mm limits and the mm
-    processor pipeline need scheduler-side context bags)."""
+def _stub_tokenize_pipeline(
+    tm: TokenizerManager,
+    sentinel: object,
+    mm_output: MultimodalProcessorOutput | None = None,
+) -> None:
     tm._validate_mm_limits = Mock()
     tm._normalize_mm_content_hashes = Mock()
     tm._validate_one_request = Mock()
     tm._create_tokenized_object = Mock(return_value=sentinel)
     if tm.mm_processor is not None:
-        tm.mm_processor.process_mm_data_async = AsyncMock(return_value=None)
+        tm.mm_processor.process_mm_data_async = AsyncMock(return_value=mm_output)
+        tm.mm_processor.finalize_cache_identities = Mock()
 
 
 class TestAudioRejectionInTokenizeOneRequest(CustomTestCase):
@@ -121,41 +122,117 @@ class TestAudioRejectionInTokenizeOneRequest(CustomTestCase):
             with self.subTest(payload=payload):
                 tm = _make_tm()
                 sentinel = object()
-                _stub_pipeline_past_guard(tm, sentinel)
+                _stub_tokenize_pipeline(tm, sentinel)
 
                 self.assertIs(_run_tokenize(tm, _make_request(payload)), sentinel)
 
-    def test_audio_not_rejected_when_audio_is_not_declared(self):
-        """Processors without an audio token never carry audio to the
-        scheduler (the base processor drops it), so such models keep their
-        existing behavior: the request still goes through the multimodal
-        path and is not rejected. Text-only models without a multimodal
-        processor never enter that path at all."""
-        for mm_processor, mm_path_entered in (
-            (_make_mm_processor(False), True),
-            (None, False),
-        ):
-            with self.subTest(mm_processor=mm_processor):
+    def test_audio_rejected_when_processor_drops_it(self):
+        """A vision processor may return text or image inputs after dropping audio."""
+        for modalities in (None, (), (Modality.IMAGE,)):
+            with self.subTest(modalities=modalities):
                 tm = _make_tm(declares_audio=False)
-                tm.mm_processor = mm_processor
-                sentinel = object()
-                _stub_pipeline_past_guard(tm, sentinel)
+                mm_output = (
+                    None
+                    if modalities is None
+                    else MultimodalProcessorOutput(
+                        mm_items=[
+                            MultimodalDataItem(modality=modality)
+                            for modality in modalities
+                        ]
+                    )
+                )
+                _stub_tokenize_pipeline(tm, object(), mm_output)
+                request = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    image_data=["x.png"] if modalities else None,
+                    audio_data=["x.wav"],
+                )
 
-                self.assertIs(_run_tokenize(tm, _make_request(["x.wav"])), sentinel)
-                if mm_path_entered:
-                    tm._validate_mm_limits.assert_called_once()
-                else:
-                    tm._validate_mm_limits.assert_not_called()
+                with self.assertRaisesRegex(
+                    ValueError, "Audio inputs are not supported by test-model"
+                ):
+                    _run_tokenize(tm, request)
 
-    def test_audio_allowed_when_audio_config_absent(self):
-        """Phi-4 MM layout: the config has no audio_config attribute at all;
-        the audio tower is built from embd_layer. Absence must not be read
-        as 'disabled'."""
+    def test_dropped_audio_releases_image_leases(self):
+        def proxy(offset):
+            return Mock(
+                spec=CudaIpcTensorTransportProxy,
+                proxy_state={"ipc_extra": {"pool_handle": ("test-pool",)}},
+                ready_byte_offset=offset,
+                ack_byte_offset=offset + 4,
+                generation=1,
+            )
+
+        for error in (None, RuntimeError("cancel failed")):
+            with self.subTest(error=error):
+                tm = _make_tm(declares_audio=False)
+                pool = tm.mm_processor.cudaipc_mmfeature_pool = Mock()
+                pool.cancel_proxy.side_effect = [error, None]
+                first, second = proxy(0), proxy(12)
+                output = MultimodalProcessorOutput(
+                    mm_items=[
+                        MultimodalDataItem(modality=Modality.IMAGE, feature=first),
+                        MultimodalDataItem(
+                            modality=Modality.IMAGE,
+                            feature=first,
+                            precomputed_embeddings=second,
+                        ),
+                    ]
+                )
+                _stub_tokenize_pipeline(tm, object(), output)
+                request = GenerateReqInput(
+                    input_ids=[1, 2, 3], image_data=["x.png"], audio_data=["x.wav"]
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "Audio inputs are not supported by test-model"
+                ):
+                    _run_tokenize(tm, request)
+
+                self.assertEqual(
+                    pool.cancel_proxy.call_args_list, [call(first), call(second)]
+                )
+
+    def test_image_with_empty_audio_slot_is_allowed(self):
+        tm = _make_tm(declares_audio=False)
+        sentinel = object()
+        mm_output = MultimodalProcessorOutput(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)]
+        )
+        _stub_tokenize_pipeline(tm, sentinel, mm_output)
+        request = GenerateReqInput(
+            input_ids=[1, 2, 3], image_data=["x.png"], audio_data=[None]
+        )
+
+        self.assertIs(_run_tokenize(tm, request), sentinel)
+
+    def test_audio_allowed_when_processor_returns_audio(self):
+        # Audio-capable models can use layouts without a top-level audio_config.
         tm = _make_tm(audio_config=_ABSENT)
         sentinel = object()
-        _stub_pipeline_past_guard(tm, sentinel)
+        mm_output = MultimodalProcessorOutput(
+            mm_items=[MultimodalDataItem(modality=Modality.AUDIO)]
+        )
+        _stub_tokenize_pipeline(tm, sentinel, mm_output)
 
         self.assertIs(_run_tokenize(tm, _make_request(["x.wav"])), sentinel)
+
+    def test_audio_request_without_a_processor_keeps_existing_behavior(self):
+        tm = _make_tm(declares_audio=False)
+        tm.mm_processor = None
+        sentinel = object()
+        _stub_tokenize_pipeline(tm, sentinel)
+
+        self.assertIs(_run_tokenize(tm, _make_request(["x.wav"])), sentinel)
+
+    def test_request_waiting_for_remote_encoder_is_allowed(self):
+        tm = _make_tm(declares_audio=False)
+        sentinel = object()
+        _stub_tokenize_pipeline(tm, sentinel)
+        request = _make_request(["x.wav"])
+        request.need_wait_for_mm_inputs = True
+
+        self.assertIs(_run_tokenize(tm, request, language_only=True), sentinel)
 
     def test_language_model_only_message_takes_precedence(self):
         tm = _make_tm()
