@@ -51,7 +51,12 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
-from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
+from sglang.srt.layers.pooler import (
+    EmbeddingPoolerOutput,
+    Pooler,
+    PoolingType,
+    score_and_pool,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer
@@ -672,6 +677,7 @@ class TransformersBase(nn.Module):
         self.lm_head: Optional[ParallelLMHead] = None
         self.logits_processor: Optional[LogitsProcessor] = None
         self.pooler: Optional[Pooler] = None
+        self.classifier: Optional[nn.Linear] = None
 
         self._compile_compatible = can_enable_torch_compile(config)
 
@@ -1094,6 +1100,14 @@ class TransformersBase(nn.Module):
             assert self.pooler is not None, (
                 "pooling is not enabled for this model class"
             )
+            if self.classifier is not None:
+                return score_and_pool(
+                    self.classifier,
+                    self.pooler,
+                    hidden_states,
+                    forward_batch,
+                    input_ids,
+                )
             return self.pooler(hidden_states, forward_batch)
 
         assert self.logits_processor is not None and self.lm_head is not None
@@ -1150,6 +1164,29 @@ class EmbeddingMixin:
         pooling_type = PoolingType.CLS if pooling_name == "CLS" else PoolingType.LAST
         normalize = bool(getattr(self.config, "normalize", True))
         self.pooler = Pooler(pooling_type=pooling_type, normalize=normalize)
+
+
+class SequenceClassificationMixin:
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Drop base head ignores so hf_to_sglang_mapper's classifier.* weights load
+        # and unsupported head params (e.g. bias, dense layers) fail loudly.
+        self.ignore_unexpected_prefixes = [
+            p
+            for p in self.ignore_unexpected_prefixes
+            if p not in ("classifier.", "score.")
+        ]
+        self.ignore_unexpected_prefixes.append("lm_head.")
+        if not self.pp_group.is_last_rank:
+            self._register_missing_prefix("classifier")
+            return
+        # Matches HF GenericForSequenceClassification, whose score head has no bias.
+        self.classifier = nn.Linear(
+            self.text_config.hidden_size, self.config.num_labels, bias=False
+        )
+        pooling_name = str(getattr(self.config, "pooling_type", "LAST")).upper()
+        pooling_type = PoolingType.CLS if pooling_name == "CLS" else PoolingType.LAST
+        self.pooler = Pooler(pooling_type=pooling_type, normalize=False)
 
 
 class MoEMixin:
@@ -1746,24 +1783,26 @@ class TransformersMultiModalMoEEmbeddingModel(
     pass
 
 
-class TransformersForSequenceClassification(EmbeddingMixin, TransformersBase):
+class TransformersForSequenceClassification(
+    SequenceClassificationMixin, TransformersBase
+):
     pass
 
 
 class TransformersMoEForSequenceClassification(
-    MoEMixin, EmbeddingMixin, TransformersBase
+    MoEMixin, SequenceClassificationMixin, TransformersBase
 ):
     pass
 
 
 class TransformersMultiModalForSequenceClassification(
-    MultiModalMixin, EmbeddingMixin, TransformersBase
+    MultiModalMixin, SequenceClassificationMixin, TransformersBase
 ):
     pass
 
 
 class TransformersMultiModalMoEForSequenceClassification(
-    MultiModalMixin, MoEMixin, EmbeddingMixin, TransformersBase
+    MultiModalMixin, MoEMixin, SequenceClassificationMixin, TransformersBase
 ):
     pass
 
