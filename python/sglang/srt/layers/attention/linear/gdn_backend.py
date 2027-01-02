@@ -15,9 +15,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn as causal_conv1d_fn_triton,
 )
-from sglang.kernels.ops.mamba.causal_conv1d_triton import (
-    causal_conv1d_update,
-)
+from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
 from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_conv_window,
     gdn_track_ssm_state,
@@ -99,6 +97,7 @@ if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
         CHUNK_SIZE as FLA_CHUNK_SIZE,
     )
+    from sglang.kernels.ops.attention.fla.index import prepare_chunk_tables_from_lens
 
 if is_cuda() or is_hip() or is_xpu():
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
@@ -1195,6 +1194,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+        self._init_prefill_chunk_tables(forward_batch)
 
     def _fold_pending_spec_ring(self, forward_batch: ForwardBatch) -> None:
         """Fold the batch rows' committed spec-ring history into `temporal` before
@@ -1300,6 +1300,34 @@ class GDNAttnBackend(MambaAttnBackendBase):
             num_k_heads=cache.replayssm_k.shape[2],
             null_block_id=0,
             decode_write_pos=pool.replayssm_write_pos,
+        )
+
+    def _init_prefill_chunk_tables(self, forward_batch: ForwardBatch) -> None:
+        metadata = self.forward_metadata
+        # FlyDSL subclasses TritonGDNKernel but owns its schedule. Supplying
+        # FLA tables also disables the packed-checkpoint Gluon path.
+        if (
+            type(self.kernel_dispatcher.extend_kernel) is not TritonGDNKernel
+            or forward_batch.logical_forward_mode
+            not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or not metadata.query_start_loc.is_cuda
+            or self.kernel_dispatcher.extend_uses_state_checkpoints
+            or self.mis_metadata is not None
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return
+        seq_lens = forward_batch.extend_seq_lens_cpu
+        if seq_lens is None or len(seq_lens) != metadata.query_start_loc.numel() - 1:
+            return
+        # A smaller chunk_fwd_o tile still spans the whole batch, so the same
+        # pairs cover every nonempty sequence without reading query_start_loc.
+        metadata.gdn_chunk_indices, metadata.gdn_chunk_offsets = (
+            prepare_chunk_tables_from_lens(
+                seq_lens,
+                chunk_size=FLA_CHUNK_SIZE,
+                cu_seqlens=metadata.query_start_loc,
+                pin_memory=is_pin_memory_available(self.device),
+            )
         )
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
@@ -1915,6 +1943,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            chunk_indices=forward_metadata.gdn_chunk_indices,
+            chunk_offsets=forward_metadata.gdn_chunk_offsets,
             state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
             num_state_checkpoints=forward_metadata.num_state_checkpoints,
             state_checkpoint_every_n_tokens=forward_metadata.state_checkpoint_every_n_tokens,

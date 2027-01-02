@@ -305,6 +305,22 @@ class TestGDNPrefillGraph(CustomTestCase):
                     finally:
                         torch.cuda.set_sync_debug_mode("default")
 
+                metadata = self.backend.forward_metadata
+                if uses_checkpoints:
+                    self.assertIsNone(metadata.gdn_chunk_indices)
+                    self.assertIsNone(metadata.gdn_chunk_offsets)
+                else:
+                    cu = metadata.query_start_loc
+                    torch.testing.assert_close(
+                        metadata.gdn_chunk_offsets, cu.new_tensor([0, 4, 6, 7])
+                    )
+                    torch.testing.assert_close(
+                        metadata.gdn_chunk_indices,
+                        cu.new_tensor(
+                            [[0, 0], [0, 1], [0, 2], [0, 3], [1, 0], [1, 1], [2, 0]]
+                        ),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

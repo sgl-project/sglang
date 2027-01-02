@@ -50,6 +50,8 @@ class ForwardMetadata:
     query_start_loc_i64: Optional[torch.Tensor] = None
     mamba_cache_indices: torch.Tensor
     conv_block_table: Optional[torch.Tensor] = None
+    gdn_chunk_indices: Optional[torch.Tensor] = None
+    gdn_chunk_offsets: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
     mamba_cache_indices_gdn: Optional[torch.Tensor] = None
     # Mamba track DESTINATION slots (PHYSICAL, length == batch). Like
