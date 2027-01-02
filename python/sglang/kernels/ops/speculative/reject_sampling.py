@@ -45,7 +45,9 @@ def speculative_sampling_classic_kernel(
     BLOCK_VERIFICATION: tl.constexpr = False,
     BLOCK_REDUCE: tl.constexpr = 4096,
 ):
-    pid = tl.program_id(0)
+    # 64-bit: for contiguous probs, pid * stride_tp_b reaches 2**31 once
+    # (batch_size - 1) * NUM_SLOTS * VOCAB_SIZE does.
+    pid = tl.program_id(0).to(tl.int64)
     cur_prob_row = 0
 
     cand_ptr_base = Candidates + pid * stride_cand_b
