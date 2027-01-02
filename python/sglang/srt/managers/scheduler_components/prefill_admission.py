@@ -6,6 +6,7 @@ import math
 import msgspec
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
@@ -262,6 +263,7 @@ class PrefillAdder:
         # chunked request.
         self.counted_reqs: List[Req] = []
         self.preempt_list = []
+        self._preemption_order: Optional[tuple[int, List[Req]]] = None
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
@@ -1479,6 +1481,33 @@ class PrefillAdder:
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
+    def _preemption_candidates(self, *, cutoff: int, sign: int) -> List[Req]:
+        # One adder spans one admission pass. Running rows only leave, and
+        # their priority and replayability are fixed until the next pass.
+        # A tighter cutoff can reuse the remaining prefix of this order.
+        if self._preemption_order is not None:
+            previous_cutoff, victims = self._preemption_order
+            if cutoff <= previous_cutoff:
+                return victims
+
+        ring_swa = ring_swa_requested()
+        preempted = set(self.preempt_list)
+        candidates = (
+            r
+            for r in self.running_batch.reqs
+            if not r.finished()
+            and r.beam_group is None
+            and r.reprefill_action(ring_swa=ring_swa) is not RetractionAction.ABORT
+            and r.priority * sign < cutoff
+            and r not in preempted
+        )
+        victims = sorted(
+            candidates,
+            key=lambda r: (r.priority * sign, -r.time_stats.wait_queue_entry_time),
+        )
+        self._preemption_order = cutoff, victims
+        return victims
+
     def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
         """Commit preemption only if eligible requests can free enough space."""
         # The prefix has not been matched yet. Use the whole request as an
@@ -1489,26 +1518,11 @@ class PrefillAdder:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
             return False
-        # Iterate running requests to find preemptible requests
-        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
-
-        # Finished requests can still be in the batch after their KV was freed.
-        valid_running_reqs = (
-            r
-            for r in self.running_batch.reqs
-            if r not in self.preempt_list
-            and not r.finished()
-            and r.beam_group is None
-            and r.reprefill_action() is not RetractionAction.ABORT
-        )
-
-        sorted_valid_running_reqs = sorted(
-            valid_running_reqs,
-            key=lambda x: (
-                x.priority * (-priority_sign),
-                -x.time_stats.wait_queue_entry_time,
-            ),
-        )
+        sign = -1 if get_schedule().schedule_low_priority_values_first else 1
+        cutoff = req.priority * sign - self.priority_scheduling_preemption_threshold
+        victims = self._preemption_candidates(cutoff=cutoff, sign=sign)
+        if not victims or victims[0].priority * sign >= cutoff:
+            return False
 
         preemptible_reqs = []
         preemptible_tokens = []
@@ -1518,28 +1532,25 @@ class PrefillAdder:
             + self.estimator.admitted_decode(req)
             - self.memory_budget.remaining_for_preemption(req)
         )
-        for running_req in sorted_valid_running_reqs:
-            # Priority difference needs to meet the threshold to be preemptible.
-            priority_diff = (req.priority - running_req.priority) * (-priority_sign)
-
-            if priority_diff > self.priority_scheduling_preemption_threshold:
-                victim_tokens = self.estimator.running_decode(running_req)
-                preemptible_reqs.append(running_req)
-                preemptible_tokens.append(victim_tokens)
-                min_tokens_to_remove -= victim_tokens
-                if min_tokens_to_remove <= 0:
-                    break
-            else:
+        for running_req in victims:
+            if running_req.priority * sign >= cutoff:
+                break
+            victim_tokens = self.estimator.running_decode(running_req)
+            preemptible_reqs.append(running_req)
+            preemptible_tokens.append(victim_tokens)
+            min_tokens_to_remove -= victim_tokens
+            if min_tokens_to_remove <= 0:
                 break
 
         # Check max token count limit can be met
-        if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
+        if min_tokens_to_remove > 0:
             return False
 
         # Release budget headroom before retract_victim resets KV cursors.
         self.memory_budget.release_running_requests(
             preemptible_reqs, max_new_tokens=preemptible_tokens
         )
+        del victims[: len(preemptible_reqs)]
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []
         refused = []
