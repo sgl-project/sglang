@@ -614,6 +614,12 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 
 
+def _running_batch_mixable(running_batch) -> bool:
+    """Whether the running batch's decode rows may join a mixed chunked prefill:
+    beam member rows are not supported inside a mixed extend batch."""
+    return all(r.beam_group is None for r in running_batch.reqs)
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -6106,7 +6112,13 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
-        num_mixed_decode_tokens = len(running_batch.reqs) if self.is_mixed_chunk else 0
+        # reserve decode rows only for a batch the mixed step can take; otherwise the
+        # reservation can exhaust a small budget and stall a standalone prefill
+        num_mixed_decode_tokens = (
+            len(running_batch.reqs)
+            if self.is_mixed_chunk and _running_batch_mixable(running_batch)
+            else 0
+        )
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -6523,8 +6535,7 @@ class Scheduler(
             and not running_batch.is_empty()
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
             and new_batch.input_embeds is None
-            # Beam member rows are not supported inside a mixed extend batch.
-            and all(r.beam_group is None for r in running_batch.reqs)
+            and _running_batch_mixable(running_batch)
             # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
             # is_prefill_only batch; mixing would sample them.
             and not any(r.is_prefill_only for r in new_batch.reqs)
