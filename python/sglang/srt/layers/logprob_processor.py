@@ -567,6 +567,63 @@ def _deterministic_inference_enabled() -> bool:
 
 # Scratch allocations and caching-allocator segment rounding in the borrow scope.
 _GRAPH_POOL_BORROW_SLACK_BYTES = 64 << 20
+_LOGPROB_CHUNK_MIN_ALIGN = 64
+_LOGPROB_CHUNK_HEADROOM_FRACTION = 0.6
+_LOGPROB_CHUNK_MIN_RESERVE_BYTES = 256 << 20
+_LOGPROB_CHUNK_MIN_FRACTION = 0.35
+
+
+def logprob_chunk_bytes_per_row(
+    vocab_size: int,
+    *,
+    keep_native_dtype: bool,
+    is_tp_gather: bool,
+    enable_fast_input_logprobs: bool,
+    include_logits: bool = True,
+) -> int:
+    """Worst-case per-row temporary bytes for one input-logprob chunk."""
+    if keep_native_dtype:
+        elem_bytes = 2
+        if include_logits:
+            # TP gather holds local shard, gathered buffer, and contiguous reshape;
+            # TP1 holds native logits plus at most one non-contiguous row slice.
+            matrices_per_chunk = 3 if is_tp_gather else 2
+        else:
+            matrices_per_chunk = 1
+    else:
+        elem_bytes = 4
+        # A TP gather can hold the local projection, gathered tensor, and its
+        # contiguous reshape together. Scoring alone needs at most two matrices.
+        matrices_per_chunk = (
+            3 if include_logits else (1 if enable_fast_input_logprobs else 2)
+        )
+    return matrices_per_chunk * vocab_size * elem_bytes
+
+
+def compute_logprob_chunk_size(
+    *,
+    available_bytes: int,
+    bytes_per_row: int,
+    default_chunk_size: int,
+) -> int:
+    """Size an input-logprob chunk to fit available device memory without exceeding the default."""
+    if bytes_per_row <= 0 or default_chunk_size <= 1:
+        return max(default_chunk_size, 1)
+    if available_bytes <= 0:
+        return 1
+    budget_bytes = min(
+        int(available_bytes * _LOGPROB_CHUNK_HEADROOM_FRACTION),
+        max(
+            available_bytes - _LOGPROB_CHUNK_MIN_RESERVE_BYTES,
+            int(available_bytes * _LOGPROB_CHUNK_MIN_FRACTION),
+        ),
+    )
+    fit_rows = budget_bytes // bytes_per_row
+    if fit_rows >= default_chunk_size:
+        return default_chunk_size
+    if fit_rows >= _LOGPROB_CHUNK_MIN_ALIGN:
+        return (fit_rows // _LOGPROB_CHUNK_MIN_ALIGN) * _LOGPROB_CHUNK_MIN_ALIGN
+    return max(1, fit_rows)
 
 
 class InputLogprobProcessor:
@@ -591,6 +648,7 @@ class InputLogprobProcessor:
         # different order, which breaks the prefill/decode logprob
         # bit-identity that mode guarantees.
         self.enable_fast_input_logprobs = not _deterministic_inference_enabled()
+        self._active_keep_native_dtype = False
 
     def forward(
         self,
@@ -603,6 +661,7 @@ class InputLogprobProcessor:
         logits_metadata: LogitsMetadata,
         skip_chunking_for_dp_attn: bool = False,
         lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
+        keep_native_dtype: bool = False,
     ) -> Tuple[LogprobResult, torch.Tensor]:
         """``lm_head_scratch_bytes``: (per call, per row) bytes ``get_logits_fn``
         allocates beside its logits, such as a cast copy of the LM-head weight."""
@@ -620,11 +679,16 @@ class InputLogprobProcessor:
                 # estimate. A zero local capacity keeps all peers on the ordinary pool.
                 borrow_logprob_memory = self._logprob_chunk_fits(0, chunk_size)
             else:
-                borrow_logprob_memory = self._can_borrow_logprob_memory(
-                    chunk_size=chunk_size,
-                    borrow_logits=not skip_chunking_for_dp_attn,
-                    lm_head_scratch_bytes=lm_head_scratch_bytes,
-                )
+                prev_keep_native_dtype = self._active_keep_native_dtype
+                self._active_keep_native_dtype = keep_native_dtype
+                try:
+                    borrow_logprob_memory = self._can_borrow_logprob_memory(
+                        chunk_size=chunk_size,
+                        borrow_logits=not skip_chunking_for_dp_attn,
+                        lm_head_scratch_bytes=lm_head_scratch_bytes,
+                    )
+                finally:
+                    self._active_keep_native_dtype = prev_keep_native_dtype
 
         return self._forward_by_chunk(
             pruned_states,
@@ -639,6 +703,7 @@ class InputLogprobProcessor:
             borrow_logits_memory=(
                 borrow_logprob_memory and not skip_chunking_for_dp_attn
             ),
+            keep_native_dtype=keep_native_dtype,
         )
 
     def _can_borrow_logprob_memory(
@@ -653,16 +718,20 @@ class InputLogprobProcessor:
         and their rounding. Keep chunk boundaries independent of the graph
         memory layout, including when borrowing is disabled on another runner.
         """
-        # A TP gather can hold the local projection, gathered tensor, and its
-        # contiguous reshape together. Scoring alone needs at most two matrices.
-        matrices_per_chunk = (
-            3 if borrow_logits else (1 if self.enable_fast_input_logprobs else 2)
-        )
         # The LM head's own copies share the borrow scope with the logits.
         scratch_bytes, scratch_bytes_per_row = (
             lm_head_scratch_bytes if borrow_logits else (0, 0)
         )
-        bytes_per_row = matrices_per_chunk * self.vocab_size * 4 + scratch_bytes_per_row
+        bytes_per_row = (
+            logprob_chunk_bytes_per_row(
+                self.vocab_size,
+                keep_native_dtype=self._active_keep_native_dtype,
+                is_tp_gather=self.chunking_group is not None,
+                enable_fast_input_logprobs=self.enable_fast_input_logprobs,
+                include_logits=borrow_logits,
+            )
+            + scratch_bytes_per_row
+        )
 
         # NCCL's symmetric allocator owns its collective buffers, so they
         # cannot be counted as borrowed storage.
@@ -821,6 +890,7 @@ class InputLogprobProcessor:
         chunk_size: int,
         borrow_logprob_memory: bool = False,
         borrow_logits_memory: bool = False,
+        keep_native_dtype: bool = False,
     ) -> Tuple[LogprobResult, torch.Tensor]:
         """Compute input logprobs chunk by chunk to cap peak memory."""
         total_size = pruned_states.shape[0]
@@ -884,12 +954,19 @@ class InputLogprobProcessor:
             # The sorted host indices avoid per-chunk device synchronization.
             lp_lo = bisect.bisect_left(input_logprob_indices_cpu, start_idx)
             lp_hi = bisect.bisect_left(input_logprob_indices_cpu, end_idx)
-            chunk_indices = input_logprob_indices[lp_lo:lp_hi] - start_idx
+            n_lp = lp_hi - lp_lo
+            is_contiguous_lp = n_lp == 0 or (
+                input_logprob_indices_cpu[lp_hi - 1] - input_logprob_indices_cpu[lp_lo]
+                == n_lp - 1
+            )
 
             # Get the logits for this chunk. Each chunk must own its output:
             # writing through the shared graph logits buffer would alias
             # chunks whose shape happens to match the buffer.
             chunk_states = pruned_states[start_idx:end_idx]
+            get_logits_kwargs = {"use_logits_buffer": num_chunks == 1}
+            if keep_native_dtype:
+                get_logits_kwargs["keep_native_dtype"] = True
             with (
                 borrow_graph_pool(user="input logits")
                 if borrow_logits_memory
@@ -899,7 +976,7 @@ class InputLogprobProcessor:
                     chunk_states,
                     lm_head,
                     logits_metadata,
-                    use_logits_buffer=num_chunks == 1,
+                    **get_logits_kwargs,
                 )
 
             # These outputs must survive graph replay. Allocate them outside
@@ -907,7 +984,7 @@ class InputLogprobProcessor:
             if i == 0:
                 sampled_logits = torch.empty(
                     (sample_indices.shape[0], chunk_logits.shape[1]),
-                    dtype=chunk_logits.dtype,
+                    dtype=torch.float32 if keep_native_dtype else chunk_logits.dtype,
                     device=chunk_logits.device,
                 )
                 if borrow_logprob_memory:
@@ -926,9 +1003,10 @@ class InputLogprobProcessor:
             s_lo = bisect.bisect_left(sample_indices_cpu, start_idx)
             s_hi = bisect.bisect_left(sample_indices_cpu, end_idx)
             if s_hi > s_lo:
-                sampled_logits[s_lo:s_hi] = chunk_logits[
-                    sample_indices[s_lo:s_hi] - start_idx
-                ]
+                sampled_chunk = chunk_logits[sample_indices[s_lo:s_hi] - start_idx]
+                sampled_logits[s_lo:s_hi] = (
+                    sampled_chunk.float() if keep_native_dtype else sampled_chunk
+                )
 
             borrow_scope = (
                 borrow_graph_pool(user="input logprob processing")
@@ -936,7 +1014,14 @@ class InputLogprobProcessor:
                 else nullcontext()
             )
             with borrow_scope:
-                chunk_logprobs = chunk_logits[chunk_indices]
+                if n_lp == 0:
+                    chunk_logprobs = chunk_logits.new_empty((0, chunk_logits.shape[1]))
+                elif is_contiguous_lp:
+                    rel_lo = input_logprob_indices_cpu[lp_lo] - start_idx
+                    chunk_logprobs = chunk_logits[rel_lo : rel_lo + n_lp]
+                else:
+                    chunk_indices = input_logprob_indices[lp_lo:lp_hi] - start_idx
+                    chunk_logprobs = chunk_logits[chunk_indices]
                 del chunk_logits
 
                 # End at the last row inside the chunk; token_to_seq_idx[end_idx]
