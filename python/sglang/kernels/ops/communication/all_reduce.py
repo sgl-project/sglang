@@ -271,6 +271,59 @@ def custom_all_reduce(
 
 
 @cache_once
+def get_dp_decode_push_module(world_size: int) -> Module:
+    args = make_cpp_args(torch.bfloat16, world_size)
+    return load_jit(
+        "dp_decode_push",
+        *args,
+        cuda_files=["distributed/dp_decode_push.cuh"],
+        cuda_wrappers=[
+            ("dp_decode_push", f"DpDecodePush<{args}>::run"),
+            ("dp_decode_push_norm", f"DpDecodePush<{args}>::launch<true>"),
+        ],
+    )
+
+
+def dp_decode_push(
+    comm: Communicator, x: torch.Tensor, residual: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Dispatch local attention partials with one residual per pair, or
+    combine global expert partials directly into the owning pair's rows."""
+    dispatch = residual is not None
+    slots = comm.world_size // 2
+    rows = x.shape[0] * slots if dispatch else x.shape[0] // slots
+    out = x.new_empty(rows, x.shape[1])
+    get_dp_decode_push_module(comm.world_size).dp_decode_push(
+        comm, x, residual if dispatch else x, out, dispatch
+    )
+    return out
+
+
+def dp_decode_push_norm(
+    comm: Communicator,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    partials: torch.Tensor,
+    *,
+    dispatch: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return the normalized consumer rows and the local pre-norm residual.
+
+    ``partials`` is the communicator's tagged one-shot RMSNorm scratch.
+    """
+    slots = comm.world_size // 2
+    rows = x.shape[0] * slots if dispatch else x.shape[0] // slots
+    out = x.new_empty(rows, x.shape[1])
+    local = torch.empty_like(residual)
+    get_dp_decode_push_module(comm.world_size).dp_decode_push_norm(
+        comm, x, residual, out, dispatch, weight, local, partials, eps
+    )
+    return out, local
+
+
+@cache_once
 def get_all_reduce_rmsnorm_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
     return load_jit(
