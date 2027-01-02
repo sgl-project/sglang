@@ -250,7 +250,7 @@ def _validate_decode_admission_cap(server_args: ServerArgs) -> None:
                 "--disaggregation-decode-admission-max-wait-ms requires "
                 "--disaggregation-decode-admission-cap > 0"
             )
-        if max_wait_ms < 0:
+        if not max_wait_ms >= 0:
             raise ValueError(
                 "--disaggregation-decode-admission-max-wait-ms must be >= 0, "
                 f"got {max_wait_ms}"

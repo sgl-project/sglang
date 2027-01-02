@@ -230,6 +230,13 @@ class TestDecodeAdmissionCapServerArgs(CustomTestCase):
                 ),
                 "must be >= 0",
             ),
+            (
+                dict(
+                    disaggregation_decode_admission_cap=1,
+                    disaggregation_decode_admission_max_wait_ms=float("nan"),
+                ),
+                "must be >= 0",
+            ),
         ]
         for kwargs, msg in cases:
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, msg):
