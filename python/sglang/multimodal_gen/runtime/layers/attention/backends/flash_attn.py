@@ -394,6 +394,16 @@ class FlashAttentionImpl(AttentionImpl):
         self.sinks = extra_impl_args.get("sinks")
         self.window_size = extra_impl_args.get("window_size", (-1, -1))
 
+    def supports_graph_capture(self) -> bool:
+        from sglang.kernels.arch import current_arch
+
+        return (
+            fa_ver == 3
+            and current_arch().is_sm(9, 0)
+            and self.sinks is None
+            and not self._request_skip_softmax_threshold()[0]
+        )
+
     def _request_skip_softmax_threshold(self) -> tuple[bool, float | None]:
         params = get_request_skip_softmax_params()
         if params is None:

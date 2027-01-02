@@ -3888,28 +3888,55 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
 
     # On Hopper SM90 CUDA, dense FlashAttention v3 executes a single
     # deterministic kernel with no host syncs or dynamic allocations, so
-    # explicit capture_dense_attention=True opt-ins (e.g. LTX-2, Sana) can
-    # stay inside the captured CUDA graph segment instead of breaking on
+    # explicit capture_dense_attention=True opt-ins (e.g. LTX-2, Sana, FLUX.2)
+    # can stay inside the captured CUDA graph segment instead of breaking on
     # every attention layer.
     if (
         mode is True
         and current_platform.is_cuda()
         and current_arch().is_sm(9, 0)
-        and _safe_sequence_parallel_world_size() == 1
         and attn_layer.backend == AttentionBackendEnum.FA
         and not isinstance(attn_layer, UlyssesAttention_VSA)
     ):
-        from sglang.multimodal_gen.runtime.layers.attention.backends import (
-            flash_attn as _fa_mod,
+        supports_capture = getattr(
+            getattr(attn_layer, "attn_impl", None), "supports_graph_capture", None
         )
-
-        attn_impl = attn_layer.attn_impl
-        return (
-            isinstance(attn_impl, _fa_mod.FlashAttentionImpl)
-            and _fa_mod.fa_ver == 3
-            and not attn_impl._request_skip_softmax_threshold()[0]
-            and not _has_extra_attention_inputs(args, kwargs)
-        )
+        if callable(supports_capture) and supports_capture():
+            effective_skip_sp = bool(
+                getattr(attn_layer, "skip_sequence_parallel", False)
+                or kwargs.get("skip_sequence_parallel_override", False)
+            )
+            has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
+            has_dynamic_or_masked_kwargs = any(
+                kwargs.get(key) is not None
+                for key in (
+                    "attn_mask",
+                    "attn_mask_meta",
+                    "seq_lens",
+                    "replicated_q",
+                    "replicated_k",
+                    "replicated_v",
+                    "q_prefix",
+                    "k_prefix",
+                    "v_prefix",
+                )
+            ) or bool(kwargs.get("qkv_pre_all_to_all"))
+            sp_world_size = _safe_sequence_parallel_world_size()
+            has_sp_replicated = sp_world_size > 1 and any(
+                bool(kwargs.get(key))
+                for key in (
+                    "num_replicated_prefix",
+                    "num_replicated_suffix",
+                    "num_replicated_kv_prefix",
+                )
+            )
+            if (
+                (sp_world_size == 1 or effective_skip_sp)
+                and not has_extra_pos_args
+                and not has_dynamic_or_masked_kwargs
+                and not has_sp_replicated
+            ):
+                return True
 
     # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
     # not join back to the capture stream (CANN error 107025), so TORCH_SDPA

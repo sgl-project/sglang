@@ -29,6 +29,7 @@ from diffusers.models.normalization import (
 from torch.nn import LayerNorm as LayerNorm
 
 from sglang.kernels.ops.diffusion import (
+    FLUX1_SM90_FUSED,
     FUSED_LINEAR_GELU,
     FUSED_LN_MODULATE,
     BitExactFusionGate,
@@ -41,6 +42,7 @@ from sglang.kernels.ops.diffusion import (
     is_plain_layer_norm,
     modulate_scale_shift,
     residual_gate_add,
+    try_run_flux1_sm90_blocks,
 )
 from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
 from sglang.multimodal_gen.runtime.distributed import (
@@ -1255,6 +1257,7 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.norm_out = AdaLayerNormContinuous(
             self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6
         )
+        FLUX1_SM90_FUSED.mark(self)
         self.proj_out = ColumnParallelLinear(
             self.inner_dim,
             self.config.patch_size * self.config.patch_size * self.out_channels,
@@ -1375,34 +1378,48 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             # Block wrappers (e.g. cache-dit) break the index mapping.
             raise ValueError("ControlNet residuals need the unwrapped block lists")
         if run_transformer_blocks:
-            for index, block in enumerate(self.transformer_blocks):
-                encoder_hidden_states, hidden_states = block(
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    temb=temb,
-                    freqs_cis=freqs_cis,
-                    complex_freqs=complex_freqs,
-                    joint_attention_kwargs=joint_attention_kwargs,
-                    num_replicated_prefix=num_replicated_prefix,
-                )
-                if controlnet_block_samples is not None:
-                    hidden_states = _add_control_residual(
-                        hidden_states, controlnet_block_samples, index
+            sm90_out = try_run_flux1_sm90_blocks(
+                self,
+                hidden_states=hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                temb=temb,
+                freqs_cis=freqs_cis,
+                singles_freqs_cis=singles_freqs_cis,
+                joint_attention_kwargs=joint_attention_kwargs,
+                controlnet_block_samples=controlnet_block_samples,
+                controlnet_single_block_samples=controlnet_single_block_samples,
+            )
+            if sm90_out is not None:
+                encoder_hidden_states, hidden_states = sm90_out
+            else:
+                for index, block in enumerate(self.transformer_blocks):
+                    encoder_hidden_states, hidden_states = block(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb=temb,
+                        freqs_cis=freqs_cis,
+                        complex_freqs=complex_freqs,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        num_replicated_prefix=num_replicated_prefix,
                     )
-            for index, block in enumerate(self.single_transformer_blocks):
-                encoder_hidden_states, hidden_states = block(
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    temb=temb,
-                    freqs_cis=singles_freqs_cis,
-                    complex_freqs=singles_complex_freqs,
-                    joint_attention_kwargs=joint_attention_kwargs,
-                    num_replicated_prefix=num_replicated_prefix,
-                )
-                if controlnet_single_block_samples is not None:
-                    hidden_states = _add_control_residual(
-                        hidden_states, controlnet_single_block_samples, index
+                    if controlnet_block_samples is not None:
+                        hidden_states = _add_control_residual(
+                            hidden_states, controlnet_block_samples, index
+                        )
+                for index, block in enumerate(self.single_transformer_blocks):
+                    encoder_hidden_states, hidden_states = block(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb=temb,
+                        freqs_cis=singles_freqs_cis,
+                        complex_freqs=singles_complex_freqs,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        num_replicated_prefix=num_replicated_prefix,
                     )
+                    if controlnet_single_block_samples is not None:
+                        hidden_states = _add_control_residual(
+                            hidden_states, controlnet_single_block_samples, index
+                        )
             if spectrum_enabled:
                 self.spectrum_record_features(hidden_states)
         else:

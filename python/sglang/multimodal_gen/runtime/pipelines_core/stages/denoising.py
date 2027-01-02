@@ -21,7 +21,9 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    FLUX1_SM90_FUSED,
     FLUX2_NVFP4_SWIGLU_QUANT,
+    FLUX2_SM90_HOPPER,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
     FUSED_LINEAR_SWIGLU,
@@ -212,7 +214,9 @@ _BATCHED_CFG_MARGIN_BYTES = 1 * 1024**3
 _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
+    ("lossless", FLUX1_SM90_FUSED),
     ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", FLUX2_SM90_HOPPER),
     ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),

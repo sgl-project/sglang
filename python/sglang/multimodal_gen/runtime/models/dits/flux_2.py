@@ -23,15 +23,23 @@ from diffusers.models.normalization import AdaLayerNormContinuous
 
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
+    FLUX2_SM90_HOPPER,
     BitExactFusionGate,
     can_defer_flux2_gated_residual,
     can_defer_xpu_gated_residual,
     can_use_flux2_gated_resnorm,
+    can_use_flux2_sm90_ffn_swiglu,
+    can_use_flux2_sm90_single_stream,
     can_use_flux2_strided_qknorm_rope,
+    can_use_flux2_strided_qknorm_rope_qkv,
     can_use_fused_layernorm_modulate,
     can_use_xpu_layernorm_modulate,
     flux2_gated_resnorm_raw,
+    flux2_sm90_ffn_swiglu,
+    flux2_sm90_single_stream_in,
+    flux2_sm90_single_stream_out,
     flux2_strided_qknorm_rope,
+    flux2_strided_qknorm_rope_qkv,
     fused_layernorm_modulate_fp8_quant_raw,
     fused_layernorm_modulate_raw,
     fused_packed_silu_mul_bitexact,
@@ -41,8 +49,13 @@ from sglang.kernels.ops.diffusion import (
     try_flux2_token_cat_fp8,
     try_flux2_token_cat_nvfp4,
     try_fused_flux2_qkv_epilogue,
+    unwrap_flux2_sm90_linear,
     xpu_gated_resnorm,
     xpu_layernorm_modulate,
+)
+from sglang.kernels.ops.diffusion.gemm.sm10x_flux2_single_stream import (
+    sm10x_flux2_single_stream_out,
+    try_sm10x_flux2_single_stream_in,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
 from sglang.multimodal_gen import envs
@@ -50,6 +63,7 @@ from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
+    get_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
@@ -86,6 +100,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -127,6 +144,25 @@ assert _FLUX2_LN_FP8_SIGS is not None
 _FLUX2_STRIDED_QK_ROPE = BitExactFusionGate(
     "FLUX.2 Klein strided QK RMSNorm+RoPE", per_signature=True
 )
+_FLUX2_STRIDED_QKV_ROPE = BitExactFusionGate(
+    "FLUX.2 strided QK RMSNorm+RoPE+V copy", per_signature=True
+)
+
+
+def _flux2_single_qk_norm_eligible(head_dim, q_norm, k_norm) -> bool:
+    return not (
+        head_dim != 128
+        or type(q_norm) is not RMSNorm
+        or type(k_norm) is not RMSNorm
+        or q_norm.variance_epsilon != k_norm.variance_epsilon
+        or any(
+            norm.variance_size_override is not None
+            or getattr(norm._forward_method, "__func__", None)
+            is not RMSNorm.forward_cuda
+            for norm in (q_norm, k_norm)
+        )
+        or not envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+    )
 
 
 def _flux2_single_qk_rope(q, k, q_norm, k_norm, head_dim, cache, complex_freqs):
@@ -144,21 +180,16 @@ def _flux2_single_qk_rope(q, k, q_norm, k_norm, head_dim, cache, complex_freqs):
             allow_strided_qk=current_platform.is_rocm(),
         )
 
+    if not _flux2_single_qk_norm_eligible(
+        head_dim, q_norm, k_norm
+    ) or not can_use_flux2_strided_qknorm_rope(
+        q, k, q_norm.weight, k_norm.weight, cache
+    ):
+        return reference()
+    sig = (q.device, q.shape, q.stride(), cache.stride(), q_norm.variance_epsilon)
     if (
-        head_dim != 128
-        or type(q_norm) is not RMSNorm
-        or type(k_norm) is not RMSNorm
-        or q_norm.variance_epsilon != k_norm.variance_epsilon
-        or any(
-            norm.variance_size_override is not None
-            or getattr(norm._forward_method, "__func__", None)
-            is not RMSNorm.forward_cuda
-            for norm in (q_norm, k_norm)
-        )
-        or not envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
-        or not can_use_flux2_strided_qknorm_rope(
-            q, k, q_norm.weight, k_norm.weight, cache
-        )
+        sig not in _FLUX2_STRIDED_QK_ROPE.verified_sigs
+        and torch.cuda.is_current_stream_capturing()
     ):
         return reference()
     return _FLUX2_STRIDED_QK_ROPE.run(
@@ -166,12 +197,99 @@ def _flux2_single_qk_rope(q, k, q_norm, k_norm, head_dim, cache, complex_freqs):
             q, k, q_norm.weight, k_norm.weight, cache, q_norm.variance_epsilon
         ),
         reference,
-        sig=(q.device, q.shape, q.stride(), cache.stride(), q_norm.variance_epsilon),
+        sig=sig,
         equal=lambda a, b: all(
             torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(a, b)
         ),
         logger=logger,
     )
+
+
+def _flux2_single_qk_rope_qkv(q, k, v, q_norm, k_norm, head_dim, cache, complex_freqs):
+    """Fused strided Q/K RMSNorm+RoPE and dense V copy for backends requiring
+    contiguous NHD Q/K/V (e.g. SM100 FlashInfer CuTe-DSL FMHA)."""
+    if not _flux2_single_qk_norm_eligible(
+        head_dim, q_norm, k_norm
+    ) or not can_use_flux2_strided_qknorm_rope_qkv(
+        q, k, v, q_norm.weight, k_norm.weight, cache
+    ):
+        q, k = _flux2_single_qk_rope(
+            q, k, q_norm, k_norm, head_dim, cache, complex_freqs
+        )
+        return q, k, v
+
+    def reference():
+        q_ref, k_ref = apply_qk_norm_with_optional_rope(
+            q=q,
+            k=k,
+            q_norm=q_norm,
+            k_norm=k_norm,
+            head_dim=head_dim,
+            cos_sin_cache=cache,
+            freqs_complex=complex_freqs,
+            is_neox=False,
+            allow_inplace=True,
+            allow_strided_qk=current_platform.is_rocm(),
+        )
+        return q_ref, k_ref, v.contiguous()
+
+    sig = (
+        q.device,
+        q.shape,
+        q.stride(),
+        v.stride(),
+        cache.stride(),
+        q_norm.variance_epsilon,
+    )
+    if (
+        sig not in _FLUX2_STRIDED_QKV_ROPE.verified_sigs
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        q_out, k_out = _flux2_single_qk_rope(
+            q, k, q_norm, k_norm, head_dim, cache, complex_freqs
+        )
+        return q_out, k_out, v
+    return _FLUX2_STRIDED_QKV_ROPE.run(
+        lambda: flux2_strided_qknorm_rope_qkv(
+            q, k, v, q_norm.weight, k_norm.weight, cache, q_norm.variance_epsilon
+        ),
+        reference,
+        sig=sig,
+        equal=lambda a, b: all(
+            torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(a, b)
+        ),
+        logger=logger,
+    )
+
+
+def _flux2_attn_prefers_dense_qkv(attn, query, key, value, tp_size: int) -> bool:
+    """Whether ``attn`` executes on a dense-NHD backend (such as SM100
+    FlashInfer CuTe-DSL) that would otherwise copy strided ``value``."""
+    if (
+        query.shape[0] != 1
+        or value.is_contiguous()
+        or get_world_size() != tp_size
+        or getattr(attn, "backend", None)
+        not in (
+            AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+            AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+        )
+    ):
+        return False
+    impl = getattr(attn, "attn_impl", None)
+    fn = getattr(impl, "prefers_dense_qkv", None)
+    if fn is None:
+        return False
+    return bool(fn(query[0], key[0], value[0]))
+
+
+def _flux2_capture_dense_attention(capability, quant_config):
+    mode = dense_cudnn_capture_mode(
+        capability, quant_config, supported_sms=((9, 0), (10, 0), (10, 3))
+    )
+    if mode and (capability.major, capability.minor) == (9, 0):
+        return True
+    return mode
 
 
 def _try_flux2_norm_modulate_fp8(
@@ -613,8 +731,17 @@ class Flux2FeedForward(nn.Module):
             self.linear_in._interleave_for_swiglu_fusion = True
             self.linear_out._accepts_prequantized_fp4 = True
             FLUX2_NVFP4_SWIGLU_QUANT.mark(self)
+        if type(self.act_fn) is Flux2SwiGLU:
+            FLUX2_SM90_HOPPER.mark(self, ("linear_in",))
 
     def _activate(self, x):
+        if (
+            FLUX2_SM90_HOPPER.is_enabled(self)
+            and type(self.act_fn) is Flux2SwiGLU
+            and can_use_flux2_sm90_ffn_swiglu(self.linear_in, x)
+        ):
+            base, _ = unwrap_flux2_sm90_linear(self.linear_in)
+            return flux2_sm90_ffn_swiglu(x, base.weight)
         x, _ = self.linear_in(x)
         return self.act_fn(x)
 
@@ -790,8 +917,8 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
-            capture_dense_attention=dense_cudnn_capture_mode(
-                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            capture_dense_attention=_flux2_capture_dense_attention(
+                capability, quant_config
             ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
@@ -1045,6 +1172,8 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         self._enable_fp8_token_cat = self.tp_size == 1 and isinstance(
             self.to_out.quant_method, ModelOptFp8LinearMethod
         )
+        if type(self.mlp_act_fn) is Flux2SwiGLU:
+            FLUX2_SM90_HOPPER.mark(self, ("to_qkv_mlp_proj", "to_out"))
         self._enable_nvfp4_token_cat = False
         capability = current_platform.get_device_capability()
         if (
@@ -1056,8 +1185,8 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
-            capture_dense_attention=dense_cudnn_capture_mode(
-                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            capture_dense_attention=_flux2_capture_dense_attention(
+                capability, quant_config
             ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
@@ -1106,12 +1235,74 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
 
         # Parallel in (QKV + MLP in) projection
         qkv_dim = 3 * self.local_inner_dim
-        hidden_states, _ = self.to_qkv_mlp_proj(hidden_states)
-        qkv, mlp_hidden_states = torch.split(
-            hidden_states,
-            [qkv_dim, self.local_mlp_hidden_dim * self.mlp_mult_factor],
-            dim=-1,
-        )
+        attn_dim = self.local_inner_dim
+        if (
+            FLUX2_SM90_HOPPER.is_enabled(self)
+            and type(self.mlp_act_fn) is Flux2SwiGLU
+            and not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
+            and can_use_flux2_sm90_single_stream(
+                self.to_qkv_mlp_proj, self.to_out, hidden_states, qkv_dim, attn_dim
+            )
+        ):
+            base_in, _ = unwrap_flux2_sm90_linear(self.to_qkv_mlp_proj)
+            base_out, _ = unwrap_flux2_sm90_linear(self.to_out)
+            qkv, mlp_post = flux2_sm90_single_stream_in(
+                hidden_states, base_in.weight, qkv_dim
+            )
+            query, key, value = qkv.chunk(3, dim=-1)
+            query = query.unflatten(-1, (self.local_heads, -1))
+            key = key.unflatten(-1, (self.local_heads, -1))
+            value = value.unflatten(-1, (self.local_heads, -1))
+            if complex_freqs is not None:
+                complex_freqs = complex_freqs[: query.shape[1]]
+            query, key = _flux2_single_qk_rope(
+                query,
+                key,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                complex_freqs,
+            )
+            attn_hidden = self.attn(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+            )
+            attn_hidden = attn_hidden.flatten(2, 3).to(query.dtype)
+            return flux2_sm90_single_stream_out(
+                attn_hidden, mlp_post, base_out.weight, base_out.bias, attn_dim
+            )
+
+        split_mlp_post = None
+        if (
+            self.mlp_mult_factor == 2
+            and type(self.mlp_act_fn) is Flux2SwiGLU
+            and type(self.to_qkv_mlp_proj) is MergedColumnParallelLinear
+            and type(self.to_out) is RowParallelLinear
+            and not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
+            and request_allows_lossless()
+        ):
+            split_in = try_sm10x_flux2_single_stream_in(
+                self.to_qkv_mlp_proj,
+                self.to_out,
+                self.mlp_act_fn,
+                hidden_states,
+                attn_dim=attn_dim,
+                mlp_dim=self.local_mlp_hidden_dim,
+            )
+            if split_in is not None:
+                qkv, split_mlp_post = split_in
+        if split_mlp_post is None:
+            hidden_states, _ = self.to_qkv_mlp_proj(hidden_states)
+            qkv, mlp_hidden_states = torch.split(
+                hidden_states,
+                [qkv_dim, self.local_mlp_hidden_dim * self.mlp_mult_factor],
+                dim=-1,
+            )
 
         # Handle the attention logic
         query, key, value = qkv.chunk(3, dim=-1)
@@ -1124,21 +1315,57 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             complex_freqs = complex_freqs[: query.shape[1]]
 
         # Packed QKV/MLP projection views can be normalized and rotated
-        # without materializing contiguous Q/K inputs on the supported path.
-        query, key = _flux2_single_qk_rope(
-            query,
-            key,
-            self.norm_q,
-            self.norm_k,
-            self.head_dim,
-            cos_sin_cache,
-            complex_freqs,
-        )
+        # without materializing contiguous Q/K inputs on the supported path;
+        # when the active attention backend requires dense NHD Q/K/V, also
+        # pack V contiguously in the same launch.
+        if (
+            attn_mask is None
+            and attn_mask_meta is None
+            and _flux2_attn_prefers_dense_qkv(
+                self.attn, query, key, value, self.tp_size
+            )
+        ):
+            query, key, value = _flux2_single_qk_rope_qkv(
+                query,
+                key,
+                value,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                complex_freqs,
+            )
+        else:
+            query, key = _flux2_single_qk_rope(
+                query,
+                key,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                complex_freqs,
+            )
+        if split_mlp_post is not None:
+            hidden_states = self.attn(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+            )
+            hidden_states = hidden_states.flatten(2, 3).to(query.dtype)
+            return sm10x_flux2_single_stream_out(
+                self.to_out,
+                hidden_states,
+                split_mlp_post,
+                attn_dim=attn_dim,
+            )
+
         # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
         # writes its columns directly, and the attention kernel writes the
         # remaining columns itself where it can; the GEMM input is byte-identical.
         packed_input = not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
-        attn_dim = self.local_inner_dim
         gemm_input = None
         if packed_input:
             gemm_input = query.new_empty(

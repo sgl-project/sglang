@@ -23,9 +23,10 @@ def _packed_qk_rope_arches_measured() -> bool:
 def _paired_rows(q: torch.Tensor, k: torch.Tensor) -> int:
     # A warp handles a whole group of heads from one token. Small inputs use a
     # different RMSNorm reduction tree, so keep their original split dispatch.
+    arch = current_arch()
     heads = q.shape[2]
     if (
-        not current_arch().is_sm(10, 3)
+        not (arch.is_sm(10, 0) or arch.is_sm(10, 3))
         or heads % 4
         or not 8192 * 128 <= q.numel() < 2**31
         or q.stride(1) % 8
@@ -79,6 +80,22 @@ def can_use_flux2_strided_qknorm_rope(q, k, q_weight, k_weight, cache) -> bool:
     )
 
 
+def can_use_flux2_strided_qknorm_rope_qkv(q, k, v, q_weight, k_weight, cache) -> bool:
+    """Whether strided ``(q, k, v)`` can fuse Q/K RMSNorm+RoPE and dense V copy
+    into a single paired-warp Triton launch on Blackwell (SM100 / SM103)."""
+    return (
+        can_use_flux2_strided_qknorm_rope(q, k, q_weight, k_weight, cache)
+        and _paired_rows(q, k) != 0
+        and isinstance(v, torch.Tensor)
+        and v.device == q.device
+        and v.dtype == torch.bfloat16
+        and v.shape == q.shape
+        and v.stride() == q.stride()
+        and v.data_ptr() % 16 == 0
+        and not v.is_neg()
+    )
+
+
 @triton.jit
 def _norm_rope(x, w, cos, sin, EPS: tl.constexpr, BLOCK_ROWS: tl.constexpr):
     mean_square = tl.sum(x * x, axis=1, keep_dims=True) / 128
@@ -100,11 +117,13 @@ def _norm_rope(x, w, cos, sin, EPS: tl.constexpr, BLOCK_ROWS: tl.constexpr):
 def _flux2_strided_qknorm_rope_kernel(
     q_ptr,
     k_ptr,
+    v_ptr,
     qw_ptr,
     kw_ptr,
     cache_ptr,
     qo_ptr,
     ko_ptr,
+    vo_ptr,
     ROWS: tl.constexpr,
     TOKENS: tl.constexpr,
     HEADS: tl.constexpr,
@@ -113,6 +132,7 @@ def _flux2_strided_qknorm_rope_kernel(
     EPS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     PAIRED: tl.constexpr,
+    COPY_V: tl.constexpr,
 ):
     pid = tl.program_id(0)
     dims = tl.arange(0, 128)[None, :]
@@ -136,6 +156,8 @@ def _flux2_strided_qknorm_rope_kernel(
             x = tl.load(x_ptr + offsets).to(tl.float32)
             rotated = _norm_rope(x, tl.load(w_ptr + dims), cos, sin, EPS, BLOCK_ROWS)
             tl.store(y_ptr + rows * 128 + dims, rotated)
+        if COPY_V:
+            tl.store(vo_ptr + rows * 128 + dims, tl.load(v_ptr + offsets))
         return
 
     if tl.program_id(1) == 0:
@@ -180,11 +202,13 @@ def flux2_strided_qknorm_rope(
         _flux2_strided_qknorm_rope_kernel[grid](
             q,
             k,
+            q,
             q_weight,
             k_weight,
             cos_sin_cache,
             output_q,
             output_k,
+            output_q,
             rows,
             tokens,
             heads,
@@ -193,6 +217,60 @@ def flux2_strided_qknorm_rope(
             eps,
             BLOCK_ROWS=block_rows,
             PAIRED=bool(paired),
+            COPY_V=False,
             num_warps=1 if paired else 4,
         )
     return output_q, output_k
+
+
+@replay_launches
+def flux2_strided_qknorm_rope_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused strided Q/K RMSNorm+interleaved RoPE and contiguous V copy."""
+    batch, tokens, heads, dim = q.shape
+    assert dim == 128 and k.shape == q.shape and v.shape == q.shape
+    assert q.stride() == k.stride() == v.stride()
+    assert q.stride(-1) == 1 and q.stride(-2) == 128
+    assert q.stride(0) == tokens * q.stride(1)
+    assert (
+        q.dtype == k.dtype == v.dtype == q_weight.dtype == k_weight.dtype
+        and q.dtype == torch.bfloat16
+    )
+    assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.shape[1] == 128
+    paired = _paired_rows(q, k)
+    assert paired != 0, "flux2_strided_qknorm_rope_qkv requires paired SM10x launch"
+    output_q = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    output_k = torch.empty_like(output_q)
+    output_v = torch.empty_like(output_q)
+    rows = batch * tokens * heads
+    grid = (triton.cdiv(rows, paired), 1)
+    with torch.cuda.device(q.device):
+        _flux2_strided_qknorm_rope_kernel[grid](
+            q,
+            k,
+            v,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            output_q,
+            output_k,
+            output_v,
+            rows,
+            tokens,
+            heads,
+            q.stride(1),
+            cos_sin_cache.stride(0),
+            eps,
+            BLOCK_ROWS=paired,
+            PAIRED=True,
+            COPY_V=True,
+            num_warps=1,
+        )
+    return output_q, output_k, output_v
