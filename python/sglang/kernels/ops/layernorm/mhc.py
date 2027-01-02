@@ -2947,6 +2947,8 @@ def mhc_combine(
     h = x_flat.shape[1] // hc
     y = torch.empty((m, h), dtype=out_dtype, device=x_flat.device)
     block_h = 1024
+    # The HIP hc_boundary kernels, which y must match bitwise, are built without FMA contraction.
+    fp_fusion = {"enable_fp_fusion": False} if _is_hip else {}
     _mhc_combine_kernel[(m, triton.cdiv(h, block_h))](
         x_flat,
         pre,
@@ -2958,6 +2960,7 @@ def mhc_combine(
         y.stride(0),
         HC=hc,
         BLOCK_H=block_h,
+        **fp_fusion,
     )
     return y
 
