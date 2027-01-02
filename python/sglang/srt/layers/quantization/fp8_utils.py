@@ -2087,7 +2087,11 @@ def _use_fp8_block32_gemv(
         weight.dtype == torch.float8_e4m3fn
         and weight_scale.dtype == torch.float32
         and use_hopper_fp8_block32_gemv(
-            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+            input_2d.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=input_2d.device,
         )
     )
 
@@ -2837,6 +2841,9 @@ def triton_w8a8_block_fp8_linear(
         # gfx942 runs the cached BF16 weight on BF16 activations at every M, as
         # the group32 activation quant only exists to feed the FP8 kernel.
         return torch.nn.functional.linear(input, weight_bf16, bias)
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    platform = get_platform()
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
         # its per-group scale (row-major (M, cdiv(K, 128))). Produced on HIP by
@@ -2850,6 +2857,36 @@ def triton_w8a8_block_fp8_linear(
         input_2d = input.view(-1, input.shape[-1])
         output_dtype = input_2d.dtype
         output_shape = [*input.shape[:-1], weight.shape[0]]
+        if (
+            platform.is_cuda
+            and output_dtype == torch.bfloat16
+            and act_scale_ue8m0
+            and input_2d.shape[1] <= 1280
+            and input_2d.is_contiguous()
+            and input_2d.data_ptr() % 16 == 0
+            and get_fp8_gemm_runner_backend().is_auto()
+            and not is_batch_invariant_mode_enabled()
+            and use_hopper_fp8_block32_gemv(
+                input_2d.shape[0],
+                weight.shape[0],
+                weight.shape[1],
+                block_size,
+                device=input_2d.device,
+            )
+            and platform.device_capability == (8, 9)
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.is_contiguous()
+            and weight.device == input_2d.device == weight_scale.device
+            and weight.data_ptr() % 16 == 0
+            and weight_scale.dtype == torch.float32
+            and weight_scale.is_contiguous()
+            and weight_scale.shape
+            == ((weight.shape[0] + 31) // 32, weight.shape[1] // 32)
+        ):
+            output = hopper_fp8_block32_gemv_bf16(input_2d, weight, weight_scale)
+            if bias is not None:
+                output += bias
+            return output.view(*output_shape)
         if act_scale_ue8m0 and not _is_gfx1250_supported:
             # Power-of-two scales in fp32 storage, as ue8m0 checkpoints quantize.
             # gfx1250 has no ue8m0 group-quant kernel and keeps plain fp32 scales.
@@ -2861,9 +2898,6 @@ def triton_w8a8_block_fp8_linear(
                 input_2d, block_size[1], column_major_scales=False
             )
 
-    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-    platform = get_platform()
     if (
         weight_bf16 is not None
         and input_scale is None
@@ -2900,6 +2934,34 @@ def triton_w8a8_block_fp8_linear(
         and x_scale.shape == (q_input.shape[0], weight.shape[1] // 128)
     ):
         output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
+    elif (
+        platform.is_cuda
+        and output_dtype == torch.bfloat16
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and use_hopper_fp8_block32_gemv(
+            q_input.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=q_input.device,
+        )
+        and platform.device_capability == (8, 9)
+        and q_input.dtype == torch.float8_e4m3fn
+        and q_input.is_contiguous()
+        and q_input.data_ptr() % 16 == 0
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and weight.device == q_input.device == weight_scale.device == x_scale.device
+        and weight.data_ptr() % 16 == 0
+        and weight_scale.dtype == torch.float32
+        and weight_scale.is_contiguous()
+        and weight_scale.shape == ((weight.shape[0] + 31) // 32, weight.shape[1] // 32)
+        and x_scale.dtype == torch.float32
+        and x_scale.is_contiguous()
+        and x_scale.shape == (q_input.shape[0], weight.shape[1] // 32)
+    ):
+        output = hopper_fp8_block32_gemv_fp8(q_input, x_scale, weight, weight_scale)
     else:
         output = w8a8_block_fp8_matmul_triton(
             q_input,

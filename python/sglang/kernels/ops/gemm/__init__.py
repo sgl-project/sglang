@@ -698,7 +698,7 @@ for _fn in ("hopper_fp8_block32_gemv_bf16", "hopper_fp8_block32_gemv_fp8"):
     register_op(
         f"gemm.{_fn}",
         KernelBackend.JIT,
-        spec.CUDA_SM90_ONLY,
+        spec.CUDA_SM89_PLUS,
         module="hopper_fp8_block32_gemv",
     )
 del _fn
