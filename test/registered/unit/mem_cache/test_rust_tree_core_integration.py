@@ -92,6 +92,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.rust_tree_core_integration_utils import (
     _accumulate_step,
+    _assert_tlru_evicts_leaf,
     _insert,
     _key,
     _path_indices,
@@ -109,7 +110,6 @@ from sglang.test.rust_tree_core_integration_utils import (
     _shared_test_tlru_repeated_tail_eviction_preserves_history,
     _swa_transfer_core,
     _swa_tree_core,
-    _tlru_evict_one_leaf,
     _tlru_insert,
     _tlru_tree_core,
     _tree_core,
@@ -356,8 +356,8 @@ def test_tlru_numeric_configuration_matches_python_eviction(
     # In particular, 2 + 0.2 - 1.2 exceeds 1, while rearranging the expression to
     # 1.2 - 0.2 would incorrectly mark that leaf safe. Non-finite configurations
     # put both leaves in the same priority class and retain recency ordering.
-    assert _tlru_evict_one_leaf(core, tier) == (
-        [11] if evict_recent else list(range(200, 208))
+    _assert_tlru_evicts_leaf(
+        core, tier, [11] if evict_recent else list(range(200, 208))
     )
     core.sanity_check([], [])
 
@@ -516,9 +516,9 @@ def test_tlru_split_and_compacted_branch_preserve_history(backend, tier, page_si
     core.match_prefix(MatchPrefixParams(key=_key(list(range(4)))))
     _tlru_insert(core, [0, 1, 90, 91], [10, 11, 30, 31], tier)
 
-    assert _tlru_evict_one_leaf(core, tier) == [14, 15, 16, 17]
-    assert _tlru_evict_one_leaf(core, tier) == [30, 31]
-    assert _tlru_evict_one_leaf(core, tier) == list(range(200, 208))
+    _assert_tlru_evicts_leaf(core, tier, [14, 15, 16, 17])
+    _assert_tlru_evicts_leaf(core, tier, [30, 31])
+    _assert_tlru_evicts_leaf(core, tier, list(range(200, 208)))
     core.sanity_check([], [])
 
 

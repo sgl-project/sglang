@@ -503,6 +503,11 @@ pub trait TreeComponent<K: ChildKeyType> {
         _cache_actions: &mut CacheActions,
     ) {
     }
+
+    /// Whether a host leaf of this component supports in-place tail trimming.
+    fn supports_host_tail_trim(&self) -> bool {
+        false
+    }
 }
 
 // Tree component types.

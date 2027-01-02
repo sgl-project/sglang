@@ -253,6 +253,8 @@ pub struct Node<K: ChildKeyType> {
     /// slots first, host after); device states also sit at plain component
     /// indices.
     pub values: [ValueState; NUM_VALUE_SLOTS],
+    /// Backing storage length of a narrowed `host_value(FULL)` view (`0` = exact fit).
+    pub(crate) host_value_backing_len: usize,
     /// SWA lock-window uuid; stamped where a device lock walk fills the window.
     pub swa_uuid: Option<i64>,
     /// SWA lock-window uuid for host locks; stamped where a host lock walk fills the window.
@@ -527,6 +529,7 @@ impl<K: ChildKeyType> Node<K> {
             children: ChildMap::with_hasher(RandomState::new()),
             key: K::default(),
             values: Default::default(),
+            host_value_backing_len: 0,
             swa_uuid: None,
             swa_host_uuid: None,
             full_host_uuid: None,
@@ -557,6 +560,7 @@ impl<K: ChildKeyType> Node<K> {
             children: ChildMap::with_hasher(RandomState::new()),
             key,
             values: Default::default(),
+            host_value_backing_len: 0,
             swa_uuid: None,
             swa_host_uuid: None,
             full_host_uuid: None,
@@ -698,19 +702,26 @@ impl<K: ChildKeyType> Node<K> {
             slot.tier()
         );
         state.value = Some(value);
+        if slot == ValueSlotIdx::host(FULL) {
+            self.host_value_backing_len = 0;
+        }
     }
 
     /// Take the slot's value, leaving it value-less; panics if no value is set
     /// (internal slot-keyed lookup).
     pub(crate) fn take_value_(&mut self, slot: ValueSlotIdx) -> Tensor {
         let node_id = self.id;
-        self.state_mut_(slot).value.take().unwrap_or_else(|| {
+        let value = self.state_mut_(slot).value.take().unwrap_or_else(|| {
             panic!(
                 "take_value: {:?}/{} slot has no value on node {node_id}",
                 slot.component_type(),
                 slot.tier()
             )
-        })
+        });
+        if slot == ValueSlotIdx::host(FULL) {
+            self.host_value_backing_len = 0;
+        }
+        value
     }
 
     /// Split the slot's value on `child_node` at `split_len`: the deep-copied head
@@ -1076,6 +1087,16 @@ pub trait ChildKeyType:
         let (head, tail) = self.as_ref().split_at(split_idx);
         (head.to_vec().into(), tail.to_vec().into())
     }
+
+    /// Truncate in place to the first `keep_len` atoms.
+    fn truncate_prefix(&mut self, keep_len: usize) {
+        let atom_len = self.atom_len();
+        assert!(
+            0 < keep_len && keep_len < atom_len,
+            "truncate_prefix: keep_len {keep_len} out of range (0, {atom_len})"
+        );
+        *self = self.as_ref()[..keep_len].to_vec().into();
+    }
 }
 
 /// a read-only query that can borrow raw inputs without expanding every media token
@@ -1189,6 +1210,18 @@ fn hash_word(token_id: i64) -> u64 {
     u64::try_from(token_id).expect("token id must be a non-negative int64")
 }
 
+fn truncate_vec_prefix<T>(vec: &mut Vec<T>, keep_len: usize) {
+    let atom_len = vec.len();
+    assert!(
+        0 < keep_len && keep_len < atom_len,
+        "truncate_prefix: keep_len {keep_len} out of range (0, {atom_len})"
+    );
+    vec.truncate(keep_len);
+    if vec.capacity() > keep_len.saturating_mul(2) {
+        vec.shrink_to_fit();
+    }
+}
+
 impl ChildKeyType for Vec<i64> {
     type Atom = i64;
     const IS_BIGRAM: bool = false;
@@ -1207,6 +1240,10 @@ impl ChildKeyType for Vec<i64> {
 
     fn raw_token_ids(atoms: &[i64]) -> Cow<'_, [i64]> {
         Cow::Borrowed(atoms)
+    }
+
+    fn truncate_prefix(&mut self, keep_len: usize) {
+        truncate_vec_prefix(self, keep_len);
     }
 }
 
@@ -1236,6 +1273,10 @@ impl ChildKeyType for Vec<(i64, i64)> {
                 .chain(atoms.iter().map(|atom| atom.1))
                 .collect(),
         )
+    }
+
+    fn truncate_prefix(&mut self, keep_len: usize) {
+        truncate_vec_prefix(self, keep_len);
     }
 }
 
@@ -1357,6 +1398,10 @@ impl ChildKeyType for Vec<MediaToken> {
     fn media_boundaries(atoms: &[MediaToken]) -> Vec<(usize, [u8; 32])> {
         collect_media_boundaries(atoms.iter())
     }
+
+    fn truncate_prefix(&mut self, keep_len: usize) {
+        truncate_vec_prefix(self, keep_len);
+    }
 }
 
 impl ChildKeyType for Vec<(MediaToken, MediaToken)> {
@@ -1426,6 +1471,10 @@ impl ChildKeyType for Vec<(MediaToken, MediaToken)> {
                 .map(|atom| &atom.0)
                 .chain(atoms.last().map(|atom| &atom.1)),
         )
+    }
+
+    fn truncate_prefix(&mut self, keep_len: usize) {
+        truncate_vec_prefix(self, keep_len);
     }
 }
 

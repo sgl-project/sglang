@@ -267,6 +267,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                     .collect(),
             );
         }
+        let persist_heap = tree_core.component_state(FULL).is_evict_device_ongoing;
         while tracker[&ct] < num_tokens {
             let Some(Reverse((_, x))) = tree_core
                 .full_evict_host_heap
@@ -278,11 +279,31 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
             if !tree_core.evictable_host_leaves.contains(x) {
                 continue;
             }
-            tree_core.evict_host_leaf_(x, tracker, device_frees, host_frees, cache_actions);
+            let trimmed = tree_core.evict_host_leaf_up_to_(
+                x,
+                Some(num_tokens - tracker[&ct]),
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+            if trimmed
+                && persist_heap
+                && let Some(heap) = tree_core.full_evict_host_heap.as_mut()
+            {
+                let key = tree_core
+                    .eviction_strategy
+                    .get_priority(tree_core.arena.node(x));
+                heap.push(Reverse((key, x)));
+            }
         }
-        if !tree_core.component_state(FULL).is_evict_device_ongoing {
+        if !persist_heap {
             tree_core.full_evict_host_heap = None;
         }
+    }
+
+    fn supports_host_tail_trim(&self) -> bool {
+        true
     }
 
     fn acquire_component_lock(
