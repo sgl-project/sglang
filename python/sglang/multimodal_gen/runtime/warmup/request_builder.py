@@ -26,6 +26,7 @@ from dataclasses import fields, replace
 from typing import Any
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.sample.ltx_2_5 import LTX25SamplingParams
 from sglang.multimodal_gen.configs.sample.nomas import NomasSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
@@ -131,7 +132,29 @@ def _apply_warmup_sampling_overrides(
         # Some model contracts intentionally expose fixed dataclass fields
         # with init=False; a warmup workload still needs to mirror the request.
         object.__setattr__(updated, name, field_value)
+    explicit = set(vars(updated).get("_explicit_fields") or ())
+    explicit.update(value.keys())
+    object.__setattr__(updated, "_explicit_fields", explicit)
     return updated
+
+
+def _resolve_default_sampling_size(
+    server_args: ServerArgs,
+    sampling_defaults: SamplingParams,
+) -> tuple[int | None, int | None]:
+    """Resolve the default output canvas, applying LTX-2.5's two-stage size
+    unless the caller explicitly overrode width or height."""
+    width = sampling_defaults.width
+    height = sampling_defaults.height
+    if not (
+        isinstance(sampling_defaults, LTX25SamplingParams)
+        and is_ltx2_two_stage_pipeline_name(server_args.pipeline_class_name)
+    ):
+        return width, height
+    explicit = vars(sampling_defaults).get("_explicit_fields") or set()
+    if explicit & {"width", "height"}:
+        return width, height
+    return sampling_defaults.two_stage_default_size
 
 
 def _resolve_default_warmup_resolution(
@@ -149,13 +172,8 @@ def _resolve_default_warmup_resolution(
     cold-start when the real request is larger (e.g. 1024x1024 paid ~0.1s of
     first-shape kernel autotuning, measured on H100).
     """
-    width = sampling_defaults.width
-    height = sampling_defaults.height
+    width, height = _resolve_default_sampling_size(server_args, sampling_defaults)
     two_stage = is_ltx2_two_stage_pipeline_name(server_args.pipeline_class_name)
-    if two_stage and getattr(sampling_defaults, "two_stage_default_size", None):
-        # LTX-2.5's sampling default is its one-stage canvas (960x544), which
-        # the two-stage halve stage rejects; BCG warmup at it failed the start.
-        width, height = sampling_defaults.two_stage_default_size
     is_image_gen = server_args.pipeline_config.task_type.is_image_gen()
     # Any other LTX-2 two-stage default the halve stage would reject falls
     # through to the aligned representative shape instead of failing warmup.
@@ -208,8 +226,7 @@ def _resolve_representative_warmup_resolution(
     if supported_resolution is not None:
         return supported_resolution
 
-    width = sampling_defaults.width
-    height = sampling_defaults.height
+    width, height = _resolve_default_sampling_size(server_args, sampling_defaults)
     if width is not None and height is not None:
         return _fit_resolution_to_area(width, height, target_area, alignment)
 
@@ -487,8 +504,7 @@ def resolve_default_workload_shape(
     sampling_defaults: SamplingParams,
 ) -> tuple[int | None, int | None, int]:
     """Resolve the serving shape used by warmup-based memory planning."""
-    width = sampling_defaults.width
-    height = sampling_defaults.height
+    width, height = _resolve_default_sampling_size(server_args, sampling_defaults)
     if (width is None or height is None) and sampling_defaults.supported_resolutions:
         width, height = max(
             sampling_defaults.supported_resolutions,

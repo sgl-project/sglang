@@ -795,6 +795,19 @@ class TestMetadataCacheIntegration(FastFileTestBase):
         ):
             self.assertTrue(b.set("k1", _t(50)))
 
+    def test_scan_and_clear_cover_tp_sharded_mamba_sidecars(self):
+        # MLA KV pages and Mamba sidecars carry different key suffixes.
+        writer = self.make_backend(is_mla=True, subdir="mamba")
+        self.assertTrue(writer.set("k1", _t(50)))
+        self.assertTrue(writer.set("k1.mamba", _t(50)))
+        writer.close()
+
+        b = self.make_backend(max_size="200", is_mla=True, subdir="mamba")
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 100)
+        self.assertTrue(b.clear())
+        self.assertFalse(b.exists("k1"))
+        self.assertFalse(b.exists("k1.mamba"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

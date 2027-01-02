@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -53,6 +54,42 @@ def _jit_gguf_moe_vec_module(dtype: torch.dtype, quant_type: int) -> Module:
     )
 
 
+def _gguf_moe_a8_vec_fake(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    top_k: int,
+    quant_type: int,
+    row: int,
+    tokens: int,
+) -> torch.Tensor:
+    return input.new_empty((tokens * top_k, row))
+
+
+@register_custom_op(
+    op_name="gguf_moe_a8_vec", mutates_args=[], fake_impl=_gguf_moe_a8_vec_fake
+)
+def _gguf_moe_a8_vec_op(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    top_k: int,
+    quant_type: int,
+    row: int,
+    tokens: int,
+) -> torch.Tensor:
+    # The projection writes every output element, including zeros for inactive routes.
+    output = torch.empty((tokens * top_k, row), dtype=input.dtype, device=input.device)
+    padded = (input.shape[1] + 511) // 512 * 512
+    quantized_input = torch.empty(
+        (tokens, padded // 32 * 9), dtype=torch.int32, device=input.device
+    )
+    _jit_gguf_moe_vec_module(input.dtype, int(quant_type)).project(
+        input, weight, topk_ids, output, quantized_input, top_k, row, tokens
+    )
+    return output
+
+
 @debug_kernel_api
 def gguf_moe_a8_vec(
     input: torch.Tensor,
@@ -70,13 +107,4 @@ def gguf_moe_a8_vec(
     The down projection retains the original route shape with top_k=1.
     Quantization, vector reduction and output rounding match the AOT operation.
     """
-    # The projection writes every output element, including zeros for inactive routes.
-    output = torch.empty((tokens * top_k, row), dtype=input.dtype, device=input.device)
-    padded = (input.shape[1] + 511) // 512 * 512
-    quantized_input = torch.empty(
-        (tokens, padded // 32 * 9), dtype=torch.int32, device=input.device
-    )
-    _jit_gguf_moe_vec_module(input.dtype, int(type)).project(
-        input, weight, topk_ids, output, quantized_input, top_k, row, tokens
-    )
-    return output
+    return _gguf_moe_a8_vec_op(input, weight, topk_ids, top_k, int(type), row, tokens)
