@@ -1,4 +1,4 @@
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 
 from sglang.srt.constants import ROUTING_KEY_HEADER
 
@@ -71,6 +71,7 @@ def add_http_request_metrics_middleware(app):
     # Fix: replace BaseHTTPMiddleware's call_next with a pure ASGI version
     # that passes `receive` through, so request.is_disconnected() keeps working.
     from sglang.srt.utils.http_middleware_patch import patch_app_http_middleware
+    from sglang.srt.utils.http_routing import get_route_template
 
     patch_app_http_middleware(app)
 
@@ -80,10 +81,10 @@ def add_http_request_metrics_middleware(app):
         if metrics is None:
             return await call_next(request)
 
-        # With recording all requests, we have the risk of high cardinality if requests have arbitrary unhandled paths.
-        # But given that SGLang engines with metrics enabled are usually behind routers this looks safe.
-        path, is_handled_path = _get_fastapi_request_path(request)
-        method = request.method
+        # Route templates keep arbitrary client paths out of metric labels.
+        path = get_route_template(request.app, request.scope) or "__unhandled__"
+        method = _get_normalized_http_method_for_metrics(request.method)
+
         routing_key = request.headers.get(ROUTING_KEY_HEADER)
 
         metrics.requests_total.labels(endpoint=path, method=method).inc()
@@ -107,13 +108,10 @@ def add_http_request_metrics_middleware(app):
                 metrics.routing_keys_active.dec(routing_key)
 
 
-# https://github.com/blueswen/fastapi-observability/blob/132a3c576f8b09e5311c68bd553215013bc75685/fastapi_app/utils.py#L98
-def _get_fastapi_request_path(request) -> Tuple[str, bool]:
-    from starlette.routing import Match
+_METRIC_HTTP_METHODS = frozenset(
+    {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"}
+)
 
-    for route in request.app.routes:
-        match, child_scope = route.matches(request.scope)
-        if match == Match.FULL:
-            return getattr(route, "path", request.url.path), True
 
-    return request.url.path, False
+def _get_normalized_http_method_for_metrics(method: str) -> str:
+    return method if method in _METRIC_HTTP_METHODS else "__unknown__"

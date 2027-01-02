@@ -4,7 +4,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints.http_server import app
-from sglang.srt.utils.auth import AUTH_LEVELS, _iter_leaf_routes, undeclared_routes
+from sglang.srt.utils.auth import AUTH_LEVELS, undeclared_routes
+from sglang.srt.utils.http_routing import iter_leaf_routes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -69,9 +70,9 @@ class TestAuthLevels(CustomTestCase):
 
     def test_every_declared_route_is_served(self):
         served = {
-            prefix + route.path
+            route.path
             for served_app in self.apps
-            for prefix, route in _iter_leaf_routes(served_app.routes)
+            for route in iter_leaf_routes(served_app.routes)
         }
         self.assertLessEqual(
             set(AUTH_LEVELS) - served, SERVED_ELSEWHERE | SERVED_BY_DIFFUSION

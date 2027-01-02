@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.http_routing import get_route_template, iter_leaf_routes
 
 # The Rust server answers with the same text (`ADMIN_KEY_MISSING`).
 ADMIN_API_KEY_MISSING_MESSAGE = (
@@ -66,65 +67,13 @@ AUTH_LEVELS: dict[str, AuthLevel] = {
 }
 
 
-def _iter_leaf_routes(routes, prefix: str = ""):
-    """Yield `(prefix, route)`, descending into the routers FastAPI keeps nested on include."""
-    for route in routes:
-        included = getattr(route, "original_router", None)
-        if included is None:
-            yield prefix, route
-            continue
-        context = getattr(route, "include_context", None)
-        yield from _iter_leaf_routes(
-            included.routes, prefix + (getattr(context, "prefix", "") or "")
-        )
-
-
 def undeclared_routes(app: Any) -> list[str]:
     """The routes of `app` that `auth_levels.json` does not declare."""
     return sorted(
-        prefix + route.path
-        for prefix, route in _iter_leaf_routes(app.router.routes)
-        if prefix + route.path not in AUTH_LEVELS
+        route.path
+        for route in iter_leaf_routes(app.routes)
+        if route.path not in AUTH_LEVELS
     )
-
-
-def _route_path(scope: dict) -> str:
-    """The path Starlette's router matches: `scope["path"]` without `root_path`.
-
-    Uvicorn puts `--fastapi-root-path` in front of every request path, so the
-    raw path of each request starts with it.
-    """
-    # Import lazily to keep this module unit-test friendly (FastAPI/Starlette are not
-    # required unless you actually use the middleware / route matching).
-    from starlette._utils import get_route_path
-
-    return get_route_path(scope)
-
-
-def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
-    """Best-effort resolve the auth level of the route Starlette's router picks,
-    a wrong method included, so it is refused at that route's level before 405."""
-    from starlette.routing import Match
-
-    path = _route_path(scope)
-    partial = None
-    for prefix, route in _iter_leaf_routes(app.router.routes):
-        if not path.startswith(prefix):
-            continue
-        try:
-            match, _ = route.matches(
-                {**scope, "path": path[len(prefix) :], "root_path": ""}
-            )
-        except Exception:
-            continue
-        if match == Match.FULL:
-            return AUTH_LEVELS.get(prefix + route.path, AuthLevel.NORMAL)
-        if match == Match.PARTIAL and partial is None:
-            partial = prefix + route.path
-
-    if partial is None:
-        return AuthLevel.NORMAL
-    return AUTH_LEVELS.get(partial, AuthLevel.NORMAL)
 
 
 # Probe and scrape routes, which never carry a key.
@@ -220,6 +169,7 @@ def decide_request_auth(
 def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
     """Enforce the endpoint auth levels; `get_keys` returns `(api_key, admin_api_key)` per request."""
     # Import lazily so `decide_request_auth()` can be unit-tested without FastAPI installed.
+    from starlette._utils import get_route_path
     from starlette.datastructures import Headers
 
     from sglang.srt.utils.json_response import ORJSONResponse
@@ -237,13 +187,14 @@ def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
                 return
 
             api_key, admin_api_key = get_keys()
+            template = get_route_template(self.fastapi_app, scope)
             decision = decide_request_auth(
                 method=scope.get("method", "GET"),
-                path=_route_path(scope),
+                path=get_route_path(scope),
                 authorization_header=Headers(scope=scope).get("Authorization"),
                 api_key=api_key,
                 admin_api_key=admin_api_key,
-                auth_level=_get_auth_level_from_app_and_scope(self.fastapi_app, scope),
+                auth_level=AUTH_LEVELS.get(template, AuthLevel.NORMAL),
             )
 
             if decision.allowed:
