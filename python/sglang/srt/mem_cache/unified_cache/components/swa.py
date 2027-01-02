@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
     next_component_uuid,
     windows_stand_alone,
 )
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -1000,6 +1001,13 @@ class SWAComponent(TreeComponent):
         *,
         retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
+        if get_schedule().launches_before_result:
+            # The overlap scheduler checkpoints a chunked prefill while the chunk it
+            # launched last, [prefix_len, extend_end), can still be running, and that
+            # chunk's sliding-window layers read rows this retirement would free.
+            # Retire behind the chunk's start instead: a chunk behind the frontier,
+            # as `ScheduleBatch.maybe_evict_swa` does without prefix sharing.
+            pre_len = min(pre_len, req.prefix_len - 1 - int(self.tree_core.is_eagle))
         floor = self.cache.swa_retain_floor(req, window=self.sliding_window_size)
         self.cache.kv_storage().advance(
             req,
