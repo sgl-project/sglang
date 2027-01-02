@@ -203,6 +203,7 @@ class ExpertLocationMetadata:
         logical_count: torch.Tensor,
         *,
         use_flat_topology: bool = False,
+        previous_layout: Optional[torch.Tensor] = None,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
@@ -225,6 +226,7 @@ class ExpertLocationMetadata:
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
+                previous_layout=previous_layout,
                 num_physical_experts=num_physical_experts,
                 num_local_physical_experts=num_physical_experts // common["ep_size"],
                 num_groups=num_groups,

@@ -8,6 +8,7 @@ import unittest
 
 import torch
 
+from sglang.srt.eplb.eplb_algorithms import EplbAlgorithm, rebalance_experts
 from sglang.srt.eplb.eplb_algorithms.deepseek import balanced_packing
 from sglang.test.test_utils import CustomTestCase
 
@@ -93,6 +94,176 @@ class TestBalancedPacking(CustomTestCase):
                     actual = balanced_packing(weight, num_packs)
                     self.assertTrue(torch.equal(actual[0], expected[0]))
                     self.assertTrue(torch.equal(actual[1], expected[1]))
+
+
+class TestLocalityPacking(CustomTestCase):
+    def test_three_rank_cycle_keeps_all_weights_local(self):
+        # With one expert per rank, restoring the whole cycle preserves the
+        # peak load. Locking both slots after the first swap leaves two moves.
+        previous = torch.tensor([[1, 2, 0]])
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[12, 8, 4]]]),
+            num_physical_experts=3,
+            num_local_physical_experts=1,
+            num_groups=None,
+            num_nodes=1,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=previous,
+        )
+        self.assertTrue(torch.equal(layout, previous))
+
+    def test_retiring_replica_can_keep_the_surviving_copy_local(self):
+        # The flat proposal [0, 1, 2, 0] moves experts 1 and 2 off their
+        # owners. They can swap without touching either new copy of 0.
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[10, 6, 4]]]),
+            num_physical_experts=4,
+            num_local_physical_experts=1,
+            num_groups=None,
+            num_nodes=1,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=torch.tensor([[1, 2, 1, 0]]),
+        )
+        self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
+
+    def test_retiring_copy_can_avoid_a_remote_import(self):
+        # Keeping 5 on the second node would import 3 into its old slot
+        # on the first. They have equal load and can both stay local.
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[3, 13, 14, 2, 9, 2]]]),
+            num_physical_experts=8,
+            num_local_physical_experts=2,
+            num_groups=None,
+            num_nodes=2,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=torch.tensor([[2, 0, 1, 5, 4, 5, 3, 3]]),
+        )
+        self.assertIn(5, layout[0, :4].tolist())
+        self.assertIn(3, layout[0, 4:].tolist())
+
+    def test_node_exchanges_use_available_headroom(self):
+        """Allow reciprocal pairs to return home even when a single swap would overload a rank."""
+        for nodes, weights in (
+            (2, [5, 4, 8, 1]),
+            (2, [8, 10, 21, 19, 29, 13, 7, 1]),
+            (4, [4, 10, 11, 5, 17, 2, 6, 7]),
+        ):
+            with self.subTest(nodes=nodes, weights=weights):
+                n = len(weights)
+                previous = torch.arange(n).view(1, n)
+                layout, _, _ = rebalance_experts(
+                    torch.tensor([[weights]]),
+                    num_physical_experts=n,
+                    num_local_physical_experts=2,
+                    num_groups=None,
+                    num_nodes=nodes,
+                    algorithm=EplbAlgorithm.deepseek_locality,
+                    previous_layout=previous,
+                )
+                per_node = n // nodes
+                self.assertTrue(torch.equal(layout // per_node, previous // per_node))
+
+    def test_node_exchanges_respect_flat_peak(self):
+        gen = torch.Generator().manual_seed(42)
+        counts = torch.randint(0, 8, (1, 8, 64), generator=gen)
+        previous = torch.arange(72).remainder(64).repeat(8, 1)
+
+        def plan(nodes, previous_layout=previous):
+            layout, _, copies = rebalance_experts(
+                counts,
+                num_physical_experts=72,
+                num_local_physical_experts=9,
+                num_groups=None,
+                num_nodes=nodes,
+                algorithm=EplbAlgorithm.deepseek_locality,
+                previous_layout=previous_layout,
+            )
+            loads = (counts[0].double() / copies).gather(1, layout)
+            return layout, loads.view(8, 8, 9).sum(-1)
+
+        def imports(layout, nodes):
+            old = previous.view(8, nodes, -1).unsqueeze(-2)
+            return (layout.view(8, nodes, -1, 1) != old).all(-1).sum(-1)
+
+        before, _ = plan(1)
+        _, flat = plan(2, previous_layout=None)
+        peak = flat.amax(-1)
+        for nodes in (2, 4):
+            with self.subTest(nodes=nodes):
+                after, loads = plan(nodes)
+                self.assertTrue(torch.all(loads <= peak[:, None] + 1e-10))
+                old_cross, new_cross = imports(before, nodes), imports(after, nodes)
+                self.assertTrue(torch.all(new_cross <= old_cross))
+                self.assertLess(new_cross.sum(), old_cross.sum())
+
+    def test_node_moves_reach_the_per_load_lower_bound(self):
+        """Each node needs to import only the deficit at each load for singletons."""
+        counts = torch.randint(
+            0, 8, (1, 8, 64), generator=torch.Generator().manual_seed(42)
+        )
+        previous = torch.arange(64).repeat(8, 1)
+        layout, _, _ = rebalance_experts(
+            counts,
+            num_physical_experts=64,
+            num_local_physical_experts=8,
+            num_groups=None,
+            num_nodes=4,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=previous,
+        )
+
+        def histogram(mapping):
+            loads = counts[0].gather(1, mapping).view(8, 4, 16)
+            return torch.nn.functional.one_hot(loads, num_classes=8).sum(dim=2)
+
+        deficit = (histogram(layout) - histogram(previous)).clamp_min(0).sum(-1)
+        imported = (layout // 16 != previous // 16).view(8, 4, 16).sum(-1)
+        self.assertTrue(torch.equal(imported, deficit))
+
+    def test_migration_savings_preserve_peak_and_replica_indices(self):
+        """The inverse must cover every slot exactly once after rank and slot swaps."""
+        gen = torch.Generator().manual_seed(17)
+        for width in (32, 40):
+            with self.subTest(width=width):
+                counts = torch.randint(0, 32, (1, 6, 32), generator=gen)
+                previous = torch.arange(width).remainder(32).repeat(6, 1)
+                args = (counts, width, width // 4, None, 1)
+                base, _, copies = rebalance_experts(*args, EplbAlgorithm.deepseek)
+                layout, inverse, new_copies = rebalance_experts(
+                    *args, EplbAlgorithm.deepseek_locality, previous_layout=previous
+                )
+                # A layer's exchanges must not depend on its neighbors.
+                first, _, _ = rebalance_experts(
+                    counts[:, :1],
+                    *args[1:],
+                    EplbAlgorithm.deepseek_locality,
+                    previous_layout=previous[:1],
+                )
+                self.assertTrue(torch.equal(layout[:1], first))
+                self.assertTrue(torch.equal(new_copies, copies))
+                replicated = (copies > 1).gather(1, base)
+                self.assertTrue(torch.equal(layout[replicated], base[replicated]))
+                layer, expert, replica = (inverse >= 0).nonzero(as_tuple=True)
+                slots = inverse[layer, expert, replica]
+                self.assertTrue(torch.equal(layout[layer, slots], expert))
+                self.assertTrue(
+                    torch.equal(
+                        (layer * width + slots).sort().values,
+                        torch.arange(layout.numel()),
+                    )
+                )
+
+                def metrics(mapping):
+                    loads = (counts[0].double() / copies).gather(1, mapping)
+                    peak = loads.view(6, 4, -1).sum(-1).amax(-1)
+                    old = previous.view(6, 4, -1)
+                    remote = (mapping.view(6, 4, -1, 1) != old.unsqueeze(-2)).all(-1)
+                    return peak, remote.sum()
+
+                old_peak, old_remote = metrics(base)
+                new_peak, new_remote = metrics(layout)
+                self.assertTrue(torch.all(new_peak <= old_peak + 1e-10))
+                self.assertLess(new_remote, old_remote)
 
 
 def _reference_balanced_packing(weight, num_packs):

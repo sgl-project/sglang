@@ -13,7 +13,7 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
-    # TODO may have more algorithm later
+    deepseek_locality = auto()
 
 
 def rebalance_experts(
@@ -23,8 +23,13 @@ def rebalance_experts(
     num_groups: Optional[int],
     num_nodes: int,
     algorithm: EplbAlgorithm,
+    previous_layout: Optional[torch.Tensor] = None,
 ):
-    if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
+    if algorithm in [
+        EplbAlgorithm.deepseek,
+        EplbAlgorithm.deepseek_hierarchical,
+        EplbAlgorithm.deepseek_locality,
+    ]:
         return deepseek.rebalance_experts(
             weight=tokens_per_expert.sum(dim=0),
             num_replicas=num_physical_experts,
@@ -32,6 +37,9 @@ def rebalance_experts(
             num_nodes=num_nodes,
             num_gpus=num_physical_experts // num_local_physical_experts,
             enable_hierarchical=algorithm == EplbAlgorithm.deepseek_hierarchical,
+            previous_layout=previous_layout
+            if algorithm == EplbAlgorithm.deepseek_locality
+            else None,
         )
 
     if algorithm in [

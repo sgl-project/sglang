@@ -371,13 +371,18 @@ class EPLBManager:
     def _compute_expert_location_metadata(
         self, logical_count, *, broadcast_over_world: bool
     ) -> ExpertLocationMetadata:
+        current_metadata = get_global_expert_location_metadata()
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
+                previous_layout=(
+                    current_metadata.physical_to_logical_map_cpu
+                    if current_metadata is not None
+                    else None
+                ),
             )
 
-        current_metadata = get_global_expert_location_metadata()
         assert current_metadata is not None
         # One owner prevents process-local launch topology from influencing
         # the mapping chosen for the expanded world.

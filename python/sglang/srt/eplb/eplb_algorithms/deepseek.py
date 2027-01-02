@@ -1,5 +1,5 @@
 # This file is copied from https://github.com/deepseek-ai/EPLB/blob/main/eplb.py since that one is not a pypi package
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -189,6 +189,240 @@ def rebalance_experts_hierarchical(
     return pphy2log, pphyrank, logcnt
 
 
+def _match_remaining_nodes(
+    source: np.ndarray,
+    target: np.ndarray,
+    load: np.ndarray,
+    per_node: int,
+    num_nodes: int,
+) -> None:
+    """Maximize same-node matches within each sorted (layer, load) tie."""
+    # With two nodes the sorted match already exhausts one side of each
+    # node. With more, a middle node can have unmatched slots on both sides.
+    remote = np.flatnonzero(source // per_node != target // per_node)
+    if remote.size < 2:
+        return
+    weights = load[remote]
+    # Slot numbers already separate layers. Reserve a fresh range of node
+    # IDs for each new load so both arrays remain sorted across ties.
+    offset = np.zeros_like(remote)
+    offset[1:] = np.cumsum(weights[1:] != weights[:-1]) * num_nodes
+    src = source[remote]
+    owners = offset + src // per_node
+    nodes = offset + target[remote] // per_node
+
+    # Match the nth target of a node to its nth source. This removes as
+    # many sources as targets per tie, so the leftovers still line up.
+    ordinal = np.arange(len(nodes)) - np.searchsorted(nodes, nodes)
+    pairs = np.searchsorted(owners, nodes) + ordinal
+    matched = pairs < np.searchsorted(owners, nodes, side="right")
+    unused = np.ones_like(matched)
+    unused[pairs[matched]] = False
+    pairs[~matched] = np.flatnonzero(unused)
+    source[remote] = src[pairs]
+
+
+def _swap_remote_experts(
+    layout: np.ndarray,
+    source_node: np.ndarray,
+    weight: np.ndarray,
+    capacity: int,
+    per_node: int,
+    headroom: list[float],
+) -> None:
+    """Exchange singles or same-rank pairs between nodes within the load cap."""
+    # A diagonal entry is a single. A pair must be coming from the same node.
+    i, j = np.triu_indices(capacity)
+    incoming = source_node.reshape(-1, capacity)
+    origin = incoming[:, i]
+    ranks, pairs = np.nonzero((origin >= 0) & (origin == incoming[:, j]))
+    if not ranks.size:
+        return
+    a = ranks * capacity + i[pairs]
+    b = ranks * capacity + j[pairs]
+    loads = weight.ravel()[layout].astype(np.float64)
+    single = a == b
+    total = loads[a] + np.where(single, 0.0, loads[b])
+
+    # Node IDs span layers. Group by unordered node pair and group size,
+    # then compare neighboring loads only for opposite transfer directions.
+    src, dst = source_node[a], a // per_node
+    order = np.lexsort((total, single, np.maximum(src, dst), np.minimum(src, dst)))
+    left, right = order[:-1], order[1:]
+    match = (
+        (single[left] == single[right])
+        & (src[left] == dst[right])
+        & (src[right] == dst[left])
+    )
+    left, right = left[match], right[match]
+    difference = total[right] - total[left]
+    priority = np.argsort(difference, kind="stable")
+    left, right = left[priority], right[priority]
+    used = bytearray(layout.size)
+    for x, y, u, v, diff in zip(
+        a[left].tolist(),
+        b[left].tolist(),
+        a[right].tolist(),
+        b[right].tolist(),
+        difference[priority].tolist(),
+        strict=True,
+    ):
+        if used[x] or used[y] or used[u] or used[v]:
+            continue
+        first, second = x // capacity, u // capacity
+        if diff > headroom[first]:
+            continue
+        headroom[first] -= diff
+        headroom[second] += diff
+        used[x] = used[y] = used[u] = used[v] = 1
+        layout[x], layout[u] = layout[u], layout[x]
+        if x != y:
+            layout[y], layout[v] = layout[v], layout[y]
+
+
+def _reduce_migrations(
+    previous: np.ndarray,
+    proposed: np.ndarray,
+    weight: np.ndarray,
+    num_gpus: int,
+    num_nodes: int,
+) -> np.ndarray:
+    """Keep singleton experts local without increasing any layer's peak load."""
+    layers, width = proposed.shape
+    capacity = width // num_gpus
+    # Give each layer disjoint expert and rank ranges, so no swap can cross
+    # layers. Each incoming expert examines only its old rank's slots.
+    offset = np.arange(layers)[:, None] * weight.shape[1]
+    old = (previous + offset).ravel()
+    plan = (proposed + offset).ravel()
+    slots = np.arange(plan.size)
+    rank = slots // capacity
+    copies = np.bincount(plan, minlength=weight.size)
+    # Only the new layout must have one copy. Choose one previous owner
+    # per such expert: prefer the same slot, then the same rank, then the
+    # highest old slot. Replicated entries in proposed_rank are ignored.
+    proposed_rank = np.zeros(weight.size, dtype=np.int64)
+    proposed_rank[plan] = rank
+    old_slot = np.full(weight.size, -1, dtype=np.int64)
+    priority = slots + (proposed_rank[old] == rank) * slots.size
+    priority[old == plan] += slots.size
+    np.maximum.at(old_slot, old, priority)
+    unique = (copies == 1) & (old_slot >= 0)
+    old_slot %= slots.size
+    owner = old_slot[plan] // capacity
+    incoming = unique[plan] & (owner != rank)
+    slot_load = weight.ravel()[plan] / copies[plan]
+    load = slot_load.reshape(layers, num_gpus, capacity).sum(axis=2)
+    room = (load.max(axis=1, keepdims=True) - load).ravel()
+
+    # Consider only slots that initially need transfers. Each accepted
+    # exchange settles at least one expert on its chosen previous owner.
+    x = slots[incoming]
+    y = owner[x, None] * capacity + np.arange(capacity)
+    delta = slot_load[x, None] - slot_load[y]
+    pairs, columns = np.nonzero(
+        incoming[y] & (delta <= room[owner[x], None]) & (-delta <= room[rank[x], None])
+    )
+    left, right = x[pairs], y[pairs, columns]
+    # A reciprocal pair is found from both ends. Consider it only once.
+    reciprocal = owner[right] == rank[left]
+    keep = ~reciprocal | (left < right)
+    left, right = left[keep], right[keep]
+    change = slot_load[left] - slot_load[right]
+    # Prefer reciprocal swaps, then smaller load changes, then slot order.
+    order = np.lexsort((np.abs(change), ~reciprocal[keep]))
+
+    # Index experts by their original plan slot. A displaced expert can still
+    # return home later in a cycle, so only lock slots that are already local.
+    at_slot = slots.tolist()
+    position = at_slot.copy()
+    owners = owner.tolist()
+    loads = slot_load.tolist()
+    headroom = room.tolist()
+    settled = bytearray(plan.size)
+    for expert, target in zip(left[order].tolist(), right[order].tolist(), strict=True):
+        current = position[expert]
+        if settled[current] or settled[target]:
+            continue
+        # The target may now hold a different expert than the one scored above.
+        displaced = at_slot[target]
+        diff = loads[expert] - loads[displaced]
+        a, b = target // capacity, current // capacity
+        if diff > headroom[a] or -diff > headroom[b]:
+            continue
+        headroom[a] -= diff
+        headroom[b] += diff
+        at_slot[current], at_slot[target] = displaced, expert
+        position[expert], position[displaced] = target, current
+        settled[target] = 1
+        if owners[displaced] == b:
+            settled[current] = 1
+
+    result = plan[at_slot]
+    movable = unique[result]
+    if num_nodes > 1 and num_gpus % num_nodes == 0:
+        per_node = width // num_nodes
+        cross = movable & (old_slot[result] // per_node != slots // per_node)
+        if width > weight.shape[1]:
+            # The chosen owner may be remote even when another old copy is
+            # on this node. A rank swap can also change the destination.
+            destination = np.zeros_like(old_slot)
+            destination[result] = slots
+            resident = np.zeros(weight.size, dtype=bool)
+            local = destination[old] // per_node == slots // per_node
+            resident[old[local]] = True
+            cross &= ~resident[result]
+
+            # A remote import can displace one of several old copies. If
+            # the survivor is local on the source node, exchanging equal
+            # loads can keep both local. Use each survivor just once.
+            dst = slots[cross & unique[old]]
+            other = destination[old[dst]]
+            pair = (
+                ~cross[other]
+                & (old_slot[result[dst]] // per_node == other // per_node)
+                & (weight.ravel()[result[dst]] == weight.ravel()[old[dst]])
+            )
+            src, first = np.unique(other[pair], return_index=True)
+            dst = dst[pair][first]
+            result[dst], result[src] = result[src], result[dst]
+            cross[dst] = False
+        dst = slots[cross]
+        ids = result[dst]
+        keys = (weight.ravel()[ids], dst // width)
+        # Within each (layer, load) tie, pair destinations in rank order
+        # with experts in old rank order. No rank changes its load.
+        dst = dst[np.lexsort(keys)]
+        src = old_slot[ids[np.lexsort((old_slot[ids], *keys))]]
+        if num_nodes > 2:
+            _match_remaining_nodes(
+                src, dst, weight.ravel()[old[src]], per_node, num_nodes
+            )
+        result[dst] = old[src]
+        if capacity > 1:
+            source_node = np.full_like(slots, -1)
+            remote = src // per_node != dst // per_node
+            source_node[dst[remote]] = src[remote] // per_node
+            _swap_remote_experts(
+                layout=result,
+                source_node=source_node,
+                weight=weight,
+                capacity=capacity,
+                per_node=per_node,
+                headroom=headroom,
+            )
+
+    # Reuse the chosen old slot if the new occupant is also movable.
+    # Each restored slot removes one source and one destination on that rank.
+    original = old_slot[result]
+    local = movable & movable[original] & (original // capacity == rank)
+    free = movable.copy()
+    free[original[local]] = False
+    result[free] = result[movable & ~local]
+    result[original[local]] = old[original[local]]
+    return result.reshape(layers, width) - offset
+
+
 def rebalance_experts(
     weight: torch.Tensor,
     num_replicas: int,
@@ -196,6 +430,7 @@ def rebalance_experts(
     num_nodes: int,
     num_gpus: int,
     enable_hierarchical: bool,
+    previous_layout: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Entry point for expert-parallelism load balancer.
@@ -206,6 +441,7 @@ def rebalance_experts(
         num_groups: number of expert groups
         num_nodes: number of server nodes, where the intra-node network (e.g, NVLink) is faster
         num_gpus: number of GPUs, must be a multiple of `num_nodes`
+        previous_layout: installed [layers, physical experts] map for flat locality packing
 
     Returns:
         physical_to_logical_map: [layers, num_replicas], the expert index of each replica
@@ -225,6 +461,23 @@ def rebalance_experts(
         phy2log, phyrank, logcnt = rebalance_experts_hierarchical(
             weight, num_replicas, 1, 1, num_gpus
         )
+    if previous_layout is not None:
+        # Swapped slots are singletons, so phyrank stays zero and the
+        # existing inverse-map scatter below uses the new positions.
+        if previous_layout.shape != phy2log.shape:
+            raise ValueError(
+                "Locality packing requires the same number of layers and slots"
+            )
+        old = previous_layout.cpu().numpy()
+        proposed = phy2log.numpy()
+        # Limit temporary pair tables to 64K entries or one layer, whichever is larger.
+        pairs_per_layer = num_replicas * (num_replicas // num_gpus)
+        batch = max(1, 65536 // pairs_per_layer)
+        for start in range(0, num_layers, batch):
+            part = slice(start, start + batch)
+            proposed[part] = _reduce_migrations(
+                old[part], proposed[part], weight[part].numpy(), num_gpus, num_nodes
+            )
     maxlogcnt = logcnt.max().item()
     log2phy: torch.Tensor = torch.full(
         (num_layers, num_logical_experts, maxlogcnt),
