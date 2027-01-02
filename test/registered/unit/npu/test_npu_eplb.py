@@ -365,5 +365,85 @@ class TestExpertWeightAdapter(CustomTestCase):
         make_view.assert_called_once_with(weight, layout)
 
 
+class TestNpuP2PBatchChunking(CustomTestCase):
+    """NPU EPLB P2P defaults to single-expert chunks with current-stream sync."""
+
+    def _run_update(self, *, is_npu_flag: bool, env_chunk_size=None):
+        import os
+
+        from sglang.srt.eplb import expert_location_updater as updater
+
+        # 2 ranks x 2 local experts: rank 0 sends experts 0, 1 and receives 2, 3.
+        weights = [torch.zeros((2, 4), dtype=torch.uint8)]
+        temp_buffers = [torch.zeros((2, 4), dtype=torch.uint8)]
+        old_map = [0, 1, 2, 3]
+        new_map = [2, 3, 0, 1]
+        events = []
+
+        fake_stream = SimpleNamespace(
+            synchronize=lambda: events.append("stream_sync"),
+        )
+        fake_npu = SimpleNamespace(
+            current_stream=lambda: fake_stream,
+            synchronize=lambda: events.append("device_sync"),
+        )
+
+        def fake_batch_isend_irecv(ops):
+            events.append(("batch", len(ops)))
+            return [SimpleNamespace(wait=lambda: events.append("wait"))]
+
+        env_patch = (
+            {"SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE": str(env_chunk_size)}
+            if env_chunk_size is not None
+            else {}
+        )
+        with (
+            patch.dict(os.environ, env_patch, clear=False),
+            patch.object(updater, "_is_npu", is_npu_flag),
+            patch.object(
+                updater,
+                "P2POp",
+                side_effect=lambda op, tensor, peer, group=None, tag=0: (op, peer),
+            ),
+            patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=None,
+            ),
+            patch.object(
+                torch.distributed,
+                "batch_isend_irecv",
+                side_effect=fake_batch_isend_irecv,
+            ),
+            patch.object(torch, "npu", fake_npu, create=True),
+        ):
+            if env_chunk_size is None:
+                os.environ.pop("SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE", None)
+            updater.update_expert_weights_single_layer(
+                routed_experts_weights=weights,
+                temp_buffers=temp_buffers,
+                old_physical_to_logical_map=old_map,
+                new_physical_to_logical_map=new_map,
+                num_local_physical_experts=2,
+                num_gpu_per_node=2,
+                rank=0,
+                world_size=2,
+            )
+        return events
+
+    def test_npu_defaults_to_single_expert_chunk_and_synchronizes_current_stream(self):
+        events = self._run_update(is_npu_flag=True, env_chunk_size=None)
+        # Experts 0, 1 (isend) and 2, 3 (irecv) each execute in their own batch,
+        # followed by req.wait() and current_stream().synchronize() (no device sync).
+        self.assertEqual(events, [("batch", 1), "wait", "stream_sync"] * 4)
+
+    def test_npu_respects_explicit_chunk_size_env_override(self):
+        events = self._run_update(is_npu_flag=True, env_chunk_size=32)
+        self.assertEqual(events, [("batch", 4), "wait", "stream_sync"])
+
+    def test_non_npu_keeps_default_chunk_size_without_npu_sync(self):
+        events = self._run_update(is_npu_flag=False, env_chunk_size=None)
+        self.assertEqual(events, [("batch", 4), "wait"])
+
+
 if __name__ == "__main__":
     unittest.main()
