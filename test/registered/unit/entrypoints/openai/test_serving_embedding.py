@@ -339,6 +339,20 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         )
         self.assertEqual(response.usage.prompt_tokens, 2)
 
+    def test_rejects_invalid_batched_token_id_inputs(self):
+        for input_ids, error in (
+            ([[1, 2], []], "Input at index 1 cannot be empty"),
+            ([[], [1, 2]], "Input at index 0 cannot be empty"),
+            ([[1, 2], [-1, 3]], "Token ID at input 1, index 0 must be non-negative"),
+        ):
+            with self.subTest(input_ids=input_ids):
+                request = EmbeddingRequest(model="test-model", input=input_ids)
+                self.assertEqual(self.serving_embedding._validate_request(request), error)
+
+    def test_accepts_nonempty_batched_token_id_inputs(self):
+        request = EmbeddingRequest(model="test-model", input=[[0, 1], [2]])
+        self.assertIsNone(self.serving_embedding._validate_request(request))
+
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(
             model="test-model", input="hello", encoding_format="binary"
