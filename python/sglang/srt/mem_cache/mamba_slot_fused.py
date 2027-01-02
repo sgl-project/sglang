@@ -27,6 +27,8 @@ import triton.language as tl
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 
 _BLOCK = 1024
+_FEAT_PARALLEL_BLOCK = 4096
+_FEAT_PARALLEL_WARPS = 8
 
 
 class ConvSlotDescriptor(NamedTuple):
@@ -36,6 +38,7 @@ class ConvSlotDescriptor(NamedTuple):
     slot_stride: torch.Tensor  # [T] int64 element stride between slots
     num_layers: int
     max_feat_blocks: int
+    max_feat: int = 0
 
 
 @triton.jit
@@ -93,6 +96,64 @@ def _fused_slot_copy_kernel(
         tl.store(dst_row + cols, tl.load(src_row + cols, mask=mask), mask=mask)
 
 
+@triton.jit
+def _fused_slot_clear_feat_kernel(
+    ptr_arr,
+    feat_arr,
+    layer_stride_arr,
+    slot_stride_arr,
+    index_arr,
+    num_tensors,
+    BLOCK: tl.constexpr,
+):
+    it = tl.program_id(0)
+    iid = it // num_tensors
+    tid = it % num_tensors
+    lid = tl.program_id(1).to(tl.int64)
+    col_start = tl.program_id(2).to(tl.int64) * BLOCK
+    feat = tl.load(feat_arr + tid)
+    if col_start >= feat:
+        return
+    base = tl.load(ptr_arr + tid).to(tl.pointer_type(tl.bfloat16))
+    slot = tl.load(index_arr + iid)
+    row = (
+        base
+        + lid * tl.load(layer_stride_arr + tid)
+        + slot * tl.load(slot_stride_arr + tid)
+    )
+    cols = col_start + tl.arange(0, BLOCK)
+    tl.store(row + cols, tl.zeros((BLOCK,), dtype=tl.bfloat16), mask=cols < feat)
+
+
+@triton.jit
+def _fused_slot_copy_feat_kernel(
+    ptr_arr,
+    feat_arr,
+    layer_stride_arr,
+    slot_stride_arr,
+    src_arr,
+    dst_arr,
+    num_tensors,
+    BLOCK: tl.constexpr,
+):
+    it = tl.program_id(0)
+    iid = it // num_tensors
+    tid = it % num_tensors
+    lid = tl.program_id(1).to(tl.int64)
+    col_start = tl.program_id(2).to(tl.int64) * BLOCK
+    feat = tl.load(feat_arr + tid)
+    if col_start >= feat:
+        return
+    base = tl.load(ptr_arr + tid).to(tl.pointer_type(tl.bfloat16))
+    layer_off = lid * tl.load(layer_stride_arr + tid)
+    slot_stride = tl.load(slot_stride_arr + tid)
+    src_row = base + layer_off + tl.load(src_arr + iid) * slot_stride
+    dst_row = base + layer_off + tl.load(dst_arr + iid) * slot_stride
+    cols = col_start + tl.arange(0, BLOCK)
+    mask = cols < feat
+    tl.store(dst_row + cols, tl.load(src_row + cols, mask=mask), mask=mask)
+
+
 def build_conv_slot_descriptor(tensors: List[torch.Tensor]) -> ConvSlotDescriptor:
     """Build the pool-stable addressing descriptor for a conv-tensor list.
 
@@ -124,6 +185,14 @@ def build_conv_slot_descriptor(tensors: List[torch.Tensor]) -> ConvSlotDescripto
         slot_stride=to_i64(slot_stride),
         num_layers=num_layers,
         max_feat_blocks=triton.cdiv(max_feat, _BLOCK),
+        max_feat=max_feat,
+    )
+
+
+def _use_feat_parallel(desc: ConvSlotDescriptor) -> bool:
+    return (
+        desc.max_feat > _FEAT_PARALLEL_BLOCK
+        and triton.cdiv(desc.max_feat, _FEAT_PARALLEL_BLOCK) <= 65535
     )
 
 
@@ -132,6 +201,22 @@ def fused_clear_conv_slots(desc: ConvSlotDescriptor, indices: torch.Tensor):
     if desc.ptr.numel() == 0 or indices.numel() == 0:
         return
     index_arr = indices.to(torch.int64)
+    if _use_feat_parallel(desc):
+        num_tensors = desc.ptr.numel()
+        feat_blocks = triton.cdiv(desc.max_feat, _FEAT_PARALLEL_BLOCK)
+        # Keep slot * tensor on the unbounded X axis (gridDim.y/z cap at 65535).
+        grid = (index_arr.numel() * num_tensors, desc.num_layers, feat_blocks)
+        _fused_slot_clear_feat_kernel[grid](
+            desc.ptr,
+            desc.feat,
+            desc.layer_stride,
+            desc.slot_stride,
+            index_arr,
+            num_tensors,
+            BLOCK=_FEAT_PARALLEL_BLOCK,
+            num_warps=_FEAT_PARALLEL_WARPS,
+        )
+        return
     # Slot count on the unbounded grid axis (gridDim.y/z cap at 65535).
     grid = (index_arr.numel(), desc.ptr.numel(), desc.num_layers)
     _fused_slot_clear_kernel[grid](
@@ -160,6 +245,22 @@ def fused_copy_conv_slots(
         return
     src_arr = src_indices.to(torch.int64)
     dst_arr = dst_indices.to(torch.int64)
+    if _use_feat_parallel(desc):
+        num_tensors = desc.ptr.numel()
+        feat_blocks = triton.cdiv(desc.max_feat, _FEAT_PARALLEL_BLOCK)
+        grid = (src_arr.numel() * num_tensors, desc.num_layers, feat_blocks)
+        _fused_slot_copy_feat_kernel[grid](
+            desc.ptr,
+            desc.feat,
+            desc.layer_stride,
+            desc.slot_stride,
+            src_arr,
+            dst_arr,
+            num_tensors,
+            BLOCK=_FEAT_PARALLEL_BLOCK,
+            num_warps=_FEAT_PARALLEL_WARPS,
+        )
+        return
     grid = (src_arr.numel(), desc.ptr.numel(), desc.num_layers)
     _fused_slot_copy_kernel[grid](
         desc.ptr,
