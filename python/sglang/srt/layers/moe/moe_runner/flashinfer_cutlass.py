@@ -298,7 +298,7 @@ def _prepare_input(
     elif quant_info.quant_type == "fp4":
         output_dtype = quant_info.output_dtype or torch.bfloat16
         output_col = x.shape[1]
-        if x_sf is not None and runner_config.is_gated:
+        if x_sf is not None:
             output_col *= 2
     else:
         assert quant_info.quant_type == "bf16"
