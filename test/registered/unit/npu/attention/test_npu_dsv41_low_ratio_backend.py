@@ -4143,5 +4143,254 @@ class TestV41PrefillAdmission(unittest.TestCase):
         self.assertTrue(backend.vote_prefill_cuda_graph(ok))
 
 
+class TestA3C2LIMetadataAndSkipOutputMask(unittest.TestCase):
+    def _a3_backend(self):
+        backend = _low_ratio_backend()
+        backend._dsv41_candidate_source_layer = 1
+        backend._dsv41_index_source_layers = (1, 2)
+        backend._dsv41_candidate_block_size = 8
+        backend._dsv41_candidate_topk_blocks = 2048
+        backend._dsv4_index_n_heads = 32
+        backend._dsv4_index_head_dim = 128
+        backend._dsv4_index_topk = 512
+        backend._dsv4_q_head_num = 64
+        backend._dsv4_head_dim = 512
+        backend._dsv4_sliding_window_size = 512
+        backend.page_size = 128
+        backend.forward_metadata = SimpleNamespace(
+            actual_seq_lengths_q_pa=torch.tensor([0, 3, 7], dtype=torch.int32),
+            actual_seq_lengths_q_pa_cpu=[0, 3, 7],
+            c1_index_page_table=torch.zeros((2, 4), dtype=torch.int32),
+            c2_index_page_table=torch.zeros((2, 4), dtype=torch.int32),
+            swa_page_table=torch.zeros((2, 4), dtype=torch.int32),
+            kernel_metadata={"win_metadata": torch.zeros(16, dtype=torch.int32)},
+        )
+        return backend
+
+    def test_a3_eager_prefill_builds_and_reuses_c2_li_metadata(self):
+        backend = self._a3_backend()
+        meta_tensor = torch.arange(2048, dtype=torch.int32)
+        meta_calls = []
+        indexer_calls = []
+
+        def fake_meta(**kwargs):
+            meta_calls.append(kwargs)
+            return meta_tensor
+
+        def fake_indexer(q, k, w, topk, **kwargs):
+            indexer_calls.append(kwargs)
+            t = q.shape[0]
+            indices = torch.zeros((t, 1, topk), dtype=torch.int32)
+            if "candidate_topk_blocks" in kwargs:
+                return (
+                    indices,
+                    torch.empty(0),
+                    torch.zeros((t, 1, 4), dtype=torch.int32),
+                    torch.empty(0, dtype=torch.int32),
+                )
+            return indices, torch.empty(0)
+
+        fake_ops = SimpleNamespace(
+            indexer=fake_indexer,
+            indexer_metadata=fake_meta,
+        )
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            batch_size=2,
+            seq_lens=torch.tensor([4097, 4096], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([4097, 4096], dtype=torch.int32),
+            extend_num_tokens=7,
+        )
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_index_k=lambda layer_id: torch.zeros((4, 128, 1, 128))
+        )
+        backend._dsv41_index_q = lambda layer, x, q_lora, pos: (
+            torch.zeros((7, 32, 128)),
+            None,
+            torch.ones((7, 32)),
+        )
+
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=fake_ops),
+            patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+        ):
+            built = backend._dsv41_index_kernel_metadata(batch)
+            self.assertEqual(set(built), {"c2a_li_metadata"})
+            self.assertIs(built["c2a_li_metadata"], meta_tensor)
+            self.assertEqual(len(meta_calls), 1)
+            self.assertEqual(meta_calls[0]["seqused_k"].tolist(), [2048, 2048])
+            self.assertEqual(meta_calls[0]["cmp_residual_k"].tolist(), [1, 0])
+            self.assertEqual(meta_calls[0]["cmp_ratio"], 2)
+            self.assertEqual(meta_calls[0]["mask_mode"], 3)
+            self.assertEqual(meta_calls[0]["layout_q"], "TND")
+            self.assertEqual(meta_calls[0]["layout_k"], "PA_BBND")
+
+            backend.forward_metadata.kernel_metadata.update(built)
+            q_lora = torch.zeros((7, 16))
+            for layer_id in (2, 8, 14):
+                layer = SimpleNamespace(
+                    layer_id=layer_id,
+                    compress_ratio=2,
+                    indexer=SimpleNamespace(
+                        index_head_dim=128,
+                        candidate_topk_blocks=2048,
+                        candidate_block_size=8,
+                    ),
+                )
+                backend._dsv41_index_full_topk(
+                    layer, None, q_lora, None, batch, candidate=False
+                )
+            c1_layer = SimpleNamespace(
+                layer_id=20,
+                compress_ratio=1,
+                indexer=SimpleNamespace(
+                    index_head_dim=128,
+                    candidate_topk_blocks=2048,
+                    candidate_block_size=8,
+                ),
+            )
+            backend._dsv41_index_full_topk(
+                c1_layer, None, q_lora, None, batch, candidate=True
+            )
+
+        self.assertEqual(len(indexer_calls), 4)
+        for call in indexer_calls[:3]:
+            self.assertIs(call.get("metadata"), meta_tensor)
+        self.assertNotIn("metadata", indexer_calls[3])
+
+    def test_a3_li_metadata_skips_decode_cp_and_graph_capture(self):
+        backend = self._a3_backend()
+        meta_calls = []
+        fake_ops = SimpleNamespace(
+            indexer_metadata=lambda **kwargs: meta_calls.append(kwargs)
+        )
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=fake_ops),
+        ):
+            decode_batch = SimpleNamespace(
+                forward_mode=dsv4_backend.ForwardMode.DECODE,
+                batch_size=2,
+                seq_lens=torch.tensor([4096, 4096], dtype=torch.int32),
+            )
+            with patch.object(
+                torch.npu, "is_current_stream_capturing", return_value=False
+            ):
+                self.assertEqual(backend._dsv41_index_kernel_metadata(decode_batch), {})
+
+            extend_batch = SimpleNamespace(
+                forward_mode=dsv4_backend.ForwardMode.EXTEND,
+                batch_size=2,
+                seq_lens=torch.tensor([4096, 4096], dtype=torch.int32),
+            )
+            with patch.object(
+                torch.npu, "is_current_stream_capturing", return_value=True
+            ):
+                self.assertEqual(backend._dsv41_index_kernel_metadata(extend_batch), {})
+
+            backend.forward_metadata.dsv41_cp_kv_lens = torch.tensor(
+                [4096, 4096], dtype=torch.int32
+            )
+            with patch.object(
+                torch.npu, "is_current_stream_capturing", return_value=False
+            ):
+                self.assertEqual(backend._dsv41_index_kernel_metadata(extend_batch), {})
+
+            # Below C2 length floor (4095 < 4096) skips metadata launch.
+            backend.forward_metadata.dsv41_cp_kv_lens = None
+            short_kv_batch = SimpleNamespace(
+                forward_mode=dsv4_backend.ForwardMode.EXTEND,
+                batch_size=2,
+                seq_lens=torch.tensor([4095, 4096], dtype=torch.int32),
+                seq_lens_cpu=torch.tensor([4095, 4096], dtype=torch.int32),
+            )
+            with patch.object(
+                torch.npu, "is_current_stream_capturing", return_value=False
+            ):
+                self.assertEqual(
+                    backend._dsv41_index_kernel_metadata(short_kv_batch), {}
+                )
+
+            # All query lengths <= 2 skips metadata launch.
+            backend.forward_metadata.actual_seq_lengths_q_pa_cpu = [0, 2, 4]
+            short_q_batch = SimpleNamespace(
+                forward_mode=dsv4_backend.ForwardMode.EXTEND,
+                batch_size=2,
+                seq_lens=torch.tensor([8192, 8192], dtype=torch.int32),
+                seq_lens_cpu=torch.tensor([8192, 8192], dtype=torch.int32),
+            )
+            with patch.object(
+                torch.npu, "is_current_stream_capturing", return_value=False
+            ):
+                self.assertEqual(
+                    backend._dsv41_index_kernel_metadata(short_q_batch), {}
+                )
+        self.assertEqual(meta_calls, [])
+
+    def test_a3_attention_skips_masked_fill_on_all_live_eager_prefill(self):
+        backend = self._a3_backend()
+        raw_out = torch.arange(7 * 2 * 4, dtype=torch.float32).view(7, 2, 4) + 1.0
+        fake_ops = SimpleNamespace(attention=lambda *args, **kwargs: (raw_out, None))
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda layer_id: torch.zeros((4, 128, 1, 512))
+        )
+        layer = SimpleNamespace(layer_id=0, scaling=1.0)
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            batch_size=2,
+            seq_lens=torch.tensor([3, 4], dtype=torch.int32),
+            extend_num_tokens=7,
+            out_cache_loc=torch.arange(128, 135, dtype=torch.int64),
+        )
+        q = torch.zeros((7, 2, 512))
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=fake_ops),
+            patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+        ):
+            out = backend._forward_low_ratio_attention(q, layer, batch, None, 0)
+            # Skipping masked_fill returns the kernel output directly without copy.
+            self.assertIs(out, raw_out)
+
+            # With TP tail padding on q, masked_fill is still skipped and tail is zero-padded.
+            q_padded = torch.zeros((9, 2, 512))
+            out_padded = backend._forward_low_ratio_attention(
+                q_padded, layer, batch, None, 0
+            )
+            self.assertEqual(out_padded.shape, (9, 2, 4))
+            self.assertTrue(torch.equal(out_padded[:7], raw_out))
+            self.assertTrue(torch.equal(out_padded[7:], torch.zeros((2, 2, 4))))
+
+    def test_a3_attention_masks_invalid_rows_and_caches_live_mask_on_decode(self):
+        backend = self._a3_backend()
+        raw_out = torch.ones((2, 2, 4), dtype=torch.float32)
+        fake_ops = SimpleNamespace(attention=lambda *args, **kwargs: (raw_out, None))
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda layer_id: torch.zeros((4, 128, 1, 512))
+        )
+        layer = SimpleNamespace(layer_id=0, scaling=1.0)
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.DECODE,
+            batch_size=2,
+            seq_lens=torch.tensor([3, 1], dtype=torch.int32),
+            out_cache_loc=torch.tensor([128, 0], dtype=torch.int64),
+        )
+        q = torch.zeros((2, 2, 512))
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=fake_ops),
+            patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+        ):
+            out = backend._forward_low_ratio_attention(q, layer, batch, None, 0)
+            self.assertTrue(torch.equal(out[0], torch.ones((2, 4))))
+            self.assertTrue(torch.equal(out[1], torch.zeros((2, 4))))
+            cached = backend.forward_metadata._dsv41_a3_live_mask
+            self.assertEqual(cached.tolist(), [True, False])
+            # Second layer reuses the cached live mask.
+            backend._forward_low_ratio_attention(q, layer, batch, None, 0)
+            self.assertIs(backend.forward_metadata._dsv41_a3_live_mask, cached)
+
+
 if __name__ == "__main__":
     unittest.main()
