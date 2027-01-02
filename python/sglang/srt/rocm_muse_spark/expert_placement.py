@@ -22,6 +22,14 @@ gfx950 (``verify_blocks``; MXFP4 experts at TP = EP, off by default): a rank's c
 expert blocks, which the routing launch adds to ``expert_load_verify`` (each rank its own experts). The verify load
 is re-placed after ``min_verify_rows`` rows whether or not an SP prefill ran, jointly with the prefill rows when there
 are any; those are counted up to the first placement only and then follow their experts.
+
+gfx942 (``local_rows``; MXFP4 experts at TP = EP, off by default): the first placement is the one above. Every batch
+outside SP prefill (decode, verify, short prefill) adds its routed rows to ``expert_load_verify`` in the finalize
+kernel, each rank its own experts, and after ``MIN_VERIFY_ROWS`` of them comes the joint re-placement, whether or not
+an SP prefill ran. The prefill counts follow their experts from the first placement to the second. The padding rows of
+a captured graph are counted too, so batches smaller than their graph weigh the padding token's experts higher.
+Counting starts with the first served forward. ``MuseSpark1xMoE.slot_experts`` keeps the checkpoint id of the expert
+in every slot, which the weight loader needs to write an online update to the slots the experts moved to.
 """
 
 from __future__ import annotations
@@ -41,6 +49,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     VERIFY_SP_MIN_ROWS,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import triton_load_watch
 
 logger = logging.getLogger(__name__)
 
@@ -219,17 +228,20 @@ def _renumber_router(moe, src: list[int]) -> None:
 class ExpertPlacement:
     """Counts SP prefill tokens across forwards and re-places the experts once, then once more from the prefill and
     verify-SP loads together after ``MIN_VERIFY_ROWS`` verify rows. ``verify_blocks``: the gfx950 form (module
-    docstring), re-placing on the counted expert blocks after ``min_verify_rows`` target-verify rows."""
+    docstring), re-placing on the counted expert blocks after ``min_verify_rows`` target-verify rows. ``local_rows``: the
+    gfx942 form, counting the rows of every batch outside SP prefill."""
 
     def __init__(
         self,
         moe_layers,
         verify_blocks: bool = False,
         min_verify_rows: int = MIN_VERIFY_ROWS,
+        local_rows: bool = False,
     ):
         self.moes = [m for m in moe_layers if m.expert_load is not None]
         self.verify_blocks = verify_blocks
         self.min_verify_rows = min_verify_rows
+        self.local_rows = local_rows
         self.tokens = 0
         self.verify_rows = 0
         self.verify_steps = 0
@@ -241,8 +253,21 @@ class ExpertPlacement:
         # verify_blocks: the prefill rows per slot, kept here once the layers stop counting them
         self._prefill = [m.expert_load for m in self.moes]
 
+    def on_forward_start(self) -> None:
+        """gfx942: right before the first served forward, drop the dummy rows counted so far (graph capture, the
+        post-capture probes, a re-capture after a weight reload). That forward's own rows count."""
+        if (
+            self.local_rows
+            and not self.started
+            and triton_load_watch.is_serving_started()
+        ):
+            self.started = True
+            self._zero_counts()
+
     def on_forward_end(self, forward_batch: ForwardBatch) -> None:
         if self.done:
+            return
+        if self.local_rows and not self.started:
             return
         if not self.started:
             # Graph capture and the server warmup ran the counters on dummy rows.
@@ -288,6 +313,24 @@ class ExpertPlacement:
                     for moe in self.moes:
                         moe.expert_load = None
             self.done = self.placed and self.verified
+            return
+        if self.local_rows:
+            if (
+                forward_batch.forward_mode == ForwardMode.EXTEND
+                and num_tokens >= SP_MIN_TOKENS
+            ):
+                self.tokens += num_tokens
+                if not self.placed and self.tokens >= MIN_TOKENS:
+                    self.placed = True
+                    self.rebalance()
+            else:
+                self.verify_rows += num_tokens
+                self.verify_steps += 1
+                if self.verify_rows >= MIN_VERIFY_ROWS:
+                    self.done = True
+                    self.rebalance(joint=True)
+                    for moe in self.moes:
+                        moe.expert_load = None
             return
         if self.placed:
             if (
@@ -371,11 +414,15 @@ class ExpertPlacement:
         loads = torch.stack(
             [torch.stack([p, v]) for p, v in zip(self._prefill, verify)]
         ).to(torch.int64)
+        if self.local_rows and joint:
+            rows = loads[:, 1].contiguous()
+            dist.all_reduce(rows, group=group.device_group)
+            loads[:, 1] = rows
         # Rank 0 decides: every rank applies the swaps planned from its counts.
         dist.broadcast(loads, src=group.ranks[0], group=group.device_group)
         loads = loads.cpu().numpy()
         before = after = moved = 0
-        for moe, both in zip(self.moes, loads):
+        for moe, prefill, both in zip(self.moes, self._prefill, loads):
             n = moe.num_local_experts
             if joint and both[1].sum() == 0:
                 continue
@@ -394,7 +441,16 @@ class ExpertPlacement:
             if swaps:
                 _move_experts(moe, src, group)
                 _renumber_router(moe, src)
-        self._zero_counts()
+                if self.local_rows:
+                    prefill.copy_(prefill[torch.tensor(src, device=prefill.device)])
+                    order = moe.slot_experts or range(len(src))
+                    moe.slot_experts = [order[s] for s in src]
+        if self.local_rows:
+            self.verify_rows = self.verify_steps = 0
+            for moe in self.moes:
+                moe.expert_load_verify.zero_()
+        else:
+            self._zero_counts()
         torch.cuda.synchronize()
         logger.info(
             "Muse expert placement (%s): %d layers, heaviest rank %.2fx -> %.2fx the mean %s load, %d experts moved, %.0f ms",

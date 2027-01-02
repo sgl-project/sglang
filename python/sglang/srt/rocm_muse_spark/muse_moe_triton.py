@@ -280,11 +280,13 @@ def finalize_norm_weighted_sum_kernel(
     eps,
     gain,
     stride_yk,  # SPLIT_K > 1: stride between fp32 K-partial slabs of y
+    load_ptr,  # COUNT: [num experts] int32, the routed rows of this rank's experts are added
     TOP_K: tl.constexpr,
     HAS_NORM: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     SPLIT_K: tl.constexpr,
+    COUNT: tl.constexpr,
 ):
     m = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -300,6 +302,8 @@ def finalize_norm_weighted_sum_kernel(
         # branch, not mask: with EP8 ~7 of 8 slots are remote, and a masked slot still pays the row reduction
         # (it would add 0 * 0 to acc)
         if is_local:
+            if COUNT:
+                tl.atomic_add(load_ptr + e, 1, sem="relaxed")
             row = (m * TOP_K + s).to(tl.int64)
             if SPLIT_K == 1:
                 y = tl.load(y_ptr + row * H + offs, mask=mask, other=0.0).to(tl.float32)
@@ -779,6 +783,8 @@ def muse_moe_triton(
     has_norm: bool = True,  # False -> plain weighted sum (no per-expert RMSNorm)
     w13_scale: torch.Tensor | None = None,  # MXFP4: [E_local, 2I, K//32] uint8 e8m0
     w2_scale: torch.Tensor | None = None,  # MXFP4: [E_local, H, I//32] uint8 e8m0
+    load: torch.Tensor
+    | None = None,  # [num experts] int32: add this rank's routed rows
 ) -> torch.Tensor:
     M, K = hidden_states.shape
     topk = topk_ids.shape[1]
@@ -815,6 +821,13 @@ def muse_moe_triton(
     assert topk_ids.shape[0] == M and topk_scores.shape == topk_ids.shape, (
         f"routing/hidden shape mismatch: hidden {tuple(hidden_states.shape)} ids {tuple(topk_ids.shape)} scores {tuple(topk_scores.shape)}"
     )
+    assert load is None or (
+        load.dtype == torch.int32
+        and load.dim() == 1
+        and load.stride(0) == 1
+        and load.numel() >= local_expert_start + E
+        and load.device == hidden_states.device
+    ), "load must be a contiguous int32 vector with one slot per expert"
     if not hidden_states.is_contiguous():
         hidden_states = hidden_states.contiguous()
     ids32 = topk_ids.to(torch.int32).contiguous()
@@ -940,11 +953,13 @@ def muse_moe_triton(
         eps,
         float(post_norm_gain),
         stride_yk,
+        out if load is None else load,
         TOP_K=topk,
         HAS_NORM=has_norm,
         HAS_SCALE=has_scale,
         BLOCK_H=triton.next_power_of_2(H),
         SPLIT_K=split_k,
+        COUNT=load is not None,
         num_warps=4,
     )
     return out

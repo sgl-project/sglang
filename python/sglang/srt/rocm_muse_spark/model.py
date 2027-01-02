@@ -130,6 +130,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils.device import is_gfx942_supported
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +251,7 @@ def _run_fused_moe(
     post_expert_norm: nn.Module | None,
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
+    load: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if _moe_backend() == "tlx":
         out = _run_tlx_moe(
@@ -279,6 +281,8 @@ def _run_fused_moe(
     if w13_scale is not None or w2_scale is not None:
         kwargs["w13_scale"] = w13_scale
         kwargs["w2_scale"] = w2_scale
+    if load is not None:
+        kwargs["load"] = load
     return fused_moe(
         hidden_states,
         topk_scores,
@@ -454,6 +458,15 @@ _EXPERT_PLACEMENT = (
 )
 # gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
 _GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
+# gfx942 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the rows of all other batches.
+_GFX942_EXPERT_PLACEMENT = (
+    envs.SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT.get()
+    and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
+)
+_PLACEMENT_WEIGHT_ERROR = (
+    "SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT moves experts out of checkpoint order, so direct weight "
+    "updates and weight export are not supported. Other weight updates are."
+)
 # Decode: the attention output's norm-gate can run inside tlx.ops.paged_attention_decode's reduce.
 _TLX_PAGED_DECODE_NORM_GATE = envs.SGLANG_USE_TLX_PAGED_DECODE.get()
 if _TLX_PAGED_DECODE_NORM_GATE:
@@ -1095,6 +1108,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         local_expert_start: int,
         post_expert_norm: nn.Module | None,
+        load: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -1112,6 +1126,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
             post_expert_norm,
             w13_scale=self.w13_weight_scale,
             w2_scale=self.w2_weight_scale,
+            load=load,
         )
 
     _forward_capturable = forward
@@ -1164,6 +1179,10 @@ class MuseSpark1xMoE(nn.Module):
         # Routed rows per expert in SP prefill / verify-SP, read by expert_placement (set in post_load_weights).
         self.register_buffer("expert_load", None, persistent=False)
         self.register_buffer("expert_load_verify", None, persistent=False)
+        # gfx942 placement: the finalize counts this rank's experts in every batch outside SP prefill.
+        self.counts_local_load = False
+        # gfx942 placement: the checkpoint id of the expert in each slot (all ranks); None in checkpoint order.
+        self.slot_experts: list[int] | None = None
         # [num_experts, hidden] contiguous copy of the FP32 router weight for router_gemm_tlx, made after loading.
         self.register_buffer("router_weight_ek", None, persistent=False)
         self.pre_expert_proj = (
@@ -1389,6 +1408,9 @@ class MuseSpark1xMoE(nn.Module):
             quantized,
             routed_mx,
             push,
+            load=self.expert_load_verify
+            if self.counts_local_load and (sp is None or sp.verify)
+            else None,
         )
         if push is not None and mxfp4_moe.finalize_pushed():
             output = sp_reduce_scatter_pushed(
@@ -1546,10 +1568,12 @@ class MuseSpark1xMoE(nn.Module):
         quantized=None,
         routed_mx=None,
         push=None,
+        load=None,
     ):
         """This rank's experts over all given rows; per-token partial sums before the TP reduction. ``routed_mx``:
         the gathered packed rows (``sp_gather_routed_mx(mx=True)``) in place of ``expert_input``; ``push``: the
-        gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``)."""
+        gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``); ``load``: per expert,
+        where the gfx942 finalize adds this rank's routed rows."""
         if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is not None:
             norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
             assert has_norm and norm_weight is not None
@@ -1613,6 +1637,7 @@ class MuseSpark1xMoE(nn.Module):
             topk_ids,
             self.local_expert_start,
             self.post_expert_norm,
+            **({} if load is None else {"load": load}),
         )
 
     def unpool(self, output: torch.Tensor, prefill_fp8: bool = False) -> torch.Tensor:
@@ -2422,10 +2447,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             return False  # BF16 experts of an excluded layer
         if suffix == "_input_scale":
             return True
-        if loaded_weight.shape[0] == self.config.num_local_experts:
-            parallel = get_parallel()
-            local = loaded_weight.shape[0] // parallel.moe_ep_size
-            loaded_weight = loaded_weight.narrow(0, parallel.moe_ep_rank * local, local)
+        loaded_weight = self._local_expert_stack(name, loaded_weight)
         key = (prefix, proj)
         pieces = self._nvfp4_pending.setdefault(key, {})
         pieces["weight" if suffix is None else suffix.lstrip("_")] = (
@@ -2490,17 +2512,36 @@ class MuseSparkTextForCausalLM(nn.Module):
             weight.data[expert].copy_(q_weight)
             scale.data[expert].copy_(q_scale.to(scale.dtype))
 
+    def _slot_experts(self, name: str) -> list[int] | None:
+        """``MuseSpark1xMoE.slot_experts`` of the layer that checkpoint weight ``name`` belongs to."""
+        match = re.search(r"\.layers\.(\d+)\.mlp\.", name)
+        if match is None:
+            return None
+        return getattr(self.model.layers[int(match.group(1))].mlp, "slot_experts", None)
+
+    def _local_expert_stack(
+        self, name: str, loaded_weight: torch.Tensor
+    ) -> torch.Tensor:
+        """This rank's experts of a per-expert stack, in slot order. A stack already cut to one rank is kept."""
+        order = self._slot_experts(name)
+        if loaded_weight.shape[0] != self.config.num_local_experts:
+            if order is not None:
+                raise RuntimeError(
+                    f"{name} holds {loaded_weight.shape[0]} experts. The expert placement moved experts "
+                    "between ranks, so an update needs the stack of all experts."
+                )
+            return loaded_weight
+        parallel = get_parallel()
+        local = loaded_weight.shape[0] // parallel.moe_ep_size
+        start = parallel.moe_ep_rank * local
+        if order is None:
+            return loaded_weight.narrow(0, start, local)
+        return loaded_weight[order[start : start + local]]
+
     def _copy_expert_stack(
         self, param: torch.Tensor, loaded_weight: torch.Tensor, name: str
     ) -> None:
-        if param.shape == loaded_weight.shape:
-            param.data.copy_(loaded_weight)
-            return
-        parallel = get_parallel()
-        if loaded_weight.shape[0] == self.config.num_local_experts:
-            local = loaded_weight.shape[0] // parallel.moe_ep_size
-            start = parallel.moe_ep_rank * local
-            loaded_weight = loaded_weight.narrow(0, start, local)
+        loaded_weight = self._local_expert_stack(name, loaded_weight)
         if param.shape != loaded_weight.shape:
             raise RuntimeError(
                 f"Expert weight shape mismatch for {name}: "
@@ -2528,9 +2569,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         parallel = get_parallel()
         local_count = self.config.num_local_experts // parallel.moe_ep_size
         start = parallel.moe_ep_rank * local_count
-        if not start <= expert_id < start + local_count:
+        order = self._slot_experts(name)
+        slot = expert_id if order is None else order.index(expert_id)
+        if not start <= slot < start + local_count:
             return True
-        local_id = expert_id - start
+        local_id = slot - start
         is_w13 = projection in ("gate_proj", "up_proj")
         param_name = f"{prefix}.{'w13' if is_w13 else 'w2'}_{suffix}"
         param = params.get(param_name)
@@ -2641,6 +2684,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 )
             if "router.weight" in name and param.shape != loaded_weight.shape:
                 loaded_weight = loaded_weight.t().contiguous()
+            if name.endswith((".mlp.router.weight", ".mlp.expert_bias")):
+                order = self._slot_experts(name)
+                if order is not None:
+                    loaded_weight = loaded_weight[..., order]
             if ".experts.w" in name:
                 self._copy_expert_stack(param, loaded_weight, name)
             else:
@@ -2723,6 +2770,39 @@ class MuseSparkTextForCausalLM(nn.Module):
                         "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
                         len(placed),
                     )
+        elif (
+            _GFX942_EXPERT_PLACEMENT
+            and is_gfx942_supported()
+            # Only the Triton finalize kernel counts the rows.
+            and _moe_backend() == "triton"
+            # Attention-DP ranks run different batches, so they would not re-place at the same forward.
+            and get_parallel().attn_dp_size == 1
+        ):
+            placed = [
+                moe
+                for moe in moe_layers
+                if moe.mxfp4_checkpoint
+                and moe.ep_size > 1
+                and moe.tp_size == moe.ep_size
+            ]
+            for moe in placed:
+                moe.expert_load = torch.zeros(
+                    moe.num_experts, dtype=torch.int32, device=moe.expert_bias.device
+                )
+                if moe.expert_load_verify is None:
+                    moe.expert_load_verify = torch.zeros_like(moe.expert_load)
+                else:  # weights reloaded: captured graphs keep adding to this buffer
+                    moe.expert_load_verify.zero_()
+                moe.counts_local_load = True
+            if placed:
+                self.expert_placement = ExpertPlacement(placed, local_rows=True)
+                # Neither path goes through load_weights, which knows where the experts are.
+                self._direct_weight_update_error = _PLACEMENT_WEIGHT_ERROR
+                self._weight_export_error = _PLACEMENT_WEIGHT_ERROR
+                logger.info(
+                    "Muse MXFP4 experts: gfx942 expert placement on (%d layers)",
+                    len(placed),
+                )
         for moe in moe_layers:
             for proj in (moe.pre_expert_proj, moe.post_expert_proj):
                 if proj is not None:
