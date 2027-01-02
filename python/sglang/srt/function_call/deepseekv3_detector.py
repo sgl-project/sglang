@@ -49,7 +49,7 @@ class DeepSeekV3Detector(BaseFormatDetector):
         self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
         self.func_detail_regex = r"<｜tool▁call▁begin｜>(.*)<｜tool▁sep｜>(.*)\n```json\n(.*)\n```<｜tool▁call▁end｜>"
         self._last_arguments = ""
-        self.current_tool_id = -1
+        self._in_tool_section = False
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a deepseek format tool call."""
@@ -85,6 +85,27 @@ class DeepSeekV3Detector(BaseFormatDetector):
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
+    def _consume_section_prefix(self) -> str:
+        start = self._buffer.find("<｜tool▁call▁begin｜>")
+        if start == 0:
+            return ""
+        if start < 0:
+            prefix, self._buffer = self._buffer, ""
+        else:
+            prefix, self._buffer = self._buffer[:start], self._buffer[start:]
+        if self._in_tool_section:
+            _, closed, prefix = prefix.partition(self.eot_token)
+            if not closed:
+                return ""
+            self._in_tool_section = False
+        before, opened, rest = prefix.partition(self.bot_token)
+        if opened:
+            _, closed, after = rest.partition(self.eot_token)
+            self._in_tool_section = not closed
+            return before + after
+        # A standalone call may have been consumed before its end marker arrived.
+        return before.replace("<｜tool▁call▁end｜>", "")
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -92,19 +113,10 @@ class DeepSeekV3Detector(BaseFormatDetector):
         Streaming incremental parsing tool calls for DeepSeekV3 format.
         """
         self._buffer += new_text
+        prefix = self._consume_section_prefix()
+        if prefix or not self._buffer:
+            return StreamingParseResult(normal_text=prefix)
         current_text = self._buffer
-
-        # Check if we have a tool call (either the start token or individual tool call)
-        has_tool_call = (
-            self.bot_token in current_text or "<｜tool▁call▁begin｜>" in current_text
-        )
-
-        if not has_tool_call:
-            self._buffer = ""
-            for e_token in [self.eot_token, "```", "<｜tool▁call▁end｜>"]:
-                if e_token in new_text:
-                    new_text = new_text.replace(e_token, "")
-            return StreamingParseResult(normal_text=new_text)
 
         calls: list[ToolCallItem] = []
         try:

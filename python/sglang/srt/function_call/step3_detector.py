@@ -207,33 +207,17 @@ class Step3Detector(BaseFormatDetector):
                     self._buffer = ""
                     return StreamingParseResult(normal_text=normal_text)
 
-        # We're inside the tool block
-        calls: List[ToolCallItem] = []
-
-        # Check if tool block is ending
-        if self.eot_token in self._buffer:
-            idx = self._buffer.find(self.eot_token)
-
-            # If we're in the middle of a tool call, we need to handle it
-            if self._in_tool_call:
-                # The buffer before eot_token might contain the end of the current tool call
-                before_eot = self._buffer[:idx]
-                if self.tool_call_end in before_eot:
-                    # Parse this final tool call
-                    result = self._parse_partial_tool_call(tools)
-                    calls.extend(result.calls)
-                else:
-                    # Incomplete tool call - log warning
+        # Process each complete call before consuming the section end, even
+        # when all of them arrived in the terminal chunk.
+        end = self._buffer.find(self.eot_token)
+        if end >= 0:
+            before = self._buffer[:end]
+            if self.tool_call_end not in before:
+                if self._in_tool_call:
                     logger.warning("Tool block ended with incomplete tool call")
-
-            remaining = self._buffer[idx + len(self.eot_token) :]
-            self._buffer = ""
-            self._tool_block_finished = True
-
-            # Reset any partial tool call state
-            self._reset_streaming_state()
-
-            return StreamingParseResult(normal_text=remaining, calls=calls)
+                self._tool_block_finished = True
+                self._reset_streaming_state(self._buffer[end + len(self.eot_token) :])
+                return StreamingParseResult()
 
         # Check if we're in a tool call or need to start one
         if not self._in_tool_call:
@@ -265,9 +249,10 @@ class Step3Detector(BaseFormatDetector):
             return StreamingParseResult(calls=calls)  # Wait for more text
 
         type_part, invoke_part = self._buffer.split(self.tool_sep, 1)
+        invoke_part, call_end, rest = invoke_part.partition(self.tool_call_end)
         if type_part.strip() != "function":
-            # Invalid tool type, skip this tool call
-            self._reset_streaming_state()
+            if call_end:
+                self._reset_streaming_state(rest)
             return StreamingParseResult(calls=calls)
 
         # Try to extract function name if not sent yet
@@ -306,9 +291,9 @@ class Step3Detector(BaseFormatDetector):
                         )
                     )
                 else:
-                    # Invalid function name
-                    logger.warning(f"Invalid function name: {func_name}")
-                    self._reset_streaming_state()
+                    if call_end:
+                        logger.warning(f"Invalid function name: {func_name}")
+                        self._reset_streaming_state(rest)
                     return StreamingParseResult(calls=calls)
             else:
                 # Function name not complete yet
@@ -373,30 +358,20 @@ class Step3Detector(BaseFormatDetector):
                 self.prev_tool_call_arr[self.current_tool_id]["arguments"] = new_params
 
             # Check if tool call is complete
-            if self.tool_call_end in self._buffer:
-                # Send closing brace if we've sent any parameters
-                if self.streamed_args_for_tool[self.current_tool_id]:
-                    calls.append(
-                        ToolCallItem(
-                            tool_index=self.current_tool_id,
-                            parameters="}",
-                        )
-                    )
-                    self.streamed_args_for_tool[self.current_tool_id] += "}"
+            if call_end:
+                closing = "}" if self._current_parameters else "{}"
+                calls.append(
+                    ToolCallItem(tool_index=self.current_tool_id, parameters=closing)
+                )
+                self.streamed_args_for_tool[self.current_tool_id] += closing
 
-                # Find the end position
-                end_idx = self._buffer.find(self.tool_call_end)
-                # Remove the processed tool call from buffer
-                self._buffer = self._buffer[end_idx + len(self.tool_call_end) :]
-
-                # Reset state for next tool call
-                self._reset_streaming_state()
+                self._reset_streaming_state(rest)
                 self.current_tool_id += 1
 
         return StreamingParseResult(calls=calls)
 
-    def _reset_streaming_state(self):
-        """Reset streaming state for the next tool call"""
+    def _reset_streaming_state(self, remaining: str):
+        self._buffer = remaining
         self._in_tool_call = False
         self._function_name_sent = False
         self._current_function_name = ""

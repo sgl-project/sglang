@@ -47,7 +47,7 @@ class MistralDetector(BaseFormatDetector):
         # Common marker shared by both JSON-array and compact formats.
         self._tool_calls_marker = "[TOOL_CALLS"
         self.eot_token = "]"
-        self.tool_call_separator = ", "
+        self.tool_call_separator = ","
         # Models whose tokenizer has [ARGS] (Mistral tokenizer v11+) were trained on
         # the compact format; older ones on the JSON array. Without a tokenizer, keep
         # the JSON array.
@@ -144,15 +144,23 @@ class MistralDetector(BaseFormatDetector):
         self._buffer += new_text
         current_text = self._buffer
 
+        # Whitespace before a comma or the closing bracket belongs to the array.
+        if self._array_close_pending:
+            current_text = self._buffer = current_text.lstrip(" \t\r\n")
+            if not current_text:
+                return StreamingParseResult()
+            if current_text.startswith(self.tool_call_separator):
+                if current_text.rstrip(" \t\r\n") == self.tool_call_separator:
+                    return StreamingParseResult()
+                return super().parse_streaming_increment(new_text="", tools=tools)
+            self._array_close_pending = False
+            current_text = self._buffer = current_text.removeprefix(self.eot_token)
+
         # No marker: either flush as normal text or keep buffering a partial marker.
         if self._tool_calls_marker not in current_text:
             if not self._ends_with_partial_token(self._buffer, self._tool_calls_marker):
                 normal_text = self._buffer
                 self._buffer = ""
-                if self._array_close_pending and normal_text.strip():
-                    self._array_close_pending = False
-                    if normal_text.lstrip().startswith(self.eot_token):
-                        normal_text = normal_text.lstrip()[len(self.eot_token) :]
                 return StreamingParseResult(normal_text=normal_text)
             return StreamingParseResult()
 

@@ -169,11 +169,6 @@ class InternlmDetector(BaseFormatDetector):
                 # Might be partial start token, keep buffering
                 return StreamingParseResult()
 
-            # If we've already processed tool calls, don't return text again
-            if self.current_tool_id > 0:
-                self._buffer = ""
-                return StreamingParseResult(normal_text="")
-
             # Not a partial match, return as normal text
             normal_text = current_text
             self._buffer = ""
@@ -181,6 +176,10 @@ class InternlmDetector(BaseFormatDetector):
             if self.eot_token in normal_text:
                 normal_text = normal_text.replace(self.eot_token, "")
             return StreamingParseResult(normal_text=normal_text)
+
+        if start > 0:
+            self._buffer = current_text[start:]
+            return StreamingParseResult(normal_text=current_text[:start])
 
         # Check if we have a complete tool call (with end marker)
         end = current_text.find(self.eot_token)
@@ -220,12 +219,7 @@ class InternlmDetector(BaseFormatDetector):
             self._buffer = current_text[end + len(self.eot_token) :]
             return result
 
-        # We have bot_token but no eot_token yet - handle partial tool call streaming
-        # Extract normal text before the tool call
-        normal_text = current_text[:start]
-        # Keep the tool call part in buffer
-        self._buffer = current_text[start:]
-        return StreamingParseResult(normal_text=normal_text)
+        return StreamingParseResult()
 
     def structure_info(self) -> _GetInfoFunc:
         """
