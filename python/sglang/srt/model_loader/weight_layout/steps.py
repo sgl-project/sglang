@@ -40,7 +40,7 @@ class Mismatch(ValueError):
 class LoadStep(msgspec.Struct, frozen=True, eq=False):
     """One call of a parameter's loader, made once all its inputs are there."""
 
-    # The path of the parameter.
+    # The parameter, and the expert in it if there is one.
     fills: str
     inputs: tuple[str, ...]
     store: Callable[[torch.Tensor], None]
@@ -49,6 +49,11 @@ class LoadStep(msgspec.Struct, frozen=True, eq=False):
     # Makes one tensor of the inputs.
     convert: Callable[..., torch.Tensor] = lambda tensor: tensor
     via: str = ""
+    # Why this rank leaves the inputs unread, if it does.
+    skip: str = ""
+    # Such steps run one after another. The loader compares the value of one with what
+    # the one before it stored.
+    serial: bool = False
 
     def validate(self, headers: Mapping[str, torch.Tensor]) -> None:
         """Raise ``Mismatch`` if ``run`` would go wrong. Needs only meta tensors."""
