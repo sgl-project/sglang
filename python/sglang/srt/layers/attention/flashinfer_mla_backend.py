@@ -514,6 +514,8 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             use_ragged = (
                 not get_exec().kernel.flashinfer_mla_disable_ragged
                 and extend_no_prefix
+                # NoPE models dispatch absorbed MLA even with an empty prefix.
+                and self.indices_updater_prefill.qk_rope_head_dim > 0
                 # Captured prefill (tc_piecewise or breakable) must use paged
                 # prefill: it stays compatible with prefix cache, and the ragged
                 # wrapper rejects the absorbed-MLA head dims (qk=576, vo=512).
@@ -804,7 +806,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         if q_rope is not None:
             q = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
-                -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+                q.shape[0], layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
             )
 
         if self.forward_metadata.use_ragged:
@@ -884,7 +886,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
-                -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+                q_nope.shape[0], layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
             )
         else:
             reshaped_q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
