@@ -136,6 +136,12 @@ class MoeRunner:
             from sglang.srt.layers.moe.moe_runner.ascend import AscendRunnerCore
 
             self.runner_core = AscendRunnerCore(config)
+        elif runner_backend.is_intel_xpu():
+            from sglang.srt.hardware_backend.xpu.moe.wna16 import (
+                XPUW4A16MoeRunnerCore,
+            )
+
+            self.runner_core = XPUW4A16MoeRunnerCore(config)
         elif runner_backend.is_deep_gemm():
             if is_sail():
                 # SAIL's EP kernels live in a subclass so that the shared

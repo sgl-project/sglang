@@ -1277,6 +1277,18 @@ class CompressedTensorsConfig(QuantizationConfig):
                             scheme_format=scheme_format,
                         )
                     if (
+                        _is_xpu
+                        and (moe_backend.is_auto() or moe_backend.is_intel_xpu())
+                        and triton_supported
+                    ):
+                        logger.info_once(
+                            "Using CompressedTensorsWNA16TritonMoE "
+                            "(XPU W4A16 grouped GEMM)"
+                        )
+                        return CompressedTensorsWNA16TritonMoE(
+                            self, weight_quant=weight_quant
+                        )
+                    if (
                         _is_sail
                         and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
                         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
