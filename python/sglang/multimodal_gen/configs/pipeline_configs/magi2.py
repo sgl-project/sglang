@@ -446,9 +446,13 @@ def register():
         ],
     )
 
+    from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+        MAGI2_BASE_HF_REPOS,
+    )
+
     register_configs(
         sampling_param_cls=Magi2BaseSamplingParams,
         pipeline_config_cls=Magi2BasePipelineConfig,
-        hf_model_paths=["sand-ai/MAGI-2"],
+        hf_model_paths=list(MAGI2_BASE_HF_REPOS),
         model_detectors=[lambda name: name.lower() == "magi2basepipeline"],
     )

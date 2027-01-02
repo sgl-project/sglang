@@ -27,6 +27,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
+    has_per_rank_fused_shared_slots,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.live_update.lifecycle import Stage, mark_stage
@@ -179,6 +180,21 @@ class StandardDispatcher(BaseDispatcher):
         device = get_device()
         routed = self.num_local_routed_experts
         mapping = torch.full((self.num_experts,), -1, dtype=torch.int32, device=device)
+        if has_per_rank_fused_shared_slots(self.num_local_shared_experts):
+            # Same per-rank predicate as FusedMoE's expert-count sizing
+            # (layer.py): when the layer sizes per-rank shared slots, the
+            # router emits rank-major ids r*(L+S)+j with the shared expert
+            # at j==L (see remap_topk_for_per_rank_shared_slots), so each
+            # rank's own ids are the contiguous block r*(L+S)..(r+1)*(L+S)-1
+            # mapping to local slots 0..L+S-1. Reachable in practice via
+            # moe_a2a_backend=megamoe's above-cap fallback to this
+            # dispatcher with fused shared experts; the other backends that
+            # create a StandardDispatcher never set the predicate.
+            base = self.moe_ep_rank * self.num_local_experts
+            mapping[base : base + self.num_local_experts] = torch.arange(
+                0, self.num_local_experts, dtype=torch.int32, device=device
+            )
+            return mapping
         mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
             torch.arange(0, routed, dtype=torch.int32, device=device)
         )

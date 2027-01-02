@@ -348,6 +348,34 @@ def is_fsdp_managed_module(module: nn.Module) -> bool:
     return isinstance(module, FSDPModule)
 
 
+def component_uses_mapped_snapshot(
+    module: nn.Module,
+    *,
+    target_dtype: torch.dtype | None = None,
+    weight_bytes: int | None = None,
+) -> bool:
+    """Whether ``ComponentOffloadStrategy`` keeps an mmap snapshot (no D2H)."""
+    if not current_platform.is_cuda() or current_platform.device_shares_host_memory():
+        return False
+    parameters = list(module.parameters())
+    if not parameters or not all(
+        p.device.type == "cpu"
+        and not p.is_pinned()
+        and (
+            target_dtype is None or not p.is_floating_point() or p.dtype == target_dtype
+        )
+        for p in parameters
+    ):
+        return False
+    resolved_weight_bytes = (
+        module_weight_bytes(module) if weight_bytes is None else weight_bytes
+    )
+    if not host_copies_would_not_fit(resolved_weight_bytes):
+        return False
+    regions = MappedRegions()
+    return all(regions.holds(p) for p in parameters)
+
+
 class ComponentResidencyStrategy:
     """Controls one component's device placement around declared use intervals."""
 
@@ -443,29 +471,12 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             ):
                 return
             target_dtype = None
-        if (
-            current_platform.is_cuda()
-            and not current_platform.device_shares_host_memory()
-            and weight_snapshot(module) is None
+        if weight_snapshot(module) is None and component_uses_mapped_snapshot(
+            module, target_dtype=target_dtype
         ):
-            parameters = list(module.parameters())
-            if parameters and all(
-                p.device.type == "cpu"
-                and not p.is_pinned()
-                and (
-                    target_dtype is None
-                    or not p.is_floating_point()
-                    or p.dtype == target_dtype
-                )
-                for p in parameters
-            ):
-                regions = MappedRegions()
-                if all(
-                    regions.holds(p) for p in parameters
-                ) and host_copies_would_not_fit(module_weight_bytes(module)):
-                    # preserve reclaimable mappings under host pressure; with
-                    # room, the normal swap-out yields faster pinned H2D next time
-                    capture_weight_snapshot(module)
+            # preserve reclaimable mappings under host pressure; with
+            # room, the normal swap-out yields faster pinned H2D next time
+            capture_weight_snapshot(module)
         _module_to_local_device(module, dtype=target_dtype)
 
     def prepare_for_use(
