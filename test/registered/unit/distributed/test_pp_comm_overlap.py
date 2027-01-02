@@ -406,16 +406,19 @@ class TestPPCommOverlap(CustomTestCase):
             ),
             patch.object(bootstrap, "_prewarm_nccl") as prewarm,
         ):
-            for pp, tp, dev, disagg, expect in (
-                (2, 2, "cuda", "null", 1),
-                (2, 2, "cuda", "prefill", 1),
-                (2, 2, "cuda", "decode", 0),
-                (1, 2, "cuda", "null", 0),
-                (2, 1, "cuda", "null", 0),
-                (2, 2, "cpu", "null", 0),
+            for pp, tp, dev, is_cuda, disagg, flag, expect in (
+                (2, 2, "cuda", True, "null", False, 1),
+                (2, 2, "cuda", True, "prefill", False, 1),
+                (2, 2, "cuda", True, "decode", False, 0),
+                (2, 2, "cuda", False, "prefill", False, 0),  # ROCm uses device="cuda"
+                (2, 2, "cuda", False, "prefill", True, 1),  # explicit --pre-warm-nccl
+                (1, 2, "cuda", True, "null", False, 0),
+                (2, 1, "cuda", True, "null", False, 0),
+                (2, 2, "cpu", True, "null", False, 0),
             ):
                 bootstrap.reset_parallel_initialised()
                 prewarm.reset_mock()
+                exec_ctx.comm.pre_warm_nccl = flag
                 par = SimpleNamespace(
                     pp_size=pp,
                     tp_size=tp,
@@ -424,6 +427,9 @@ class TestPPCommOverlap(CustomTestCase):
                     enable_tp_lm_head_all_to_all=False,
                 )
                 with (
+                    patch.object(
+                        bootstrap.current_platform, "is_cuda", return_value=is_cuda
+                    ),
                     patch.object(bootstrap, "get_parallel", return_value=par),
                     patch.object(
                         bootstrap,

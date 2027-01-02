@@ -179,6 +179,7 @@ def init_parallel_runtime(
         and (parallel.tp_size > 1 or parallel.pp_size > 1 or parallel.moe_ep_size > 1)
     ) or (
         device == "cuda"
+        and current_platform.is_cuda()
         and parallel.pp_size > 1
         and parallel.tp_size > 1
         and get_disagg().disaggregation_mode != "decode"
