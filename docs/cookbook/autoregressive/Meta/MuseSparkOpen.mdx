@@ -736,7 +736,7 @@ Use three TPU v7 hosts in the same low-latency cluster. Run one pipeline-paralle
 
 ### Prepare the workers
 
-- On each host, set `MODEL_PATH` to the local `meta-models/Muse-Spark-Open-816B-A42B-NVFP4` snapshot. Set `DRAFT_PATH` to the [windowed DFlash2 directory](https://github.com/sgl-project/sglang-torchtpu/blob/56a65c7891de4c95ba8b2d4f61c1c319c8a1a9e8/benchmark/tpu/recipe/configs/muse_spark/windowed_draft.py) for `RadixArk/Muse-Spark-Open-DFlash2`. Use the same model revisions everywhere. Keep the draft weights and draft KV in BF16. The target uses FP8 E4M3 KV.
+- On each host, set `MODEL_PATH` to the local `meta-models/Muse-Spark-Open-816B-A42B-NVFP4` snapshot. Set `DRAFT_PATH` to the [windowed DFlash2 directory](https://github.com/sgl-project/sglang-torchtpu/blob/56a65c7891de4c95ba8b2d4f61c1c319c8a1a9e8/benchmark/tpu/recipe/configs/muse_spark/windowed_draft.py) for `RadixArk/Muse-Spark-Open-DFlash2`. Use the same model revisions everywhere. Use the original BF16 draft weights. Leave the draft KV dtype at the framework default, which follows the target FP8 E4M3 cache in this build.
 - Set `SGLANG_HOST_IP` to each worker's own routable IP. Restrict worker access to the service network. Allow the router to reach prefill on port 30001 and both decoders on port 30002. Allow the workers to reach the prefill bootstrap port 8998 and each other's Raiden ports 31000 through 31047.
 - Size host memory for HiCache, Raiden staging and weight loading. The commands request 80 GiB of HiCache per prefill rank and 100 GiB per decode rank. The Raiden staging budgets are 128 GiB per prefill host and 40 GiB per decode host.
 
@@ -801,7 +801,6 @@ common=(
   --session-id-header X-Correlation-ID
   --speculative-algorithm DFLASH
   --speculative-draft-attention-backend pallas_tpu_rpa_v3
-  --speculative-draft-kv-cache-dtype bfloat16
   --speculative-num-draft-tokens 8
   --swa-full-tokens-ratio 0.0625
   --tool-call-parser muse
@@ -844,7 +843,6 @@ export SGLANG_TPU_PREFILL_HOL_BYPASS_HEAD_RATIO=0.25
 export SGLANG_TPU_PREFILL_HOL_BYPASS_MAX_SKIPS=0
 export SGLANG_TPU_PREFILL_HOL_BYPASS_SCAN_LIMIT=16
 export SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS=0
-export SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS=1
 export SGLANG_TPU_RPA_EXP2_SOFTMAX=1
 export SGLANG_TPU_RPA_ONES_V=1
 export SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK=1
