@@ -53,9 +53,10 @@ from sglang.srt.managers.scheduler_pp_mixin import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
-from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -403,6 +404,195 @@ def _single_rank_gloo_group():
         yield
     finally:
         dist.destroy_process_group()
+
+
+def _make_unified_tree():
+    req_pool = ReqToTokenPool(
+        size=8, row_width=16, device="cpu", enable_memory_saver=False
+    )
+    allocator = TokenToKVPoolAllocator(
+        size=32,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=MHATokenToKVPool(
+            size=32,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        ),
+        need_sort=False,
+    )
+    tree = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=req_pool,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+        )
+    )
+    return req_pool, allocator, tree
+
+
+class _RecordingKVSender(CommonKVSender):
+    supports_host_tensor_indices = True
+
+    def __init__(self, rid, kv_mgr, recorded, poll_fn=None):
+        self.rid = rid
+        self.kv_mgr = kv_mgr
+        self._recorded = recorded
+        self._poll_fn = poll_fn
+        self._next_send_wait_event = None
+
+    def poll(self):
+        return self._poll_fn() if self._poll_fn is not None else KVPoll.Transferring
+
+    def send(self, kv_indices, state_indices=None, **kwargs):
+        wait_event = self._next_send_wait_event
+        self._next_send_wait_event = None
+        self._recorded.append(
+            (self.rid, kv_indices, kwargs.get("indices_event"), wait_event)
+        )
+
+
+def _make_stream_req(
+    rid,
+    token_ids,
+    req_pool,
+    allocator,
+    tree,
+    sender,
+    *,
+    prefix_len=0,
+    pending_bootstrap=False,
+):
+    req = Req(rid, "", array("q", token_ids), SamplingParams())
+    req.refresh_fill_ids()
+    req_pool.alloc([req])
+    slots = allocator.alloc(len(token_ids))
+    req_pool.write((req.kv.req_pool_idx, slice(0, len(token_ids))), slots)
+    req.kv.set_row_len(len(token_ids))
+    req.last_node = tree.root_node_handle(req.extra_key)
+    req.lock = tree.lock(req.last_node)
+    req.extend_end = len(token_ids)
+    req.prefix_len = prefix_len
+    req.start_send_idx = 0
+    req.disagg_decode_prefix_len = 0
+    req.pending_bootstrap = pending_bootstrap
+    req.bootstrap_host = "10.0.0.1"
+    req.metadata_buffer_index = 0
+    req.disagg_kv_sender = sender
+    return req, slots
+
+
+_REAL_POLL_TRANSFERS = (
+    SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
+)
+
+
+class _StreamOverlapScheduler(_Scheduler):
+    active_worker = Scheduler.active_worker
+    _war_barrier_is_coarse = SchedulerDisaggregationPrefillMixin._war_barrier_is_coarse
+    _apply_war_barrier = Scheduler._apply_war_barrier
+    wait_for_launched_forward = Scheduler.wait_for_launched_forward
+
+    def __init__(
+        self,
+        arrivals,
+        results,
+        ready_at,
+        *,
+        order,
+        req_pool,
+        allocator,
+        tree,
+        kv_mgr,
+        coarse=True,
+        war_enabled=True,
+        on_before_launch=None,
+        on_launch=None,
+    ):
+        super().__init__(arrivals, results, ready_at)
+        del self.send_kv
+        self.device = "cpu"
+        self.device_module = order
+        self.disagg_prefill_early_sent_rids = set()
+        self.schedule_stream = order.current_stream()
+        self.forward_stream = order.Stream()
+        self._fwd_to_sched_event = order.Event()
+        self._war_barrier_enabled = war_enabled
+        self._coarse = coarse
+        self._on_before_launch = on_before_launch
+        self._on_launch = on_launch
+        self.tp_worker = SimpleNamespace(
+            last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
+        )
+        self.spec_worker = None
+        self.req_to_token_pool = req_pool
+        self.token_to_kv_pool_allocator = allocator
+        self.tree_cache = tree
+        self.disagg_metadata_buffers = SimpleNamespace(
+            set_buf=lambda req: None,
+            set_kv_checksum=lambda req, digest, sig: None,
+        )
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            queue=[],
+            kv_manager=kv_mgr,
+            kv_checksum_signature=0,
+            move_bootstrapped=lambda dst: [],
+            readiness_pacer=None,
+        )
+        self.prefill_admission_no_token = False
+        self.kv_checksum_computer = None
+        self.output_streamer = SimpleNamespace(
+            stream_output=lambda *args, **kwargs: None
+        )
+
+    def run_batch(self, batch):
+        if self._on_before_launch is not None:
+            self._on_before_launch(batch)
+        res = super().run_batch(batch)
+        if not self._coarse:
+            read_done = self.device_module.Event()
+            read_done.record(self.forward_stream)
+            self.tp_worker.last_shared_read_runner.shared_read_done_event = read_done
+        if self._on_launch is not None:
+            self._on_launch(batch)
+        self.forward_stream.after = batch.forward_iter
+        return res
+
+
+def _run_stream_loop(scheduler, extra_ctx=nullcontext()):
+    with (
+        published_topology(),
+        envs.SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING.override(False),
+        envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING.override(True),
+        envs.SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING.override(False),
+        envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False),
+        extra_ctx,
+    ):
+        scheduler.tp_size = 1
+        scheduler.dp_tp_group = SimpleNamespace(world_size=1)
+        try:
+            _dispatch_event_loop_once(scheduler)
+        except _StopLoop:
+            pass
+
+
+def _dummy_kv_mgr():
+    return SimpleNamespace(
+        is_mla_backend=False,
+        is_hybrid_mla_backend=False,
+        kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
+        kv_shard_size=1,
+        enable_all_cp_ranks_for_transfer=False,
+        is_dummy_cp_rank=False,
+        prepare_send_state_indices=lambda s: s,
+    )
 
 
 class TestPrefillResultPolling(CustomTestCase):
@@ -782,6 +972,317 @@ class TestPrefillResultPolling(CustomTestCase):
                     [a[1] for a in scheduler.actions if a[0] == 1 and a[1] in steps],
                     expected,
                 )
+
+    def test_transfer_only_polling_defers_coarse_war_barrier_past_result_processing(
+        self,
+    ):
+        """Defer coarse WAR barriers during transfer-only result waits;
+        HiCache pumping and unified memory keep immediate ordering."""
+        steps = ("launch", "process_result", "inflight", "hicache", "barrier")
+
+        class _TransferPollScheduler(_Scheduler):
+            def __init__(self, *args, empty_queue_on_first_poll=False, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._empty_on_first = empty_queue_on_first_poll
+                self._wait_polls = 0
+
+            def process_disagg_prefill_transfer_queue(self):
+                super().process_disagg_prefill_transfer_queue()
+                if self.iteration != 1:
+                    return
+                self._wait_polls += 1
+                if self._empty_on_first and self._wait_polls == 1:
+                    self.disagg_prefill_transfer_queue = _sending()
+
+            def _process_hicache_events(self, should_retry_storage_prefetch=True):
+                if not should_retry_storage_prefetch:
+                    self.actions.append((self.iteration, "hicache", None))
+
+        def _run_case(
+            queries,
+            *,
+            empty_mid_wait=False,
+            pump_hicache=False,
+            unified_memory=False,
+        ):
+            scheduler = _TransferPollScheduler(
+                [_batch(1), _batch(2)] + [None] * 4,
+                {
+                    1: _result(_Event(ready_after_queries=queries)),
+                    2: _result(_Event(ready=True)),
+                },
+                {1: 4, 2: 2},
+                empty_queue_on_first_poll=empty_mid_wait,
+            )
+            scheduler.disagg_prefill_transfer_queue = _sending(
+                [FakeReq(rid="transferring")]
+            )
+            if pump_hicache:
+                scheduler.enable_hierarchical_cache = True
+                scheduler.enable_hicache_storage = True
+                _, _, scheduler.tree_cache = _make_unified_tree()
+            with (
+                envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING.override(True),
+                envs.SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING.override(
+                    pump_hicache
+                ),
+            ):
+                _run_loop(
+                    scheduler, enabled=False, enable_unified_memory=unified_memory
+                )
+            return scheduler, [
+                a[1] for a in scheduler.actions if a[0] == 1 and a[1] in steps
+            ]
+
+        for empty_mid_wait in (False, True):
+            with self.subTest(case="transfer_only", empty_mid_wait=empty_mid_wait):
+                sched, step1 = _run_case(3, empty_mid_wait=empty_mid_wait)
+                polls = ["inflight"] if empty_mid_wait else ["inflight", "inflight"]
+                self.assertEqual(
+                    step1,
+                    ["launch", *polls, "process_result", "inflight", "barrier"],
+                )
+                self.assertEqual(
+                    sched.copy_events[1].blocking_synchronizations,
+                    1 if empty_mid_wait else 0,
+                )
+                self.assertEqual(sched.result_processes, {1: 1, 2: 1})
+
+        with self.subTest(case="pump_hicache"):
+            _, step1 = _run_case(2, pump_hicache=True)
+            self.assertEqual(
+                step1,
+                [
+                    "launch",
+                    "inflight",
+                    "barrier",
+                    "hicache",
+                    "process_result",
+                    "inflight",
+                ],
+            )
+
+        with self.subTest(case="unified_memory"):
+            _, step1 = _run_case(2, unified_memory=True)
+            self.assertEqual(
+                step1,
+                ["launch", "barrier", "inflight", "process_result", "inflight"],
+            )
+
+    def test_hicache_load_back_fences_rebound_send_on_launch(self):
+        """Rebound send_kv stays ahead of batch N+1 during transfer-only polling,
+        except when batch N+1 launches a HiCache L2 load-back."""
+        for hicache, consumer_idx, coarse, war_enabled, ready_queries in (
+            (False, -1, True, True, 2),
+            (False, 0, True, True, 2),
+            (True, 0, True, True, 1),
+            (True, 0, True, True, 2),
+            (True, 0, False, True, 1),
+            (True, 0, False, False, 1),
+        ):
+            with self.subTest(
+                hicache=hicache,
+                consumer_idx=consumer_idx,
+                coarse=coarse,
+                war_enabled=war_enabled,
+                ready_queries=ready_queries,
+            ):
+                load_back = hicache and consumer_idx >= 0
+                req_pool, allocator, tree = _make_unified_tree()
+                kv_mgr, recorded, poll_after = _dummy_kv_mgr(), [], []
+                req_a, _ = _make_stream_req(
+                    "A",
+                    [10, 11, 12, 13],
+                    req_pool,
+                    allocator,
+                    tree,
+                    _RecordingKVSender("A", kv_mgr, recorded),
+                )
+                req_b, slots_b = _make_stream_req(
+                    "B",
+                    [10, 11, 12, 13, 14],
+                    req_pool,
+                    allocator,
+                    tree,
+                    _RecordingKVSender("B", kv_mgr, recorded),
+                    prefix_len=4,
+                )
+                b1, b2 = _batch(1, [req_a]), _batch(2, [req_b])
+                b2.hicache_consumer_index = consumer_idx
+
+                def _publish_b_prefix(batch):
+                    if batch.forward_iter != 2:
+                        return
+                    ins = tree.insert(
+                        InsertParams(
+                            key=RadixKey(token_ids=array("q", [10, 11, 12, 13])),
+                            value=slots_b[:4].clone(),
+                        )
+                    )
+                    tree.unlock(req_b.lock)
+                    req_b.last_node = ins.last_device_node
+                    req_b.lock = tree.lock(req_b.last_node)
+                    req_b.kv.protect_prefix(4)
+
+                class _ProbeScheduler(_StreamOverlapScheduler):
+                    def process_disagg_prefill_transfer_queue(self):
+                        if self.iteration == 1 and not poll_after:
+                            poll_after.append(self.schedule_stream.after)
+                        super().process_disagg_prefill_transfer_queue()
+
+                ev1 = _Event(ready_after_queries=ready_queries)
+                scheduler = _ProbeScheduler(
+                    [b1, b2] + [None] * 4,
+                    {1: _result(ev1), 2: _result(_Event(ready=True))},
+                    {1: 4, 2: 2},
+                    order=_StreamOrder(),
+                    req_pool=req_pool,
+                    allocator=allocator,
+                    tree=tree,
+                    kv_mgr=kv_mgr,
+                    coarse=coarse,
+                    war_enabled=war_enabled,
+                    on_before_launch=None if load_back else _publish_b_prefix,
+                    on_launch=_publish_b_prefix if load_back else None,
+                )
+                scheduler.enable_hierarchical_cache = hicache
+                scheduler.disagg_prefill_transfer_queue = _sending(
+                    [FakeReq(rid="transferring")]
+                )
+                _run_stream_loop(scheduler)
+
+                sends_a = [(p, ev) for rid, p, ev, _ in recorded if rid == "A"]
+                self.assertEqual(len(sends_a), 1)
+                sent_pages, idx_event = sends_a[0]
+                self.assertIsNotNone(idx_event)
+                self.assertEqual(ev1.blocking_synchronizations, 0)
+                self.assertEqual(ev1.queries, ready_queries)
+                self.assertEqual(sent_pages.tolist(), slots_b[:4].tolist())
+                if war_enabled:
+                    runner = scheduler.tp_worker.last_shared_read_runner
+                    self.assertIsNone(runner.shared_read_done_event)
+                if load_back:
+                    self.assertGreaterEqual(idx_event.after, 2)
+                    if ready_queries > 1:
+                        self.assertGreaterEqual(poll_after[0], 2)
+                else:
+                    self.assertLess(idx_event.after, 2)
+                    self.assertLess(poll_after[0], 2)
+
+    def test_wait_poll_rebound_parked_send_waits_for_inflight_forward(self):
+        """Rebound parked sends wait on forward_stream during result waits;
+        private parked sends skip the wait, and checksums fence schedule_stream."""
+        for use_checksum in (False, True):
+            with self.subTest(use_checksum=use_checksum):
+                req_pool, allocator, tree = _make_unified_tree()
+                kv_mgr, recorded, checksum_after = _dummy_kv_mgr(), [], {}
+                req_b1, chunk_slots = _make_stream_req(
+                    "b1",
+                    [10, 11, 12, 13, 14],
+                    req_pool,
+                    allocator,
+                    tree,
+                    _RecordingKVSender("b1", kv_mgr, recorded),
+                )
+
+                def _publish_chunk(batch):
+                    if batch.forward_iter != 1:
+                        return
+                    ins = tree.insert(
+                        InsertParams(
+                            key=RadixKey(token_ids=array("q", [10, 11, 12, 13])),
+                            value=chunk_slots[:4].clone(),
+                        )
+                    )
+                    tree.unlock(req_b1.lock)
+                    req_b1.last_node = ins.last_device_node
+                    req_b1.lock = tree.lock(req_b1.last_node)
+                    req_b1.kv.protect_prefix(4)
+
+                class _ParkedPollScheduler(_StreamOverlapScheduler):
+                    process_disagg_prefill_transfer_queue = _REAL_POLL_TRANSFERS
+
+                ev1 = _Event(ready_after_queries=2)
+                scheduler = _ParkedPollScheduler(
+                    [_batch(1, [req_b1]), None, None, None],
+                    {1: _result(ev1)},
+                    {1: 4},
+                    order=_StreamOrder(),
+                    req_pool=req_pool,
+                    allocator=allocator,
+                    tree=tree,
+                    kv_mgr=kv_mgr,
+                    coarse=False,
+                    on_launch=_publish_chunk,
+                )
+
+                def _parked_poll():
+                    return (
+                        KVPoll.WaitingForInput
+                        if scheduler.iteration >= 1
+                        else KVPoll.Bootstrapping
+                    )
+
+                def _finalize(req):
+                    req.pending_bootstrap = False
+                    return True
+
+                def _record_checksum(page_indices, state_indices):
+                    checksum_after[tuple(page_indices.tolist())] = (
+                        scheduler.schedule_stream.after
+                    )
+                    return 0
+
+                scheduler.disagg_prefill_bootstrap_queue.finalize_bootstrap = _finalize
+                if use_checksum:
+                    scheduler.kv_checksum_computer = SimpleNamespace(
+                        compute=_record_checksum
+                    )
+                req_private, private_slots = _make_stream_req(
+                    "private",
+                    [20, 21, 22, 23],
+                    req_pool,
+                    allocator,
+                    tree,
+                    _RecordingKVSender("private", kv_mgr, recorded, _parked_poll),
+                    pending_bootstrap=True,
+                )
+                req_rebound, _ = _make_stream_req(
+                    "rebound",
+                    [10, 11, 12, 13],
+                    req_pool,
+                    allocator,
+                    tree,
+                    _RecordingKVSender("rebound", kv_mgr, recorded, _parked_poll),
+                    pending_bootstrap=True,
+                )
+                scheduler.disagg_prefill_transfer_queue = _sending(
+                    [req_private, req_rebound]
+                )
+                _run_stream_loop(
+                    scheduler,
+                    patch(
+                        "sglang.srt.disaggregation.utils._all_reduce_polls",
+                        side_effect=lambda polls, group: polls,
+                    ),
+                )
+
+                by_rid = {rid: (p, ie, we) for rid, p, ie, we in recorded}
+                rebound_pages, rebound_idx_ev, rebound_wait = by_rid["rebound"]
+                private_pages, _, private_wait = by_rid["private"]
+                self.assertEqual(ev1.queries, 2)
+                self.assertEqual(rebound_pages.tolist(), chunk_slots[:4].tolist())
+                self.assertIsNotNone(rebound_wait)
+                self.assertGreaterEqual(rebound_wait.after, 1)
+                self.assertEqual(private_pages.tolist(), private_slots.tolist())
+                self.assertIsNone(private_wait)
+                if use_checksum:
+                    self.assertEqual(checksum_after[tuple(private_slots.tolist())], 0)
+                    self.assertGreaterEqual(
+                        checksum_after[tuple(chunk_slots[:4].tolist())], 1
+                    )
+                else:
+                    self.assertEqual(rebound_idx_ev.after, 0)
 
     def test_chunk_handoffs_across_polling_and_retract_pause(self):
         for enabled, pause_at, blocking_ends in (
