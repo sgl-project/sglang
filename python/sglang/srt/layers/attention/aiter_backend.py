@@ -10,6 +10,7 @@ import functools
 import inspect
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -121,9 +122,11 @@ except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops
 try:
     from sglang.kernels.ops.attention.muse_extend_flydsl import (
         muse_extend_attention_fly,
+        precompile_muse_extend_variants,
     )
 except ImportError:
     muse_extend_attention_fly = None
+    precompile_muse_extend_variants = None
 try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
@@ -342,8 +345,10 @@ fast_mode = False
 intra_batch_mode = True if _use_mla_ps_kernel else False
 
 
-# Muse Spark extend: FP8 Q on full layers from this many query tokens.
+# Muse Spark extend: FP8 Q from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+# Muse Spark's sliding layers are the only windowed FP8 extend path.
+_MUSE_EXTEND_SWA_WINDOW = 2047
 _USE_TLX_PAGED_DECODE = envs.SGLANG_USE_TLX_PAGED_DECODE.get() and is_gfx95_supported()
 # MI350X, sliding-window layers: tlx.ops.paged_attention_decode is ~0.95x the incumbent at 1-2 rows, even at 4, 1.2-4.9x
 # from 8 rows. On full-context layers aiter is faster from 16 rows, so they keep it.
@@ -1113,6 +1118,10 @@ class AiterAttnBackend(AttentionBackend):
             model_type=model_runner.model_config.hf_config.model_type,
             is_draft_worker=model_runner.is_draft_worker,
         )
+        if self.muse_extend_fly:
+            self._precompile_muse_extend(
+                model=model_runner.model, max_bs=model_runner.req_to_token_pool.size
+            )
 
         # aiter kernel related initialization
         self.max_num_partitions = (
@@ -1364,9 +1373,11 @@ class AiterAttnBackend(AttentionBackend):
         self.muse_extend_fly_gfx1250 = (
             self.muse_extend_gfx1250 and muse_extend_attention_fly_gfx1250 is not None
         )
-        # full layers on the FlyDSL extend kernel
         self.muse_extend_fly = (
             self.muse_extend_gluon and muse_extend_attention_fly is not None
+        )
+        self.muse_extend_swa_fly = (
+            self.muse_extend_fly and envs.SGLANG_ROCM_MUSE_EXTEND_SWA_FLYDSL.get()
         )
         self.muse_extend_tlx = (
             self.muse_extend_gluon
@@ -1960,6 +1971,66 @@ class AiterAttnBackend(AttentionBackend):
         )
         return page_table, swa_page_table
 
+    def _precompile_muse_extend(self, model: torch.nn.Module, max_bs: int) -> None:
+        """Compile the FlyDSL extend variant of every layer of ``model`` that the FP8 extend routes to it, for every
+        batch-size class up to ``max_bs`` sequences, so no request pays a first-use compile."""
+        from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+
+        variants = set()
+        for m in model.modules():
+            if not (
+                isinstance(m, RadixAttention)
+                and m.attn_type == AttentionType.DECODER
+                and not m.is_cross_attention
+            ):
+                continue
+            if not self.muse_extend_tlx and (
+                m.sliding_window_size is None or m.sliding_window_size <= -1
+            ):
+                window = 0
+            elif (
+                self.muse_extend_swa_fly
+                and m.sliding_window_size == _MUSE_EXTEND_SWA_WINDOW
+            ):
+                window = m.sliding_window_size
+            else:
+                continue
+            # the shapes and dtypes the runtime check sees for this layer
+            q = torch.empty(
+                (1, m.tp_q_head_num, m.qk_head_dim),
+                dtype=torch.float8_e4m3fn,
+                device="meta",
+            )
+            k_paged = torch.empty(
+                (1, self.page_size, m.tp_k_head_num, m.qk_head_dim),
+                dtype=self.kv_cache_dtype,
+                device="meta",
+            )
+            if m.v_head_dim == m.qk_head_dim and muse_extend_applies(q, k_paged):
+                variants.add((m.tp_k_head_num, m.scaling, window))
+        if not variants:
+            logger.info(
+                "Muse extend: no layer takes the FlyDSL kernel (page size %d, KV cache %s); "
+                "skipping its precompile",
+                self.page_size,
+                self.kv_cache_dtype,
+            )
+            return
+        start = time.perf_counter()
+        precompile_muse_extend_variants(
+            page=self.page_size,
+            variants=sorted(variants),
+            max_bs=max_bs,
+            device=self.device,
+        )
+        logger.info(
+            "Muse extend: compiled the FlyDSL kernel for %s (KV heads, scale, window) "
+            "x %d batch-size classes in %.1f s",
+            sorted(variants),
+            max(1, max_bs.bit_length()),
+            time.perf_counter() - start,
+        )
+
     def _muse_extend_fly(
         self, q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
     ):
@@ -1968,9 +2039,9 @@ class AiterAttnBackend(AttentionBackend):
         ``_forward_extend_unified`` does; None when that path does not apply."""
         window = 0
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
-            if layer.sliding_window_size != 2047:
+            if layer.sliding_window_size != _MUSE_EXTEND_SWA_WINDOW:
                 return None
-            window = 2047
+            window = _MUSE_EXTEND_SWA_WINDOW
         n = q.shape[0]
         k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         if not (
@@ -2106,13 +2177,12 @@ class AiterAttnBackend(AttentionBackend):
         else:
             o = o.view(o_shape)
         q_descale = None
-        # sliding layers take the FP8 extend only on the Gluon kernel (its window variant)
-        swa_gluon = (
+        swa_fp8 = (
             self.muse_extend_gluon or self.muse_extend_gfx1250
-        ) and uni_window == (2046, 0)
+        ) and uni_window == (_MUSE_EXTEND_SWA_WINDOW - 1, 0)
         if (
             self.muse_extend_fp8_q
-            and (uni_window == (-1, -1) or swa_gluon)
+            and (uni_window == (-1, -1) or swa_fp8)
             and forward_batch.forward_mode == ForwardMode.EXTEND
             and forward_batch.spec_info is None
             and q_u.shape[0] >= _MUSE_EXTEND_FP8_MIN_Q
@@ -2143,8 +2213,11 @@ class AiterAttnBackend(AttentionBackend):
             if not self._muse_extend_fp8_logged:
                 self._muse_extend_fp8_logged = True
                 logger.info(
-                    "Muse extend FP8 (a8) for full%s layers, q=%d max_q=%d",
+                    "Muse extend FP8 (a8) for full%s layers%s, q=%d max_q=%d",
                     " and sliding" if self.muse_extend_gluon else "",
+                    " (sliding on the FlyDSL kernel)"
+                    if self.muse_extend_swa_fly
+                    else "",
                     q_u.shape[0],
                     self.forward_metadata.max_q_len,
                 )
@@ -2171,7 +2244,7 @@ class AiterAttnBackend(AttentionBackend):
                 k_descale,
                 v_descale,
                 layer.scaling,
-                window=uni_window[0] + 1 if swa_gluon else 0,
+                window=uni_window[0] + 1 if swa_fp8 else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if (
@@ -2179,12 +2252,13 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gluon
             and muse_extend_applies(q_u, k_paged)
         ):
-            use_tlx = self.muse_extend_tlx and not swa_gluon
+            use_tlx = self.muse_extend_tlx and not swa_fp8
+            use_fly = self.muse_extend_swa_fly if swa_fp8 else self.muse_extend_fly
             extend = (
                 muse_extend_tlx.muse_extend_attention_tlx
                 if use_tlx
                 else muse_extend_attention_fly
-                if self.muse_extend_fly and not swa_gluon
+                if use_fly
                 else muse_extend_attention
             )
             if use_tlx and not self._muse_extend_tlx_logged:
@@ -2205,7 +2279,7 @@ class AiterAttnBackend(AttentionBackend):
                 k_descale,
                 v_descale,
                 layer.scaling,
-                window=uni_window[0] + 1 if swa_gluon else 0,
+                window=uni_window[0] + 1 if swa_fp8 else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         # Startup excludes Muse, including generic fallbacks; per-call gates

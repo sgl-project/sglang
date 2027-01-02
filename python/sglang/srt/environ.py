@@ -2701,8 +2701,10 @@ class Envs:
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
-    # FP8 Q (per-tensor dynamic scale) for full-layer extend of >= 256 tokens.
+    # FP8 Q (per-tensor dynamic scale) for full and sliding-window extend of >= 256 tokens.
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
+    # gfx950: use FlyDSL for sliding-window FP8 extend; =0 keeps the Gluon window kernel.
+    SGLANG_ROCM_MUSE_EXTEND_SWA_FLYDSL = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_FP8 = EnvBool(True)
     # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
