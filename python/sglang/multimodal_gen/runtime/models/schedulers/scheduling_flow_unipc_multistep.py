@@ -18,12 +18,38 @@ from diffusers.schedulers.scheduling_utils import (
 )
 from diffusers.utils import deprecate
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    build_flow_unipc_coefficients,
+    can_use_flow_unipc_step,
+    flow_unipc_step,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.base import BaseScheduler
 from sglang.multimodal_gen.runtime.models.schedulers.unipc import (
     UniPCSchedulerMixin,
     compute_unipc_bh_coefficients,
     unipc_predictor_step,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+_FLOW_UNIPC_STEP_GATE = BitExactFusionGate(
+    "FlowUniPC scheduler fused step", per_signature=True
+)
+
+
+def _step_outputs_bits_equal(
+    a: tuple[torch.Tensor | None, ...], b: tuple[torch.Tensor | None, ...]
+) -> bool:
+    """Exact compare on the raw bf16 patterns (bitwise, -0.0 / NaN-safe)."""
+    for x, y in zip(a, b, strict=True):
+        if x is None or y is None:
+            if x is not y:
+                return False
+        elif not torch.equal(x.view(torch.int16), y.view(torch.int16)):
+            return False
+    return True
 
 
 class FlowUniPCMultistepScheduler(
@@ -143,6 +169,7 @@ class FlowUniPCMultistepScheduler(
         self.last_sample = None
         self._step_index: int | None = None
         self._begin_index: int | None = None
+        self._flow_unipc_coefs: tuple[tuple, torch.Tensor] | None = None
 
         BaseScheduler.__init__(self)
 
@@ -217,6 +244,7 @@ class FlowUniPCMultistepScheduler(
         # add an index counter for schedulers that allow duplicated timesteps
         self._step_index = None
         self._begin_index = None
+        self._flow_unipc_coefs = None
 
     def _sigma_to_alpha_sigma_t(self, sigma) -> tuple[Any, Any]:
         return 1 - sigma, sigma
@@ -579,6 +607,136 @@ class FlowUniPCMultistepScheduler(
 
         return step_index
 
+    def _predictor_order(self, step_index: int) -> int:
+        if self.config.lower_order_final:
+            this_order = min(self.config.solver_order, len(self.timesteps) - step_index)
+        else:
+            this_order = self.config.solver_order
+        return min(this_order, self.lower_order_nums + 1)
+
+    def _flow_unipc_coef_rows(self) -> torch.Tensor:
+        sigmas = self.sigmas
+        key = (
+            sigmas.data_ptr(),
+            sigmas._version,
+            len(self.timesteps),
+            self.config.solver_type,
+        )
+        cached = self._flow_unipc_coefs
+        if cached is None or cached[0] != key:
+            table = build_flow_unipc_coefficients(
+                sigmas,
+                solver_type=self.config.solver_type,
+                num_steps=len(self.timesteps),
+            )
+            cached = (key, table)
+            self._flow_unipc_coefs = cached
+        return cached[1]
+
+    def _try_fused_step(
+        self,
+        model_output: torch.Tensor,
+        timestep: int | torch.Tensor,
+        sample: torch.Tensor,
+        use_corrector: bool,
+    ) -> torch.Tensor | None:
+        """One-launch FlowUniPC step behind the bit-exact gate, or None."""
+        if (
+            _FLOW_UNIPC_STEP_GATE.disabled
+            or not self.predict_x0
+            or self.config.prediction_type != "flow_prediction"
+            or self.config.thresholding
+            or self.solver_p is not None
+            or self.config.solver_order > 2
+            or self.config.solver_type not in ("bh1", "bh2")
+            or self.sigmas.device != sample.device
+        ):
+            return None
+        step_index = self.step_index
+        if step_index is None or not 0 <= step_index < len(self.timesteps):
+            return None
+        order = self._predictor_order(step_index)
+        if order > 2:
+            return None
+        corr_order = 0
+        if use_corrector:
+            corr_order = getattr(self, "this_order", None)
+            if corr_order not in (1, 2):
+                return None
+        solver_order = self.config.solver_order
+        model_outputs = self.model_outputs
+        prev_m = model_outputs[-1] if solver_order >= 1 else None
+        prev_prev_m = model_outputs[-2] if solver_order >= 2 else None
+        last_sample = self.last_sample
+        coef_row = self._flow_unipc_coef_rows()[step_index]
+        if not can_use_flow_unipc_step(
+            sample,
+            model_output,
+            coef_row,
+            last_sample=last_sample if use_corrector else None,
+            prev_model_output=prev_m,
+            prev_prev_model_output=prev_prev_m,
+            corrector_order=corr_order,
+            predictor_order=order,
+        ):
+            return None
+        sig = (model_output.dtype, tuple(model_output.shape), corr_order, order)
+
+        def fused():
+            return flow_unipc_step(
+                sample,
+                model_output,
+                coef_row,
+                last_sample=last_sample if use_corrector else None,
+                prev_model_output=prev_m,
+                prev_prev_model_output=prev_prev_m,
+                corrector_order=corr_order,
+                predictor_order=order,
+            )
+
+        def reference():
+            # The eager step on the same snapshot state; no state changes.
+            m_conv = self.convert_model_output(model_output, sample=sample)
+            corrected = None
+            x_pred = sample
+            if use_corrector:
+                corrected = self.multistep_uni_c_bh_update(
+                    this_model_output=m_conv,
+                    last_sample=last_sample,
+                    this_sample=sample,
+                    order=corr_order,
+                )
+                x_pred = corrected
+            saved = self.model_outputs
+            shifted = list(saved[1:]) + [m_conv] if solver_order > 1 else [m_conv]
+            self.model_outputs = shifted
+            try:
+                prev = self.multistep_uni_p_bh_update(
+                    model_output=model_output, sample=x_pred, order=order
+                )
+            finally:
+                self.model_outputs = saved
+            return (prev, corrected, m_conv)
+
+        prev_sample, corrected, m_conv = _FLOW_UNIPC_STEP_GATE.run(
+            fused,
+            reference,
+            sig=sig,
+            equal=_step_outputs_bits_equal,
+            logger=logger,
+        )
+        # Same bookkeeping as unipc_predictor_step.
+        for i in range(solver_order - 1):
+            self.model_outputs[i] = self.model_outputs[i + 1]
+            self.timestep_list[i] = self.timestep_list[i + 1]
+        self.model_outputs[-1] = m_conv
+        self.timestep_list[-1] = timestep
+        self.this_order = order
+        self.last_sample = corrected if use_corrector else sample
+        if self.lower_order_nums < solver_order:
+            self.lower_order_nums += 1
+        return prev_sample
+
     def step(
         self,
         model_output: torch.Tensor,
@@ -622,6 +780,18 @@ class FlowUniPCMultistepScheduler(
         )
 
         sample = sample.to(model_output.device)
+        fused_sample = self._try_fused_step(
+            model_output, timestep, sample, use_corrector
+        )
+        if fused_sample is not None:
+            # upon completion increase step index by one
+            assert self._step_index is not None
+            self._step_index += 1  # pyright: ignore
+            if not return_dict:
+                return (fused_sample,)
+
+            return SchedulerOutput(prev_sample=fused_sample)
+
         model_output_convert = self.convert_model_output(model_output, sample=sample)
 
         if use_corrector:
