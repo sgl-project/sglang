@@ -17,6 +17,7 @@ import PIL.Image
 import torch
 from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
+from transformers import Qwen2_5_VLProcessor, Qwen2VLProcessor
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     TextConditioningOutput,
@@ -203,6 +204,33 @@ class ImageEncodingStage(PipelineStage):
             )
         return uses
 
+    def _negative_inputs(self, images, kwargs, positive, grid, device):
+        processor = self.image_processor
+        if (
+            grid is not None
+            and "text" in kwargs
+            and kwargs.keys() <= {"text", "padding"}
+        ):
+            # Expand image placeholders on the CPU before tokenizing the other prompt.
+            replacements = [
+                processor.replace_image_token({"image_grid_thw": grid}, i)
+                for i in range(len(grid))
+            ]
+            text, _ = processor.get_text_with_replacements(
+                kwargs.pop("text"), images_replacements=replacements
+            )
+            inputs = processor(text=text, return_tensors="pt", **kwargs).to(device)
+            inputs["pixel_values"] = positive.pixel_values
+            inputs["image_grid_thw"] = positive.image_grid_thw
+            return inputs
+
+        inputs = processor(images=images, return_tensors="pt", **kwargs).to(device)
+        if isinstance(inputs.pixel_values, torch.Tensor):
+            inputs["pixel_values"] = align_tensor_to_module_dtype(
+                inputs.pixel_values, self.text_encoder, device=device
+            )
+        return inputs
+
     def _resolve_text_postprocessor(self, pipeline_config):
         postprocess_funcs = getattr(pipeline_config, "postprocess_text_funcs", ())
         postprocess = postprocess_funcs[0] if postprocess_funcs else None
@@ -303,7 +331,16 @@ class ImageEncodingStage(PipelineStage):
 
             image_inputs = self.image_processor(
                 images=prompt_images, return_tensors="pt", **cur_kwargs
-            ).to(cuda_device)
+            )
+            grid = (
+                image_inputs.image_grid_thw
+                if isinstance(
+                    self.image_processor, (Qwen2VLProcessor, Qwen2_5_VLProcessor)
+                )
+                and cur_kwargs.keys() <= {"text", "padding"}
+                else None
+            )
+            image_inputs = image_inputs.to(cuda_device)
 
             if self.image_encoder:
                 # if an image encoder is provided
@@ -331,9 +368,14 @@ class ImageEncodingStage(PipelineStage):
                         )
                 batch.image_embeds.append(image_embeds)
             elif self.text_encoder:
-                postprocess, logits_kwargs = self._resolve_text_postprocessor(
+                postprocess, encoder_kwargs = self._resolve_text_postprocessor(
                     server_args.pipeline_config
                 )
+                # Keep exact requests separate in the outer text encoder cache.
+                if getattr(
+                    self.text_encoder, "supports_per_image_cache", False
+                ) and quality_allows(batch.quality, "lossless"):
+                    encoder_kwargs = {**encoder_kwargs, "cache_per_image": True}
                 if batch.do_classifier_free_guidance:
                     neg_image_processor_kwargs = (
                         server_args.pipeline_config.prepare_image_processor_kwargs(
@@ -344,11 +386,6 @@ class ImageEncodingStage(PipelineStage):
                     neg_texts = neg_image_processor_kwargs.pop("text", None)
                     if neg_texts and idx < len(neg_texts):
                         neg_image_processor_kwargs["text"] = [neg_texts[idx]]
-                    neg_image_inputs = self.image_processor(
-                        images=prompt_images,
-                        return_tensors="pt",
-                        **neg_image_processor_kwargs,
-                    ).to(cuda_device)
 
                 with self.use_declared_component(
                     component_name="text_encoder",
@@ -364,25 +401,23 @@ class ImageEncodingStage(PipelineStage):
                             self.text_encoder,
                             device=cuda_device,
                         )
-                    if (
-                        batch.do_classifier_free_guidance
-                        and hasattr(neg_image_inputs, "pixel_values")
-                        and isinstance(neg_image_inputs.pixel_values, torch.Tensor)
-                    ):
-                        neg_image_inputs["pixel_values"] = align_tensor_to_module_dtype(
-                            neg_image_inputs.pixel_values,
-                            self.text_encoder,
-                            device=cuda_device,
+                    if batch.do_classifier_free_guidance:
+                        neg_image_inputs = self._negative_inputs(
+                            prompt_images,
+                            neg_image_processor_kwargs,
+                            image_inputs,
+                            grid,
+                            cuda_device,
                         )
                     with set_forward_context(current_timestep=0, attn_metadata=None):
                         outputs = self.text_encoder(
                             **self._prepare_text_encoder_inputs(image_inputs),
-                            **logits_kwargs,
+                            **encoder_kwargs,
                         )
                         if batch.do_classifier_free_guidance:
                             neg_outputs = self.text_encoder(
                                 **self._prepare_text_encoder_inputs(neg_image_inputs),
-                                **logits_kwargs,
+                                **encoder_kwargs,
                             )
 
                 prompt_embeds, prompt_embeds_mask, prompt_seq_lens = (

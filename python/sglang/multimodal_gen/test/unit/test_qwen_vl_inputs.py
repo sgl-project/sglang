@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from transformers import Qwen2_5_VLConfig, Qwen3VLConfig
 
+from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
 from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl import Qwen2_5_VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
 
@@ -104,6 +105,32 @@ def test_qwen_vl_embedding_and_decoder_accessors(model):
         "language_model.embed_tokens.weight",
         *(f"visual.{name}" for name in model.visual.state_dict()),
     }
+
+
+@pytest.mark.parametrize("model", [Qwen2_5_VLConfig], indirect=True)
+@torch.no_grad()
+def test_qwen_edit_reference_order_and_grid(model):
+    """Only unique misses are encoded, but each occurrence keeps its own position."""
+    model.eval()
+    generator = torch.Generator().manual_seed(42)
+    for parameter in model.visual.parameters():
+        parameter.normal_(std=0.1, generator=generator)
+    # B and C have the same packed pixels and patch count, but different grids.
+    a = torch.randn(4, 12, generator=generator)
+    b = torch.randn(8, 12, generator=generator)
+    grid = torch.tensor([[1, 2, 2], [1, 2, 4], [1, 4, 2]])
+    pixels = torch.cat([b, a, b, a])
+    reordered = grid[[1, 0, 2, 0]]
+    expected = model.get_image_features(pixels, reordered)
+    cache = ConditioningCache(1 << 20)
+    with cache.scope():
+        model.get_image_features(torch.cat([a, b]), grid[:2], cache_per_image=True)
+        actual = model.get_image_features(pixels, reordered, cache_per_image=True)
+        assert cache.hits == 2 and cache.misses == 3
+        torch.testing.assert_close(actual, expected)
+        # The exact path must not consume results from the smaller batches.
+        model.get_image_features(pixels, reordered)
+        assert cache.misses == 4
 
 
 @pytest.mark.parametrize("model", [Qwen3VLConfig], indirect=True)

@@ -81,7 +81,10 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VLModelOutputWithPast,
 )
 
-from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    cached_conditioning,
+    cached_image_features,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -867,11 +870,22 @@ class Qwen2_5_VLModel(QwenVLModelBase):
         video_embeds = torch.split(video_embeds, split_sizes)
         return video_embeds
 
-    @cached_conditioning
     def get_image_features(
         self,
         pixel_values: torch.FloatTensor,
         image_grid_thw: Optional[torch.LongTensor] = None,
+        *,
+        cache_per_image: bool = False,
+    ):
+        if cache_per_image:
+            return cached_image_features(
+                self, self._encode_images, pixel_values, image_grid_thw
+            )
+        return self._encode_images(pixel_values, image_grid_thw)
+
+    @cached_conditioning
+    def _encode_images(
+        self, pixel_values: torch.FloatTensor, image_grid_thw: torch.LongTensor
     ):
         """
         Encodes images into continuous embeddings that can be forwarded to the language model.
@@ -908,6 +922,7 @@ class Qwen2_5_VLModel(QwenVLModelBase):
         rope_deltas: Optional[torch.LongTensor] = None,
         cache_position: Optional[torch.LongTensor] = None,
         second_per_grid_ts: Optional[torch.Tensor] = None,
+        cache_per_image: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, Qwen2_5_VLModelOutputWithPast]:
         r"""
@@ -939,7 +954,9 @@ class Qwen2_5_VLModel(QwenVLModelBase):
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
         if pixel_values is not None:
-            image_embeds = self.get_image_features(pixel_values, image_grid_thw)
+            image_embeds = self.get_image_features(
+                pixel_values, image_grid_thw, cache_per_image=cache_per_image
+            )
             image_embeds = torch.cat(image_embeds, dim=0).to(
                 inputs_embeds.device, inputs_embeds.dtype
             )
@@ -1021,6 +1038,7 @@ class Qwen2_5_VLModel(QwenVLModelBase):
 
 
 class Qwen2_5_VLForConditionalGeneration(TextEncoder):
+    supports_per_image_cache = True
     layer_names = [*TextEncoder.layer_names, "model.visual.blocks"]
     _fsdp_forward_methods = ("generate",)
 
