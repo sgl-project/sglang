@@ -163,9 +163,10 @@ _W4A16_W13_ROWS = "gate rows first"
 # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
 # triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
 # which leaves most of the CUs idle on gfx942. Swept on MI325X for
-# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768); each entry matches
-# the default output. Prefill buckets (> 512 tokens) keep block_k <= 128 at the
-# default block_m=128, since block_k=256 there exceeds gfx942's 64 KiB LDS.
+# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768), and for gpt-oss-120b
+# at TP1 and TP2; each entry matches the default output. Prefill
+# buckets (> 512 tokens) keep block_k <= 128: at block_m=128, block_k=256 exceeds
+# gfx942's 64 KiB LDS.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
@@ -217,6 +218,58 @@ _GFX942_W4A16_OPT_FLAGS = {
             4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
             8192: dict(block_n=128, block_k=64, num_warps=4),
             16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+    },
+    (128, 2880, 2880): {  # gpt-oss-120b at TP1
+        "w13": {
+            1: dict(block_m=16, block_n=64, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            512: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+        },
+    },
+    (128, 2880, 1440): {  # gpt-oss-120b at TP2
+        "w13": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=64, num_warps=4),
+            32: dict(block_m=16, block_n=64, num_warps=4),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            512: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
         },
     },
     # GLM-5.4 MXFP4 (256 routed experts, hidden 6144, top-8, plain SiLU) at TP4 (512) and
@@ -408,6 +461,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
+        # Per-expert GEMM biases of the W4A16 path (gpt-oss has them), else None.
+        self._w13_bias = self._w2_bias = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1557,9 +1612,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
-            "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
-            "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
-            "triton_kernels)."
+            f"Quark MXFP4 MoE on {_arch}: no FP4 MoE kernel, running the checkpoint as "
+            "W4A16 (bf16 activations, MXFP4 weights upcast in triton_kernels)."
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
@@ -1588,6 +1642,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             )
         self.w13_precision_config, self.w2_precision_config = precision_configs
+        for name in ("w13", "w2"):
+            bias = getattr(layer, f"{name}_weight_bias", None)
+            setattr(self, f"_{name}_bias", None if bias is None else bias.data)
         # Holds the swizzled tensors' addresses: build it again if one is replaced.
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows
@@ -1599,14 +1656,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
-        # The kernel has only the clamped SwiGLU-OAI and takes top_k routed columns
-        # alone; its sums follow the batch's routing, so deterministic inference
-        # skips it.
+        # The kernel supports only clamped SwiGLU-OAI without bias and takes
+        # top_k routed columns alone. Its sums follow the batch's routing, so
+        # deterministic inference skips it.
         if (
             _arch != "gfx942"
             or not self._w4a16_clamp_limit
             or self._w4a16_alpha is None
             or cfg.num_fused_shared_experts
+            or self._w13_bias is not None
+            or self._w2_bias is not None
             or batch_invariant_or_deterministic()
         ):
             return None
@@ -1696,7 +1755,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         gate_up = w13_matmul(
             x,
             self.w13_triton_weight,
-            None,
+            self._w13_bias,
             a_ragged_metadata=ragged,
             gather_indx=gather,
             precision_config=self.w13_precision_config,
@@ -1722,7 +1781,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         out = w2_matmul(
             act,
             self.w2_triton_weight,
-            None,
+            self._w2_bias,
             a_ragged_metadata=ragged,
             scatter_indx=combine,
             gammas=gammas,
