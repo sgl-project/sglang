@@ -5,6 +5,8 @@ import logging
 import os
 from typing import Dict, List, Optional, Union
 
+import numpy as np
+
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
     TransferIntent,
@@ -131,6 +133,9 @@ class MooncakeTransferEngine(KVTransferEngine):
             ) from e
 
         self.engine = TransferEngine()
+        self.supports_array_writes = hasattr(
+            self.engine, "batch_transfer_sync_write_arrays"
+        )
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -284,6 +289,25 @@ class MooncakeTransferEngine(KVTransferEngine):
             )
 
         return ret
+
+    def write_array_batch(
+        self,
+        session_id: str,
+        src: np.ndarray,
+        dst: np.ndarray,
+        lengths: np.ndarray,
+    ) -> int:
+        """Submit uint64 descriptor columns to the classic synchronous engine."""
+        try:
+            return self.engine.batch_transfer_sync_write_arrays(
+                session_id, src, dst, lengths
+            )
+        except Exception:
+            # A write may already be in flight. Never resubmit the batch.
+            logger.debug(
+                "Mooncake array write failed for %s", session_id, exc_info=True
+            )
+            return -1
 
     def batch_transfer_sync(
         self,

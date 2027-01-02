@@ -19,6 +19,9 @@ from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
 
+# Amortize packing strided length columns over a batch of descriptors.
+_MIN_ARRAY_DESCRIPTORS = 64
+
 
 class Registration(msgspec.Struct, frozen=True):
     key: BufferKey
@@ -26,11 +29,6 @@ class Registration(msgspec.Struct, frozen=True):
     length: int
     # GPU index, or -1 for page-locked host memory.
     device: int
-
-
-def _joined(parts: List[np.ndarray]) -> np.ndarray:
-    """One array of `parts`, without a copy when there is a single part."""
-    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 class MooncakeRemoteBuffers(RemoteBuffers):
@@ -48,7 +46,7 @@ class MooncakeHandle(Handle):
 class MooncakeTransport(Transport):
     """Transport over the process-wide Mooncake engine (or its Ascend subclass).
 
-    write() and write_all() block until batch_transfer_sync returns, then report
+    write() and write_all() block until the synchronous write returns, then report
     DONE or FAILED; the binding's async batch status call (v0.3.13.post1) also
     blocks. A timeout can leave transfers running after FAILED, for T_err of
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
@@ -144,20 +142,7 @@ class MooncakeTransport(Transport):
         An empty copy list returns no handles."""
         if not copies:
             return []
-        # uint64: XPU pointers can set bit 63.
-        src_addrs = [
-            np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
-        ]
-        dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
-        lengths = [c.ranges[:, 2] for c in copies]
-        ret = self._engine.batch_transfer_sync(
-            remote.session_id,
-            _joined(src_addrs).tolist(),
-            _joined(dst_addrs).tolist(),
-            _joined(lengths).tolist(),
-            # Decode waits on every PD write, so all of them ride the foreground lane.
-            TransferIntent.FOREGROUND,
-        )
+        ret = self._write_batch(remote, copies)
         if ret == 0:
             return [MooncakeHandle(Result(Status.DONE))]
         # A timeout can return -1 while the batch still accesses memory.
@@ -166,6 +151,54 @@ class MooncakeTransport(Transport):
                 Result(Status.FAILED, reason=f"batch_transfer_sync returned {ret}")
             )
         ]
+
+    def _write_batch(
+        self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
+    ) -> int:
+        # Keep pointer arithmetic unsigned: XPU addresses can set bit 63.
+        ranges = copies[0].ranges
+        repeats = 1
+        if len(copies) == 1:
+            entry = copies[0]
+            src = np.uint64(self._registrations[entry.src][0]) + ranges[:, 0]
+            dst = np.uint64(remote.bases[entry.dst]) + ranges[:, 1]
+            lengths = ranges[:, 2]
+        else:
+            src_bases = np.asarray(
+                [self._registrations[c.src][0] for c in copies], dtype=np.uint64
+            )
+            dst_bases = np.asarray(
+                [remote.bases[c.dst] for c in copies], dtype=np.uint64
+            )
+            if all(c.ranges is ranges for c in copies):
+                # Expand the shared runs in layer-major order.
+                src = (src_bases[:, None] + ranges[:, 0]).ravel()
+                dst = (dst_bases[:, None] + ranges[:, 1]).ravel()
+                lengths = ranges[:, 2]
+                repeats = len(copies)
+            else:
+                # Mixed page spaces may have different numbers of runs.
+                counts = [len(c.ranges) for c in copies]
+                rows = np.concatenate([c.ranges for c in copies])
+                src = np.repeat(src_bases, counts) + rows[:, 0]
+                dst = np.repeat(dst_bases, counts) + rows[:, 1]
+                lengths = rows[:, 2]
+
+        if (
+            src.size >= _MIN_ARRAY_DESCRIPTORS
+            and getattr(self._engine, "supports_array_writes", False) is True
+        ):
+            # Address sums are contiguous. Pack the strided length column once.
+            packed = np.tile(lengths, repeats) if repeats > 1 else lengths.copy()
+            return self._engine.write_array_batch(remote.session_id, src, dst, packed)
+
+        return self._engine.batch_transfer_sync(
+            remote.session_id,
+            src.tolist(),
+            dst.tolist(),
+            lengths.tolist() * repeats if repeats > 1 else lengths.tolist(),
+            TransferIntent.FOREGROUND,
+        )
 
     def status(self, handle: MooncakeHandle) -> Result:
         return handle.result
