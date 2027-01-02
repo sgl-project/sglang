@@ -67,7 +67,7 @@ export GLOO_SOCKET_IFNAME=lo
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -118,7 +118,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=0
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -164,7 +164,7 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -222,7 +222,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \

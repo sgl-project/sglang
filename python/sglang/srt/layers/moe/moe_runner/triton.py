@@ -127,7 +127,7 @@ class TritonRunnerCore(MoeRunnerCore):
         if quant_info.use_mxfp8 and is_cuda():
             raise NotImplementedError(
                 "Triton MoE runner does not support NVIDIA MXFP8; use "
-                "--moe-runner-backend deep_gemm (or flashinfer_trtllm/cutlass)."
+                "--moe-runner-backend deep_gemm (or flashinfer_trtllm)."
             )
 
         from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
@@ -300,7 +300,7 @@ def fused_experts_none_to_triton(
         if quant_info.use_mxfp8 and is_cuda():
             raise NotImplementedError(
                 "Triton MoE runner does not support NVIDIA MXFP8; use "
-                "--moe-runner-backend deep_gemm (or flashinfer_trtllm/cutlass)."
+                "--moe-runner-backend deep_gemm (or flashinfer_trtllm)."
             )
         from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
             fused_experts,
@@ -388,6 +388,7 @@ def pre_permute_standard_to_triton(
         per_channel_quant=quant_info.per_channel_quant,
         block_shape=quant_info.block_shape,
         w2_block_shape=quant_info.w2_block_shape,
+        has_zp=quant_info.w13_zp is not None or quant_info.w2_zp is not None,
         paged_expert_info=runner_config.paged_expert_info,
     )
 

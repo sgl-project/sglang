@@ -5,7 +5,7 @@ Run with:
     python3 -m pytest test/registered/unit/mem_cache/test_hf3fs_metadata_server_auth.py -v
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -83,30 +83,25 @@ class TestHf3fsMetadataServerAuth(CustomTestCase):
         self._assert_all_routes_rejected(
             client, headers={"Authorization": f"Basic {API_KEY}"}
         )
-        self._assert_all_routes_rejected(
-            client, headers={"Authorization": "Bearer "}
-        )
+        self._assert_all_routes_rejected(client, headers={"Authorization": "Bearer "})
 
         # With the matching bearer token all operations succeed.
         self._assert_metadata_flow_works(client, headers=AUTH_HEADERS)
 
     def test_client_sends_bearer_token_only_when_configured(self):
-        for api_key, expect_header in [(API_KEY, True), (None, False)]:
+        for api_key in (API_KEY, None):
             with self.subTest(api_key=api_key):
-                client = Hf3fsGlobalMetadataClient(
-                    "http://127.0.0.1:18000", api_key=api_key
-                )
-                response = MagicMock(status_code=204, content=b"")
-                with patch.object(
-                    client._session, "post", return_value=response
-                ) as post:
-                    client.initialize(0, 2)
+                server = TestClient(Hf3fsMetadataServer(api_key=api_key).app)
+                client = Hf3fsGlobalMetadataClient("http://testserver", api_key=api_key)
 
-                headers = post.call_args.kwargs["headers"]
-                if expect_header:
-                    self.assertEqual(headers["Authorization"], f"Bearer {API_KEY}")
-                else:
-                    self.assertNotIn("Authorization", headers)
+                def post(url, *, data, headers):
+                    if api_key is None:
+                        self.assertNotIn("Authorization", headers)
+                    return server.post(url, content=data, headers=headers)
+
+                with patch.object(client._session, "post", post):
+                    client.initialize(0, 2)
+                    self.assertEqual(client.exists(0, ["missing"]), [False])
 
 
 if __name__ == "__main__":

@@ -21,12 +21,16 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import json
 import os
 import shutil
 import tempfile
+from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
 from sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server import (
     Hf3fsLocalMetadataClient,
 )
@@ -139,6 +143,96 @@ class HiCacheHF3FSBatchGetAlignmentTest(CustomTestCase):
         hits = (2, 5)
         results, targets, payloads = self._run_partial_hit(hits, num_keys=7, entries=16)
         self._assert_alignment(hits, 7, results, targets, payloads)
+
+
+class HiCacheHF3FSPipelineStageTest(CustomTestCase):
+    PAGE_BYTES = 16
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_dir = tempfile.mkdtemp(prefix="hf3fs_pp_unit_")
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    def _storage(self, metadata_client, *, is_mla, tp_rank, pp_rank, pp_size):
+        config_path = os.path.join(self.tmp_dir, "config.json")
+        with open(config_path, "w") as f:
+            json.dump(
+                {
+                    "file_path_prefix": os.path.join(self.tmp_dir, f"{is_mla}-hicache"),
+                    "file_size": self.PAGE_BYTES * 64,
+                    "numjobs": 1,
+                    "entries": 8,
+                    "metadata_server_url": "http://metadata-server",
+                },
+                f,
+            )
+        storage_config = HiCacheStorageConfig(
+            tp_rank=tp_rank,
+            tp_size=2,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=is_mla,
+            enable_storage_metrics=False,
+            is_page_first_layout=False,
+            model_name="model",
+            extra_config={"use_mock_hf3fs_client": True},
+        )
+        with (
+            envs.SGLANG_HICACHE_HF3FS_CONFIG_PATH.override(config_path),
+            mock.patch(
+                "sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server."
+                "Hf3fsGlobalMetadataClient",
+                return_value=metadata_client,
+            ),
+        ):
+            storage = HiCacheHF3FS.from_env_config(
+                self.PAGE_BYTES, torch.uint8, storage_config
+            )
+        self.addCleanup(storage.close)
+        return storage
+
+    def test_each_shard_reads_back_its_own_page(self):
+        # MLA KV is replicated across TP, so only TP rank 0 of a stage writes.
+        for is_mla, tp_ranks in ((False, (0, 1)), (True, (0,))):
+            with self.subTest(is_mla=is_mla):
+                metadata_client = Hf3fsLocalMetadataClient()
+                shards = [
+                    self._storage(
+                        metadata_client,
+                        is_mla=is_mla,
+                        tp_rank=tp_rank,
+                        pp_rank=pp_rank,
+                        pp_size=2,
+                    )
+                    for pp_rank in range(2)
+                    for tp_rank in tp_ranks
+                ]
+                pages = [
+                    torch.full((self.PAGE_BYTES,), i + 1, dtype=torch.uint8)
+                    for i in range(len(shards))
+                ]
+                for shard, page in zip(shards, pages):
+                    self.assertTrue(all(shard._batch_set(["page"], [page])))
+                for shard, page in zip(shards, pages):
+                    out = torch.zeros_like(page)
+                    self.assertEqual(shard._batch_get(["page"], [out]), [True])
+                    self.assertTrue(torch.equal(out, page))
+
+    def test_single_stage_names_are_stable(self):
+        """Renaming the file or metadata rank orphans every page already in 3FS."""
+        for is_mla, expected in ((False, 1), (True, 0)):
+            with self.subTest(is_mla=is_mla):
+                storage = self._storage(
+                    Hf3fsLocalMetadataClient(),
+                    is_mla=is_mla,
+                    tp_rank=1,
+                    pp_rank=0,
+                    pp_size=1,
+                )
+                self.assertTrue(storage.file_path.endswith(f"hicache.{expected}.bin"))
+                self.assertEqual(storage.rank, expected)
 
 
 if __name__ == "__main__":

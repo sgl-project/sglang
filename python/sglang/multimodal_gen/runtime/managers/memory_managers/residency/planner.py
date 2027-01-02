@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import time
-from typing import Iterable
+from collections.abc import Collection, Iterable
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
     PlacementOption,
     optimize_placement,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_POLICY_STRIDED,
     is_dit_component_name,
 )
@@ -69,7 +69,7 @@ def _skip_plan(
     )
 
 
-def _vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> int:
+def vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> int:
     reserve_fraction = (
         MEASURED_VRAM_RESERVE_FRACTION
         if target_workload_measured
@@ -94,15 +94,10 @@ def _vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) ->
     return max(int(budget_bytes * reserve_fraction), capped_floor)
 
 
-def current_placement_reserve_shortfall_bytes(
+def current_placement_reserve_deficit_bytes(
     reports: Iterable[RankResidencyReport],
 ) -> int:
-    """Return the largest allocation or reserve deficit of the measured placement.
-
-    This checks the placement that just executed without regenerating a
-    candidate frontier or running the optimizer. It is therefore suitable for
-    the single post-adjustment validation pass.
-    """
+    """Return the largest explicit VRAM reserve deficit of the measured placement."""
     reports = list(reports)
     if not reports:
         return 0
@@ -113,7 +108,7 @@ def current_placement_reserve_shortfall_bytes(
     for report in reports:
         if report.estimated_peak_bytes is None:
             continue
-        reserve = _vram_reserve_bytes(
+        reserve = vram_reserve_bytes(
             report.budget_bytes,
             target_workload_measured=target_workload_measured,
         )
@@ -129,6 +124,23 @@ def current_placement_reserve_shortfall_bytes(
         # must still leave the same reserve for the next request.
         realized_footprint = max(measured_peak, report.observed_reserved_bytes)
         shortfalls.append(realized_footprint + reserve - report.budget_bytes)
+    return max(0, max(shortfalls, default=0))
+
+
+def current_placement_allocation_limit_shortfall_bytes(
+    reports: Iterable[RankResidencyReport],
+) -> int:
+    """Return the largest violation of frozen peak or per-phase allocation limits."""
+    shortfalls = []
+    for report in reports:
+        if report.estimated_peak_bytes is None:
+            continue
+        measured_peak = max(
+            [
+                report.estimated_peak_bytes,
+                *report.estimated_peak_bytes_by_phase.values(),
+            ]
+        )
         if report.peak_allocation_limit_bytes is not None:
             shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
         for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
@@ -138,6 +150,22 @@ def current_placement_reserve_shortfall_bytes(
             if phase_limit is not None:
                 shortfalls.append(phase_peak - phase_limit)
     return max(0, max(shortfalls, default=0))
+
+
+def current_placement_reserve_shortfall_bytes(
+    reports: Iterable[RankResidencyReport],
+) -> int:
+    """Return the largest allocation or reserve deficit of the measured placement.
+
+    This checks the placement that just executed without regenerating a
+    candidate frontier or running the optimizer. It is therefore suitable for
+    the single post-adjustment validation pass.
+    """
+    reports = list(reports)
+    return max(
+        current_placement_reserve_deficit_bytes(reports),
+        current_placement_allocation_limit_shortfall_bytes(reports),
+    )
 
 
 def _phase_base_name(phase_name: str) -> str:
@@ -460,6 +488,31 @@ def _consensus_candidates(
                 target_pinned_host_bytes=max(
                     candidate.target_pinned_host_bytes for candidate in rank_candidates
                 ),
+                released_cache_bytes=min(
+                    candidate.released_cache_bytes for candidate in rank_candidates
+                ),
+                overlappable_streamed_bytes=min(
+                    candidate.overlappable_streamed_bytes
+                    for candidate in rank_candidates
+                ),
+                overlappable_streamed_transfers=min(
+                    candidate.overlappable_streamed_transfers
+                    for candidate in rank_candidates
+                ),
+                total_managed_layer_calls=min(
+                    candidate.total_managed_layer_calls for candidate in rank_candidates
+                ),
+                unclamped_h2d_bytes_per_request=(
+                    min(
+                        candidate.unclamped_h2d_bytes_per_request
+                        for candidate in rank_candidates
+                    )
+                    if all(
+                        candidate.unclamped_h2d_bytes_per_request is not None
+                        for candidate in rank_candidates
+                    )
+                    else None
+                ),
             )
         )
     return merged
@@ -477,6 +530,60 @@ def _layerwise_policy_preference_cost(candidate: ResidencyTarget) -> int:
     if policies is None:
         return 0
     return int(any(policy != RESIDENCY_POLICY_STRIDED for policy in policies))
+
+
+def candidate_phase_device_delta_bytes(
+    candidate: ResidencyTarget,
+    *,
+    present_components: Collection[str],
+    measured_components: Collection[str],
+    used_components: Collection[str],
+    prefetched_components: Collection[str],
+    full_weight_transition_components: Collection[str],
+    current_mode: str | None = None,
+    full_device_weight_bytes: int = 0,
+) -> int:
+    """Device-memory delta of ``candidate`` in one measured execution phase."""
+    name = candidate.component_name
+    # ``present_components`` also includes request-end placement carried into
+    # this phase. Only the measured set proves that the phase peak already
+    # captured a complete materialization.
+    transition_measured_full_weights = name in full_weight_transition_components and (
+        name in measured_components or current_mode in (LAYERWISE_OFFLOAD, RESIDENT)
+    )
+    if transition_measured_full_weights:
+        return 0
+    if (
+        name in full_weight_transition_components
+        and candidate.target_mode() == LAYERWISE_OFFLOAD
+    ):
+        # Coarse offload can update CPU weights without putting the component
+        # on the device. Layerwise offload must materialize every layer for the
+        # same update, including non-resident ones.
+        return full_device_weight_bytes
+    if name in used_components:
+        return candidate.active_device_delta_bytes
+    if name in prefetched_components:
+        return (
+            candidate.concurrent_prefetch_delta()
+            if used_components
+            else candidate.active_device_delta_bytes
+        )
+    if name in present_components:
+        return candidate.present_device_delta_bytes
+    if candidate.permanent_residency:
+        # This phase observed none of the component. A permanent target
+        # introduces its complete footprint, less any page cache returned to a
+        # shared host/device pool.
+        return (
+            max(
+                candidate.target_device_weight_bytes,
+                candidate.target_resident_weight_bytes,
+                0,
+            )
+            - candidate.released_cache_bytes
+        )
+    return candidate.inactive_device_delta_bytes
 
 
 def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyPlan:
@@ -505,14 +612,14 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         report.target_workload_measured for report in reports
     )
     reserves_by_rank = {
-        report.rank: _vram_reserve_bytes(
+        report.rank: vram_reserve_bytes(
             report.budget_bytes,
             target_workload_measured=target_workload_measured,
         )
         for report in reports
     }
     reserve = max(reserves_by_rank.values())
-    current_placement_reserve_shortfall = current_placement_reserve_shortfall_bytes(
+    current_placement_reserve_shortfall = current_placement_reserve_deficit_bytes(
         reports
     )
 
@@ -580,7 +687,9 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
             # different: preserving the negative shortfall forces the complete
             # target-state solve to release enough memory before retrying.
             enforce_rank_feasibility = (
-                report.warmup_oom or report.require_feasible_placement
+                report.warmup_oom
+                or report.require_feasible_placement
+                or report.enforce_measured_budget
             )
             resource_budgets[resource_name] = (
                 available if enforce_rank_feasibility else max(0, available)
@@ -688,53 +797,22 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                 prefetched_components,
                 full_weight_transition_components,
             ) in phase_constraints[report.rank]:
-                # ``present_components`` also includes request-end placement
-                # carried into this phase. Only the measured set proves that
-                # the phase peak already captured a complete materialization.
-                transition_measured_full_weights = (
-                    candidate.component_name in full_weight_transition_components
-                    and (
-                        candidate.component_name in measured_components
-                        or (
-                            current_rank_candidate is not None
-                            and current_rank_candidate.target_mode()
-                            in (LAYERWISE_OFFLOAD, RESIDENT)
-                        )
-                    )
+                resource_deltas[resource_name] = candidate_phase_device_delta_bytes(
+                    rank_candidate,
+                    present_components=present_components,
+                    measured_components=measured_components,
+                    used_components=used_components,
+                    prefetched_components=prefetched_components,
+                    full_weight_transition_components=full_weight_transition_components,
+                    current_mode=(
+                        current_rank_candidate.target_mode()
+                        if current_rank_candidate is not None
+                        else None
+                    ),
+                    full_device_weight_bytes=rank_full_device_weight_bytes[
+                        candidate.component_name
+                    ],
                 )
-                if transition_measured_full_weights:
-                    # The measured phase already contains the complete weights.
-                    phase_cost = 0
-                elif (
-                    candidate.component_name in full_weight_transition_components
-                    and rank_candidate.target_mode() == LAYERWISE_OFFLOAD
-                ):
-                    # Coarse offload can update CPU weights without putting the
-                    # component on the device. Layerwise offload must materialize
-                    # every layer for the same update, including non-resident ones.
-                    phase_cost = rank_full_device_weight_bytes[candidate.component_name]
-                elif candidate.component_name in used_components:
-                    phase_cost = rank_candidate.active_device_delta_bytes
-                elif candidate.component_name in prefetched_components:
-                    phase_cost = (
-                        rank_candidate.concurrent_prefetch_delta()
-                        if used_components
-                        else rank_candidate.active_device_delta_bytes
-                    )
-                elif candidate.component_name in present_components:
-                    phase_cost = rank_candidate.present_device_delta_bytes
-                elif rank_candidate.permanent_residency:
-                    # This phase observed none of the component. A permanent
-                    # target introduces its complete footprint, including the
-                    # unmanaged weights of a formerly layerwise component.
-                    phase_cost = max(
-                        rank_candidate.target_device_weight_bytes,
-                        rank_candidate.target_resident_weight_bytes,
-                        0,
-                    )
-                else:
-                    phase_cost = rank_candidate.inactive_device_delta_bytes
-                resource_deltas[resource_name] = phase_cost
             if has_device_transition_options:
                 resource_deltas[f"gpu:rank{report.rank}:placement-transition"] = (
                     rank_candidate.device_transition_delta_bytes
@@ -761,6 +839,18 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                     resource_deltas.get(materialize_resource, 0)
                     + rank_candidate.host_materialize_scratch_bytes
                 )
+            if (
+                report.host_shares_device_pool
+                and rank_candidate.pinned_host_delta_bytes
+            ):
+                # Shared pool: pinned host bytes draw from the same memory as
+                # every device phase of this rank.
+                rank_prefix = f"gpu:rank{report.rank}:"
+                for resource_name in list(resource_deltas):
+                    if resource_name.startswith(rank_prefix):
+                        resource_deltas[resource_name] += (
+                            rank_candidate.pinned_host_delta_bytes
+                        )
         estimated_latency_savings = (
             min(
                 report.candidate_latency_savings_ns.get(candidate.option_key(), 0)
@@ -807,6 +897,27 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         len(options),
         len(resource_budgets),
     )
+    if any(report.host_shares_device_pool for report in reports):
+        logger.info(
+            "Auto residency options (shared pool): budgets_mib=%s",
+            {name: round(value / 1024**2) for name, value in resource_budgets.items()},
+        )
+        for option in options:
+            savings = option.estimated_latency_savings
+            logger.info(
+                "  %s: savings=%s deltas_mib=%s",
+                option.option_key,
+                (
+                    f"{savings / 1e9:.1f}s"
+                    if use_latency_utility
+                    else f"{savings / 1024**3:.1f}GiB-h2d"
+                ),
+                {
+                    name: round(value / 1024**2)
+                    for name, value in option.resource_delta_bytes.items()
+                    if value
+                },
+            )
     solve_started = time.perf_counter()
     try:
         placement = optimize_placement(

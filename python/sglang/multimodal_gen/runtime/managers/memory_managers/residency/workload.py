@@ -10,15 +10,19 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 
 import torch
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
+    is_dit_component_name,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     release_unused_pinned_memory,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    is_dit_component_name,
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
     DEFAULT_H2D_BANDWIDTH,
+    OVERLAPPED_LAYER_RESIDUAL_FRACTION,
     DefaultWorkload,
     H2DBandwidth,
     ResidencyTarget,
@@ -127,16 +131,26 @@ def estimate_layerwise_layer_uses(
     scale each stage by its measured and target iteration counts, or by the
     repeated DiT-layer heuristic for records without stage counts.
     """
-    successful = [record for record in records if record.succeeded]
+    all_successful = [record for record in records if record.succeeded]
+    successful = all_successful
     if target_units is not None:
         covering = [
-            record for record in successful if record.workload_units() >= target_units
+            record
+            for record in all_successful
+            if record.workload_units() >= target_units
         ]
         if covering:
             successful = covering
-    fitted = _fit_layerwise_layer_uses(
-        _same_shape_as_largest(successful), max(1, target_num_inference_steps)
+    target_steps = max(1, target_num_inference_steps)
+    largest_series = _same_shape_as_largest(successful)
+    fitted = _fit_layerwise_layer_uses(largest_series, target_steps)
+    _fill_shape_invariant_layer_use_fits(
+        fitted=fitted,
+        largest_series=largest_series,
+        all_successful=all_successful,
+        target_num_inference_steps=target_steps,
     )
+    observed_growing_components = two_point_growing_components(all_successful)
 
     estimated: dict[str, dict[str, list[int]]] = {}
     for record in successful:
@@ -176,7 +190,15 @@ def estimate_layerwise_layer_uses(
                                 target_num_inference_steps=(target_num_inference_steps),
                             )
                             stage_count = per_layer_counts[layer_index]
-                            if stage_count <= 1:
+                            # One call in a repeated stage that itself ran once
+                            # is per-iteration, not one-shot (e.g. a 2-step
+                            # probe of a pipeline running steps-1 iterations).
+                            per_iteration = stage_count > 1 or (
+                                stage_count == 1
+                                and measured_iterations <= 1
+                                and stage_name in repeated_stages
+                            )
+                            if not per_iteration:
                                 scaled += stage_count
                             else:
                                 scaled += (
@@ -186,20 +208,41 @@ def estimate_layerwise_layer_uses(
                                 ) // measured_iterations
                     else:
                         scaled = count
-                        component_is_repeated = is_dit_component_name(
-                            component_name
-                        ) or any(
-                            stage_name in repeated_stages
-                            for stage_name in component_stages.get(component_name, ())
+                        component_is_repeated = (
+                            is_dit_component_name(component_name)
+                            or component_name in observed_growing_components
+                            or any(
+                                stage_name in repeated_stages
+                                for stage_name in component_stages.get(
+                                    component_name, ()
+                                )
+                            )
                         )
+                        measured_iterations, target_iterations = (
+                            source_steps,
+                            target_num_inference_steps,
+                        )
+                        for stage_name in component_stages.get(component_name, ()):
+                            if stage_name in record.stage_iterations:
+                                measured_iterations, target_iterations = (
+                                    _stage_iterations(
+                                        record,
+                                        stage_name,
+                                        repeated_stages=repeated_stages,
+                                        target_num_inference_steps=(
+                                            target_num_inference_steps
+                                        ),
+                                    )
+                                )
+                                break
                         if (
                             component_is_repeated
-                            and count > 1
-                            and target_num_inference_steps > source_steps
+                            and (count > 1 or (count == 1 and measured_iterations <= 1))
+                            and target_iterations > measured_iterations
                         ):
                             scaled = (
-                                count * target_num_inference_steps + source_steps - 1
-                            ) // source_steps
+                                count * target_iterations + measured_iterations - 1
+                            ) // measured_iterations
                     target[layer_index] = max(target[layer_index], scaled)
     scaled_layers = sorted(
         f"{component_name}.{layer_name}"
@@ -244,15 +287,23 @@ def _affine_at(points: Mapping[int, float], target: int) -> float:
     return intercept + slope * target
 
 
-def _fit_layerwise_layer_uses(
-    series: Sequence[WarmupMemoryRecord], target_num_inference_steps: int
-) -> dict[str, dict[str, tuple[int, ...]]]:
-    """Fit each layer's calls over the step counts measured at one shape.
+def _records_by_shape_desc(
+    records: Sequence[WarmupMemoryRecord],
+) -> list[tuple[tuple[int, int, int], list[WarmupMemoryRecord]]]:
+    grouped: dict[tuple[int, int, int], list[WarmupMemoryRecord]] = {}
+    for record in records:
+        shape = (record.width, record.height, record.num_frames)
+        grouped.setdefault(shape, []).append(record)
+    return sorted(
+        grouped.items(),
+        key=lambda item: item[1][0].workload_units(),
+        reverse=True,
+    )
 
-    Fitting a layer's total equals summing per-stage fits: every stage's calls
-    are part of the total at the same step counts. Records repeated at one
-    step count keep the larger count.
-    """
+
+def _layer_use_points(
+    series: Sequence[WarmupMemoryRecord],
+) -> dict[tuple[str, str], dict[int, tuple[int, ...]]]:
     points: dict[tuple[str, str], dict[int, tuple[int, ...]]] = {}
     for record in series:
         for component_name, groups in record.layerwise_layer_uses.items():
@@ -263,25 +314,192 @@ def _fit_layerwise_layer_uses(
                     by_steps[record.num_inference_steps] = tuple(
                         map(max, previous, counts)
                     )
-    fitted: dict[str, dict[str, tuple[int, ...]]] = {}
-    for (component_name, layer_name), by_steps in points.items():
-        lengths = {len(counts) for counts in by_steps.values()}
-        if len(by_steps) < 2 or len(lengths) != 1:
-            continue
-        fitted.setdefault(component_name, {})[layer_name] = tuple(
-            max(
-                0,
-                math.ceil(
-                    _affine_at(
-                        {steps: counts[index] for steps, counts in by_steps.items()},
-                        target_num_inference_steps,
-                    )
-                    - 1e-6
-                ),
-            )
-            for index in range(lengths.pop())
+    return points
+
+
+def _fit_layer_counts(
+    by_steps: Mapping[int, tuple[int, ...]],
+    target_num_inference_steps: int,
+) -> tuple[int, ...] | None:
+    lengths = {len(counts) for counts in by_steps.values()}
+    if len(by_steps) < 2 or len(lengths) != 1:
+        return None
+    return tuple(
+        max(
+            0,
+            math.ceil(
+                _affine_at(
+                    {steps: counts[index] for steps, counts in by_steps.items()},
+                    target_num_inference_steps,
+                )
+                - 1e-6
+            ),
         )
+        for index in range(lengths.pop())
+    )
+
+
+def _fit_layerwise_layer_uses(
+    series: Sequence[WarmupMemoryRecord], target_num_inference_steps: int
+) -> dict[str, dict[str, tuple[int, ...]]]:
+    """Fit each layer's calls over the step counts measured at one shape.
+
+    Fitting a layer's total equals summing per-stage fits: every stage's calls
+    are part of the total at the same step counts. Records repeated at one
+    step count keep the larger count.
+    """
+    fitted: dict[str, dict[str, tuple[int, ...]]] = {}
+    for (component_name, layer_name), by_steps in _layer_use_points(series).items():
+        counts = _fit_layer_counts(by_steps, target_num_inference_steps)
+        if counts is not None:
+            fitted.setdefault(component_name, {})[layer_name] = counts
     return fitted
+
+
+def _two_point_shape_groups(
+    records: Sequence[WarmupMemoryRecord],
+) -> list[tuple[tuple[int, int, int], list[WarmupMemoryRecord]]]:
+    return [
+        (shape, shape_records)
+        for shape, shape_records in _records_by_shape_desc(records)
+        if len({record.num_inference_steps for record in shape_records}) >= 2
+    ]
+
+
+def _fill_shape_invariant_layer_use_fits(
+    *,
+    fitted: dict[str, dict[str, tuple[int, ...]]],
+    largest_series: Sequence[WarmupMemoryRecord],
+    all_successful: Sequence[WarmupMemoryRecord],
+    target_num_inference_steps: int,
+) -> None:
+    """Reuse a smaller shape's two-point fit when counts match at shared steps.
+
+    Video startup runs a bounded warmup at two step counts (N_a, N_b) and one
+    full-shape probe at N_a. When a layer's call count is identical at both
+    shapes for N_a, the bounded two-point fit c(N) = a + b*N applies directly
+    without running a second expensive full-shape probe. Layers whose counts
+    diverge by shape (for example frame-chunked causal models) stay unfitted
+    so the single-N ratio path preserves the full-shape count.
+    """
+    if not largest_series:
+        return
+    largest_shape = (
+        largest_series[0].width,
+        largest_series[0].height,
+        largest_series[0].num_frames,
+    )
+    largest_points = _layer_use_points(largest_series)
+    if not largest_points:
+        return
+    for shape, shape_records in _two_point_shape_groups(all_successful):
+        if shape == largest_shape:
+            continue
+        for (component_name, layer_name), by_steps in _layer_use_points(
+            shape_records
+        ).items():
+            if layer_name in fitted.get(component_name, {}):
+                continue
+            ref_by_steps = largest_points.get((component_name, layer_name))
+            if not ref_by_steps:
+                continue
+            shared_steps = ref_by_steps.keys() & by_steps.keys()
+            if not shared_steps or any(
+                ref_by_steps[steps] != by_steps[steps] for steps in shared_steps
+            ):
+                continue
+            counts = _fit_layer_counts(by_steps, target_num_inference_steps)
+            if counts is not None:
+                fitted.setdefault(component_name, {})[layer_name] = counts
+
+
+def two_point_growing_components(
+    records: Sequence[WarmupMemoryRecord],
+) -> set[str]:
+    """Components whose layer calls strictly grow with steps at some shape."""
+    growing: set[str] = set()
+    for _, shape_records in _two_point_shape_groups(records):
+        calls_by_component: dict[str, dict[int, int]] = {}
+        for record in shape_records:
+            steps = record.num_inference_steps
+            for component_name, groups in record.layerwise_layer_uses.items():
+                total = sum(count for counts in groups.values() for count in counts)
+                by_steps = calls_by_component.setdefault(component_name, {})
+                by_steps[steps] = max(total, by_steps.get(steps, 0))
+        for component_name, by_steps in calls_by_component.items():
+            if len(by_steps) >= 2 and by_steps[max(by_steps)] > by_steps[min(by_steps)]:
+                growing.add(component_name)
+    return growing
+
+
+def _stage_total_calls(
+    record: WarmupMemoryRecord,
+    stage_name: str,
+    stage_components: set[str],
+) -> int | None:
+    by_stage = record.layerwise_layer_uses_by_stage.get(stage_name)
+    if by_stage:
+        return sum(
+            count
+            for groups in by_stage.values()
+            for counts in groups.values()
+            for count in counts
+        )
+    if not stage_components:
+        return None
+    observed = [
+        record.layerwise_layer_uses[component_name]
+        for component_name in stage_components
+        if component_name in record.layerwise_layer_uses
+    ]
+    if not observed:
+        return None
+    return sum(
+        count for groups in observed for counts in groups.values() for count in counts
+    )
+
+
+def _two_point_stage_step_behavior(
+    representative: WarmupMemoryRecord,
+    all_successful: Sequence[WarmupMemoryRecord],
+    component_stages: Mapping[str, set[str]],
+) -> tuple[set[str], set[str]]:
+    """Infer repeated vs constant-call stages from another shape's two N points."""
+    components_by_stage: dict[str, set[str]] = {}
+    for component_name, stage_names in component_stages.items():
+        for stage_name in stage_names:
+            components_by_stage.setdefault(stage_name, set()).add(component_name)
+
+    growing_stages: set[str] = set()
+    constant_stages: set[str] = set()
+    for _, shape_records in _two_point_shape_groups(all_successful):
+        for stage_name in representative.stage_duration_ms:
+            if stage_name in growing_stages or stage_name in constant_stages:
+                continue
+            stage_components = components_by_stage.get(stage_name, set())
+            calls_by_steps: dict[int, int] = {}
+            for record in shape_records:
+                total = _stage_total_calls(record, stage_name, stage_components)
+                if total is None:
+                    continue
+                steps = record.num_inference_steps
+                calls_by_steps[steps] = max(total, calls_by_steps.get(steps, 0))
+            if len(calls_by_steps) < 2:
+                continue
+            lo, hi = min(calls_by_steps), max(calls_by_steps)
+            if calls_by_steps[hi] > calls_by_steps[lo]:
+                growing_stages.add(stage_name)
+            elif (
+                calls_by_steps[hi] == calls_by_steps[lo] > 0
+                and stage_name not in representative.stage_iterations
+            ):
+                rep_calls = _stage_total_calls(
+                    representative, stage_name, stage_components
+                )
+                shared = calls_by_steps.get(representative.num_inference_steps)
+                if rep_calls is not None and shared is not None and rep_calls == shared:
+                    constant_stages.add(stage_name)
+    return growing_stages, constant_stages
 
 
 def _component_stages(
@@ -363,12 +581,15 @@ def estimate_default_workload_timing(
     are fitted as T(N) = a + b*N. Otherwise repeated stages scale by their own
     measured/default iteration counts.
     """
-    successful = [record for record in records if record.succeeded]
+    all_successful = [record for record in records if record.succeeded]
+    successful = all_successful
     if not successful:
         return 0, {}, {}
     if target_units is not None:
         at_target = [
-            record for record in successful if record.workload_units() >= target_units
+            record
+            for record in all_successful
+            if record.workload_units() >= target_units
         ]
         if at_target:
             successful = at_target
@@ -397,7 +618,12 @@ def estimate_default_workload_timing(
         representative,
         timed_stage_names=set(representative.stage_duration_ms),
     )
-    repeated_stages = _repeated_stages(representative, component_stages)
+    growing_stages, constant_stages = _two_point_stage_step_behavior(
+        representative, all_successful, component_stages
+    )
+    repeated_stages = (
+        _repeated_stages(representative, component_stages) | growing_stages
+    ) - constant_stages
 
     stage_duration_ns: dict[str, int] = {}
     for stage_name, duration_ms in representative.stage_duration_ms.items():
@@ -500,6 +726,127 @@ def _fit_workload_timing(
     )
 
 
+def _component_layer_compute_ns(
+    *,
+    candidates_by_component: Mapping[str, Sequence[ResidencyTarget]],
+    stage_duration_ns: Mapping[str, int],
+    component_stages: Mapping[str, tuple[str, ...]],
+    h2d_bandwidth: H2DBandwidth,
+) -> dict[str, int]:
+    """Per-layer compute duration (ns) for components with measured stages.
+
+    Splits shared stages (such as dual-expert DiTs in DenoisingStage) by
+    managed layer calls so neither component claims the other's compute.
+    For components measured in layerwise-offload, requires observed per-layer
+    time to strictly exceed pinned layer H2D time before treating it as compute.
+    """
+    if not stage_duration_ns or not component_stages:
+        return {}
+    calls_by_component = {
+        component_name: calls
+        for component_name, component_candidates in candidates_by_component.items()
+        if (
+            calls := max(
+                (c.total_managed_layer_calls for c in component_candidates),
+                default=0,
+            )
+        )
+        > 0
+    }
+    if not calls_by_component:
+        return {}
+
+    stage_total_calls: dict[str, int] = {}
+    for component_name, calls in calls_by_component.items():
+        for stage_name in component_stages.get(component_name, ()):
+            if stage_duration_ns.get(stage_name, 0) > 0:
+                stage_total_calls[stage_name] = (
+                    stage_total_calls.get(stage_name, 0) + calls
+                )
+
+    result: dict[str, int] = {}
+    for component_name, calls in calls_by_component.items():
+        stage_share_ns = 0
+        for stage_name in component_stages.get(component_name, ()):
+            duration_ns = stage_duration_ns.get(stage_name, 0)
+            total_calls = stage_total_calls.get(stage_name, 0)
+            if duration_ns > 0 and total_calls > 0:
+                stage_share_ns += (duration_ns * calls) // total_calls
+        per_layer_ns = stage_share_ns // calls
+        if per_layer_ns <= 0:
+            continue
+        component_candidates = candidates_by_component[component_name]
+        current = next(
+            (c for c in component_candidates if c.current_placement),
+            None,
+        )
+        if current is not None and current.target_mode() == LAYERWISE_OFFLOAD:
+            avg_layer_bytes = (
+                current.overlappable_streamed_bytes
+                // current.overlappable_streamed_transfers
+                if current.overlappable_streamed_transfers > 0
+                else max(
+                    (
+                        c.overlappable_streamed_bytes
+                        // c.overlappable_streamed_transfers
+                        for c in component_candidates
+                        if c.overlappable_streamed_transfers > 0
+                    ),
+                    default=0,
+                )
+            )
+            if avg_layer_bytes > 0 and per_layer_ns <= h2d_bandwidth.transfer_ns(
+                avg_layer_bytes
+            ):
+                continue
+        result[component_name] = per_layer_ns
+    return result
+
+
+def _effective_h2d_bytes(
+    candidate: ResidencyTarget,
+    *,
+    layer_compute_ns: int,
+    h2d_bandwidth: H2DBandwidth,
+    maximum_raw_h2d_bytes: int,
+) -> int:
+    """Avoided transfer bytes after crediting compute-overlapped pinned streams."""
+    if layer_compute_ns <= 0 or candidate.target_mode() != LAYERWISE_OFFLOAD:
+        return candidate.h2d_bytes_per_request
+    has_overlap = (
+        candidate.overlappable_streamed_bytes > 0
+        and candidate.overlappable_streamed_transfers > 0
+    )
+    if not has_overlap and candidate.unclamped_h2d_bytes_per_request is None:
+        return candidate.h2d_bytes_per_request
+    overlap_credit_bytes = 0
+    if has_overlap:
+        compute_hidden_bytes = (
+            layer_compute_ns / 1_000_000_000 * h2d_bandwidth.pinned_bytes_per_second
+        )
+        avg_layer_bytes = (
+            candidate.overlappable_streamed_bytes
+            / candidate.overlappable_streamed_transfers
+        )
+        hideable_per_transfer = min(
+            compute_hidden_bytes,
+            (1.0 - OVERLAPPED_LAYER_RESIDUAL_FRACTION) * avg_layer_bytes,
+        )
+        overlap_credit_bytes = round(
+            candidate.overlappable_streamed_transfers * hideable_per_transfer
+        )
+    base_bytes = (
+        candidate.unclamped_h2d_bytes_per_request
+        if candidate.unclamped_h2d_bytes_per_request is not None
+        else candidate.h2d_bytes_per_request
+    )
+    effective = base_bytes + overlap_credit_bytes
+    # Keep RESIDENT strictly ahead of every layerwise placement.
+    if maximum_raw_h2d_bytes > 0:
+        return min(maximum_raw_h2d_bytes - 1, effective)
+    return effective
+
+
 def estimate_candidate_latency_savings_ns(
     *,
     candidates: Iterable[ResidencyTarget],
@@ -511,27 +858,52 @@ def estimate_candidate_latency_savings_ns(
 ) -> dict[str, int]:
     """Estimate each complete placement relative to the measured one.
 
-    Transfer work remains the ordering signal within a component frontier.
-    Removable latency is capped by the measured component stage for one-shot
-    components and by request wall time for repeatedly streamed components. Added
-    transfer time is not capped: an unmeasured mechanism may be slower than the
-    whole request. Callers without a measured current option retain the
-    historical absolute frontier estimate.
+    Transfer work remains the ordering signal within a component frontier,
+    crediting pinned layerwise transfers hidden behind measured per-layer
+    compute while charging full blocking transfer time to whole-component
+    offload. Removable latency is capped by the measured component stage for
+    one-shot components and by request wall time for repeatedly streamed
+    components. Added transfer time is not capped: an unmeasured mechanism may
+    be slower than the whole request. Callers without a measured current option
+    retain the historical absolute frontier estimate.
     """
     candidates = list(candidates)
     stage_duration_ns = stage_duration_ns or {}
     component_stages = component_stages or {}
     repeated_component_names = set(repeated_components)
     candidates_by_component: dict[str, list[ResidencyTarget]] = {}
-    maximum_h2d_bytes: dict[str, int] = {}
+    maximum_raw_h2d_bytes: dict[str, int] = {}
     for candidate in candidates:
         candidates_by_component.setdefault(candidate.component_name, []).append(
             candidate
         )
-        maximum_h2d_bytes[candidate.component_name] = max(
-            maximum_h2d_bytes.get(candidate.component_name, 0),
+        maximum_raw_h2d_bytes[candidate.component_name] = max(
+            maximum_raw_h2d_bytes.get(candidate.component_name, 0),
             candidate.h2d_bytes_per_request,
         )
+
+    layer_compute_ns_by_component = _component_layer_compute_ns(
+        candidates_by_component=candidates_by_component,
+        stage_duration_ns=stage_duration_ns,
+        component_stages=component_stages,
+        h2d_bandwidth=h2d_bandwidth,
+    )
+    effective_h2d_by_key: dict[str, int] = {}
+    maximum_h2d_bytes: dict[str, int] = {}
+    for component_name, component_candidates in candidates_by_component.items():
+        layer_compute_ns = layer_compute_ns_by_component.get(component_name, 0)
+        raw_max = maximum_raw_h2d_bytes[component_name]
+        comp_max = 0
+        for candidate in component_candidates:
+            eff = _effective_h2d_bytes(
+                candidate,
+                layer_compute_ns=layer_compute_ns,
+                h2d_bandwidth=h2d_bandwidth,
+                maximum_raw_h2d_bytes=raw_max,
+            )
+            effective_h2d_by_key[candidate.option_key()] = eff
+            comp_max = max(comp_max, eff)
+        maximum_h2d_bytes[component_name] = comp_max
 
     estimates: dict[str, int] = {}
     for component_name, component_candidates in candidates_by_component.items():
@@ -559,27 +931,44 @@ def estimate_candidate_latency_savings_ns(
             if repeatedly_streamed
             else component_stage_duration_ns or request_duration_ns
         )
+        component_maximum_bytes = maximum_h2d_bytes[component_name]
+        current_h2d = effective_h2d_by_key[current.option_key()]
+        maximum_gain_bytes = max(0, component_maximum_bytes - current_h2d)
+        maximum_gain_ns = h2d_bandwidth.transfer_ns(maximum_gain_bytes)
+        scale_saturated_gain = (
+            latency_upper_bound_ns > 0
+            and maximum_gain_bytes > 0
+            and maximum_gain_ns > latency_upper_bound_ns
+        )
         for candidate in component_candidates:
-            relative_savings_ns = h2d_bandwidth.transfer_ns(
-                candidate.h2d_bytes_per_request - current.h2d_bytes_per_request
-            )
-            # A measured stage bounds how much latency a placement can remove,
-            # but not how much an unmeasured mechanism can add. Clipping both
-            # directions made a repeatedly streamed component appear merely neutral
-            # once its transfer time exceeded the whole request; another small
-            # component gain could then select a several-times-slower layout.
-            if relative_savings_ns > 0 and latency_upper_bound_ns > 0:
-                relative_savings_ns = min(relative_savings_ns, latency_upper_bound_ns)
+            delta_bytes = effective_h2d_by_key[candidate.option_key()] - current_h2d
+            if delta_bytes > 0 and scale_saturated_gain:
+                # Preserve strict ordering across the frontier when best-case
+                # transfer savings exceed the wall-time cap; plain min() tied
+                # partial layerwise and resident at the cap.
+                relative_savings_ns = max(
+                    1, (latency_upper_bound_ns * delta_bytes) // maximum_gain_bytes
+                )
+            else:
+                relative_savings_ns = h2d_bandwidth.transfer_ns(delta_bytes)
+                # A measured stage bounds how much latency a placement can remove,
+                # but not how much an unmeasured mechanism can add. Clipping both
+                # directions made a repeatedly streamed component appear merely neutral
+                # once its transfer time exceeded the whole request; another small
+                # component gain could then select a several-times-slower layout.
+                if relative_savings_ns > 0 and latency_upper_bound_ns > 0:
+                    relative_savings_ns = min(
+                        relative_savings_ns, latency_upper_bound_ns
+                    )
             estimates[candidate.option_key()] = relative_savings_ns
 
     for candidate in candidates:
         if candidate.option_key() in estimates:
             continue
+        candidate_h2d = effective_h2d_by_key[candidate.option_key()]
         component_maximum_bytes = maximum_h2d_bytes[candidate.component_name]
         if component_maximum_bytes <= 0:
-            estimates[candidate.option_key()] = h2d_bandwidth.transfer_ns(
-                candidate.h2d_bytes_per_request
-            )
+            estimates[candidate.option_key()] = h2d_bandwidth.transfer_ns(candidate_h2d)
             continue
 
         transfer_upper_bound_ns = h2d_bandwidth.transfer_ns(component_maximum_bytes)
@@ -612,9 +1001,7 @@ def estimate_candidate_latency_savings_ns(
             # the request wall time, linear scaling compresses every marginal
             # resident/pinned-layer gain and can discard hundreds of
             # milliseconds of useful HostPin placement.
-            remaining_transfer_bytes = max(
-                0, component_maximum_bytes - candidate.h2d_bytes_per_request
-            )
+            remaining_transfer_bytes = max(0, component_maximum_bytes - candidate_h2d)
             remaining_transfer_ns = h2d_bandwidth.transfer_ns(remaining_transfer_bytes)
             estimates[candidate.option_key()] = max(
                 0,
@@ -623,9 +1010,7 @@ def estimate_candidate_latency_savings_ns(
             )
         else:
             estimates[candidate.option_key()] = int(
-                transfer_upper_bound_ns
-                * candidate.h2d_bytes_per_request
-                / component_maximum_bytes
+                transfer_upper_bound_ns * candidate_h2d / component_maximum_bytes
             )
     return estimates
 
@@ -676,23 +1061,29 @@ def estimate_default_workload_peak_bytes(
     if not records:
         return None
 
-    peak_by_units: dict[int, int] = {}
+    peak_by_units: dict[int, tuple[int, int]] = {}
     for record in records:
         units = record.workload_units()
-        peak = record.peak_allocated_bytes
-        peak_by_units[units] = max(peak_by_units.get(units, 0), peak)
+        candidate = (record.peak_allocated_bytes, record.baseline_allocated_bytes)
+        previous = peak_by_units.get(units)
+        if previous is None or candidate > previous:
+            peak_by_units[units] = candidate
 
     covering_peaks = [
-        peak for units, peak in peak_by_units.items() if units >= target_units
+        peak for units, (peak, _) in peak_by_units.items() if units >= target_units
     ]
     if covering_peaks:
         return max(covering_peaks)
 
     if len(peak_by_units) >= 2:
         # fit on the two largest sizes: closest to the target, best local slope
-        (large_units, large_peak), (small_units, small_peak) = sorted(
-            peak_by_units.items(), reverse=True
-        )[:2]
+        (
+            (large_units, (large_peak, large_baseline)),
+            (
+                small_units,
+                (small_peak, small_baseline),
+            ),
+        ) = sorted(peak_by_units.items(), reverse=True)[:2]
         slope = (large_peak - small_peak) / (large_units - small_units)
         if slope >= 0:
             constant = max(
@@ -701,6 +1092,23 @@ def estimate_default_workload_peak_bytes(
             )
             return int(
                 constant + slope * target_units * ACTIVATION_EXTRAPOLATION_MARGIN
+            )
+        # Conditioning-cache growth on a trailing smaller repeat probe can lift
+        # the smaller size's baseline slightly above the larger probe's peak on
+        # a flat or slowly growing phase. Undo only that measured baseline
+        # drift; a genuine negative drop with equal baselines still falls
+        # through to the conservative single-point estimate.
+        baseline_drift = max(0, small_baseline - large_baseline)
+        adjusted_small = small_peak - baseline_drift
+        if baseline_drift > 0 and large_peak >= adjusted_small:
+            adj_slope = (large_peak - adjusted_small) / (large_units - small_units)
+            shifted_large = large_peak + baseline_drift
+            constant = max(
+                shifted_large - adj_slope * large_units,
+                min(constant_weight_bytes, shifted_large),
+            )
+            return int(
+                constant + adj_slope * target_units * ACTIVATION_EXTRAPOLATION_MARGIN
             )
         # negative slope is measurement noise; fall through to the
         # conservative single-point estimate

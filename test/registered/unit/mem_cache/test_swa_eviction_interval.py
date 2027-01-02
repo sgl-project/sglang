@@ -172,7 +172,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
         forwards where they retire by forward) and the headroom pages of the
         algorithms that take them; a unified server keeps a draft step per
         interval row beside its prefill chunks in flight."""
-        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.mem_cache.kv_cache_configurator import compute_swa_request_cap
         from sglang.srt.runtime_context import get_context
 
         window, page, requests, slots, chunk = 2047, 128, 6, 4, 4096
@@ -203,7 +203,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     return_value=16,
                 ),
                 patch(
-                    "sglang.srt.model_executor.pool_configurator.get_max_decode_ahead",
+                    "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing.get_max_decode_ahead",
                     return_value=143,
                 ),
             ):
@@ -227,7 +227,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
         """The cap takes the pool's page size from its argument, like the
         decode-ahead beside it: a decode node whose server arguments carry no page
         size is sized without one, and headroom pages count in the given page."""
-        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.mem_cache.kv_cache_configurator import compute_swa_request_cap
         from sglang.srt.runtime_context import get_context
 
         window, page, interval = 8, 4, 4
@@ -271,7 +271,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
 
         from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
         from sglang.srt.mem_cache.kv.storage import window_tail_len
-        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.mem_cache.kv_cache_configurator import compute_swa_request_cap
         from sglang.srt.runtime_context import get_context
         from sglang.srt.speculative import dflash_info_v2
 

@@ -93,6 +93,7 @@ from sglang.srt.model_loader.weight_utils import (
     replace_substrings,
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -104,6 +105,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     get_current_device_stream_fast,
+    is_cpu,
     is_cuda,
     is_sm100_supported,
     is_sm120,
@@ -112,6 +114,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
 
+_is_cpu = is_cpu()
 _is_cuda = is_cuda()
 
 if _is_cuda:
@@ -311,7 +314,11 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=(
+                True
+                if _is_cpu
+                else self.experts.should_fuse_routed_scaling_factor_in_topk
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -401,9 +408,7 @@ class NemotronHMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # router_scores: [num_tokens, num_experts]
         # bf16 gemm on tensor cores with fp32 accumulation/output for sigmoid/topk.
-        router_logits = torch.mm(
-            hidden_states, self.gate.weight.t(), out_dtype=torch.float32
-        )
+        router_logits = self._compute_router_logits(hidden_states)
         if self.shared_experts is not None:
             shared_output = self.shared_experts(hidden_states)
         else:
@@ -489,6 +494,27 @@ class NemotronHMoE(nn.Module):
         if shared_output is not None:
             final_hidden_states += shared_output
         return final_hidden_states
+
+    def _compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # aten::mm.dtype is not implemented by the CPU backend in some PyTorch
+        # builds. CPU inference still needs fp32 router logits for sigmoid/topk.
+        if hidden_states.device.type == "cpu":
+            # On CPU+AMX, gate weights are VNNI-packed at load time. Route
+            # through the packed linear kernel so bytes are interpreted with
+            # the correct layout; raw torch.mm on packed weights yields bad
+            # routing logits.
+            from sglang.srt.utils import use_intel_amx_backend
+
+            if use_intel_amx_backend(self.gate):
+                return torch.ops.sgl_kernel.weight_packed_linear(
+                    hidden_states,
+                    self.gate.weight,
+                    None,
+                    True,
+                    torch.float32,
+                )
+            return torch.mm(hidden_states.float(), self.gate.weight.t().float())
+        return torch.mm(hidden_states, self.gate.weight.t(), out_dtype=torch.float32)
 
     def forward(
         self,
@@ -1242,8 +1268,8 @@ class NemotronHForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]):
         if not self.pp_group.is_last_rank:

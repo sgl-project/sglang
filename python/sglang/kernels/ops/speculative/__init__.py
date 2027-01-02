@@ -128,4 +128,14 @@ register_op(
     module="dfly",
 )
 
+register_op(
+    "speculative.chain_speculative_sampling_target_only_mlu",
+    KernelBackend.TORCH,
+    frozenset({spec.CapabilityRequirement.MLU}),
+    target=(
+        "sglang.srt.hardware_backend.mlu.speculative.sampling:"
+        "chain_speculative_sampling_target_only"
+    ),
+)
+
 __all__ = []

@@ -27,7 +27,15 @@ from sglang.srt.runtime_context import (
     get_parallel,
     process_model_config,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cuda,
+    is_hip,
+    is_mlu,
+    is_musa,
+    is_npu,
+    is_sail,
+)
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_div
 
@@ -52,15 +60,10 @@ def aiter_can_use_preshuffle_paged_mqa() -> bool:
       * whether ``GetKAndS.execute`` uses the aiter or the triton implementation
 
     The result is cached so the cost is paid once per process.
-
-    Set ``SGLANG_DSA_HIP_DISABLE_PRESHUFFLE=1`` to force the legacy path even when
-    the gluon kernel would otherwise be available (useful for CI bisection).
     """
     if not is_hip():
         return False
     if not use_aiter():
-        return False
-    if envs.SGLANG_DSA_HIP_DISABLE_PRESHUFFLE.get():
         return False
     if get_bool_env_var("AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS"):
         return True
@@ -186,6 +189,12 @@ def kv_balanced_row_bounds(
     batch, balanced by each row's KV length (what the indexer logits and top-k
     cost scale with); host-only math."""
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
+    return _kv_balanced_row_bounds(row_kv, num_rows, parts)
+
+
+def _kv_balanced_row_bounds(
+    row_kv: Optional[torch.Tensor], num_rows: int, parts: int
+) -> list[int]:
     if row_kv is not None:
         cum = torch.cumsum(row_kv, 0)
         targets = cum[-1] * torch.arange(1, parts, dtype=torch.int64) // parts
@@ -212,11 +221,44 @@ def sparse_attention_balanced(
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
     if row_kv is None:
         return False
-    cum = torch.cat(
-        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
-    )
+    return _sparse_work_balanced(bounds, _sparse_work_prefix(row_kv, top_k), tolerance)
+
+
+def _sparse_work_prefix(row_kv: torch.Tensor, top_k: int) -> torch.Tensor:
+    work = row_kv.clamp(max=top_k) + top_k
+    return torch.cat([work.new_zeros(1), work.cumsum(0)])
+
+
+def _sparse_work_balanced(
+    bounds: list[int], cum: torch.Tensor, tolerance: float = 1.1
+) -> bool:
     block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
     return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
+
+
+def shard_q_row_bounds(
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: list[int],
+    num_rows: int,
+    parts: int,
+    top_k: int,
+    *,
+    try_even: bool,
+) -> Optional[list[int]]:
+    """Prefer KV-balanced cuts, then optionally try equal rows on the same work prefix."""
+    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
+    if row_kv is None:
+        return None
+    bounds = _kv_balanced_row_bounds(row_kv, num_rows, parts)
+    work = _sparse_work_prefix(row_kv, top_k)
+    if _sparse_work_balanced(bounds, work):
+        return bounds
+    if try_even:
+        per = -(-num_rows // parts)
+        bounds = [min(r * per, num_rows) for r in range(parts + 1)]
+        if _sparse_work_balanced(bounds, work):
+            return bounds
+    return None
 
 
 def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int, index_kpool: int = 1):
@@ -262,6 +304,17 @@ def should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend: bool) -> bool:
     )
 
 
+def should_use_eagle_draft_noseed_cuda_graph() -> bool:
+    """Whether to capture and replay the seedless EAGLE draft CUDA graph variant."""
+    disagg = get_disagg()
+    return (
+        envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        and is_cuda()
+        and not is_sail()
+        and (disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch)
+    )
+
+
 def is_dsa_enable_prefill_cp():
     if is_musa():
         return False
@@ -287,12 +340,13 @@ def is_dsa_prefill_cp_interleave():
 # inside a piecewise/breakable CUDA graph. Both fusions are now on by default on
 # this surface (no feature flag); each adds its own extra carve-outs at its call
 # site (e.g. the indexer also excludes DSA prefill context parallelism).
+# MLU uses this surface for BCG Indexer dispatch only.
 def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
     return (
         (is_cuda() or is_hip())
         and (is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph())
-        and forward_batch.forward_mode.is_extend_without_speculative()
-    )
+        or (is_mlu() and is_in_breakable_cuda_graph())
+    ) and forward_batch.forward_mode.is_extend_without_speculative()
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
