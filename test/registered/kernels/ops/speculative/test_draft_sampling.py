@@ -9,6 +9,8 @@ from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
 from sglang.kernels.ops.sampling.argmax_jit import can_argmax
 from sglang.kernels.ops.speculative.row_argmax import div_argmax
+from sglang.srt.environ import envs
+from sglang.srt.layers import sampler
 from sglang.srt.speculative import spec_utils
 from sglang.srt.speculative.spec_utils import fast_sample, sample_draft_proposal
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -91,6 +93,29 @@ class TestGumbelArgmax(CustomTestCase):
         x = _plant(x, 0.001, gen)
         d = torch.rand((9, 151936), generator=gen, device="cuda") + 0.5
         self.assertTrue(torch.equal(div_argmax(x, d), torch.argmax(x / d, dim=-1)))
+
+    def test_unfiltered_sampler_matches_torch(self):
+        probs = torch.rand((128, 131072), device="cuda").softmax(-1)
+        probs[0, 7] = torch.nan  # torch.argmax picks the first NaN.
+        # Lower the grid limit so the reshaped input exceeds it without a GiB allocation.
+        for p, fused_calls in ((probs, 1), (probs[:-1], 0), (probs.view(64, -1), 0)):
+            torch.cuda.manual_seed(42)
+            q = torch.empty_like(p).exponential_()
+            expected = (p / q.clamp_min_(_TINY)).argmax(-1).int()
+            state = torch.cuda.get_rng_state()
+
+            torch.cuda.manual_seed(42)
+            with (
+                envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.override(True),
+                mock.patch.object(sampler, "MAX_DIV_ARGMAX_WIDTH", probs.size(1)),
+                mock.patch.object(
+                    sampler, "div_argmax", wraps=sampler.div_argmax
+                ) as fused,
+            ):
+                actual = sampler.sampling_from_probs_torch(p)
+            self.assertEqual(fused.call_count, fused_calls)
+            torch.testing.assert_close(actual, expected)
+            self.assertTrue(torch.equal(torch.cuda.get_rng_state(), state))
 
     def test_fast_sample_matches_reference(self):
         gen = torch.Generator(device="cuda").manual_seed(1)

@@ -101,9 +101,15 @@ def div_argmax(
     )
 
 
+_MIN_BLOCK_SIZE = 4096
+# CUDA grid Y allows 65535 splits. With int32 offsets, wider rows can
+# only occur in batches of at most eight, which use the smaller block.
+MAX_DIV_ARGMAX_WIDTH = 65535 * _MIN_BLOCK_SIZE
+
+
 def _medium_row_argmax(x, divisor=None, divisor_min=None, ignore_nan=False):
     rows, n = x.shape
-    block = 4096 if rows <= 256 else 8192
+    block = _MIN_BLOCK_SIZE if rows <= 256 else 8192
     splits = triton.cdiv(n, block)
     values = torch.empty((rows, splits), dtype=torch.float32, device=x.device)
     indices = torch.empty((rows, splits), dtype=torch.int32, device=x.device)
