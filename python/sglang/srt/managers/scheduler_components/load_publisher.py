@@ -210,7 +210,7 @@ class SchedulerLoadPublisher:
         load_provider: Callable[[], LoadSnapshot],
         force: bool = False,
         snapshot: Optional[LoadSnapshot] = None,
-    ) -> None:
+    ) -> Optional[LoadSnapshot]:
         """Publish a load snapshot, throttled to `publish_interval` calls
         unless `force`; an unchanged stat is re-sent at most once per
         [`LOAD_PUBLISH_HEARTBEAT_S`], a changed one always immediately.
@@ -219,25 +219,29 @@ class SchedulerLoadPublisher:
         (`SchedulerLoadInquirer.get_loads`), used over metrics stats which
         are only populated under `--enable-metrics`. Skipped when the caller
         passes `snapshot` (one it already computed for the DP-balancing sink
-        this cycle).
+        this cycle). Returns the `LoadSnapshot` used or sampled (or `snapshot`
+        if disabled/throttled) so downstream sinks can reuse it without
+        re-walking the scheduler queues.
 
         Best-effort: never crashes the loop (routers fall back to their own
         counter).
         """
         if self._socket is None:
-            return
+            return snapshot
 
         self._publish_counter += 1
         if not force and self._publish_counter < self._publish_interval:
-            return
+            return snapshot
         # Reset where the throttle passes, not on send: a dedup hit or
         # provider failure would otherwise leave it saturated, silently
         # disengaging the throttle onto the O(queue) provider every step.
         self._publish_counter = 0
 
         now = time.monotonic()
+        load = snapshot
         try:
-            load = snapshot if snapshot is not None else load_provider()
+            if load is None:
+                load = load_provider()
             decode_steps = int(load.decode_moments[0]) if load.decode_moments else 0
             decode_busy_us = int(load.decode_moments[2]) if load.decode_moments else 0
             counts = (
@@ -262,7 +266,7 @@ class SchedulerLoadPublisher:
                 counts == self._last_counts
                 and now - self._last_publish_ts < LOAD_PUBLISH_HEARTBEAT_S
             ):
-                return
+                return load
             payload = _encoder.encode(LoadStat(*counts[:4], self._rank, *counts[4:]))
             seq = next(self._seq).to_bytes(8, "big")
             # PUB never blocks — it sheds at HWM. A silently dropped reading is
@@ -271,6 +275,7 @@ class SchedulerLoadPublisher:
             self._last_counts = counts
             self._last_publish_ts = now
             self._publish_failed = False
+            return load
         except Exception:
             # Never crash the scheduler loop over a routing hint; log once per
             # failure episode (this runs every loop, so don't flood).
@@ -281,6 +286,7 @@ class SchedulerLoadPublisher:
                     "their in-flight load signal",
                     exc_info=True,
                 )
+            return load
 
     def close(self) -> None:
         if self._socket is not None:
