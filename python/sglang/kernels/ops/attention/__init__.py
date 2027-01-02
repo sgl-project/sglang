@@ -715,3 +715,10 @@ register_op(
     spec.CUDA_SM9X_SM10X,
     module="clover_gdn_triton",
 )
+
+register_op(
+    "attention.anima_qk_rmsnorm_rope_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    module="anima_qk_norm_rope_npu_triton",
+)

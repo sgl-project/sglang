@@ -397,5 +397,22 @@ def test_ulysses_fp8_registered_as_sm89_plus():
         assert spec.is_available(_SM90)
 
 
+@pytest.mark.parametrize(
+    "op, module",
+    [
+        ("attention.anima_qk_rmsnorm_rope_npu", "anima_qk_norm_rope_npu_triton"),
+        ("layernorm.anima_gated_resnorm_npu", "anima_gated_resnorm_npu_triton"),
+    ],
+)
+def test_anima_npu_registrations(op, module):
+    spec = K.registry.get_backend(op, KernelBackend.TRITON)
+    group, name = op.split(".")
+    assert spec.target == f"sglang.kernels.ops.{group}.{module}:{name}"
+    assert spec.capabilities == frozenset({Cap.NPU})
+    assert spec.is_available(PlatformInfo(device_type="npu"))
+    assert not spec.is_available(_CPU)
+    assert not spec.is_available(_SM90)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

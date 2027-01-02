@@ -50,6 +50,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     get_forward_context,
     get_forward_context_or_none,
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -60,6 +61,7 @@ from sglang.multimodal_gen.runtime.models.dits.common import (
     layernorm_modulate_bitexact,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -76,6 +78,12 @@ _ANIMA_RESNORM = BitExactFusionGate(
 _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
 _ANIMA_GELU = BitExactFusionGate("Anima BF16 erf GELU", per_signature=True)
 _ANIMA_NORM_ROPE = BitExactFusionGate("Anima RMSNorm and FP32 RoPE", per_signature=True)
+
+
+def _anima_npu_lossless_fusions_enabled() -> bool:
+    return request_allows_lossless() and not get_bool_env_var(
+        "SGLANG_ENABLE_DETERMINISTIC_INFERENCE"
+    )
 
 
 def _anima_rope_eager(q, k, cos, sin):
@@ -349,6 +357,40 @@ class AnimaAttention(nn.Module):
             normalized_k = self.norm_k(k)
             return _anima_rope(self.norm_q(q), normalized_k, cos, sin)
 
+        if q.device.type == "npu":
+            if (
+                torch.compiler.is_compiling()
+                or not _anima_npu_lossless_fusions_enabled()
+                or nn.modules.module._global_forward_hooks
+                or nn.modules.module._global_forward_pre_hooks
+                or any(
+                    type(norm) is not RMSNorm
+                    or norm._forward_method != norm.forward_npu
+                    or "forward" in vars(norm)
+                    or norm._compiled_call_impl is not None
+                    or norm._forward_hooks
+                    or norm._forward_pre_hooks
+                    or norm.cast_x_before_out_mul
+                    or norm.variance_size_override is not None
+                    for norm in (q_norm, k_norm)
+                )
+                or q_norm.variance_epsilon != k_norm.variance_epsilon
+            ):
+                return reference()
+            from sglang.kernels.ops.attention.anima_qk_norm_rope_npu_triton import (
+                anima_qk_rmsnorm_rope_npu,
+                can_use_anima_qk_rmsnorm_rope_npu,
+            )
+
+            eps = q_norm.variance_epsilon
+            if can_use_anima_qk_rmsnorm_rope_npu(
+                q, k, q_norm.weight, k_norm.weight, cos, sin, eps=eps
+            ):
+                return anima_qk_rmsnorm_rope_npu(
+                    q, k, q_norm.weight, k_norm.weight, cos, sin, eps=eps
+                )
+            return reference()
+
         if (
             torch.compiler.is_compiling()
             or not q.is_cuda
@@ -489,6 +531,52 @@ def _residual_then_norm(
         return out, result, None
 
     # Preserve module calls when a wrapper or hook observes either normalization.
+    if residual.device.type == "npu":
+        if (
+            torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or norm.training
+            or not _anima_npu_lossless_fusions_enabled()
+            or not _can_pass_silu_to_norm(norm)
+            or not is_plain_layer_norm(norm.norm, 2048)
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or "forward" in vars(norm.norm)
+            or norm.norm._compiled_call_impl is not None
+            or norm.norm._forward_pre_hooks
+            or norm.norm._forward_hooks
+        ):
+            return eager()
+        projected = values
+        if projected is None:
+            if (
+                "project_modulation" in vars(norm)
+                or type(norm).project_modulation
+                is not _DEFAULT_ANIMA_PROJECT_MODULATION
+            ):
+                return eager()
+            projected = _project_anima_modulation(
+                norm,
+                embedded_timestep,
+                temb,
+                silu_embedded_timestep=silu_embedded_timestep,
+            )
+        shift, scale = projected[:2]
+        next_gate = projected[2] if norm.gated else None
+        from sglang.kernels.ops.layernorm.anima_gated_resnorm_npu_triton import (
+            anima_gated_resnorm_npu,
+            can_use_anima_gated_resnorm_npu,
+        )
+
+        if can_use_anima_gated_resnorm_npu(
+            residual, update, gate, scale, shift, eps=norm.norm.eps
+        ):
+            out, res_out = anima_gated_resnorm_npu(
+                residual, update, gate, scale, shift, eps=norm.norm.eps
+            )
+            return out, res_out, next_gate
+        return eager(projected)
+
     if (
         torch.compiler.is_compiling()
         or torch.is_grad_enabled()
@@ -898,7 +986,13 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             not torch.compiler.is_compiling()
             and not torch.is_grad_enabled()
             and not self.layerwise_offload_managers
-            and current_arch().is_sm_at_least(10)
+            and (
+                current_arch().is_sm_at_least(10)
+                or (
+                    hidden_states.device.type == "npu"
+                    and _anima_npu_lossless_fusions_enabled()
+                )
+            )
             and AnimaTransformerBlock.forward is _DEFAULT_ANIMA_BLOCK_FORWARD
             and not nn.modules.module._global_forward_pre_hooks
             and not nn.modules.module._global_forward_hooks
