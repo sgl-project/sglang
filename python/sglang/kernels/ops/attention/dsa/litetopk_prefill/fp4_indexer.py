@@ -1,14 +1,4 @@
-"""fp4 (MX e2m1) DSA prefill indexer with sampled-threshold candidate filtering (SM100).
-
-One launch scores every visible key of each query row of the DeepSeek-V4 index
-layers (64 heads x 128 for V4-Pro, 32 x 128 for V4.1-Flash; fp4 index K with
-MX scales, the operands of DeepGEMM's ``fp8_fp4_mqa_logits``) on the tensor
-cores and keeps, per row, the keys whose score reaches a threshold set from a
-strided sample of the row's own scores. The ``[rows, keys]`` logits are never
-written; the output is a per-row candidate slab for a separate top-k kernel.
-Kernel source: ``kernels/jit/csrc/dsa/litetopk_prefill/fp4_indexer.cuh`` (two groups per SM, banked
-emission).
-"""
+"""FP4 (MX e2m1) DSA prefill candidate indexer (SM100)."""
 
 from __future__ import annotations
 
@@ -16,18 +6,18 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
-from .fp8_indexer import _device_index
+from .workspace import get_workspace
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 FP4_INDEXER_HEAD_DIM = 128
-# Slab width: the real-data candidate maximum is ~6K per row (DESIGN.md).
 FP4_INDEXER_CAP = 12288
 FP4_INDEXER_NUM_HEADS = (32, 64)
-# Matches CHECK_HOST(div_ceil(num_kv, 128) <= 65530) in fp4_indexer.cuh (a multiple of 4).
+# Matches CHECK_HOST(div_ceil(num_kv, 128) <= 65530) in fp4_indexer.cuh (multiple of 4).
 FP4_INDEXER_MAX_KEYS = 65530 * 128
 
 
@@ -44,25 +34,7 @@ class Fp4IndexerCandidates(NamedTuple):
 
 @cache_once
 def is_fp4_indexer_supported() -> bool:
-    if torch.version.cuda is None or not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability()[0] == 10
-
-
-# Blocks are scheduled dynamically from a [1] int32 counter that each launch leaves zeroed. Cached per device:
-# launches on the same device must not overlap (indexer calls on two streams at once).
-# TODO(DarkSharpness): borrow it from a per-stream zero allocator;
-# a kernel that leaves its scratch zero can share it.
-_SCHED_WORKSPACE: dict[int, torch.Tensor] = {}
-
-
-def _sched_workspace(device: torch.device) -> torch.Tensor:
-    dev_idx = _device_index(device)
-    buf = _SCHED_WORKSPACE.get(dev_idx)
-    if buf is None:
-        buf = torch.zeros((1,), dtype=torch.int32, device=device)
-        _SCHED_WORKSPACE[dev_idx] = buf
-    return buf
+    return current_arch().is_sm(10)
 
 
 @cache_once
@@ -93,26 +65,15 @@ def fp4_indexer_candidates(
     num_ctas: int = 0,
     max_len: int = 0,
     out: Optional[Fp4IndexerCandidates] = None,
+    fallback_rows: Optional[torch.Tensor] = None,
+    fallback_state: Optional[torch.Tensor] = None,
 ) -> Fp4IndexerCandidates:
-    """Row ``r`` scores keys ``j`` in ``[ks[r], ke[r])`` exactly as DeepGEMM's
-    ``fp8_fp4_mqa_logits`` does with these operands and bf16 weights (its bf16
-    reduce), rounds the scores to nearest-even bf16 and stores every ``(score,
-    j - ks[r])`` with ``score >= thresholds[r]`` into the slab, unordered.
-    ``thresholds[r]`` is ``-inf`` (every key) when the row sees at most
-    ``topk`` keys or its block's rows all see at most 6144, otherwise exactly
-    a bf16 sample score at or below its ``topk``-th score, so the slab holds
-    the exact bf16 top-k; ``counts[r]`` keys reach it and ``overflow[r]``
-    flags a row past ``cap`` or with a full bank (it keeps a subset). A
-    ``-inf`` row holds every key in key order (slot ``s`` is key ``s``), and
-    rows of dense blocks leave ``indices`` unwritten. ``layout`` / ``meta``
-    say where the candidates are (``topk_candidates_bf16.cuh``).
+    """Filter visible keys ``[ks[r], ke[r])`` into a per-row bf16 candidate slab.
 
-    ``q_fp4`` ``[rows, heads, 64]`` int8, ``q_sf`` ``[rows, heads]`` int32,
-    ``kv_fp4`` ``[keys, 64]`` int8 with ``keys`` a multiple of 4, ``kv_sf``
-    ``[keys]`` int32, ``weights`` ``[rows, heads]`` bf16, ``ks`` / ``ke``
-    ``[rows]`` int32. ``num_ctas`` 0 launches one persistent CTA per SM.
-    ``max_len`` (optional, 0 = ``keys``) is a host-side upper bound on
-    ``max(ke - ks)`` used for engine dispatch on multi-request ragged batches.
+    ``kv_fp4`` ``[keys, 64]`` int8 must have ``keys`` a multiple of 4; ``q_fp4`` is
+    ``[rows, heads, 64]`` int8, ``q_sf`` ``[rows, heads]`` int32, ``kv_sf`` ``[keys]`` int32,
+    ``weights`` ``[rows, heads]`` bf16. ``max_len`` (0 = ``keys``) bounds ``max(ke - ks)`` for
+    ragged-batch dispatch. Calls on one device must not overlap (shared zeroed workspace).
     """
     rows, num_heads = q_sf.shape
     if out is None:
@@ -147,7 +108,9 @@ def fp4_indexer_candidates(
         out.meta,
         out.thresholds,
         out.samples,
-        _sched_workspace(q_fp4.device),
+        get_workspace(q_fp4.device)[:1],
+        fallback_rows,
+        fallback_state,
         topk,
         num_ctas,
         max_len,

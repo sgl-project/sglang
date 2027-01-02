@@ -130,6 +130,8 @@ struct Fp4IndexerParams {
                                        // at 11..14
   float* __restrict__ row_thresholds;
   int32_t* __restrict__ row_samples;
+  int32_t* __restrict__ fallback_rows;    // nullable [>= rows], rows needing exact fallback
+  uint32_t* __restrict__ fallback_state;  // nullable [4]: {fallback_count, ...}
   uint32_t num_rows;
   uint32_t num_kv;
   uint32_t sample_limit[5];
@@ -795,7 +797,7 @@ struct Fp4IndexerImpl {
 #pragma unroll
           for (uint32_t i = 0; i < kRowsPerWG; ++i) {
             gs.samp[r0 + i][idx] = static_cast<uint16_t>(bits[i]);
-            if (key - start[i] < len[i] && key < plan.sample_limit) {
+            if (key - start[i] < len[i] && key < plan.sample_limit && ((bits[i] >> 16) & 0x7FFFu) <= 0x7F80u) {
               atomicAdd(&gs.hist[0][r0 + i][bf16_code(bits[i] >> 16) >> 8], 1u);
             }
           }
@@ -946,7 +948,8 @@ struct Fp4IndexerImpl {
         gc.cnt[par][lane_id] = 0;
         const uint32_t fullest = gc.fullest[par][lane_id];
         gc.fullest[par][lane_id] = 0;
-        if (emit == Emit::KEYORDER) c = pick(plan.len, lane_id);
+        const uint32_t row_len = pick(plan.len, lane_id);
+        if (emit == Emit::KEYORDER) c = row_len;
         // past the slab, or a bank that filled (the banks keep their first kBankCap entries)
         const bool overflow = c > kCap || (emit != Emit::KEYORDER && fullest > kBankCap);
         if (row < params.num_rows) {
@@ -961,6 +964,10 @@ struct Fp4IndexerImpl {
         if (row < params.num_rows) {
           params.cand_count[row] = static_cast<int32_t>(c);
           params.cand_overflow[row] = overflow ? 1 : 0;
+          if (params.fallback_rows != nullptr && (overflow || c < min(params.topk, row_len))) {
+            const uint32_t slot = atomicAdd(&params.fallback_state[0], 1u);
+            params.fallback_rows[slot] = static_cast<int32_t>(row);
+          }
           if (plan.dense) {
             params.row_thresholds[row] = -INFINITY;
             params.row_samples[row] = 0;
@@ -1011,9 +1018,10 @@ struct Fp4IndexerImpl {
         x.load(&gs.samp[r][8 * v]);
 #pragma unroll
         for (uint32_t j = 0; j < 8; ++j) {
-          const uint32_t code = bf16_code((x[j / 2] >> (16 * (j % 2))) & 0xffffu);
+          const uint32_t raw = (x[j / 2] >> (16 * (j % 2))) & 0xffffu;
+          const uint32_t code = bf16_code(raw);
           const uint32_t key = sample_key(plan, 8 * v + j);
-          if (key - start < len && key < plan.sample_limit && (code >> 8) == pivot) {
+          if (key - start < len && key < plan.sample_limit && (raw & 0x7FFFu) <= 0x7F80u && (code >> 8) == pivot) {
             atomicAdd(&gs.hist[1][r][code & 0xffu], 1u);
           }
         }
@@ -1646,9 +1654,10 @@ struct Fp4IndexerH32Impl {
         x.load(&smem.samp[r][8 * v]);
 #pragma unroll
         for (uint32_t j = 0; j < 8; ++j) {
-          const uint32_t code = Base::bf16_code((x[j / 2] >> (16 * (j % 2))) & 0xffffu);
+          const uint32_t raw = (x[j / 2] >> (16 * (j % 2))) & 0xffffu;
+          const uint32_t code = Base::bf16_code(raw);
           const uint32_t key = sample_key(plan, 8 * v + j);
-          if (key - start < len && key < plan.sample_limit && (code >> 8) == pivot) {
+          if (key - start < len && key < plan.sample_limit && (raw & 0x7FFFu) <= 0x7F80u && (code >> 8) == pivot) {
             atomicAdd(&smem.hist[1][r][code & 0xffu], 1u);
           }
         }
@@ -1840,7 +1849,7 @@ struct Fp4IndexerH32Impl {
 #pragma unroll
           for (uint32_t i = 0; i < BLOCK_Q; ++i) {
             smem.samp[i][idx] = static_cast<uint16_t>(bits[i]);
-            if (key - start[i] < len[i] && key < plan.sample_limit) {
+            if (key - start[i] < len[i] && key < plan.sample_limit && ((bits[i] >> 16) & 0x7FFFu) <= 0x7F80u) {
               atomicAdd(&smem.hist[0][i][Base::bf16_code(bits[i] >> 16) >> 8], 1u);
             }
           }
@@ -1979,7 +1988,8 @@ struct Fp4IndexerH32Impl {
           total += b[j];
           fullest = max(fullest, b[j]);
         }
-        const uint32_t c = emit == Emit::KEYORDER ? Base::pick(plan.len, lane_id) : total;
+        const uint32_t row_len = Base::pick(plan.len, lane_id);
+        const uint32_t c = emit == Emit::KEYORDER ? row_len : total;
         const bool overflow = c > kCap || (emit != Emit::KEYORDER && fullest > kBankCap);
         if (row < params.num_rows) {
           params.cand_layout[row] = emit == Emit::KEYORDER ? 0 : emit == Emit::PACKED ? 1 : 2;
@@ -1999,6 +2009,10 @@ struct Fp4IndexerH32Impl {
           }
           params.cand_count[row] = static_cast<int32_t>(c);
           params.cand_overflow[row] = overflow ? 1 : 0;
+          if (params.fallback_rows != nullptr && (overflow || c < min(params.topk, row_len))) {
+            const uint32_t slot = atomicAdd(&params.fallback_state[0], 1u);
+            params.fallback_rows[slot] = static_cast<int32_t>(row);
+          }
           if (plan.dense) {
             params.row_thresholds[row] = -INFINITY;
             params.row_samples[row] = 0;
@@ -2049,6 +2063,8 @@ struct Fp4IndexerKernel {
       tvm::ffi::TensorView row_thresholds,
       tvm::ffi::TensorView row_samples,
       tvm::ffi::TensorView sched,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_state,
       int64_t topk,
       int64_t num_ctas,
       int64_t max_len) {
@@ -2111,6 +2127,19 @@ struct Fp4IndexerKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(sched);
+    CHECK_HOST(fallback_rows.has_value() == fallback_state.has_value())
+        << "fallback_rows and fallback_state must be provided together";
+    if (fallback_rows.has_value()) {
+      TensorMatcher({-1})  // fallback_rows
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(fallback_rows.value());
+      TensorMatcher({4})  // fallback_state
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(fallback_state.value());
+      CHECK_HOST(fallback_rows.value().size(0) >= R.unwrap()) << "fallback_rows too small";
+    }
     const auto num_rows = static_cast<uint32_t>(R.unwrap());
     const auto num_kv = static_cast<uint32_t>(N.unwrap());
     const DLDevice device = device_.unwrap();
@@ -2164,6 +2193,10 @@ struct Fp4IndexerKernel {
     params.cand_meta = static_cast<int32_t*>(cand_meta.data_ptr());
     params.row_thresholds = static_cast<float*>(row_thresholds.data_ptr());
     params.row_samples = static_cast<int32_t*>(row_samples.data_ptr());
+    params.fallback_rows =
+        fallback_rows.has_value() ? static_cast<int32_t*>(fallback_rows.value().data_ptr()) : nullptr;
+    params.fallback_state =
+        fallback_state.has_value() ? static_cast<uint32_t*>(fallback_state.value().data_ptr()) : nullptr;
     params.num_rows = num_rows;
     params.num_kv = num_kv;
     params.topk = static_cast<uint32_t>(topk);

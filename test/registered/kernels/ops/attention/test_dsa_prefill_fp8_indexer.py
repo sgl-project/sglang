@@ -27,7 +27,7 @@ TILE_KEYS, MAX_SAMPLE_TILES, ALPHA = 256, 32, 4.0
 
 
 def sample_stride(span: int) -> int:
-    return 67 if span <= 524288 else 131 if span <= 1048576 else 257
+    return 65 if span <= 524288 else 129 if span <= 1048576 else 257
 
 
 def make_ragged(
@@ -132,8 +132,8 @@ def expected_thresholds(
         if S == 0:
             out.append(-math.inf)
             continue
-        j = torch.tensor(float(topk), dtype=torch.float32) * float(S) / float(m)
-        jp = int(torch.ceil((1.0 + ALPHA * torch.sqrt(2.0 / j)) * j).item())
+        j = topk * S / m
+        jp = math.ceil((1 + ALPHA * math.sqrt(2 / j)) * j)
         if jp > S or jp == 0:
             out.append(-math.inf)
             continue
@@ -354,28 +354,36 @@ def test_fp8_indexer_topk(cell, heads, row_slice):
     check_topk(out, q, w, kv, sf, ks, ke)
 
 
-def check_topk(out, q, w, kv, sf, ks, ke):
-    """`out` (offset by `ks`) against DeepGEMM's logits + an exact top-k."""
+def check_topk(out, q, w, kv, sf, ks, ke, topk=TOPK, out_offsets=None):
+    """`out` (offset by `out_offsets`, default `ks`) against DeepGEMM's logits + an exact top-k."""
     lens = (ke - ks).long()
+    off = ks if out_offsets is None else out_offsets
     for r0 in range(0, ks.numel(), 256):
         r1 = min(r0 + 256, ks.numel())
         logits = ref_logits(q[r0:r1], w[r0:r1], kv, sf, ks[r0:r1], ke[r0:r1])
         o = out[r0:r1].long()
-        n = lens[r0:r1].clamp(max=TOPK)
-        valid = torch.arange(TOPK, device="cuda")[None, :] < n[:, None]
+        n = lens[r0:r1].clamp(max=topk)
+        valid = torch.arange(topk, device="cuda")[None, :] < n[:, None]
         assert (o[~valid] == -1).all(), "padding past min(topk, len) is not -1"
-        inside = (o >= ks[r0:r1, None]) & (o < ke[r0:r1, None])
+        rel = torch.where(
+            valid,
+            o - off[r0:r1, None].long(),
+            torch.zeros_like(o),
+        )
+        inside = (rel >= 0) & (rel < lens[r0:r1, None])
         assert (inside | ~valid).all(), "selected key outside the row's range"
-        srt = torch.where(valid, o, torch.full_like(o, -1)).sort(dim=1).values
+        srt = torch.where(valid, rel, torch.full_like(rel, -1)).sort(dim=1).values
         assert not ((srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)).any(), (
             "duplicate selection"
         )
+        gidx = (ks[r0:r1, None].long() + rel).clamp(min=0, max=logits.shape[1] - 1)
         got = torch.where(
             valid,
-            logits.gather(1, o.clamp(min=0)),
+            logits.gather(1, gidx),
             torch.full_like(logits[:, :1], float("inf")),
         )
-        kth = logits.topk(TOPK, dim=1).values.gather(1, (n - 1).clamp(min=0)[:, None])
+        k_eff = min(topk, logits.shape[1])
+        kth = logits.topk(k_eff, dim=1).values.gather(1, (n - 1).clamp(min=0)[:, None])
         tol = 1e-5 * logits.masked_fill(~torch.isfinite(logits), 0).abs().amax(
             1, keepdim=True
         )
@@ -427,6 +435,312 @@ def test_sample_grid_cap():
         stride = sample_stride(span)
         assert stride % 2 == 1
         assert -(-span // stride) <= MAX_SAMPLE_TILES * TILE_KEYS, (span, stride)
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+@pytest.mark.parametrize(
+    "heads,topk,use_offsets",
+    [(32, 512, False), (32, 2048, True), (64, 1024, True)],
+)
+def test_fp8_indexer_topk_fallback_slab_overflow(heads, topk, use_offsets):
+    """Natural slab overflow (> 12288 candidates) triggers PDL fallback for exact top-k."""
+    ks, ke, keys = make_ragged([(32768, 16, "last")])
+    rows = ks.numel()
+    q = torch.zeros(rows, heads, HEAD_DIM, device="cuda")
+    q[:, :, 0] = 1.0
+    kv = torch.zeros(keys, HEAD_DIM, device="cuda")
+    kv[:, 0] = 1.0
+    w = torch.full((rows, heads), 1.0 / heads, device="cuda")
+    w[0::4] = 0.0
+    g = torch.Generator(device="cuda").manual_seed(42 + heads + topk)
+    sf = torch.cat(
+        [
+            2.0 + torch.arange(300, device="cuda") / 300.0,
+            torch.full((16000,), 1.0, device="cuda"),
+            0.1 + 0.3 * torch.rand(keys - 16300, device="cuda", generator=g),
+        ]
+    )
+    sf = sf[torch.randperm(keys, device="cuda", generator=g)].contiguous()
+    q_fp8, kv_fp8 = q.to(torch.float8_e4m3fn), kv.to(torch.float8_e4m3fn)
+    cands = fp8_indexer_candidates(q_fp8, w, kv_fp8, sf, ks, ke, topk)
+    assert int(cands.overflow.sum()) > 0, "expected natural slab overflow"
+    off = (ks + 77) if use_offsets else None
+    out = fp8_indexer_topk(q_fp8, w, kv_fp8, sf, ks, ke, topk, out_offsets=off)
+    torch.cuda.synchronize()
+    check_topk(
+        out,
+        q_fp8,
+        w,
+        kv_fp8,
+        sf,
+        ks,
+        ke,
+        topk=topk,
+        out_offsets=off if use_offsets else torch.zeros_like(ks),
+    )
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+@pytest.mark.parametrize("heads", HEADS)
+def test_fp8_indexer_topk_fallback_underselect(heads):
+    """Real end-to-end under-select (high scores at j % 65 == 0 so cand_count < topk) queues
+    fallback upstream in both WHOLE and tail-split PIECE paths and resolves via `fp8_indexer_topk`."""
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer import (
+        FP8_INDEXER_BLOCK_ROWS,
+    )
+
+    rows, keys, topk = FP8_INDEXER_BLOCK_ROWS[heads], 32768, 2048
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
+    q = torch.zeros(rows, heads, HEAD_DIM, device="cuda")
+    q[:, :, 0] = 1.0
+    kv = torch.zeros(keys, HEAD_DIM, device="cuda")
+    kv[:, 0] = 1.0
+    w = torch.full((rows, heads), 1.0 / heads, device="cuda")
+    g = torch.Generator(device="cuda").manual_seed(98 + heads)
+    sf = 0.25 + 0.5 * torch.rand(keys, device="cuda", generator=g)
+    sf[::65] = 10.0
+    q_fp8, kv_fp8 = q.to(torch.float8_e4m3fn), kv.to(torch.float8_e4m3fn)
+
+    for tail_chunks in (1, 4):
+        fb_rows = torch.empty(rows, dtype=torch.int32, device="cuda")
+        fb_state = torch.zeros(4, dtype=torch.int32, device="cuda")
+        cands = fp8_indexer_candidates(
+            q_fp8,
+            w,
+            kv_fp8,
+            sf,
+            ks,
+            ke,
+            topk,
+            num_ctas=37,
+            tail_chunks=tail_chunks,
+            fallback_rows=fb_rows,
+            fallback_state=fb_state,
+        )
+        torch.cuda.synchronize()
+        assert int(cands.overflow.sum()) == 0
+        assert bool((cands.counts < topk).all()), (
+            f"expected under-select, got {cands.counts}"
+        )
+        assert int(fb_state[0]) == rows, (
+            f"tail_chunks={tail_chunks}: expected {rows} fallback rows, got {int(fb_state[0])}"
+        )
+
+    off = torch.arange(rows, dtype=torch.int32, device="cuda") * 13
+    out = fp8_indexer_topk(q_fp8, w, kv_fp8, sf, ks, ke, topk, out_offsets=off)
+    torch.cuda.synchronize()
+    check_topk(out, q_fp8, w, kv_fp8, sf, ks, ke, topk=topk, out_offsets=off)
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+@pytest.mark.parametrize("heads", HEADS)
+def test_fp8_indexer_fallback_dynamic_lens(heads):
+    """Direct fallback kernel coverage across ragged lengths 0..512K (short, single-chunk, multi-chunk)."""
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.fallback import (
+        fp8_indexer_fallback,
+    )
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.workspace import (
+        get_fallback_state,
+    )
+
+    topk = 2048
+    lengths = [0, 300, 2048, 8192, 65536, 147456, 262144, 524288]
+    max_keys = max(lengths)
+    ks = torch.zeros(len(lengths), dtype=torch.int32, device="cuda")
+    ke = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    q, w, kv, sf = gen_inputs(len(lengths), max_keys, seed=99 + heads, heads=heads)
+
+    fb_rows = torch.arange(len(lengths), dtype=torch.int32, device="cuda")
+    fb_state = get_fallback_state(q.device)
+    fb_state.zero_()
+    fb_state[0] = len(lengths)
+    out = torch.full((len(lengths), topk), -9, dtype=torch.int32, device="cuda")
+    off = torch.arange(len(lengths), dtype=torch.int32, device="cuda") * 13
+    fp8_indexer_fallback(q, w, kv, sf, ks, ke, out, fb_rows, fb_state, out_offsets=off)
+    torch.cuda.synchronize()
+    assert int(fb_state[:3].sum()) == 0, f"fallback_state not reset: {fb_state}"
+    check_topk(out, q, w, kv, sf, ks, ke, topk=topk, out_offsets=off)
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+def test_fp8_indexer_topk_fallback_cuda_graph():
+    """Full 3-kernel CUDA Graph replay toggling 0 -> under-select -> 0 -> overflow -> 0 fallback rows."""
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.workspace import (
+        get_fallback_state,
+    )
+
+    rows, keys, topk, heads = 32, 32768, 2048, 32
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
+    q = torch.zeros(rows, heads, HEAD_DIM, device="cuda")
+    q[:, :, 0] = 1.0
+    kv = torch.zeros(keys, HEAD_DIM, device="cuda")
+    kv[:, 0] = 1.0
+    w = torch.full((rows, heads), 1.0 / heads, device="cuda")
+    q_fp8, kv_fp8 = q.to(torch.float8_e4m3fn), kv.to(torch.float8_e4m3fn)
+
+    gen = torch.Generator(device="cuda").manual_seed(77)
+    sf_zero = 0.25 + 0.5 * torch.rand(keys, device="cuda", generator=gen)
+    sf_under = sf_zero.clone()
+    sf_under[::65] = 10.0
+    sf_ovf = sf_zero.clone()
+    sf_ovf[:16000] = 4.0
+
+    sf_buf = sf_zero.clone()
+    out_buf = torch.empty((rows, topk), dtype=torch.int32, device="cuda")
+    fb_state = get_fallback_state(q.device)
+
+    def run_step():
+        fp8_indexer_topk(
+            q_fp8, w, kv_fp8, sf_buf, ks, ke, topk, out_offsets=ks, out=out_buf
+        )
+
+    run_step()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_step()
+    torch.cuda.synchronize()
+
+    modes = {"zero": sf_zero, "underselect": sf_under, "overflow": sf_ovf}
+    for mode in ("zero", "underselect", "zero", "overflow", "zero"):
+        sf_buf.copy_(modes[mode])
+        out_buf.fill_(-5)
+        g.replay()
+        torch.cuda.synchronize()
+        assert int(fb_state[:3].sum()) == 0, f"mode={mode}: state not reset: {fb_state}"
+        check_topk(out_buf, q_fp8, w, kv_fp8, sf_buf, ks, ke, topk=topk, out_offsets=ks)
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+def test_fp8_indexer_fixed_workspace_large_rows_cuda_graph():
+    """Tail-wave workspace stays fixed-size (no resize/pool leak) even when rows exceed 16384 in CUDA Graph."""
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.workspace import (
+        _WORKSPACE,
+        get_workspace,
+    )
+
+    topk, heads = 512, 32
+    dev = torch.device("cuda")
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    ws_before = get_workspace(dev)
+    ptr_before = ws_before.data_ptr()
+
+    # 20000 rows => 2500 blocks (exceeds old 2048-block threshold) with non-zero tail_blocks and tail_chunks > 1.
+    big_n = 20000
+    ks_big = torch.zeros(big_n, dtype=torch.int32, device="cuda")
+    ke_big = torch.full((big_n,), 16384, dtype=torch.int32, device="cuda")
+    q_big, w_big, kv_big, sf_big = gen_inputs(big_n, 16384, seed=111, heads=heads)
+    out_big = torch.empty((big_n, topk), dtype=torch.int32, device="cuda")
+
+    fp8_indexer_topk(
+        q_big[:32], w_big[:32], kv_big, sf_big, ks_big[:32], ke_big[:32], topk
+    )
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fp8_indexer_topk(
+            q_big, w_big, kv_big, sf_big, ks_big, ke_big, topk, out=out_big
+        )
+    torch.cuda.synchronize()
+
+    assert _WORKSPACE[dev_idx].data_ptr() == ptr_before
+    g.replay()
+    torch.cuda.synchronize()
+    assert int(ws_before.sum()) == 0
+    del g
+    torch.cuda.empty_cache()
+
+    ks_e, ke_e, keys_e = make_ragged([(4096, 16, "last")])
+    q_e, w_e, kv_e, sf_e = gen_inputs(16, keys_e, seed=112, heads=heads)
+    out_e = fp8_indexer_topk(q_e, w_e, kv_e, sf_e, ks_e, ke_e, topk, out_offsets=ks_e)
+    torch.cuda.synchronize()
+    check_topk(out_e, q_e, w_e, kv_e, sf_e, ks_e, ke_e, topk=topk, out_offsets=ks_e)
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+def test_fp8_indexer_exact_relu_and_deterministic():
+    """Verify exact_relu + deterministic across ragged lengths, all-ties, NaN keys, and batch invariance."""
+    import deep_gemm
+
+    rows, keys, topk, heads = 8, 32768, 2048, 32
+    q, w, kv, sf = gen_inputs(rows, keys, seed=114, heads=heads)
+    ks = torch.tensor([0] * 6 + [4096, 4096], dtype=torch.int32, device="cuda")
+    ke = torch.tensor(
+        [0, 1024, 2048, 8192, 16384, keys, 4096 + 1500, keys],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    off = torch.arange(rows, dtype=torch.int32, device="cuda") * 11
+
+    out1 = fp8_indexer_topk(
+        q, w, kv, sf, ks, ke, topk, exact_relu=True, deterministic=True, out_offsets=off
+    )
+    out2 = fp8_indexer_topk(
+        q, w, kv, sf, ks, ke, topk, exact_relu=True, deterministic=True, out_offsets=off
+    )
+    assert torch.equal(out1, out2)
+
+    # Batch-invariance: single-row call matches batched output bit-for-bit.
+    for r in (1, 5, 7):
+        out_single = fp8_indexer_topk(
+            q[r : r + 1],
+            w[r : r + 1],
+            kv,
+            sf,
+            ks[r : r + 1],
+            ke[r : r + 1],
+            topk,
+            exact_relu=True,
+            deterministic=True,
+            out_offsets=off[r : r + 1],
+        )
+        assert torch.equal(out_single[0], out1[r]), f"batch mismatch row {r}"
+
+    # Verify ascending order & exact scores vs DeepGEMM.
+    ref_l = deep_gemm.fp8_mqa_logits(q, (kv, sf), w, ks, ke, clean_logits=False)
+    for r in range(rows):
+        s_r, e_r, o_r = int(ks[r]), int(ke[r]), int(off[r])
+        vn = min(topk, e_r - s_r)
+        got = out1[r, :vn] - o_r
+        assert (out1[r, vn:] == -1).all()
+        if vn > 1:
+            assert (got[1:] > got[:-1]).all()
+        if vn > 0:
+            got_v = ref_l[r, s_r + got.long()].sort(descending=True).values
+            ref_v = (
+                torch.topk(ref_l[r, s_r:e_r], vn).values.sort(descending=True).values
+            )
+            torch.testing.assert_close(got_v, ref_v, rtol=1e-5, atol=1e-5)
+
+    # All-zero ties trigger overflow fallback -> deterministic [0..topk-1] + off.
+    ke4 = torch.full((4,), keys, dtype=torch.int32, device="cuda")
+    out_z = fp8_indexer_topk(
+        torch.zeros_like(q[:4]),
+        w[:4],
+        kv,
+        sf,
+        ks[:4],
+        ke4,
+        topk,
+        exact_relu=True,
+        deterministic=True,
+        out_offsets=off[:4],
+    )
+    expected_z = (
+        torch.arange(topk, dtype=torch.int32, device="cuda")[None, :] + off[:4, None]
+    )
+    assert torch.equal(out_z, expected_z)
+
+    # Stray NaN key is excluded without corrupting threshold or top-k.
+    sf_nan = sf.clone()
+    sf_nan[1234] = float("nan")
+    out_n = fp8_indexer_topk(
+        q[:4], w[:4], kv, sf_nan, ks[:4], ke4, topk, exact_relu=True, deterministic=True
+    )
+    assert not (out_n == 1234).any()
 
 
 if __name__ == "__main__":

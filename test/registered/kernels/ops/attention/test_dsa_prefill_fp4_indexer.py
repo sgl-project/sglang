@@ -206,16 +206,18 @@ def test_fp4_indexer_candidates(heads, topk, ratio, requests):
     check_candidates(make_inputs(heads, requests, ratio, seed=heads + ratio), topk)
 
 
-def check_topk(inp, topk, out):
+def check_topk(inp, topk, out, out_offsets=None):
     ks, ke = inp["ks"], inp["ke"]
+    off = ks if out_offsets is None else out_offsets
     logits = reference_logits(inp)
     lens = (ke - ks).to(torch.int64)
     n = lens.clamp(max=topk)
     valid = torch.arange(topk, device="cuda")[None, :] < n[:, None]
     assert (out[~valid] == -1).all(), "padding past min(topk, len) is not -1"
+    assert not (out[valid] == -1).any(), "-1 inside valid top-k prefix"
     rel = torch.where(
         valid,
-        out.to(torch.int64) - ks[:, None],
+        out.to(torch.int64) - off[:, None].to(torch.int64),
         torch.zeros_like(out, dtype=torch.int64),
     )
     assert (~valid | ((rel >= 0) & (rel < lens[:, None]))).all(), (
@@ -322,6 +324,435 @@ def test_fp4_indexer_h32_empty_block():
     )
     torch.cuda.synchronize()
     check_topk(inp, 512, out)
+
+
+@pytest.mark.parametrize(
+    "heads,ctx_len,rows,skew_period",
+    [
+        (32, 65536, 64, 128),  # 4-bank split
+        (32, 65536, 4096, 128),  # 4-bank unsplit
+        (32, 70000, 64, 384),  # 12-bank
+        (64, 65536, 64, 128),  # 8-bank
+    ],
+)
+def test_fp4_indexer_topk_bank_overflow_fallback(heads, ctx_len, rows, skew_period):
+    """Natural bank overflow across 4-, 8-, and 12-bank paths resolves to exact top-k via PDL fallback."""
+    inp = make_inputs(
+        heads, [(ctx_len, rows)], 1, seed=7, skew_bank=True, skew_period=skew_period
+    )
+    cands = fp4_indexer_candidates(
+        inp["q_fp4"],
+        inp["q_sf"],
+        inp["weights"],
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        inp["ks"],
+        inp["ke"],
+        2048,
+    )
+    assert bool(cands.overflow.bool().any()), "expected natural bank overflow"
+    out = fp4_indexer_topk(
+        inp["q_fp4"],
+        inp["q_sf"],
+        inp["weights"],
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        inp["ks"],
+        inp["ke"],
+        2048,
+        out_offsets=inp["ks"],
+    )
+    torch.cuda.synchronize()
+    ovf_rows = cands.overflow.nonzero(as_tuple=False).squeeze(1)[:32]
+    check_rows = torch.unique(
+        torch.cat([ovf_rows, torch.arange(min(16, rows), device="cuda")])
+    )
+    sub = dict(
+        inp,
+        q_fp4=inp["q_fp4"][check_rows].contiguous(),
+        q_sf=inp["q_sf"][check_rows].contiguous(),
+        weights=inp["weights"][check_rows].contiguous(),
+        ks=inp["ks"][check_rows].contiguous(),
+        ke=inp["ke"][check_rows].contiguous(),
+    )
+    check_topk(sub, 2048, out[check_rows])
+
+
+@pytest.mark.parametrize(
+    "heads,topk,use_offsets",
+    [(32, 512, False), (32, 2048, True), (64, 1024, True)],
+)
+def test_fp4_indexer_topk_slab_overflow_fallback(heads, topk, use_offsets):
+    """Natural slab overflow (> 12288 tied keys at 0.0) triggers PDL fallback for exact top-k."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+
+    inp = make_inputs(heads, [(32768, 16)], 1, seed=55 + heads + topk)
+    inp["weights"].fill_(-1.0)
+    z_fp4, z_sf = per_token_cast_to_fp4(
+        torch.zeros((16000, 128), device="cuda", dtype=torch.bfloat16),
+        use_ue8m0=True,
+        gran_k=32,
+        use_packed_ue8m0=True,
+    )
+    inp["kv_fp4"][16000:32000] = z_fp4
+    inp["kv_sf"][16000:32000] = z_sf.view(-1)
+    cands = fp4_indexer_candidates(
+        inp["q_fp4"],
+        inp["q_sf"],
+        inp["weights"],
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        inp["ks"],
+        inp["ke"],
+        topk,
+    )
+    assert bool(cands.overflow.bool().any()), "expected natural slab overflow"
+    off = (inp["ks"] + 31) if use_offsets else None
+    out = fp4_indexer_topk(
+        inp["q_fp4"],
+        inp["q_sf"],
+        inp["weights"],
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        inp["ks"],
+        inp["ke"],
+        topk,
+        out_offsets=off,
+    )
+    torch.cuda.synchronize()
+    check_topk(
+        inp, topk, out, out_offsets=off if use_offsets else torch.zeros_like(inp["ks"])
+    )
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_fp4_indexer_topk_underselect_fallback(heads):
+    """Real end-to-end under-select (high scores at every sample stride j % 65 == 0 so cand_count < topk)
+    queues fallback upstream in `fp4_indexer_candidates` and resolves to exact top-k via `fp4_indexer_topk`."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+
+    rows, keys, topk = 128 // heads, 32768, 1024
+    torch.manual_seed(87 + heads)
+    q = torch.zeros(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
+    q[:, :, 0] = 1.0
+    kv = torch.zeros(keys, 128, device="cuda", dtype=torch.bfloat16)
+    kv[:, 0] = (0.25 + 0.5 * torch.rand(keys, device="cuda")).to(torch.bfloat16)
+    kv[::65, 0] = 8.0
+    weights = torch.full(
+        (rows, heads), 1.0 / heads, device="cuda", dtype=torch.bfloat16
+    )
+    q_fp4, q_sf = per_token_cast_to_fp4(
+        q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    kv_fp4, kv_sf = per_token_cast_to_fp4(
+        kv, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
+    inp = dict(
+        q_fp4=q_fp4.view(rows, heads, 64).contiguous(),
+        q_sf=q_sf.view(rows, heads).contiguous(),
+        weights=weights,
+        kv_fp4=kv_fp4.contiguous(),
+        kv_sf=kv_sf.view(-1).contiguous(),
+        ks=ks,
+        ke=ke,
+        width=keys,
+    )
+    fb_rows = torch.empty(rows, dtype=torch.int32, device="cuda")
+    fb_state = torch.zeros(4, dtype=torch.int32, device="cuda")
+    cands = fp4_indexer_candidates(
+        inp["q_fp4"],
+        inp["q_sf"],
+        weights,
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        ks,
+        ke,
+        topk,
+        fallback_rows=fb_rows,
+        fallback_state=fb_state,
+    )
+    torch.cuda.synchronize()
+    assert int(cands.overflow.sum()) == 0
+    assert bool((cands.counts < topk).all()), (
+        f"expected under-select, got {cands.counts}"
+    )
+    assert int(fb_state[0]) == rows, (
+        f"expected {rows} fallback rows, got {int(fb_state[0])}"
+    )
+
+    off = torch.arange(rows, dtype=torch.int32, device="cuda") * 19
+    out = fp4_indexer_topk(
+        inp["q_fp4"],
+        inp["q_sf"],
+        weights,
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        ks,
+        ke,
+        topk,
+        out_offsets=off,
+    )
+    torch.cuda.synchronize()
+    check_topk(inp, topk, out, out_offsets=off)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_fp4_indexer_fallback_dynamic_lens(heads):
+    """Direct fallback kernel coverage across ragged lengths 0..512K (short, single-chunk, multi-chunk)."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.fallback import (
+        fp4_indexer_fallback,
+    )
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.workspace import (
+        get_fallback_state,
+    )
+
+    topk = 1024
+    lengths = [0, 300, 1024, 8192, 65536, 147456, 262144, 524288]
+    max_keys = max(lengths)
+    torch.manual_seed(88 + heads)
+    q = torch.randn(len(lengths), heads, 128, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(max_keys, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(len(lengths), heads, device="cuda", dtype=torch.bfloat16)
+    q_fp4, q_sf = per_token_cast_to_fp4(
+        q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    kv_fp4, kv_sf = per_token_cast_to_fp4(
+        kv, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    ks = torch.zeros(len(lengths), dtype=torch.int32, device="cuda")
+    ke = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    inp = dict(
+        q_fp4=q_fp4.view(len(lengths), heads, 64).contiguous(),
+        q_sf=q_sf.view(len(lengths), heads).contiguous(),
+        weights=weights,
+        kv_fp4=kv_fp4.contiguous(),
+        kv_sf=kv_sf.view(-1).contiguous(),
+        ks=ks,
+        ke=ke,
+        width=max_keys,
+    )
+
+    fb_rows = torch.arange(len(lengths), dtype=torch.int32, device="cuda")
+    fb_state = get_fallback_state(q.device)
+    fb_state.zero_()
+    fb_state[0] = len(lengths)
+    out = torch.full((len(lengths), topk), -9, dtype=torch.int32, device="cuda")
+    off = torch.arange(len(lengths), dtype=torch.int32, device="cuda") * 17
+    fp4_indexer_fallback(
+        inp["q_fp4"],
+        inp["q_sf"],
+        weights,
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        ks,
+        ke,
+        out,
+        fb_rows,
+        fb_state,
+        out_offsets=off,
+    )
+    torch.cuda.synchronize()
+    assert int(fb_state[:3].sum()) == 0, f"fallback_state not reset: {fb_state}"
+    check_topk(inp, topk, out, out_offsets=off)
+
+
+def test_fp4_indexer_topk_fallback_cuda_graph():
+    """Full 3-kernel CUDA Graph replay toggling 0 -> under-select -> 0 -> overflow -> 0 fallback rows."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.workspace import (
+        get_fallback_state,
+    )
+
+    rows, keys, topk, heads = 16, 32768, 1024, 32
+    torch.manual_seed(123)
+    q = torch.zeros(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
+    q[:, :, 0] = 1.0
+    q_fp4, q_sf = per_token_cast_to_fp4(
+        q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    q_fp4 = q_fp4.view(rows, heads, 64).contiguous()
+    q_sf = q_sf.view(rows, heads).contiguous()
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
+
+    def pack_kv(col0):
+        kv = torch.zeros(keys, 128, device="cuda", dtype=torch.bfloat16)
+        kv[:, 0] = col0.to(torch.bfloat16)
+        fp4, sf = per_token_cast_to_fp4(
+            kv, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+        )
+        return fp4.contiguous(), sf.view(-1).contiguous()
+
+    base = 0.25 + 0.5 * torch.rand(keys, device="cuda")
+    kv_zero = pack_kv(base)
+    under = base.clone()
+    under[::65] = 8.0
+    kv_under = pack_kv(under)
+    ovf = base.clone()
+    ovf[:16000] = 4.0
+    kv_ovf = pack_kv(ovf)
+
+    kv_fp4_buf = kv_zero[0].clone()
+    kv_sf_buf = kv_zero[1].clone()
+    weights = torch.full(
+        (rows, heads), 1.0 / heads, device="cuda", dtype=torch.bfloat16
+    )
+    out_buf = torch.empty((rows, topk), dtype=torch.int32, device="cuda")
+    fb_state = get_fallback_state(ks.device)
+
+    def run_step():
+        fp4_indexer_topk(
+            q_fp4,
+            q_sf,
+            weights,
+            kv_fp4_buf,
+            kv_sf_buf,
+            ks,
+            ke,
+            topk,
+            out_offsets=ks,
+            out=out_buf,
+        )
+
+    run_step()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_step()
+    torch.cuda.synchronize()
+
+    modes = {"zero": kv_zero, "underselect": kv_under, "overflow": kv_ovf}
+    for mode in ("zero", "underselect", "zero", "overflow", "zero"):
+        kv_fp4_buf.copy_(modes[mode][0])
+        kv_sf_buf.copy_(modes[mode][1])
+        out_buf.fill_(-5)
+        g.replay()
+        torch.cuda.synchronize()
+        assert int(fb_state[:3].sum()) == 0, f"mode={mode}: state not reset: {fb_state}"
+        inp = dict(
+            q_fp4=q_fp4,
+            q_sf=q_sf,
+            weights=weights,
+            kv_fp4=kv_fp4_buf,
+            kv_sf=kv_sf_buf,
+            ks=ks,
+            ke=ke,
+            width=keys,
+        )
+        check_topk(inp, topk, out_buf)
+
+
+def test_fp4_indexer_deterministic():
+    """Verify FP4 deterministic mode across ragged lengths, all-ties fallback, and batch invariance."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+
+    rows, keys, topk, heads = 8, 32768, 1024, 32
+    torch.manual_seed(115)
+    q = torch.randn(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(keys, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(rows, heads, device="cuda", dtype=torch.bfloat16)
+    q_fp4, q_sf = per_token_cast_to_fp4(
+        q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    kv_fp4, kv_sf = per_token_cast_to_fp4(
+        kv, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    q_fp4 = q_fp4.view(rows, heads, 64).contiguous()
+    q_sf = q_sf.view(rows, heads).contiguous()
+    kv_fp4 = kv_fp4.contiguous()
+    kv_sf = kv_sf.view(-1).contiguous()
+
+    ks = torch.tensor([0] * 6 + [4096, 4096], dtype=torch.int32, device="cuda")
+    ke = torch.tensor(
+        [0, 500, 1024, 8192, 16384, keys, 4096 + 1500, keys],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    off = torch.arange(rows, dtype=torch.int32, device="cuda") * 17
+
+    out1 = fp4_indexer_topk(
+        q_fp4,
+        q_sf,
+        weights,
+        kv_fp4,
+        kv_sf,
+        ks,
+        ke,
+        topk,
+        deterministic=True,
+        out_offsets=off,
+    )
+    out2 = fp4_indexer_topk(
+        q_fp4,
+        q_sf,
+        weights,
+        kv_fp4,
+        kv_sf,
+        ks,
+        ke,
+        topk,
+        deterministic=True,
+        out_offsets=off,
+    )
+    assert torch.equal(out1, out2)
+
+    # Batch-invariance: single-row call matches batched output bit-for-bit.
+    for r in (1, 5, 7):
+        out_s = fp4_indexer_topk(
+            q_fp4[r : r + 1],
+            q_sf[r : r + 1],
+            weights[r : r + 1],
+            kv_fp4,
+            kv_sf,
+            ks[r : r + 1],
+            ke[r : r + 1],
+            topk,
+            deterministic=True,
+            out_offsets=off[r : r + 1],
+        )
+        assert torch.equal(out_s[0], out1[r]), f"batch mismatch row {r}"
+
+    # Verify ascending order & exact scores.
+    inp = dict(
+        q_fp4=q_fp4,
+        q_sf=q_sf,
+        weights=weights,
+        kv_fp4=kv_fp4,
+        kv_sf=kv_sf,
+        ks=ks,
+        ke=ke,
+        width=keys,
+    )
+    check_topk(inp, topk, out1, out_offsets=off)
+    for r in range(rows):
+        vn = min(topk, int(ke[r]) - int(ks[r]))
+        assert (out1[r, vn:] == -1).all()
+        if vn > 1:
+            assert (out1[r, 1:vn] > out1[r, : vn - 1]).all()
+
+    # All-zero ties trigger overflow fallback -> deterministic [0..topk-1] + off.
+    ke4 = torch.full((4,), keys, dtype=torch.int32, device="cuda")
+    out_z = fp4_indexer_topk(
+        torch.zeros_like(q_fp4[:4]),
+        q_sf[:4],
+        weights[:4],
+        kv_fp4,
+        kv_sf,
+        ks[:4],
+        ke4,
+        topk,
+        deterministic=True,
+        out_offsets=off[:4],
+    )
+    expected_z = (
+        torch.arange(topk, dtype=torch.int32, device="cuda")[None, :] + off[:4, None]
+    )
+    assert torch.equal(out_z, expected_z)
 
 
 if __name__ == "__main__":

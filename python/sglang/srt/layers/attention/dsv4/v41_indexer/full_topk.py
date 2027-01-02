@@ -41,6 +41,13 @@ if TYPE_CHECKING:
     from .selector import TopKSelector
 
 
+def _active_max_len(data: DeepGEMMPrefillData) -> int:
+    return max(
+        (ln for ln, nr in zip(data.lens_per_request, data.rows_per_request) if nr > 0),
+        default=0,
+    )
+
+
 def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
     """Whether LiteTopK beats the dense path on a chunk of ``num_rows`` query rows scored by this rank."""
     # LiteTopK needs enough rows or rows x keys to fill the GPU: full/half chunks (>= 8192 rows) win at every
@@ -91,41 +98,28 @@ class FullTopKIndexer:
             return
         out = inputs.out_raw_indices[: data.num_rows]
         shard = inputs.row_shard
-        max_len = max(data.lens_per_request)
-        if (
-            self.use_prefill_lite_topk
-            and data.k_slots.shape[0] <= FP4_INDEXER_MAX_KEYS
-            and _lite_topk_wins(
+        if self.use_prefill_lite_topk and data.k_slots.shape[0] <= FP4_INDEXER_MAX_KEYS:
+            max_len = _active_max_len(data)
+            if _lite_topk_wins(
                 data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
                 max_len,
-            )
-        ):
-            if shard is None:
-                self._prefill_lite_topk(inputs, data, out, max_len=max_len)
-            else:
-                local = out.new_full(
-                    (shard.rows_per_rank(data.num_rows), out.shape[1]), -1
-                )
-                local_data = data.narrow(shard.local_rows(data.num_rows))
-                local_max_len = max(
-                    (
-                        ln
-                        for ln, nr in zip(
-                            local_data.lens_per_request, local_data.rows_per_request
-                        )
-                        if nr > 0
-                    ),
-                    default=0,
-                )
-                self._prefill_lite_topk(
-                    inputs,
-                    local_data,
-                    local[: local_data.num_rows],
-                    max_len=local_max_len,
-                )
-                out.copy_(shard.gather(local, data.num_rows))
-            data.write_page_indices(inputs)
-            return
+            ):
+                if shard is None:
+                    self._prefill_lite_topk(inputs, data, out, max_len=max_len)
+                else:  # NOTE: context parallel path
+                    local = out.new_full(
+                        (shard.rows_per_rank(data.num_rows), out.shape[1]), -1
+                    )
+                    local_data = data.narrow(shard.local_rows(data.num_rows))
+                    self._prefill_lite_topk(
+                        inputs,
+                        local_data,
+                        local[: local_data.num_rows],
+                        max_len=_active_max_len(local_data),
+                    )
+                    out.copy_(shard.gather(local, data.num_rows))
+                data.write_page_indices(inputs)
+                return
         kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
             inputs.layer_id, data.k_slots
         )
