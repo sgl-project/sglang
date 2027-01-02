@@ -1,8 +1,10 @@
 """Compare the cost of serving the same trace in SGLang Simulator OFFLINE runs."""
 
 import argparse
+import hashlib
 import json
 import math
+import re
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
@@ -18,7 +20,7 @@ def _positive(value):
 def _read_run(directory, *, ttft_ms, tpot_ms):
     metrics = json.loads((directory / "metrics.json").read_text())
     duration = _positive(metrics["duration"])
-    lengths = Counter()
+    workload = Counter()
     qualified = total_input = total_output = 0
     last_event = 0.0
     seen = set()
@@ -37,6 +39,17 @@ def _read_run(directory, *, ttft_ms, tpot_ms):
                 and output > 0
             ):
                 raise ValueError(f"{directory}: invalid token counts for {rid}")
+            prompt_hash = row.get("input_ids_sha256")
+            if not isinstance(prompt_hash, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", prompt_hash
+            ):
+                raise ValueError(
+                    f"{directory}: missing or invalid input fingerprint for {rid}; "
+                    "regenerate the OFFLINE profile"
+                )
+            arrival = float(row["created_time"]) or 0.0
+            if not math.isfinite(arrival) or arrival < 0:
+                raise ValueError(f"{directory}: invalid arrival time for {rid}")
             times = row["gen_token_latencies"]
             if len(times) != output or any(
                 not math.isfinite(t) or t < 0 for t in times
@@ -47,7 +60,7 @@ def _read_run(directory, *, ttft_ms, tpot_ms):
             ttft = times[0] * 1000
             tpot = math.fsum(times[1:]) * 1000 / (output - 1) if output > 1 else 0
             qualified += ttft <= ttft_ms and tpot <= tpot_ms
-            lengths[prompt, output] += 1
+            workload[arrival, prompt_hash, prompt, output] += 1
             total_input += prompt
             total_output += output
             last_event = max(last_event, _positive(row["last_event_time"]))
@@ -59,7 +72,7 @@ def _read_run(directory, *, ttft_ms, tpot_ms):
         and math.isclose(duration, last_event)
     ):
         raise ValueError(f"{directory}: incomplete or mismatched OFFLINE files")
-    return metrics, lengths, qualified
+    return metrics, workload, qualified
 
 
 def compare(args):
@@ -74,18 +87,21 @@ def compare(args):
         str(args.capacity_fraction)
     )
     results = []
-    baseline_lengths = None
+    baseline_workload = None
     for i, (directory, rate, size) in enumerate(args.run):
         hourly_cost, instances = _positive(rate), int(size)
         if instances < 1:
             raise ValueError("instances must be positive")
-        metrics, lengths, qualified = _read_run(
+        metrics, workload, qualified = _read_run(
             Path(directory), ttft_ms=args.ttft_ms, tpot_ms=args.tpot_ms
         )
-        if baseline_lengths is None:
-            baseline_lengths = lengths
-        elif lengths != baseline_lengths:
-            raise ValueError("runs have different input/output length distributions")
+        if baseline_workload is None:
+            baseline_workload = workload
+        elif workload != baseline_workload:
+            raise ValueError(
+                f"{directory}: workload differs from baseline "
+                "(input fingerprints, token lengths or relative arrival times)"
+            )
 
         tasks = successes[i] if successes is not None else None
         if tasks is not None and not 0 <= tasks <= metrics["completed"]:
@@ -133,6 +149,11 @@ def compare(args):
             report["extra_hourly_cost_at_fleet_break_even"] = fleet_margin
         results.append(report)
     return {
+        "workload_sha256": hashlib.sha256(
+            json.dumps(
+                sorted(baseline_workload.items()), separators=(",", ":")
+            ).encode()
+        ).hexdigest(),
         "ttft_ms": args.ttft_ms,
         "tpot_ms": args.tpot_ms,
         "target_goodput_rps": args.target_goodput,

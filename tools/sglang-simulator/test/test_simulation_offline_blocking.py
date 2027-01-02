@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -46,10 +47,22 @@ def _run_mode(mode, tmp_path, config_path):
             )
             assert_decode_metrics(trace_metrics)
             with (runner.output_dir / "request.jsonl").open() as requests:
-                trace_arrivals = sorted(
-                    req["created_time"] for req in map(json.loads, requests)
+                trace_rows = sorted(
+                    map(json.loads, requests), key=lambda req: req["created_time"]
                 )
-            assert trace_arrivals == pytest.approx([0, 0.075, 0.250])
+            assert [req["created_time"] for req in trace_rows] == pytest.approx(
+                [0, 0.075, 0.250]
+            )
+            assert [req["input_ids_sha256"] for req in trace_rows] == [
+                hashlib.sha256(
+                    json.dumps(ids, separators=(",", ":")).encode()
+                ).hexdigest()
+                for ids in (
+                    [100, 101, 102, 103],
+                    [100, 101, 102, 104],
+                    [200, 201, 202, 203],
+                )
+            ]
     finally:
         runner.shutdown()
     return metrics, arrivals

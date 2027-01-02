@@ -233,6 +233,7 @@ class RequestStats:
     decode_first_token_wait: float = 0.0
     prefill_instance: int = 0
     decode_instance: int = 0
+    input_ids_sha256: Optional[str] = None
 
     def is_complete(self) -> bool:
         return True

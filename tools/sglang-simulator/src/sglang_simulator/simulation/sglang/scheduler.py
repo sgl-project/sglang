@@ -1,3 +1,4 @@
+import hashlib
 import heapq
 import importlib
 import json
@@ -251,6 +252,9 @@ class ReqDispatcher:
                     req_stats.last_event_time = req_stats.created_time
                     req_stats.queue_start = now
                 elif self.mode == SimulationMode.OFFLINE:
+                    req_stats.input_ids_sha256 = hashlib.sha256(
+                        json.dumps(req.input_ids, separators=(",", ":")).encode()
+                    ).hexdigest()
                     req_stats.created_time = self.simulation_created_time_s(
                         simulation_args
                     )

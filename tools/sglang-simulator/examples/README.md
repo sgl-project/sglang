@@ -52,9 +52,9 @@ The timestamp trace uses the simulator-owned Autobench JSONL contract. Its
 
 ## Compare OFFLINE serving costs
 
-Replay the same prompts, arrivals and output lengths into separate OFFLINE
-directories. From the repository root, compare the resulting deployments
-using only the Python standard library.
+Replay the same text-only prompts (with the same tokenizer), arrivals and
+output lengths into separate OFFLINE directories. From the repository root,
+compare the resulting deployments using only the Python standard library.
 
 ```bash
 python3 tools/sglang-simulator/examples/compare_cost.py \
@@ -101,6 +101,13 @@ deployment of either configuration meets demand, the candidate needs a
 discount of 3 per hour to match the baseline fleet cost (12 × 1 − 15).
 
 Use fresh, complete profiles from a single OFFLINE deployment per directory.
-The script cross-checks counts, duration and request length distributions.
-It cannot verify prompt identity or arrival times. Do not use individual
+The script cross-checks counts and duration, then requires identical multisets
+of input token fingerprints, input/output lengths and relative arrival times.
+The simulator records the fingerprint of each tokenized input as SHA-256,
+without adding raw prompt tokens to the profile. Request IDs, completion order
+and cache-hit results may differ. Requests with the same arrival timestamp
+are compared as a multiset. The report includes a workload SHA-256 for auditing.
+Older profiles without fingerprints must be regenerated, not assumed comparable.
+Use the same tokenizer and sampling settings, and do not use multimodal inputs
+or custom queue-start overrides for these comparisons. Do not use individual
 prefill or decode stage directories as end-to-end profiles.
