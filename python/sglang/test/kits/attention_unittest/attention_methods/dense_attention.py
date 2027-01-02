@@ -317,11 +317,12 @@ class MockModelRunner(ModelRunner):
         disable_cuda_graph: bool = True,
         disable_piecewise_cuda_graph: bool = True,
         runner_batch_size: int | None = None,
+        kv_cache_dtype: torch.dtype | None = None,
     ):
         pool_batch_size = runner_batch_size or case.batch_size
         self.device = device
         self.dtype = dtype
-        self.kv_cache_dtype = dtype
+        self.kv_cache_dtype = kv_cache_dtype or dtype
         self.kv_cache_dtype_str = "auto"
         # This runner's own resolved backends (production stamps these in
         # ModelRunner.initialize); a draft runner would carry its own.
@@ -394,7 +395,7 @@ class MockModelRunner(ModelRunner):
         self.token_to_kv_pool = MHATokenToKVPool(
             size=max_token_loc + case.page_size,
             page_size=case.page_size,
-            dtype=dtype,
+            dtype=self.kv_cache_dtype,
             head_num=case.num_kv_heads,
             head_dim=head_dim,
             layer_num=1,
@@ -958,6 +959,8 @@ def _populate_prefix_kv(
         loc_tensor,
         torch.cat(keys, dim=0),
         torch.cat(values, dim=0),
+        k_scale=module.attn.k_scale,
+        v_scale=module.attn.v_scale,
     )
 
 
@@ -975,6 +978,8 @@ def build_dense_attention_fixture(
     runner_batch_size: int | None = None,
     loc_layout: str = "shuffled_pages",
     model_head_dim: int | None = None,
+    kv_cache_dtype: torch.dtype | None = None,
+    kv_scales: tuple[float, float] | None = None,
 ) -> DenseAttentionFixture:
     seed = 2026 + len(case.name) + case.num_kv_heads
     torch.manual_seed(seed)
@@ -1000,6 +1005,7 @@ def build_dense_attention_fixture(
         disable_cuda_graph=disable_cuda_graph,
         disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
         runner_batch_size=runner_batch_size,
+        kv_cache_dtype=kv_cache_dtype,
     )
     try:
         backend = ATTENTION_BACKENDS[case.backend](runner)
@@ -1024,6 +1030,11 @@ def build_dense_attention_fixture(
         device=device,
     )
     _copy_dense_weights(actual_module, reference_module)
+    if kv_scales is not None:
+        attn = actual_module.attn
+        attn.k_scale_float, attn.v_scale_float = kv_scales
+        attn.k_scale = torch.tensor(attn.k_scale_float, device=device)
+        attn.v_scale = torch.tensor(attn.v_scale_float, device=device)
     prefix_hidden = [
         torch.randn(length, hidden_size, dtype=dtype, device=device)
         for length in case.prefix_lens
