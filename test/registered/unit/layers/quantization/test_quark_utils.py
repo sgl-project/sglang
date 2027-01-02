@@ -86,8 +86,8 @@ QKV_MAPPING = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
 
 class TestShouldIgnoreLayerFusedNames(CustomTestCase):
-    """An `exclude` entry naming an already-fused module, or naming experts
-    individually, must exclude the fused module SGLang builds; otherwise an
+    """An `exclude` entry naming an already-fused module, experts individually, or
+    wrapped shards must exclude the fused module SGLang builds; otherwise an
     MXFP4-packed parameter is allocated for a BF16 tensor and loading aborts."""
 
     # ---- Bug-catchers: must FAIL on unfixed code ---------------------------
@@ -109,7 +109,26 @@ class TestShouldIgnoreLayerFusedNames(CustomTestCase):
             should_ignore_layer(layer, ignore=ignore, fused_mapping=QKV_MAPPING)
         )
 
+    def test_excludes_of_wrapped_linears_ignore_the_fused_module(self):
+        # Gemma-4's vision tower: every entry is spelled "<projection>.linear".
+        layer = "model.vision_tower.encoder.layers.0"
+        mapping = QKV_MAPPING | {"gate_up_proj": ["gate_proj", "up_proj"]}
+        for fused in ("self_attn.qkv_proj", "mlp.gate_up_proj"):
+            block, proj = fused.split(".")
+            ignore = [f"{layer}.{block}.{p}.linear" for p in mapping[proj]]
+            with self.subTest(fused=fused):
+                name = f"{layer}.{fused}"
+                self.assertTrue(should_ignore_layer(name, ignore, mapping))
+                with self.assertRaisesRegex(ValueError, "different quantization"):
+                    should_ignore_layer(name, ignore[:1], mapping)
+
     # ---- Guards: behavior that must NOT change -----------------------------
+
+    def test_a_pattern_for_wrapped_linears_leaves_plain_layers_quantized(self):
+        name = "model.language_model.layers.0.self_attn.qkv_proj"
+        for pattern in (r"re:.*\.linear$", r"re:.*\.q_proj\.linear$"):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(should_ignore_layer(name, [pattern], QKV_MAPPING))
 
     def test_unrelated_moe_layer_is_not_ignored(self):
         # a prefix match must not bleed into a neighboring layer index

@@ -92,8 +92,12 @@ def should_ignore_layer(
         # Layer should be ignored if shards are ignored.
         should_ignore_layer = None
         for shard_name in shard_names:
-            should_ignore_shard = check_equal_or_regex_match(
-                layer_name=shard_name, targets=ignore
+            # Gemma-4's vision tower wraps its linears, so the exclude list names
+            # them "q_proj.linear". Literal entries only: a pattern such as
+            # "re:.*linear$" must not reach layers that have no wrapper.
+            should_ignore_shard = (
+                check_equal_or_regex_match(layer_name=shard_name, targets=ignore)
+                or f"{shard_name}.linear" in ignore
             )
 
             # If shard_idx=0, set layer ignore to match shard.
