@@ -97,7 +97,13 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
-from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.sse_utils import (
+    ClosingStreamingResponse,
+    ExactOwnedRequestAborter,
+    build_sse_content,
+    maybe_raise_prestream_503,
+    prepull_sse_stream,
+)
 from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
     tool_call_constraint_key,
@@ -307,19 +313,7 @@ class _LiveWebSearchTurn(msgspec.Struct):
     request: GenerateReqInput | None = None
 
 
-class _ClosingStreamingResponse(StreamingResponse):
-    """Close the body iterator however streaming ends.
-
-    Starlette leaves the iterator suspended when a send fails, and on ASGI
-    spec >= 2.4 it also skips the background task, so nothing would abort the
-    request until the generator is garbage collected.
-    """
-
-    async def stream_response(self, send) -> None:
-        try:
-            await super().stream_response(send)
-        finally:
-            await self.body_iterator.aclose()
+_ClosingStreamingResponse = ClosingStreamingResponse
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -4182,28 +4176,31 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             request._is_anthropic_messages = True
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
+        aborter = ExactOwnedRequestAborter(
+            tokenizer_manager=self.tokenizer_manager,
+            request_obj=adapted_request,
+        )
         generator = self._generate_chat_stream(
-            adapted_request, request, raw_request, wire=wire_response
+            adapted_request,
+            request,
+            raw_request,
+            wire=wire_response,
+            aborter=aborter,
         )
 
         # Kick-start the generator to trigger validation before HTTP 200 is sent.
         # If validation fails (e.g., context length exceeded), we can still return
         # a proper HTTP 400 error response instead of streaming it as SSE payload.
         try:
-            first_chunk = await generator.__anext__()
+            body_iterator = await prepull_sse_stream(
+                generator,
+                on_abort=aborter.abort,
+            )
         except ValueError as e:
             return self.create_error_response(str(e))
 
-        async def prepend_first_chunk():
-            try:
-                yield first_chunk
-                async for chunk in generator:
-                    yield chunk
-            finally:
-                await generator.aclose()
-
         return _ClosingStreamingResponse(
-            prepend_first_chunk(),
+            body_iterator,
             media_type="text/event-stream",
             # The first chunk is out, so the wire has seen the first engine event.
             headers=wire_response.headers() or None,
@@ -4218,6 +4215,7 @@ class OpenAIServingChat(OpenAIServingBase):
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
+        aborter: ExactOwnedRequestAborter | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate streaming chat completion response"""
         created = int(time.time())
@@ -4319,8 +4317,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     i: _InlineThinkSplitter(end_token, True) for i in range(request.n)
                 }
             stop_token_ids = request.stop_token_ids
+            content = None
 
             async for content in stream:
+                if aborter is not None:
+                    aborter.observe(content)
                 index = content.get("index", 0)
 
                 prompt_tokens[index] = self._reported_prompt_tokens(
@@ -4393,6 +4394,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     # /abort_request or session lifecycle cleanup) falls through
                     # to the normal chunk path, matching the non-stream behavior
                     # in tokenizer_manager._handle_abort_finish_reason.
+                    if finish_reason_type == "abort":
+                        maybe_raise_prestream_503(
+                            content,
+                            stream_started=stream_started,
+                            aborter=aborter,
+                            tokenizer_manager=self.tokenizer_manager,
+                            request_obj=adapted_request,
+                        )
                     if finish_reason_type == "abort" and isinstance(
                         finish_reason.get("status_code"), HTTPStatus
                     ):
@@ -4599,7 +4608,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
 
             # Additional usage chunk
-            if include_usage:
+            if include_usage and content is not None:
                 # Multimodal tokens are per-prompt (input side), so aggregate
                 # once per prompt (first choice), matching prompt/cached semantics.
                 total_image_tokens = sum(
