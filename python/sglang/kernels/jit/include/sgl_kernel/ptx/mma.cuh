@@ -1,4 +1,4 @@
-// Warp-level matrix ops: ldmatrix and mma.sync (PTX ISA 9.7.14).
+// Warp and warpgroup matrix operations.
 
 #pragma once
 
@@ -37,6 +37,30 @@ SGL_DEVICE void mma_m16n8k16_bf16(float (&d)[4], const A& a, const B& b) {
       "{%0, %1, %2, %3};"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(ra[0]), "r"(ra[1]), "r"(ra[2]), "r"(ra[3]), "r"(rb[0]), "r"(rb[1]));
+}
+
+/// Order register accesses before warpgroup MMA.
+SGL_DEVICE void wgmma_fence() {
+  asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+}
+
+/// Multiply two E4M3 tiles in shared memory. The first k32 step clears the FP32 accumulator.
+template <bool Accumulate>
+SGL_DEVICE void wgmma_m64n8k32_e4m3(float (&d)[4], uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 {%0,%1,%2,%3}, %4, %5, %6, 1, 1;"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "l"(a), "l"(b), "n"(Accumulate ? 1 : 0)
+               : "memory");
+}
+
+/// Commit all prior uncommitted warpgroup MMA instructions.
+SGL_DEVICE void wgmma_commit_group() {
+  asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+}
+
+/// Wait for all groups. Tie the accumulator to the wait to prevent early use.
+SGL_DEVICE void wgmma_wait_group(float (&d)[4]) {
+  asm volatile("wgmma.wait_group.sync.aligned 0;" : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])::"memory");
 }
 
 }  // namespace sglang::device::ptx

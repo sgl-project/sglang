@@ -116,6 +116,18 @@ SGL_DEVICE void cp_async_16B_hint(Addr dst, const void* src, uint64_t policy) {
                : "memory");
 }
 
+/// Commit this thread's current batch of cp.async copies, including an empty batch.
+SGL_DEVICE void cp_async_commit_group() {
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+/// Wait until at most Pending committed groups remain in flight.
+template <int Pending>
+SGL_DEVICE void cp_async_wait_group() {
+  static_assert(0 <= Pending && Pending <= 7);
+  asm volatile("cp.async.wait_group %0;" ::"n"(Pending) : "memory");
+}
+
 /// Waits for all of this thread's prior cp.async copies (committed or not).
 SGL_DEVICE void cp_async_wait_all() {
   asm volatile("cp.async.wait_all;" ::: "memory");
