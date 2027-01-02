@@ -72,6 +72,7 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+from sglang.srt.speculative.dflare_fusion import DFlareFusion
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -1323,6 +1324,7 @@ class DFlashDraftModel(nn.Module):
     The checkpoint provides:
       - transformer weights for `layers.*`
       - `fc.weight`, `hidden_norm.weight` for projecting target context features
+      - `fusion.gate_weight` [captures, target_hidden_size] for DFlare
       - `norm.weight` for final normalization
       - optional `lm_head.*` when `has_own_lm_head` is enabled
 
@@ -1506,10 +1508,7 @@ class DFlashDraftModel(nn.Module):
             self.hc_mixer = None
             self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
-        # Project per-token target context features:
-        # concat(K * target_hidden_size) -> hidden_size,
-        # where K is the number of target-layer feature tensors concatenated per token
-        # (not necessarily equal to num_layers).
+        # The number of captured target layers can differ from the draft depth.
         if draft_config.num_target_layers is not None:
             target_num_layers = int(draft_config.num_target_layers)
         elif draft_config.target_layer_ids is not None:
@@ -1519,9 +1518,18 @@ class DFlashDraftModel(nn.Module):
         target_layer_ids = draft_config.resolve_target_layer_ids(
             target_num_layers=target_num_layers, draft_num_layers=num_layers
         )
-        num_context_features = len(target_layer_ids)
+        self.num_context_features = len(target_layer_ids)
+        self.fusion = None
+        self._fc_input_size = self.num_context_features * self.target_hidden_size
+        if draft_config.is_dflare:
+            if type(self) is not DFlashDraftModel:
+                raise ValueError("DFlare fusion requires DFlashDraftModel.")
+            self.fusion = DFlareFusion(
+                num_layers=self.num_context_features,
+                hidden_size=self.target_hidden_size,
+            )
+            self._fc_input_size = self.target_hidden_size
 
-        self.num_context_features = int(num_context_features)
         fc_prefix = f"{prefix}.fc" if prefix else "fc"
         self._fc_is_quantized = self.quantizable and _is_linear_quantized(
             quant_config, fc_prefix
@@ -1531,7 +1539,7 @@ class DFlashDraftModel(nn.Module):
         self._fc_ag_comm = None
         if self._fc_is_quantized:
             self.fc = ReplicatedLinear(
-                self.num_context_features * self.target_hidden_size,
+                self._fc_input_size,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
@@ -1540,7 +1548,7 @@ class DFlashDraftModel(nn.Module):
         elif self.fc_tp_columns is not None:
             start, end = self.fc_tp_columns
             self.fc = nn.Linear(
-                self.num_context_features * self.target_hidden_size,
+                self._fc_input_size,
                 end - start,
                 bias=False,
             )
@@ -1566,7 +1574,7 @@ class DFlashDraftModel(nn.Module):
                     self._fc_ag_comm = lease
         else:
             self.fc = nn.Linear(
-                self.num_context_features * self.target_hidden_size,
+                self._fc_input_size,
                 hidden_size,
                 bias=False,
             )
@@ -1648,6 +1656,9 @@ class DFlashDraftModel(nn.Module):
 
     @property
     def target_hidden_width(self) -> int:
+        if self.fusion is not None:
+            # Aux graph inputs contain all captures, before fusion.
+            return self.num_context_features * self.target_hidden_size
         return int(self.fc.input_size if self._fc_is_quantized else self.fc.in_features)
 
     def supports_stacked_mla_context_kv(self) -> bool:
@@ -1662,9 +1673,11 @@ class DFlashDraftModel(nn.Module):
         )
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+        """Project target-layer captures into the draft context."""
         expected = self.target_hidden_width
-        if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
+        if self.fusion is not None:
+            target_hidden = self.fusion(target_hidden)
+        elif target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
                 f"Expected shape [N, {expected}] "
@@ -1894,11 +1907,19 @@ class DFlashDraftModel(nn.Module):
                     # Ignore unexpected weights (e.g., HF rotary caches).
                     continue
                 param = params_dict[resolved_name]
+                if (
+                    resolved_name == "fusion.gate_weight"
+                    and loaded_weight.shape != param.shape
+                ):
+                    raise ValueError(
+                        f"DFlare gate_weight shape mismatch: expected {tuple(param.shape)}, "
+                        f"got {tuple(loaded_weight.shape)}."
+                    )
                 if resolved_name.endswith("fc.weight"):
                     if self._fc_is_quantized:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.target_hidden_size),
+                            self._fc_input_size,
                         )
                         loaded_shape = _logical_linear_weight_shape(
                             param,
@@ -1912,7 +1933,7 @@ class DFlashDraftModel(nn.Module):
                     elif self.fc_tp_columns is not None:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.target_hidden_size),
+                            self._fc_input_size,
                         )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
@@ -1952,6 +1973,16 @@ class DFlashDraftModel(nn.Module):
             if missing:
                 raise ValueError(
                     f"DFLASH checkpoint is missing weights: {sorted(missing)}."
+                )
+        if self.fusion is not None and not self._checkpoint_loaded:
+            missing = {
+                "fusion.gate_weight",
+                "fc.weight",
+                "hidden_norm.weight",
+            } - loaded_params
+            if missing:
+                raise ValueError(
+                    f"DFlare checkpoint is missing weights: {sorted(missing)}."
                 )
         if self.own_lm_head is not None and not self._own_lm_head_loaded:
             required_head = {
@@ -2030,6 +2061,8 @@ class DFlashDraftModel(nn.Module):
     def begin_full_weight_load(self) -> None:
         """Start a load that carries the whole checkpoint."""
         self._last_loaded_params = set()
+        if type(self) is DFlashDraftModel and self.fusion is not None:
+            self._checkpoint_loaded = False
 
     def validate_loaded_weights(self) -> None:
         """Check that a full checkpoint load provided the width adapters."""

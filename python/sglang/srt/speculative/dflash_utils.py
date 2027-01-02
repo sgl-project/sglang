@@ -69,6 +69,7 @@ else:
 
 
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
+_DFLARE_FUSION_TYPES = ("dflare", "adaptive_cross_layer")
 _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 
 logger = logging.getLogger(__name__)
@@ -604,6 +605,18 @@ class DFlashDraftConfig:
     corrector: Optional[dict] = None
     # A narrow draft's target width; None means the draft's own hidden_size.
     target_hidden_size: Optional[int] = None
+    fusion_type: Optional[str] = None
+
+    @property
+    def is_dflare(self) -> bool:
+        return self.fusion_type in _DFLARE_FUSION_TYPES
+
+    def validate_dflare_capture(self, captured: Optional[List[int]]) -> None:
+        if captured != self.target_layer_ids:
+            raise ValueError(
+                f"DFlare target_layer_ids={self.target_layer_ids} "
+                f"do not match the target capture order {captured}."
+            )
 
     @property
     def is_domino(self) -> bool:
@@ -760,6 +773,20 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         "target_layer_ids",
         _cfg_get(draft_hf_config, "target_layer_ids", None),
     )
+    fusion_type = dflash_cfg.get(
+        "fusion_type", _cfg_get(draft_hf_config, "fusion_type", None)
+    )
+    if fusion_type in _DFLARE_FUSION_TYPES:
+        # Target hooks emit features in model traversal order, once per layer.
+        if (
+            not isinstance(layer_ids, (list, tuple))
+            or not layer_ids
+            or any(type(i) is not int or i < 0 for i in layer_ids)
+            or any(a >= b for a, b in zip(layer_ids, layer_ids[1:]))
+        ):
+            raise ValueError(
+                "DFlare requires strictly increasing non-negative integer target_layer_ids."
+            )
     parsed_target_layer_ids: Optional[List[int]]
     if layer_ids is None:
         parsed_target_layer_ids = None
@@ -933,6 +960,7 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         raise ValueError("DFLASH corrector requires a Domino transformer head.")
 
     return DFlashDraftConfig(
+        fusion_type=fusion_type,
         num_hidden_layers=num_hidden_layers,
         num_target_layers=num_target_layers,
         block_size=block_size,
