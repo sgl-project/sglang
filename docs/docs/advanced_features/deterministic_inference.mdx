@@ -111,6 +111,12 @@ sglang serve \
   </tbody>
 </table>
 
+### Rescoring Qwen4 rollouts on Hopper
+
+On SM90 with BF16 queries and a BF16 KV cache, use `--enable-deterministic-inference` with `--decode-attention-backend triton` to run ordinary Qwen sparse attention (QSA) decode through the paged Triton prefill kernel. This also applies when `--attention-backend triton` sets both phases. Leave speculative decoding off.
+
+This option helps compare generated token scores with a prefill over the same history. The default FA3 decode can be repeatable and still round differently from prefill. Selecting Triton can affect decode speed. Other operations, including Gated DeltaNet state updates, can still change end-to-end logprobs.
+
 ### Example Configurations
 
 #### Qwen3-8B
