@@ -56,8 +56,9 @@ def _clipped_swiglu_quant(
     limit: float,
     group_list: Optional[torch.Tensor] = None,
     group_list_type: int = 1,
+    clamp_after_silu: bool = False,
 ):
-    """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
+    """Clipped SwiGLU followed by row-wise dynamic int8 quantization for GMM2."""
     if group_list is not None:
         if group_list_type not in (0, 1):
             raise ValueError("group_list_type must be cumulative (0) or counts (1)")
@@ -75,7 +76,10 @@ def _clipped_swiglu_quant(
         # and reduction, so stale NaNs cannot leak into graph-padded outputs.
         hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
     gate, up = hidden_states.float().chunk(2, dim=-1)
-    values = F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
+    if clamp_after_silu:
+        values = F.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
+    else:
+        values = F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
     scale = (values.abs().amax(-1) / 127.0).clamp_min(1e-30)
     # Same nearest-integer convention as the existing DeepEP swiglu_quant.
     quantized = torch.floor(values / scale.unsqueeze(-1) + 0.5).clamp(-128, 127)
@@ -83,12 +87,21 @@ def _clipped_swiglu_quant(
 
 
 class NPUSwigluQuant(BaseActivation):
-    def __init__(self, swiglu_limit: Optional[float] = None):
+    def __init__(
+        self,
+        swiglu_limit: Optional[float] = None,
+        clamp_limit: Optional[float] = None,
+    ):
         self.swiglu_limit = swiglu_limit
+        self.clamp_limit = clamp_limit
 
     def _apply_activation(self, hidden_states: torch.Tensor):
         if self.swiglu_limit is not None:
             return _clipped_swiglu_quant(hidden_states, self.swiglu_limit)
+        if self.clamp_limit is not None:
+            return _clipped_swiglu_quant(
+                hidden_states, self.clamp_limit, clamp_after_silu=True
+            )
         hidden_states, swiglu_out_scale = torch.ops.npu.npu_dequant_swiglu_quant(
             hidden_states,
             quant_mode=1,
@@ -110,6 +123,7 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         limit: Optional[float] = None,
         swiglu_limit: Optional[float] = None,
         fused_limit: bool = False,
+        clamp_after_silu_limit: Optional[float] = None,
     ):
         self.need_quant = need_quant
         self.alpha = alpha
@@ -120,12 +134,21 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         self.fused_limit = fused_limit
         self._use_oai = alpha is not None and limit is not None
         self._fused_clipped_quant = None
+        self._clamp_after_silu_limit = (
+            float(clamp_after_silu_limit)
+            if clamp_after_silu_limit is not None
+            else None
+        )
+        if self._clamp_after_silu_limit is not None:
+            assert need_quant and not self._use_oai and swiglu_limit is None
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
         if swiglu_limit is not None and not fused_limit:
             from sgl_kernel_npu.operators.activation import swiglu_quant
 
             self._fused_clipped_quant = swiglu_quant
+            return
+        if self._clamp_after_silu_limit is not None:
             return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
@@ -161,6 +184,14 @@ class NPUSwigluDeepEPKernel(BaseActivation):
                 )
             return _clipped_swiglu_quant(
                 hidden_states, self.swiglu_limit, group_list, group_list_type
+            )
+        if self._clamp_after_silu_limit is not None:
+            return _clipped_swiglu_quant(
+                hidden_states,
+                self._clamp_after_silu_limit,
+                group_list,
+                group_list_type,
+                clamp_after_silu=True,
             )
         if self._use_oai:
             hidden_states, per_token_scale = self._kernel(

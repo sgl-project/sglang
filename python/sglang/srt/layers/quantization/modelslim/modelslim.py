@@ -547,6 +547,22 @@ class ModelSlimConfig(QuantizationConfig):
         for candidate in list(candidates):
             if ".mlp." in candidate:
                 candidates.append(candidate.replace(".mlp.", ".block_sparse_moe."))
+        # BailingMoE-v3 passes the layer prefix without ".mlp" to its MLP/MoE
+        # submodules, while ModelSlim checkpoints key them under "...mlp.*".
+        for candidate in list(candidates):
+            if ".mlp." not in candidate and ".block_sparse_moe." not in candidate:
+                for suffix in (
+                    ".experts",
+                    ".shared_experts.",
+                    ".gate_up_proj",
+                    ".gate_proj",
+                    ".up_proj",
+                    ".down_proj",
+                ):
+                    idx = candidate.find(suffix)
+                    if idx != -1:
+                        candidates.append(candidate[:idx] + ".mlp" + candidate[idx:])
+                        break
 
         for candidate in list(candidates):
             if candidate.startswith("model.language_model."):
@@ -1065,21 +1081,23 @@ class ModelSlimConfig(QuantizationConfig):
             ("w1", "w3", "w2"),
         ]
 
-        for projection_names in naming_conventions:
-            projection_prefixes = [
-                f"{prefix}.0.{projection_name}" for projection_name in projection_names
-            ]
-            if all(
-                projection_prefix + ".weight" in self.quant_description
-                for projection_prefix in projection_prefixes
-            ):
-                fused_mapping = {
-                    expert_name: [
-                        f"{expert_name}.0.{projection_name}"
-                        for projection_name in projection_names
-                    ]
-                }
-                return self.is_layer_skipped(prefix, fused_mapping)
+        for candidate in self._quant_prefix_candidates(prefix):
+            for projection_names in naming_conventions:
+                projection_prefixes = [
+                    f"{candidate}.0.{projection_name}"
+                    for projection_name in projection_names
+                ]
+                if all(
+                    projection_prefix + ".weight" in self.quant_description
+                    for projection_prefix in projection_prefixes
+                ):
+                    fused_mapping = {
+                        expert_name: [
+                            f"{expert_name}.0.{projection_name}"
+                            for projection_name in projection_names
+                        ]
+                    }
+                    return self.is_layer_skipped(candidate, fused_mapping)
 
         return False
 
