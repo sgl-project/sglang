@@ -504,6 +504,62 @@ def safe_literal_eval(value: str) -> Any:
     return _run_ast_quiet(ast.literal_eval, value)
 
 
+def _escape_ctrl_chars_in_strings(text: str) -> str:
+    """Escape raw control chars inside string literals of pythonic text."""
+    out: List[str] = []
+    delimiter: Optional[str] = None
+    raw_string = False
+    index, length = 0, len(text)
+    while index < length:
+        if delimiter is None:
+            delimiter = next(
+                (
+                    candidate
+                    for candidate in ("'''", '"""', "'", '"')
+                    if text.startswith(candidate, index)
+                ),
+                None,
+            )
+            if delimiter is not None:
+                prefix_start = index
+                while prefix_start > 0 and text[prefix_start - 1].isalpha():
+                    prefix_start -= 1
+                raw_string = "r" in text[prefix_start:index].lower()
+                out.append(delimiter)
+                index += len(delimiter)
+                continue
+            out.append(text[index])
+            index += 1
+            continue
+
+        if text.startswith(delimiter, index):
+            out.append(delimiter)
+            index += len(delimiter)
+            delimiter = None
+            raw_string = False
+            continue
+        if text[index] == "\\" and index + 1 < length:
+            out.append(text[index : index + 2])
+            index += 2
+            continue
+
+        char = text[index]
+        if raw_string:
+            out.append(char)
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif char == "\x00":
+            out.append("\\x00")
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def safe_ast_parse(source: str) -> ast.Module:
     return _run_ast_quiet(ast.parse, source)
 

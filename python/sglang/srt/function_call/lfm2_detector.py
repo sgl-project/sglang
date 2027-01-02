@@ -33,7 +33,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import safe_ast_parse
+from sglang.srt.function_call.utils import (
+    _escape_ctrl_chars_in_strings,
+    safe_ast_parse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -214,46 +217,6 @@ def _escape_nested_quotes_in_strings(text: str) -> Tuple[str, bool]:
             return winners[0], True
         return text, False
     return text, False
-
-
-def _escape_ctrl_chars_in_strings(text: str) -> str:
-    """Escape raw control chars inside string literals of pythonic text.
-
-    Models frequently place raw newlines inside a string argument (multi-line
-    shell commands), which is invalid Python, and a NUL byte anywhere makes
-    ``ast.parse`` raise ``ValueError``. Escaping ``\\n``/``\\r``/``\\t``/
-    ``\\x00`` only inside string literals makes the text parseable while the
-    escape sequences evaluate back to the exact original value.
-    """
-    out: List[str] = []
-    quote: Optional[str] = None
-    index, length = 0, len(text)
-    while index < length:
-        char = text[index]
-        if quote is None:
-            if char in {"'", '"'}:
-                quote = char
-            out.append(char)
-        elif char == "\\" and index + 1 < length:
-            out.append(char)
-            out.append(text[index + 1])
-            index += 2
-            continue
-        elif char == quote:
-            quote = None
-            out.append(char)
-        elif char == "\n":
-            out.append("\\n")
-        elif char == "\r":
-            out.append("\\r")
-        elif char == "\t":
-            out.append("\\t")
-        elif char == "\x00":
-            out.append("\\x00")
-        else:
-            out.append(char)
-        index += 1
-    return "".join(out)
 
 
 def _normalize_leading_zero_ints(text: str) -> str:
