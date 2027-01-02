@@ -610,6 +610,15 @@ class TestSchedulerFlatAssembly(CustomTestCase):
             nested.logprob.input_top_logprobs_idx, [None] + _SCHED_IDX_ROWS[:-1]
         )
 
+    def test_prompt_ids_keep_the_last_vocab_id(self):
+        """Prompt logprobs report each vocabulary id as itself, the last one
+        included, and multimodal pad values beyond the vocabulary as 0."""
+        req = self._make_req(flat=False)
+        # The stub vocabulary ends at 999_999.
+        req.origin_input_ids = array("q", [1, 999_999, 1_000_000, 1 << 40, 2])
+        self._run_prefill(req, [3, 2])
+        self.assertEqual(req.logprob.input_token_logprobs_idx, [1, 999_999, 0, 0, 2])
+
     def test_move_logprobs_to_cpu_keeps_flat_requests_top_logprob_spans(self):
         # Top-logprob spans become rows, except a flat request's, which the
         # scheduler assembles into arrays.
