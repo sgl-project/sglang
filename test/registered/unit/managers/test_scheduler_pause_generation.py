@@ -48,7 +48,10 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.scheduler_pp_mixin import (
+    SchedulerPPMixin,
+    pp_microbatches_drained,
+)
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -956,6 +959,21 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         )
         self.assertIsNone(req.kv.retraction_backup)
         retirer.send_abort_output.assert_called_once()
+
+    def test_pp_paused_prefill_blocks_idle_until_finished(self):
+        """A paused prefill blocks idle only while its history holds a live request."""
+        req = self._make_req("paused")
+        prefill = ScheduleBatch(reqs=[req], forward_mode=ForwardMode.EXTEND)
+        running = [ScheduleBatch(reqs=[]), ScheduleBatch(reqs=[])]
+
+        def drained():
+            return pp_microbatches_drained(
+                running_mbs=running, mbs=[None, None], last_mbs=[prefill, None]
+            )
+
+        self.assertFalse(drained())
+        req.finished_reason = FINISH_LENGTH(1)
+        self.assertTrue(drained())
 
     def test_pp_retract_waits_for_in_flight_then_retracts_every_micro_batch(self):
         class StopLoop(Exception):

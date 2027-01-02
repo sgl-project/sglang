@@ -113,6 +113,21 @@ _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 _PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
 
 
+def pp_microbatches_drained(
+    *,
+    running_mbs: list[ScheduleBatch],
+    mbs: list[ScheduleBatch | None],
+    last_mbs: list[ScheduleBatch | None],
+) -> bool:
+    # A paused prefill can live only in last_mbs. HiSparse can leave
+    # finished requests there because it skips the usual last_batch filter.
+    return (
+        all(mb.is_empty() for mb in running_mbs)
+        and all(mb is None or mb.is_empty() for mb in mbs)
+        and all(req.finished() for mb in last_mbs if mb is not None for req in mb.reqs)
+    )
+
+
 def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
     # Snapshot prepared lengths: Req fields may change during result processing.
     return (
