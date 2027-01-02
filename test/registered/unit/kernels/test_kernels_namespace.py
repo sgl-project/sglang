@@ -347,6 +347,7 @@ def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
         ("attention.sparse_gqa_prefill_sm120", "sparse_gqa_prefill_sm120"),
         ("gemm.hc_norm_mix_sm120", "hc_mix_sm120"),
         ("gemm.hc_mix_sm120", "hc_mix_sm120"),
+        ("kvcache.nvfp4_store_kv_cache", "nvfp4_store_kv_cache"),
         ("moe.routed_bf16_sm120", "routed_bf16_sm120"),
     ],
 )

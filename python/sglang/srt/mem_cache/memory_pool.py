@@ -3738,12 +3738,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         loc, _, _ = unwrap_write_loc(loc_info)
         local_layer_id = layer_id - self.start_layer
         k_scale, v_scale = self._quantized_scales(global_layer_id, k_scale, v_scale)
-        native_scale_kwargs = {}
+        extra_kwargs = {}
         if self.native_k_scale_buffer is not None:
-            native_scale_kwargs = {
-                "native_k_scale_buffer": self.native_k_scale_buffer[local_layer_id],
-                "native_v_scale_buffer": self.native_v_scale_buffer[local_layer_id],
-            }
+            extra_kwargs["native_k_scale_buffer"] = self.native_k_scale_buffer[
+                local_layer_id
+            ]
+            extra_kwargs["native_v_scale_buffer"] = self.native_v_scale_buffer[
+                local_layer_id
+            ]
+        # Slot 0 is the pool's reserved CUDA-graph padding sink; skip duplicate
+        # writes there during NVFP4 quantization/storage.
+        if self.quant_method.name == "nvfp4":
+            extra_kwargs["reserved_skip_index"] = 0
         self.quant_method.quantize_and_store(
             self.k_buffer[local_layer_id],
             self.v_buffer[local_layer_id],
@@ -3762,7 +3768,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             cache_v,
             k_scale,
             v_scale,
-            **native_scale_kwargs,
+            **extra_kwargs,
         )
 
     def get_raw_kv_buffer(

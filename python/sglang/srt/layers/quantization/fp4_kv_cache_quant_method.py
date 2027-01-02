@@ -43,6 +43,7 @@ from torch import Tensor
 
 from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_MAX
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import is_sm120
 
 
 class KVCacheAttentionPhase(str, Enum):
@@ -440,6 +441,125 @@ class CPUFP8KVCacheMethod(KVCacheQuantMethodBase):
         return head_num * head_dim * num_layers * kv_size * 2
 
 
+_NVFP4_BYTE_DTYPES = tuple(
+    dtype
+    for dtype in (
+        torch.uint8,
+        torch.float8_e4m3fn,
+        getattr(torch, "float4_e2m1fn_x2", None),
+    )
+    if dtype is not None
+)
+
+
+def _is_nvfp4_global_scale(scale, device: torch.device) -> bool:
+    return (
+        isinstance(scale, Tensor)
+        and scale.device == device
+        and scale.dtype == torch.float32
+        and scale.ndim <= 1
+        and scale.numel() == 1
+    )
+
+
+def _validate_nvfp4_buffer(
+    name: str, buf: Tensor, expected_shape: tuple[int, ...], device: torch.device
+) -> None:
+    if (
+        buf.shape != expected_shape
+        or buf.device != device
+        or buf.dtype not in _NVFP4_BYTE_DTYPES
+        or not buf.is_contiguous()
+    ):
+        raise ValueError(
+            f"{name} must be a contiguous NVFP4 byte buffer of shape "
+            f"{expected_shape} on {device}, got shape={buf.shape}, "
+            f"dtype={buf.dtype}, stride={buf.stride()}, device={buf.device}."
+        )
+
+
+def _validate_nvfp4_store_buffers(
+    cache_k: Tensor,
+    cache_v: Tensor,
+    loc: Tensor,
+    k_buffer: Tensor,
+    v_buffer: Tensor,
+    k_scale_buffer: Optional[Tensor],
+    v_scale_buffer: Optional[Tensor],
+    native_k_scale_buffer: Optional[Tensor],
+    native_v_scale_buffer: Optional[Tensor],
+    page_size: int,
+) -> None:
+    if (
+        cache_k.ndim != 3
+        or cache_v.shape != cache_k.shape
+        or cache_v.device != cache_k.device
+    ):
+        raise ValueError(
+            f"NVFP4 K/V inputs must be matching 3D tensors on one device, got "
+            f"K=({cache_k.shape}, {cache_k.device}), V=({cache_v.shape}, {cache_v.device})."
+        )
+    num_tokens, heads, head_dim = cache_k.shape
+    if head_dim <= 0 or head_dim % NVFP4KVCacheMethod.SCALE_BLOCK_SIZE != 0:
+        raise ValueError(
+            f"NVFP4 KV cache requires head_dim divisible by "
+            f"{NVFP4KVCacheMethod.SCALE_BLOCK_SIZE}, got {head_dim}."
+        )
+    device = cache_k.device
+    if loc.ndim != 1 or loc.numel() != num_tokens or loc.device != device:
+        raise ValueError(
+            f"loc must be a 1D tensor of length {num_tokens} on {device}, got "
+            f"shape={loc.shape}, device={loc.device}."
+        )
+    if (k_scale_buffer is None) != (v_scale_buffer is None):
+        raise ValueError("Linear NVFP4 K/V scale buffers must be provided together.")
+    if (native_k_scale_buffer is None) != (native_v_scale_buffer is None):
+        raise ValueError("Native NVFP4 K/V scale buffers must be provided together.")
+    has_linear = k_scale_buffer is not None
+    has_native = native_k_scale_buffer is not None
+    if not (has_linear or has_native):
+        raise ValueError("At least one NVFP4 scale layout must be selected.")
+
+    if k_buffer.ndim != 3:
+        raise ValueError(f"k_buffer must be 3D, got shape={k_buffer.shape}.")
+    num_slots = k_buffer.shape[0]
+    if num_slots <= 0:
+        raise ValueError(f"NVFP4 KV pool must have positive slots, got {num_slots}.")
+    expected_data_shape = (num_slots, heads, head_dim // 2)
+    _validate_nvfp4_buffer("k_buffer", k_buffer, expected_data_shape, device)
+    _validate_nvfp4_buffer("v_buffer", v_buffer, expected_data_shape, device)
+
+    scale_dim = head_dim // NVFP4KVCacheMethod.SCALE_BLOCK_SIZE
+    if has_linear:
+        expected_linear_shape = (num_slots, heads, scale_dim)
+        _validate_nvfp4_buffer(
+            "k_scale_buffer", k_scale_buffer, expected_linear_shape, device
+        )
+        _validate_nvfp4_buffer(
+            "v_scale_buffer", v_scale_buffer, expected_linear_shape, device
+        )
+
+    if has_native:
+        if page_size <= 0 or num_slots % page_size != 0:
+            raise ValueError(
+                f"Native NVFP4 pool slots ({num_slots}) must be divisible by "
+                f"page_size ({page_size})."
+            )
+        expected_native_shape = (num_slots // page_size, heads, page_size, scale_dim)
+        _validate_nvfp4_buffer(
+            "native_k_scale_buffer",
+            native_k_scale_buffer,
+            expected_native_shape,
+            device,
+        )
+        _validate_nvfp4_buffer(
+            "native_v_scale_buffer",
+            native_v_scale_buffer,
+            expected_native_shape,
+            device,
+        )
+
+
 class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
     """NVFP4 two-level scaling: global FP32 + per-block FP8 E4M3.
 
@@ -687,7 +807,55 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         v_scale=None,
         native_k_scale_buffer: Optional[Tensor] = None,
         native_v_scale_buffer: Optional[Tensor] = None,
+        reserved_skip_index: int = -1,
     ) -> None:
+        _validate_nvfp4_store_buffers(
+            cache_k,
+            cache_v,
+            loc,
+            k_buffer,
+            v_buffer,
+            k_scale_buffer,
+            v_scale_buffer,
+            native_k_scale_buffer,
+            native_v_scale_buffer,
+            self.page_size,
+        )
+        if cache_k.shape[0] == 0:
+            return
+
+        if (
+            cache_k.is_cuda
+            and is_sm120()
+            and native_k_scale_buffer is None
+            and k_scale_buffer is not None
+            and cache_k.dtype == cache_v.dtype == torch.bfloat16
+            and cache_k.shape[-1] in (64, 128, 256)
+            and cache_k.stride(-1) == cache_v.stride(-1) == 1
+            and loc.dtype in (torch.int32, torch.int64)
+            and _is_nvfp4_global_scale(k_scale, cache_k.device)
+            and _is_nvfp4_global_scale(v_scale, cache_k.device)
+            and k_buffer.data_ptr() % 8 == 0
+            and v_buffer.data_ptr() % 8 == 0
+        ):
+            from sglang.kernels.ops.kvcache.nvfp4_store_kv_cache import (
+                nvfp4_store_kv_cache,
+            )
+
+            nvfp4_store_kv_cache(
+                cache_k,
+                cache_v,
+                loc,
+                k_buffer,
+                v_buffer,
+                k_scale_buffer,
+                v_scale_buffer,
+                k_scale,
+                v_scale,
+                reserved_skip_index=reserved_skip_index,
+            )
+            return
+
         from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
         from sglang.srt.layers.quantization.nvfp4_kv_cache import (
             store_nvfp4_kv_cache,
@@ -718,6 +886,7 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
             native_k_scale_buffer,
             native_v_scale_buffer,
             self.page_size,
+            reserved_skip_index=reserved_skip_index,
         )
 
     def dequantize_prev_kv(
