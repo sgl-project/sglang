@@ -648,5 +648,7 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_live_scale",
     "model_forward_backend",
     "hicache_mamba_size",
+    "disaggregation_decode_prealloc_token_budget",
+    "disaggregation_decode_prealloc_ratio",
 )
 # fmt: on
