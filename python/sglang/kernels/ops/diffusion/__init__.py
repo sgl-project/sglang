@@ -305,6 +305,14 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
     "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
+    "lingbot_vla_qkv_qknorm_rope": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_prefix_causal_gqa": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_add_rmsnorm": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_silu_mul": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_add_adaptive_rmsnorm": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_action_rope_split_gqa_attn": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_router_topk4": "lingbot_vla.lingbot_vla_v2_triton",
+    "lingbot_vla_routed_experts_sm100": "lingbot_vla.lingbot_vla_v2_triton",
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_bf16x3_linear": "gemm.magi2_bf16x3_linear_triton",
     "prepare_magi2_bf16x3_weight": "gemm.magi2_bf16x3_linear_triton",
@@ -807,6 +815,17 @@ for _symbol in (
 for _symbol in (
     "add_projection_bias",
     "nearest_upsample_nhwc",
+):
+    _register(_symbol, KernelBackend.TRITON)
+for _symbol in (
+    "lingbot_vla_qkv_qknorm_rope",
+    "lingbot_vla_prefix_causal_gqa",
+    "lingbot_vla_add_rmsnorm",
+    "lingbot_vla_silu_mul",
+    "lingbot_vla_add_adaptive_rmsnorm",
+    "lingbot_vla_action_rope_split_gqa_attn",
+    "lingbot_vla_router_topk4",
+    "lingbot_vla_routed_experts_sm100",
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
