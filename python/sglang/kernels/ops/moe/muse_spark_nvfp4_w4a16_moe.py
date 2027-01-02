@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import os
 from contextlib import nullcontext
 from typing import NamedTuple, Optional
 
@@ -85,19 +86,14 @@ class _BigParams(ctypes.Structure):
     )
 
 
-def _wgmma_src(widths):
-    """wgmma_rs<N> (m64nNk16 bf16, A from registers) for the kernels' `// @WGMMA_RS@` slot."""
-    src = ""
-    for n in widths:
-        d = ",".join(f"%{i}" for i in range(n // 2))
-        a = ",".join(f"%{n // 2 + i}" for i in range(4))
-        outs = ", ".join(f'"+f"(d[{i}])' for i in range(n // 2))
-        src += (
-            f"template <> DEVI void wgmma_rs<{n}>(float* d, const u32* a, u64 desc) {{\n"
-            f'  asm volatile("wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d}}}, {{{a}}}, %{n // 2 + 4}, 1, 1, 1, 0;"\n'
-            f'    : {outs}\n    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));\n}}\n'
-        )
-    return src
+@functools.cache
+def _wgmma_rs_src() -> str:
+    """Shared wgmma_rs<N> specializations for the kernels' `// @WGMMA_RS@` slot."""
+    path = os.path.join(
+        os.path.dirname(cu.__file__), "include", "sgl_kernel", "ptx", "wgmma_rs.cuh"
+    )
+    with open(path) as f:
+        return f.read()
 
 
 def is_supported(
@@ -126,7 +122,7 @@ class _Module:
             for c in (x[-2] for x in l)
         )
         src = cu.read_source("moe_w4a16.cuh").replace(
-            "// @WGMMA_RS@\n", _wgmma_src(range(24, 136, 8))
+            "// @WGMMA_RS@\n", _wgmma_rs_src()
         )
         self.module = cu.build_module(
             "moe_w4a16.cu",
@@ -146,7 +142,7 @@ class _Module:
             }
         )
         src = cu.read_source("moe_w4a16_big.cuh").replace(
-            "// @WGMMA_RS@\n", _wgmma_src(_BIG_WIDTHS)
+            "// @WGMMA_RS@\n", _wgmma_rs_src()
         )
         src = (
             "#define PFM_CASES "
