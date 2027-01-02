@@ -249,10 +249,17 @@ def validate_layernorm_sp(
         architecture in KIMI_K3_SP_ARCHITECTURES
         and speculative_algorithm in ("DFLASH", "DSPARK")
     )
-    if speculative_algorithm is not None and not gathers_aux_hidden_states:
+    # MTP reads no auxiliary states, only the final ones the exit gather returns.
+    is_glm5_next_mtp = (
+        architecture == "Glm5NextForConditionalGeneration"
+        and speculative_algorithm == "EAGLE"
+    )
+    if speculative_algorithm is not None and not (
+        gathers_aux_hidden_states or is_glm5_next_mtp
+    ):
         raise ValueError(
             "--enable-layernorm-sp supports speculative decoding only with "
-            "Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
+            "GLM-5.3-Flash MTP, Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
             "models/algorithms do not gather the sequence-sharded auxiliary "
             "hidden states."
         )
