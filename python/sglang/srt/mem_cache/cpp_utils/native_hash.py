@@ -37,13 +37,12 @@ def _load_native_hash_module() -> Any:
             name="hicache_hash_cpp_v2",
             sources=[f"{abs_path}/hash_binding.cpp"],
             extra_cflags=extra_cflags,
-            extra_ldflags=["-lcrypto"],
+            extra_ldflags=["-ldl"],
             with_cuda=False,
         )
     except Exception as exc:
         raise RuntimeError(
-            "Failed to build or load the HiCache native hash extension; it needs "
-            "OpenSSL headers and libcrypto (e.g. apt-get install libssl-dev)."
+            "Failed to build or load the HiCache native hash extension."
         ) from exc
 
 
