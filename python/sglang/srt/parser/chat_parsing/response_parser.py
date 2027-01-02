@@ -208,7 +208,6 @@ class ResponseParser:
         # match; for the implicit region it flips lazily on the first byte.
         self._current: str | None = self._implicit_name
         self._captures: dict[str, str] = {}
-        self._body: str = ""
         self._opened: bool = False
         # Where the open region's body starts, and the scan of it for closers inside its content
         self._region_start: int = 0
@@ -469,7 +468,6 @@ class ResponseParser:
             events.append({"type": "region_open", "field": self._current, "start": self._pos, "end": self._pos})
             self._opened = True
             self._region_start = self._pos
-        self._body += text
         # Prefix bytes held back as a possible delimiter belong to the prompt, not the chunk.
         text = text[max(0, self._prefix_len - self._pos) :]
         if text:
@@ -480,7 +478,6 @@ class ResponseParser:
         self._current = field.name
         self._captures = {k: v for k, v in m.groupdict().items() if v is not None}
         self._region_start = m.end()
-        self._body = ""
         self._opened = True
         events.append(
             {"type": "region_open", "field": field.name, "start": m.start(), "end": m.end(), "captures": dict(self._captures)}
@@ -495,7 +492,8 @@ class ResponseParser:
             return
         field = self._spec.fields[self._current]
         try:
-            value = process_field(self._body, field, self._captures, self._json_keys(field))
+            body = self._buffer[self._region_start : close_start]
+            value = process_field(body, field, self._captures, self._json_keys(field))
             if self._tool_params:
                 value = self._coerce_tool_calls(value, json_values=_json_valued(field))
             if field.join is not None and not isinstance(value, str):
@@ -549,6 +547,5 @@ class ResponseParser:
         self._captures = {}
         self._region_start = self._pos
         self._content_scan = None
-        self._body = ""
         self._opened = False
 # fmt: on
