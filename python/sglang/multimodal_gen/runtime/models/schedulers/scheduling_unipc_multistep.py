@@ -246,10 +246,13 @@ class UniPCMultistepScheduler(
         sigma_max: float | None = None,
         shift_terminal: float | None = None,
     ):
-        if self.config.use_beta_sigmas and not is_scipy_available():
-            raise ImportError(
-                "Make sure to install scipy if you want to use beta sigmas."
-            )
+        if self.config.use_beta_sigmas:
+            if not is_scipy_available():
+                raise ImportError(
+                    "Make sure to install scipy if you want to use beta sigmas."
+                )
+            # Load with the scheduler, ahead of the first request.
+            import scipy.stats  # noqa: F401
         if (
             sum(
                 [

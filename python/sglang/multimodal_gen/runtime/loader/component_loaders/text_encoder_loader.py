@@ -45,7 +45,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_confi
     QuantoInt8Config,
     inspect_quanto_int8_checkpoint,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
 from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
@@ -117,15 +116,15 @@ _ONLINE_ENCODER_QUANTIZATIONS = frozenset(
 )
 
 _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
-    "T5EncoderModel": transformers.T5EncoderModel,
-    "T5Model": transformers.T5EncoderModel,
-    "T5ForConditionalGeneration": transformers.T5EncoderModel,
-    "UMT5EncoderModel": transformers.UMT5EncoderModel,
-    "UMT5Model": transformers.UMT5EncoderModel,
-    "UMT5ForConditionalGeneration": transformers.UMT5EncoderModel,
-    "MT5EncoderModel": transformers.MT5EncoderModel,
-    "MT5Model": transformers.MT5EncoderModel,
-    "MT5ForConditionalGeneration": transformers.MT5EncoderModel,
+    "T5EncoderModel": "T5EncoderModel",
+    "T5Model": "T5EncoderModel",
+    "T5ForConditionalGeneration": "T5EncoderModel",
+    "UMT5EncoderModel": "UMT5EncoderModel",
+    "UMT5Model": "UMT5EncoderModel",
+    "UMT5ForConditionalGeneration": "UMT5EncoderModel",
+    "MT5EncoderModel": "MT5EncoderModel",
+    "MT5Model": "MT5EncoderModel",
+    "MT5ForConditionalGeneration": "MT5EncoderModel",
 }
 
 
@@ -218,6 +217,10 @@ def _get_srt_encoder_quant_config(
     return SrtFp8Config.from_config(config)
 
 
+def _is_gguf(quant_config: QuantizationConfig | None) -> bool:
+    return quant_config is not None and quant_config.get_name() == "gguf"
+
+
 def _get_encoder_quant_config(
     component_config: dict,
     component_model_path: str,
@@ -276,6 +279,8 @@ def _get_encoder_quant_config(
             parameter_name_mapper or (lambda name: name),
             dequantize_prefixes=dequantize_prefixes,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+
         return GGUFConfig(component_weights_path, tensor_meta)
 
     if (
@@ -497,7 +502,7 @@ def _require_quantized_encoder_layers(
     elif isinstance(quant_config, QuantoInt8Config):
         expected = quant_config.layer_prefixes
         selected = quant_config.selected
-    elif isinstance(quant_config, GGUFConfig):
+    elif _is_gguf(quant_config):
         expected = quant_config.quantized_prefixes
         selected = quant_config.selected
     else:
@@ -557,9 +562,9 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         """
         if config.is_encoder_decoder:
             for arch in config.architectures or []:
-                transformers_model_class = _TRANSFORMERS_ENCODER_ONLY_CLASSES.get(arch)
-                if transformers_model_class is not None:
-                    return transformers_model_class
+                class_name = _TRANSFORMERS_ENCODER_ONLY_CLASSES.get(arch)
+                if class_name is not None:
+                    return getattr(transformers, class_name)
         return transformers.AutoModel
 
     def load_native(
@@ -809,7 +814,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 )
             model.bind_encoder_tp_group(encoder_tp_group)
 
-            if isinstance(quant_config, GGUFConfig):
+            if _is_gguf(quant_config):
                 quant_config.retain_tensor_meta(
                     model.should_materialize_checkpoint_weight
                 )
@@ -822,7 +827,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 model._keep_checkpoint_mapping = True
 
             weights_to_load = {name for name, _ in model.named_parameters()}
-            if isinstance(quant_config, GGUFConfig):
+            if _is_gguf(quant_config):
                 checkpoint_weights = gguf_weights_iterator(
                     model_path,
                     quant_config.tensor_meta,
@@ -853,7 +858,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 if hasattr(quant_method, "process_weights_after_loading"):
                     quant_method.process_weights_after_loading(module)
 
-            if quant_config is not None and not isinstance(quant_config, GGUFConfig):
+            if quant_config is not None and not _is_gguf(quant_config):
                 postprocess_device: torch.device | None = local_torch_device
                 if isinstance(quant_config, (ComfyNvfp4Config, QuantoInt8Config)) or (
                     isinstance(quant_config, ConvRotInt8Config)

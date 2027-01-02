@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import os
+from typing import TYPE_CHECKING
 
 import requests
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import AutoTokenizer
 
 from sglang.kernels.ops.activation.activation import silu_and_mul
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
@@ -17,11 +17,13 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.models.encoders.mistral_3 import (
-    Ministral3ForCausalLM,
-)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.models.encoders.mistral_3 import (
+        Ministral3ForCausalLM,
+    )
 
 logger = init_logger(__name__)
 
@@ -53,6 +55,10 @@ def _normalize_device(device: torch.device) -> torch.device:
 
 
 def _can_use_ministral3_cuda_graph(model: nn.Module, device: torch.device) -> bool:
+    from sglang.multimodal_gen.runtime.models.encoders.mistral_3 import (
+        Ministral3ForCausalLM,
+    )
+
     if (
         not isinstance(model, Ministral3ForCausalLM)
         or torch.version.hip is not None
@@ -134,7 +140,7 @@ class _Ministral3CUDAGraphDecoder:
 
     def __init__(
         self,
-        model: Ministral3ForCausalLM,
+        model: "Ministral3ForCausalLM",
         device: torch.device,
         max_cache_len: int,
     ):
@@ -573,6 +579,12 @@ class PELoader(ComponentLoader):
             )
         logger.info(
             "PE model_max_length=%d (from tokenizer_config.json)", model_max_length
+        )
+
+        from transformers import AutoTokenizer
+
+        from sglang.multimodal_gen.runtime.models.encoders.mistral_3 import (
+            Ministral3ForCausalLM,
         )
 
         tokenizer = AutoTokenizer.from_pretrained(

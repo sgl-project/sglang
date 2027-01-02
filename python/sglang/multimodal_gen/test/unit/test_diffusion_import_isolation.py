@@ -70,9 +70,15 @@ import sglang.multimodal_gen.runtime.managers.scheduler
 import sglang.multimodal_gen.runtime.models.encoders.qwen3
 loaded = {
     "cache_dit",
+    "diffusers.models.modeling_utils",
+    "peft",
+    "scipy.stats",
+    "sglang.srt.hf_transformers.common",
     "sglang.srt.layers.layer_boundary",
     "sglang.srt.layers.quantization.auto_round",
     "torch._inductor.compile_fx",
+    "torchvision",
+    "transformers.modeling_utils",
 } & sys.modules.keys()
 assert not loaded, sorted(loaded)
 """

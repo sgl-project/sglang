@@ -79,7 +79,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
-from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import DiffusersPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
     stack_or_compose_fused_lora,
@@ -153,7 +152,8 @@ def get_updatable_modules(pipeline) -> dict[str, torch.nn.Module]:
     Works with both the native ComposedPipelineBase backend and the
     DiffusersPipeline wrapper.
     """
-    if isinstance(pipeline, DiffusersPipeline):
+    # By name because the module of DiffusersPipeline imports every diffusers model.
+    if getattr(pipeline, "pipeline_name", None) == "DiffusersPipeline":
         diffusers_pipe = pipeline.get_module("diffusers_pipeline")
         if diffusers_pipe is not None and diffusers_pipe.components is not None:
             raw = diffusers_pipe.components

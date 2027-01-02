@@ -8,20 +8,11 @@ import pkgutil
 import traceback
 from abc import ABC
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-import transformers
-from diffusers import AutoModel
 from torch import nn
-from transformers import (
-    AutoImageProcessor,
-    AutoProcessor,
-    AutoTokenizer,
-    PretrainedConfig,
-)
-from transformers.quantizers import AutoHfQuantizer
 
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
 from sglang.multimodal_gen.configs.models.base import ModelConfig
@@ -82,6 +73,9 @@ from sglang.srt.model_loader.checkpoint_quantization import (
 )
 from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
 
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
 logger = init_logger(__name__)
 
 # Every loader and pipeline that calls a transformers `from_pretrained` runs
@@ -114,6 +108,8 @@ def uses_native_transformers_quantization(config: object, component_name: str) -
             f"got metadata from {quant_spec.source!r}"
         )
 
+    from transformers.quantizers import AutoHfQuantizer
+
     try:
         supported = AutoHfQuantizer.supports_quant_method(dict(quant_spec.config))
     except (TypeError, ValueError) as error:
@@ -132,6 +128,7 @@ def uses_native_transformers_quantization(config: object, component_name: str) -
 
 def _load_auto_tokenizer_with_roberta_processing_compat(*args, **kwargs):
     from tokenizers import processors
+    from transformers import AutoTokenizer
 
     roberta_processing = processors.RobertaProcessing
 
@@ -315,7 +312,7 @@ class ComponentLoader(ABC):
             dict[AttentionRole, AttentionBackendEnum] | None
         ) = None,
         allow_native_fallback: bool = True,
-    ) -> tuple[AutoModel, float]:
+    ) -> tuple[nn.Module, float]:
         """
         Template method that standardizes logging around the core load implementation.
         The priority of loading method is:
@@ -508,7 +505,7 @@ class ComponentLoader(ABC):
         server_args: ServerArgs,
         transformers_or_diffusers: str,
         component_name: str | None = None,
-    ) -> AutoModel:
+    ) -> nn.Module:
         """
         Load the component using the native library (transformers/diffusers).
         """
@@ -580,8 +577,12 @@ class ComponentLoader(ABC):
         else:
             raise ValueError(f"Unsupported library: {transformers_or_diffusers}")
 
-    def resolve_native_transformers_model_class(self, config: PretrainedConfig) -> type:
-        return transformers.AutoModel
+    def resolve_native_transformers_model_class(
+        self, config: "PretrainedConfig"
+    ) -> type:
+        from transformers import AutoModel
+
+        return AutoModel
 
     def load_customized(
         self, component_model_path: str, server_args: ServerArgs, component_name: str
@@ -924,6 +925,8 @@ class ImageProcessorLoader(ComponentLoader):
     def load_customized(
         self, component_model_path: str, server_args: ServerArgs, component_name: str
     ) -> Any:
+        from transformers import AutoImageProcessor
+
         return AutoImageProcessor.from_pretrained(
             component_model_path, backend="torchvision"
         )
@@ -938,6 +941,8 @@ class AutoProcessorLoader(ComponentLoader):
     def load_customized(
         self, component_model_path: str, server_args: ServerArgs, component_name: str
     ) -> Any:
+        from transformers import AutoProcessor
+
         return AutoProcessor.from_pretrained(component_model_path)
 
 
@@ -958,7 +963,11 @@ class TokenizerLoader(ComponentLoader):
             self.component_architecture is not None
             and self.component_architecture.endswith("Processor")
         ):
+            from transformers import AutoProcessor
+
             return AutoProcessor.from_pretrained(component_model_path)
+
+        from transformers import AutoTokenizer
 
         # Qwen-Image's model_index declares Qwen2Tokenizer; using the fast class
         # changes text preprocessing and shifts official GT comparisons.
