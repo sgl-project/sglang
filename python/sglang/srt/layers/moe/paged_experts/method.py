@@ -804,9 +804,9 @@ def _router_top_k(layer) -> int:
 # Load formats whose loader fills the weights once, through model.load_weights (the host
 # loader below), and then runs the post-load step: DefaultModelLoader's formats and the RunAI
 # streamer's. The others bypass load_weights (dummy, sharded_state, presharded,
-# remote_instance, ipc_cache; layered on the meta device; remote restores a key-value store's
+# remote_instance, ipc_cache; remote restores a key-value store's
 # tensors), skip the post-load step (bitsandbytes), write the weights again (flash_rl), or are
-# not known to fill them this way (jax, rdma, local_cached, private, expert_pack). GGUF's
+# not known to fill them this way (jax, rdma, local_cached, private). GGUF's
 # loader would, but its experts are GGUF-quantized, which no expert format pages.
 _LOAD_FORMATS = tuple(
     f.value
@@ -814,7 +814,6 @@ _LOAD_FORMATS = tuple(
         LoadFormat.AUTO,
         LoadFormat.SAFETENSORS,
         LoadFormat.PT,
-        LoadFormat.NPCACHE,
         LoadFormat.MISTRAL,
         LoadFormat.FASTSAFETENSORS,
         LoadFormat.INSTANTTENSOR,

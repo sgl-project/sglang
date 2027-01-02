@@ -1,10 +1,3 @@
-"""
-Unit tests for ModelOptModelLoader class.
-
-This test module verifies the functionality of ModelOptModelLoader, which
-applies NVIDIA Model Optimizer quantization to models during loading.
-"""
-
 import json
 import tempfile
 import unittest
@@ -44,9 +37,7 @@ from sglang.srt.layers.quantization.nvfp4_online import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
-    ModelOptModelLoader,
     built_quant_config,
-    get_model_loader,
 )
 from sglang.srt.model_loader.weight_utils import (
     _modelopt_quant_section,
@@ -61,90 +52,6 @@ from sglang.test.test_utils import CustomTestCase
 # Note: PYTHONPATH=python should be set when running tests
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
-
-
-class TestModelOptModelLoader(CustomTestCase):
-    """Test cases for ModelOptModelLoader functionality."""
-
-    def setUp(self):
-        """Set up test fixtures."""
-        # Mock distributed functionality to avoid initialization errors
-        self.mock_tp_rank = patch(
-            "sglang.srt.distributed.parallel_state.get_tensor_model_parallel_rank",
-            return_value=0,
-        )
-        self.mock_tp_rank.start()
-
-        self.mock_rank0_log = patch("sglang.srt.model_loader.loader.rank0_log")
-        self.mock_rank0_log.start()
-
-        # Mock logger to avoid issues
-        self.mock_logger = patch("sglang.srt.model_loader.loader.logger")
-        self.mock_logger.start()
-
-        # Mock all distributed functions that might be called
-        self.mock_get_tp_group = patch("sglang.srt.distributed.parallel_state._TP")
-        self.mock_get_tp_group.start()
-
-        # Mock model parallel initialization check
-        self.mock_mp_is_initialized = patch(
-            "sglang.srt.distributed.parallel_state.model_parallel_is_initialized",
-            return_value=True,
-        )
-        self.mock_mp_is_initialized.start()
-
-        self.model_path = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-
-    def tearDown(self):
-        """Clean up test fixtures."""
-        # Stop mocks
-        self.mock_tp_rank.stop()
-        self.mock_rank0_log.stop()
-        self.mock_logger.stop()
-        self.mock_get_tp_group.stop()
-        self.mock_mp_is_initialized.stop()
-
-    def test_unified_quantization_flag_support(self):
-        """Test that ModelOptModelLoader supports unified quantization flags."""
-        # Test modelopt_fp8
-        config_fp8 = ModelConfig(
-            model_path=self.model_path, quantization="modelopt_fp8"
-        )
-        self.assertEqual(config_fp8._get_modelopt_quant_type(), "fp8")
-
-        # Test modelopt_fp4
-        config_fp4 = ModelConfig(
-            model_path=self.model_path, quantization="modelopt_fp4"
-        )
-        self.assertEqual(config_fp4._get_modelopt_quant_type(), "nvfp4")
-
-        # Test auto-detection
-        config_auto = ModelConfig(model_path=self.model_path, quantization="modelopt")
-        # Should default to fp8 when no config is detected
-        self.assertEqual(config_auto._get_modelopt_quant_type(), "fp8")
-
-    def test_quantize_and_serve_config_validation(self):
-        """Test that quantize_and_serve is properly disabled."""
-        # Test that quantize-and-serve mode raises NotImplementedError
-        with self.assertRaises(NotImplementedError) as context:
-            ModelConfig(
-                model_path="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-                quantization="modelopt_fp8",
-                quantize_and_serve=True,
-            )
-
-        # Verify the error message contains helpful instructions
-        error_msg = str(context.exception)
-        self.assertIn("disabled due to compatibility issues", error_msg)
-        self.assertIn("separate quantize-then-deploy workflow", error_msg)
-
-        # Test invalid configuration - no quantization
-        with self.assertRaises(ValueError) as context:
-            ModelConfig(
-                model_path="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-                quantize_and_serve=True,
-            )
-        self.assertIn("requires ModelOpt quantization", str(context.exception))
 
 
 class TestParseQuantHfConfig(CustomTestCase):
@@ -374,30 +281,6 @@ class TestModelOptFp4LoaderSelection(CustomTestCase):
 
                 self.assertEqual(config.get_name(), "modelopt_fp4")
                 self.assertEqual(config.is_checkpoint_nvfp4_serialized, is_serialized)
-
-    def test_unquantized_modelopt_fp4_preserves_modelopt_workflows(self):
-        model_config = SimpleNamespace(
-            quantization="modelopt_fp4",
-            hf_config=PretrainedConfig(),
-            _is_already_quantized=lambda: False,
-        )
-
-        # Online conversion runs through the regular per-layer weight loaders.
-        online_loader = get_model_loader(LoadConfig(), model_config)
-        self.assertIsInstance(online_loader, DefaultModelLoader)
-        self.assertNotIsInstance(online_loader, ModelOptModelLoader)
-
-        # Explicit ModelOpt checkpoint/export workflows still need its loader.
-        for option in (
-            "modelopt_checkpoint_restore_path",
-            "modelopt_checkpoint_save_path",
-            "modelopt_export_path",
-        ):
-            with self.subTest(option=option):
-                loader = get_model_loader(
-                    LoadConfig(**{option: "/tmp/modelopt"}), model_config
-                )
-                self.assertIsInstance(loader, ModelOptModelLoader)
 
 
 class TestModelOptMixedPrecisionConfig(CustomTestCase):

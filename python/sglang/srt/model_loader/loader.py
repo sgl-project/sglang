@@ -20,11 +20,10 @@ import os
 import re
 import shutil
 import socket
-import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,54 +42,12 @@ from typing import (
 import huggingface_hub
 import numpy as np
 import torch
-
-from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
-from sglang.srt.constants import GIB_BYTES
-from sglang.srt.kernel_plugins.amd.binding import (
-    monokernel_weights_iterator,
-)
-from sglang.srt.live_update.lifecycle import Stage, mark_stage
-from sglang.srt.model_loader.post_load import stage_module_for_post_load
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    RemoteInstanceWeightLoaderBackend,
-    compute_nccl_param_names_digest,
-    get_remote_instance_nccl_param_names_digest,
-    get_remote_instance_transfer_engine_info_per_rank,
-    register_memory_region,
-    trigger_init_weights_send_group_for_remote_instance_request,
-    trigger_transferring_weights_request,
-    verify_nccl_param_names_digest,
-)
-from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
-from sglang.srt.runtime_context import (
-    get_exec,
-    get_model,
-    get_parallel,
-    get_platform,
-    get_server_args,
-    get_spec,
-    is_pure_pd_decode,
-)
-from sglang.srt.utils import get_available_gpu_memory
-from sglang.srt.utils.network import NetworkAddress
-
-# Try to import accelerate (optional dependency)
-try:
-    from accelerate import infer_auto_device_map, init_empty_weights
-    from accelerate.utils import get_max_memory
-
-    HAS_ACCELERATE = True
-except ImportError:
-    HAS_ACCELERATE = False
-    infer_auto_device_map = None
-    init_empty_weights = None
-    get_max_memory = None
-
 from huggingface_hub import HfApi, hf_hub_download
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
@@ -99,13 +56,18 @@ from sglang.srt.connector import (
     get_connector_type,
 )
 from sglang.srt.connector.utils import parse_model_name
+from sglang.srt.constants import GIB_BYTES
 from sglang.srt.distributed import (
     model_parallel_is_initialized,
+)
+from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.common import check_gguf_file
+from sglang.srt.kernel_plugins.amd.binding import (
+    monokernel_weights_iterator,
 )
 from sglang.srt.layers.layer_boundary.stage import check_stage_producers
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import LinearBase
-from sglang.srt.layers.modelopt_utils import QUANT_CFG_CHOICES
 from sglang.srt.layers.moe.utils import (
     resolve_shared_experts_config,
     shared_experts_fusion_reads_quant_config,
@@ -123,19 +85,23 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
 )
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
+from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    RemoteInstanceWeightLoaderBackend,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
+    get_remote_instance_transfer_engine_info_per_rank,
+    register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
+    trigger_transferring_weights_request,
+    verify_nccl_param_names_digest,
+)
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
 )
-from sglang.srt.utils.device import is_cuda_alike
-
-# Constants for memory management
-DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
-    0.8  # Reserve 20% GPU memory headroom for ModelOpt calibration
-)
-from sglang.srt.environ import envs
-from sglang.srt.hf_transformers.common import check_gguf_file
-from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _drop_file_cache_after_load,
@@ -155,20 +121,31 @@ from sglang.srt.model_loader.weight_utils import (
     instanttensor_weights_iterator,
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
-    np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
     should_auto_prefetch_checkpoints,
 )
+from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_model,
+    get_parallel,
+    get_platform,
+    get_server_args,
+    get_spec,
+    is_pure_pd_decode,
+)
 from sglang.srt.utils import (
+    get_available_gpu_memory,
     get_bool_env_var,
     get_device_capability,
     is_npu,
     is_pin_memory_available,
-    rank0_log,
 )
+from sglang.srt.utils.device import is_cuda_alike
+from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -176,8 +153,6 @@ if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 _is_npu = is_npu()
-# ModelOpt: QUANT_CFG_CHOICES is imported from modelopt_utils.py
-# which contains the complete mapping of quantization config choices
 
 logger = logging.getLogger(__name__)
 
@@ -527,7 +502,6 @@ _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
             LoadFormat.MISTRAL,
             LoadFormat.FLASH_RL,
             LoadFormat.PRESHARDED,
-            LoadFormat.LAYERED,
         }
     ),
     "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
@@ -775,11 +749,9 @@ class DefaultModelLoader(BaseModelLoader):
                 index_file = "consolidated.safetensors.index.json"
         elif load_format == LoadFormat.PT:
             allow_patterns = ["*.pt"]
-        elif load_format == LoadFormat.NPCACHE:
-            allow_patterns = ["*.bin"]
         elif load_format == LoadFormat.DUMMY:
             raise ValueError(
-                f"DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
+                "DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
             )
         else:
             raise ValueError(f"Unknown load_format: {load_format}")
@@ -933,16 +905,7 @@ class DefaultModelLoader(BaseModelLoader):
             else False
         )
 
-        if self.load_config.load_format == LoadFormat.NPCACHE:
-            # Currently np_cache only support *.bin checkpoints
-            assert use_safetensors is False
-            weights_iterator = np_cache_weights_iterator(
-                source.model_or_path,
-                self.load_config.download_dir,
-                hf_folder,
-                hf_weights_files,
-            )
-        elif self.load_config.load_format == LoadFormat.INSTANTTENSOR:
+        if self.load_config.load_format == LoadFormat.INSTANTTENSOR:
             weights_iterator = instanttensor_weights_iterator(
                 hf_weights_files,
                 extra_config=extra_config,
@@ -1261,87 +1224,6 @@ class DefaultModelLoader(BaseModelLoader):
             model_config.model_path, model_config.revision, fall_back_to_pt=True
         )
 
-    def _load_modelopt_base_model(self, model_config: ModelConfig) -> nn.Module:
-        """Load and prepare the base model for ModelOpt quantization.
-
-        This method handles the common model loading logic shared between
-        DefaultModelLoader (conditional) and ModelOptModelLoader (dedicated).
-        """
-        if not HAS_ACCELERATE:
-            raise ImportError(
-                "accelerate is required for ModelOpt quantization. "
-                "Please install it with: pip install accelerate"
-            )
-
-        try:
-            hf_config = AutoConfig.from_pretrained(
-                model_config.model_path,
-                trust_remote_code=model_config.trust_remote_code,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-            )
-        except (KeyError, ValueError):
-            from sglang.srt.hf_transformers import get_config
-
-            hf_config = get_config(
-                model_config.model_path,
-                trust_remote_code=model_config.trust_remote_code,
-            )
-        with init_empty_weights():
-            torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
-            model = AutoModelForCausalLM.from_config(
-                hf_config,
-                torch_dtype=torch_dtype,
-                trust_remote_code=model_config.trust_remote_code,
-            )
-        max_memory = get_max_memory()
-        inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
-
-        on_cpu = "cpu" in inferred_device_map.values()
-        model_kwargs = {"torch_dtype": "auto"}
-        device_map = "auto"
-
-        if on_cpu:
-            for device in max_memory.keys():
-                if isinstance(device, int):
-                    max_memory[device] *= DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION
-
-            logger.warning(
-                "Model does not fit to the GPU mem. "
-                f"We apply the following memory limit for calibration: \n{max_memory}\n"
-                f"If you hit GPU OOM issue, please adjust the memory fraction "
-                f"(currently {DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION}) or "
-                "reduce the calibration `batch_size` manually."
-            )
-            model_kwargs["max_memory"] = max_memory
-
-        model = AutoModelForCausalLM.from_pretrained(
-            model_config.model_path,
-            config=hf_config,
-            device_map=device_map,
-            **model_kwargs,
-            trust_remote_code=model_config.trust_remote_code,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-        )
-        # Handle both legacy modelopt_quant and unified quantization flags
-        if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
-            # Legacy approach
-            quant_choice_str = model_config.modelopt_quant
-            rank0_log(f"ModelOpt quantization requested (legacy): {quant_choice_str}")
-        else:
-            # Unified approach - extract quantization type
-            quant_choice_str = model_config._get_modelopt_quant_type()
-            rank0_log(
-                f"ModelOpt quantization requested (unified): {model_config.quantization} -> {quant_choice_str}"
-            )
-
-        if not isinstance(quant_choice_str, str):
-            raise TypeError(
-                f"Quantization type must be a string (e.g., 'fp8'), "
-                f"got {type(quant_choice_str)}"
-            )
-
-        return model
-
     def construct_model(
         self,
         *,
@@ -1380,14 +1262,6 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
-        if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
-            # Load base model using shared method
-            model = self._load_modelopt_base_model(model_config)
-            # Note: DefaultModelLoader doesn't do additional quantization processing
-            # For full ModelOpt quantization, use ModelOptModelLoader
-            return model.eval()
-
         model = self.construct_model(
             model_config=model_config, device_config=device_config
         )
@@ -1480,69 +1354,6 @@ class DefaultModelLoader(BaseModelLoader):
             if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):
                     quant_method.restore_weights_before_loading(module)
-
-
-class LayeredModelLoader(DefaultModelLoader):
-    """Model loader that loads weights layer by layer so that one can quantize a
-    layer before loading another to make the peak memory envelope smaller."""
-
-    def __init__(self, load_config: LoadConfig):
-        # Back to the default load format
-        load_config.load_format = LoadFormat.AUTO
-        super().__init__(load_config)
-
-    @mark_stage(Stage.WEIGHTS)
-    def load_model(
-        self,
-        *,
-        model_config: ModelConfig,
-        device_config: DeviceConfig,
-    ) -> nn.Module:
-        target_device = torch.device(device_config.device)
-        quant_config = self.model_quant_config(model_config)
-
-        with set_default_torch_dtype(model_config.dtype):
-            # Create model on meta device
-            with torch.device("meta"):
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            # Check model's layered load support
-            if not hasattr(model, "load_weights_to_module"):
-                raise ValueError(
-                    "LayeredModelLoader requires the model to have a "
-                    "`load_weights_to_module` method. "
-                    f"{model_config.model_path} does not support it."
-                )
-
-            # Get all weights from disk
-            weights = self._get_all_weights(model_config, model)
-
-            # Helper function to recursively fill the weights of a module
-            def fill_module(module, fqn: List[str], weights):
-                """
-                fqn: list of strings representing the fully qualified name of `module`.
-                """
-                # Layer by layer
-                for name, submod in module.named_children():
-                    fill_module(submod, fqn + [name], weights)
-
-                # First materialize on target device
-                module.to_empty(device=target_device, recurse=False)
-                fqn_path = ".".join(fqn)
-                # Fill weights
-                model.load_weights_to_module(
-                    fqn_path,
-                    weights,
-                )
-
-            # Start calling on root module
-            fill_module(model, [], weights)
-
-        return model.eval()
 
 
 class QuantizedRLModelLoader(DefaultModelLoader):
@@ -4185,394 +3996,6 @@ def load_model_with_cpu_quantization(
     return model.eval()
 
 
-class IncModelLoader(DefaultModelLoader):
-    """
-    Model loader that applies Intel AutoRound quantization
-    """
-
-    def model_quant_config(
-        self, model_config: ModelConfig
-    ) -> Optional[QuantizationConfig]:
-        # An unquantized checkpoint is quantized by AutoRound, which builds its
-        # own model rather than one of sglang's model classes, so no sglang
-        # quant config applies.
-        if not model_config._is_already_quantized():
-            return None
-        return super().model_quant_config(model_config)
-
-    @mark_stage(Stage.WEIGHTS)
-    def load_model(
-        self,
-        *,
-        model_config: ModelConfig,
-        device_config: DeviceConfig,
-    ) -> nn.Module:
-
-        logger.info("IncModelLoader: Loading model...")
-
-        # Check if model is already quantized
-        if model_config._is_already_quantized():
-            logger.info("Model is already quantized, loading directly...")
-            # Use default loading for pre-quantized models
-            return super().load_model(
-                model_config=model_config, device_config=device_config
-            )
-
-        quant_model = self._autoround_quantization_workflow(model_config, device_config)
-
-        target_device = torch.device(device_config.device)
-
-        # Return autoround model for offline quantization mode
-        if self.load_config.inc_save_path is not None:
-            quant_model.to(target_device)
-            return quant_model.eval()
-
-        model_config.hf_config = quant_model.config
-        quant_config = self.model_quant_config(model_config)
-
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            self.load_weights_and_postprocess(
-                model, iter(quant_model.state_dict().items()), target_device
-            )
-        return model.eval()
-
-    def _parse_quantization(self, quantization: str):
-        """Map quantization to AutoRound's scheme and format."""
-        AR_QUANT_CFG_CHOICES = {
-            "auto-round-int8": ("INT8", "llm_compressor"),
-        }
-        quant_cfg = AR_QUANT_CFG_CHOICES.get(quantization)
-        if not quant_cfg:
-            raise ValueError(
-                f"Invalid quantization choice: '{quantization}'. "
-                f"Available choices: {list(AR_QUANT_CFG_CHOICES.keys())}"
-            )
-        return quant_cfg
-
-    def _autoround_quantization_workflow(
-        self, model_config: ModelConfig, device_config: DeviceConfig
-    ) -> nn.Module:
-        """Auto-round quantization workflow: quantize, save checkpoint, then return model."""
-        try:
-            from auto_round import AutoRound
-        except ImportError:
-            logger.error(
-                "auto-round library not found. "
-                "Please install it using `pip install auto-round` to use AutoRound quantization."
-            )
-            raise
-
-        scheme, format = self._parse_quantization(model_config.quantization)
-
-        try:
-            autoround = AutoRound(
-                model_config.model_path,
-                scheme=scheme,
-                iters=self.load_config.inc_tuning_iters,
-                disable_opt_rtn=self.load_config.inc_disable_opt_rtn,
-                low_cpu_mem_usage=False,
-            )
-            if self.load_config.inc_save_path is not None:
-                logger.info("Offline quantization mode: Will quantize and save")
-                model, _ = autoround.quantize_and_save(
-                    output_dir=self.load_config.inc_save_path, format=format
-                )
-                return model
-            else:
-                logger.info("Online quantization mode: Will quantize and skip saving")
-                # Use a temporary directory and discard it so nothing is persisted in online mode.
-                with tempfile.TemporaryDirectory() as tmp_save_dir:
-                    model, _ = autoround.quantize_and_save(
-                        output_dir=tmp_save_dir, format=format
-                    )
-                return model
-        except Exception as e:
-            raise ValueError(f"AutoRound quantization failed: {e}")
-
-
-class ModelOptModelLoader(DefaultModelLoader):
-    """
-    Model loader that applies NVIDIA Model Optimizer quantization
-    """
-
-    def model_quant_config(
-        self, model_config: ModelConfig
-    ) -> Optional[QuantizationConfig]:
-        # An unquantized checkpoint is calibrated and exported as a Transformers
-        # model, not built from sglang's model classes, so no sglang quant
-        # config applies (and its ModelOpt metadata does not exist yet).
-        if not model_config._is_already_quantized():
-            return None
-        return super().model_quant_config(model_config)
-
-    def _setup_modelopt_quantization(
-        self,
-        model,
-        tokenizer,
-        quant_cfg,
-        quantized_ckpt_restore_path: str | None = None,
-        quantized_ckpt_save_path: str | None = None,
-        export_path: str | None = None,
-    ) -> None:
-        """
-        Set up ModelOpt quantization for the given model.
-
-        Args:
-            model: The model to quantize
-            tokenizer: The tokenizer associated with the model
-            quant_cfg: The quantization configuration
-            quantized_ckpt_restore_path: Path to restore quantized checkpoint from
-            quantized_ckpt_save_path: Path to save quantized checkpoint to
-            export_path: Path to export the quantized model in HuggingFace format
-
-        Raises:
-            ImportError: If ModelOpt is not available
-            Exception: If quantization setup fails
-        """
-        try:
-            import modelopt.torch.opt as mto
-            import modelopt.torch.quantization as mtq
-            from modelopt.torch.quantization.utils import is_quantized
-        except ImportError as e:
-            raise ImportError(
-                "ModelOpt is not available. Please install modelopt."
-            ) from e
-
-        if is_quantized(model):
-            rank0_log("Model is already quantized, skipping quantization setup.")
-            return
-        # Restore from checkpoint if provided
-        if quantized_ckpt_restore_path:
-            try:
-                mto.restore(model, quantized_ckpt_restore_path)
-                rank0_log(
-                    f"Restored quantized model from {quantized_ckpt_restore_path}"
-                )
-
-                # Export model if path provided (even when restoring from checkpoint)
-                self._maybe_export_modelopt(model, export_path)
-                return
-            except Exception as e:
-                logger.warning(
-                    f"Failed to restore from {quantized_ckpt_restore_path}: {e}"
-                )
-                rank0_log("Proceeding with calibration-based quantization...")
-
-        # Set up calibration-based quantization
-        try:
-            # Left padding tends to work better for batched generation with decoder-only LMs
-            with suppress(Exception):
-                tokenizer.padding_side = "left"
-
-            from modelopt.torch.utils.dataset_utils import (
-                create_forward_loop,
-                get_dataset_dataloader,
-            )
-
-            # Create calibration dataloader
-            calib_dataloader = get_dataset_dataloader(
-                dataset_name="cnn_dailymail",  # TODO: Consider making this configurable
-                tokenizer=tokenizer,
-                batch_size=36,  # TODO: Consider making this configurable
-                num_samples=512,  # TODO: Consider making this configurable
-                device=model.device,
-                include_labels=False,
-            )
-
-            calibrate_loop = create_forward_loop(dataloader=calib_dataloader)
-
-            # Apply quantization
-            mtq.quantize(model, quant_cfg, forward_loop=calibrate_loop)
-
-            if not model_parallel_is_initialized() or get_parallel().tp_rank == 0:
-                mtq.print_quant_summary(model)
-
-            # Save checkpoint if path provided
-            if quantized_ckpt_save_path:
-                try:
-                    mto.save(model, quantized_ckpt_save_path)
-                    rank0_log(f"Quantized model saved to {quantized_ckpt_save_path}")
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to save quantized checkpoint to {quantized_ckpt_save_path}: {e}"
-                    )
-
-            # Export model if path provided
-            self._maybe_export_modelopt(model, export_path)
-
-        except Exception as e:
-            raise Exception(f"Failed to set up ModelOpt quantization: {e}") from e
-
-    def _maybe_export_modelopt(self, model, export_path: str | None) -> None:
-        """Export model to HuggingFace format if export_path is provided."""
-        if export_path:
-            try:
-                # Get the original model path from the model config
-                original_model_path = getattr(self, "_original_model_path", None)
-                self._export_modelopt_checkpoint(
-                    model, export_path, original_model_path
-                )
-                rank0_log(
-                    f"Quantized model exported to HuggingFace format at {export_path}"
-                )
-            except Exception as e:
-                rank0_log(
-                    f"Warning: Failed to export quantized model to {export_path}: {e}"
-                )
-
-    def _export_modelopt_checkpoint(
-        self,
-        model,
-        export_path: str,
-        model_path: str = None,
-        trust_remote_code: bool = True,
-    ) -> None:
-        """
-        Export the quantized model to HuggingFace format using ModelOpt export API.
-
-        Args:
-            model: The quantized model to export
-            export_path: Directory path to export the model to
-            model_path: Path to the original model (for tokenizer export)
-            trust_remote_code: Whether to trust remote code for tokenizer loading
-
-        Raises:
-            ImportError: If ModelOpt export functionality is not available
-            Exception: If export fails
-        """
-        try:
-            from modelopt.torch.export import export_hf_checkpoint
-            from transformers import AutoTokenizer
-        except ImportError as e:
-            raise ImportError(
-                "ModelOpt export functionality is not available. "
-                "Please ensure you have the latest version of modelopt installed."
-            ) from e
-
-        # Create export directory if it doesn't exist
-        os.makedirs(export_path, exist_ok=True)
-
-        # Export the quantized model
-        export_hf_checkpoint(model, export_dir=export_path)
-
-        # Export the tokenizer if model_path is provided
-        if model_path:
-            try:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    model_path, trust_remote_code=trust_remote_code
-                )
-                tokenizer.save_pretrained(export_path)
-                rank0_log(f"Tokenizer exported to {export_path}")
-            except Exception as e:
-                rank0_log(f"Warning: Failed to export tokenizer: {e}")
-
-    @mark_stage(Stage.WEIGHTS)
-    def load_model(
-        self,
-        *,
-        model_config: ModelConfig,
-        device_config: DeviceConfig,
-    ) -> nn.Module:
-
-        logger.info("ModelOptModelLoader: Loading base model...")
-
-        # Store the original model path for tokenizer export
-        self._original_model_path = model_config.model_path
-
-        # Check if model is already quantized
-        if model_config._is_already_quantized():
-            logger.info("Model is already quantized, loading directly...")
-            # Use default loading for pre-quantized models
-            return super().load_model(
-                model_config=model_config, device_config=device_config
-            )
-
-        # TODO: Quantize-and-serve mode has been disabled at the ModelConfig level
-        # All quantization now uses the standard workflow (quantize + export/save)
-        logger.info("Standard quantization mode: Will quantize and export/save")
-        return self._standard_quantization_workflow(model_config, device_config)
-
-    def _standard_quantization_workflow(
-        self, model_config: ModelConfig, device_config: DeviceConfig
-    ) -> nn.Module:
-        """Standard quantization workflow: quantize, save checkpoint, export, then return model."""
-        # Use shared method from parent class to load base model for quantization
-        model = self._load_modelopt_base_model(model_config)
-
-        # Import ModelOpt modules
-        try:
-            import modelopt.torch.quantization as mtq
-        except ImportError:
-            logger.error(
-                "NVIDIA Model Optimizer (modelopt) library not found. "
-                "Please install it to use ModelOpt quantization."
-            )
-            raise
-
-        # Handle both old modelopt_quant and new unified quantization flags
-        if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
-            # Legacy modelopt_quant flag
-            quant_choice_str = model_config.modelopt_quant
-        else:
-            # Unified quantization flag - extract the type (fp8/fp4)
-            quant_choice_str = model_config._get_modelopt_quant_type()
-
-        quant_cfg_name = QUANT_CFG_CHOICES.get(quant_choice_str)
-        if not quant_cfg_name:
-            raise ValueError(
-                f"Invalid quantization choice: '{quant_choice_str}'. "
-                f"Available choices: {list(QUANT_CFG_CHOICES.keys())}"
-            )
-
-        try:
-            # getattr will fetch the config object, e.g., mtq.FP8_DEFAULT_CFG
-            quant_cfg = getattr(mtq, quant_cfg_name)
-        except AttributeError:
-            raise AttributeError(
-                f"ModelOpt quantization config '{quant_cfg_name}' not found. "
-                "Please verify the ModelOpt library installation."
-            )
-
-        logger.info(
-            f"Quantizing model with ModelOpt using config: mtq.{quant_cfg_name}"
-        )
-
-        # Get ModelOpt configuration from LoadConfig
-        modelopt_config = self.load_config.modelopt_config
-        quantized_ckpt_restore_path = (
-            modelopt_config.checkpoint_restore_path if modelopt_config else None
-        )
-        quantized_ckpt_save_path = (
-            modelopt_config.checkpoint_save_path if modelopt_config else None
-        )
-        export_path = modelopt_config.export_path if modelopt_config else None
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_config.model_path, use_fast=True
-        )
-
-        try:
-            self._setup_modelopt_quantization(
-                model,
-                tokenizer,
-                quant_cfg,
-                quantized_ckpt_restore_path=quantized_ckpt_restore_path,
-                quantized_ckpt_save_path=quantized_ckpt_save_path,
-                export_path=export_path,
-            )
-        except Exception as e:
-            logger.warning(f"ModelOpt quantization failed: {e}")
-            rank0_log("Proceeding without quantization...")
-
-        return model.eval()
-
-
 class RunaiModelStreamerLoader(BaseModelLoader):
     """
     Model loader that uses Runai Model Streamer to load a model.
@@ -4803,12 +4226,6 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
 
-        if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
-            # Load base model using shared method
-            raise NotImplementedError(
-                "Runai Model Streamer Loader does not support ModelOpt quantization yet"
-            )
-
         assert device_config.device_type in ("cuda", "xpu", "cpu"), (
             f"Runai Model Streamer only supports CUDA, XPU and CPU, "
             f"got {device_config.device_type}"
@@ -4838,20 +4255,28 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         return model.eval()
 
 
+# Methods that load only checkpoints already quantized with them.
+_PREQUANTIZED_ONLY_METHODS = frozenset(
+    {"auto-round-int8", "modelopt", "modelopt_fp8", "modelopt_mixed"}
+)
+
+
 def get_model_loader(
-    load_config: LoadConfig, model_config: Optional[ModelConfig] = None
+    load_config: LoadConfig,
+    model_config: Optional[ModelConfig] = None,
+    *,
+    for_update: bool = False,
 ) -> BaseModelLoader:
-    """Get a model loader based on the load format."""
+    """Get a model loader based on the load format.
+
+    ``for_update`` accepts weights without quantization metadata: the model is built.
+    """
 
     if load_config.load_format == LoadFormat.DUMMY:
         return DummyModelLoader(load_config)
 
     if isinstance(load_config.load_format, type):
         return load_config.load_format(load_config)
-
-    if model_config and model_config.quantization in ["auto-round-int8"]:
-        logger.info("Using IncModelLoader due to AutoRound quantization config.")
-        return IncModelLoader(load_config)
 
     if (
         model_config is not None
@@ -4861,69 +4286,22 @@ def get_model_loader(
     ):
         return LiLiCorrGGUFModelLoader(load_config)
 
-    modelopt_config = load_config.modelopt_config
-    modelopt_workflow_requested = modelopt_config is not None and any(
-        (
-            modelopt_config.checkpoint_restore_path,
-            modelopt_config.checkpoint_save_path,
-            modelopt_config.export_path,
-        )
-    )
-
-    # Online modelopt_fp4 converts weights through DefaultModelLoader unless the
-    # caller explicitly requests ModelOpt calibration/checkpoint/export work.
-    # Non-local loaders still own their weight transport path, and so does a
-    # weight-cache client (IPC_CACHE), which receives the daemon's weights.
-    modelopt_fp4_online = (
-        model_config
-        and model_config.quantization == "modelopt_fp4"
-        and not model_config._is_already_quantized()
-        and not modelopt_workflow_requested
-    )
-    model_optloader_allowed = (
-        model_config
-        and not modelopt_fp4_online
-        and load_config.load_format
-        not in (
-            LoadFormat.RUNAI_STREAMER,
-            LoadFormat.REMOTE_INSTANCE,
-            LoadFormat.IPC_CACHE,
-        )
-    )
-
-    modelopt_quantization = model_config and (
-        (hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant)
-        or model_config.quantization
-        in ["modelopt_fp8", "modelopt_fp4", "modelopt_mixed", "modelopt"]
-    )
-    # A weight-cache client cannot run ModelOpt's load-time quantization
-    # (calibration, checkpoint restore or export); its disk fallback skips it too.
     if (
-        load_config.load_format == LoadFormat.IPC_CACHE
-        and modelopt_quantization
-        and not modelopt_fp4_online
+        not for_update
+        and model_config is not None
+        and model_config.quantization in _PREQUANTIZED_ONLY_METHODS
         and not model_config._is_already_quantized()
     ):
-        raise ValueError(
-            "The weight cache serves a daemon's loaded weights and cannot "
-            "quantize this checkpoint with ModelOpt at load time (calibration, "
-            "checkpoint restore or export). Set --weight-cache-mode off to load "
-            "and quantize it from disk."
+        message = (
+            f"--quantization {model_config.quantization} no longer quantizes while "
+            "loading. Quantize the model offline and pass the exported checkpoint."
         )
-
-    if model_optloader_allowed and modelopt_quantization:
-        # Only serialized checkpoints can bypass ModelOpt for a shard loader.
-        # Raw checkpoints still need calibration/checkpoint restore/export, even
-        # when the caller specifies a shard load format.
-        is_processed_shard = (
-            load_config.load_format in (LoadFormat.SHARDED_STATE, LoadFormat.PRESHARDED)
-            and model_config._is_already_quantized()
-        )
-        if not is_processed_shard:
-            logger.info(
-                "Using ModelOptModelLoader due to ModelOpt quantization config."
+        if model_config.is_draft_model:
+            message += (
+                " To keep this draft unquantized, pass "
+                "--speculative-draft-model-quantization unquant."
             )
-            return ModelOptModelLoader(load_config)
+        raise ValueError(message)
 
     if load_config.load_format == LoadFormat.SHARDED_STATE:
         return ShardedStateLoader(load_config)
@@ -4936,14 +4314,6 @@ def get_model_loader(
 
     if load_config.load_format == LoadFormat.GGUF:
         return GGUFModelLoader(load_config)
-
-    if load_config.load_format == LoadFormat.EXPERT_PACK:
-        from sglang.srt.model_loader.expert_pack_loader import ExpertPackModelLoader
-
-        return ExpertPackModelLoader(load_config)
-
-    if load_config.load_format == LoadFormat.LAYERED:
-        return LayeredModelLoader(load_config)
 
     # Check for FLASH_RL format early
     # FP8 approach: BF16/FP16 model with native FP8 quantization

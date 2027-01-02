@@ -94,7 +94,6 @@ def _make_model_config(**overrides):
         hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
         dtype=torch.bfloat16,
         quantization=None,
-        modelopt_quant=None,
         is_multimodal=False,
         is_generation=True,
         model_impl=ModelImpl.SGLANG,

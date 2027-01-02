@@ -264,17 +264,17 @@ class WeightUpdater:
             if error is not None:
                 return False, error
         target_device = torch.device(self.device)
-        # PP stages handle disk updates sequentially, unlike cold startup.
-        load_config = LoadConfig(
-            load_format=load_format, load_group=get_pp_stage_load_group()
-        )
         self.model_config.model_path = model_path
         try:
+            # PP stages handle disk updates sequentially, unlike cold startup.
+            load_config = LoadConfig(
+                load_format=load_format, load_group=get_pp_stage_load_group()
+            )
             # Only support DefaultModelLoader for now
-            loader = get_model_loader(load_config, self.model_config)
-        except Exception:
+            loader = get_model_loader(load_config, self.model_config, for_update=True)
+        except Exception as e:
             self.model_config.model_path = original_model_path
-            raise
+            return False, f"Failed to get model loader: {e}"
         if not isinstance(loader, DefaultModelLoader):
             self.model_config.model_path = original_model_path
             message = f"Failed to get model loader: {loader}."

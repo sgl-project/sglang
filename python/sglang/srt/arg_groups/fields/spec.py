@@ -69,6 +69,7 @@ class Spec(msgspec.Struct):
         Optional[str],
         Arg(
             help="The format of the draft model weights to load. If not specified, will use the same format as --load-format. Use 'dummy' to initialize draft model weights with random values for profiling.",
+            type_parser=reject_removed_choice("speculative_draft_load_format"),
             choices=LOAD_FORMAT_CHOICES,
         ),
     ] = None

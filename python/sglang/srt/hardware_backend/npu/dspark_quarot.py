@@ -18,7 +18,7 @@ from safetensors import safe_open
 logger = logging.getLogger(__name__)
 
 _DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS = frozenset(
-    {"auto", "fastsafetensors", "mistral", "npcache", "pt", "safetensors"}
+    {"auto", "fastsafetensors", "mistral", "pt", "safetensors"}
 )
 
 

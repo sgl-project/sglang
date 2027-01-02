@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 import meteorjson
 
-from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.utils import is_hip
 
 logger = logging.getLogger(__name__)
@@ -30,15 +29,12 @@ class LoadFormat(str, enum.Enum):
     PT = "pt"
     SAFETENSORS = "safetensors"
     INSTANTTENSOR = "instanttensor"
-    NPCACHE = "npcache"
     DUMMY = "dummy"
     SHARDED_STATE = "sharded_state"
     PRESHARDED = "presharded"
     GGUF = "gguf"
-    EXPERT_PACK = "expert_pack"
     BITSANDBYTES = "bitsandbytes"
     MISTRAL = "mistral"
-    LAYERED = "layered"
     FLASH_RL = "flash_rl"  # For RL training with quantized models
     JAX = "jax"
     REMOTE = "remote"
@@ -64,8 +60,6 @@ class LoadConfig:
         "safetensors" will load the weights in the safetensors format.
         "instanttensor" will load Safetensors weights using InstantTensor's
             high-performance distributed loader.
-        "npcache" will load the weights in pytorch format and store
-            a numpy cache to speed up the loading.
         "dummy" will initialize the weights with random values, which is
             mainly for profiling.
         "bitsandbytes" will load nf4 type weights.
@@ -77,11 +71,6 @@ class LoadConfig:
     decryption_key_file: If set, decrypts the output files with a password read
         from this file (after PBKDF2).
     decrypt_max_concurrency: The maximum number of concurrent processes to decrypt the safetensor files. -1 means no limit.
-
-    # ModelOpt-specific loading options
-    modelopt_checkpoint_restore_path: Optional[str] = None
-    modelopt_checkpoint_save_path: Optional[str] = None
-    modelopt_export_path: Optional[str] = None
     """
 
     load_format: Union[str, LoadFormat] = LoadFormat.AUTO
@@ -99,19 +88,6 @@ class LoadConfig:
     remote_instance_weight_loader_transfer_engine_session_id: Optional[str] = None
     modelexpress_url: Optional[str] = None
     modelexpress_transport: str = "nixl"
-
-    # ModelOpt-specific loading options
-    modelopt_checkpoint_restore_path: Optional[str] = None
-    modelopt_checkpoint_save_path: Optional[str] = None
-    modelopt_export_path: Optional[str] = None
-
-    # ModelOpt configuration object
-    modelopt_config: Optional[ModelOptConfig] = None
-
-    # Inc-related loading options
-    inc_save_path: Optional[str] = None
-    inc_tuning_iters: Optional[int] = 0
-    inc_disable_opt_rtn: Optional[bool] = None
 
     # QuantizedRL-specific options (for FlashRL-style quantization)
     rl_quant_profile: Optional[str] = (
@@ -144,14 +120,6 @@ class LoadConfig:
             )
         else:
             self.ignore_patterns = ["original/**/*"]
-
-        # Create ModelOptConfig if not provided
-        if self.modelopt_config is None:
-            self.modelopt_config = ModelOptConfig(
-                checkpoint_restore_path=self.modelopt_checkpoint_restore_path,
-                checkpoint_save_path=self.modelopt_checkpoint_save_path,
-                export_path=self.modelopt_export_path,
-            )
 
     def _verify_load_format(self) -> None:
         if not isinstance(self.load_format, str):

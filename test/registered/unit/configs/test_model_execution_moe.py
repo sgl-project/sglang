@@ -151,22 +151,5 @@ class TestDraftMoeBackends(CustomTestCase):
         self.assertEqual(decided[("EAGLE", True)].num_fused_shared_experts, 0)
 
 
-class TestLoaderQuantConfig(CustomTestCase):
-    def test_expert_pack_builds_with_its_own_quant_config(self):
-        from sglang.srt.configs.load_config import LoadConfig
-        from sglang.srt.layers.quantization.expert_pack import ExpertPackConfig
-        from sglang.srt.model_loader.loader import model_build_quant_config
-
-        config = model_build_quant_config(
-            SimpleNamespace(quantization="fp8"),
-            LoadConfig(
-                load_format="expert_pack",
-                model_loader_extra_config={"pack_path": "/nonexistent/pack"},
-            ),
-        )
-        self.assertIsInstance(config, ExpertPackConfig)
-        self.assertIsNone(config.store)
-
-
 if __name__ == "__main__":
     unittest.main()

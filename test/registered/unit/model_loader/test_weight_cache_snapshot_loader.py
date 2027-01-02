@@ -16,7 +16,6 @@ import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.utils as loader_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
-from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import (
     config,
@@ -1112,34 +1111,6 @@ class TestWeightSnapshotLoader(CustomTestCase):
         self.assertFalse(loader.publisher.staged)
         self.assertFalse(loader.publisher.commits)
 
-    def test_owner_does_not_publish_a_modelopt_load(self):
-        loader = _loader(_load_config(), owner=True)
-        model_config = _model_config(modelopt_quant="fp8")
-        sync = _sync_failing_at()
-        modelopt_model = _TinyModel(model_config.hf_config)
-        with (
-            self._owner_parts(sync_ranks=sync),
-            _topology(),
-            mock.patch.object(
-                loader_mod.DefaultModelLoader,
-                "_load_modelopt_base_model",
-                return_value=modelopt_model,
-            ) as load_modelopt,
-            mock.patch.object(
-                loader_mod.DefaultModelLoader,
-                "construct_model",
-                side_effect=AssertionError("ModelOpt must not use construct_model"),
-            ),
-        ):
-            model = loader.load_model(model_config=model_config, device_config=_CPU)
-            self.assertIs(model, modelopt_model)
-            load_modelopt.assert_called_once_with(model_config)
-            with self.assertRaisesRegex(RuntimeError, "ModelOpt"):
-                loader.publish_snapshot()
-        self.assertIsNotNone(sync.calls[-1].error)
-        self.assertFalse(loader.publisher.staged)
-        self.assertFalse(loader.publisher.commits)
-
     def test_core_loader_has_no_snapshot_hooks(self):
         self.assertFalse(hasattr(loader_mod.BaseModelLoader, "close"))
         self.assertTrue(hasattr(snapshot_loader.WeightSnapshotLoader, "close"))
@@ -1268,32 +1239,6 @@ class TestWeightSnapshotLoader(CustomTestCase):
             return self.loader.load_model(
                 model_config=model_config, device_config=device_config
             )
-
-    def test_modelopt_reader_skips_matching_unquantized_snapshot(self):
-        for model_config, load_config, raw_loader in (
-            (
-                _model_config(modelopt_quant="fp8"),
-                _load_config(),
-                loader_mod.ModelOptModelLoader,
-            ),
-            (
-                _model_config(),
-                _load_config(modelopt_config=ModelOptConfig(quant="fp8")),
-                loader_mod.DefaultModelLoader,
-            ),
-        ):
-            with (
-                self.subTest(raw_loader=raw_loader),
-                mock.patch.object(raw_loader, "load_model", _load_tiny_model),
-            ):
-                model = self._read(model_config=model_config, load_config=load_config)
-                agree = msgspec.msgpack.decode(
-                    self.sync.calls[0].agree, type=PreLoadAgree
-                )
-                self.assertFalse(agree.eligible)
-                self.assertEqual(self.transport.fetches, 0)
-                self.assertIs(self.loader.origin, snapshot_loader.WeightsOrigin.RAW)
-                self.assertTrue(model.post_processed)
 
     def test_reader_installs_without_post_processing(self):
         model = self._read(zero_copy=True)
@@ -2074,31 +2019,14 @@ class TestWeightSnapshotLoader(CustomTestCase):
         for load_format in config._SNAPSHOT_CHECKPOINT_FORMATS:
             with self.subTest(load_format):
                 require(
-                    loader_mod.DefaultModelLoader(LoadConfig(load_format=load_format)),
-                    _model_config(),
+                    loader_mod.DefaultModelLoader(LoadConfig(load_format=load_format))
                 )
 
         class Subclass(loader_mod.DefaultModelLoader):
             pass
 
-        for loader, model_cfg in (
-            (
-                loader_mod.DefaultModelLoader(
-                    LoadConfig(load_format=LoadFormat.NPCACHE)
-                ),
-                _model_config(),
-            ),
-            (Subclass(LoadConfig()), _model_config()),
-            (
-                loader_mod.DefaultModelLoader(LoadConfig()),
-                _model_config(modelopt_quant="fp8"),
-            ),
-        ):
-            with (
-                self.subTest(loader=type(loader).__name__, cfg=model_cfg),
-                self.assertRaisesRegex(ValueError, "direct checkpoint load"),
-            ):
-                require(loader, model_cfg)
+        with self.assertRaisesRegex(ValueError, "direct checkpoint load"):
+            require(Subclass(LoadConfig()))
 
     def test_a_settings_error_reaches_the_sync(self):
         sync = _sync_failing_at()

@@ -3,7 +3,7 @@ CPU-only unit tests for quantized checkpoints on the weight-cache path.
 
 - Engine: a weight-cache client (LoadFormat.IPC_CACHE) gets the weight-cache
   loader for pre-quantized ModelOpt checkpoints, and refuses ModelOpt
-  quantization at load time, which only ModelOptModelLoader runs.
+  quantization at load time.
 - Daemon: WeightCacheDaemon and launch_weight_cache_daemons read resolved
   server arguments, so model overrides reach the daemon's LoadSpec.
 
@@ -196,7 +196,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
 
     def test_client_gets_the_weight_cache_loader(self):
         """A weight-cache engine loads a pre-quantized ModelOpt checkpoint with
-        the weight-cache loader; only a disk load takes ModelOptModelLoader."""
+        the weight-cache loader; a disk load takes DefaultModelLoader."""
         for case, path, model_config, expected in self._model_configs():
             with self.subTest(checkpoint=case):
                 self.assertEqual(model_config.quantization, expected)
@@ -216,17 +216,16 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                     self.assertEqual(
                         loader.sources[0].socket_path, load_config.weight_cache_socket
                     )
-                # From disk (a daemon, or an engine without the weight cache)
-                # the checkpoint still takes ModelOptModelLoader.
+                # A daemon, or an engine without the weight cache, loads from disk.
                 disk = loader_mod.get_model_loader(
                     load_config=LoadConfig(load_format="auto"),
                     model_config=model_config,
                 )
-                self.assertIs(type(disk), loader_mod.ModelOptModelLoader)
+                self.assertIs(type(disk), loader_mod.DefaultModelLoader)
 
     def test_modelopt_checkpoint_dispatch_and_ipc_admission(self):
-        """The raw fallback preserves ModelOpt dispatch. An unsupported IPC
-        layout must still fail before probing even an absent socket."""
+        """The raw fallback uses DefaultModelLoader. An unsupported IPC layout
+        must fail before probing even an absent socket."""
         device_config = DeviceConfig("cpu")
         for case, _, model_config, _ in self._model_configs():
             with self.subTest(checkpoint=case):
@@ -253,42 +252,20 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                         raw_only=None,
                     )
                 self.assertEqual(
-                    calls, [(loader_mod.ModelOptModelLoader, LoadFormat.AUTO)]
+                    calls, [(loader_mod.DefaultModelLoader, LoadFormat.AUTO)]
                 )
 
     def test_modelopt_quantization_at_load_is_refused(self):
-        """A client refuses a checkpoint that ModelOpt would quantize while
-        loading (calibration, checkpoint restore or export), instead of serving
-        the daemon's weights or loading it unquantized in the disk fallback."""
+        """Disk and weight-cache loads both refuse to quantize while loading."""
         plain = self.checkpoint("bf16", dict(_LLAMA))
-        restore = LoadConfig(
-            load_format="auto",
-            modelopt_checkpoint_restore_path=os.path.join(self.root, "restore"),
-        )
-        cases = [
-            # unified flag on an unquantized checkpoint: calibration
-            ("modelopt_fp8", LoadConfig(load_format="auto")),
-            # modelopt_fp4 is converted online unless a workflow is requested
-            ("modelopt_fp4", restore),
-        ]
-        for quantization, disk_config in cases:
-            with self.subTest(quantization=quantization):
-                model_config = ModelConfig(model_path=plain, quantization=quantization)
-                self.assertFalse(model_config._is_already_quantized())
-                self.assertIs(
-                    type(
-                        loader_mod.get_model_loader(
-                            load_config=disk_config, model_config=model_config
-                        )
-                    ),
-                    loader_mod.ModelOptModelLoader,
-                )
-                client_config = _engine_load_config("client")
-                client_config.modelopt_config = disk_config.modelopt_config
-                with self.assertRaisesRegex(ValueError, "cannot quantize"):
-                    loader_mod.get_model_loader(
-                        load_config=client_config, model_config=model_config
-                    )
+        model_config = ModelConfig(model_path=plain, quantization="modelopt_fp8")
+        self.assertFalse(model_config._is_already_quantized())
+        for load_config in (LoadConfig(), _engine_load_config("client")):
+            with (
+                self.subTest(load_format=load_config.load_format),
+                self.assertRaisesRegex(ValueError, "Quantize the model offline"),
+            ):
+                loader_mod.get_model_loader(load_config, model_config)
 
     def test_other_choices_unchanged(self):
         """Online modelopt_fp4 and unquantized checkpoints are not refused."""

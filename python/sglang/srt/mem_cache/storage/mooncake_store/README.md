@@ -159,8 +159,7 @@ model settings (including RoPE), logical KV dtype and page format. A Hub
 alias and a local HF `snapshots/<40-hex-commit>` path share pages when they
 resolve to the same snapshot. A local `--revision` alone cannot identify
 the weights. The backend uses native keys if it cannot verify the snapshot,
-if a commit SHA conflicts with it, or if `--modelopt-quant` or
-`--rl-quant-profile` is set.
+if a commit SHA conflicts with it, or if `--rl-quant-profile` is set.
 
 PiecePut keys use `sglang-piece-v1:<digest>:<page_hash>`. Setting
 `extra_backend_tag` to `team-a` adds a visible `team-a_` prefix for filtering

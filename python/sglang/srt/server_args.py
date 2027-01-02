@@ -223,8 +223,10 @@ def _plain(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-# CLI flags removed in SGLang 1.0, each with what to pass instead. They stay
-# registered only to stop a launch that still passes one with that message.
+_QUANTIZE_OFFLINE = "quantize offline and pass the exported checkpoint as --model-path"
+
+# Removed CLI flags, each with what to do instead. They stay registered only to
+# stop a launch that still passes one with that message.
 REMOVED_FLAGS = {
     "--disable-cuda-graph": "use --disable-decode-cuda-graph "
     "--disable-prefill-cuda-graph",
@@ -239,6 +241,11 @@ REMOVED_FLAGS = {
     "--disable-fast-image-processor": "use --image-processor-backend pil",
     "--disable-outlines-disk-cache": "it had no effect, drop it",
     "--show-time-cost": "it had no effect, drop it",
+    "--modelopt-quant": _QUANTIZE_OFFLINE,
+    "--modelopt-checkpoint-restore-path": _QUANTIZE_OFFLINE,
+    "--modelopt-checkpoint-save-path": _QUANTIZE_OFFLINE,
+    "--modelopt-export-path": _QUANTIZE_OFFLINE,
+    "--quantize-and-serve": _QUANTIZE_OFFLINE,
     "--triton-attention-reduce-in-fp32": "it had no effect, drop it",
 }
 
@@ -274,7 +281,7 @@ def reject_removed_kwargs(server_args_class: type, kwargs: dict) -> None:
     for key in kwargs:
         flag = "--" + key.replace("_", "-")
         if flag in REMOVED_FLAGS and key not in server_args_class.__struct_fields__:
-            raise TypeError(f"{key} was removed in SGLang 1.0; {REMOVED_FLAGS[flag]}.")
+            raise TypeError(f"{key} was removed; {REMOVED_FLAGS[flag]}.")
 
 
 class ServerArgs:
@@ -478,7 +485,7 @@ class ServerArgs:
                 action=DeprecatedAction,
                 nargs="?",
                 default=argparse.SUPPRESS,
-                error_message=f"{flag} was removed in SGLang 1.0; {replacement}.",
+                error_message=f"{flag} was removed; {replacement}.",
                 help=argparse.SUPPRESS,
             )
         # `mamba_max_states_per_path` is `no_cli=True`; any cap still applies.

@@ -10,20 +10,12 @@ LOAD_FORMAT_CHOICES = [
     "pt",
     "safetensors",
     "instanttensor",
-    "npcache",
     "dummy",
     "sharded_state",
     "presharded",
     "gguf",
-    # Experimental and intentionally narrow: expert_pack is validated only for
-    # DeepSeek-V4-Flash-0731 MXFP4 GGUF (MXFP4 experts, FP8 dense weights)
-    # and KIMI-K3-MXP4-DERISKED-Q2_K-*.gguf (Q2_K gate/up, Q3_K down weights):
-    # https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF
-    # https://huggingface.co/Blackfrost-AI/KIMI-K3-Q2_K-GGUF-ABLITERATED
-    "expert_pack",
     "bitsandbytes",
     "mistral",
-    "layered",
     "flash_rl",
     "remote",
     "remote_instance",
@@ -43,7 +35,7 @@ QUANTIZATION_CHOICES = [
     "awq_marlin",
     "bitsandbytes",
     "gguf",
-    # Modelopt has some online quantization support through ModelOptModelLoader.
+    # Pre-quantized ModelOpt checkpoints load through DefaultModelLoader.
     "modelopt",
     "modelopt_fp8",
     "modelopt_fp4",
@@ -129,12 +121,19 @@ _REMOVED_ATTENTION_BACKENDS = {
     "with speculative decoding",
 }
 _REMOVED_MOE_A2A_BACKENDS = {"flashinfer": "flashinfer_nvlink_one_sided"}
+_REMOVED_LOAD_FORMATS = {
+    "expert_pack": "auto with the original checkpoint",
+    "layered": "auto",
+    "npcache": "auto",
+}
 
 # Choice values that were removed, by field, each with what to pass instead:
 # argparse's own "invalid choice" error would not name the replacement. The
 # CLI checks them in `reject_removed_choice`, startup in
 # `validate_removed_options` for the Python API.
 REMOVED_CHOICES = {
+    "load_format": _REMOVED_LOAD_FORMATS,
+    "speculative_draft_load_format": _REMOVED_LOAD_FORMATS,
     "attention_backend": _REMOVED_ATTENTION_BACKENDS,
     "decode_attention_backend": _REMOVED_ATTENTION_BACKENDS,
     "prefill_attention_backend": _REMOVED_ATTENTION_BACKENDS,
@@ -150,7 +149,7 @@ def removed_choice_message(field: str, value: Any) -> Optional[str]:
     replacement = REMOVED_CHOICES[field].get(value)
     if replacement is None:
         return None
-    return f"{value} was removed in SGLang 1.0; use {replacement}"
+    return f"{value} was removed; use {replacement}"
 
 
 def reject_removed_choice(field: str) -> Callable[[str], str]:

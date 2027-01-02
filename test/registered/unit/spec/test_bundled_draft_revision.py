@@ -160,7 +160,7 @@ class TestBundledDraftRevision(CustomTestCase):
         declare_resolution(
             server_args, "_handle_modelscope_paths", model_path=_MODEL_PATH
         )
-        declare_resolution(server_args, "handle_expert_pack", model_path="/meta")
+        declare_resolution(server_args, "_handle_later_step", model_path="/meta")
         with envs.SGLANG_USE_MODELSCOPE.override(True):
             _handle_eagle_family(server_args)
 
@@ -175,7 +175,7 @@ class TestBundledDraftRevision(CustomTestCase):
                     model_path="/hf/model.gguf",
                 )
                 declare_resolution(
-                    server_args, "handle_expert_pack", model_path="/meta"
+                    server_args, "_handle_later_step", model_path="/meta"
                 )
                 if raises:
                     with self.assertRaisesRegex(ValueError, "local download"):

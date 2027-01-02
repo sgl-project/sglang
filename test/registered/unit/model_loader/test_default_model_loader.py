@@ -3,7 +3,6 @@ import os
 import tempfile
 import unittest
 from contextlib import nullcontext
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -13,12 +12,15 @@ import torch
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.quant_utils import has_hf_quant_config
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
-    LayeredModelLoader,
-    ModelOptModelLoader,
     PreshardedModelLoader,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -280,7 +282,7 @@ class TestDefaultModelLoader(CustomTestCase):
                     lambda _: events.append("postprocess")
                 )
                 model.named_modules.return_value = [("layer", module)]
-                model_config = SimpleNamespace(modelopt_quant=None, dtype=torch.float32)
+                model_config = SimpleNamespace(dtype=torch.float32)
                 resolved_source = SimpleNamespace(source=object())
 
                 with (
@@ -358,46 +360,85 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     )
                     self.assertIsInstance(loader, expected_loader)
 
-    def test_shard_selection_preserves_modelopt_workflows(self):
-        """Raw sources need calibration; processed shards do not, even with export."""
-        from transformers import PretrainedConfig
+    def test_quantizing_while_loading_is_refused(self):
+        """A raw checkpoint must fail instead of loading unquantized, while one
+        already quantized with the same method still loads."""
+        formats = [(LoadFormat.AUTO, DefaultModelLoader), *_shard_loaders()]
+        for quantization in (
+            "auto-round-int8",
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_mixed",
+        ):
+            for load_format, expected_loader in formats:
+                with self.subTest(quantization=quantization, load_format=load_format):
+                    raw, quantized = (
+                        SimpleNamespace(
+                            quantization=quantization,
+                            hf_config=SimpleNamespace(
+                                architectures=["LlamaForCausalLM"]
+                            ),
+                            is_draft_model=False,
+                            _is_already_quantized=lambda is_quantized=is_quantized: (
+                                is_quantized
+                            ),
+                        )
+                        for is_quantized in (False, True)
+                    )
+                    load_config = LoadConfig(load_format=load_format)
+                    with self.assertRaisesRegex(
+                        ValueError, "Quantize the model offline"
+                    ):
+                        loader_mod.get_model_loader(load_config, raw)
+                    self.assertIs(
+                        type(loader_mod.get_model_loader(load_config, quantized)),
+                        expected_loader,
+                    )
 
-        from sglang.srt.configs.model_config import ModelConfig
+    def test_disk_update_keeps_the_served_quantization(self):
+        """An update directory without quantization metadata still loads, and a
+        rejected load format leaves the served checkpoint in place."""
+        with (
+            tempfile.TemporaryDirectory() as served,
+            tempfile.TemporaryDirectory() as update,
+        ):
+            with open(os.path.join(served, "hf_quant_config.json"), "w") as f:
+                json.dump({"quantization": {"quant_algo": "FP8"}}, f)
+            weight = torch.full((2, 2), 3.0)
+            safetensors.torch.save_file(
+                {"weight": weight}, os.path.join(update, "model.safetensors")
+            )
+            model = torch.nn.Linear(2, 2, bias=False)
+            model.load_weights = lambda weights: model.load_state_dict(dict(weights))
+            config = SimpleNamespace(
+                model_path=served,
+                revision=None,
+                dtype=torch.float32,
+                quantization="modelopt_fp8",
+                hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                is_draft_model=False,
+                _is_already_quantized=lambda: has_hf_quant_config(config.model_path),
+            )
+            updater = WeightUpdater(
+                tp_rank=0,
+                device="cpu",
+                gpu_id=0,
+                model_config=config,
+                custom_weight_loaders={},
+                get_model=lambda: model,
+                update_model_fields=lambda *args, **kwargs: None,
+                recapture_cuda_graph=lambda: None,
+                get_model_runner=lambda: None,
+            )
+            with get_context().override_server_args(weight_cache_mode="off"):
+                ok, message = updater.update_weights_from_disk(update, "layered")
+                self.assertFalse(ok)
+                self.assertIn("layered", message)
+                self.assertEqual(config.model_path, served)
 
-        with tempfile.TemporaryDirectory() as directory:
-            config = ModelConfig.__new__(ModelConfig)
-            config.model_path = directory
-            config.revision = None
-            config.quantization = "modelopt_fp8"
-            for serialized, workflow, (load_format, shard_loader) in product(
-                (False, True),
-                (
-                    None,
-                    "modelopt_export_path",
-                    "modelopt_checkpoint_restore_path",
-                    "modelopt_checkpoint_save_path",
-                ),
-                _shard_loaders(),
-            ):
-                with self.subTest(
-                    serialized=serialized, workflow=workflow, format=load_format
-                ):
-                    # Use the real checkpoint-metadata detector, not a boolean stub.
-                    config.hf_config = PretrainedConfig()
-                    if serialized:
-                        config.hf_config.quantization_config = {
-                            "quant_method": "modelopt",
-                            "quant_algo": "FP8",
-                        }
-                    kwargs = (
-                        {workflow: os.path.join(directory, "out")} if workflow else {}
-                    )
-                    loader = loader_mod.get_model_loader(
-                        LoadConfig(load_format=load_format, **kwargs), config
-                    )
-                    self.assertIsInstance(
-                        loader, shard_loader if serialized else ModelOptModelLoader
-                    )
+                ok, message = updater.update_weights_from_disk(update, "auto")
+            self.assertTrue(ok, message)
+            torch.testing.assert_close(model.weight.detach(), weight)
 
     def test_nested_metadata_matches_quant_config_loading(self):
         """Text-only quant metadata must not send processed shards to calibration."""
@@ -453,23 +494,24 @@ class TestModelOptLoaderSelection(CustomTestCase):
             config = ModelConfig.__new__(ModelConfig)
             config.model_path = "test-org/fp8-model"
             config.quantization = "modelopt_fp8"
+            config.is_draft_model = False
             config.hf_config = PretrainedConfig()
-            for revision, serialized in (
-                (commit, True),
-                ("fp8-export", True),
-                (None, False),
-            ):
+            for revision in (commit, "fp8-export"):
                 config.revision = revision
-                parsed = config._parse_quant_hf_config()
-                self.assertEqual(parsed is not None, serialized)
+                self.assertIsNotNone(config._parse_quant_hf_config())
                 for load_format, shard_loader in _shard_loaders():
                     with self.subTest(revision=revision, load_format=load_format):
                         loader = loader_mod.get_model_loader(
                             LoadConfig(load_format=load_format), config
                         )
-                        self.assertIsInstance(
-                            loader, shard_loader if serialized else ModelOptModelLoader
-                        )
+                        self.assertIsInstance(loader, shard_loader)
+
+            config.revision = None
+            self.assertIsNone(config._parse_quant_hf_config())
+            with self.assertRaisesRegex(ValueError, "Quantize the model offline"):
+                loader_mod.get_model_loader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE), config
+                )
 
             # A cache miss online must ask the Hub about the same revision too.
             config.revision = "remote-export"
@@ -488,25 +530,6 @@ class TestModelOptLoaderSelection(CustomTestCase):
                         LoadConfig(load_format=LoadFormat.SHARDED_STATE), config
                     ),
                     loader_mod.ShardedStateLoader,
-                )
-
-    def test_every_modelopt_quantization_selects_the_modelopt_loader(self):
-        """Without an explicit shard format, retain the ModelOpt loader."""
-        for quantization in (
-            "modelopt",
-            "modelopt_fp8",
-            "modelopt_fp4",
-            "modelopt_mixed",
-        ):
-            with self.subTest(quantization=quantization):
-                model_config = SimpleNamespace(
-                    quantization=quantization,
-                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
-                    _is_already_quantized=lambda: True,
-                )
-                self.assertIsInstance(
-                    loader_mod.get_model_loader(LoadConfig(), model_config),
-                    ModelOptModelLoader,
                 )
 
 
@@ -811,11 +834,6 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             download_dir=None,
             model_loader_extra_config='{"enable_gds": false, "num_threads": 4}',
             remote_instance_weight_loader_backend=None,
-            modelopt_quant=None,
-            modelopt_checkpoint_restore_path=None,
-            modelopt_checkpoint_save_path=None,
-            modelopt_export_path=None,
-            quantize_and_serve=False,
         )
         with patch.object(load_model_utils, "get_model", return_value=fake_model):
             draft_cfg = load_model_utils.build_model_selection_load_config("auto")
@@ -842,11 +860,6 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             download_dir=None,
             model_loader_extra_config={"max_inflight_bytes": 1024, "num_threads": 2},
             remote_instance_weight_loader_backend=None,
-            modelopt_quant=None,
-            modelopt_checkpoint_restore_path=None,
-            modelopt_checkpoint_save_path=None,
-            modelopt_export_path=None,
-            quantize_and_serve=False,
         )
         with patch.object(load_model_utils, "get_model", return_value=fake_model):
             draft_cfg = load_model_utils.build_model_selection_load_config(
@@ -855,9 +868,7 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
         self.assertEqual(draft_cfg.model_loader_extra_config, {"num_threads": 2})
         DefaultModelLoader(draft_cfg)
 
-    def test_draft_presharded_and_layered_keep_max_inflight_bytes_from_auto_target(
-        self,
-    ):
+    def test_draft_presharded_keeps_max_inflight_bytes_from_auto_target(self):
         from sglang.srt.model_executor.model_runner_components import (
             load_model_utils,
         )
@@ -867,23 +878,15 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             download_dir=None,
             model_loader_extra_config={"max_inflight_bytes": 1024, "num_threads": 2},
             remote_instance_weight_loader_backend=None,
-            modelopt_quant=None,
-            modelopt_checkpoint_restore_path=None,
-            modelopt_checkpoint_save_path=None,
-            modelopt_export_path=None,
-            quantize_and_serve=False,
         )
         with patch.object(load_model_utils, "get_model", return_value=fake_model):
             presharded_cfg = load_model_utils.build_model_selection_load_config(
                 "presharded"
             )
-            layered_cfg = load_model_utils.build_model_selection_load_config("layered")
 
         expected = {"max_inflight_bytes": 1024, "num_threads": 2}
         self.assertEqual(presharded_cfg.model_loader_extra_config, expected)
-        self.assertEqual(layered_cfg.model_loader_extra_config, expected)
         PreshardedModelLoader(presharded_cfg)
-        LayeredModelLoader(layered_cfg)
 
     def test_unknown_keys_still_rejected_on_draft_and_target(self):
         from sglang.srt.model_executor.model_runner_components import (
@@ -895,11 +898,6 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             download_dir=None,
             model_loader_extra_config='{"enable_gds": false, "bogus_key": 1}',
             remote_instance_weight_loader_backend=None,
-            modelopt_quant=None,
-            modelopt_checkpoint_restore_path=None,
-            modelopt_checkpoint_save_path=None,
-            modelopt_export_path=None,
-            quantize_and_serve=False,
         )
         with patch.object(load_model_utils, "get_model", return_value=fake_model):
             draft_cfg = load_model_utils.build_model_selection_load_config("auto")
@@ -917,11 +915,6 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             download_dir=None,
             model_loader_extra_config='{"enable_gds": false}',
             remote_instance_weight_loader_backend=None,
-            modelopt_quant=None,
-            modelopt_checkpoint_restore_path=None,
-            modelopt_checkpoint_save_path=None,
-            modelopt_export_path=None,
-            quantize_and_serve=False,
         )
         with patch.object(load_model_utils, "get_model", return_value=fake_model):
             target_cfg = load_model_utils.build_model_selection_load_config(None)

@@ -57,7 +57,6 @@ _REOPENABLE_LOAD_FORMATS = (
     LoadFormat.INSTANTTENSOR,
     LoadFormat.MISTRAL,
     LoadFormat.PT,
-    LoadFormat.NPCACHE,
 )
 
 

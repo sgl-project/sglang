@@ -847,7 +847,6 @@ class ModelConfig:
         is_draft_model: bool = False,
         model_impl: Union[str, ModelImpl] = ModelImpl.AUTO,
         sampling_defaults: str = "openai",
-        quantize_and_serve: bool = False,
         is_multi_layer_eagle: bool = False,
         encoder_only: bool = False,
         language_only: bool = False,
@@ -873,13 +872,9 @@ class ModelConfig:
         self.uocr_v2_default_context_len = uocr_v2_default_context_len
         self.model_impl = model_impl
         self.sampling_defaults = sampling_defaults
-        self.quantize_and_serve = quantize_and_serve
         self.is_multi_layer_eagle = is_multi_layer_eagle
         self.disable_hybrid_swa_memory = disable_hybrid_swa_memory
         self.model_config_parser = model_config_parser
-
-        # Validate quantize_and_serve configuration
-        self._validate_quantize_and_serve_config()
 
         # Get hf config
         self._maybe_pull_model_for_runai(self.model_path)
@@ -1381,7 +1376,6 @@ class ModelConfig:
             quantization=quantization,
             model_impl=cfg.model_impl,
             sampling_defaults=cfg.sampling_defaults,
-            quantize_and_serve=cfg.quantize_and_serve,
             override_config_file=override_config_file,
             is_multi_layer_eagle=cfg.enable_multi_layer_eagle,
             language_only=cfg.language_only,
@@ -2315,67 +2309,12 @@ class ModelConfig:
             )
             self.quantization = "fp8"
 
-    def _get_modelopt_quant_type(self) -> str:
-        """Extract ModelOpt quantization type from unified quantization flag."""
-        if self.quantization == "modelopt_fp8":
-            return "fp8"
-        elif self.quantization == "modelopt_fp4":
-            return "nvfp4"
-        elif self.quantization == "modelopt_mixed":
-            raise ValueError(
-                "modelopt_mixed is only supported for pre-quantized checkpoints."
-            )
-        elif self.quantization == "modelopt":
-            # Auto-detect from model config
-            quant_cfg = self._parse_quant_hf_config()
-            if quant_cfg:
-                quant_method = quant_cfg.get("quant_method", "").lower()
-                if "fp4" in quant_method:
-                    return "fp4"
-                elif "fp8" in quant_method:
-                    return "fp8"
-            # Default to fp8 if can't detect
-            return "fp8"
-        else:
-            return "fp8"  # Default fallback
-
     def _get_sliding_window_size(self) -> Optional[int]:
         for key in ("sliding_window_size", "sliding_window", "window_size"):
             value = getattr(self.hf_text_config, key, None)
             if value is not None:
                 return value
         return None
-
-    def _validate_quantize_and_serve_config(self):
-        """Validate quantize_and_serve configuration."""
-        if not self.quantize_and_serve:
-            return
-
-        # Check if ModelOpt quantization is specified
-        _MODELOPT_QUANTIZATION_METHODS = [
-            "modelopt",
-            "modelopt_fp8",
-            "modelopt_fp4",
-            "nvfp4_online",
-            "modelopt_mixed",
-        ]
-        modelopt_quantization_specified = (
-            self.quantization in _MODELOPT_QUANTIZATION_METHODS
-        )
-
-        if not modelopt_quantization_specified:
-            raise ValueError(
-                "quantize_and_serve requires ModelOpt quantization (set with --quantization "
-                f"{{{', '.join(sorted(_MODELOPT_QUANTIZATION_METHODS))}}})"
-            )
-
-        # quantize_and_serve is disabled due to compatibility issues
-        raise NotImplementedError(
-            "quantize_and_serve functionality is currently disabled due to compatibility issues. "
-            "Please use the separate quantize-then-deploy workflow instead. "
-            "Step 1: Quantize and export model. "
-            "Step 2: Deploy the exported model."
-        )
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:

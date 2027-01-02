@@ -236,116 +236,20 @@ class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
 
         model_config = SimpleNamespace(
             quantization=None,
-            modelopt_quant=None,
             _is_already_quantized=lambda: False,
         )
-        for load_format, extra, loader_cls in (
-            (LoadFormat.LAYERED, {}, loader.LayeredModelLoader),
-            (
-                LoadFormat.PRESHARDED,
-                {"presharded_path": "/presharded/target"},
-                loader.PreshardedModelLoader,
-            ),
-        ):
-            with self.subTest(load_format=load_format):
-                load_config = LoadConfig(
-                    load_format=load_format, model_loader_extra_config=extra
-                )
-                with mock.patch.object(
-                    loader, "_get_quantization_config", return_value=None
-                ):
-                    loader.model_build_quant_config(model_config, load_config)
-                self.assertEqual(load_config.load_format, load_format)
-                self.assertEqual(load_config.model_loader_extra_config, extra)
-                self.assertIsInstance(
-                    loader.get_model_loader(load_config, model_config), loader_cls
-                )
-
-
-class TestQuantizeWorkflowsBuildNoNativeModel(CustomTestCase):
-    """ModelOpt calibration and AutoRound quantization of an unquantized
-    checkpoint build a model outside sglang's model classes; resolving its
-    layout must not probe for a quant config that does not exist yet."""
-
-    def _get_model(self, *, quantization, already_quantized, workflow):
-        from sglang.srt.configs.load_config import LoadConfig
-        from sglang.srt.model_loader import get_model, loader
-
-        missing = ValueError(f"Cannot find the config file for {quantization}")
-        reached = []
-        native = object()
-        _GatedModel.seen_quant_configs.clear()
-        model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
-            model_path="/checkpoint",
-            quantization=quantization,
-            modelopt_quant=None,
-            _is_already_quantized=lambda: already_quantized,
+        extra = {"presharded_path": "/presharded/target"}
+        load_config = LoadConfig(
+            load_format=LoadFormat.PRESHARDED, model_loader_extra_config=extra
         )
-        loader_cls = (
-            loader.ModelOptModelLoader
-            if quantization.startswith("modelopt")
-            else loader.IncModelLoader
+        with mock.patch.object(loader, "_get_quantization_config", return_value=None):
+            loader.model_build_quant_config(model_config, load_config)
+        self.assertEqual(load_config.load_format, LoadFormat.PRESHARDED)
+        self.assertEqual(load_config.model_loader_extra_config, extra)
+        self.assertIsInstance(
+            loader.get_model_loader(load_config, model_config),
+            loader.PreshardedModelLoader,
         )
-        with (
-            get_context().override_server_args(disable_shared_experts_fusion=False),
-            mock.patch.object(
-                loader, "get_model_architecture", return_value=(_GatedModel, None)
-            ),
-            mock.patch.object(
-                loader,
-                "_get_quantization_config",
-                side_effect=missing if not already_quantized else None,
-                return_value=native,
-            ),
-            mock.patch.object(
-                loader_cls,
-                workflow,
-                lambda self, *args, **kwargs: (
-                    reached.append(workflow) or torch.nn.Identity()
-                ),
-            ),
-            mock.patch.object(
-                loader.DefaultModelLoader,
-                "load_model",
-                lambda self, **kwargs: reached.append("native") or "model",
-            ),
-        ):
-            initialize_moe_config()
-            get_model(
-                model_config=model_config,
-                # AutoRound's offline mode returns the model it quantized.
-                load_config=LoadConfig(inc_save_path="/quantized"),
-                device_config=SimpleNamespace(device="cpu"),
-            )
-        return reached, native
-
-    def test_modelopt_calibration_of_an_unquantized_checkpoint_is_reached(self):
-        reached, _ = self._get_model(
-            quantization="modelopt_fp8",
-            already_quantized=False,
-            workflow="_standard_quantization_workflow",
-        )
-        self.assertEqual(reached, ["_standard_quantization_workflow"])
-        self.assertEqual(_GatedModel.seen_quant_configs, [None])
-
-    def test_autoround_quantization_of_an_unquantized_checkpoint_is_reached(self):
-        reached, _ = self._get_model(
-            quantization="auto-round-int8",
-            already_quantized=False,
-            workflow="_autoround_quantization_workflow",
-        )
-        self.assertEqual(reached, ["_autoround_quantization_workflow"])
-        self.assertEqual(_GatedModel.seen_quant_configs, [None])
-
-    def test_an_already_quantized_modelopt_checkpoint_keeps_its_quant_config(self):
-        reached, native = self._get_model(
-            quantization="modelopt_fp8",
-            already_quantized=True,
-            workflow="_standard_quantization_workflow",
-        )
-        self.assertEqual(reached, ["native"])
-        self.assertEqual(_GatedModel.seen_quant_configs, [native])
 
 
 if __name__ == "__main__":

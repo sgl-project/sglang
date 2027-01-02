@@ -1189,6 +1189,8 @@ def validate_removed_options(server_args: Any):
 
     The CLI rejects a removed value while parsing; this covers the Python API.
     """
+    from sglang.srt.server_args import REMOVED_FLAGS
+
     cfg = resolving_view(server_args)
     if cfg.num_continuous_decode_steps is not None:
         logger.warning("num_continuous_decode_steps is deprecated and has no effect.")
@@ -1199,6 +1201,16 @@ def validate_removed_options(server_args: Any):
         message = removed_choice_message(field, getattr(cfg, field))
         if message is not None:
             raise ValueError(f"--{field.replace('_', '-')}: {message}.")
+    for field in (
+        "modelopt_quant",
+        "modelopt_checkpoint_restore_path",
+        "modelopt_checkpoint_save_path",
+        "modelopt_export_path",
+        "quantize_and_serve",
+    ):
+        if getattr(cfg, field):
+            flag = "--" + field.replace("_", "-")
+            raise ValueError(f"{flag} was removed; {REMOVED_FLAGS[flag]}.")
     for name in os.environ:
         if name in REMOVED_ENVS:
             raise ValueError(

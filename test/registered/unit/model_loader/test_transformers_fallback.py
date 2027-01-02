@@ -16,10 +16,7 @@ maybe_stub_sgl_kernel()
 from transformers import AutoConfig, AutoModel  # noqa: E402
 
 import sglang.srt.models.transformers as transformers_backend  # noqa: E402
-from sglang.srt.configs.load_config import LoadConfig  # noqa: E402
 from sglang.srt.configs.model_config import ModelConfig  # noqa: E402
-from sglang.srt.model_loader import loader as loader_module  # noqa: E402
-from sglang.srt.model_loader.loader import DefaultModelLoader  # noqa: E402
 from sglang.srt.model_loader.utils import resolve_transformers_arch  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
 
@@ -101,19 +98,6 @@ class TestTransformersFallbackRemoteCode(CustomTestCase):
             self.assertRaises(_Stop) as stop,
         ):
             transformers_backend.TransformersForCausalLM(config)
-        self.assertIs(stop.exception.kwargs["trust_remote_code"], False)
-        self.assertFalse(self.imported.exists())
-
-    def test_modelopt_base_model_load(self):
-        model_config = ModelConfig(str(self.model_dir), trust_remote_code=False)
-
-        with (
-            patch.object(
-                loader_module.AutoModelForCausalLM, "from_pretrained", side_effect=_stop
-            ),
-            self.assertRaises(_Stop) as stop,
-        ):
-            DefaultModelLoader(LoadConfig())._load_modelopt_base_model(model_config)
         self.assertIs(stop.exception.kwargs["trust_remote_code"], False)
         self.assertFalse(self.imported.exists())
 

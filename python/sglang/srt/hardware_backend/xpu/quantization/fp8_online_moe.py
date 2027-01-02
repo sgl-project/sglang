@@ -39,7 +39,6 @@ _WEIGHT_LOADER_FORMATS = tuple(
         LoadFormat.AUTO,
         LoadFormat.SAFETENSORS,
         LoadFormat.PT,
-        LoadFormat.NPCACHE,
         LoadFormat.MISTRAL,
         LoadFormat.FASTSAFETENSORS,
         LoadFormat.INSTANTTENSOR,

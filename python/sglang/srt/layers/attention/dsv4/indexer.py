@@ -1126,16 +1126,11 @@ class C4Indexer(nn.Module):
             params_dtype=torch.bfloat16,
             prefix=add_prefix("wq_b", prefix),
         )
-        expert_pack_quant_config = (
-            quant_config
-            if quant_config is not None and quant_config.get_name() == "expert_pack"
-            else None
-        )
         self.weights_proj = ReplicatedLinear(
             self.dim,
             self.n_heads,
             bias=False,
-            quant_config=expert_pack_quant_config,
+            quant_config=None,
             params_dtype=torch.bfloat16,
             prefix=add_prefix("weights_proj", prefix),
         )
@@ -1148,7 +1143,7 @@ class C4Indexer(nn.Module):
             head_dim=self.head_dim,
             rotate=True,
             prefix=add_prefix("compressor", prefix),
-            quant_config=expert_pack_quant_config,
+            quant_config=None,
             rotary_emb=rotary_emb,
         )
         if self.use_fp4_indexer and is_hip():
