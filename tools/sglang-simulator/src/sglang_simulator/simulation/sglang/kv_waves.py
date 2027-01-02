@@ -13,7 +13,10 @@ import math
 from dataclasses import dataclass
 from typing import Hashable, Iterable, Mapping, Optional, Sequence
 
-from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
+from sglang_simulator.simulation.sglang.kv_transfer import (
+    KVTransferEstimator,
+    bootstrap_delay_s,
+)
 
 # A Mooncake transfer queue's worker sends one chunk at a time.
 DEFAULT_MAX_INFLIGHT_WAVES = 1
@@ -49,15 +52,12 @@ def resolve_wave_options(
     bytes_per_token: float,
 ) -> WaveOptions:
     serving_chunks = chunked_prefill_size is not None and chunked_prefill_size > 0
-    bootstrap_alpha_s = float(kv_transfer_config.get("bootstrap_alpha_s", 0.0))
-    if not math.isfinite(bootstrap_alpha_s) or bootstrap_alpha_s < 0:
-        raise ValueError("bootstrap_alpha_s must be finite and non-negative")
     return WaveOptions(
         enabled=serving_chunks
         and bool(kv_transfer_config.get("chunked_prefill", True)),
         page_size=max(int(page_size), 1),
         bytes_per_token=float(bytes_per_token),
-        bootstrap_alpha_s=bootstrap_alpha_s,
+        bootstrap_alpha_s=bootstrap_delay_s(kv_transfer_config),
     )
 
 

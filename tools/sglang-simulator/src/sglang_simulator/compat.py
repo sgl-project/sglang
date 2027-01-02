@@ -133,6 +133,8 @@ _STR_EXECUTION_FIELDS = (
     "attention_backend prefill_attention_backend decode_attention_backend "
     "sampling_backend moe_runner_backend deepep_mode quantization kv_cache_dtype "
     "ep_dispatch_algorithm dcp_comm_backend "
+    "bf16_gemm_backend fp4_gemm_runner_backend fp8_gemm_runner_backend "
+    "speculative_moe_a2a_backend speculative_moe_runner_backend "
     "cuda_graph_backend_prefill cuda_graph_backend_decode"
 ).split()
 _BOOL_EXECUTION_FIELDS = (
@@ -326,6 +328,15 @@ def apply_simulator_server_args(target) -> None:
             for name, value in mapping.items():
                 if _has_server_option(target, name, supported):
                     overrides[name] = value
+        for name, default in (
+            ("bf16_gemm_backend", "auto"),
+            ("fp4_gemm_runner_backend", "auto"),
+            ("fp8_gemm_runner_backend", "auto"),
+            ("speculative_moe_a2a_backend", "none"),
+            ("speculative_moe_runner_backend", "auto"),
+        ):
+            if _server_option(target, name) is not None:
+                overrides[name] = default
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 

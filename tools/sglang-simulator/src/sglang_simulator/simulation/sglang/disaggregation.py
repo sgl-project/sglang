@@ -32,6 +32,8 @@ class _Wave:
 @dataclass
 class _Room:
     peers: dict = field(default_factory=dict)
+    stages: set[int] = field(default_factory=set)
+    bootstrap_started: bool = False
     finished: set = field(default_factory=set)
     waves: deque = field(default_factory=deque)
     data_start: float = 0.0
@@ -52,6 +54,27 @@ class _PrefillLink:
         self.rooms = OrderedDict()
         self.receiving = {}
         self.active = {}  # Rooms with at least one queued wave.
+        self.pending_bootstrap = OrderedDict()
+
+    def arrive(self, room, role, peer, *, pp_size, delay, stage=0):
+        state = self.rooms.setdefault(room, _Room())
+        if state.bootstrap_started:
+            return state
+        if role == b"P_stage":
+            state.stages.add(stage)
+        else:
+            state.peers[role] = peer
+        if len(state.peers) == 2 and len(state.stages) == pp_size - 1:
+            state.bootstrap_started = True
+            if delay:
+                self.pending_bootstrap[room] = self.now + delay
+            else:
+                self._ack_bootstrap(room, state)
+        return state
+
+    def _ack_bootstrap(self, room, state):
+        for peer in state.peers.values():
+            self.send(peer, room, b"ok")
 
     def enqueue(self, room, alpha, work):
         state = self.rooms[room]
@@ -70,6 +93,7 @@ class _PrefillLink:
         if state is not None:
             self._moving(room, state, False)
             self.active.pop(room, None)
+            self.pending_bootstrap.pop(room, None)
         return state
 
     def complete_if_ready(self, room, state):
@@ -80,6 +104,19 @@ class _PrefillLink:
 
     def advance(self, until):
         """Integrate to a monotonic timestamp, including intervening wave boundaries."""
+        # A fixed bootstrap delay keeps deadlines in arrival order, independent of waves.
+        while self.pending_bootstrap:
+            room, deadline = next(iter(self.pending_bootstrap.items()))
+            if deadline > until:
+                break
+            self.pending_bootstrap.popitem(last=False)
+            state = self.rooms[room]
+            if state.expires > until:
+                self._ack_bootstrap(room, state)
+        next_bootstrap = next(iter(self.pending_bootstrap.values()), math.inf)
+        return min(next_bootstrap - until, self._advance_waves(until))
+
+    def _advance_waves(self, until):
         while self.active:
             sending = sum(state.moving for state in self.active.values())
             ends = {}
@@ -159,6 +196,9 @@ def _room_timeout():
 
 
 class _PrefillBootstrapServer(_FakeBootstrapServer):
+    pp_size = 1
+    bootstrap_delay = 0.0
+
     def __init__(self, host, port):
         from sglang.srt.utils.network import NetworkAddress
 
@@ -202,15 +242,25 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
             if op == b"abort":
                 abort(room)
                 continue
+            stage = 0
+            if op == b"P_stage":
+                if room in aborted or len(payload) != 1 or len(payload[0]) != 4:
+                    continue
+                stage = int.from_bytes(payload[0], "big")
+                if not 0 < stage < self.pp_size:
+                    continue
             if room in aborted:
                 self._send(peer, room, b"failed")
                 continue
-            if op in (b"P", b"D"):
-                state = link.rooms.setdefault(room, _Room())
-                state.peers[op] = peer
-                if len(state.peers) == 2:
-                    for participant in state.peers.values():
-                        self._send(participant, room, b"ok")
+            if op in (b"P", b"D", b"P_stage"):
+                state = link.arrive(
+                    room,
+                    op,
+                    peer,
+                    pp_size=self.pp_size,
+                    delay=self.bootstrap_delay,
+                    stage=stage,
+                )
             elif room in link.rooms:
                 state = link.rooms[room]
                 if (
@@ -414,12 +464,19 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             # SGLang reduces native poll results within the attention TP group
             # and aggregates PP stage status onto PP rank 0.
             parallel = get_parallel()
-            if parallel.attn_tp_rank == 0 and parallel.pp_rank == 0:
+            if parallel.attn_tp_rank == 0 and (role == b"P" or parallel.pp_rank == 0):
                 if address not in mgr.connections:
                     mgr.connections[address] = _RoomConnection(
                         address, decode=role == b"D"
                     )
-                self.connection = mgr.connections[address]
+                connection = mgr.connections[address]
+                if parallel.pp_rank == 0:
+                    self.connection = connection
+                # Only PP0 polls for the result. Followers register once on admission.
+                elif not connection.send(
+                    b"P_stage", self.room, parallel.pp_rank.to_bytes(4, "big")
+                ):
+                    super().abort()
 
         def handoff(self):
             if self.connection is None:
@@ -568,6 +625,21 @@ def install_transport_hooks():
     )
 
     if blocking:
+
+        class SimulationPrefillBootstrapServer(_PrefillBootstrapServer):
+            def __init__(self, host, port):
+                from sglang_simulator.simulation.sglang.kv_transfer import (
+                    bootstrap_delay_s,
+                )
+
+                from sglang.srt.runtime_context import get_parallel
+
+                self.pp_size = get_parallel().pp_size
+                self.bootstrap_delay = bootstrap_delay_s(
+                    ConfigManager.get_kv_transfer_config()
+                )
+                super().__init__(host, port)
+
         sender, receiver = _wall_clock_endpoints(
             original_get_kv_class(utils.TransferBackend.FAKE, utils.KVClassType.SENDER),
             original_get_kv_class(
@@ -611,7 +683,7 @@ def install_transport_hooks():
     classes = {
         utils.KVClassType.MANAGER: SimulationKVManager,
         utils.KVClassType.BOOTSTRAP_SERVER: (
-            _PrefillBootstrapServer if blocking else _FakeBootstrapServer
+            SimulationPrefillBootstrapServer if blocking else _FakeBootstrapServer
         ),
     }
     if blocking:

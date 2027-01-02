@@ -49,6 +49,11 @@ class TargetExecutionConfig:
     cuda_graph_backend_decode: Optional[str] = None
     cuda_graph_config_prefill_backend: Optional[str] = None
     cuda_graph_config_decode_backend: Optional[str] = None
+    bf16_gemm_backend: Optional[str] = None
+    fp4_gemm_runner_backend: Optional[str] = None
+    fp8_gemm_runner_backend: Optional[str] = None
+    speculative_moe_a2a_backend: Optional[str] = None
+    speculative_moe_runner_backend: Optional[str] = None
 
 
 def _phase_cuda_graph_enabled(
@@ -123,6 +128,13 @@ class SchedulerConfig:
     native_sampling_backend = _execution_field("sampling_backend")
     native_moe_a2a_backend = _execution_field("moe_a2a_backend")
     native_moe_runner_backend = _execution_field("moe_runner_backend")
+    native_bf16_gemm_backend = _execution_field("bf16_gemm_backend")
+    native_fp4_gemm_runner_backend = _execution_field("fp4_gemm_runner_backend")
+    native_fp8_gemm_runner_backend = _execution_field("fp8_gemm_runner_backend")
+    native_speculative_moe_a2a_backend = _execution_field("speculative_moe_a2a_backend")
+    native_speculative_moe_runner_backend = _execution_field(
+        "speculative_moe_runner_backend"
+    )
     native_enable_waterfill = _execution_field("enable_waterfill", False)
     native_enable_eplb = _execution_field("enable_eplb", False)
     native_ep_num_redundant_experts = _execution_field("ep_num_redundant_experts", 0)

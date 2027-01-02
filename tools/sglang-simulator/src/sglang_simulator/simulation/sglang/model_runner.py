@@ -624,6 +624,16 @@ class C_MambaPoolHook(BaseHook):
             # pool. Its conv, temporal and checkpoint tensors are payload.
             with MetaFactories(payload_only=True):
                 original_init(self, *args, **kwargs)
+            # ReplaySSM slot cursors are read and updated by the CPU allocator.
+            for name in (
+                "replayssm_write_pos",
+                "replayssm_spec_write_pos",
+                "replayssm_cache_base",
+                "replayssm_is_flush",
+            ):
+                cursor = vars(self).get(name)
+                if cursor is not None and cursor.is_meta:
+                    setattr(self, name, torch.zeros_like(cursor, device="cpu"))
 
         target.__init__ = init
 

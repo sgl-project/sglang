@@ -95,11 +95,14 @@ def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch, strategy):
             **base,
             tp_size=8,
             dcp_size=4,
+            moe_dense_tp_size=8,
             dcp_comm_backend="a2a",
         )
     )
     assert dcp4.tp_size == 1
     assert dcp4.dcp_size == 1
+    assert dcp4.moe_dense_tp_size is None
+    assert dcp4._simulator_parallel.moe_dense_tp_size == 8
     assert dcp4.dcp_comm_backend is None
     assert dcp4._simulator_parallel.tp_size == 8
     assert dcp4._simulator_parallel.dcp_size == 4
@@ -148,6 +151,7 @@ def test_model_parallel_layout(cp, ep, lane, expected_tp, cp_ranks, ep_ranks):
         attn_cp_size=cp,
         enable_cp_tp_group_sharing=False,
         ep_join_rank_offset=0,
+        moe_dense_tp_size=8,
     )
     # Replica 1 on PP stage 1, with either a folded or a retained TP lane.
     cpu_width = 8 if lane else 2
@@ -171,6 +175,7 @@ def test_model_parallel_layout(cp, ep, lane, expected_tp, cp_ranks, ep_ranks):
     ) as parallel:
         with model_parallel_layout(SimpleNamespace(_simulator_parallel=topology)):
             assert parallel.tp_rank == expected_tp
+            assert parallel.moe_dense_tp_size == 8
             assert parallel.attn_tp_size == 4 // cp
             assert parallel.attn_cp_group.ranks == cp_ranks
             assert parallel.moe_ep_group.ranks == ep_ranks
@@ -376,6 +381,11 @@ def test_execution_flags_preserved_across_cpu_folding_and_pickle(monkeypatch):
     fake_model_cfg = SimpleNamespace(dtype="torch.bfloat16", quantization="fp8")
     launch_cmd = ["--model-path", _base_server_kwargs()["model_path"], "--tp-size", "8"]
     native_opts = {
+        "bf16_gemm_backend": "cutedsl",
+        "fp4_gemm_runner_backend": "flashinfer_cutlass",
+        "fp8_gemm_runner_backend": "deep_gemm",
+        "speculative_moe_a2a_backend": "deepep",
+        "speculative_moe_runner_backend": "flashinfer_trtllm",
         "attention_backend": "fa3",
         "sampling_backend": "flashinfer",
         "moe_runner_backend": "flashinfer_trtllm",
@@ -397,6 +407,11 @@ def test_execution_flags_preserved_across_cpu_folding_and_pickle(monkeypatch):
         **native_opts,
     )
     cpu_neutral = {
+        "bf16_gemm_backend": "auto",
+        "fp4_gemm_runner_backend": "auto",
+        "fp8_gemm_runner_backend": "auto",
+        "speculative_moe_a2a_backend": "none",
+        "speculative_moe_runner_backend": "auto",
         "attention_backend": "torch_native",
         "sampling_backend": "pytorch",
         "moe_runner_backend": "auto",
