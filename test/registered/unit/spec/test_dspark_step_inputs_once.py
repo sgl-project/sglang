@@ -236,12 +236,12 @@ class TestPregatheredRelayRows(unittest.TestCase):
         with patch.object(fm, "spec_algo", SpeculativeAlgorithm.DSPARK):
             fm.publish(idx, seq)
 
-    def _step(self, fm, relay, idx, seq, bonus, static=False):
+    def _step(self, fm, relay, idx, seq, bonus, fresh=True):
         """A step that wrote its rows of the relay buffers and published them."""
         from sglang.srt.managers import overlap_utils
 
         relay.published_seq_lens = seq
-        relay.published_static = static
+        relay.published_fresh = fresh
         self._publish(fm, idx, seq)
         relay.published_bonus = bonus
         fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=bonus))
@@ -292,7 +292,7 @@ class TestPregatheredRelayRows(unittest.TestCase):
             idx = torch.tensor([3], device=device)
             seq = torch.tensor([41], device=device)
             bonus = torch.tensor([77], device=device)
-            self._step(fm, relay, idx, seq, bonus, static=case == "static")
+            self._step(fm, relay, idx, seq, bonus, fresh=case != "static")
             if case == "scatter":  # another publish of the same rows, scattered
                 self._publish(fm, idx, torch.tensor([42], device=device))
             if case == "eager":  # a bonus stashed by the host after the step

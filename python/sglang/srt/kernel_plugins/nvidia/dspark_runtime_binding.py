@@ -24,6 +24,7 @@ import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
+from sglang.srt.kernel_plugins.amd.binding import built_monokernel
 from sglang.srt.kernel_plugins.megakernel import model_forward_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
     active_flag,
@@ -142,19 +143,14 @@ def bind_dspark_runtime(
 ) -> Optional[DSparkRuntime]:
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
-    different batches). Collective. Under --enable-amd-monokernel the AMD build may
-    name a runtime too."""
+    different batches). Collective."""
     if model_forward_enabled() or megakernel_enabled():
         built = built_megakernel(target_model)
     else:
-        from sglang.srt.kernel_plugins.amd.binding import (
-            amd_monokernel_enabled,
-            built_monokernel,
-        )
-
-        if not amd_monokernel_enabled():
-            return None
+        # An AMD monokernel build names its runtime the same way.
         built = built_monokernel(target_model)
+        if not isinstance(built, SupportsDSparkRuntime):
+            return None
     offers = isinstance(built, SupportsDSparkRuntime)
     path = built.dspark_runtime if offers else ""
     attn_dp = get_parallel().attn_dp_enabled

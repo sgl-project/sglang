@@ -121,9 +121,10 @@ class FutureRelayBuffers:
         # these very tensors skip their scatter (strong refs, so ids never recycle).
         self.published_seq_lens: Optional[torch.Tensor] = None
         self.published_bonus: Optional[torch.Tensor] = None
-        # the published tensors are graph buffers a later step rewrites, so the next
-        # batch cannot keep them as its own (it gathers its rows instead)
-        self.published_static = False
+        # set by a step whose published tensors are its own, never written again: the
+        # next batch may keep them. Unset (a graph's buffers, which a later step
+        # rewrites), it gathers its rows instead
+        self.published_fresh = False
 
 
 _offered_relay: Optional[FutureRelayBuffers] = None
@@ -882,9 +883,9 @@ class FutureMap:
         relay = self._relay
         held = None
         if relay is not None and new_seq_lens is relay.published_seq_lens:
-            if not relay.published_static:
+            if relay.published_fresh:
                 held = (indices, new_seq_lens)
-            relay.published_static = False
+            relay.published_fresh = False
         self._held_seq_lens = held
         if relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None

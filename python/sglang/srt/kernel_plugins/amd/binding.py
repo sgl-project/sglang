@@ -22,6 +22,7 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     BuiltMonokernels,
     Feature,
     MonoSpec,
+    NeedsOneStream,
     NumericsKind,
     Plan,
     ShapeKey,
@@ -404,6 +405,17 @@ def is_metadata_unread(
     return metadata in unread and shape_key(forward_batch) in served
 
 
+def built_monokernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMonokernels]:
+    """The object the spec built for this model, or None."""
+    return getattr(model, "__dict__", {}).get("_monokernel_built")
+
+
+def monokernel_needs_one_stream(model: torch.nn.Module) -> bool:
+    """Whether another stream's kernel could take a CU that the build's launches need."""
+    built = built_monokernel(model)
+    return isinstance(built, NeedsOneStream) and built.needs_one_stream
+
+
 def install_monokernel_forward(
     *,
     model: torch.nn.Module,
@@ -713,21 +725,10 @@ def _install_forward(
         return built.forward(Plan(key=key), *args, **kwargs)
 
     model.forward = forward
+    # nn.Module would register a build that is a module as a child.
+    model.__dict__["_monokernel_built"] = built
     # attention backends ask is_metadata_unread before building per-step metadata
     model._monokernel_unread_metadata = (served, spec.unread_metadata)
-    # bind_dspark_runtime reads the build: it may name a whole-round DSpark runtime
-    model._monokernel_built = built
-
-
-def built_monokernel(model: torch.nn.Module) -> Optional[Any]:
-    """The build --enable-amd-monokernel installed on model, or None."""
-    return getattr(model, "_monokernel_built", None)
-
-
-def amd_monokernel_enabled() -> bool:
-    """Whether this server runs with --enable-amd-monokernel."""
-    selection = _selection()
-    return selection is not None and selection[1] == FLAG
 
 
 def _format_steps(keys: Iterable[ShapeKey]) -> str:
