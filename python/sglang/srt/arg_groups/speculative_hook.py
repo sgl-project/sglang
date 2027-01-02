@@ -30,6 +30,7 @@ from sglang.srt.arg_groups.overrides import (
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
     record_foreign_defaults,
+    resolution_result,
     run_post_process_pass,
 )
 from sglang.srt.configs.attention_execution import (
@@ -277,6 +278,10 @@ def _speculative_graph_buffer_bytes_per_req(
         speculative_num_steps=int(view.speculative_num_steps or 1),
         speculative_eagle_topk=topk,
         max_draft_tokens=draft_tokens,
+        enable_bispec=bool(view.enable_bispec),
+        bispec_base_draft_tokens=view.speculative_num_draft_tokens,
+        bispec_max_chain_tokens=int(view.speculative_bispec_max_chain_tokens),
+        bispec_enable_hedge=bool(view.speculative_bispec_enable_hedge),
     )
     target_window = _effective_sliding_window(target_config, view, is_draft=False)
     # TboAttnBackend initializes the primary and both children with full max_bs.
@@ -443,6 +448,8 @@ def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
     """
     view = resolved_view(server_args)
     if not view.device.startswith("cuda"):
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+    if bool(view.enable_bispec):
         return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
     gpu_mem = get_device_memory_capacity(view.device)
     if gpu_mem is None or gpu_mem < _LARGE_VRAM_THRESHOLD_MB:
@@ -705,6 +712,14 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     # Check the canonical name after alias and draft resolution. Registered
     # algorithms provide their own validation.
     algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if bool(resolution_result(server_args, "enable_bispec", False)) and algo not in (
+        SpeculativeAlgorithm.EAGLE,
+        SpeculativeAlgorithm.EAGLE3,
+    ):
+        raise ValueError(
+            f"--enable-bispec requires an EAGLE or EAGLE3 speculative runtime after "
+            f"draft normalization, got {cfg.speculative_algorithm!r}."
+        )
     if (
         isinstance(algo, SpeculativeAlgorithm)
         and not algo.is_none()
@@ -2369,6 +2384,11 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{_PAGE_TREE_SPEC_BACKENDS}; got attention_backend="
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
+
+    if bool(resolution_result(server_args, "enable_bispec", False)):
+        from sglang.srt.speculative.bispec_config import configure_bispec
+
+        configure_bispec(server_args)
 
     _declare_speculative_max_running_requests(server_args, "_handle_eagle_family")
 

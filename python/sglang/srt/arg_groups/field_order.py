@@ -648,5 +648,14 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_live_scale",
     "model_forward_backend",
     "hicache_mamba_size",
+    "enable_bispec",
+    "speculative_bispec_max_filter_steps",
+    "speculative_bispec_max_chain_tokens",
+    "speculative_bispec_margin_threshold",
+    "speculative_bispec_quorum_ratio",
+    "speculative_bispec_expert_budget_ratio",
+    "speculative_bispec_enable_dual_plane_experts",
+    "speculative_bispec_enable_hedge",
+    "speculative_bispec_coo_mode",
 )
 # fmt: on

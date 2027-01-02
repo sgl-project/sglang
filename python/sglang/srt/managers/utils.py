@@ -259,6 +259,10 @@ class GenerationBatchResult:
     # Valid output tokens that are not accepted draft proposals. Existing
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
+    # Optional batch-total and per-request counts of evaluated draft proposals when a
+    # dynamic coalesced verifier evaluates more or fewer proposals than (draft_width - 1).
+    num_draft_proposals: Optional[int] = None
+    num_draft_proposals_per_req: Optional[List[int]] = None
 
     # Per batch row, set together by SchedulerBatchResultProcessor.resolve_output_ids:
     # what this result adds to req.output_ids, grammar rejection, spec accept lens.

@@ -58,6 +58,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_observability,
+    get_spec,
 )
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
@@ -164,6 +165,7 @@ def _record_spec_verify(
     cap_len: Optional[int],
     *,
     has_draft_proposals: bool = True,
+    num_proposed_drafts: Optional[int] = None,
 ) -> None:
     """Record a completed decode round in its own proposal population."""
     req.spec_verify_ct += 1
@@ -171,6 +173,21 @@ def _record_spec_verify(
         req.spec_target_only_ct += 1
         return
     req.spec_num_correct_drafts += num_correct_drafts
+    existing_proposed = getattr(req, "spec_num_proposed_drafts", None)
+    if num_proposed_drafts is not None or existing_proposed is not None:
+        default_per_round = max(0, (get_spec().speculative_num_draft_tokens or 1) - 1)
+        if existing_proposed is None:
+            prior_draft_verifies = max(
+                0,
+                (req.spec_verify_ct - 1) - getattr(req, "spec_target_only_ct", 0),
+            )
+            existing_proposed = prior_draft_verifies * default_per_round
+        step_proposed = (
+            num_proposed_drafts
+            if num_proposed_drafts is not None
+            else default_per_round
+        )
+        req.spec_num_proposed_drafts = existing_proposed + step_proposed
     req.update_spec_correct_drafts_histogram(num_correct_drafts)
     if block_accept_len is not None:
         req.spec_num_block_accept_tokens += block_accept_len
@@ -1170,12 +1187,16 @@ class SchedulerBatchResultProcessor:
             # Commit the full accepted run (drafts + bonus).
             req.kv.commit_decode(len(output_ids[i]))
             if not result.output_emitted:
+                per_req_props = result.num_draft_proposals_per_req
                 _record_spec_verify(
                     req,
                     result.num_correct_drafts_per_req_cpu[i],
                     None if block_accept_lens is None else block_accept_lens[i],
                     None if cap_lens is None else cap_lens[i],
                     has_draft_proposals=result.has_draft_proposals,
+                    num_proposed_drafts=(
+                        None if per_req_props is None else per_req_props[i]
+                    ),
                 )
 
     def _accept_grammar_tokens(
@@ -1364,6 +1385,7 @@ class SchedulerBatchResultProcessor:
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         num_non_draft = result.num_non_draft_tokens_per_req
 
+        per_req_props = result.num_draft_proposals_per_req
         emitted_accept_tokens = [None] * len(batch.reqs)
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
@@ -1376,6 +1398,9 @@ class SchedulerBatchResultProcessor:
                 None if block_accept_lens is None else block_accept_lens[i],
                 None if cap_lens is None else cap_lens[i],
                 has_draft_proposals=result.has_draft_proposals,
+                num_proposed_drafts=(
+                    None if per_req_props is None else per_req_props[i]
+                ),
             )
             req.time_stats.set_last_decode_finish_time()
             req.output_ids.extend(accept_tokens)
@@ -1496,6 +1521,7 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,
+                num_draft_proposals=result.num_draft_proposals,
             )
         if get_observability().enable_metrics:
             self.metrics_collector.increment_decode_cuda_graph_pass(

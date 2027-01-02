@@ -393,3 +393,14 @@ register_op(
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
+
+for _fn in ("pack_bf16_to_8p4_coo", "reconstruct_bf16_from_8p4_coo"):
+    register_op(f"moe.{_fn}", KernelBackend.TORCH, module="bispec_dual_fidelity")
+del _fn
+for _mod, _fn in (
+    ("bispec_dual_fidelity", "bispec_narrow_moe_forward"),
+    ("bispec_dual_fidelity", "bispec_full_moe_forward"),
+    ("bispec_survival_router", "bispec_survival_route"),
+):
+    register_op(f"moe.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn

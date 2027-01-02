@@ -260,11 +260,15 @@ _REGISTRY: Dict[str, CustomSpecAlgo] = {}
 # to a builtin (e.g. NEXTN -> EAGLE). Reserved alongside the enum members so
 # plugins cannot shadow them.
 _RESERVED_ALIASES = frozenset({"NEXTN"})
+# Config-resolved CLI spellings (e.g. BISPEC -> EAGLE/EAGLE3) that plugins must
+# not shadow, without forcing ``SpeculativeAlgorithm.from_string`` to map them
+# unconditionally to EAGLE.
+_RESERVED_CLI_NAMES = frozenset({"BISPEC"})
 
 
 def _reserved_names() -> frozenset:
     """Names plugins cannot register under: every ``SpeculativeAlgorithm``
-    member plus ``_RESERVED_ALIASES``.
+    member plus ``_RESERVED_ALIASES`` and ``_RESERVED_CLI_NAMES``.
 
     Derived from the enum (lazily, to avoid a circular import — ``spec_info``
     imports this module) so any new builtin is reserved automatically without
@@ -272,7 +276,11 @@ def _reserved_names() -> frozenset:
     """
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    return frozenset(algo.name for algo in SpeculativeAlgorithm) | _RESERVED_ALIASES
+    return (
+        frozenset(algo.name for algo in SpeculativeAlgorithm)
+        | _RESERVED_ALIASES
+        | _RESERVED_CLI_NAMES
+    )
 
 
 def _assert_custom_spec_algo_conforms(spec_class: Type[CustomSpecAlgo]) -> None:

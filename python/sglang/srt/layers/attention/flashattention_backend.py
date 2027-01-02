@@ -74,7 +74,7 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     build_ragged_target_verify_geometry,
 )
-from sglang.srt.speculative.spec_info import SpecInput
+from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
 
@@ -1667,7 +1667,21 @@ class FlashAttentionBackend(AttentionBackend):
             # TODO: we need to test this part for llama 4 eagle case
             self._maybe_init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
-            if self.topk <= 1:
+            spec_info = forward_batch.spec_info
+            is_eagle_verify = (
+                spec_info is not None
+                and getattr(spec_info, "spec_input_type", None)
+                == SpecInputType.EAGLE_VERIFY
+            )
+            verify_draft_tokens = (
+                spec_info.draft_token_num
+                if is_eagle_verify and spec_info.draft_token_num is not None
+                else self.speculative_num_draft_tokens
+            )
+            use_tree_verify = self.topk > 1 or (
+                is_eagle_verify and spec_info.tree_topk != 1
+            )
+            if not use_tree_verify:
                 verify_seq_lens = self._ring_seq_lens(
                     forward_batch.forward_mode,
                     forward_batch.req_pool_indices,
@@ -1684,7 +1698,7 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.max_seq_len_q = (
                         geometry.max_seq_len_q
                         if geometry.max_seq_len_q is not None
-                        else self.speculative_num_draft_tokens
+                        else verify_draft_tokens
                     )
                     metadata.max_seq_len_k = int(
                         metadata.cache_seqlens_int32.max().item()
@@ -1693,16 +1707,14 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.cu_seqlens_k = geometry.cu_seqlens_k
                 else:
                     metadata.cache_seqlens_int32 = (
-                        verify_seq_lens + self.speculative_num_draft_tokens
+                        verify_seq_lens + verify_draft_tokens
                     ).to(torch.int32)
-                    metadata.max_seq_len_q = self.speculative_num_draft_tokens
-                    metadata.max_seq_len_k = (
-                        eager_max_k + self.speculative_num_draft_tokens
-                    )
+                    metadata.max_seq_len_q = verify_draft_tokens
+                    metadata.max_seq_len_k = eager_max_k + verify_draft_tokens
                     metadata.cu_seqlens_q = torch.arange(
                         0,
-                        batch_size * self.speculative_num_draft_tokens + 1,
-                        self.speculative_num_draft_tokens,
+                        batch_size * verify_draft_tokens + 1,
+                        verify_draft_tokens,
                         dtype=torch.int32,
                         device=device,
                     )
@@ -1719,12 +1731,12 @@ class FlashAttentionBackend(AttentionBackend):
                 self._maybe_init_local_attn_metadata(metadata, device)
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
-                metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                metadata.max_seq_len_q = verify_draft_tokens
                 metadata.max_seq_len_k = eager_max_k
                 metadata.cu_seqlens_q = torch.arange(
                     0,
-                    batch_size * self.speculative_num_draft_tokens + 1,
-                    step=self.speculative_num_draft_tokens,
+                    batch_size * verify_draft_tokens + 1,
+                    step=verify_draft_tokens,
                     dtype=torch.int32,
                     device=device,
                 )
@@ -1743,15 +1755,14 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata_expand.max_seq_len_q = 1
                 metadata_expand.cu_seqlens_q = torch.arange(
                     0,
-                    forward_batch.seq_lens.numel() * self.speculative_num_draft_tokens
-                    + 1,
+                    forward_batch.seq_lens.numel() * verify_draft_tokens + 1,
                     dtype=torch.int32,
                     device=device,
                 )
 
-                num_queries = batch_size * self.speculative_num_draft_tokens
+                num_queries = batch_size * verify_draft_tokens
                 metadata_expand.page_table = torch.empty(
-                    (num_queries, self.speculative_num_draft_tokens),
+                    (num_queries, verify_draft_tokens),
                     dtype=self.req_to_token.dtype,
                     device=device,
                 )
@@ -2259,7 +2270,15 @@ class FlashAttentionBackend(AttentionBackend):
         # - The overhead of duplicated computation of the common prefix part is small for sliding window layers (seq_len <= window_size), so we can just expand it.
         use_cascade_attn = (
             forward_batch.forward_mode.is_target_verify()
-            and self.topk > 1
+            and (
+                self.topk > 1
+                or (
+                    forward_batch.spec_info is not None
+                    and forward_batch.spec_info.spec_input_type
+                    == SpecInputType.EAGLE_VERIFY
+                    and forward_batch.spec_info.tree_topk != 1
+                )
+            )
             and not is_swa_layer
         )
 

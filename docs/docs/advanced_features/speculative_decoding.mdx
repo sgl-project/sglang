@@ -20,6 +20,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [DFlash Decoding](#dflash-decoding)
   - [XPress refinement](#xpress-refinement)
 - [Clover autoregressive verification](#clover-autoregressive-verification)
+- [BiSpec Dual-Fidelity MoE Decoding](#bispec-dual-fidelity-moe-decoding)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
@@ -39,6 +40,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
 - **You have an XPress draft checkpoint**: Use the DFLASH algorithm with that checkpoint; its refiner runs automatically.
 - **You have a CloverMoeModelLM checkpoint**: Use **CLOVER** with `--speculative-algorithm CLOVER` with no separate draft model.
+- **You serve an unquantized BF16 MoE model with an EAGLE/EAGLE-3/MTP draft**: Use **BiSpec** with `--speculative-algorithm BISPEC` (or `--enable-bispec`) as an experimental dual-fidelity MoE option (~24.4% resident routed-expert weight storage reduction measured on Qwen3-30B-A3B).
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
 - **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
 
@@ -117,6 +119,13 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm CLOVER"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CloverMoeModelLM checkpoints only, CUDA Hopper/Blackwell BF16, <code>pp_size == 1</code>, approximate acceptance</td>
+    </tr>
+<tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>BISPEC</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>EAGLE/EAGLE-3/MTP draft + 1-byte narrow-view MoE filter + 8+4+COO coalesced audit</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes (or bundled MTP)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm BISPEC"}</code> + <code>{"--speculative-draft-model-path ..."}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Experimental CUDA BF16 MoE option (~24.4% resident routed-expert weight storage reduction on Qwen3-30B-A3B), <code>tp_size == 1</code>, <code>ep_size == 1</code>, <code>pp_size == 1</code></td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>STANDALONE</td>
@@ -968,6 +977,38 @@ Clover sets preferred sampling defaults of `presence_penalty=0.9` and `repetitio
 
 ---
 
+## BiSpec Dual-Fidelity MoE Decoding
+
+**BiSpec** is an experimental EAGLE/EAGLE-3 speculative decoding runtime for standard Transformer Mixture-of-Experts (MoE) target models that pairs a 1-byte narrow-view filter loop with a coalesced 1.5-byte audit pass over one resident dual-plane MoE representation.
+
+At weight load time, BiSpec decomposes eligible unquantized finite `bfloat16` target `FusedMoE` weights into a single lossless **8+4+COO** dual-fidelity weight representation (~1.5 bytes/parameter; on `Qwen3-30B-A3B-Instruct-2507`, resident routed-expert weight storage drops by approximately `24.4%`–`24.5%` with **zero BF16 weight reconstruction bit mismatches** verified at load time):
+- **Narrow-view filtering (1 byte/param)**:
+  - **Eligible all-greedy tree batches** (`topk > 1`, non-logprob, all-greedy): BiSpec runs online Bellman-priced 1-byte narrow-view filter passes (`BiSpecLookaheadRule`) at the configured draft width (`W_cruise = num_draft_tokens`, default `32`) and additionally prices an alternate compact cruise width (`W_cruise = 16`) when `num_draft_tokens > 16` and the compact narrow-view CUDA graph is captured and hardware-calibrated. These passes read only the leading FP8 (`E4M3FN`) MoE plane (`W8A8` on SM89+, `W8A16` on SM80) with a batch- and width-adaptive soft survival-weighted layer expert pool (`--speculative-bispec-expert-budget-ratio`, `Q18` associative `int64` fixed-point demand aggregation where exact anchor rows retain their uncompressed top-k experts), use the cruise-only FP8 `SpecFP8LMHead` (`TP=1`, non-logprob greedy filter passes within pre-allocated `max_rows`; exact audits always use the unmodified `bfloat16` `lm_head`), walk the draft tree natively on GPU, and replay dedicated captured CUDA graphs (with GQA split-KV tree-verify attention under compact `TreeMaskMode.QLEN_ONLY` on eligible isolated Triton verify backends).
+  - **All-greedy chain batches (`topk == 1`)**: When narrow-view filtering runs (subject to online direct-vs-cruise selection), BiSpec uses the fixed-width (`num_draft_tokens`) narrow-view filter phase with the eligible cruise-only FP8 `SpecFP8LMHead` and GPU-native tree walking before coalesced exact audit.
+  - **Stochastic and mixed greedy/stochastic batches**: When narrow-view filtering runs, BiSpec uses the fixed-width (`num_draft_tokens`) narrow-view filter phase with exact `bfloat16` `lm_head` logits (disabling `SpecFP8LMHead`) and host-side sampled tree walking before committing via residual rejection sampling. Setting `--speculative-bispec-max-filter-steps 0` bypasses narrow-view filtering on all eligible decode batches (greedy tree, greedy chain, and stochastic/mixed) to run standard `EAGLEWorkerV2` verification directly, and a 1-token remaining output budget on stochastic/mixed or chain batches skips filtering to run an immediate audit.
+- **Coalesced full-view exact audit (1.5 bytes/param)**: Exact audit bucket selection depends on the execution path (from the active bucket set of standard widths `4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64` limited by captured graph availability and normally capped at `64`, falling back to eager audits when an exact bucket or smaller `max_width` is not captured): eligible all-greedy tree batches (`topk > 1`) use Bellman pricing (`BiSpecLookaheadRule`) against hardware-calibrated + online-updated per-bucket latency and calibrated draft prefix mass to splice pending tentative carries, fresh neural lookahead subtrees, and request-local in-context prefix-suffix continuations (strictly within each request's own prompt and generated prefix; suffix mining is enabled only on eligible all-greedy batches and disabled on stochastic or mixed batches) into the throughput-optimal bucket; zero-draft suffix and mid-cycle suffix fast paths on eligible all-greedy batches select fitting audit widths independently of Bellman pricing; forced short-budget greedy tree batches (`min_rem_budget <= 4`) pick the first fitting audit width; coalesced chain (`topk == 1`) and stochastic/mixed carry audits pick the smallest available bucket covering each request's carry, capacity-dependent preferred lookahead (falling back to minimum lookahead when available buckets or partial capture cannot fit preferred lookahead), and optional weakest-margin runner-up hedge (plus request-local prefix-suffix continuations on all-greedy chain batches only); and direct chain bypasses run standard `EAGLEWorkerV2` verification at the configured draft width. Mode `--speculative-bispec-coo-mode 1` performs unconditional pre-dot `bfloat16` tile restoration before `tl.dot` (never entering fast-band post-loop Band-COO or Split-K), while mode `2` (default) zeros exceptional dense slots—eliminating approximate-operand multiplication and approximation-induced overflow—and on eligible SM89+ fast-band kernels sums dense products across `K` before adding exact `bfloat16` Band-COO products with selective dense-vs-COO cancellation, Split-K partial-cancellation, and subnormal repair, falling back to mode `1` pre-dot restoration when fast-band execution is unavailable (such as on SM80/SM86 or subfloor-bearing projections), committing greedy tokens or stochastic tokens via residual rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`). In fast-band mode `2`, intra-dense cancellation across `K` tiles follows dense `K`-sum order rather than per-`SUB_K` interleaved order (and floating-point reduction order differs from unpacked `bfloat16` kernels); outputs normally diverge only at near-tie logit margins, though extreme intra-dense cancellations across `K` tiles can exhibit accumulation-order differences (use `--speculative-bispec-coo-mode 1` when unconditional pre-dot tile restoration is required).
+
+Enable BiSpec with `--speculative-algorithm BISPEC` (which automatically selects `EAGLE3` or `EAGLE` from the draft checkpoint and defaults to a `(steps=6, topk=4, num_draft_tokens=32)` candidate tree) or by adding `--enable-bispec` to an `EAGLE`/`EAGLE3`/`NEXTN` launch:
+
+```bash Command
+sglang serve \
+    --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
+    --speculative-algorithm BISPEC \
+    --speculative-draft-model-path <your-eagle3-draft-model> \
+    --speculative-num-steps 6 \
+    --speculative-eagle-topk 4 \
+    --speculative-num-draft-tokens 32 \
+    --mem-fraction-static 0.85
+```
+
+Requirements and limitations:
+- Requires CUDA, `tp_size == 1`, `ep_size == 1`, `pp_size == 1`, standard Transformer `bfloat16` `FusedMoE` layers with local projection shapes satisfying `N % 32 == 0` and `K % 64 == 0`, standard token dispatch (`--moe-a2a-backend none`), `--moe-runner-backend triton` (auto-selected when `--moe-runner-backend` is `auto`), and valid draft tree geometry (`--speculative-eagle-topk >= 1`, `--speculative-num-draft-tokens >= --speculative-num-steps + 1`, within the draft candidate pool, and maximum coalesced audit width `<= 1024`).
+- Configured target attention backends (`--attention-backend`, `--prefill-attention-backend`, `--decode-attention-backend`) must belong to `fa3` (FlashAttention-3), `triton` (CUDA non-MLA), or `flashinfer` (including split `HybridAttnBackend` configurations); current end-to-end empirical validation covers `triton` on single-GPU H100 (`TP=1`). Narrow-view filter steps and bucketed exact audits up to width `64` use captured CUDA graphs when GPU memory permits.
+- Does not currently support hybrid linear-attention / Mamba / GDN models, sliding-window attention (SWA), `--enable-unified-memory`, `--enable-dp-attention`, context-parallel attention (CP/DCP), `--enable-torch-compile`, `--enable-lora`, `--enable-eplb`, `--enable-return-routed-experts`, `--enable-return-indexer-topk`, `--enable-memory-saver`, `--cpu-offload-gb > 0`, `--offload-group-size > 0`, `--weight-cache-mode` other than `off`, `--remote-instance-weight-loader-start-seed-via-transfer-engine`, presharded / sharded-state / remote / remote-instance / runai-streamer / layered weight loaders, `WeightChecker` snapshots or checksums, non-unit speculative acceptance thresholds, checkpoint export, or in-place online weight updates on packed MoE layers.
+- Automatically enables synchronous Spec V2 scheduling (`--disable-overlap-schedule`) and disables mixed chunked prefill. Batches containing prefill/extend, logprobs, grammar constraints, logit bias, penalties, custom logit processors, or seeded sampling (`sampling_seed` / deterministic seeded batches) fall back batch-wide to single-step `EAGLEWorkerV2` verification over the packed 8+4+COO MoE weights (note that upstream speculative sampling ignores per-request seeds unless deterministic inference is enabled).
+
+---
+
 ## Standalone Speculative Decoding (Small Draft Model)
 
 Besides EAGLE/MTP, SGLang also supports **token-level speculative decoding** using a smaller **draft model**. Enable it with `--speculative-algorithm STANDALONE` and provide a draft model via `--speculative-draft-model-path`.
@@ -1267,7 +1308,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-algorithm"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>CLOVER</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>CLOVER</code>, <code>BISPEC</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-model-path"}</code></td>
@@ -1466,6 +1507,81 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>float</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.6</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Entropy scale factor (finite float <code>{">= 0"}</code>) in <code>min(ratio, delta * exp(-entropy))</code> for Clover's <code>threshold</code> rule</td>
+    </tr>
+  </tbody>
+</table>
+
+### BiSpec-specific parameters
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "44%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Parameter</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Type</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Default</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Description</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--enable-bispec"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>bool</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>False</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable BiSpec dual-fidelity MoE speculative decoding on <code>EAGLE</code>/<code>EAGLE3</code>/<code>NEXTN</code> (automatically set by <code>--speculative-algorithm BISPEC</code>)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-max-filter-steps"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>5</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum 1-byte narrow-view filter passes before a coalesced exact audit pass</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-max-chain-tokens"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>36</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum tentative chain tokens accumulated across filter passes per cycle</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-margin-threshold"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>float</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.55</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Narrow-view confidence margin below which a request counts toward the audit quorum (Top-1 vs Top-2 raw logit gap for greedy requests; post-sampling log-probability gap after temperature/top-p/top-k/min-p transforms for stochastic requests)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-quorum-ratio"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>float</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.5</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Fraction of requests in <code>(0, 1]</code> below the margin threshold required to trigger an early coalesced audit</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-expert-budget-ratio"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>float</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.25</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Average fraction of routed experts in <code>(0, 1]</code> retained in the survival-weighted narrow-view filter pool</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-enable-dual-plane-experts"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>bool</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>True</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Pack unquantized target BF16 MoE weights into lossless 8+4+COO dual-fidelity planes (disable via <code>--no-speculative-bispec-enable-dual-plane-experts</code>)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-enable-hedge"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>bool</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>True</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Attach a 1- to 2-token runner-up hedge branch at the weakest tentative chain position during audit (disable via <code>--no-speculative-bispec-enable-hedge</code>)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-bispec-coo-mode"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Outlier lookup mode for BiSpec 8+4+COO full-view MoE (<code>1</code>: unconditional pre-dot BF16 tile restoration before <code>tl.dot</code>, never entering fast-band post-loop Band-COO or Split-K; <code>2</code>: zeros exceptional dense slots—eliminating approximate-operand multiplication and approximation-induced overflow—and on eligible SM89+ fast-band kernels sums dense products across K before adding exact BF16 Band-COO products with selective dense-vs-COO cancellation / Split-K partial-cancellation / subnormal repair, falling back to mode <code>1</code> pre-dot restoration when fast-band execution is unavailable; intra-dense cancellation across K tiles follows dense K-sum order rather than per-<code>SUB_K</code> interleaved order)</td>
     </tr>
   </tbody>
 </table>

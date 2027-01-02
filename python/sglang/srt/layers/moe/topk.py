@@ -72,11 +72,13 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_forward,
     get_lora,
     get_parallel,
     get_server_args,
+    get_spec,
     process_model_config,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -337,6 +339,7 @@ class TopKConfig:
     allow_routed_experts_capture: bool = True
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
+    bispec_filter_route_fn: Optional[Callable] = None
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -829,9 +832,23 @@ class TopK(BaseFusedOp):
         # Under the flashinfer_mxfp4 backend, fp4-expert ckpts take STANDARD
         # (consumes topk_ids/weights); otherwise BYPASSED. No-op on other backends.
         self.is_fp4_experts = is_fp4_experts
+        bispec_route_fn: Optional[Callable] = None
+        if (
+            _is_cuda
+            and not self.is_draft
+            and get_context().is_config_namespace_published("spec")
+            and get_spec().enable_bispec
+        ):
+            from sglang.srt.speculative.bispec_moe_runtime import (
+                maybe_route_bispec_filter_experts,
+            )
+
+            bispec_route_fn = maybe_route_bispec_filter_experts
+
         self.topk_config = TopKConfig(
             top_k=top_k + num_shared_slots,
             layer_id=layer_id,
+            bispec_filter_route_fn=bispec_route_fn,
             use_grouped_topk=use_grouped_topk,
             renormalize=renormalize,
             topk_group=topk_group,
@@ -3374,6 +3391,27 @@ def select_experts(
                 topk_config
             ),
         )
+    elif (
+        topk_config.bispec_filter_route_fn is not None
+        and get_forward().bispec_filter_pass
+        and custom_routing_function is None
+        and num_shared_topk_slots_for_gate == 0
+        and (not use_grouped_topk or (num_expert_group == 1 and topk_group == 1))
+        and (
+            _bispec_routed := topk_config.bispec_filter_route_fn(
+                router_logits,
+                layer_id=layer_id,
+                top_k=top_k_for_gate,
+                renormalize=renormalize,
+                scoring_func=scoring_func,
+                correction_bias=correction_bias,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            )
+        )
+        is not None
+    ):
+        topk_weights, topk_ids = _bispec_routed
     elif use_grouped_topk:
         assert topk_group is not None
         assert num_expert_group is not None

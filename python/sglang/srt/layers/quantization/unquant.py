@@ -51,6 +51,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_lora,
     get_platform,
@@ -1467,6 +1468,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self.w13_swiglu_interleaved = False
         self.use_flashinfer_batch_invariant = False
         self._bi_state = None
+        self._has_bispec_dual_plane = False
+        self._bispec_forward_fn: Optional[Callable] = None
 
     def create_weights(
         self,
@@ -1479,6 +1482,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         **extra_weight_attrs,
     ):
         self.with_bias = with_bias
+        layer._bispec_dual_plane_weights = None
+        layer._bispec_moe_layer_idx = -1
 
         config = layer.moe_runner_config
         bias_dtype = torch.float32
@@ -1664,6 +1669,22 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
         if self._bi_state is not None:
             self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+
+        if (
+            _is_cuda
+            and not getattr(layer, "is_draft", True)
+            and get_context().is_config_namespace_published("spec")
+            and get_spec().enable_bispec
+            and get_spec().speculative_bispec_enable_dual_plane_experts
+        ):
+            from sglang.srt.speculative.bispec_moe_runtime import (
+                maybe_forward_bispec_moe_layer,
+                maybe_pack_bispec_moe_layer,
+            )
+
+            if maybe_pack_bispec_moe_layer(self, layer):
+                self._bispec_forward_fn = maybe_forward_bispec_moe_layer
+                return
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
@@ -2064,7 +2085,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # optimized dispatch otherwise. flashinfer_batch_invariant stores w13
         # in 8-row interleaved layout and must keep its batch-invariant runner
         # at bs=1 too.
-        if num_tokens == 1 and not self.use_flashinfer_batch_invariant:
+        if (
+            num_tokens == 1
+            and not self.use_flashinfer_batch_invariant
+            and not self._has_bispec_dual_plane
+        ):
             # Keep Triton for layers the native path cannot represent, such as
             # ungated SiLU or input weighting. It also ignores biases and EP routes.
             if _is_mlu and (
@@ -2086,6 +2111,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if self._bispec_forward_fn is not None:
+            bispec_out = self._bispec_forward_fn(self, layer, dispatch_output)
+            if bispec_out is not None:
+                return bispec_out
+
         x = dispatch_output.hidden_states
 
         backend = self.runner.runner_backend
