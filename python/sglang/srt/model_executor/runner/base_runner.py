@@ -326,6 +326,8 @@ class BaseRunner(ABC):
             assert buffers is not None, (
                 "_autotune_buffers() must return a reusable buffer set for autotune"
             )
+            if mr.startup_weight_load is not None:
+                mr.finalize_startup_weight_load()
             self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
             del buffers
             maybe_flashinfer_autotune_extend(
