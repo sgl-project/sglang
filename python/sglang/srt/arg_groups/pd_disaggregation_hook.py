@@ -29,7 +29,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
     # mooncake, and skip RDMA HCA selection. Must run before backend-name checks.
     if cfg.disaggregation_transfer_backend == "mooncake_tcp":
-        os.environ.setdefault("MC_FORCE_TCP", "1")
+        os.environ["MC_FORCE_TCP"] = "1"
         declare_resolution(
             server_args,
             "handle_pd_disaggregation",
