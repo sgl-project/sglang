@@ -241,16 +241,13 @@ pub(super) const RERANK_PATH: &str = "/v1/rerank";
 /// The engine's KV namespace for a request on `path`, from the fields SGLang
 /// reads there: `model: "base:adapter"` (OpenAI routes) wins over `lora_path`,
 /// and only generation honors `cache_salt`.
-pub(super) fn cache_namespace(path: &str, body: &Value) -> CacheNamespace {
+pub(super) fn cache_namespace(path: &str, body: &Value, served_model_name: &str) -> CacheNamespace {
     let openai = matches!(path, CHAT_PATH | COMPLETIONS_PATH | EMBEDDINGS_PATH);
     let generates = matches!(path, CHAT_PATH | COMPLETIONS_PATH | GENERATE_PATH);
     let model_adapter = body["model"]
         .as_str()
         .filter(|_| openai)
-        .and_then(|model| model.split_once(':'))
-        .map(|(_, adapter)| adapter.trim())
-        .filter(|adapter| !adapter.is_empty())
-        .map(str::to_owned);
+        .and_then(|model| model_adapter_name(model, served_model_name));
     let lora_name = match model_adapter {
         Some(adapter) => Ok(Some(adapter)),
         None if openai || generates => namespace_field(&body["lora_path"]),
@@ -271,6 +268,28 @@ pub(super) fn cache_namespace(path: &str, body: &Value) -> CacheNamespace {
             ..CacheNamespace::default()
         },
     }
+}
+
+/// Adapter suffix of an OpenAI `model` field, preserving an exact
+/// `served_model_name` even when it contains colons (e.g. `s3://bucket/model`),
+/// matching SGLang's `_parse_model_parameter`.
+fn model_adapter_name(model: &str, served_model_name: &str) -> Option<String> {
+    let adapter = if !served_model_name.is_empty() && model == served_model_name {
+        None
+    } else {
+        (!served_model_name.is_empty())
+            .then(|| {
+                model
+                    .strip_prefix(served_model_name)
+                    .and_then(|rest| rest.strip_prefix(':'))
+            })
+            .flatten()
+            .or_else(|| model.split_once(':').map(|(_, adapter)| adapter))
+    };
+    adapter
+        .map(str::trim)
+        .filter(|adapter| !adapter.is_empty())
+        .map(str::to_owned)
 }
 
 /// A namespace field's value; `Err` when a per-prompt list names several.
@@ -454,6 +473,10 @@ impl Preprocessor {
             && !fields.routed_experts_start_unusable
             && !streaming
             && !fans_out;
+        let cache_namespace = parsed_body
+            .as_ref()
+            .map(|body| cache_namespace(path, body, &model.0))
+            .unwrap_or_default();
         Ok(PreparedRequest {
             path,
             model,
@@ -465,10 +488,7 @@ impl Preprocessor {
                 .map(|output| (input_tokens as u64).saturating_add(output)),
             body,
             tokens,
-            cache_namespace: parsed_body
-                .as_ref()
-                .map(|body| cache_namespace(path, body))
-                .unwrap_or_default(),
+            cache_namespace,
             caller_set_rid: fields.caller_set_rid,
             fans_out,
             media: fields.media,
@@ -564,6 +584,7 @@ impl Preprocessor {
                 .map(|output| vec![output; lengths.len()]),
         };
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
+        let cache_namespace = cache_namespace(GENERATE_PATH, &value, &model.0);
         Ok(PreparedRequest {
             path: GENERATE_PATH,
             model,
@@ -585,7 +606,7 @@ impl Preprocessor {
             }),
             body,
             tokens,
-            cache_namespace: cache_namespace(GENERATE_PATH, &value),
+            cache_namespace,
             caller_set_rid: !value["rid"].is_null(),
             fans_out,
             media: generate_media(&value),
@@ -639,9 +660,10 @@ impl Preprocessor {
                     rendered_from_chat: false,
                 }
             });
+        let cache_namespace = cache_namespace(path, &value, &model.0);
         Ok(PreparedRequest {
             tokens,
-            cache_namespace: cache_namespace(path, &value),
+            cache_namespace,
             caller_set_rid: !value["rid"].is_null(),
             fans_out: batch,
             media,
@@ -3404,31 +3426,88 @@ mod tests {
 
     #[test]
     fn cache_namespace_follows_sglang_resolution_per_route() {
-        let ns = |path: &str, body: Value| {
-            let ns = cache_namespace(path, &body);
+        let ns = |path: &str, body: Value, served: &str| {
+            let ns = cache_namespace(path, &body, served);
             (ns.cache_salt, ns.lora_name, ns.ambiguous)
         };
         let some = |s: &str| Some(s.to_owned());
         let body = json!({"model": "m: b ", "lora_path": "a", "cache_salt": "t"});
         // `model: base:adapter` wins on OpenAI routes; only generation is salted.
-        assert_eq!(ns(CHAT_PATH, body.clone()), (some("t"), some("b"), false));
         assert_eq!(
-            ns(COMPLETIONS_PATH, body.clone()),
+            ns(CHAT_PATH, body.clone(), "m"),
             (some("t"), some("b"), false)
         );
         assert_eq!(
-            ns(GENERATE_PATH, body.clone()),
+            ns(COMPLETIONS_PATH, body.clone(), "m"),
+            (some("t"), some("b"), false)
+        );
+        assert_eq!(
+            ns(GENERATE_PATH, body.clone(), "m"),
             (some("t"), some("a"), false)
         );
-        assert_eq!(ns(EMBEDDINGS_PATH, body.clone()), (None, some("b"), false));
-        assert_eq!(ns(CLASSIFY_PATH, body), (None, None, false));
+        assert_eq!(
+            ns(EMBEDDINGS_PATH, body.clone(), "m"),
+            (None, some("b"), false)
+        );
+        assert_eq!(ns(CLASSIFY_PATH, body, "m"), (None, None, false));
         // Empty values mean none; a per-prompt list counts when uniform.
         let empty = json!({"model": "m:", "lora_path": "", "cache_salt": ""});
-        assert_eq!(ns(CHAT_PATH, empty), (None, None, false));
+        assert_eq!(ns(CHAT_PATH, empty, "m"), (None, None, false));
         let uniform = json!({"lora_path": ["a", "a"], "cache_salt": ["t"]});
-        assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
+        assert_eq!(
+            ns(GENERATE_PATH, uniform, "m"),
+            (some("t"), some("a"), false)
+        );
         let mixed = json!({"lora_path": ["a", "b"]});
-        assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+        assert_eq!(ns(GENERATE_PATH, mixed, "m"), (None, None, true));
+
+        // Served model names with colons (e.g. `s3://bucket/model` or `qwen3:32b`)
+        // stay in the base namespace; only `{served}:adapter` selects a LoRA adapter.
+        let served = "s3://bucket/model";
+        for path in [CHAT_PATH, COMPLETIONS_PATH, EMBEDDINGS_PATH] {
+            let expected_salt = (path != EMBEDDINGS_PATH).then(|| "t".to_owned());
+            assert_eq!(
+                ns(path, json!({"model": served, "cache_salt": "t"}), served),
+                (expected_salt.clone(), None, false),
+                "{path} exact colon model"
+            );
+            assert_eq!(
+                ns(
+                    path,
+                    json!({"model": served, "lora_path": "a", "cache_salt": "t"}),
+                    served,
+                ),
+                (expected_salt.clone(), some("a"), false),
+                "{path} colon model with explicit lora_path"
+            );
+            assert_eq!(
+                ns(
+                    path,
+                    json!({"model": format!("{served}: b "), "lora_path": "a", "cache_salt": "t"}),
+                    served,
+                ),
+                (expected_salt.clone(), some("b"), false),
+                "{path} colon model with adapter suffix"
+            );
+            assert_eq!(
+                ns(
+                    path,
+                    json!({"model": format!("{served}:"), "lora_path": "a", "cache_salt": "t"}),
+                    served,
+                ),
+                (expected_salt.clone(), some("a"), false),
+                "{path} colon model with empty adapter suffix falls back to lora_path"
+            );
+            assert_eq!(
+                ns(
+                    path,
+                    json!({"model": format!("{served}:ns:b"), "cache_salt": "t"}),
+                    served,
+                ),
+                (expected_salt, some("ns:b"), false),
+                "{path} colon model with colon inside adapter suffix"
+            );
+        }
     }
 
     #[test]
