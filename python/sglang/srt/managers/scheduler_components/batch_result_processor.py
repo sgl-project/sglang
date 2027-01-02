@@ -582,7 +582,7 @@ class SchedulerBatchResultProcessor:
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
-                is_middle_chunk = req is batch.chunked_req
+                is_middle_chunk = batch_is_chunked_req(batch, req)
                 should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
                 # A reason here finishes the request without committing this
                 # forward's output: a failed KV load or an unusable sampling mask.
@@ -771,7 +771,7 @@ class SchedulerBatchResultProcessor:
                 if not still_in_batch_rows[i]:
                     continue
 
-                is_middle_chunk = req is batch.chunked_req
+                is_middle_chunk = batch_is_chunked_req(batch, req)
                 if req.discard_output_reason is not None and not is_middle_chunk:
                     req.request_finish(req.discard_output_reason)
                     req.update_finish_state(0)
