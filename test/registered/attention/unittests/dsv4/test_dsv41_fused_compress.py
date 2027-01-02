@@ -388,6 +388,20 @@ class TestFusedLowRatioCompress(CustomTestCase):
                 self.assertEqual(core.raw_out_loc.numel(), n + pad)
                 self.assertEqual(getattr(core, f"c{ratio}_out_loc").numel(), n + pad)
 
+    def test_out_loc_metadata_padded_past_the_live_rows(self):
+        """The decode kernels also require matching live row counts when only
+        the out-loc metadata is padded past the live rows."""
+        n, pad = 8, 5
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio):
+                t = _build(n, ratio, seed=400 + ratio)
+                core = t.backend.forward_metadata.core_metadata
+                core.raw_out_loc = F.pad(core.raw_out_loc, (0, pad))
+                core.c1_out_loc = core.c2_out_loc = F.pad(t.out_loc, (0, pad))
+                self._check_step(t, ratio)
+                self.assertEqual(core.raw_out_loc.numel(), n + pad)
+                self.assertEqual(getattr(core, f"c{ratio}_out_loc").numel(), n + pad)
+
     def test_open_group_rows_publish_nothing(self):
         """A live ratio-2 token at an even position completes no group, so the metadata
         gives it c2_out_loc == -1; an index-K writer taking that -1 straight from
