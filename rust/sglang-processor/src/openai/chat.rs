@@ -34,6 +34,7 @@ use crate::tool_call::{
 };
 mod tools;
 
+pub(super) use tools::is_python_truthy;
 use tools::{Parsers, RequestTools, ToolConstraint};
 
 mod beam;
@@ -568,7 +569,7 @@ pub fn lower_chat_value_with_prompt(
     }
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
+    let mut tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
         (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             match tool_detector(parser, definitions) {
                 Ok(Some(_)) => Some((parser.to_owned(), definitions.clone())),
@@ -742,14 +743,24 @@ pub fn lower_chat_value_with_prompt(
     let (ids, rendered_prompt) = render(original).ok_or(Unsupported("render"))?;
     let beam_lowered = beam::lower(
         beam::BeamLowerContext {
+            settings,
             reasoning_parser,
             tool_call_parser,
             has_tools,
             tool_choice: &beam_tool_choice,
             tool_definitions: tool_definitions.as_deref(),
+            tool_parsing: tool_parsing.as_ref(),
             parallel_tool_calls,
+            thinking,
             continuation_message,
             rendered_prompt,
+            no_stop_trim: request.no_stop_trim,
+            caller_stop_token_ids: request
+                .stop_token_ids
+                .as_ref()
+                .map(|l| l.items.clone())
+                .unwrap_or_default(),
+            tokenizer: tokenizer.as_ref(),
         },
         sampling,
     )?;
@@ -758,6 +769,12 @@ pub fn lower_chat_value_with_prompt(
             ids: ids.into_iter().map(i64::from).collect(),
         })),
     });
+    if beam_lowered.clear_require_reasoning {
+        lowered.require_reasoning = Some(false);
+    }
+    if beam_lowered.skip_tool_extraction {
+        tool_parsing = None;
+    }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
     let reasoning = parser
@@ -768,10 +785,14 @@ pub fn lower_chat_value_with_prompt(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
-                rendered_prefix: Some(beam_lowered.prompt_prefix.clone()),
+                rendered_prefix: Some(beam_lowered.prompt_prefix),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
-                beam: BeamReasoningOptions::default(),
+                beam: BeamReasoningOptions {
+                    constrained: beam_lowered.constrained,
+                    json_keys: beam_lowered.json_keys,
+                    grammar_start: beam_lowered.grammar_start,
+                },
             },
         });
     let history_tool_calls = request
@@ -1857,13 +1878,21 @@ mod tests {
                     "{parser}: {body}"
                 );
             }
-            assert_eq!(
-                lower(
-                    json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
-                    &settings
-                )
-                .err(),
-                Some("response_format"),
+            let answer = lower(
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
+                &settings,
+            ).unwrap();
+            let Some(sampling_params_or_list::Value::One(sampling)) =
+                answer.sampling_params.and_then(|p| p.value)
+            else {
+                panic!("expected one sampling configuration");
+            };
+            assert!(sampling.json_schema.is_none(), "{parser}");
+            assert!(
+                sampling
+                    .structural_tag
+                    .unwrap()
+                    .contains(crate::beam_format::CONTENT_OPEN),
                 "{parser}"
             );
             assert_eq!(
