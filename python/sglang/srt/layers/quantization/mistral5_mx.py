@@ -24,6 +24,10 @@ from typing import Any, Dict, List, Optional
 import torch
 from torch.nn import Module, Parameter
 
+from sglang.srt.layers.moe.host_backed_experts import (
+    UnshardedExpertLoader,
+    allocate_host_backed_weight,
+)
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
@@ -133,18 +137,46 @@ class Mistral5Mxfp4MoEMethod(Mxfp4MoEMethod):
             "w2": (num_experts, hidden_size, intermediate_size_per_partition),
         }
         for name, (experts, rows, cols) in shapes.items():
+            shape = (experts, rows, cols // 2)
+            key = f"{name}_weight"
             weight = Parameter(
-                torch.zeros(experts, rows, cols // 2, dtype=torch.uint8),
+                allocate_host_backed_weight(layer, key, shape, dtype=torch.uint8)
+                if layer._has_host_backed_weights
+                else torch.zeros(shape, dtype=torch.uint8),
                 requires_grad=False,
             )
-            layer.register_parameter(f"{name}_weight", weight)
-            set_weight_attrs(weight, extra_weight_attrs)
+            layer.register_parameter(key, weight)
             scale = Parameter(
                 torch.full(
                     (experts, rows, cols // _MX_BLOCK), _UE8M0_ONE, dtype=torch.uint8
                 ),
                 requires_grad=False,
             )
-            layer.register_parameter(f"{name}_weight_scale", scale)
-            set_weight_attrs(scale, extra_weight_attrs)
+            layer.register_parameter(f"{key}_scale", scale)
+            weight_attrs = scale_attrs = extra_weight_attrs
+            if layer._has_host_backed_weights:
+                weight_attrs = dict(
+                    extra_weight_attrs,
+                    weight_loader=UnshardedExpertLoader(
+                        layer._host_backed_weights[key]
+                    ),
+                )
+                scale_attrs = dict(
+                    extra_weight_attrs,
+                    weight_loader=UnshardedExpertLoader(scale.detach()),
+                )
+            set_weight_attrs(weight, weight_attrs)
+            set_weight_attrs(scale, scale_attrs)
             scale.quant_method = "group"
+
+    def process_weights_after_loading(self, layer):
+        if layer._has_host_backed_weights:
+            for name in layer._host_backed_weights:
+                for key in (name, f"{name}_scale"):
+                    layer.get_parameter(key).weight_loader.check_complete(key)
+        super().process_weights_after_loading(layer)
+        for name, host in layer._host_backed_weights.items():
+            if layer.get_parameter(name).data_ptr() != host.data_ptr():
+                raise RuntimeError(
+                    f"{name} lost its host mapping during postprocessing"
+                )

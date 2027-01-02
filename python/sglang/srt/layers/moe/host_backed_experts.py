@@ -488,3 +488,30 @@ def allocate_host_backed_weight(
     )
     layer._host_backed_weights[name] = mapped.host
     return mapped.device
+
+
+class UnshardedExpertLoader:
+    """Load one complete tensor per expert into an unsharded stack or its host alias."""
+
+    def __init__(self, destination: torch.Tensor):
+        self.destination = destination
+        self.loaded: set[int] = set()
+
+    def __call__(self, param, loaded_weight, weight_name, *, shard_id, expert_id):
+        if param.data_ptr() != self.destination.data_ptr():
+            raise RuntimeError(f"{weight_name} lost its backing storage")
+        if expert_id in self.loaded or not 0 <= expert_id < len(self.destination):
+            raise ValueError(
+                f"Duplicate or invalid expert {expert_id} for {weight_name}"
+            )
+        row = self.destination[expert_id]
+        if row.shape != loaded_weight.shape or row.dtype != loaded_weight.dtype:
+            raise ValueError(f"Unexpected layout for {weight_name} expert {expert_id}")
+        row.copy_(loaded_weight)
+        self.loaded.add(expert_id)
+
+    def check_complete(self, name: str) -> None:
+        if len(self.loaded) != len(self.destination):
+            raise ValueError(
+                f"Missing experts for {name}, loaded {len(self.loaded)}/{len(self.destination)}"
+            )

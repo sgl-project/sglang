@@ -1,7 +1,7 @@
 import logging
 import os
 from abc import ABC
-from typing import TYPE_CHECKING, Callable, Generator, List, Optional
+from typing import TYPE_CHECKING, Callable, Generator, List, Optional, Sequence
 from weakref import WeakValueDictionary
 
 import msgspec
@@ -238,6 +238,54 @@ class OffloaderV1(BaseOffloader):
     def __init__(self, cpu_offload_max_bytes: int):
         self._cpu_offload_bytes = 0
         self._cpu_offload_max_bytes = cpu_offload_max_bytes
+
+    def reserve_expert_layers(
+        self,
+        *,
+        layer_ids: list[int],
+        allocation_bytes: Sequence[int],
+        available_bytes: int,
+    ) -> frozenset[int]:
+        """Reserve whole packed expert layers before their device allocation."""
+        if (
+            not allocation_bytes
+            or any(size <= 0 for size in allocation_bytes)
+            or not layer_ids
+            or len(set(layer_ids)) != len(layer_ids)
+        ):
+            raise ValueError(
+                "Expected distinct routed layers and positive packed sizes"
+            )
+        layer_bytes = sum(allocation_bytes)
+        remaining = self._cpu_offload_max_bytes - self._cpu_offload_bytes
+        count = min(len(layer_ids), remaining // layer_bytes)
+        if count < 1:
+            raise ValueError(
+                f"--cpu-offload-gb must cover at least one routed layer "
+                f"({layer_bytes / 2**30:.2f} GiB)."
+            )
+        # PyTorch rounds each pinned allocation up to a power of two by default.
+        layer_pinned_bytes = sum(
+            1 << (size - 1).bit_length() for size in allocation_bytes
+        )
+        pinned_bytes = count * layer_pinned_bytes
+        packed_bytes = count * layer_bytes
+        if pinned_bytes > available_bytes:
+            raise RuntimeError(
+                f"Host-backed experts with {packed_bytes / 2**30:.2f} GiB of weights "
+                f"may need {pinned_bytes / 2**30:.2f} GiB of pinned memory, "
+                f"only {available_bytes / 2**30:.2f} GiB available."
+            )
+        self._cpu_offload_bytes += packed_bytes
+        logger.info(
+            "Expert offload budget used %.2f GiB, estimated pinned memory %.2f GiB",
+            packed_bytes / 2**30,
+            pinned_bytes / 2**30,
+        )
+        # Spread the host reads across the stack using the midpoint of each bin.
+        return frozenset(
+            layer_ids[(2 * i + 1) * len(layer_ids) // (2 * count)] for i in range(count)
+        )
 
     def wrap_modules(
         self,
