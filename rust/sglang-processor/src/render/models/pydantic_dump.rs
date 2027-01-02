@@ -31,7 +31,8 @@ pub fn continues_final_message(request: &Value) -> Result<bool, String> {
         }))
 }
 
-fn allows_tool_declarations(message: &Value) -> bool {
+/// Whether a raw message may declare tools; its role is in any case.
+pub(crate) fn allows_tool_declarations(message: &Value) -> bool {
     message["role"].as_str().is_some_and(|role| {
         matches!(
             role.to_lowercase().as_str(),

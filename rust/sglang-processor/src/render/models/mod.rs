@@ -39,6 +39,8 @@ pub(super) use self::minimax_m3::{
     validate_request as validate_minimax_m3,
 };
 pub(super) use self::nemotron::matches_template as is_nemotron_template;
+#[cfg(feature = "openai")]
+pub(crate) use self::pydantic_dump::allows_tool_declarations;
 pub use self::pydantic_dump::continues_final_message;
 pub(super) use self::pydantic_dump::{
     engine_message, normalize_tools, parse_tool_arguments, split_jinja_continuation,

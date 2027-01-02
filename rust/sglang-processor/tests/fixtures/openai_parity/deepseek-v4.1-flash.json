@@ -2531,7 +2531,7 @@
               "index": 0,
               "message": {
                 "role": "assistant",
-                "content": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                "content": "I'll check the current weather in Paris for you.",
                 "reasoning_content": null
               },
               "logprobs": null,
@@ -4920,6 +4920,240 @@
             "weight_versions": [{"version": "default", "start": 0, "end": 57}]
           }
         }
+      }
+    },
+    {
+      "name": "tools_undeclared",
+      "endpoint": "chat",
+      "synthetic": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What's the weather in Paris and what time is it in Tokyo? Call both tools at once."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll get both pieces of information for you at the same time.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_time\">\n<｜DSML｜ parameter name=\"timezone\" string=\"true\">Asia/Tokyo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 1178, 1952, 11295, 294, 1951, 362, 440, 509, 270, 1975, 1014, 339, 30, 128825,
+            10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767,
+            2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718,
+            128825, 34756, 1018, 30, 128825, 34756, 2329, 1281, 1133, 20035, 3816, 30, 128825,
+            10767, 2329, 1281, 8322, 16448, 4, 3418, 1281, 11476, 3320, 67684, 15058, 633, 14371,
+            1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "bb9bc0a3c251448aaad43b7dee590f78",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 364,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 84,
+            "cached_tokens": 256,
+            "weight_versions": [{"version": "default", "start": 0, "end": 84}],
+            "cached_tokens_details": {"device": 256, "host": 0}
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 20035, 1760, 582, 20855, 3362, 582, 6287,
+          270, 3277, 1014, 295, 260, 1014, 16448, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 8322, 16448, 3362, 28612, 4611, 3362, 582, 4463, 4,
+          55695, 582, 24486, 3362, 20584, 8322, 16448, 13747, 33236, 3476, 74366, 29851, 1605, 270,
+          3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803,
+          3085, 734, 270, 9670, 295, 11111, 305, 1205, 1014, 344, 436, 295, 30228, 33, 14983, 1952,
+          6704, 509, 4387, 16, 128804, 128822
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 256, "skip_special_tokens": false},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "bb9bc0a3c251448aaad43b7dee590f78",
+          "object": "chat.completion",
+          "created": 1798691184,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll get both pieces of information for you at the same time.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_518d928a76a1457aaee297c3",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_time", "arguments": "{\"timezone\": \"Asia/Tokyo\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 364,
+            "total_tokens": 448,
+            "completion_tokens": 84,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 84}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_undeclared_stream",
+      "endpoint": "chat",
+      "synthetic": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What's the weather in Paris and what time is it in Tokyo? Call both tools at once."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "stream": true
+      },
+      "engine": {
+        "status": 200,
+        "frames": [
+          {"text": "I", "output_ids": [43], "meta_info": {"id": "75dd3932158d44b48e549862b46b7f7d", "finish_reason": null, "prompt_tokens": 364, "weight_version": "default", "reasoning_tokens": 0, "completion_tokens": 1, "cached_tokens": 256, "cached_tokens_details": {"device": 256, "host": 0}}},
+          {"text": "'ll get", "output_ids": [5922, 1178], "meta_info": {"completion_tokens": 3}},
+          {"text": " both pieces", "output_ids": [1952, 11295], "meta_info": {"completion_tokens": 5}},
+          {"text": " of information for you at", "output_ids": [294, 1951, 362, 440, 509], "meta_info": {"completion_tokens": 10}},
+          {"text": " the same time.\n\n<｜DSML｜", "output_ids": [270, 1975, 1014, 339, 30, 128825], "meta_info": {"completion_tokens": 16}},
+          {"text": " calls>\n<｜DSML｜ invoke name", "output_ids": [10699, 1018, 30, 128825, 34756, 2329], "meta_info": {"completion_tokens": 22}},
+          {"text": "=\"get_weather\">\n<", "output_ids": [1281, 1133, 65, 50219, 3816, 30], "meta_info": {"completion_tokens": 28}},
+          {"text": "｜DSML｜ parameter name=\"city\"", "output_ids": [128825, 10767, 2329, 1281, 37399, 4], "meta_info": {"completion_tokens": 34}},
+          {"text": " string=\"true\">Paris</", "output_ids": [3418, 1281, 11476, 3320, 51119, 1718], "meta_info": {"completion_tokens": 40}},
+          {"text": "｜DSML｜ parameter>\n</｜DSML｜ invoke", "output_ids": [128825, 10767, 1018, 1718, 128825, 34756], "meta_info": {"completion_tokens": 46}},
+          {"text": ">\n<｜DSML｜ invoke name=\"", "output_ids": [1018, 30, 128825, 34756, 2329, 1281], "meta_info": {"completion_tokens": 52}},
+          {"text": "get_time\">\n<｜DSML｜ parameter", "output_ids": [1133, 20035, 3816, 30, 128825, 10767], "meta_info": {"completion_tokens": 58}},
+          {"text": " name=\"timezone\" string", "output_ids": [2329, 1281, 8322, 16448, 4, 3418], "meta_info": {"completion_tokens": 64}},
+          {"text": "=\"true\">Asia/Tok", "output_ids": [1281, 11476, 3320, 67684, 15058, 633], "meta_info": {"completion_tokens": 70}},
+          {"text": "yo</｜DSML｜ parameter>\n</", "output_ids": [14371, 1718, 128825, 10767, 1018, 1718], "meta_info": {"completion_tokens": 76}},
+          {"text": "｜DSML｜ invoke>\n</｜DSML｜ calls", "output_ids": [128825, 34756, 1018, 1718, 128825, 10699], "meta_info": {"completion_tokens": 82}},
+          {"text": ">", "output_ids": [32, 1], "meta_info": {"finish_reason": {"type": "stop", "matched": 1}, "completion_tokens": 84, "weight_versions": [{"version": "default", "start": 0, "end": 84}]}}
+        ]
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 20035, 1760, 582, 20855, 3362, 582, 6287,
+          270, 3277, 1014, 295, 260, 1014, 16448, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 8322, 16448, 3362, 28612, 4611, 3362, 582, 4463, 4,
+          55695, 582, 24486, 3362, 20584, 8322, 16448, 13747, 33236, 3476, 74366, 29851, 1605, 270,
+          3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803,
+          3085, 734, 270, 9670, 295, 11111, 305, 1205, 1014, 344, 436, 295, 30228, 33, 14983, 1952,
+          6704, 509, 4387, 16, 128804, 128822
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 256, "skip_special_tokens": false},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "stream": true,
+        "modalities": []
+      },
+      "openai": {
+        "events": [
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null, "role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "I"}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "'ll get"}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": " both pieces"}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": " of information for you at"}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": " the same time."}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": "call_af1f22b2c48c480d8196bd0a", "index": 0, "type": "function", "function": {"name": "get_time", "arguments": ""}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "{"}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "\"timezone\""}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": ": "}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "\""}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "Asia/Tok"}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "yo"}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "\""}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": [{"id": null, "index": 0, "type": "function", "function": {"name": null, "arguments": "}"}}]}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+          {"id": "75dd3932158d44b48e549862b46b7f7d", "object": "chat.completion.chunk", "created": 1798691184, "model": "deepseek-ai/DeepSeek-V4.1-Flash", "choices": [{"index": 0, "delta": {"reasoning_content": null}, "logprobs": null, "finish_reason": "tool_calls", "matched_stop": 1}]},
+          "[DONE]"
+        ]
       }
     }
   ],

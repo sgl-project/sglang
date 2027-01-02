@@ -23,7 +23,6 @@ pub(super) fn parsing(
     model: &ChatModel,
     settings: &OpenAiSettings,
     request: &Value,
-    has_tools: bool,
 ) -> Result<Option<DeepSeekParsing>, Unsupported> {
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
@@ -41,7 +40,7 @@ pub(super) fn parsing(
             request,
             &defaults,
             reasoning_parser.is_some(),
-            tool_call_parser.is_some() && has_tools,
+            tool_call_parser.is_some(),
         )
         .map_err(|_| Unsupported("invalid_request"))?;
     Ok(Some(DeepSeekParsing {

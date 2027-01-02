@@ -558,14 +558,16 @@ nested below their root, are `Unsupported`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>
-    .for_request(&body, &default_kwargs, separate_reasoning, parse_tool_calls)? // DeepSeekOutputOptions
+    .for_request(&body, &default_kwargs, separate_reasoning, has_tool_call_parser)? // DeepSeekOutputOptions
     .parser() // one per choice: .step(ids, finish) -> DeepSeekDelta
 ```
 
 DeepSeek-V4 and V4.1 output is parsed by `deepseek_output.rs` instead, once a
 DeepSeek parser is configured, as `serving_deepseek_recipe.py` does: the
 engine's `output_ids` go through deepseek-recipe's `StreamProcessor`, which
-recognizes `</think>` and the DSML tags by token id. It decodes with the
+recognizes `</think>` and the DSML tags by token id. A call to a tool the request
+does not declare is dropped unless `SGLANG_FORWARD_UNKNOWN_TOOLS` is set, and so
+is every call under `tool_choice: "none"`. It decodes with the
 checkpoint tokenizer, which `ChatModel::for_formatter` attaches as
 `ChatModel::deepseek`; without it the chat is `Unsupported`. The tests decode
 with the tokenizers the fixtures pin, which

@@ -605,7 +605,7 @@ async fn chat_completions(
             raw,
             &state.server_args.default_chat_template_kwargs,
             reasoning_parser.is_some(),
-            parser.is_some(),
+            state.server_args.tool_call_parser.is_some(),
         ) {
             Ok(options) => Some(options),
             Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
@@ -2397,6 +2397,13 @@ mod tests {
         <｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n\
         </｜DSML｜ invoke>\n</｜DSML｜ calls>";
 
+    fn weather_request() -> serde_json::Value {
+        serde_json::json!({
+            "messages": [{"role": "user", "content": "Weather?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}]
+        })
+    }
+
     /// A continuation that already closed its think block generates content.
     #[tokio::test]
     async fn continuation_after_think_end_is_content() {
@@ -2434,7 +2441,7 @@ mod tests {
         let Some((formatter, tokenizer)) = deepseek_v41() else {
             return;
         };
-        let body = serde_json::json!({"messages": [{"role": "user", "content": "Weather?"}]});
+        let body = weather_request();
         let (choice, tx) = chat_submitted(0, "r0");
         let cut = &DSML_CALL[..DSML_CALL.find("Paris").unwrap()];
         let length = serde_json::json!({"type": "length", "length": 16});
@@ -2468,7 +2475,7 @@ mod tests {
         let Some((formatter, tokenizer)) = deepseek_v41() else {
             return;
         };
-        let body = serde_json::json!({"messages": [{"role": "user", "content": "Weather?"}]});
+        let body = weather_request();
         let (choice, tx) = chat_submitted(0, "r0");
         let ids = tokenizer.encode(DSML_CALL).unwrap().token_ids().to_vec();
         // One frame per token, then the finish.
