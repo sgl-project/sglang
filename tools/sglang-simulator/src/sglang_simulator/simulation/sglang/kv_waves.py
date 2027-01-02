@@ -283,6 +283,8 @@ def schedule_transfers(
             if f.index + 1 < len(f.item.waves):
                 release = max(f.item.waves[f.index + 1].emit, done)
                 heapq.heappush(waiting[f.queue], (release, f.item.req_id, f.index + 1))
+            else:
+                estimator.finish_request(f.item.req_id)
 
     scheduled = {}
     for req_id, intervals in placed.items():
