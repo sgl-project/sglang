@@ -20,8 +20,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "sconv_common.cuh"
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -40,7 +42,7 @@ struct UpdateSconvParams {
 constexpr uint32_t kUpdThreads = 256;  // threads/block, each owns a channel pair
 constexpr int kPadSlot = -1;
 
-template <int W1, typename DType>
+template <int W1, typename DType, bool ALIGNED>
 __global__ void update_sconv_cache_kernel(const __grid_constant__ UpdateSconvParams p) {
   const int b = blockIdx.y;
   const int ci = static_cast<const int32_t*>(p.cache_indices)[b];
@@ -55,14 +57,14 @@ __global__ void update_sconv_cache_kernel(const __grid_constant__ UpdateSconvPar
   const bool hs = static_cast<const bool*>(p.has_state)[b];
   const auto* xp = static_cast<const __nv_bfloat16*>(p.x);
   auto* cp = static_cast<__nv_bfloat16*>(p.cache);
-  const int cw = static_cast<int>(p.cache_stride_w);
+  const int64_t cw = p.cache_stride_w;
   const int64_t slot_base = static_cast<int64_t>(ci) * p.cache_stride_slot + c0;
 
   // Load all old-state rows into registers first (RAW-safe against the writes below).
   __nv_bfloat162 old_reg[W1];
 #pragma unroll
   for (int w = 0; w < W1; ++w) {
-    old_reg[w] = *reinterpret_cast<const __nv_bfloat162*>(&cp[slot_base + static_cast<int64_t>(w) * cw]);
+    old_reg[w] = load_bf16x2<ALIGNED>(&cp[slot_base + static_cast<int64_t>(w) * cw]);
   }
   const __nv_bfloat162 zero = __float2bfloat162_rn(0.0f);
 
@@ -72,7 +74,7 @@ __global__ void update_sconv_cache_kernel(const __grid_constant__ UpdateSconvPar
     if (qlen >= (W1 - w)) {
       // current token from x: index end - W1 + w >= start >= 0
       const int x_idx = end - W1 + w;
-      nv = *reinterpret_cast<const __nv_bfloat162*>(&xp[static_cast<int64_t>(x_idx) * p.x_stride_t + c0]);
+      nv = load_bf16x2<ALIGNED>(&xp[static_cast<int64_t>(x_idx) * p.x_stride_t + c0]);
     } else {
       // shifted state old_cache[w + qlen] (w+qlen in [0, W1)), gated by has_state
       __nv_bfloat162 shift = zero;
@@ -82,7 +84,7 @@ __global__ void update_sconv_cache_kernel(const __grid_constant__ UpdateSconvPar
       }
       nv = hs ? shift : zero;
     }
-    *reinterpret_cast<__nv_bfloat162*>(&cp[slot_base + static_cast<int64_t>(w) * cw]) = nv;
+    store_bf16x2<ALIGNED>(&cp[slot_base + static_cast<int64_t>(w) * cw], nv);
   }
 }
 
@@ -111,9 +113,10 @@ struct UpdateSconvCacheKernel {
     TensorMatcher({B}).with_device(dev).verify(has_state);
     TensorMatcher({-1}).with_dtype<int32_t>().with_device(dev).verify(qsl);
     RuntimeCheck(qsl.size(0) == B.unwrap() + 1, "qsl must have length B+1");
-    RuntimeCheck(sizeof(DType) == 2, "update_sconv_cache: bf16x2 kernel requires 16-bit dtype");
+    RuntimeCheck(std::is_same_v<DType, __nv_bfloat16>, "update_sconv_cache: kernel requires bfloat16 dtype");
     RuntimeCheck(D.unwrap() % 2 == 0, "update_sconv_cache: D must be even for the bf16x2 kernel");
     RuntimeCheck(cache.stride(2) == 1, "update_sconv_cache: cache must be channel-contiguous");
+    if (B.unwrap() == 0 || D.unwrap() == 0) return;
 
     const auto params = UpdateSconvParams{
         .x = x.data_ptr(),
@@ -130,8 +133,14 @@ struct UpdateSconvCacheKernel {
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(d_pairs, kUpdThreads), static_cast<uint32_t>(B.unwrap())};
     const dim3 block{kUpdThreads};
-    constexpr auto kernel = update_sconv_cache_kernel<W1, DType>;
-    LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    const bool aligned = is_bf16x2_aligned(x) && is_bf16x2_aligned(cache);
+    if (aligned) {
+      constexpr auto kernel = update_sconv_cache_kernel<W1, DType, true>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    } else {
+      constexpr auto kernel = update_sconv_cache_kernel<W1, DType, false>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    }
   }
 };
 

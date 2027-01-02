@@ -21,8 +21,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "sconv_common.cuh"
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -47,7 +49,7 @@ struct DecodeUpdateParams {
 constexpr uint32_t kDecThreads = 256;
 constexpr int kPadSlot = -1;
 
-template <int W, bool USE_SILU, bool USE_RESIDUAL, bool DO_TRACK, typename DType>
+template <int W, bool USE_SILU, bool USE_RESIDUAL, bool DO_TRACK, typename DType, bool ALIGNED>
 __global__ void fused_decode_update_kernel(const __grid_constant__ DecodeUpdateParams p) {
   constexpr int W1 = W - 1;  // number of cached history taps / conv-state rows
   const int t = blockIdx.y;
@@ -63,23 +65,25 @@ __global__ void fused_decode_update_kernel(const __grid_constant__ DecodeUpdateP
   const auto* wp = static_cast<const __nv_bfloat16*>(p.weight);
   auto* cp = static_cast<__nv_bfloat16*>(p.cache);
   auto* yp = static_cast<__nv_bfloat16*>(p.y);
-  const int cw = static_cast<int>(p.cache_stride_w);
-  const int swd = static_cast<int>(p.weight_stride_d);
+  const int64_t cw = p.cache_stride_w;
+  const int64_t swd = p.weight_stride_d;
   const int64_t cache_base = static_cast<int64_t>(slot) * p.cache_stride_slot + c0;
 
   // History taps -> registers (RAW-safe against the update writes below).
   __nv_bfloat162 hist[W1];
 #pragma unroll
   for (int w = 0; w < W1; ++w) {
-    hist[w] = *reinterpret_cast<const __nv_bfloat162*>(&cp[cache_base + static_cast<int64_t>(w) * cw]);
+    hist[w] = load_bf16x2<ALIGNED>(&cp[cache_base + static_cast<int64_t>(w) * cw]);
   }
-  const __nv_bfloat162 xv = *reinterpret_cast<const __nv_bfloat162*>(&xp[static_cast<int64_t>(t) * p.x_stride_t + c0]);
+  const __nv_bfloat162 xv = load_bf16x2<ALIGNED>(&xp[static_cast<int64_t>(t) * p.x_stride_t + c0]);
   const float2 xf = __bfloat1622float2(xv);
 
   float2 wv[W];
 #pragma unroll
   for (int iw = 0; iw < W; ++iw) {
-    wv[iw] = make_float2(__bfloat162float(wp[c0 * swd + iw]), __bfloat162float(wp[(c0 + 1) * swd + iw]));
+    wv[iw] = make_float2(
+        __bfloat162float(wp[static_cast<int64_t>(c0) * swd + iw]),
+        __bfloat162float(wp[static_cast<int64_t>(c0 + 1) * swd + iw]));
   }
 
   // ---- conv (fp32 accum): W-1 cached taps (gated by cache_mask) + current token ----
@@ -100,8 +104,7 @@ __global__ void fused_decode_update_kernel(const __grid_constant__ DecodeUpdateP
     acc0 += xf.x;
     acc1 += xf.y;
   }
-  *reinterpret_cast<__nv_bfloat162*>(&yp[static_cast<int64_t>(t) * p.y_stride_t + c0]) =
-      __floats2bfloat162_rn(acc0, acc1);
+  store_bf16x2<ALIGNED>(&yp[static_cast<int64_t>(t) * p.y_stride_t + c0], __floats2bfloat162_rn(acc0, acc1));
 
   if (!valid) return;
 
@@ -119,10 +122,10 @@ __global__ void fused_decode_update_kernel(const __grid_constant__ DecodeUpdateP
 #pragma unroll
   for (int iw = 0; iw < W1; ++iw) {
     const __nv_bfloat162 nv = (iw < W1 - 1) ? ((cm != 0.0f) ? hist[iw + 1] : zero) : xv;
-    *reinterpret_cast<__nv_bfloat162*>(&cp[cache_base + static_cast<int64_t>(iw) * cw]) = nv;
+    store_bf16x2<ALIGNED>(&cp[cache_base + static_cast<int64_t>(iw) * cw], nv);
     if constexpr (DO_TRACK) {
       if (do_tr) {
-        *reinterpret_cast<__nv_bfloat162*>(&cp[track_base + static_cast<int64_t>(iw) * cw]) = nv;
+        store_bf16x2<ALIGNED>(&cp[track_base + static_cast<int64_t>(iw) * cw], nv);
       }
     }
   }
@@ -155,9 +158,10 @@ struct FusedDecodeUpdateKernel {
     TensorMatcher({T}).with_device(dev).verify(cache_mask);
     TensorMatcher({D, Wd}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(weight);
     TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(y);
-    RuntimeCheck(sizeof(DType) == 2, "fused_decode: bf16x2 kernel requires 16-bit dtype");
+    RuntimeCheck(std::is_same_v<DType, __nv_bfloat16>, "fused_decode: kernel requires bfloat16 dtype");
     RuntimeCheck(D.unwrap() % 2 == 0, "fused_decode: D must be even for the bf16x2 kernel");
     RuntimeCheck(cache.stride(2) == 1, "fused_decode: cache must be channel-contiguous");
+    if (T.unwrap() == 0 || D.unwrap() == 0) return;
 
     const auto params = DecodeUpdateParams{
         .x = x.data_ptr(),
@@ -180,8 +184,14 @@ struct FusedDecodeUpdateKernel {
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(d_pairs, kDecThreads), static_cast<uint32_t>(T.unwrap())};
     const dim3 block{kDecThreads};
-    constexpr auto kernel = fused_decode_update_kernel<W, USE_SILU, USE_RESIDUAL, DO_TRACK, DType>;
-    LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    const bool aligned = is_bf16x2_aligned(x) && is_bf16x2_aligned(cache) && is_bf16x2_aligned(y);
+    if (aligned) {
+      constexpr auto kernel = fused_decode_update_kernel<W, USE_SILU, USE_RESIDUAL, DO_TRACK, DType, true>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    } else {
+      constexpr auto kernel = fused_decode_update_kernel<W, USE_SILU, USE_RESIDUAL, DO_TRACK, DType, false>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    }
   }
 };
 

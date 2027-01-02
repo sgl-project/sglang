@@ -18,8 +18,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "sconv_common.cuh"
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -40,7 +42,7 @@ struct DraftExtendParams {
 
 constexpr uint32_t kDEThreads = 256;
 
-template <int W1, bool DO_TRACK, typename DType>
+template <int W1, bool DO_TRACK, typename DType, bool ALIGNED>
 __global__ void draft_extend_kernel(const __grid_constant__ DraftExtendParams p) {
   const int b = blockIdx.y;
   const int c0 = (blockIdx.x * kDEThreads + threadIdx.x) * 2;
@@ -49,7 +51,7 @@ __global__ void draft_extend_kernel(const __grid_constant__ DraftExtendParams p)
   const int ci = static_cast<const int32_t*>(p.cache_indices)[b];
   const auto* hp = static_cast<const __nv_bfloat16*>(p.hidden);
   auto* cp = static_cast<__nv_bfloat16*>(p.cache);
-  const int cw = static_cast<int>(p.cache_stride_w);
+  const int64_t cw = p.cache_stride_w;
   const int T = static_cast<int>(p.T);
   const int b_off = b * T;  // hidden row base for this sequence
   const int64_t src_slot_base = static_cast<int64_t>(ci) * p.cache_stride_slot + c0;
@@ -58,7 +60,7 @@ __global__ void draft_extend_kernel(const __grid_constant__ DraftExtendParams p)
   __nv_bfloat162 init_reg[W1];
 #pragma unroll
   for (int w = 0; w < W1; ++w) {
-    init_reg[w] = *reinterpret_cast<const __nv_bfloat162*>(&cp[src_slot_base + static_cast<int64_t>(w) * cw]);
+    init_reg[w] = load_bf16x2<ALIGNED>(&cp[src_slot_base + static_cast<int64_t>(w) * cw]);
   }
 
   // Select the window at `at` from the virtual stream and write it to cache[dst_base].
@@ -75,9 +77,9 @@ __global__ void draft_extend_kernel(const __grid_constant__ DraftExtendParams p)
         }
       } else {
         const int row = b_off + (pos - W1);
-        v = *reinterpret_cast<const __nv_bfloat162*>(&hp[static_cast<int64_t>(row) * p.hs_stride_t + c0]);
+        v = load_bf16x2<ALIGNED>(&hp[static_cast<int64_t>(row) * p.hs_stride_t + c0]);
       }
-      *reinterpret_cast<__nv_bfloat162*>(&cp[dst_base + static_cast<int64_t>(w) * cw]) = v;
+      store_bf16x2<ALIGNED>(&cp[dst_base + static_cast<int64_t>(w) * cw], v);
     }
   };
 
@@ -117,9 +119,10 @@ struct DraftExtendSconvKernel {
     TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(dev).verify(cache_indices);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(dev).verify(num_accepted);
-    RuntimeCheck(sizeof(DType) == 2, "draft_extend: bf16x2 kernel requires 16-bit dtype");
+    RuntimeCheck(std::is_same_v<DType, __nv_bfloat16>, "draft_extend: kernel requires bfloat16 dtype");
     RuntimeCheck(D.unwrap() % 2 == 0, "draft_extend: D must be even for the bf16x2 kernel");
     RuntimeCheck(cache.stride(2) == 1, "draft_extend: cache must be channel-contiguous");
+    if (B.unwrap() == 0 || D.unwrap() == 0) return;
 
     const auto params = DraftExtendParams{
         .hidden = hidden.data_ptr(),
@@ -139,8 +142,14 @@ struct DraftExtendSconvKernel {
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(d_pairs, kDEThreads), static_cast<uint32_t>(B.unwrap())};
     const dim3 block{kDEThreads};
-    constexpr auto kernel = draft_extend_kernel<W1, DO_TRACK, DType>;
-    LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    const bool aligned = is_bf16x2_aligned(hidden) && is_bf16x2_aligned(cache);
+    if (aligned) {
+      constexpr auto kernel = draft_extend_kernel<W1, DO_TRACK, DType, true>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    } else {
+      constexpr auto kernel = draft_extend_kernel<W1, DO_TRACK, DType, false>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    }
   }
 };
 
