@@ -10,7 +10,9 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.sampler import (
+    sampling_from_probs_torch,
     top_k_top_p_min_p_filter_sorted_probs_torch,
     top_k_top_p_min_p_sampling_from_probs_torch,
 )
@@ -183,6 +185,69 @@ class TestSamplingTokenIdGather(CustomTestCase):
         self.assertEqual(plain.dtype, torch.int32)
         self.assertEqual(probs_idx.dtype, torch.int32)
         self.assertTrue(torch.equal(plain, filtered))
+
+
+class TestInvalidProbabilityRows(CustomTestCase):
+    """Rows left with no valid token (e.g. grammar + logit processor masking every
+    token to -inf before softmax) must fall back to token 0 instead of raising in
+    torch.multinomial and crashing the scheduler."""
+
+    @staticmethod
+    def _mixed_probs() -> torch.Tensor:
+        logits = torch.full((5, 16), -float("inf"), dtype=torch.float32)
+        logits[3, 7] = 10.0
+        probs = torch.softmax(logits, dim=-1)  # row 0..2,4 are all NaN
+        probs[1].zero_()  # all zeros
+        probs[2] = torch.zeros(16)
+        probs[2, 3] = -0.5  # negative entry surviving full top_k/top_p
+        probs[2, 4] = 0.5
+        probs[4] = torch.zeros(16)
+        probs[4, 2] = float("inf")  # inf entry
+        return probs
+
+    def test_top_k_top_p_sanitizes_invalid_rows_without_touching_valid_rows(self):
+        probs = self._mixed_probs()
+        batch = probs.shape[0]
+        ids = top_k_top_p_min_p_sampling_from_probs_torch(
+            probs.clone(),
+            torch.full((batch,), 16, dtype=torch.int32),
+            torch.full((batch,), 1.0),
+            torch.zeros(batch),
+            False,
+            None,
+            torch.zeros(batch, dtype=torch.int64),
+            max_top_k=None,
+        )
+        self.assertEqual(ids.tolist(), [0, 0, 0, 7, 0])
+
+    def test_return_filtered_probs_preserves_invalid_weights(self):
+        probs = self._mixed_probs()
+        batch = probs.shape[0]
+        ids, weights, _, selected_weight = top_k_top_p_min_p_sampling_from_probs_torch(
+            probs.clone(),
+            torch.full((batch,), 16, dtype=torch.int32),
+            torch.full((batch,), 1.0),
+            torch.zeros(batch),
+            False,
+            None,
+            torch.zeros(batch, dtype=torch.int64),
+            return_filtered_probs=True,
+        )
+        self.assertEqual(ids.tolist(), [0, 0, 0, 7, 0])
+        self.assertTrue(torch.isnan(weights[0]).all())
+        self.assertTrue(torch.isnan(selected_weight[0]))
+        self.assertEqual(weights[1].sum().item(), 0.0)
+        self.assertEqual(selected_weight[1].item(), 0.0)
+        self.assertAlmostEqual(selected_weight[3].item(), 1.0, places=5)
+
+    def test_simple_sampling_sanitizes_without_mutating_input(self):
+        probs = self._mixed_probs()
+        original = probs.clone()
+        with envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.override(False):
+            ids = sampling_from_probs_torch(probs)
+        self.assertEqual(ids.tolist(), [0, 0, 0, 7, 0])
+        self.assertTrue(torch.equal(probs.isnan(), original.isnan()))
+        self.assertTrue(torch.equal(probs[3], original[3]))
 
 
 if __name__ == "__main__":
