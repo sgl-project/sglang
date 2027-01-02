@@ -1083,6 +1083,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
     use_sparse_topk: bool = True,
+    mask_invalid: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
 
@@ -1190,6 +1191,10 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             if candidates.dtype == torch.int64
             else candidates.to(torch.int64)
         )
+        if mask_invalid:
+            # Never modify the cached chain shared with subsequent verify steps.
+            retrieve_next_token = retrieve_next_token.clone()
+            retrieve_next_token[:, :-1].masked_fill_(candidates_i64[:, 1:] < 0, -1)
         tree_speculative_sampling_target_only(
             predicts=predicts,
             accept_index=accept_index,
@@ -1206,7 +1211,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             threshold_acc=threshold_acc,
             deterministic=True,
         )
-        del target_probs, draft_probs, candidates_i64
+        del target_probs, draft_probs, candidates_i64, retrieve_next_token
         del coins, coins_for_final_sampling
 
     correct_len = accept_token_num

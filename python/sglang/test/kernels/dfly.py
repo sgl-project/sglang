@@ -45,6 +45,7 @@ def dfly_plan_fixture(
         )
     spec = SimpleNamespace(
         query_width=width,
+        verify_width=width,
         mask_token_id=99,
         context_local_window=window,
         draft_index_topk=((topk + window + width + 127) // 128) * 128,
