@@ -92,7 +92,7 @@
             "expected_load_ms": 71333.99,
             "stages_ms": {
                 "InputValidationStage": 0.1,
-                "TextEncodingStage": 701.31,
+                "TextEncodingStage": 35.0,
                 "ImageVAEEncodingStage": 0.01,
                 "LatentPreparationStage": 0.82,
                 "TimestepPreparationStage": 4.35,
@@ -113,20 +113,20 @@
                 "10": 99.03,
                 "11": 106.87
             },
-            "expected_e2e_ms": 1990.84,
+            "expected_e2e_ms": 1400.0,
             "expected_avg_denoise_ms": 94.85,
             "expected_median_denoise_ms": 104.22,
             "estimated_full_test_time_s": 592.3,
             "load_peak_vram_mb": 26684.2,
-            "runtime_peak_vram_mb": 33020.94,
+            "runtime_peak_vram_mb": 60693.0,
             "load_peak_allocated_mb": 26206.26,
-            "runtime_peak_allocated_mb": 27679.14
+            "runtime_peak_allocated_mb": 59765.92
         },
         "qwen_image_2512_modelopt_nvfp4_t2i": {
             "expected_load_ms": 46619.98,
             "stages_ms": {
                 "InputValidationStage": 0.07,
-                "TextEncodingStage": 247.17,
+                "TextEncodingStage": 35.0,
                 "LatentPreparationStage": 0.3,
                 "TimestepPreparationStage": 3.09,
                 "DenoisingStage": 18934.88,
@@ -189,15 +189,15 @@
             "expected_median_denoise_ms": 345.81,
             "estimated_full_test_time_s": 120.0,
             "load_peak_vram_mb": 17806.3,
-            "runtime_peak_vram_mb": 21062.54,
+            "runtime_peak_vram_mb": 32413.0,
             "load_peak_allocated_mb": 17269.02,
-            "runtime_peak_allocated_mb": 18870.33
+            "runtime_peak_allocated_mb": 31408.91
         },
         "wan22_modelopt_nvfp4_t2v": {
             "expected_load_ms": 79653.94,
             "stages_ms": {
                 "InputValidationStage": 0.04,
-                "TextEncodingStage": 346.51,
+                "TextEncodingStage": 25.0,
                 "LatentPreparationStage": 0.11,
                 "TimestepPreparationStage": 2.35,
                 "DenoisingStage": 5788.41,
@@ -217,14 +217,14 @@
                 "10": 406.77,
                 "11": 591.1
             },
-            "expected_e2e_ms": 3414.0,
+            "expected_e2e_ms": 2750.0,
             "expected_avg_denoise_ms": 208.76,
             "expected_median_denoise_ms": 212.46,
             "estimated_full_test_time_s": 181.8,
             "load_peak_vram_mb": 25490.0,
-            "runtime_peak_vram_mb": 35568.0,
+            "runtime_peak_vram_mb": 46410.0,
             "load_peak_allocated_mb": 24622.71,
-            "runtime_peak_allocated_mb": 28881.55
+            "runtime_peak_allocated_mb": 39796.33
         },
         "ideogram4_nvfp4_t2i": {
             "expected_load_ms": 33439.28,

@@ -2076,6 +2076,26 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["dit"])
         self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
+    def test_server_no_warmup_and_realtime_keep_high_memory_residency_fallback(self):
+        """Auto calibration refines the model's threshold placement without
+        lowering startup defaults for server warmup, no-warmup, or realtime."""
+        for warmup_mode in ("server", "off"):
+            with self.subTest(model="cosmos3", warmup_mode=warmup_mode):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(),
+                    memory_gb=140,
+                    kwargs={"performance_mode": "auto", "warmup_mode": warmup_mode},
+                )
+                self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
+        realtime_args = self._from_dict_with_pipeline_config(
+            SanaWMRealtimeConfig(),
+            memory_gb=140,
+            kwargs={"performance_mode": "auto", "warmup_mode": "server"},
+        )
+        self.assertEqual(realtime_args.residency_mode("transformer"), RESIDENT)
+
     def test_cosmos3_resident_threshold_follows_checkpoint_size(self):
         def threshold(**kwargs):
             deployment = Cosmos3Config(**kwargs).get_model_deployment_config()
@@ -2175,6 +2195,77 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         self.assertFalse(args.use_fsdp_inference)
         self.assertTrue(args.enable_cfg_parallel)
+
+    def test_orthogonal_fsdp_domain_defaults_and_validation(self):
+        # TP=2 x SP=2 and DP=2 x SP=2 each leave a 2-rank intra-replica non-TP domain.
+        for kwargs in (
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "dp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(valid=kwargs):
+                args = self._from_dict_with_pipeline_config(
+                    WanT2V480PConfig(), kwargs={"model_path": "/fake", **kwargs}
+                )
+                self.assertEqual(args.hsdp_shard_dim, 2)
+                self.assertFalse(args.dit_cpu_offload)
+
+        # HSDP split inside a 4-rank non-TP domain (TP=2 x SP=2 x CFG=2 on 8 GPUs).
+        hsdp = self._from_dict_with_pipeline_config(
+            WanT2V480PConfig(),
+            kwargs={
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "cfg_parallel_degree": 2,
+                "hsdp_replicate_dim": 2,
+                "use_fsdp_inference": True,
+            },
+        )
+        self.assertEqual(hsdp.hsdp_shard_dim, 2)
+
+        # Pure TP leaves no redundant same-(dp, pp, tp) ranks to FSDP-shard, and
+        # hsdp_shard_dim must never exceed sp_degree * cfg_parallel_degree.
+        for invalid in (
+            {
+                "num_gpus": 2,
+                "tp_size": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 2,
+                "dp_size": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 2,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 4,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self._from_dict_with_pipeline_config(
+                        WanT2V480PConfig(), kwargs={"model_path": "/fake", **invalid}
+                    )
 
     def test_cache_dit_allows_explicit_dit_layerwise_offload(self):
         with patch.dict(os.environ, {"SGLANG_CACHE_DIT_ENABLED": "true"}):
@@ -2485,18 +2576,40 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     )
                 self.assertNotEqual(sized.residency_mode("text_encoder"), RESIDENT)
 
-    def test_auto_tier_skips_batching_shared_memory_and_unsized_checkpoints(self):
+    def test_auto_tier_skips_batching_and_unsized_and_sizes_shared_memory(self):
         unsized = self._zimage_turbo()
         self.assertEqual(unsized.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
         batching = self._zimage_turbo(
             checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, batching_max_size=2
         )
         self.assertEqual(batching.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
-        with patch.object(
-            current_platform, "device_shares_host_memory", return_value=True
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
         ):
-            shared = self._zimage_turbo(checkpoint_sizes=self.ZIMAGE_TURBO_SIZES)
-        self.assertEqual(shared.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+            # 19.3 GiB Z-Image-Turbo needs 31.3 GiB on a shared pool (12 GiB floor).
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=64 * 1024**3,
+            ):
+                shared_fits = self._zimage_turbo(
+                    memory_gb=128,
+                    available_memory_gb=64,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=28 * 1024**3,
+            ):
+                shared_tight = self._zimage_turbo(
+                    memory_gb=32,
+                    available_memory_gb=28,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+        self.assertEqual(shared_fits.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     _P2P_TOPOLOGY_TARGET = (
         "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"
@@ -4737,21 +4850,42 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertFalse(args.sp_split_auto)
         self.assertEqual(args.ulysses_degree, 4)
 
-    def test_higher_sp_keeps_heads_whole_when_ulysses_cannot_split_them(self):
-        # Z-Image's 30 heads do not split over 4 or 8 Ulysses ranks
-        for num_gpus in (4, 8):
-            with self.subTest(num_gpus=num_gpus):
+    def test_higher_sp_auto_factors_non_divisible_heads_via_gcd(self):
+        # Non-divisible TP-local query heads auto-factor via u = gcd(local_q, sp):
+        # 2D U x K when u > 1, 1D K=sp when u == 1.
+        tp4_56h_cfg = PipelineConfig()
+        tp4_56h_cfg.dit_config.arch_config.num_attention_heads = 56
+        odd_cfg = PipelineConfig()
+        odd_cfg.dit_config.arch_config.num_attention_heads = 15
+        cases = (
+            # Z-Image 30H on 4 GPUs -> gcd(30, 4) = 2 -> U=2 x K=2
+            (ZImagePipelineConfig(), 4, 1, 4, 2, 2),
+            # Z-Image 30H on 8 GPUs -> gcd(30, 8) = 2 -> U=2 x K=4
+            (ZImagePipelineConfig(), 8, 1, 8, 2, 4),
+            # SANA-WM 20H on 8 GPUs -> gcd(20, 8) = 4 -> U=4 x K=2
+            (SanaWMPipelineConfig(), 8, 1, 8, 4, 2),
+            # 56H with tp=4 -> local_q=14, sp=4 -> gcd(14, 4)=2 -> U=2 x K=2
+            (tp4_56h_cfg, 16, 4, 4, 2, 2),
+            # Odd 15H on 4 GPUs -> gcd(15, 4) = 1 -> 1D U=1 x K=4
+            (odd_cfg, 4, 1, 4, 1, 4),
+        )
+        for cfg, num_gpus, tp_size, exp_sp, exp_u, exp_k in cases:
+            with self.subTest(
+                cfg=type(cfg).__name__, num_gpus=num_gpus, tp_size=tp_size
+            ):
                 args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
                         "num_gpus": num_gpus,
+                        "tp_size": tp_size,
                         "performance_mode": "manual",
                     },
-                    ZImagePipelineConfig(),
+                    cfg,
                 )
 
-                self.assertEqual(args.sp_degree, num_gpus)
-                self.assertEqual(args.kv_gather_degree, num_gpus)
+                self.assertEqual(args.sp_degree, exp_sp)
+                self.assertEqual(args.ulysses_degree, exp_u)
+                self.assertEqual(args.kv_gather_degree, exp_k)
                 self.assertTrue(args.sp_split_auto)
                 self.assertEqual(args.ring_degree, 1)
 
@@ -4821,49 +4955,163 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertTrue(args.use_fsdp_inference)
         self.assertEqual(args.kv_gather_degree, 2)
 
-    def test_kv_gather_does_not_compose_yet(self):
-        for extra in ({"ulysses_degree": 2}, {"ring_degree": 2}):
-            with self.assertRaisesRegex(ValueError, "does not compose"):
-                _from_dict_without_model_resolution(
+    def test_kv_gather_composes_with_ulysses_and_rejects_ring(self):
+        for num_gpus, ulysses, kv_gather in ((4, 2, 2), (8, 4, 2)):
+            with self.subTest(num_gpus=num_gpus, ulysses=ulysses, kv_gather=kv_gather):
+                args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
-                        "num_gpus": 4,
-                        "sp_degree": 4,
-                        "kv_gather_degree": 2,
+                        "num_gpus": num_gpus,
+                        "ulysses_degree": ulysses,
+                        "kv_gather_degree": kv_gather,
                         "performance_mode": "manual",
-                        **extra,
                     }
                 )
+                self.assertEqual(args.sp_degree, num_gpus)
+                self.assertEqual(args.ulysses_degree, ulysses)
+                self.assertEqual(args.kv_gather_degree, kv_gather)
+                self.assertEqual(args.ring_degree, 1)
+                self.assertFalse(args.sp_split_auto)
 
-    def test_tp_local_query_heads_non_divisible_selects_kv_gather(self):
-        """Auto-SP must check TP-local query heads rather than global heads."""
-        # MiniMax-H3 has 56 query heads: 56 % 4 == 0, but (56 // 4) = 14 % 4 != 0.
-        args = _from_dict_without_model_resolution(
-            {
-                "model_path": "/fake",
-                "num_gpus": 16,
-                "tp_size": 4,
-                "performance_mode": "manual",
-            },
-            MiniMaxH3PipelineConfig(),
+        with self.assertRaisesRegex(ValueError, "must equal"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 2,
+                    "ulysses_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "does not compose with ring_degree"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "sp_degree": 4,
+                    "ring_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+    def test_custom_sp_pipelines_reject_partial_ulysses_and_explicit_kv_gather(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+            Magi2PipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
+            NomasPipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            Wan_Animate_2_14B_Config,
         )
 
-        self.assertEqual(args.sp_degree, 4)
-        self.assertEqual(args.kv_gather_degree, 4)
-        self.assertTrue(args.sp_split_auto)
+        # MiniMax-H3 video DiT rejects both auto-2D (TP=4, SP=4 -> U=2, K=2)
+        # and explicit K/V-gather.
+        h3_cfg = MiniMaxH3PipelineConfig()
+        for overrides in (
+            {"num_gpus": 16, "tp_size": 4},
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="MiniMaxH3PipelineConfig", overrides=overrides):
+                with self.assertRaisesRegex(ValueError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        h3_cfg,
+                    )
 
-    def test_gqa_kv_heads_divisibility_controls_auto_sp(self):
-        """Auto-SP must check TP-local KV heads (including TP KV replication)."""
+        # Wan-Animate-2 rejects explicit K/V-gather and 2D U x K, while allowing
+        # the sp=2 auto-alias (where ulysses_degree == sp_degree == 2).
+        wan_anim_cfg = Wan_Animate_2_14B_Config()
+        for overrides in (
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="Wan_Animate_2_14B_Config", overrides=overrides):
+                with self.assertRaisesRegex(NotImplementedError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        wan_anim_cfg,
+                    )
+        wan_anim_sp2 = _from_dict_without_model_resolution(
+            {"model_path": "/fake", "num_gpus": 2, "performance_mode": "manual"},
+            wan_anim_cfg,
+        )
+        self.assertEqual(wan_anim_sp2.ulysses_degree, 2)
+        self.assertEqual(wan_anim_sp2.kv_gather_degree, 2)
+
+        # MAGI-2 preview and Nomas require full-SP Ulysses (ulysses == sp);
+        # MAGI-2 base supports Ulysses x Ring (tp * ulysses * ring == num_gpus)
+        # and rejects K/V-gather compositions via that invariant.
+        for cfg, overrides, pattern in (
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+        ):
+            with self.subTest(cfg=type(cfg).__name__, overrides=overrides):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        cfg,
+                    )
+
+    def test_gqa_kv_heads_keep_ulysses_and_reject_bad_tp_kv_divisibility(self):
+        """With Ulysses GQA KV-head replication, valid TP-local GQA keeps Ulysses;
+        only TP-incompatible KV head counts fall back to K/V gather."""
         # Cosmos3: 32Q / 8KV (num_key_value_heads); Krea2: 48Q / 12KV (kvheads).
-        non_divisible_cases = [
-            # local_q = 8 (divides 4), local_kv = 2 (does not divide 4)
+        gqa_ulysses_cases = [
+            # local_q = 16, local_kv = 4 (divides 4) -> Case A zero-copy Ulysses
+            (Cosmos3Config(), 8, 2, 4),
+            # local_q = 8 (divides 4), local_kv = 2 -> Case B replicated Ulysses
             (Cosmos3Config(), 16, 4, 4),
-            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 (does not divide 4)
+            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 -> Case B Ulysses
             (Cosmos3Config(), 32, 8, 4),
-            # local_q = 48 (divides 8), local_kv = 12 (does not divide 8)
+            # local_q = 48 (divides 8), local_kv = 12 -> Case C LCM-replicated Ulysses
             (Krea2PipelineConfig(), 8, 1, 8),
         ]
-        for cfg, num_gpus, tp_size, expected_sp in non_divisible_cases:
+        for cfg, num_gpus, tp_size, expected_sp in gqa_ulysses_cases:
             with self.subTest(cfg=type(cfg).__name__, num_gpus=num_gpus, tp=tp_size):
                 args = _from_dict_without_model_resolution(
                     {
@@ -4875,28 +5123,32 @@ class TestKVGatherDegree(unittest.TestCase):
                     cfg,
                 )
                 self.assertEqual(args.sp_degree, expected_sp)
-                self.assertEqual(args.kv_gather_degree, expected_sp)
-                self.assertTrue(args.sp_split_auto)
+                self.assertEqual(args.ulysses_degree, expected_sp)
+                self.assertEqual(args.kv_gather_degree, 1)
+                self.assertFalse(args.sp_split_auto)
 
-        # Positive control: local_q = 16 and local_kv = 4 both divide sp = 4.
+        # TP-incompatible KV heads (6 KV heads do not divide tp_size=4) fall back to K/V gather.
+        bad_tp_kv_cfg = PipelineConfig()
+        bad_tp_kv_cfg.dit_config.arch_config.num_attention_heads = 12
+        bad_tp_kv_cfg.dit_config.arch_config.num_kv_heads = 6
         args = _from_dict_without_model_resolution(
             {
                 "model_path": "/fake",
-                "num_gpus": 8,
-                "tp_size": 2,
+                "num_gpus": 16,
+                "tp_size": 4,
                 "performance_mode": "manual",
             },
-            Cosmos3Config(),
+            bad_tp_kv_cfg,
         )
         self.assertEqual(args.sp_degree, 4)
-        self.assertEqual(args.kv_gather_degree, 1)
-        self.assertEqual(args.ulysses_degree, 4)
-        self.assertFalse(args.sp_split_auto)
+        self.assertEqual(args.ulysses_degree, 1)
+        self.assertEqual(args.kv_gather_degree, 4)
+        self.assertTrue(args.sp_split_auto)
 
 
 class TestFSDPMeshSafety(unittest.TestCase):
     def test_dp_defaults_hsdp_within_replicas(self):
-        """DP > 1 without explicit HSDP dims must keep FSDP inside each DP replica."""
+        """DP > 1 scopes orthogonal HSDP dims to each DP replica's non-TP domain."""
         args = _from_dict_without_model_resolution(
             {
                 "model_path": "/fake",
@@ -4906,11 +5158,70 @@ class TestFSDPMeshSafety(unittest.TestCase):
             }
         )
 
+        self.assertEqual(args.hsdp_replicate_dim, 1)
+        self.assertEqual(args.hsdp_shard_dim, 2)
+
+    def test_dp_with_explicit_hsdp_replicate_dim_requires_explicit_shard_dim(self):
+        """DP > 1 + explicit --hsdp-replicate-dim > 1 without --hsdp-shard-dim fails fast only when FSDP is enabled."""
+        with self.assertRaisesRegex(ValueError, "hsdp-shard-dim"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "dp_size": 2,
+                    "hsdp_replicate_dim": 2,
+                    "use_fsdp_inference": True,
+                    "performance_mode": "manual",
+                }
+            )
+
+        # Disabled FSDP on the serve CLI must not reject legacy --hsdp-replicate-dim.
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+        )
+
+        disabled_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--num-gpus",
+                "4",
+                "--dp-size",
+                "2",
+                "--sp-degree",
+                "2",
+                "--hsdp-replicate-dim",
+                "2",
+                "--performance-mode",
+                "manual",
+                "--use-fsdp-inference",
+                "false",
+            ],
+            add_args=add_multimodal_gen_serve_args,
+            prog=("sglang", "serve"),
+        )
+        self.assertFalse(disabled_args.use_fsdp_inference)
+        self.assertEqual(disabled_args.dp_size, 2)
+        self.assertEqual(disabled_args.sp_degree, 2)
+        self.assertEqual(disabled_args.hsdp_replicate_dim, 2)
+
+        # Passing both flags explicitly confirms intra-replica HSDP (2 x 2 inside each 4-GPU DP replica).
+        args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "dp_size": 2,
+                "hsdp_replicate_dim": 2,
+                "hsdp_shard_dim": 2,
+                "use_fsdp_inference": True,
+                "performance_mode": "manual",
+            }
+        )
         self.assertEqual(args.hsdp_replicate_dim, 2)
         self.assertEqual(args.hsdp_shard_dim, 2)
 
     def test_fsdp_rejects_cross_dp_or_mismatched_hsdp_mesh(self):
-        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch num_gpus."""
+        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch domain size."""
         for overrides in (
             {"dp_size": 2, "hsdp_replicate_dim": 1, "hsdp_shard_dim": 4},
             {"dp_size": 1, "hsdp_replicate_dim": 2, "hsdp_shard_dim": 4},
@@ -4928,17 +5239,31 @@ class TestFSDPMeshSafety(unittest.TestCase):
                     )
 
     def test_fsdp_with_tp_raises_when_explicit_and_disables_when_auto(self):
-        """FSDP cannot combine with TP > 1; explicit fails, implicit auto-FSDP disables."""
+        """Pure TP (sp * cfg == 1) rejects explicit FSDP and disables auto-FSDP; TP x SP composes orthogonally."""
         with self.assertRaisesRegex(ValueError, "tp-size"):
             _from_dict_without_model_resolution(
                 {
                     "model_path": "/fake",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 2,
                     "use_fsdp_inference": True,
                     "performance_mode": "manual",
                 }
             )
+
+        # Orthogonal TP=2 x SP=2 has a 2-rank non-TP FSDP domain and succeeds.
+        tp_sp_args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 4,
+                "tp_size": 2,
+                "use_fsdp_inference": True,
+                "performance_mode": "manual",
+            }
+        )
+        self.assertTrue(tp_sp_args.use_fsdp_inference)
+        self.assertEqual(tp_sp_args.hsdp_replicate_dim, 1)
+        self.assertEqual(tp_sp_args.hsdp_shard_dim, 2)
 
         with (
             patch.object(
@@ -4952,21 +5277,21 @@ class TestFSDPMeshSafety(unittest.TestCase):
             tp1_args = ServerArgs.from_dict(
                 {
                     "model_path": "Tongyi-MAI/Z-Image",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 1,
                     "performance_mode": "speed",
                 }
             )
-            tp2_args = ServerArgs.from_dict(
+            pure_tp2_args = ServerArgs.from_dict(
                 {
                     "model_path": "Tongyi-MAI/Z-Image",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 2,
                     "performance_mode": "speed",
                 }
             )
         self.assertTrue(tp1_args.use_fsdp_inference)
-        self.assertFalse(tp2_args.use_fsdp_inference)
+        self.assertFalse(pure_tp2_args.use_fsdp_inference)
 
 
 class TestFSDPShardConditions(unittest.TestCase):
@@ -5433,10 +5758,14 @@ class TestAutoResidencyOverlay(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("vae"), RESIDENT)
         self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
 
+        args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("vae"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
         args.clear_auto_residency_mode("vae")
         self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
         with self.assertRaises(ValueError):
-            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+            args.set_auto_residency_mode("vae", "invalid-mode")
 
     def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
         args = self._args()

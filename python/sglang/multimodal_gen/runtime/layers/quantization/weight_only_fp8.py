@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
+from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX95
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 
 FP8_WEIGHT_DTYPE = torch.float8_e4m3fn
@@ -62,6 +63,43 @@ def _apply_srt_w8a8_fp8_linear(*args, **kwargs) -> torch.Tensor:
     return apply_fp8_linear(*args, **kwargs)
 
 
+def _can_apply_rocm_rowwise_w8a8(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """gfx950 runs OCP e4m3 GEMMs with per-row and per-column scales in
+    hipBLASLt's epilogue; srt's ROCm path rescales in separate FP32 kernels."""
+    return (
+        USE_AITER_GFX95
+        and x.dtype == torch.bfloat16  # hipBLASLt rowwise output
+        and x.dim() >= 2
+        and x.numel() > 0
+        and weight.shape[1] % 16 == 0
+        and weight.shape[0] % 16 == 0
+    )
+
+
+def _apply_rocm_rowwise_w8a8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Dynamic per-token FP8 activations times per-channel FP8 weights."""
+    import aiter
+
+    rows = x.reshape(-1, x.shape[-1]).contiguous()
+    x_fp8 = torch.empty_like(rows, dtype=FP8_WEIGHT_DTYPE)
+    x_scale = torch.empty(rows.shape[0], 1, device=x.device, dtype=torch.float32)
+    aiter.dynamic_per_token_scaled_quant(x_fp8, rows, x_scale)
+    out = torch._scaled_mm(
+        x_fp8,
+        weight.t(),
+        scale_a=x_scale,
+        scale_b=weight_scale.to(torch.float32).view(1, -1),
+        bias=bias,
+        out_dtype=x.dtype,
+    )
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
 def _is_cutlass_fp8_supported() -> bool:
     from sglang.srt.layers.quantization.fp8_utils import cutlass_fp8_supported
 
@@ -87,6 +125,10 @@ def _apply_weight_only_fp8_linear(
         x, weight, weight_scale, compute_dtype
     ):
         try:
+            if _can_apply_rocm_rowwise_w8a8(x, weight):
+                output = _apply_rocm_rowwise_w8a8_linear(x, weight, weight_scale, bias)
+                _log_w8a8_fp8_gemm_warning_once()
+                return output
             # The fused kernel uses W8A8 compute; fallback keeps BF16/FP16
             # activations after dequantizing the FP8 weights.
             output = _apply_srt_w8a8_fp8_linear(
@@ -104,6 +146,58 @@ def _apply_weight_only_fp8_linear(
 
     dequant_weight = dequantize_rowwise_fp8_weight(weight, weight_scale, compute_dtype)
     return F.linear(x, dequant_weight, bias)
+
+
+def w8a8_shared_input_gemm(
+    linears: list[nn.Module], x: torch.Tensor
+) -> torch.Tensor | None:
+    """Quantize once and project into consecutive output rows on gfx950."""
+    if not USE_AITER_GFX95 or not linears or torch.compiler.is_compiling():
+        return None
+
+    from sglang.multimodal_gen.runtime.layers.linear import (
+        pack_rows_into_one_buffer,
+        rows_of_one_buffer,
+    )
+
+    for linear in linears:
+        if not (
+            isinstance(linear, WeightOnlyFP8Linear)
+            or (
+                isinstance(linear, WeightOnlyFP8ColumnParallelLinear)
+                and not linear.gather_output
+            )
+        ):
+            return None
+        if (
+            not linear.enable_fused_w8a8
+            or linear.bias is not None
+            or linear.weight.dtype != FP8_WEIGHT_DTYPE
+            or (linear.compute_dtype or x.dtype) != x.dtype
+            or getattr(linear.weight, "_sglang_layerwise_offloaded", False)
+            or not _can_apply_fused_w8a8_fp8_linear(
+                x, linear.weight, linear.weight_scale, x.dtype
+            )
+            or not _can_apply_rocm_rowwise_w8a8(x, linear.weight)
+        ):
+            return None
+
+    def packed_rows(params):
+        # A reload can separate previously packed parameters.
+        rows = rows_of_one_buffer(params)
+        if rows is None:
+            pack_rows_into_one_buffer(params)
+            rows = rows_of_one_buffer(params)
+        return rows
+
+    weight = packed_rows([linear.weight for linear in linears])
+    scale = packed_rows([linear.weight_scale for linear in linears])
+    try:
+        output = _apply_rocm_rowwise_w8a8_linear(x, weight, scale, None)
+    except (ImportError, NotImplementedError):
+        return None
+    _log_w8a8_fp8_gemm_warning_once()
+    return output
 
 
 class WeightOnlyFP8Linear(nn.Module):

@@ -23,6 +23,7 @@ import torch.nn as nn
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
+    FUSED_GATE_RMSNORM_FP32,
     FUSED_LINEAR_GELU,
     FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
@@ -35,6 +36,7 @@ from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_IMAGE_SM90_TAIL_ATTN,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
@@ -112,6 +114,9 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import (
     apply_attention_backend_override,
     prepare_attention_backend_override,
     supports_skip_softmax,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
+    set_high_precision_comm,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
@@ -212,12 +217,15 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
+    ("lossless", QWEN_IMAGE_SM90_TAIL_ATTN),
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
     # Ideogram's reference keeps the norm statistics in fp32; the
     # BF16-native kernel rounds them, which lowers accumulation precision
     ("high", FUSED_GATE_RMSNORM),
+    # the same sites with FP32 statistics and modulation, one rounding per output
+    ("lossless", FUSED_GATE_RMSNORM_FP32),
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
     ("lossless", HUNYUAN_QKNORM),
@@ -809,7 +817,7 @@ class DenoisingStage(PipelineStage):
         self._step_precision = (spec, targets, layers)
 
     def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
-        """Switch attention and FP8 linears to this step's precision."""
+        """Switch attention, FP8 linears, and Ulysses comm to this step's precision."""
         if self._step_precision is None:
             return
         spec, targets, layers = self._step_precision
@@ -822,6 +830,7 @@ class DenoisingStage(PipelineStage):
             apply_attention_backend_override(layer, target)
         self.attn_backend = stage_backend or self._request_attn_backend
         set_high_precision_linear(high and spec.high_precision_linear)
+        set_high_precision_comm(high)
 
     @contextmanager
     def _step_precision_scope(self):
@@ -839,6 +848,7 @@ class DenoisingStage(PipelineStage):
                 )
             self.attn_backend = self._request_attn_backend
             set_high_precision_linear(False)
+            set_high_precision_comm(False)
 
     def _parse_attention_backend_override(
         self, name: str | None
@@ -1826,6 +1836,11 @@ class DenoisingStage(PipelineStage):
 
         # 4. Run the model prediction path, including CFG when enabled.
         with maybe_nvtx_range("predict_noise", use_nvtx):
+            # Model-specific CFG overrides keep their own signatures.
+            modulations = ctx.extra.get("_precomputed_modulations")
+            prediction_kwargs = {}
+            if modulations is not None and step.current_model is self.transformer:
+                prediction_kwargs["precomputed_mod_step"] = modulations[step.step_index]
             noise_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
                 latent_model_input=latent_model_input,
@@ -1840,6 +1855,7 @@ class DenoisingStage(PipelineStage):
                 server_args=server_args,
                 guidance=ctx.guidance,
                 latents=ctx.latents,
+                **prediction_kwargs,
             )
         if server_args.comfyui_mode:
             batch.noise_pred = noise_pred
@@ -2299,6 +2315,24 @@ class DenoisingStage(PipelineStage):
             maybe_nvtx_range("denoising_loop", use_nvtx),
             self._step_precision_scope(),
         ):
+            transformer = self.transformer
+            if (
+                self.transformer_2 is None
+                and hasattr(transformer, "precompute_timestep_modulations")
+                and quality_allows(batch.sampling_params.quality, "lossless")
+                and ctx.latents.shape[0] == 1
+                and not self._explicit_dit_layerwise_offload()
+                and not self._dit_streams_when_serving(transformer)
+                and all(
+                    b.kwargs.get("additional_t_cond") is None
+                    for b in ctx.cfg_policy.branches
+                )
+            ):
+                ctx.extra["_precomputed_modulations"] = (
+                    transformer.precompute_timestep_modulations(
+                        ctx.timesteps, dtype=ctx.target_dtype
+                    )
+                )
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
@@ -2346,6 +2380,7 @@ class DenoisingStage(PipelineStage):
                         if not ctx.is_warmup:
                             self.step_profile()
 
+        ctx.extra.pop("_precomputed_modulations", None)
         denoising_end_time = time.time()
 
         if num_timesteps > 0 and not ctx.is_warmup:
@@ -2508,6 +2543,7 @@ class DenoisingStage(PipelineStage):
         server_args: ServerArgs,
         guidance: torch.Tensor,
         latents: torch.Tensor,
+        precomputed_mod_step: torch.Tensor | None = None,
     ) -> "torch.Tensor | tuple[torch.Tensor, ...]":
         """Run all CFG branch forward passes and combine into the final noise estimate."""
         cfg_scale = server_args.pipeline_config.get_classifier_free_guidance_scale(
@@ -2522,13 +2558,18 @@ class DenoisingStage(PipelineStage):
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
             ):
+                step_kwargs = branch.kwargs
+                if precomputed_mod_step is not None:
+                    step_kwargs = dict(
+                        step_kwargs, precomputed_modulations=precomputed_mod_step
+                    )
                 raw = self._predict_noise(
                     current_model=current_model,
                     latent_model_input=latent_model_input,
                     timestep=timestep,
                     target_dtype=target_dtype,
                     guidance=guidance,
-                    **branch.kwargs,
+                    **step_kwargs,
                 )
             pred_t = _wrap(raw)
             if len(pred_t) == 1:

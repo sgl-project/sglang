@@ -32,6 +32,7 @@ from sglang.srt.configs.bailing_hybrid import (
     BailingHybridConfig,
     is_bailing_multi_gate_enabled,
 )
+from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
 from sglang.srt.configs.draft_model_config import configure_draft_model
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
@@ -43,6 +44,10 @@ from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
+)
+from sglang.srt.configs.nex_n3 import (
+    NexN3Config,
+    check_nex_n3_compress_rope_type,
 )
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
@@ -59,6 +64,7 @@ from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
+from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -554,12 +560,21 @@ def is_qwen3_5_mtp_draft(config) -> bool:
     )
 
 
+DSV4_ARCHS = (
+    *DSV4_TARGET_ARCHS,
+    "DeepseekV4ForCausalLMNextN",
+    "DeepseekV4ForCausalLMDSpark",
+)
+
+
 def is_deepseek_v4(config) -> bool:
-    return _hf_arch(config) in (
-        "DeepseekV4ForCausalLM",
-        "DeepseekV4ForCausalLMNextN",
-        "DeepseekV4ForCausalLMDSpark",
-    )
+    return _hf_arch(config) in DSV4_ARCHS
+
+
+def serves_dsv4_bf16_cache(config) -> bool:
+    """Whether the model may run on the CUDA BF16 main-KV and index-K rows of the
+    DeepSeek-V4 pool; other models on that pool keep their own row formats."""
+    return _hf_arch(config) == "NexN3ForCausalLM"
 
 
 HYV4_ARCHS = (
@@ -928,6 +943,10 @@ class ModelConfig:
             self.hf_config.indexer_rope_interleave = getattr(
                 self.hf_config, "rope_interleave", True
             )
+        if isinstance(self.hf_config, NexN3Config):
+            # Not in get_config: startup hooks call it without the JSON overrides,
+            # which may be what corrects the checkpoint's type.
+            check_nex_n3_compress_rope_type(self.hf_config)
         self.pointer_head = None
         base = POINTER_ADAPTER_BASES.get((self.model_path, revision))
         if base is not None:
@@ -1575,11 +1594,11 @@ class ModelConfig:
                     envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.get()
                     or envs.SGLANG_IS_IN_CI.get()  # FIXME: fix this special case
                 ):
-                    logger.warning(msg)
+                    print_warning_once(msg)
                     self.context_len = context_length
                     if is_draft_model:
                         self.hf_text_config.max_position_embeddings = context_length
-                        logger.warning(
+                        print_warning_once(
                             f"Overriding the draft model's max_position_embeddings to {context_length}."
                         )
                 else:
@@ -2474,6 +2493,19 @@ class ModelConfig:
                 resolve_row_fp8_quantization,
             )
 
+            # An unquantized draft/MTP checkpoint must not inherit the target's
+            # quantization. Keep an explicit one, including online modes.
+            if (
+                self.is_draft_model
+                and not self.is_draft_quantization_explicit
+                and self.quantization is not None
+            ):
+                logger.info(
+                    "Draft model has no quantization config in its checkpoint; "
+                    f"not inheriting '{self.quantization}' from the target."
+                )
+                self.quantization = None
+
             self.quantization = resolve_row_fp8_quantization(
                 self.hf_config,
                 self.quantization,
@@ -2947,9 +2979,7 @@ multimodal_model_archs = [
 ]
 
 piecewise_cuda_graph_disabled_model_archs = [
-    "DeepseekV4ForCausalLM",
-    "DeepseekV4ForCausalLMNextN",
-    "DeepseekV4ForCausalLMDSpark",
+    *DSV4_ARCHS,
     "Ernie5_5_MoeForCausalLM",
     "Ernie5_5_MoeForCausalLMNextN",
     "Ernie5_5_MoeForCausalLMDSpark",
@@ -3198,9 +3228,7 @@ def _is_listed_hybrid_swa_model(
         "BeamForTokenClassification",
         "Llama4ForConditionalGeneration",
         "ErgoForCausalLM",
-        "DeepseekV4ForCausalLM",
-        "DeepseekV4ForCausalLMNextN",
-        "DeepseekV4ForCausalLMDSpark",
+        *DSV4_ARCHS,
         *SWA_SINK_ARCHS,
         *MIMO_V2_MODEL_ARCHS,
         "MiMoV2MTP",

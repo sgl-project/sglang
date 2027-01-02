@@ -4055,6 +4055,33 @@ class TestDecoupledSpecArgs(CustomTestCase):
 
 
 @patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
+class TestEagleSpecParamsArgs(CustomTestCase):
+    def test_topk_or_draft_tokens_without_num_steps_is_rejected(self):
+        """The error must name the missing flag and still fire under `python -O`."""
+        for flags in (
+            {"speculative_eagle_topk": 2},
+            {"speculative_num_draft_tokens": 6},
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                speculative_algorithm="EAGLE",
+                device="cuda",
+                **flags,
+            )
+            args._model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM"],
+                    get_text_config=lambda: SimpleNamespace(),
+                )
+            )
+            with (
+                self.subTest(**flags),
+                self.assertRaisesRegex(ValueError, "--speculative-num-steps"),
+            ):
+                handle_speculative_decoding(args)
+
+
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestAdaptiveSpecArgs(CustomTestCase):
     def test_adaptive_defaults_to_config_step_when_spec_params_omitted(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:

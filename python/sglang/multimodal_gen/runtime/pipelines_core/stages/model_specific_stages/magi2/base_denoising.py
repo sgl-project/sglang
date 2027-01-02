@@ -13,7 +13,13 @@ import torch
 import torch.nn.functional as F
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.sample.magi2 import base_decoded_frames
+from sglang.multimodal_gen.configs.sample.magi2 import (
+    MAGI2_BASE_SIZES,
+    MAGI2_PREVIEW_FPS,
+    MAGI2_REFINED_SIZE,
+    Magi2BaseSamplingParams,
+    base_decoded_frames,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
@@ -36,7 +42,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     sinusoidal_embedding_1d,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
-    clear_hip_moe_workspace,
+    clear_moe_workspace,
 )
 from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -47,6 +53,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_rollout import (
     Magi2BaseRollout,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.denoising import (
+    Magi2StageHandoffStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
     grid_coords,
@@ -125,6 +134,48 @@ class Magi2EulerScheduler:
                 else (self.audio[i] - self.audio[i + 1]).to(audio.device)
             )
         return video - v_video * dt_v, audio - v_audio * dt_a
+
+
+class Magi2BaseRefinerInputStage(PipelineStage):
+    """Select the Base grid before encoding the first frame and references."""
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        refine = (batch.width, batch.height) == MAGI2_REFINED_SIZE
+        batch.extra["magi2_enable_refiner"] = refine
+        if refine:
+            batch.extra["magi2_output_frames"] = batch.num_frames
+            batch.width, batch.height = MAGI2_BASE_SIZES["540p"]["16:9"]
+            batch.fps = MAGI2_PREVIEW_FPS
+            batch.num_frames = Magi2BaseSamplingParams._aligned_frames(
+                batch.num_frames / 2, batch.fps
+            )
+        return batch
+
+
+class Magi2BaseRefinerHandoffStage(Magi2StageHandoffStage):
+    """Convert the Base CTHW latent to the Preview refiner's packed rows."""
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        if not batch.extra["magi2_enable_refiner"]:
+            return batch
+        batch.width, batch.height = MAGI2_REFINED_SIZE
+        batch.num_frames = batch.extra.pop("magi2_output_frames")
+        batch.extra["magi2_preview_grid"] = batch.latents.shape[1:]
+        arch = server_args.pipeline_config.refiner_dit_config.arch_config
+        _, sy, sx = arch.vae_stride
+        batch.extra["magi2_refiner_grid"] = (
+            2 * batch.latents.shape[1] - 1,
+            math.ceil(batch.height / sy),
+            math.ceil(batch.width / sx),
+        )
+        batch.latents = batch.latents.movedim(0, -1).flatten(0, 2)
+        batch.generator = _generator(
+            _request_seed(batch), "refiner", batch.latents.device
+        )
+        batch.prompt_embeds = [batch.extra.pop("magi2_refiner_prompt")]
+        batch.negative_prompt_embeds = [batch.extra.pop("magi2_refiner_negative")]
+        batch.do_classifier_free_guidance = True
+        return super().forward(batch, server_args)
 
 
 class Magi2BasePreparationStage(PipelineStage):
@@ -338,7 +389,7 @@ def _release_denoising_workspaces(transformer) -> None:
         if SDMA_A2A.inited:
             SDMA_A2A._drain()
         SDMA_A2A._send_scratch = None
-    clear_hip_moe_workspace()
+    clear_moe_workspace()
     drop_a2a_staging_buffers()
 
 
@@ -560,6 +611,14 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             key, env_value, env_secondary_value, secondary=secondary
         )
 
+    def _ring_size(self, transformer=None, server_args=None) -> int:
+        t = self.transformer if transformer is None else transformer
+        sa = self.server_args if server_args is None else server_args
+        return max(
+            int(getattr(t, "ring_size", 1)),
+            int(getattr(sa, "ring_degree", None) or 1),
+        )
+
     def _build_cache_dit_config(
         self,
         num_inference_steps: int,
@@ -624,19 +683,33 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     getattr(pipeline, "audio_shift", 3.0),
                 )
             )
+        is_ring = self._ring_size() > 1
+        explicit_audio_never_skip = False
         if "audio_never_skip" in overrides:
             audio_never_skip = overrides["audio_never_skip"]
             if not isinstance(audio_never_skip, bool):
                 raise ValueError("cache_dit_params.audio_never_skip must be a boolean")
             cfg.audio_never_skip = audio_never_skip
+            explicit_audio_never_skip = audio_never_skip
         elif "SGLANG_CACHE_DIT_AUDIO_NEVER_SKIP" in os.environ:
             cfg.audio_never_skip = os.environ[
                 "SGLANG_CACHE_DIT_AUDIO_NEVER_SKIP"
             ].strip().lower() in ("1", "true", "yes", "on")
+            explicit_audio_never_skip = cfg.audio_never_skip
         else:
             cfg.audio_never_skip = (
-                _MAGI2_BASE_DEFAULT_AUDIO_NEVER_SKIP and not current_platform.is_npu()
+                _MAGI2_BASE_DEFAULT_AUDIO_NEVER_SKIP
+                and not current_platform.is_npu()
+                and not is_ring
             ) or cfg.modality_audio_calibrator == "never_skip"
+        if is_ring and (
+            explicit_audio_never_skip or cfg.modality_audio_calibrator == "never_skip"
+        ):
+            raise ValueError(
+                "MAGI-2 Cache-DiT audio_never_skip is not supported with "
+                "ring_degree > 1; omit it or set audio_never_skip=False to use "
+                "modality-split TaylorSeer."
+            )
         cfg.enable_adaptive_rdt = adaptive
         if adaptive:
             if (
@@ -694,8 +767,15 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             and quality != "exact"
             and not streams_layers_every_forward(transformer)
             and not cache_dit_enabled
+            and int(getattr(transformer, "ring_size", 1)) == 1
             and getattr(transformer, "_sglang_asym_cache_controller", None) is None
         ):
+            return False
+        from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+            has_active_lora_delta,
+        )
+
+        if any(has_active_lora_delta(m) for m in transformer.modules()):
             return False
         # Blackwell SM10x grouped BF16 MoE calls counts.tolist() for small-expert
         # cuBLAS correction, which cannot be captured inside a CUDA graph.
@@ -824,7 +904,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         text_len = len(text)
         start = end + text_len
         valid = start + sum(len(rows) for _, rows, _ in refs)
-        pad = -valid % self.transformer.size
+        sp_size = int(getattr(self.transformer, "sp_size", self.transformer.size))
+        pad = -valid % sp_size
         # Group references with their modality for contiguous MoE and Cache-DiT
         # paths. Exact preserves source order and rollout needs a static suffix.
         rollout = getattr(batch, "rollout", False)
@@ -937,6 +1018,14 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             or batch.sampling_params.quality == "exact"
         ):
             raise ValueError("MAGI-2 DiT TP requires non-exact BF16 with Cache-DiT off")
+        if (
+            self._ring_size(transformer, server_args) > 1
+            and batch.sampling_params.quality == "exact"
+        ):
+            raise ValueError(
+                "MAGI-2 Ring Attention (ring_degree > 1) does not support "
+                "quality='exact'; use quality='lossless' or quality='high'."
+            )
         self._maybe_enable_cache_dit(len(times), batch)
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)

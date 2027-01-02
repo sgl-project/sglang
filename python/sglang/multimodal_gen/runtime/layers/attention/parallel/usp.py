@@ -16,6 +16,9 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    diffusion_ulysses_all_to_all,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_ulysses_parallel_rank,
@@ -122,6 +125,11 @@ def _usp_all_to_all_single(x: torch.Tensor, role: str | None = None) -> torch.Te
     assert ulysses_pg is not None, "Ulysses process group is not initialized."
     x_shape = x.shape
     x = x.flatten().contiguous()
+    op_group = getattr(sp_group, "ulysses_all_to_all_op_group", None)
+    if op_group is not None and not x.is_cpu and torch.compiler.is_compiling():
+        # One opaque op per exchange instead of a functional collective; see
+        # diffusion_ulysses_all_to_all.
+        return diffusion_ulysses_all_to_all(x, group_name=op_group).reshape(x_shape)
     if x.is_cuda and not _UNCACHED_STAGING and not torch.compiler.is_compiling():
         from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
             IPC_A2A_MULTI,
@@ -718,8 +726,62 @@ def _can_use_packed_qkv_a2a_4d(
         and _packed_qkv_row_view_is_free(k)
         and _packed_qkv_row_view_is_free(v)
         and q.shape[2] % world_size == 0
-        and not torch.compiler.is_compiling()
     )
+
+
+def _expand_kv_heads_for_ulysses(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_q_heads: int,
+    world_size: int,
+    head_dim: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replicate KV heads along ``head_dim`` so Ulysses can shard them evenly.
+
+    Uses the minimal factor ``lcm(kv_heads, world_size) // kv_heads``:
+    - ``kv_heads % world_size == 0``: unchanged (zero overhead).
+    - ``world_size % kv_heads == 0``: ``world_size`` KV heads (1 KV head/rank).
+    - Mixed GQA ratios (e.g. 48Q/12KV at U=8, 6Q/3KV at U=2): ``lcm(kv_heads, U)``
+      KV heads, preserving exact Q-to-KV head grouping on every rank.
+    """
+    kv_heads = k.shape[head_dim]
+    if (
+        world_size <= 1
+        or kv_heads % world_size == 0
+        or num_q_heads % world_size != 0
+        or num_q_heads % kv_heads != 0
+    ):
+        return k, v
+    repeat_factor = math.lcm(kv_heads, world_size) // kv_heads
+    return (
+        k.repeat_interleave(repeat_factor, dim=head_dim),
+        v.repeat_interleave(repeat_factor, dim=head_dim),
+    )
+
+
+def _pad_heads_for_ulysses(
+    tensors: tuple[torch.Tensor, ...], pad_heads: int
+) -> tuple[torch.Tensor, ...]:
+    """Zero-pad dim=2 by ``pad_heads`` for MHA Ulysses head divisibility."""
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        return tuple(
+            torch.cat(
+                [t, t.new_zeros((*t.shape[:2], pad_heads, t.shape[3]))],
+                dim=2,
+            )
+            for t in tensors
+        )
+    padded = []
+    for index, tensor in enumerate(tensors):
+        heads = tensor.shape[2]
+        shape = (*tensor.shape[:2], heads + pad_heads, tensor.shape[3])
+        buf = _a2a_staging_buffer(
+            f"usp_pad_{index}", shape, tensor.dtype, tensor.device
+        )
+        buf[:, :, :heads].copy_(tensor)
+        buf[:, :, heads:].zero_()
+        padded.append(buf)
+    return tuple(padded)
 
 
 def _usp_input_all_to_all_gqa(
@@ -767,12 +829,15 @@ def _usp_input_all_to_all_qkv(
     collective instead of three; only data movement changes, so the result is
     bit-identical to the unpacked path, which stays as the fallback for
     ineligible inputs (CPU, GQA-mismatched shapes, layouts whose row view
-    would copy).
+    would copy). Under torch.compile the same layout is built with tensor
+    ops, so a compiled DiT also issues one collective instead of three.
     Adapted from the NVlabs Sana sol-engine branch (Apache-2.0).
     """
     world_size = get_ulysses_parallel_world_size()
     if world_size <= 1:
         return q, k, v
+
+    k, v = _expand_kv_heads_for_ulysses(k, v, q.shape[2], world_size, head_dim=2)
 
     if q.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange_qkv(q, k, v, get_sp_group().ulysses_group)
@@ -788,24 +853,39 @@ def _usp_input_all_to_all_qkv(
     b, s_local, h_global, d = q.shape
     h_local = h_global // world_size
     rows = b * s_local
-    if current_platform.is_cpu():
-        pack_fn = pack_qkv_destination_major_cpu
+    if torch.compiler.is_compiling():
+        # The pack kernel launch and the reusable staging buffers cannot be
+        # traced. Build the same destination-major layout with tensor ops
+        # (Inductor fuses them into one kernel) and receive into a fresh
+        # buffer: packed[dst, row, h, :] = [q | k | v][row, dst * h_local + h, :].
+        packed = (
+            torch.cat(
+                [t.reshape(rows, world_size, h_local, d) for t in (q, k, v)],
+                dim=-1,
+            )
+            .permute(1, 0, 2, 3)
+            .contiguous()
+        )
+        packed = _usp_all_to_all_single(packed)
     else:
-        pack_fn = pack_qkv_destination_major
+        if current_platform.is_cpu():
+            pack_fn = pack_qkv_destination_major_cpu
+        else:
+            pack_fn = pack_qkv_destination_major
 
-    packed = pack_fn(
-        q.view(rows, h_global, d),
-        k.view(rows, h_global, d),
-        v.view(rows, h_global, d),
-        world_size,
-        out=_a2a_staging_buffer(
-            "usp_packed_qkv_src",
-            (world_size, rows, h_local, 3 * d),
-            q.dtype,
-            q.device,
-        ),
-    )
-    packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
+        packed = pack_fn(
+            q.view(rows, h_global, d),
+            k.view(rows, h_global, d),
+            v.view(rows, h_global, d),
+            world_size,
+            out=_a2a_staging_buffer(
+                "usp_packed_qkv_src",
+                (world_size, rows, h_local, 3 * d),
+                q.dtype,
+                q.device,
+            ),
+        )
+        packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
     if b == 1:
         # Received chunks are already sequence-major: rank j's rows arrive at
         # offset j * s_local, so flattening the leading dims is a free view.

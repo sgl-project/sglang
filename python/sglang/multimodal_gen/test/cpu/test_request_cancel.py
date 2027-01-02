@@ -241,6 +241,7 @@ def test_denoising_cancellation_does_not_wait_for_progress(
     cancel_state, progress_interval
 ):
     stage = DenoisingStage.__new__(DenoisingStage)
+    stage.transformer = stage.transformer_2 = None
     stage._before_denoising_loop = Mock()
     stage._apply_nvtx_gate = lambda _: False
     stage._prepare_step_state = lambda ctx, batch, args, index, *rest: index

@@ -148,6 +148,13 @@ def filter_noisy_warnings():
         message="The cuda.nvrtc module is deprecated",
         category=FutureWarning,
     )
+    # Triton 3.9 deprecation notice; drop with the 3.10 upgrade, which has to choose the value.
+    # Setting the variable here would change the cache key of every Triton kernel.
+    warnings.filterwarnings(
+        "ignore",
+        message="TRITON_DEFAULT_FP_FUSION is unset",
+        category=UserWarning,
+    )
 
     # flashinfer and quack still import pre-4.8 cutlass-dsl paths. Matching only
     # those packages keeps sglang's own uses of the old paths visible.

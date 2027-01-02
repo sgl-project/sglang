@@ -41,6 +41,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_sp_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    resolve_magi2_base_dense_dir,
+    resolve_magi2_base_transformer_dir,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -2266,6 +2270,8 @@ def load_magi2_base_dit(
     config: Magi2BaseConfig,
     device: torch.device,
     ep_group: dist.ProcessGroup | None = None,
+    ring_group: dist.ProcessGroup | None = None,
+    sp_group: dist.ProcessGroup | None = None,
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
@@ -2310,9 +2316,10 @@ def load_magi2_base_dit(
         quantizer = Magi2NpuQuantizer(
             quantization, "Magi2BaseDiT", device, policy=expert_mxfp4
         )
+    resolved_transformer_dir = resolve_magi2_base_transformer_dir(component_path)
     path = (
-        os.path.join(component_path, "base")
-        if os.path.isdir(os.path.join(component_path, "base"))
+        str(resolved_transformer_dir)
+        if resolved_transformer_dir is not None
         else component_path
     )
     from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -2361,7 +2368,9 @@ def load_magi2_base_dit(
     if resolved_tier is not None:
         resolved_tier.validate(quant_device, shard.ep_size, arch.moe_top_k)
     with torch.device("meta"):
-        model = Magi2BaseDiT(config, ep_group=ep_group)
+        model = Magi2BaseDiT(
+            config, ep_group=ep_group, ring_group=ring_group, sp_group=sp_group
+        )
     if offline is not None:
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
@@ -2439,7 +2448,8 @@ def load_magi2_base_dit(
             if gptq:
                 reader.stream_heads = stream_heads
             if comfy and dense_dir:
-                reader.use_bf16_dense(_read_weight_map(dense_dir))
+                resolved_dense_dir = resolve_magi2_base_dense_dir(dense_dir)
+                reader.use_bf16_dense(_read_weight_map(resolved_dense_dir))
             prefetch = (
                 expert_prefetch
                 and reader.stream_heads
@@ -2646,7 +2656,16 @@ def load_magi2_base_dit(
                             if i in arch.moe_layers:
                                 block.mlp.moe_mlp.experts.prepare_grouped_fp8_offload()
                         if device.type == "cuda" and (i + 1) % 8 == 0:
-                            torch.cuda.empty_cache()
+                            next_bytes = (
+                                block_bytes(i + 1) if i + 1 < len(model.blocks) else 0
+                            )
+                            low_mem_thresh = max(8 << 30, 2 * next_bytes + (4 << 30))
+                            try:
+                                free_b, _ = torch.cuda.mem_get_info(quant_device)
+                            except Exception:
+                                free_b = 0
+                            if free_b < low_mem_thresh:
+                                torch.cuda.empty_cache()
             finally:
                 if pending is not None:
                     pool.abort_pending(pending)
@@ -2974,7 +2993,16 @@ def load_magi2_turbo_vae(
     }
     _assert_full_coverage(vae, set(state))
     vae.load_state_dict(state, strict=True, assign=True)
-    return vae.eval()
+    vae = vae.eval()
+    if torch.cuda.is_available():
+        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+            should_warmup_magi2_vae_on_load,
+        )
+
+        vae.enable_gpu_ndhwc_fast_path()
+        if should_warmup_magi2_vae_on_load(device):
+            vae.warmup_gpu()
+    return vae
 
 
 def load_magi2_audio_vae(
@@ -2999,7 +3027,11 @@ def load_magi2_audio_vae(
 
     # The module remaps and loads strict, so key drift either way raises there.
     audio_vae.load_weights(raw.items())
-    return audio_vae.to(device=device, dtype=param_dtype).eval()
+    audio_vae = audio_vae.to(device=device, dtype=param_dtype).eval()
+    audio_vae.fold_weight_norm()
+    if torch.cuda.is_available():
+        audio_vae.enable_gpu_fast_path()
+    return audio_vae
 
 
 # MAGI-2 trained with each of these split into its own pre-token; Qwen's grouping
@@ -3209,6 +3241,14 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             )
         sp = get_sp_group()
         tp = server_args.tp_size
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if sp.ring_world_size > 1 and current_platform.is_npu():
+            raise ValueError(
+                "MAGI-2 base does not support ring_degree > 1 on Ascend NPU"
+            )
+        if tp > 1 and sp.ring_world_size > 1:
+            raise ValueError("MAGI-2 base cannot combine TP > 1 with ring_degree > 1")
         ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
         if getattr(server_args.pipeline_config, "ep_size", None) not in (
             None,
@@ -3218,7 +3258,6 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
         if tp > 1 and tier is not None:
             raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
-        from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
         gptq = tier is not None and tier.expert_fmt == "gptq_int4"
@@ -3298,6 +3337,8 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
             ep_group=ep_group,
+            ring_group=sp.ring_group if sp.ring_world_size > 1 else None,
+            sp_group=sp.device_group if sp.ring_world_size > 1 else sp.ulysses_group,
             device=self.target_device(
                 not auto_gptq
                 and server_args.should_start_component_on_cpu(component_name)
