@@ -657,7 +657,9 @@ class TestAbortOutputPayload(CustomTestCase):
                     time_stats=APIServerReqTimeStats(),
                 )
                 state.output_ids = [5, 2]
-                _add_sampling_mask_to_meta_info({}, state, chunk, finished=False)
+                _add_sampling_mask_to_meta_info(
+                    {}, state, chunk, finished=False, output_ids=state.output_ids
+                )
                 tm.rid_to_state[obj.rid] = state
 
                 tm._handle_abort_req(_make_abort_req(obj.rid))
