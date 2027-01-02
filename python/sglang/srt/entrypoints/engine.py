@@ -2104,7 +2104,7 @@ def _set_envs_and_config(server_args: ServerArgs):
     os.environ.setdefault("CUTE_DSL_LOG_TO_CONSOLE", "1")
 
     # FlashInfer's kernel-compile workers are fresh interpreters that take their log level
-    # from the environment; WARNING drops a line per kernel and keeps download retries.
+    # from the environment; at INFO they print two lines per kernel.
     os.environ.setdefault("FLASHINFER_LOGGING_LEVEL", "warning")
 
     # Can also be passed as argument
