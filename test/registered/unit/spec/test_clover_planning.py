@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.flashinfer_backend import (
 )
 from sglang.srt.layers.attention.linear.clover_backend import CloverGDNAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.clover_draft import CloverPreviewFlashInferBackend
 from sglang.srt.speculative.clover_info import CloverPreviewInput
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -301,7 +302,6 @@ class TestCloverPlanning(CustomTestCase):
 
 
 def make_backend(device="cpu", block_size=4):
-    from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
     from sglang.srt.layers.attention.linear import gdn_backend as gdn
     from sglang.srt.layers.attention.linear.utils import (
         LinearAttnBackends,
@@ -331,15 +331,9 @@ def make_backend(device="cpu", block_size=4):
     )
     triton = LinearAttnKernelBackend.TRITON
     with (
-        patch.object(
-            hybrid, "get_spec", return_value=SimpleNamespace(speculative_eagle_topk=1)
+        get_context().override_server_args(
+            speculative_eagle_topk=1, enable_unified_memory=False
         ),
-        patch.object(
-            hybrid,
-            "get_memory",
-            return_value=SimpleNamespace(enable_unified_memory=False),
-        ),
-        patch.object(gdn, "get_exec", attention_exec_config),
         patch.object(
             gdn,
             "bound_linear_attn_backends",

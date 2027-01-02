@@ -192,6 +192,7 @@ def _backend(caches, slot_of_request, prefill_backend, state_ids):
         prefill_backend,
         LinearAttnKernelBackend.TRITON,
     )
+    backend.configure_fp32_snapshots(caches[0].temporal.dtype, caches[0].conv[0].dtype)
     return backend
 
 

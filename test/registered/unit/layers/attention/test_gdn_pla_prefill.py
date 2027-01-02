@@ -605,7 +605,10 @@ class TestGDNPrefillStateContracts(CustomTestCase):
                 )
                 conv_states = torch.zeros(16, 6, 2)[::2]
                 ssm_states = torch.zeros(16, 1, 2, 2)[::2]
-                backend = _backend(GDNAttnBackend, conv_states, ssm_states)
+                with patch.object(
+                    gdn_backend, "use_track_state_snapshot", return_value=snapshot
+                ):
+                    backend = _backend(GDNAttnBackend, conv_states, ssm_states)
                 backend.forward_metadata = metadata
                 backend.requires_contiguous_prefill_state = contiguous
                 backend._prefill_kernels_follow_slot_pitch = Mock(return_value=False)
@@ -654,9 +657,6 @@ class TestGDNPrefillStateContracts(CustomTestCase):
                     patch.object(gdn_backend, "is_hip", return_value=False),
                     patch.object(gdn_backend, "is_xpu", return_value=False),
                     patch.object(gdn_backend, "is_npu", return_value=False),
-                    patch.object(
-                        gdn_backend, "use_track_state_snapshot", return_value=snapshot
-                    ),
                 ):
                     output = backend.forward_extend(layer, batch, qkv, None, None)
                 torch.testing.assert_close(output.flatten(0, 2), qkv[:, 4:] + 10)

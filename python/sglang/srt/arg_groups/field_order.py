@@ -637,6 +637,7 @@ POSITIONAL_FIELD_ORDER = (
     "ssl_allowed_client_identities",
     "plaintext_listener_routes",
     "ssl_client_auth",
+    "enable_gdn_fp32_snapshots",
     "prefill_chunk_share_min_tokens",
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
