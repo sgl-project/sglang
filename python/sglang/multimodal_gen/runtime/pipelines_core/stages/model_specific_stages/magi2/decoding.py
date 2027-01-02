@@ -185,6 +185,13 @@ def _video_decoder_name(use_turbo: bool) -> str:
 
 def _to_thwc_uint8(pixels: torch.Tensor):
     """A torch tensor would instead be read as (C, T, H, W) float and PIL would reject the frame count as a channel count."""
-    clip = pixels[0].float().clamp(-1, 1)
-    clip = ((clip + 1) * 127.5).round().to(torch.uint8)
-    return clip.permute(1, 2, 3, 0).cpu().numpy()
+    clip = pixels[0].detach().permute(1, 2, 3, 0)
+    frames = torch.empty(clip.shape, dtype=torch.uint8, device="cpu")
+    chunk_size = 16
+    scratch = clip.new_empty(clip[:chunk_size].shape, dtype=torch.float32)
+    for src, dst in zip(clip.split(chunk_size), frames.split(chunk_size)):
+        chunk = scratch[: src.shape[0]]
+        chunk.copy_(src)
+        chunk.clamp_(-1, 1).add_(1).mul_(127.5).round_()
+        dst.copy_(chunk.to(torch.uint8))
+    return frames.numpy()
