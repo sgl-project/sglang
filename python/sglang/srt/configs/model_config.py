@@ -59,6 +59,7 @@ from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
+from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -1575,11 +1576,11 @@ class ModelConfig:
                     envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.get()
                     or envs.SGLANG_IS_IN_CI.get()  # FIXME: fix this special case
                 ):
-                    logger.warning(msg)
+                    print_warning_once(msg)
                     self.context_len = context_length
                     if is_draft_model:
                         self.hf_text_config.max_position_embeddings = context_length
-                        logger.warning(
+                        print_warning_once(
                             f"Overriding the draft model's max_position_embeddings to {context_length}."
                         )
                 else:
