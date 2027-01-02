@@ -288,6 +288,20 @@ def check_lora_moe_runner_args(server_args: Any):
         )
     backend = cfg.moe_runner_backend
     if not backend.startswith("lora"):
+        if (
+            cfg.enable_lora
+            and cfg.moe_a2a_backend in ("deepep", "mooncake", "nixl", "mori")
+            and not backend.startswith("experimental_sgl_")
+            and _has_routed_experts(model_config_of(cfg))
+            and _targets_routed_experts(cfg)
+        ):
+            raise ValueError(
+                f"--moe-runner-backend {backend} with --enable-lora targeting MoE "
+                f"experts does not support --moe-a2a-backend {cfg.moe_a2a_backend}. "
+                "Use Standard dispatch (--moe-a2a-backend none) with "
+                "--lora-backend triton_v2 and a lora_* runner backend, or remove "
+                "MoE expert modules from --lora-target-modules."
+            )
         return
     if not cfg.enable_lora:
         raise ValueError(
