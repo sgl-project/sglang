@@ -536,6 +536,33 @@ class DeepSeekRecipeResponsesStream:
         return delta.reasoning, delta.content, _tool_call_items(delta.tool_calls)
 
 
+def thinking_kwargs_as_thinking(
+    chat_template_kwargs: Optional[dict[str, Any]],
+    reasoning_effort: Union[str, int, float, None] = None,
+) -> Optional[dict[str, Any]]:
+    """`chat_template_kwargs` with the checkpoint template's thinking aliases
+    (`thinking_mode`, then `enable_thinking`) folded into `thinking`, the one key
+    the prompt and the grammar read. `reasoning_effort="none"`, top-level or in
+    the kwargs, turns thinking off ahead of them, as vLLM's V4.1 renderer does."""
+    if (
+        reasoning_effort == "none"
+        or (chat_template_kwargs or {}).get("reasoning_effort") == "none"
+    ):
+        return {**(chat_template_kwargs or {}), "thinking": False}
+    if not chat_template_kwargs:
+        return chat_template_kwargs
+    mode = chat_template_kwargs.get("thinking_mode")
+    if mode in ("thinking", "chat"):
+        thinking = mode == "thinking"
+    elif chat_template_kwargs.get("thinking") is not None:
+        return chat_template_kwargs
+    elif chat_template_kwargs.get("enable_thinking") is not None:
+        thinking = bool(chat_template_kwargs["enable_thinking"])
+    else:
+        return chat_template_kwargs
+    return {**chat_template_kwargs, "thinking": thinking}
+
+
 def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """As `_process_messages` renders them: a null content is "", and thinking parts,
     which recipe rejects, are the turn's reasoning_content."""

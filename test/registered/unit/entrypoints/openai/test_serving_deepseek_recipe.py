@@ -226,6 +226,120 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_checkpoint_template_thinking_aliases_switch_thinking(self):
+        """The V4.1 checkpoint template reads `thinking_mode` and `enable_thinking`
+        as aliases of `thinking`; either must open or close the thinking block
+        whatever SGLANG_DEFAULT_THINKING says, with the grammar gate agreeing."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        think_start = self._token("<think>")
+        cases = [
+            ({"enable_thinking": True}, True),
+            ({"enable_thinking": False}, False),
+            ({"thinking_mode": "thinking"}, True),
+            ({"thinking_mode": "chat"}, False),
+            ({"thinking_mode": "chat", "thinking": True}, False),
+            ({"thinking": True, "enable_thinking": False}, True),
+        ]
+        for default_thinking in (True, False):
+            with envs.SGLANG_DEFAULT_THINKING.override(default_thinking):
+                chat = _serving(self, self.tokenizer)
+                for kwargs, thinking in cases:
+                    with self.subTest(default_thinking=default_thinking, **kwargs):
+                        request = ChatCompletionRequest(
+                            messages=[{"role": "user", "content": "hi"}],
+                            chat_template_kwargs=kwargs,
+                        )
+                        processed = chat._process_messages(request, False)
+                        self.assertEqual(
+                            processed.prompt_ids[-1] == think_start, thinking
+                        )
+                        self.assertEqual(processed.require_reasoning, thinking)
+
+    def test_reasoning_effort_none_turns_thinking_off(self):
+        """`reasoning_effort="none"`, top-level or in `chat_template_kwargs`, closes
+        the thinking block ahead of the template's thinking toggles."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        think_start = self._token("<think>")
+        cases = [
+            ({"reasoning_effort": "none"}, {}),
+            ({"reasoning_effort": "none"}, {"thinking": True}),
+            ({"reasoning_effort": "none"}, {"thinking_mode": "thinking"}),
+            ({"reasoning_effort": "none"}, {"enable_thinking": True}),
+            ({}, {"reasoning_effort": "none"}),
+            ({}, {"reasoning_effort": "none", "thinking": True}),
+            ({}, {"reasoning_effort": "none", "thinking_mode": "thinking"}),
+        ]
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            chat = _serving(self, self.tokenizer)
+            for fields, kwargs in cases:
+                with self.subTest(**fields, chat_template_kwargs=kwargs):
+                    request = ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}],
+                        chat_template_kwargs=dict(kwargs),
+                        **fields,
+                    )
+                    processed = chat._process_messages(request, False)
+                    self.assertNotEqual(processed.prompt_ids[-1], think_start)
+                    self.assertFalse(processed.require_reasoning)
+
+    def test_repeated_request_defaults_keep_prompt_and_parser_agreeing(self):
+        """The native Responses and Messages path settles a request twice: the
+        prompt renders after the first call, the parser reads the second. A
+        server-default alias must give the same thinking both times."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        cases = [
+            (False, {"enable_thinking": True}, {}, True),
+            (True, {"thinking_mode": "chat"}, {}, False),
+            (True, {"enable_thinking": False}, {"thinking": True}, True),
+            (False, {"reasoning_effort": "none"}, {"thinking": True}, True),
+            (False, {"enable_thinking": True}, {"thinking_mode": "chat"}, False),
+        ]
+        for default_thinking, defaults, kwargs, thinking in cases:
+            with self.subTest(defaults=defaults, chat_template_kwargs=kwargs):
+                with envs.SGLANG_DEFAULT_THINKING.override(default_thinking):
+                    chat = _serving(
+                        self, self.tokenizer, default_chat_template_kwargs=defaults
+                    )
+                    request = ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}],
+                        chat_template_kwargs=dict(kwargs),
+                    )
+                    chat._apply_request_defaults(request)
+                    prompt_thinking = chat._get_reasoning_from_request(request)
+                    settled = dict(request.chat_template_kwargs)
+                    chat._apply_request_defaults(request)
+                    self.assertEqual(request.chat_template_kwargs, settled)
+                    self.assertEqual(prompt_thinking, thinking)
+                    self.assertEqual(
+                        chat._get_reasoning_from_request(request), thinking
+                    )
+
+    def test_thinking_aliases_leave_ergo_alone(self):
+        """The aliases are the DeepSeek-V4 template's; Ergo reads `thinking` alone
+        and has no `reasoning_effort` control, so its kwargs pass through."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        chat.chat_encoding_spec = "ergo"
+        for kwargs in (
+            {"thinking": True, "reasoning_effort": "none"},
+            {"enable_thinking": False},
+            {"thinking_mode": "chat"},
+        ):
+            with self.subTest(**kwargs):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=dict(kwargs),
+                )
+                chat._apply_request_defaults(request)
+                self.assertEqual(request.chat_template_kwargs, kwargs)
+
     def test_chat_recipe_honors_unknown_tool_forwarding(self):
         """An unlisted call must obey the serving flag even with token-level parsing."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
