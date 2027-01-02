@@ -543,6 +543,22 @@ class TestDfsWeightWithPriority(_ServerArgsTestCase):
             ["low_a0", "low_a1", "low_a2", "high_a", "high_b"],
         )
 
+    def test_dfs_ties_follow_insertion_order_with_descendants_first(self):
+        for token in (1, 2, 3):
+            key = RadixKey(array("q", self.prefix_a + [token]))
+            self.tree_cache.insert(InsertParams(key=key))
+
+        queue = [
+            _make_req("b0", "", self.prefix_b + [9]),
+            _make_req("a", "", self.prefix_a + [9]),
+            _make_req("a2", "", self.prefix_a + [2, 9]),
+            _make_req("b1", "", self.prefix_b + [9]),
+            _make_req("b2", "", self.prefix_b + [9]),
+            _make_req("a1", "", self.prefix_a + [1, 9]),
+        ]
+        order = self.make_policy(enable_priority=False).calc_priority(queue)
+        self.assertEqual([r.rid for r in order], ["a1", "a2", "a", "b0", "b1", "b2"])
+
     def test_decode_server_keeps_prealloc_prefix(self):
         """A PD decode server sorts by priority only; matching would overwrite
         the prefix_len and last_node set at prealloc or retraction."""
