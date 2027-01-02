@@ -468,13 +468,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             self.hf_config.vision_config, "tokens_per_second", None
         )
 
-        # Also match the legacy sglang <image> sentinel used by /generate,
-        # so the artifact fast path can normalize it before build_input_ids.
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|vision_start|><|image_pad|><|vision_end|>",
             image_token_id=hf_config.image_token_id,
+            # The regex that matches expanded image tokens.
             image_token_regex=re.compile(
-                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>|<image>"
+                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
             ),
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
@@ -1646,6 +1645,21 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
 
+    def _replace_raw_image_sentinel(self, prompt: str) -> str:
+        # "<image>" is a placeholder only in raw prompts; next to native vision
+        # tokens it is literal text. Subclasses with other placeholders skip this.
+        native = self.mm_tokens.image_token
+        if native.startswith("<|vision_start|>") and "<|vision_start|>" not in prompt:
+            return prompt.replace("<image>", native)
+        return prompt
+
+    async def load_mm_data(
+        self, prompt, multimodal_tokens: MultimodalSpecialTokens, **kwargs
+    ):
+        if isinstance(prompt, str):
+            prompt = self._replace_raw_image_sentinel(prompt)
+        return await super().load_mm_data(prompt, multimodal_tokens, **kwargs)
+
     def _normalize_prompt_for_fast_path(
         self,
         input_text,
@@ -1657,6 +1671,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if not isinstance(input_text, str):
             return input_text
         native = self.mm_tokens.image_token
+        input_text = self._replace_raw_image_sentinel(input_text)
         normalized, count = self.mm_tokens.image_token_regex.subn(native, input_text)
         if count != expected_image_count:
             logger.debug(
