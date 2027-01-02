@@ -65,12 +65,19 @@ assert not any(name == "mlx" or name.startswith("mlx.") for name in sys.modules)
         """Each of these would cost every start the time of its import."""
         script = """
 import sys
+from types import SimpleNamespace
 import sglang.multimodal_gen.runtime.managers.gpu_worker
 import sglang.multimodal_gen.runtime.managers.scheduler
 import sglang.multimodal_gen.runtime.models.encoders.qwen3
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    local_types_for_server,
+)
+# Every scheduler makes this call at its start.
+local_types_for_server(SimpleNamespace())
 loaded = {
     "cache_dit",
     "diffusers.models.modeling_utils",
+    "fastapi",
     "peft",
     "scipy.stats",
     "sglang.srt.hf_transformers.common",
