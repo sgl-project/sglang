@@ -3321,10 +3321,48 @@ class TestStagingScatterLifecycle(CustomTestCase):
         return handler, request, receiver
 
     @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
+    def test_staging_counts_distinct_prefill_ranks_once_per_chunk(self, make_event):
+        handler, request, receiver = self.make_deferred_handler()
+        with self.assertLogs(
+            "sglang.srt.disaggregation.common.staging_handler", level="WARNING"
+        ) as logs:
+            for rank, ready in [
+                (0, False),
+                (0, False),
+                (1, True),
+                (0, False),
+                (1, False),
+            ]:
+                self.assertEqual(handler.handle_chunk_arrived(7, 0, 0, 3, rank), ready)
+        self.assertEqual(len(handler._pending_scatters), 1)
+        self.assertEqual(len(logs.output), 3)
+
+        # A legacy sender has no source rank to deduplicate.
+        self.assertFalse(handler.handle_chunk_arrived(7, 1, 3, 3, None))
+        self.assertTrue(handler.handle_chunk_arrived(7, 1, 3, 3, None))
+
+        # Room teardown clears completed tombstones so a reused room can fan in again.
+        handler.unregister_decode_req(7)
+        self.assertNotIn(7, handler._writer_counts)
+        handler._defer_scatter = False
+        handler.kv_buffer_info = {"page_size": 1}
+        request.kv_receiver = receiver
+        request.req = SimpleNamespace(kv=SimpleNamespace(cache_protected_len=0))
+        receiver.chunk_staging_infos = [(6, 4096, 0, 8192, 3)]
+        handler.register_decode_req(7, request)
+        self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, 0))
+        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, 1))
+        with self.assertLogs(
+            "sglang.srt.disaggregation.common.staging_handler", level="WARNING"
+        ):
+            self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, 0))
+        self.assertEqual(request._chunk_events, [(make_event.return_value, 6)])
+
+    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
     def test_deferred_fanin_uses_forward_stream_and_waits_before_free(self, make_event):
         handler, request, receiver = self.make_deferred_handler()
-        self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, "writer-0"))
-        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer-1"))
+        self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, 0))
+        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, 1))
         handler._scatter_region.assert_not_called()
         stream = Mock()
         handler.flush_pending_scatters(stream)

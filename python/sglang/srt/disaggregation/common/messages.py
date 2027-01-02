@@ -133,7 +133,7 @@ class ChunkReady(_Message):
     chunk_idx: int
     page_start: int
     num_pages: int
-    # The prefill's key for the decode rank, which names the chunk's writer.
+    # Legacy destination key, shared by all prefill ranks writing to that peer.
     writer_id: str
     prefill_rank: Optional[int] = None
 

@@ -1600,6 +1600,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     assert room == req.room
                     if req.is_dummy:
                         continue
+                    if kv_chunk.staging_sent and peer in kv_chunk.staging_sent:
+                        continue
 
                     self.validate_aux_buffers_by_count(
                         len(peer.keys.aux), peer.layout.aux_item_lens
@@ -1658,6 +1660,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             )
                             if staging_deferred:
                                 break
+                            # Only a later peer can requeue this chunk, after
+                            # the current peer's state and aux writes finish.
+                            if kv_chunk.staging_sent is None:
+                                kv_chunk.staging_sent = set()
+                            kv_chunk.staging_sent.add(peer)
                         elif is_dcp_transfer:
                             dcp_reqs.append((peer, req))
                         elif (

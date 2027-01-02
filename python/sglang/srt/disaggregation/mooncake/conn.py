@@ -3716,12 +3716,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 polls = []
                 dst_ranks_infos = []
+                required_dst_info_num = None
+                completed_staged = []
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
                 for peer, req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
+                        required_dst_info_num = req.required_dst_info_num
                         # Early exit if the request has failed
                         with self.session_lock:
                             layout_rejection = (
@@ -3745,6 +3748,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     ),
                                 )
                                 break
+
+                        if kv_chunk.staging_sent and peer in kv_chunk.staging_sent:
+                            # Rebuild the final status fan-out without writing KV, state
+                            # or aux again to a peer that has already completed.
+                            if kv_chunk.is_last_chunk:
+                                polls.append(True)
+                                dst_ranks_infos.append((req.endpoint, req.dst_port))
+                            continue
 
                         layout = peer.layout
                         try:
@@ -3798,6 +3809,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             layout
                         )
+                        staged = False
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3869,6 +3881,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             and staging_strategy is not None
                             and layout.staging_total_size > 0
                         ):
+                            staged = True
                             ret, deferred = self._do_staging_transfer(
                                 staging_strategy,
                                 kv_chunk,
@@ -3972,22 +3985,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
                                 self._poison_unsettled_send(req.room)
-                            polls.append(True if ret == 0 else False)
-                            dst_ranks_infos.append((req.endpoint, req.dst_port))
-
-                            # Only sync status when all the dst ranks have received the kvcache
-                            if len(polls) == req.required_dst_info_num:
-                                status = KVPoll.Success if all(polls) else KVPoll.Failed
-                                self.conclude_transfer(
+                                self.conclude_failure(
                                     bootstrap_room=req.room,
-                                    status=status,
-                                    targets=dst_ranks_infos,
                                     failure_reason=(
-                                        None
-                                        if status == KVPoll.Success
-                                        else f"Failed to send aux data of {req.room}"
+                                        f"Failed to send aux data of {req.room}"
                                     ),
                                 )
+                                break
+                            polls.append(True)
+                            dst_ranks_infos.append((req.endpoint, req.dst_port))
+                        if staged:
+                            completed_staged.append(peer)
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
@@ -4001,6 +4009,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             start_ts,
                         )
 
+                # Only sync status when all dst ranks have received the kvcache,
+                # including when the final peer was skipped via staging_sent.
+                if (
+                    not staging_deferred
+                    and kv_chunk.is_last_chunk
+                    and required_dst_info_num is not None
+                    and len(polls) == required_dst_info_num
+                ):
+                    self.conclude_transfer(
+                        bootstrap_room=kv_chunk.room,
+                        status=KVPoll.Success,
+                        targets=dst_ranks_infos,
+                        failure_reason=None,
+                    )
+
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -4009,6 +4032,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
 
                 if staging_deferred:
+                    if completed_staged:
+                        if kv_chunk.staging_sent is None:
+                            kv_chunk.staging_sent = set(completed_staged)
+                        else:
+                            kv_chunk.staging_sent.update(completed_staged)
                     continue
 
                 # A room started anew since this chunk was counted no longer

@@ -875,6 +875,53 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)
 
+    def test_deferred_second_peer_does_not_replay_completed_writes(self):
+        """Retrying one staging reservation must not replay a completed peer's writes."""
+        room = 28
+        mgr = self._make_staging_manager(room)
+        peers = []
+        mgr.transfer_infos[room] = {}
+        for rank in range(2):
+            name = f"agent-{rank}"
+            req = _transfer_info(room, name, port=5555 + rank, required=2)
+            peer = self._worker_peer(
+                name,
+                with_state=True,
+                staging=0x8000,
+                attn_tp_size=2,
+                tp_rank=rank,
+                staging_total_size=1,
+            )
+            peer = msgspec.structs.replace(peer, addr=(req.endpoint, req.dst_port))
+            mgr.transfer_infos[room][peer] = req
+            peers.append(peer)
+
+        attempts = []
+
+        def ready(req, page_start, num_pages, session_id):
+            attempts.append(session_id)
+            return len(attempts) != 2, 0, 0, 0, 0
+
+        mgr._try_create_staging_strategy.return_value.check_ready = ready
+        mgr.maybe_send_extra = MagicMock()
+        chunk = self._make_chunk(room, [1], is_last_chunk=True)
+        chunk.state_indices = [[0]]
+        self._run_staging_worker(mgr, [chunk])
+
+        self.assertEqual(attempts, ["agent-0", "agent-1", "agent-1"])
+        for send in (mgr.send_kvcache_staged, mgr.maybe_send_extra, mgr.send_aux):
+            self.assertEqual([c.args[0] for c in send.call_args_list], peers)
+        self.assertEqual(
+            [c.kwargs["writer_id"] for c in mgr.send_chunk_ready.call_args_list],
+            [peer.agent_name for peer in peers],
+        )
+        mgr.send_kv_status_message.assert_called_once()
+        result = mgr.send_kv_status_message.call_args.kwargs
+        self.assertEqual(result["status"], KVPoll.Success)
+        self.assertCountEqual(result["targets"], [peer.addr for peer in peers])
+        self.assertNotIn(room, mgr.transfer_infos)
+        self.assertNotIn(room, mgr._staging_outstanding)
+
     def test_staging_failure_preserves_ready_protocol_for_next_room(self):
         """Only an unsettled staging write needs a new source for the next room."""
         for failed in ("stage", "aux"):
