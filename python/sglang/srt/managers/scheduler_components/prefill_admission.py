@@ -41,6 +41,7 @@ from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Dict,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -227,6 +228,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        pp_waiting_queue: Optional[Iterable[Req]] = None,
     ):
         self.page_size = page_size
         self.cuts = PrefillCuts.for_cache(
@@ -246,6 +248,8 @@ class PrefillAdder:
         self.estimator = estimator
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
+        self.chunk_size = rem_chunk_tokens
+        self.pp_waiting_queue = pp_waiting_queue
 
         if self.has_chunk_budget:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
@@ -1318,6 +1322,17 @@ class PrefillAdder:
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self.memory_budget.state_slots_with_load_back(req)
 
+    def _cut_leaves_short_pp_batch(self, req: Req, remaining: int) -> bool:
+        """Whether `remaining` tokens of `req` and the other waiters, counted in
+        full without cache hits, fill less than the next batch."""
+        batch = {*self.can_run_list, req}
+        for other in self.pp_waiting_queue:
+            if remaining >= self.chunk_size:
+                return False
+            if other not in batch:
+                remaining += other.seqlen
+        return remaining < self.chunk_size
+
     def _select_prefill_admission(
         self,
         req: Req,
@@ -1416,14 +1431,22 @@ class PrefillAdder:
                 # continuation cut short by memory or a branch cut, or
                 # skipped, leaves chunk budget to spare.
                 return AddReqResult.OTHER
-            extend_len = self.cuts.first_length(
+            cut = self.cuts.first_length(
                 req,
                 prefix_len=prefix_len,
                 limit=chunk_tokens_limit,
                 alignment=truncation_align_size,
             )
-            if not extend_len:
+            if not cut or (
+                self.pp_waiting_queue is not None
+                and self.can_run_list
+                and branch_cut is None
+                # A longer request is cut in the next batch anyway.
+                and extend_len <= self.chunk_size
+                and self._cut_leaves_short_pp_batch(req, extend_len - cut)
+            ):
                 return AddReqResult.OTHER
+            extend_len = cut
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
