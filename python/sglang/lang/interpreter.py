@@ -387,6 +387,7 @@ class StreamExecutor:
         ]
         for i in range(size):
             exes[i].variables = dict(self.variables)
+            exes[i].meta_info = dict(self.meta_info)
             exes[i].text_ = str(self.text_)
             exes[i].messages_ = list(self.messages_)
             exes[i].cur_role = self.cur_role
