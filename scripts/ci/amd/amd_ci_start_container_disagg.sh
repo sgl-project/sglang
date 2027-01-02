@@ -205,6 +205,13 @@ find_latest_image() {
   esac
 }
 
+# A PR that changes docker/rocm.Dockerfile is tested on the image built from it
+# (build-pr-image in pr-test-amd.yml), one per GPU arch: <prefix>-mi30x / -mi35x.
+if [[ -z "${CUSTOM_IMAGE}" && -n "${AMD_CI_PR_IMAGE_PREFIX:-}" ]]; then
+  CUSTOM_IMAGE="${AMD_CI_PR_IMAGE_PREFIX}-${GPU_ARCH}"
+  echo "Using the image built from this PR's Dockerfile: ${CUSTOM_IMAGE}"
+fi
+
 # Determine which image to use
 if [[ -n "${CUSTOM_IMAGE}" ]]; then
   IMAGE="${CUSTOM_IMAGE}"
