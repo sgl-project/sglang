@@ -378,6 +378,7 @@ class SparseTableBackend:
             blocks = self.selector.amax_blocks(
                 logits, chunk_seq_lens, nblocks, self.topk_blocks
             )
+            del logits
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 chunk_seq_lens,
