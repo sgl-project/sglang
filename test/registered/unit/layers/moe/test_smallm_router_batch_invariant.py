@@ -5,6 +5,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.moe.smallm_router_gfx950 import glm_moe_topk_output
+from sglang.srt.models.qwen2_moe import _smallm_router_topk_output
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,6 +24,7 @@ class TestSmallMRouterBatchInvariant(CustomTestCase):
             return_value=True,
         ):
             self.assertIsNone(glm_moe_topk_output(layer, hidden))
+            self.assertIsNone(_smallm_router_topk_output(layer, hidden))
         with patch(
             "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
             return_value=False,

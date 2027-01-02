@@ -1,6 +1,7 @@
-"""One-launch MoE routers. Qwen3.5 (gfx950/gfx942) for 1..8 tokens: gate GEMV (routed logits rounded to bf16, as
+"""One-launch MoE routers. Qwen3.5 (hidden 4096, gfx950/gfx942) and Qwen3.8-Flash-Next (hidden 2560, gfx950)
+for 1..8 tokens: gate GEMV (routed logits rounded to bf16, as
 today) + softmax top-10 + renormalize + fused shared-expert slot, written as the [M, 11] int32 ids / fp32 weights
-that smallm_moe_gfx950 consumes; GLM-5.x (gfx950; sigmoid noaux_tc top-8 + shared slot, [M, 9]) for 1..16 tokens.
+that smallm_moe_gfx950 consumes ([M, 10] when the shared expert stays separate); GLM-5.x (gfx950; sigmoid noaux_tc top-8 + shared slot, [M, 9]) for 1..16 tokens.
 A build/load failure disables both."""
 
 import ctypes
@@ -18,6 +19,12 @@ _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smallm_router.h
 MAX_TOK = 8  # MAX_TOK in smallm_router.hip; from 9 tokens the unfused path is faster
 # gfx942 builds the same source with the bf16 dot product as two FMAs (no dot12-insts there).
 _ARCHS = ("gfx950", "gfx942")
+# hidden size -> (kernel name prefix, threads per block, archs); 2560 is measured on MI355X only
+_HIDDEN = {
+    4096: ("smallm_router", 256, _ARCHS),
+    2560: ("smallm_router_h2560", 320, ("gfx950",)),
+}
+SMALLM_ROUTER_HIDDEN = tuple(_HIDDEN)
 GLM_MAX_TOK = 16  # G_MAX_TOK in smallm_router.hip
 GLM_E, GLM_TOPK = 288, 8
 _GLM_ARCHS = ("gfx950",)  # measured on MI355X only
@@ -64,8 +71,9 @@ def _load() -> bool:
         mod = build_hip_module(
             _SRC, "sglang_smallm_router_", current_arch().hip.gcn_arch
         )
-        for r in (1, 2):
-            _kernels[r] = HipKernel(mod, f"smallm_router_r{r}")
+        for hidden, (name, *_) in _HIDDEN.items():
+            for r in (1, 2):
+                _kernels[(hidden, r)] = HipKernel(mod, f"{name}_r{r}")
         for v in _GLM_VARIANTS:
             _kernels[("glm", v)] = HipKernel(mod, "smallm_router_glm_r%d_t%d_w%d" % v)
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
@@ -77,25 +85,26 @@ def _load() -> bool:
 
 
 def smallm_router_supported(
-    x: torch.Tensor, max_tok: int = MAX_TOK, archs: tuple = _ARCHS
+    x: torch.Tensor, max_tok: int = MAX_TOK, archs: tuple = _ARCHS, hidden: int = 4096
 ) -> bool:
     hip = current_arch().hip
     return (
         not _disabled
         and hip is not None
         and hip.gcn_arch in archs
+        and hip.gcn_arch in _HIDDEN[hidden][2]
         and 1 <= x.shape[0] <= max_tok
         and x.dtype == torch.bfloat16
-        and x.shape[1] == 4096
+        and x.shape[1] == hidden
         and x.stride(1) == 1
         and x.stride(0) % 8 == 0
         and x.data_ptr() % 16 == 0
     )
 
 
-def smallm_router(x, gate_weight, shared_gate_weight, scale=1.0):
+def smallm_router(x, gate_weight, shared_gate_weight=None, scale=1.0):
     """(topk_weights [M, 11] fp32, topk_ids [M, 11] int32), or None if unavailable (build failure, first call
-    under graph capture)."""
+    under graph capture). [M, 10], the routed slots only, without shared_gate_weight."""
     ws = _ws.get(x.device)
     if ws is None:
         if torch.cuda.is_current_stream_capturing():
@@ -107,13 +116,21 @@ def smallm_router(x, gate_weight, shared_gate_weight, scale=1.0):
     if not _load():
         return None
     tok = x.shape[0]
-    ids = torch.empty(tok, 11, dtype=torch.int32, device=x.device)
-    wts = torch.empty(tok, 11, dtype=torch.float32, device=x.device)
+    shared = shared_gate_weight is not None
+    ids = torch.empty(tok, 10 + shared, dtype=torch.int32, device=x.device)
+    wts = torch.empty(tok, 10 + shared, dtype=torch.float32, device=x.device)
     ptrs = (x, gate_weight, shared_gate_weight, ids, wts, *ws)
-    args = Args(*(t.data_ptr() for t in ptrs), tok, x.stride(0), float(scale), 0)
+    args = Args(
+        *(None if t is None else t.data_ptr() for t in ptrs),
+        tok,
+        x.stride(0),
+        float(scale),
+        0,
+    )
     rows = 2 if tok <= 2 else 1
     stream = torch.cuda.current_stream().cuda_stream
-    _kernels[rows].launch(512 // rows + 1, args, stream)
+    block = _HIDDEN[x.shape[1]][1]
+    _kernels[(x.shape[1], rows)].launch(512 // rows + shared, args, stream, block=block)
     return wts, ids
 
 
