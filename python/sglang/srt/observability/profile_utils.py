@@ -269,20 +269,20 @@ class _ProfilerBase(ABC):
             inners.append(_ProfilerRocprof(**kwargs))
         if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
             inners.append(_ProfilerCudart(**kwargs))
-        if current_platform.is_out_of_tree():
-            if current_platform.get_torch_profiler_activity_str() in activities:
-                inners.append(
-                    _ProfilerTorch(
-                        **kwargs,
-                        activities=activities,
-                        with_stack=with_stack,
-                        record_shapes=record_shapes,
-                    )
-                )
-        if (
-            "CPU" in activities
-            or "GPU" in activities
-            or (current_platform.is_mlu() and "MLU" in activities)
+        # Platforms with their own device activity (NPU) answer to the generic
+        # "GPU" name too, so one torch profiler covers every device timeline in
+        # the run.
+        torch_activity_names = {"CPU", "GPU"}
+        platform_activity = current_platform.try_get_torch_profiler_activity()
+        if platform_activity is not None:
+            platform_name, _ = platform_activity
+            torch_activity_names.add(platform_name)
+            if "GPU" in activities and platform_name not in activities:
+                activities = [
+                    platform_name if name == "GPU" else name for name in activities
+                ]
+        if any(name in torch_activity_names for name in activities) or (
+            current_platform.is_mlu() and "MLU" in activities
         ):
             inners.append(
                 _ProfilerTorch(
@@ -361,10 +361,9 @@ class _ProfilerTorch(_ProfilerConcreteBase):
             "GPU": torch.profiler.ProfilerActivity.CUDA,
         }
 
-        if current_platform.is_out_of_tree():
-            activity_map[current_platform.get_torch_profiler_activity_str()] = (
-                current_platform.get_torch_profiler_activity()
-            )
+        platform_activity = current_platform.try_get_torch_profiler_activity()
+        if platform_activity is not None:
+            activity_map[platform_activity[0]] = platform_activity[1]
 
         if hasattr(torch.profiler.ProfilerActivity, "MLU"):
             activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
