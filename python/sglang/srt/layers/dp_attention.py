@@ -1627,6 +1627,17 @@ def aiter_megamoe_routes_by_dp_rows(moe_a2a_backend) -> bool:
     return _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe()
 
 
+def aiter_megamoe_bounds_by_dp_rows(moe_a2a_backend) -> bool:
+    """Whether MegaMoEGfx1250 runs aiter's compact dispatch, whose row layout and GEMM
+    grid follow a receive bound that every rank derives from all DP token counts."""
+    return (
+        _is_hip
+        and _is_gfx1250
+        and moe_a2a_backend.is_megamoe()
+        and envs.SGLANG_AMD_FLYDSL_MEGA_DISPATCH.get() == "compact"
+    )
+
+
 def lm_head_vp_spans_replicas() -> bool:
     """Whether a --lm-head-vp-size group holds ranks of more than one attention replica."""
     parallel = get_parallel()
@@ -1684,7 +1695,8 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         # capacity profiles, and bounded MORI sizes its receive buffer for peer
         # fan-in. The LM head's captured row exchange also needs matching buckets.
         # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
-        # each needs every DP count; MegaMoEGfx1250 plans no route.
+        # each needs every DP count; MegaMoEGfx1250 plans no route, but its compact
+        # dispatch bounds the received rows with them.
         if (
             moe_a2a_backend.is_flashinfer()
             or moe_a2a_backend.is_mori_epv2()
@@ -1692,6 +1704,7 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             or moe_a2a_backend.is_flashinfer_megamoe()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
             or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
+            or aiter_megamoe_bounds_by_dp_rows(moe_a2a_backend)
             or lm_head_vp_spans_replicas()
         ):
             return True
