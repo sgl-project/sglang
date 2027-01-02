@@ -19,6 +19,7 @@ Keep module scope limited to the standard library and import-neutral types.
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import logging
 import multiprocessing
@@ -26,9 +27,10 @@ import os
 import sys
 import threading
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from datetime import timedelta
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from multiprocessing.connection import Connection
@@ -90,6 +92,15 @@ def _warn_if_runtime_imported_early() -> None:
     )
 
 
+class GpuSetup(NamedTuple):
+    """What a worker needs to set up its GPU before it can read its server args."""
+
+    # None for a single GPU, whose group has no peers to connect
+    init_method: str | None
+    world_size: int
+    timeout: int | None
+
+
 @dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
     """Defer configuration imports until after backend activation."""
@@ -133,6 +144,8 @@ class SchedulerProcessSpec:
     defer_pipeline_import: bool = False
     # variables that the launcher set after it started this process
     environ: dict[str, str] = field(default_factory=dict)
+    # None if the worker sets up its GPU after the imports
+    gpu_setup: GpuSetup | None = None
 
 
 def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
@@ -200,6 +213,7 @@ def _bootstrap_scheduler_process(
         from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
 
         initialize_current_platform()
+        gpu_ready = _set_up_gpu_early(coming)
 
         from sglang.multimodal_gen.runtime.platforms.plugins import (
             apply_plugin_hooks,
@@ -230,6 +244,9 @@ def _bootstrap_scheduler_process(
         # Resolve the function from its module after hook application. A ``from``
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
+
+    if spec.gpu_setup is not None:
+        gpu_ready.result()
 
     if not spec.defer_pipeline_import:
         gpu_worker.run_scheduler_process(
@@ -305,6 +322,56 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
             logging.getLogger(__name__).warning(
                 "Optional MindIE-SD preload failed: %s", exc
             )
+
+
+def _set_up_gpu_early(coming: Future[SchedulerProcessSpec]) -> Future[None]:
+    # A thread creates the CUDA context and the default process group beside the
+    # imports. init_distributed_environment makes the same call for a worker that has
+    # no default group yet, so ranks that take either path meet. The thread imports
+    # nothing, since two threads that import the same module can see half of it.
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    done: Future[None] = Future()
+
+    def set_up() -> None:
+        try:
+            spec = coming.result()
+            if spec.gpu_setup is not None and current_platform.is_cuda():
+                _create_cuda_context(spec.local_rank)
+                _create_default_group(spec.gpu_setup, spec.local_rank, spec.rank)
+        except BaseException as error:
+            done.set_exception(error)
+        else:
+            done.set_result(None)
+
+    threading.Thread(target=set_up, name="gpu-setup", daemon=True).start()
+    return done
+
+
+def _create_default_group(setup: GpuSetup, local_rank: int, rank: int) -> None:
+    import torch
+
+    if setup.init_method is None:
+        return
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(device)
+    torch.distributed.init_process_group(
+        backend="nccl",
+        init_method=setup.init_method,
+        world_size=setup.world_size,
+        rank=rank,
+        device_id=device,
+        timeout=None if setup.timeout is None else timedelta(seconds=setup.timeout),
+    )
+
+
+def _create_cuda_context(device: int) -> None:
+    # torch.cuda.set_device holds the GIL meanwhile, which would stop the imports.
+    import torch
+
+    major = str(torch.version.cuda).partition(".")[0]
+    with suppress(OSError):
+        ctypes.CDLL(f"libcudart.so.{major}").cudaSetDevice(device)
 
 
 def bootstrap_stage_role(server_args: ServerArgsPayload) -> None:

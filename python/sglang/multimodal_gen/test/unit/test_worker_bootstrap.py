@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -166,6 +167,50 @@ class TestPackageDistributionsCache(unittest.TestCase):
             self.assertIs(importlib.metadata.packages_distributions, build)
             build.return_value = {"new": ["plugin"]}
             self.assertEqual(lookup(), {"new": ["plugin"]})
+
+
+class TestEarlyGpuSetup(unittest.TestCase):
+    def test_the_default_group_is_the_one_that_later_code_would_create(self):
+        """A rank without an early worker creates it there, and all ranks must agree."""
+        import torch
+
+        from sglang.multimodal_gen.runtime.distributed import parallel_state
+
+        method = "tcp://127.0.0.1:30005"
+        for timeout in (None, 60):
+            coming = Future()
+            coming.set_result(
+                SimpleNamespace(
+                    gpu_setup=worker_bootstrap.GpuSetup(method, 2, timeout),
+                    local_rank=1,
+                    rank=1,
+                )
+            )
+            with (
+                self.subTest(timeout=timeout),
+                patch.object(torch.distributed, "init_process_group") as create,
+                patch.object(torch.distributed, "get_world_size", return_value=2),
+                patch.object(torch.cuda, "set_device"),
+                patch.object(worker_bootstrap, "_create_cuda_context") as context,
+                patch.object(parallel_state, "_WORLD", None),
+                patch.object(parallel_state, "init_world_group"),
+                patch.object(parallel_state, "_sync_srt_world_group"),
+            ):
+                worker_bootstrap._set_up_gpu_early(coming).result(10)
+                parallel_state.init_distributed_environment(
+                    world_size=2,
+                    rank=1,
+                    distributed_init_method=method,
+                    local_rank=1,
+                    device_id=torch.device("cuda", 1),
+                    timeout=timeout,
+                )
+                context.assert_called_once_with(1)
+                early, late = (
+                    {k: v for k, v in call.kwargs.items() if v is not None}
+                    for call in create.call_args_list
+                )
+                self.assertEqual(early, late)
 
 
 class TestBootstrapImportBoundary(unittest.TestCase):

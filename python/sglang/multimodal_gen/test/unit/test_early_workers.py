@@ -20,6 +20,9 @@ from sglang.multimodal_gen.runtime.entrypoints import launch_server
 from sglang.multimodal_gen.runtime.managers import early_workers
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import ServerArgsPayload
 
+# What the launch sends to the worker that _early_worker replaces
+_sent_setup = None
+
 
 def _new_worker(spec):
     spec.pipe_writer.send({"status": "ready"})
@@ -28,10 +31,11 @@ def _new_worker(spec):
 
 def _early_worker(spec_reader, pipe_writer, _report_early_imports):
     name, spec = spec_reader.recv()
-    as_sent = (name, spec.rank, spec.environ) == (
+    as_sent = (name, spec.rank, spec.environ, spec.gpu_setup) == (
         f"worker-{spec.rank}",
         spec.rank,
         {"NCCL_NVLS_ENABLE": "1", "PYTORCH_CUDA_ALLOC_CONF": "backend:native"},
+        _sent_setup,
     )
     pipe_writer.send({"status": "ready" if as_sent else "error"})
     time.sleep(60)
@@ -39,8 +43,8 @@ def _early_worker(spec_reader, pipe_writer, _report_early_imports):
 
 @unittest.skipUnless(sys.platform == "linux", "uses CPU-only fork")
 class TestEarlyWorkers(unittest.TestCase):
-    def _launch(self, environ):
-        # Starts workers for GPUs 3 and 5, then launches on GPUs 3 and 4.
+    def _launch(self, environ, second_gpu=4):
+        # Starts workers for GPUs 3 and 5, then launches on GPU 3 and another one.
         context = mp.get_context("fork")
         with (
             patch.dict(os.environ),
@@ -52,7 +56,7 @@ class TestEarlyWorkers(unittest.TestCase):
             patch.object(launch_server, "bootstrap_scheduler_process", _new_worker),
             patch(
                 "sglang.srt.utils.numa_utils.spawn_on_gpu_numa_node",
-                return_value=nullcontext(),
+                return_value=nullcontext(True),
             ),
             patch.object(
                 launch_server, "spawn_on_gpu_numa_node", return_value=nullcontext()
@@ -63,16 +67,15 @@ class TestEarlyWorkers(unittest.TestCase):
             os.environ.update(environ)
             workers = launch_server._start_scheduler_processes(
                 ServerArgsPayload(b"", ()),
-                [(3, 0), (4, 1)],
+                [(3, 0), (second_gpu, 1)],
                 "worker-",
+                gpu_setup="setup",
             )
         for process in {*early, *workers}:
             self.addCleanup(process.join)
             self.addCleanup(process.kill)
         self.assertEqual([w.name for w in workers], ["worker-0", "worker-1"])
         self.assertTrue(all(w.is_alive() for w in workers))
-        early[1].join(10)
-        self.assertFalse(early[1].is_alive())
         return early, workers
 
     def test_a_launch_takes_the_workers_of_its_gpus_and_stops_the_others(self):
@@ -81,6 +84,17 @@ class TestEarlyWorkers(unittest.TestCase):
         )
         self.assertIs(workers[0], early[0])
         self.assertNotIn(workers[1], early)
+        early[1].join(10)
+        self.assertFalse(early[1].is_alive())
+
+    def test_gpus_are_set_up_early_only_if_every_rank_does_it(self):
+        # The launch above sends no setup, since one worker starts after it.
+        with patch(f"{__name__}._sent_setup", "setup"):
+            early, workers = self._launch(
+                {"NCCL_NVLS_ENABLE": "1", "PYTORCH_CUDA_ALLOC_CONF": "backend:native"},
+                second_gpu=5,
+            )
+        self.assertEqual(workers, early)
 
     def test_a_changed_environment_needs_new_workers(self):
         early, workers = self._launch({"MIMALLOC_PURGE_DELAY": "0"})

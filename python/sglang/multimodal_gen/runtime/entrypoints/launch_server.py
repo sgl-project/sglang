@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.managers.early_workers import take_early_work
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     PIPELINE_IMPORT_FAILED_EXIT_CODE,
     SDMA_FAILURE_EXIT_CODE,
+    GpuSetup,
     SchedulerProcessSpec,
     ServerArgsPayload,
     WorkerPipelineImportError,
@@ -56,6 +57,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import logger
 from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
+from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.numa_utils import spawn_on_gpu_numa_node
 
 if TYPE_CHECKING:
@@ -209,6 +211,7 @@ def _start_scheduler_processes(
     name_prefix: str,
     numa_node: list[int] | None = None,
     preload: Callable[[], None] | None = None,
+    gpu_setup: GpuSetup | None = None,
 ) -> list[mp.Process]:
     """Spawn a worker group, owning its pipes and children until all ranks are ready.
 
@@ -222,9 +225,16 @@ def _start_scheduler_processes(
     import_deferred = is_pipeline_import_deferred()
     with ExitStack() as pipes:
         try:
-            # A worker that start_early_workers has started only gets its spec here.
+            # A worker that start_early_workers has started only gets its spec here,
+            # and does gpu_setup during its imports.
             early_workers = take_early_workers([gpu for gpu, _ in ranks], numa_node)
             processes.extend(worker.process for worker in early_workers.values())
+            # A rank that waits for rank 0 tries again at growing intervals, so all
+            # ranks create the default group at the same point of their start.
+            if len(early_workers) < len(ranks) or not all(
+                worker.numa_settled for worker in early_workers.values()
+            ):
+                gpu_setup = None
             # all ranks must start before any waits for NCCL initialization
             for local_rank, rank in ranks:
                 name = f"{name_prefix}{rank}"
@@ -237,7 +247,7 @@ def _start_scheduler_processes(
                 )
                 if worker := early_workers.get(local_rank):
                     pipes.enter_context(worker.reader)
-                    worker.send_spec(name, spec)
+                    worker.send_spec(name, replace(spec, gpu_setup=gpu_setup))
                     pending[worker.reader] = worker.process
                     continue
                 reader, writer = context.Pipe(duplex=False)
@@ -346,6 +356,20 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         preload=(
             partial(_import_http_server, server_args)
             if launch_http_server and node_rank == 0
+            else None
+        ),
+        # The nodes start at times of their own.
+        gpu_setup=(
+            GpuSetup(
+                init_method=(
+                    NetworkAddress("127.0.0.1", server_args.master_port).to_tcp()
+                    if server_args.num_gpus > 1
+                    else None
+                ),
+                world_size=server_args.num_gpus,
+                timeout=server_args.dist_timeout,
+            )
+            if nnodes == 1
             else None
         ),
     )

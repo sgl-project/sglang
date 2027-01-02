@@ -48,6 +48,9 @@ class EarlyWorker(NamedTuple):
     process: BaseProcess
     reader: Connection
     spec_writer: Connection
+    # False if the worker still has to bind itself to its GPU's NUMA node. It
+    # creates its CUDA context after that, to get the host memory there.
+    numa_settled: bool
 
     def send_spec(self, name: str, spec: SchedulerProcessSpec) -> None:
         self.process.name = name
@@ -98,10 +101,10 @@ def start_early_workers(
             with (
                 spec_reader,
                 pipe_writer,
-                spawn_on_gpu_numa_node(numa_node, gpu_id),
+                spawn_on_gpu_numa_node(numa_node, gpu_id) as numa_settled,
             ):
                 process.start()
-            _workers[gpu_id] = EarlyWorker(process, reader, spec_writer)
+            _workers[gpu_id] = EarlyWorker(process, reader, spec_writer, numa_settled)
     except Exception:
         # The launch meets the same problem where it starts its workers.
         logger.debug("Could not start workers early", exc_info=True)

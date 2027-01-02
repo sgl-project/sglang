@@ -136,10 +136,10 @@ def spawn_on_gpu_numa_node(numa_node: Optional[Sequence[int]], gpu_id: int):
     ``configure_subprocess`` this does not need ``spawn`` as the default
     start method, only children of a spawn context. Without numactl, or
     when the binding is rejected, children start unbound and can still bind
-    themselves.
+    themselves. Yields whether they have no need to.
     """
     if not envs.SGLANG_NUMA_BIND_V2.get():
-        yield
+        yield False
         return
     node = get_numa_node_if_available(SimpleNamespace(numa_node=numa_node), gpu_id)
     numactl_args = None if node is None else _numactl_cpu_mem_args(node, gpu_id)
@@ -149,14 +149,14 @@ def spawn_on_gpu_numa_node(numa_node: Optional[Sequence[int]], gpu_id: int):
             numactl_args = _strip_memory_args(numactl_args)
         numactl_args, _ = _probe_numactl_args(numactl_args)
     if numactl_args is None:
-        yield
+        yield node is None
         return
     executable, debug_str = _create_numactl_executable(numactl_args)
     previous = multiprocessing.spawn.get_executable()
     multiprocessing.spawn.set_executable(executable)
     logger.debug(f"spawning GPU {gpu_id} children via {executable} ({debug_str})")
     try:
-        yield
+        yield True
     finally:
         multiprocessing.spawn.set_executable(previous)
 
