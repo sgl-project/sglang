@@ -3,6 +3,7 @@ import os
 import socket
 import time
 import unittest
+from contextlib import ExitStack
 
 import torch
 import torch.distributed as dist
@@ -87,26 +88,19 @@ _INT6 = QuickReduceRegime.INT6.value
 _INT4 = QuickReduceRegime.INT4.value
 
 
-def _open_comms(rank: int, world_size: int) -> tuple[int, int]:
+def _open_comm(stack: ExitStack, ops, rank: int, world_size: int) -> int:
     import sgl_kernel.allreduce as aot
 
-    from sglang.kernels.ops.communication import quick_all_reduce_hip as jit
-
-    def open_comm(init, get_handle, open_handles):
-        handle = init(rank, world_size, 128 << 20)
-        handles = [None] * world_size
-        dist.all_gather_object(handles, get_handle(handle))
-        open_handles(handle, handles)
-        return handle
-
     # sgl_kernel.allreduce takes (world_size, rank), the JIT module the reverse.
-    aot_comm = open_comm(
-        lambda r, w, m: aot.init_custom_qr(w, r, m),
-        aot.qr_get_handle,
-        aot.qr_open_handles,
-    )
-    jit_comm = open_comm(jit.init_custom_qr, jit.qr_get_handle, jit.qr_open_handles)
-    return aot_comm, jit_comm
+    args = (world_size, rank) if ops is aot else (rank, world_size)
+    handle = ops.init_custom_qr(*args, 128 << 20)
+    handles = [None] * world_size
+    dist.all_gather_object(handles, ops.qr_get_handle(handle))
+    ops.qr_open_handles(handle, handles)
+    # Keep IPC buffers live across cases so a rank cannot re-export a freed
+    # address while another rank still maps it.
+    stack.callback(ops.qr_destroy, handle)
+    return handle
 
 
 def _run_jit_bitwise_test(rank: int, world_size: int, port: int) -> None:
@@ -125,8 +119,10 @@ def _run_jit_bitwise_test(rank: int, world_size: int, port: int) -> None:
         world_size=world_size,
     )
 
-    try:
-        aot_comm, jit_comm = _open_comms(rank, world_size)
+    with ExitStack() as stack:
+        stack.callback(dist.destroy_process_group)
+        aot_comm = _open_comm(stack, aot, rank, world_size)
+        jit_comm = _open_comm(stack, jit, rank, world_size)
         generator = torch.Generator(device=device).manual_seed(rank)
         # (requested level, level it runs): asked for INT4, the JIT build runs INT8 below 64 MiB;
         # at 32 KB a tile, the last three have more tiles than blocks (grid-stride loop)
@@ -164,12 +160,10 @@ def _run_jit_bitwise_test(rank: int, world_size: int, port: int) -> None:
             pass
         else:
             raise AssertionError("the bf16-only JIT build took float16")
-        jit.qr_destroy(jit_comm)
-        aot.qr_destroy(aot_comm)
 
         # with the INT8 threshold at 0, an INT4 request runs INT4 at decode sizes too
         os.environ["SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB"] = "0"
-        aot_comm, jit_comm = _open_comms(rank, world_size)
+        jit_comm = _open_comm(stack, jit, rank, world_size)
         inp = torch.randn(384 * 6144, device=device, generator=generator).bfloat16()
         expected, out = torch.empty_like(inp), torch.empty_like(inp)
         aot.qr_all_reduce(aot_comm, inp, expected, _INT4, True)
@@ -178,10 +172,7 @@ def _run_jit_bitwise_test(rank: int, world_size: int, port: int) -> None:
         assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (
             "with SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB=0 the JIT build did not run INT4"
         )
-        jit.qr_destroy(jit_comm)
-        aot.qr_destroy(aot_comm)
-    finally:
-        dist.destroy_process_group()
+        dist.barrier()
 
 
 def _run_jit_fallback_test(rank: int, world_size: int, port: int) -> None:
@@ -198,7 +189,9 @@ def _run_jit_fallback_test(rank: int, world_size: int, port: int) -> None:
         world_size=world_size,
     )
 
-    try:
+    with ExitStack() as stack:
+        stack.callback(dist.destroy_process_group)
+        aot_comm = _open_comm(stack, aot, rank, world_size)
         generator = torch.Generator(device=device).manual_seed(rank)
         inp = torch.randn(384 * 6144, device=device, generator=generator).bfloat16()
         # (level, cast) the JIT build does not serve: INT6, INT4 at TP2, no cast at TP4
@@ -210,7 +203,7 @@ def _run_jit_fallback_test(rank: int, world_size: int, port: int) -> None:
         for level_name, cast, level, cast_bf2half in cases:
             os.environ["ROCM_QUICK_REDUCE_QUANTIZATION"] = level_name
             os.environ["ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = cast
-            aot_comm, jit_comm = _open_comms(rank, world_size)
+            jit_comm = _open_comm(stack, jit, rank, world_size)
             expected, out = torch.empty_like(inp), torch.empty_like(inp)
             aot.qr_all_reduce(aot_comm, inp, expected, level, cast_bf2half)
             jit.qr_all_reduce(jit_comm, inp, out, level, cast_bf2half)
@@ -221,10 +214,7 @@ def _run_jit_fallback_test(rank: int, world_size: int, port: int) -> None:
             assert jit.qr_supports(jit_comm, torch.float16), (
                 "sgl-kernel reduces float16"
             )
-            jit.qr_destroy(jit_comm)
-            aot.qr_destroy(aot_comm)
-    finally:
-        dist.destroy_process_group()
+        dist.barrier()
 
 
 def _spawn(test_case, target, world_size, name):
