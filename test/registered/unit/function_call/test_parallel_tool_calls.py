@@ -134,6 +134,40 @@ class TestParallelToolCalls(unittest.TestCase):
             params2["filename"], "doc2", "Second tool filename should be doc2"
         )
 
+    def test_zero_argument_call_omitting_arguments_does_not_block_next_call(self):
+        """A completed call with no "arguments" key must emit {} and let
+        streaming advance to the following parallel call."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(name="get_time", parameters={"type": "object"}),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                ),
+            ),
+        ]
+        detector = JsonArrayParser()
+        tool_calls = []
+        for result in detector.parse_streaming_segments(
+            '[{"name": "get_time"}, '
+            '{"name": "get_weather", "arguments": {"city": "NYC"}}]',
+            tools,
+        ):
+            self._accumulate_tool_calls(tool_calls, result)
+
+        self.assertEqual(
+            [(call["name"], json.loads(call["parameters"])) for call in tool_calls],
+            [("get_time", {}), ("get_weather", {"city": "NYC"})],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
