@@ -57,7 +57,10 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
-from sglang.srt.managers.utils import is_health_check_generate_req
+from sglang.srt.managers.utils import (
+    is_health_check_generate_req,
+    wait_for_scheduler_ready,
+)
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.req_time_stats import DPControllerReqTimeStats
@@ -477,6 +480,7 @@ class DataParallelController:
         threads = []
         sockets = []
         ready_events = []
+        self.launch_errors = []
         for dp_rank in range(get_parallel().num_dp_ranks):
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
@@ -519,6 +523,8 @@ class DataParallelController:
             thread.start()
         for event in ready_events:
             event.wait()
+        if self.launch_errors:
+            raise self.launch_errors[0]
 
     def launch_tensor_parallel_group_thread(
         self,
@@ -528,8 +534,15 @@ class DataParallelController:
         dp_rank: int,
         ready_event: threading.Event,
     ):
-        self.launch_tensor_parallel_group(server_args, port_args, base_gpu_id, dp_rank)
-        ready_event.set()
+        try:
+            self.launch_tensor_parallel_group(
+                server_args, port_args, base_gpu_id, dp_rank
+            )
+        except Exception as e:
+            self.launch_errors.append(e)
+            return
+        finally:
+            ready_event.set()
 
         # This thread cannot be closed because otherwise the `kill_itself_when_parent_died`
         # function in scheduler.py will kill the scheduler.
@@ -744,6 +757,10 @@ class DataParallelController:
         )
 
         scheduler_pipe_readers = []
+        # Local to this call. self.scheduler_procs is shared with the threads
+        # that launch the other DP groups, so it cannot be indexed alongside
+        # the readers collected here.
+        launched_procs = []
 
         pp_size_per_node = max(get_parallel().pp_size // get_parallel().nnodes, 1)
         nnodes_per_pp_rank = max(get_parallel().nnodes // get_parallel().pp_size, 1)
@@ -852,12 +869,18 @@ class DataParallelController:
                         ):
                             proc.start()
                         self.scheduler_procs.append(proc)
+                        launched_procs.append(proc)
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading
-        scheduler_info = []
-        for i in range(len(scheduler_pipe_readers)):
-            scheduler_info.append(scheduler_pipe_readers[i].recv())
+        if self.prelaunched_schedulers is not None:
+            # The launcher owns these processes and this side holds no writer,
+            # so a scheduler that dies closes its pipe and recv() raises.
+            scheduler_info = [reader.recv() for reader in scheduler_pipe_readers]
+        else:
+            scheduler_info = wait_for_scheduler_ready(
+                scheduler_pipe_readers, launched_procs
+            )
 
         # Pure-DP TP groups launch concurrently. Their ready replies contain
         # only router sources owned by schedulers on this node.
