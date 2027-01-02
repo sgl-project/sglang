@@ -106,7 +106,7 @@ from sglang.srt.configs.model_execution import (
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
-from sglang.srt.disaggregation import role_switch
+from sglang.srt.disaggregation import role_shape, role_switch
 from sglang.srt.disaggregation.admit_cap import maybe_create_decode_admit_cap
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
@@ -1497,6 +1497,10 @@ class Scheduler(
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_spec_worker()
+
+        # A dual-shape engine moves its MoE weights into slots once (disaggregation/role_shape.py): now, before the
+        # KV pool is sized from what is left and before any graph records where the weights are.
+        role_shape.install(self)
 
         # Prepare KV cache pools for all workers
         # Before KV sizing, whose free-memory reading must exclude the staging.
@@ -2959,6 +2963,8 @@ class Scheduler(
             if self.kv_release_gate is None
             else self.kv_release_gate.admit(recv_reqs)
         )
+        # A dual-shape engine holds generation inputs while a switch has its bytes staged.
+        inputs = role_shape.admit(self, inputs)
         dispatched_ids = getattr(self, "_last_dispatched_req_ids", None)
         try:
             for recv_req in inputs:
