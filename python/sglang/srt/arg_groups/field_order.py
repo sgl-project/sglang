@@ -648,5 +648,6 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_live_scale",
     "model_forward_backend",
     "hicache_mamba_size",
+    "rocm_quick_reduce_quantization",
 )
 # fmt: on

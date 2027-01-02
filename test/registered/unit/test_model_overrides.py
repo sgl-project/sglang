@@ -283,6 +283,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "fp8_gemm_runner_backend",
                     "fp4_gemm_runner_backend",
                     "disable_custom_all_reduce",
+                    "rocm_quick_reduce_quantization",
                     "enable_p2p_check",
                     "boundary_reduction",
                     "speculative_boundary_reduction",

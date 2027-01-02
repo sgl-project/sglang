@@ -993,6 +993,15 @@ class ExecComm(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    rocm_quick_reduce_quantization: A[
+        Optional[str],
+        Arg(
+            help="The model's default for ROCM_QUICK_REDUCE_QUANTIZATION, which a "
+            "worker applies when that variable is unset.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = None
 
 
 class ExecMoe(msgspec.Struct):
