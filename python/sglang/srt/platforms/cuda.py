@@ -126,3 +126,10 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
             }
         ),
     )
+
+    def needs_async_d2h_copy_worker(self) -> bool:
+        # Under NVIDIA Confidential Computing the D2H result readback goes through a
+        # bounce buffer and blocks the issuing thread.
+        from sglang.srt.utils.device import is_confidential_compute
+
+        return is_confidential_compute()

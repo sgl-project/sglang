@@ -374,6 +374,15 @@ class SRTPlatform(DeviceMixin):
         """
         return False
 
+    def needs_async_d2h_copy_worker(self) -> bool:
+        """Whether the overlap scheduler issues result readback from a worker thread.
+
+        Return True when a device-to-host copy blocks the thread that issues it
+        until the device work it depends on is done, which would serialize the
+        overlap pipeline. Called once at scheduler initialization.
+        """
+        return False
+
     # ------------------------------------------------------------------
     # Distributed
     # ------------------------------------------------------------------
