@@ -35,6 +35,7 @@ from sglang.srt.layers.quantization.utils import (
     per_tensor_dequantize,
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
+from sglang.srt.model_loader.utils import stage_retained_weight
 from sglang.srt.utils.common import temp_set_env
 
 logger = logging.getLogger(__name__)
@@ -625,15 +626,6 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         the full checkpoint. FP8 checkpoints stream weight and scale tensors
         separately, so those pairs are staged until both sides have arrived.
         """
-        from sglang.srt.model_loader.weight_utils import RUNAI_STREAMER_TENSOR_ATTR
-
-        def own_pending_tensor(tensor: torch.Tensor) -> torch.Tensor:
-            # RunAI reuses its buffers between yields; paired tensors can cross files.
-            if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False) or getattr(
-                tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, False
-            ):
-                return tensor.detach().to("cpu", copy=True)
-            return tensor
 
         pending_w13_weights = {}
         pending_w13_lock = threading.Lock()
@@ -728,7 +720,7 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 if pending is None:
                     pending_w13_weights[pending_key] = (
                         param,
-                        own_pending_tensor(loaded_weight),
+                        stage_retained_weight(loaded_weight),
                         weight_name,
                         shard_id,
                         expert_id,
@@ -806,7 +798,7 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 if weight_scale is None:
                     pending_fp8_weights[key] = (
                         param,
-                        own_pending_tensor(loaded_weight),
+                        stage_retained_weight(loaded_weight),
                         weight_name,
                         shard_id,
                         expert_id,
@@ -828,7 +820,9 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             with pending_fp8_lock:
                 pending = pending_fp8_weights.pop(key, None)
                 if pending is None:
-                    pending_fp8_weight_scales[key] = own_pending_tensor(loaded_weight)
+                    pending_fp8_weight_scales[key] = stage_retained_weight(
+                        loaded_weight
+                    )
                     return
 
             log_quantization_start()

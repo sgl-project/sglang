@@ -1,13 +1,16 @@
 import concurrent.futures
+import gc
 import sys
 import tempfile
 import threading
 import types
 import unittest
+import weakref
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
@@ -16,13 +19,13 @@ import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     _dequant_fp8_wo_a,
     _dequant_fp8_wo_a_streaming,
 )
 from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -176,8 +179,8 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             def __exit__(self, *_args):
                 pass
 
-            def stream_files(self, _files, device, is_distributed):
-                stream_devices.append(device)
+            def stream_files(self, _files, device, is_distributed, owned=False):
+                stream_devices.append((device, owned))
                 self.files_to_tensors_metadata = {}
 
             def get_tensors(self):
@@ -207,7 +210,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                         ["model.safetensors"], is_distributed, device
                     )
                 )
-                self.assertEqual(stream_devices.pop(), expected)
+                self.assertEqual(stream_devices.pop(), (expected, True))
 
     def test_streams_to_the_gpu_on_one_rank(self):
         class FakeStreamer:
@@ -219,8 +222,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             def __exit__(self, *args):
                 pass
 
-            def stream_files(self, paths, device, is_distributed):
+            def stream_files(self, paths, device, is_distributed, owned=False):
                 self.device = device
+                self.owned = owned
 
             def get_tensors(self):
                 yield "weight", torch.zeros(1)
@@ -252,58 +256,182 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 )
 
             self.assertEqual(streamer.device, expected_device)
+            self.assertIs(streamer.owned, True)
 
-    def test_deepseek_clone_only_clones_marked_tensors(self):
-        unmarked = torch.tensor([1], dtype=torch.int32)
+    def test_maybe_executor_submit_bounds_outstanding_loads(self):
+        """Async weight submission must cap queued tasks and CPU tensor bytes
+        so a fast reader cannot outrun slow workers and exhaust host RAM, while
+        still admitting a single tensor larger than the byte budget."""
+        started = [threading.Event() for _ in range(3)]
+        release = [threading.Event() for _ in range(3)]
+        completed = []
 
-        self.assertIs(
-            deepseek_weight_loader._clone_if_runai_streamed_tensor(unmarked),
-            unmarked,
+        def load_weight(_param, _tensor, idx):
+            started[idx].set()
+            release[idx].wait(timeout=5)
+            completed.append(idx)
+
+        param = torch.nn.Parameter(
+            torch.empty(1024, dtype=torch.uint8), requires_grad=False
         )
+        futures: list[concurrent.futures.Future] = []
 
-        marked = torch.tensor([1], dtype=torch.int32)
-        setattr(marked, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
-
-        cloned = deepseek_weight_loader._clone_if_runai_streamed_tensor(marked)
-
-        self.assertIsNot(cloned, marked)
-        marked.fill_(2)
-        self.assertEqual(cloned.item(), 1)
-
-    def test_runai_streamed_tensor_is_consumed_before_buffer_reuse(self):
-        def consume_view(mark_as_runai: bool):
-            shared_buffer = torch.tensor([1], dtype=torch.int32)
-            view = shared_buffer[:]
-            if mark_as_runai:
-                setattr(view, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
-
-            release_worker = threading.Event()
-            observed = []
-            futures = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                # Keep the sole worker busy so an async consumer cannot read the
-                # zero-copy view until after the simulated streamer buffer reuse.
-                blocker = executor.submit(release_worker.wait)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            # Byte cap (16 B) ignores destination nn.Parameter (1024 B), admits
+            # two 8-byte CPU tensors, and blocks the third until oldest finishes.
+            for idx in (0, 1):
                 model_loader_utils.maybe_executor_submit(
                     executor=executor,
                     futures=futures,
-                    use_async=model_loader_utils.should_async_load(view),
-                    func=lambda tensor: observed.append(tensor.item()),
-                    func_args=(view,),
+                    use_async=True,
+                    func=load_weight,
+                    func_args=(param, torch.zeros(8, dtype=torch.uint8), idx),
+                    max_outstanding=8,
+                    max_outstanding_bytes=16,
                 )
-                shared_buffer.fill_(2)
-                release_worker.set()
-                blocker.result()
-                for future in futures:
-                    future.result()
+            self.assertTrue(started[0].wait(timeout=5))
+            self.assertTrue(started[1].wait(timeout=5))
+            self.assertEqual(len(futures), 2)
 
-            return observed, len(futures)
+            third_submitted = threading.Event()
 
-        # The control demonstrates the race: an async consumer observes the
-        # overwritten buffer rather than the value present when it was queued.
-        self.assertEqual(consume_view(mark_as_runai=False), ([2], 1))
-        # A RunAI-tagged view is consumed inline before the buffer is reused.
-        self.assertEqual(consume_view(mark_as_runai=True), ([1], 0))
+            def submit_third():
+                model_loader_utils.maybe_executor_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=True,
+                    func=load_weight,
+                    func_args=(param, torch.zeros(8, dtype=torch.uint8), 2),
+                    max_outstanding=8,
+                    max_outstanding_bytes=16,
+                )
+                third_submitted.set()
+
+            producer = threading.Thread(target=submit_third)
+            producer.start()
+            self.assertFalse(third_submitted.wait(timeout=0.05))
+
+            release[0].set()
+            producer.join(timeout=5)
+            self.assertTrue(third_submitted.is_set())
+            self.assertEqual(completed, [0])
+
+            release[1].set()
+            release[2].set()
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+            # A single oversized tensor (> byte budget) is admitted once drained.
+            oversized_seen = []
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=lambda _p, t: oversized_seen.append(t.numel()),
+                func_args=(param, torch.zeros(32, dtype=torch.uint8)),
+                max_outstanding=1,
+                max_outstanding_bytes=16,
+            )
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+            self.assertEqual(oversized_seen, [32])
+
+            # Worker exceptions surface during reaping on subsequent submissions.
+            def fail(_p, _t):
+                raise RuntimeError("boom")
+
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=fail,
+                func_args=(param, torch.zeros(4, dtype=torch.uint8)),
+                max_outstanding=1,
+                max_outstanding_bytes=16,
+            )
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                model_loader_utils.maybe_executor_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=True,
+                    func=lambda _p, _t: None,
+                    func_args=(param, torch.zeros(4, dtype=torch.uint8)),
+                    max_outstanding=1,
+                    max_outstanding_bytes=16,
+                )
+
+    def test_stage_retained_weight_preserves_mmap_and_clones_runai_slots(self):
+        """Retaining a CPU tensor must follow the active loader's format: stay
+        zero-copy for mmap (even during a reload after RunAI startup) while
+        cloning away from RunAI host ring slots inside async worker threads."""
+
+        class TrackableSlot(np.ndarray):
+            pass
+
+        # Unpublished runtime context and file-backed mmap loaders keep views.
+        mapped = torch.arange(8, dtype=torch.float32)
+        self.assertIs(model_loader_utils.stage_retained_weight(mapped), mapped)
+        override = get_context().override_server_args(
+            load_format=LoadFormat.SAFETENSORS.value
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.assertIs(model_loader_utils.stage_retained_weight(mapped), mapped)
+
+        # Active load format overrides published config (e.g. safetensors reload
+        # after RunAI startup keeps mapped CPU weights as zero-copy views).
+        with (
+            get_model().override(load_format=LoadFormat.RUNAI_STREAMER),
+            model_loader_utils.active_load_format_scope(LoadFormat.SAFETENSORS),
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            reloaded: list[torch.Tensor] = []
+            futures: list[concurrent.futures.Future] = []
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=lambda t: reloaded.append(
+                    model_loader_utils.stage_retained_weight(t)
+                ),
+                func_args=(mapped,),
+            )
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+            self.assertEqual(len(reloaded), 1)
+            self.assertIs(reloaded[0], mapped)
+
+        # Active RunAI scope propagates via ContextVar into worker threads and
+        # clones retained views so backing ring slots can be reclaimed.
+        big_slot = np.zeros(2 * 1024 * 1024, dtype=np.uint8).view(TrackableSlot)
+        slot_ref = weakref.ref(big_slot)
+        view = torch.from_numpy(big_slot[:32]).view(torch.float32)
+        view.copy_(mapped)
+        del big_slot
+
+        staged_box: list[torch.Tensor] = []
+        futures = []
+        with (
+            model_loader_utils.active_load_format_scope(LoadFormat.RUNAI_STREAMER),
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=lambda t: staged_box.append(
+                    model_loader_utils.stage_retained_weight(t)
+                ),
+                func_args=(view,),
+            )
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+        del view
+        gc.collect()
+        self.assertIsNone(slot_ref())
+        self.assertEqual(len(staged_box), 1)
+        torch.testing.assert_close(staged_box[0], mapped)
 
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
         weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)

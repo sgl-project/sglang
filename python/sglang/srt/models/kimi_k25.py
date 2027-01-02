@@ -872,12 +872,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        """Stream weights, loading vision weights inline and yielding language weights.
-
-        The streaming pattern (vs accumulating into lists) is required because RunAI's
-        iterator reuses backing buffers — collecting tensors before consuming them
-        would clobber prior tensors.
-        """
+        """Stream weights, loading vision weights inline and yielding language weights."""
         mapper = getattr(self, "hf_to_sglang_mapper", None)
         if mapper is not None:
             weights = mapper.apply(weights)

@@ -124,6 +124,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
+    active_load_format_scope,
     get_model_architecture,
     set_default_torch_dtype,
 )
@@ -1249,7 +1250,14 @@ class DefaultModelLoader(BaseModelLoader):
                     startup_prefetch_active=startup_prefetch_active,
                 )
 
-        with set_default_torch_dtype(model_config.dtype):
+        with (
+            set_default_torch_dtype(model_config.dtype),
+            active_load_format_scope(
+                self.load_config.load_format
+                if isinstance(self.load_config, LoadConfig)
+                else None
+            ),
+        ):
             self.load_weights_and_postprocess(
                 model,
                 weights_iterator(),
@@ -1367,7 +1375,14 @@ class DefaultModelLoader(BaseModelLoader):
     ) -> nn.Module:
         """Load checkpoint weights into a constructed ``model`` and post-process."""
         target_device = torch.device(device_config.device)
-        with set_default_torch_dtype(model_config.dtype):
+        with (
+            set_default_torch_dtype(model_config.dtype),
+            active_load_format_scope(
+                self.load_config.load_format
+                if isinstance(self.load_config, LoadConfig)
+                else None
+            ),
+        ):
             self.load_weights_and_postprocess(
                 model, self._get_all_weights(model_config, model), target_device
             )
@@ -4127,7 +4142,10 @@ class RemoteModelLoader(BaseModelLoader):
 
         quant_config = self.model_quant_config(model_config)
 
-        with set_default_torch_dtype(model_config.dtype):
+        with (
+            set_default_torch_dtype(model_config.dtype),
+            active_load_format_scope(self.load_config.load_format),
+        ):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
 
@@ -4823,7 +4841,10 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         quant_config = self.model_quant_config(model_config)
-        with set_default_torch_dtype(model_config.dtype):
+        with (
+            set_default_torch_dtype(model_config.dtype),
+            active_load_format_scope(self.load_config.load_format),
+        ):
             with target_device:
                 model = _initialize_model(
                     model_config,

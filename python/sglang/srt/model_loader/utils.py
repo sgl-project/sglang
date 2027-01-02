@@ -6,8 +6,11 @@
 
 import concurrent.futures
 import contextlib
+import contextvars
+import itertools
 import logging
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type
+import weakref
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
 
 import torch
 import transformers
@@ -17,8 +20,10 @@ from transformers.dynamic_module_utils import (
     resolve_trust_remote_code,
 )
 
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.srt.utils import get_device_sm
 
 logger = logging.getLogger(__name__)
@@ -320,17 +325,115 @@ def should_async_load(weight: torch.Tensor) -> bool:
     For host (CPU) tensors, using a threadpool can overlap H2D copies
     and improve throughput. For device tensors, threading often adds overhead
     (e.g., GIL contention) without benefit, so we do it synchronously.
-
-    RunAI-streamed tensors are zero-copy views into a reused CPU buffer. They
-    must be consumed synchronously before the streamer fills its next batch.
     """
-    if getattr(weight, "_sglang_runai_streamer_tensor", False):
-        return False
-
     device = getattr(weight, "device", None)
     if device is None:
         return False
     return device.type == "cpu"
+
+
+_RUNAI_HOST_SLOT_LOAD_FORMATS = (
+    LoadFormat.RUNAI_STREAMER.value,
+    LoadFormat.REMOTE.value,
+)
+_ACTIVE_LOAD_FORMAT: contextvars.ContextVar[Optional[Union[str, LoadFormat]]] = (
+    contextvars.ContextVar("_active_load_format", default=None)
+)
+
+
+@contextlib.contextmanager
+def active_load_format_scope(load_format: Optional[Union[str, LoadFormat]]):
+    """Bind the active loader's load_format in a ContextVar for this load."""
+    if load_format is None:
+        yield
+        return
+    token = _ACTIVE_LOAD_FORMAT.set(load_format)
+    try:
+        yield
+    finally:
+        _ACTIVE_LOAD_FORMAT.reset(token)
+
+
+def _uses_runai_host_slots() -> bool:
+    load_format = _ACTIVE_LOAD_FORMAT.get()
+    if load_format is None:
+        if not get_context().is_config_namespace_published("model"):
+            return False
+        load_format = get_model().load_format
+    value = (
+        load_format.value if isinstance(load_format, LoadFormat) else str(load_format)
+    )
+    return value.lower() in _RUNAI_HOST_SLOT_LOAD_FORMATS
+
+
+def stage_retained_weight(
+    tensor: torch.Tensor, *, offload_to_cpu: bool = True
+) -> torch.Tensor:
+    """Prepare a weight retained across stream iterations without pinning VRAM
+    or RunAI host ring slots; file-backed mmap CPU tensors stay zero-copy views.
+    """
+    if offload_to_cpu and tensor.device.type != "cpu":
+        return tensor.detach().to("cpu")
+    if tensor.device.type == "cpu" and _uses_runai_host_slots():
+        return tensor.detach().clone()
+    return tensor
+
+
+# Caps per-rank queued async weight-load work so fast readers (e.g. RunAI
+# owned=True host slots) cannot outpace H2D copies or expert conversion and OOM.
+DEFAULT_MAX_ASYNC_LOAD_FUTURES = 16
+DEFAULT_MAX_ASYNC_LOAD_BYTES = 256 * 1024 * 1024
+_ASYNC_LOAD_FUTURE_BYTES: weakref.WeakKeyDictionary[concurrent.futures.Future, int] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _queued_cpu_tensor_bytes(args: Iterable[Any], kwargs: Dict[str, Any]) -> int:
+    total = 0
+    for value in itertools.chain(args, kwargs.values()):
+        if (
+            isinstance(value, torch.Tensor)
+            and not isinstance(value, nn.Parameter)
+            and value.device.type == "cpu"
+        ):
+            total += value.numel() * value.element_size()
+    return total
+
+
+def _reap_done_futures(futures: List[concurrent.futures.Future]) -> None:
+    remaining: List[concurrent.futures.Future] = []
+    first_error: Optional[BaseException] = None
+    for future in futures:
+        if future.done():
+            if first_error is None:
+                try:
+                    future.result()
+                except BaseException as exc:
+                    first_error = exc
+        else:
+            remaining.append(future)
+    futures[:] = remaining
+    if first_error is not None:
+        raise first_error
+
+
+def _drain_async_load_futures(
+    futures: List[concurrent.futures.Future],
+    *,
+    incoming_bytes: int,
+    max_outstanding: int,
+    max_outstanding_bytes: int,
+) -> None:
+    _reap_done_futures(futures)
+    inflight_bytes = sum(_ASYNC_LOAD_FUTURE_BYTES.get(f, 0) for f in futures)
+    while futures and (
+        len(futures) >= max_outstanding
+        or inflight_bytes + incoming_bytes > max_outstanding_bytes
+    ):
+        oldest = futures.pop(0)
+        oldest.result()
+        _reap_done_futures(futures)
+        inflight_bytes = sum(_ASYNC_LOAD_FUTURE_BYTES.get(f, 0) for f in futures)
 
 
 def maybe_executor_submit(
@@ -341,35 +444,48 @@ def maybe_executor_submit(
     func: Callable[..., Any],
     func_args: Iterable[Any] = (),
     func_kwargs: Optional[Dict[str, Any]] = None,
+    max_outstanding: int = DEFAULT_MAX_ASYNC_LOAD_FUTURES,
+    max_outstanding_bytes: int = DEFAULT_MAX_ASYNC_LOAD_BYTES,
 ) -> None:
     """Submit a task to the executor if async loading is enabled.
 
-    Parameters (keyword-only):
-    - executor: ThreadPoolExecutor used to submit background tasks
-    - futures: a list collecting the submitted Future objects
-    - use_async: whether to submit to executor or run inline
-    - func: the callable to run
-    - func_args: positional args for the callable (defaults to empty tuple)
-    - func_kwargs: keyword args for the callable (defaults to empty dict)
+    Bounds outstanding tasks by count and queued CPU tensor bytes (draining
+    oldest futures FIFO) so readers cannot build an unbounded backlog in host RAM.
     """
     if func_kwargs is None:
         func_kwargs = {}
     if use_async:
-        # CRITICAL: Capture current CUDA device and restore it in worker thread.
-        # torch.cuda.current_device() is thread-local and is NOT correctly passed to threads.
-        # This may result in errors in case the `func` relies on torch current device to be already correctly specified.
-        # See details in https://github.com/pytorch/pytorch/issues/56588.
+        if max_outstanding < 1:
+            raise ValueError(f"max_outstanding must be >= 1, got {max_outstanding}")
+        if max_outstanding_bytes < 0:
+            raise ValueError(
+                f"max_outstanding_bytes must be >= 0, got {max_outstanding_bytes}"
+            )
+        args = tuple(func_args)
+        incoming_bytes = _queued_cpu_tensor_bytes(args, func_kwargs)
+        _drain_async_load_futures(
+            futures,
+            incoming_bytes=incoming_bytes,
+            max_outstanding=max_outstanding,
+            max_outstanding_bytes=max_outstanding_bytes,
+        )
+
+        # Capture current CUDA device and ContextVars (e.g. per-model
+        # load_format scope) so worker threads match the parent thread
+        # (pytorch/pytorch#56588).
         current_device = (
             torch.cuda.current_device() if torch.cuda.is_available() else None
         )
+        ctx = contextvars.copy_context()
 
-        def device_aware_wrapper(*args, **kwargs):
-            # Set CUDA device in worker thread to match parent thread
+        def device_aware_wrapper(*call_args, **call_kwargs):
             if current_device is not None:
                 torch.cuda.set_device(current_device)
-            return func(*args, **kwargs)
+            return ctx.run(func, *call_args, **call_kwargs)
 
-        futures.append(executor.submit(device_aware_wrapper, *func_args, **func_kwargs))
+        future = executor.submit(device_aware_wrapper, *args, **func_kwargs)
+        _ASYNC_LOAD_FUTURE_BYTES[future] = incoming_bytes
+        futures.append(future)
     else:
         func(*func_args, **func_kwargs)
 
