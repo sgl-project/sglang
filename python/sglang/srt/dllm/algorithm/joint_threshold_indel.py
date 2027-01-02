@@ -123,6 +123,17 @@ class JointThresholdInDel(DllmAlgorithm):
         full_logits: torch.Tensor,
         states: List[Any],
     ) -> List[bool]:
+        # The model forward already persisted a committed block. Its update
+        # would find neither a mutable mask nor an editable token.
+        if self.fdfo and all(
+            s["finished"] or s["prompt_len"] == self.block_size for s in states
+        ):
+            for state in states:
+                if not state["finished"]:
+                    state["num_update_steps"] += 1
+                    state["post_edit_steps"] += 1
+                    state["finished"] = True
+            return [True] * len(states)
         if (
             forward_batch.batch_size > 1
             and self.fdfo
@@ -134,27 +145,33 @@ class JointThresholdInDel(DllmAlgorithm):
             return self._step_batched(forward_batch, full_logits, states)
         return self._step_per_row(forward_batch, full_logits, states)
 
-    def _propose(self, ids, logits, prompt, orig):
+    def _propose(self, ids, logits, prompt, orig, *, return_writes=False):
         mask = ~prompt & (ids == self.mask_id)
         original = mask & orig
+
+        # Consume each tile's logits before scanning the next one. Four
+        # LLaDA blocks occupy 76.75 MiB in FP32. At eight requests extra
+        # launches cost more than shrinking the tiles saves.
+        if ids.size(0) >= 16:
+            limit = 4 * self.block_size
+            cut = self.mask_id // 128 * 128  # Align the suffix to 128 columns.
+        else:
+            limit = 8 * self.block_size
+            cut = self.mask_id
         tokens, scores = [], []
-        # Bound vocabulary-sized temporaries to eight blocks. Exclude MASK
-        # only from the argmax for original masks, never from the denominator.
-        for chunk, exclude in zip(logits.split(8 * self.block_size), original.split(8)):
-            # MASK is near the end of the LLaDA vocabulary. Copy only the
-            # suffix so neither the caller's logits nor the probabilities change.
-            tail = chunk[:, self.mask_id :].clone()
-            tail[:, 0].masked_fill_(exclude.flatten(), -torch.inf)
+        for chunk, exclude in zip(logits.split(limit), original.flatten().split(limit)):
+            tail = chunk[:, cut:].clone()
+            tail[:, self.mask_id - cut].masked_fill_(exclude, -torch.inf)
             right, idx = tail.max(-1, keepdim=True)
-            if self.mask_id:
-                left, pos = chunk[:, : self.mask_id].max(-1, keepdim=True)
-                # Match argmax's first occurrence, even on exact ties.
-                idx = torch.where(left >= right, pos, idx + self.mask_id)
+            if cut:
+                left, pos = chunk[:, :cut].max(-1, keepdim=True)
+                idx = torch.where(left >= right, pos, idx + cut)
             del tail
             tokens.append(idx)
+            # Masking only affects the winner. Keep the original denominator.
             scores.append(F.softmax(chunk, dim=-1).gather(-1, idx))
-        x = torch.cat(tokens).view_as(ids)
-        p = torch.cat(scores).view_as(ids)
+        x = (tokens[0] if len(tokens) == 1 else torch.cat(tokens)).view_as(ids)
+        p = (scores[0] if len(scores) == 1 else torch.cat(scores)).view_as(ids)
 
         has_original = original.any(dim=1, keepdim=True)
         k = (mask & ~orig).sum(dim=1, keepdim=True) + 1
@@ -189,13 +206,16 @@ class JointThresholdInDel(DllmAlgorithm):
                 for j in range(self.block_size):
                     if row[3 + j] == self.mask_id and j not in keep:
                         row[3 + self.block_size + j] = -1
+        if return_writes:
+            return rows, None if ties else selected
         return rows
 
     def _step_batched(self, forward_batch, full_logits, states):
         size = self.block_size
         ids = forward_batch.input_ids.view(len(states), size)
-        proposals = self._propose(
+        proposals, writes = self._propose(
             ids=ids,
+            return_writes=True,
             logits=full_logits[: ids.numel()],
             prompt=torch.stack([s["prompt_index"] for s in states]),
             orig=torch.stack([s["is_orig_mask"] for s in states]),
@@ -207,35 +227,51 @@ class JointThresholdInDel(DllmAlgorithm):
         moved_rows, markers = [], []
         for i, (state, proposal) in enumerate(zip(states, proposals)):
             if state["finished"]:
+                writes = None
                 done[i] = True
                 continue
             has_original, retry = proposal[:2]
             old = updates[i]
             key = tuple(old)
             post = state["post_edit_steps"] + (not has_original)
-            # Cleanup may change the selected set and requires a final KV refresh.
-            # Leave every counter and history entry untouched for replay.
-            if (
-                retry
-                or key in state["seen_input_keys"]
-                or post >= self.max_post_edit_steps
+            cleanup = (
+                post >= self.max_post_edit_steps
                 or state["num_update_steps"] >= self.max_regular_update_steps
-            ):
+            )
+            selected = proposal[3 + size : 3 + 2 * size]
+            if cleanup:
+                # The final round fills every mask and scrubs special tokens.
+                # A literal prompt MASK conservatively takes the reference path.
+                retry = retry or any(
+                    token in (self.mask_id, self.delete_token_id, self.split_token_id)
+                    or (token < 0 and old[j] == self.mask_id)
+                    for j, token in enumerate(selected)
+                )
+            elif not retry and key in state["seen_input_keys"]:
+                # Removing other tokens cannot change an allowed argmax.
+                # If any changing winner is banned, retain the reference's
+                # lowest-confidence tie break and history update.
+                history = state["sampled_history"]
+                retry = any(
+                    token >= 0 and token != old[j] and token in history.get(j, ())
+                    for j, token in enumerate(selected)
+                )
+            if retry:
                 retry_rows.append(i)
                 continue
 
             state["num_update_steps"] += 1
             state["post_edit_steps"] = post
-            selected = proposal[3 + size : 3 + 2 * size]
             if max(selected) < 0:
                 state["finished"] = done[i] = True
                 continue
 
             state["seen_input_keys"].add(key)
             block = old.copy()
+            history = state["sampled_history"]
             for pos, token in enumerate(selected):
                 if token >= 0:
-                    state["sampled_history"].setdefault(pos, set()).add(token)
+                    history.setdefault(pos, set()).add(token)
                     block[pos] = token
             if self.delete_token_id in selected or self.split_token_id in selected:
                 block, orig = self._apply_edit_operations(
@@ -243,14 +279,20 @@ class JointThresholdInDel(DllmAlgorithm):
                 )
                 moved_rows.append(i)
                 markers.append(orig)
+            if cleanup:
+                state["finished"] = True
+                done[i] = block == old
             updates[i] = block
             changed = True
 
         # All retries still hold their original input. Commit before replay so a
         # partial update cannot overwrite a row that took the reference path.
         if changed:
-            values = torch.tensor(updates, dtype=ids.dtype, device="cpu")
-            ids.copy_(values, non_blocking=True)
+            if writes is not None and not moved_rows and not retry_rows:
+                torch.where(writes >= 0, writes, ids, out=ids)
+            else:
+                values = torch.tensor(updates, dtype=ids.dtype, device="cpu")
+                ids.copy_(values, non_blocking=True)
         if moved_rows:
             flags = torch.tensor(markers, dtype=torch.bool, device="cpu").to(
                 device=ids.device, non_blocking=True
