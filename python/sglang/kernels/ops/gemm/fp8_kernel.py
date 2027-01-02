@@ -8,6 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
+    _resolve_device_index,
+    _sm_count,
+)
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
@@ -598,6 +602,45 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
+def _select_sm89_triton_config(
+    M: int,
+    N: int,
+    K: int,
+    block_k: int,
+    sm_count: int,
+) -> Dict[str, Any]:
+    bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+    bn = 64 if M <= 32 and N <= 8192 else 128
+    base_blocks = triton.cdiv(M, bm) * triton.cdiv(N, bn)
+    k_tiles = K // block_k
+    split_k = 1
+    # Split-K incurs a second reduce kernel launch and 8 * split_k * M * N bytes
+    # of fp32 partial traffic; gate on large K (>= 8192) and bounded partial
+    # traffic (<= 25% of weight bytes) so small-K shapes don't regress.
+    if K >= 8192 and K % block_k == 0 and base_blocks < sm_count:
+        for cand in (8, 4, 2):
+            if (
+                k_tiles >= cand * 2
+                and base_blocks * cand <= sm_count * 2
+                and 32 * cand * M <= K
+            ):
+                split_k = cand
+                break
+    config: Dict[str, Any] = {
+        "BLOCK_SIZE_M": bm,
+        "BLOCK_SIZE_N": bn,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 3,
+    }
+    if M <= 16:
+        config["SWAP_AB"] = True
+    if split_k > 1:
+        config["SPLIT_K"] = split_k
+    return config
+
+
 def w8a8_block_fp8_matmul_triton(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -627,6 +670,7 @@ def w8a8_block_fp8_matmul_triton(
 
     block_n, block_k = block_size
 
+    is_sm89: Optional[bool] = None
     configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
     if configs:
         # If an optimal configuration map has been found, look up the
@@ -649,22 +693,46 @@ def w8a8_block_fp8_matmul_triton(
                 if key not in ("SPLIT_K", "SWAP_AB")
             }
     else:
-        # Default config
-        # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
-        config = {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": block_size[0],
-            "BLOCK_SIZE_K": block_size[1],
-            "GROUP_SIZE_M": 32,
-            "num_warps": 4,
-            "num_stages": 3,
-        }
+        config = None
+        if block_n == 128 and block_k == 128 and M <= 64:
+            platform = get_platform()
+            is_sm89 = platform.is_cuda and platform.device_capability == (8, 9)
+            if is_sm89:
+                context = get_context()
+                is_deterministic = context.is_config_namespace_published("exec") and (
+                    get_exec().deterministic.enable_deterministic_inference
+                )
+                if not is_deterministic:
+                    dev_idx = _resolve_device_index(A.device)
+                    config = _select_sm89_triton_config(
+                        M, N, K, block_k, _sm_count(dev_idx)
+                    )
+        if config is None:
+            # Default config
+            # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
+            config = {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": block_size[0],
+                "BLOCK_SIZE_K": block_size[1],
+                "GROUP_SIZE_M": 32,
+                "num_warps": 4,
+                "num_stages": 3,
+            }
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
-    hopper_tuned = get_platform().is_sm90 and (
-        config.get("SWAP_AB", False) or config.get("SPLIT_K", 1) > 1
-    )
+    uses_hopper_features = config.get("SWAP_AB", False) or config.get("SPLIT_K", 1) > 1
+    if uses_hopper_features:
+        if is_sm89 is None:
+            platform = get_platform()
+            is_sm89_or_sm90 = platform.is_sm90 or (
+                platform.is_cuda and platform.device_capability == (8, 9)
+            )
+        else:
+            is_sm89_or_sm90 = is_sm89 or get_platform().is_sm90
+    else:
+        is_sm89_or_sm90 = False
+    hopper_tuned = uses_hopper_features and is_sm89_or_sm90
     if hopper_tuned:
         kernel = _w8a8_block_fp8_matmul_hopper
     elif _is_gfx1250:
@@ -914,6 +982,10 @@ def triton_scaled_mm(
             tile_shape = (64, 128, 128)
         else:
             tile_shape = (128, 128, 128)
+            if num_warps is None:
+                # A 128x128 fp32/int32 accumulator needs 128 regs/thread at
+                # triton's default 4 warps and spills (#60314); 8 warps halves it.
+                num_warps = 8
         block_size_m, block_size_n, block_size_k = tile_shape
     # else: use the block_size_{m,n,k} the caller passed (e.g. a tuned config).
 
@@ -923,8 +995,8 @@ def triton_scaled_mm(
     accumulator_dtype = tl.float32 if input.is_floating_point() else tl.int32
 
     # num_warps / num_stages are triton.jit launch kwargs, and triton rejects an
-    # explicit None -- pass them only when the caller set them, so the default
-    # path keeps triton's own defaults.
+    # explicit None -- pass them only when set by the caller or the heuristic,
+    # so the remaining paths keep triton's own defaults.
     launch_kwargs = {}
     if num_warps is not None:
         launch_kwargs["num_warps"] = num_warps

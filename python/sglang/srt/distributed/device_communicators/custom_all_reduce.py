@@ -29,12 +29,20 @@ from sglang.srt.utils import (
     is_musa,
     log_info_on_rank0,
 )
+from sglang.srt.utils.cuda_vmm_utils import is_vmm_pointer
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_musa = is_musa()
 
 logger = logging.getLogger(__name__)
+
+
+def _is_vmm_input(inp: torch.Tensor) -> bool:
+    # cudaIpcGetMemHandle only exports cudaMalloc memory, so a graph input from
+    # cuMemCreate (expandable_segments, the memory saver, symmetric-memory
+    # pools) cannot be registered for IPC and has to be staged instead.
+    return _is_cuda and is_vmm_pointer(inp.data_ptr())
 
 
 class CustomAllreduce:
@@ -365,9 +373,10 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self._all_reduce_impl(
-                    input, registered=self.enable_register_for_capturing
+                registered = self.enable_register_for_capturing and (
+                    not _is_vmm_input(input)
                 )
+                return self._all_reduce_impl(input, registered=registered)
             else:
                 # Could be warmup OR piecewise cuda graph split op execution.
                 # In piecewise cuda graph, split ops run eagerly outside the graph
@@ -402,11 +411,12 @@ def dispatch_custom_allreduce(
     """Return the custom all-reduce class to use.
 
     The JIT-compiled CustomAllReduceV2 is the default on CUDA and, on ROCm
-    gfx1250, for single-node all-SPX groups of 2 or 4 ranks (see
-    default_on_gfx1250), where deterministic inference, AITER all-reduce fusion
-    and DP attention keep the AITER / 1-stage path unless
-    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 is set. Other ROCm archs use v2 only
-    with SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
+    gfx1250, for single-node all-SPX groups of 2 or 4 ranks and groups of
+    partition pairs with 4, 6 or 8 ranks on one node or 12 or 16 across nodes
+    (see default_on_gfx1250), where deterministic inference and DP attention
+    keep the AITER / 1-stage path unless SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+    is set. Other ROCm archs use v2 only with
+    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
     for a single NVLink clique, or on ROCm a single gfx1250 fabric clique (see
     can_use_custom_all_reduce_v2); other cross-node groups fall back to NCCL.
 
@@ -506,18 +516,17 @@ def _use_custom_all_reduce_v2(group: ProcessGroup, device: torch.device) -> bool
 def _uses_aiter_only_collectives() -> bool:
     """Whether the run relies on AITER collectives CustomAllReduceV2 lacks.
 
-    AITER all-reduce fusion calls fused_allreduce_rmsnorm, and DP attention
-    uses the reduce-scatter DP-MoE combine (SGLANG_DP_USE_REDUCE_SCATTER); with
-    v2 these fall back to unfused or RCCL.
+    DP attention uses the reduce-scatter DP-MoE combine
+    (SGLANG_DP_USE_REDUCE_SCATTER), which falls back to RCCL with v2. AITER
+    all-reduce fusion does not count: v2 fuses the all-reduce with the residual
+    add and RMSNorm on gfx1250, and a per-group quant then runs separately.
     """
-    from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+    from sglang.srt.runtime_context import get_context, get_parallel
 
     # unknown config: keep the platform default
     if not get_context().is_config_namespace_published("exec"):
         return True
-    return (
-        get_exec().comm.enable_aiter_allreduce_fusion or get_parallel().attn_dp_enabled
-    )
+    return get_parallel().attn_dp_enabled
 
 
 def _enable_register_for_capturing() -> bool:

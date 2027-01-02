@@ -46,6 +46,14 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
+    bind_low_latency_mhc,
+    bind_low_latency_moe,
+    build_low_latency_attention,
+    low_latency_moe_enabled,
+    register_linear_hooks,
+)
 from sglang.srt.layers.activation import SituAndMul
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
@@ -504,6 +512,8 @@ class Ernie5_5Moe(nn.Module):
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.alt_stream = alt_stream
         self.layer_id = layer_id
+        self.config = config
+        self._shared_sharded = low_latency_moe_enabled(quant_config)
         self.num_experts = config.n_routed_experts
         latent_size = config.moe_latent_size
         self.latent_size = latent_size
@@ -548,7 +558,7 @@ class Ernie5_5Moe(nn.Module):
             config.moe_intermediate_size * config.n_shared_experts,
             quant_config,
             add_prefix("shared_experts", prefix),
-            parallel_group="replicated",
+            parallel_group=None if self._shared_sharded else "replicated",
             reduce_results=False,
         )
         self.fc1_latent_proj = ReplicatedLinear(
@@ -572,6 +582,7 @@ class Ernie5_5Moe(nn.Module):
         if self._use_mega_moe:
             # Each checkpoint (target, or a separate MTP draft) carries its own pair.
             check_mega_moe_situ_betas(config)
+        self._low_latency_moe = bind_low_latency_moe(self)
 
     def _route(self, hidden_states, gating_output, topk, renormalize):
         # gating_output is the raw [T, 2E] gate|gate_1 GEMM output.
@@ -645,6 +656,10 @@ class Ernie5_5Moe(nn.Module):
                 ),
             )
             return hidden_states
+        if self._low_latency_moe is not None and self._low_latency_moe.should_run(
+            hidden_states.shape[0]
+        ):
+            return self._low_latency_moe.run(hidden_states)
         shared = None
         in_dispatch = None
         # A breakable graph's eager break inside the routed experts would leave one
@@ -675,13 +690,15 @@ class Ernie5_5Moe(nn.Module):
             routed = tensor_model_parallel_all_reduce(routed)
         routed, _ = self.fc2_latent_proj(self.latent_norm(routed))
         if in_dispatch:
-            return routed + in_dispatch[0]
-        if shared is None:
+            shared = in_dispatch[0]
+        elif shared is None:
             shared = self.shared_experts(hidden_states)
         else:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
             # Allocated on alt_stream, consumed on the main one.
             shared.record_stream(torch.cuda.current_stream())
+        if self._shared_sharded:
+            shared = tensor_model_parallel_all_reduce(shared)
         return routed + shared
 
     def _shared_experts_in_dispatch(self, hidden_states: torch.Tensor) -> list:
@@ -764,6 +781,10 @@ class Ernie5_5DecoderLayer(nn.Module):
     def _build_self_attn(
         config, layer_id, quant_config, prefix, alt_streams, *, enable_flashindexer
     ):
+        if megakernel_enabled():
+            return build_low_latency_attention(
+                config, layer_id, quant_config, prefix, alt_streams
+            )
         if layer_id in config.mla_layer_ids:
             return Ernie5_5MlaAttention(
                 config,
@@ -957,6 +978,12 @@ class Ernie5_5Model(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.hc_head = Ernie5_5HcHead(config)
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self.mhc_chain = None
+        if megakernel_enabled():
+            register_linear_hooks()
+            self.mhc_chain = bind_low_latency_mhc(
+                self.layers, range(self.start_layer, self.end_layer)
+            )
 
     def forward(
         self,
@@ -989,7 +1016,18 @@ class Ernie5_5Model(nn.Module):
         )
         captures = self.dspark_layers_to_capture or ()
         aux_hidden_states = []
-        for layer_id in range(self.start_layer, self.end_layer):
+        layers = range(self.start_layer, self.end_layer)
+        if self.mhc_chain is not None:
+            hidden_states = self.mhc_chain.forward(
+                positions,
+                hidden_states,
+                forward_batch,
+                zero_allocator,
+                captures,
+                aux_hidden_states,
+            )
+            layers = ()
+        for layer_id in layers:
             hidden_states = self.layers[layer_id](
                 positions, hidden_states, forward_batch, zero_allocator
             )

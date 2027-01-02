@@ -37,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_serving,
+    should_use_elastic_mooncake_ep,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import (
@@ -290,6 +291,18 @@ def _set_xpu_ccl_defaults() -> None:
     # oneCCL reads this when the first communicator is created. On Arc Pro B70 (TP4,
     # PCIe) it cuts graph-mode decode-size all-reduces from 17-26 us to 15-16 us
     # and leaves prefill-size ones unchanged; a user-set value wins.
+    # With the XPU monokernels the path stays off: their decode graphs give wrong
+    # tokens (a repeated token) when the all-reduces around the monokernel use it;
+    # eager steps and the default path are fine.
+    if getattr(get_exec().kernel, "enable_xpu_monokernel", False):
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+        return
+    # The path hangs once ranks of one communicator have run different numbers of
+    # all-reduces on others. Attention DP does that: a rank with tokens reduces its
+    # embeddings over its attention-TP group, an idle rank does not.
+    if get_parallel().attn_dp_size > 1:
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+        return
     if "Arc" in torch.xpu.get_device_name():
         os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
 
@@ -326,7 +339,19 @@ def _init_cpu_threads_env(
         # don't collide.
         _set_shm_master_env(dist_init_method)
 
-        torch.ops.sgl_kernel.initialize(parallel.tp_size, parallel.tp_rank)
+        # Scope the default TP shm segment per PP stage so distinct PP stages
+        # with identical tp_rank don't collide on the same /dev/shm buffer.
+        orig_master_port = os.environ.get("MASTER_PORT")
+        if parallel.pp_size > 1:
+            os.environ["MASTER_PORT"] = f"{orig_master_port or ''}_pp{parallel.pp_rank}"
+        try:
+            torch.ops.sgl_kernel.initialize(parallel.tp_size, parallel.tp_rank)
+        finally:
+            if parallel.pp_size > 1:
+                if orig_master_port is None:
+                    os.environ.pop("MASTER_PORT", None)
+                else:
+                    os.environ["MASTER_PORT"] = orig_master_port
 
     else:
         logger.warning(
@@ -355,6 +380,11 @@ def _init_parallel_groups(
     if is_offset_joiner and not is_scale_joiner:
         world_size = (server_args.elastic_ep_initial_size or tp_size) * pp_size
     rank = rank_offset + tp_size * pp_rank + tp_rank
+    elastic_mooncake_ep_enabled = should_use_elastic_mooncake_ep(
+        max_ep_size=parallel.max_ep_size,
+        elastic_ep_initial_size=parallel.elastic_ep_initial_size,
+        tp_size=tp_size,
+    )
 
     init_distributed_environment(
         backend=backend,
@@ -366,6 +396,7 @@ def _init_parallel_groups(
         moe_a2a_backend=get_exec().moe.moe_a2a_backend,
         recovered_rank=is_ep_joiner,
         max_world_size=get_parallel().max_ep_size,
+        elastic_mooncake_ep_enabled=elastic_mooncake_ep_enabled,
     )
     initialize_model_parallel(
         enable_symm_mem=get_exec().comm.enable_symm_mem,

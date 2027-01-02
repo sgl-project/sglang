@@ -59,7 +59,14 @@ def _launch(monkeypatch, server_args, during_load, http_server_func):
     # The real launch_server, with the model load and the serving replaced.
     def launch_subprocesses(**kwargs):
         during_load()
-        return (None, None, None, SimpleNamespace(scheduler_infos=[]), None, [])
+        return (
+            None,
+            None,
+            None,
+            SimpleNamespace(scheduler_infos=[], reserved_metrics_socket=None),
+            None,
+            [],
+        )
 
     monkeypatch.setattr(http_server.Engine, "_launch_subprocesses", launch_subprocesses)
     monkeypatch.setattr(

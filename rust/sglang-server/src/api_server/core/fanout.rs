@@ -83,6 +83,12 @@ pub(crate) async fn fan_out(
 }
 
 impl Replies {
+    /// Every rank's own outcome, in rank order, for a caller that reports
+    /// each rank rather than failing the operation as one.
+    pub(crate) fn into_replies(self) -> Vec<RankReply> {
+        self.replies
+    }
+
     /// Decode every rank's reply as `T`, in rank order. Any rank that failed
     /// or returned an undecodable payload fails the whole operation; the
     /// error names each such rank. `what` names the operation in that error.
@@ -154,6 +160,7 @@ fn collapse(total: usize, mut failures: Vec<(RankId, CoreError)>) -> CoreError {
     match lead {
         Some(CoreError::InvalidArgument(_)) => CoreError::InvalidArgument(message),
         Some(CoreError::Overloaded(_)) => CoreError::Overloaded(message),
+        Some(CoreError::Shed(_)) => CoreError::Shed(message),
         Some(CoreError::Cancelled(_)) => CoreError::Cancelled(message),
         Some(CoreError::DeadlineExceeded(_)) => CoreError::DeadlineExceeded(message),
         Some(CoreError::InvalidResponse(_)) => CoreError::InvalidResponse(message),
@@ -168,6 +175,7 @@ fn collapse(total: usize, mut failures: Vec<(RankId, CoreError)>) -> CoreError {
             // A control fan-out has no generation output to carry.
             output: Box::default(),
         },
+        Some(CoreError::Rejected(abort)) => CoreError::Rejected(abort),
         Some(CoreError::Internal(_)) => CoreError::Internal(message),
         // Every failure is bare: keep the category they all share, else
         // the mix has no single category to keep.

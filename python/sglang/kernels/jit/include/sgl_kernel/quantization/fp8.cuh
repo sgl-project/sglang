@@ -7,7 +7,7 @@
 #include <cstdint>
 #ifndef USE_ROCM
 #include <cuda_fp8.h>
-#elif defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__)
+#elif defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__)
 // Only on the arches that take the hardware branch below. hip_fp8.h is what defines
 // HIP_FP8_TYPE_FNUZ, and nothing else in this include tree pulls it in, so gating on
 // those macros instead would also flip the software cast's arch constants on gfx942 --
@@ -43,7 +43,12 @@ SGL_DEVICE float inv_scale_ue8m0(int32_t exp) {
 // Pack two fp32 values into a single fp8x2_e4m3. The cvt is .satfinite, which already clamps
 // both overflow sides and infinities but passes NaN through; the min only maps NaN (either
 // sign) to +448, which is what the full clamp did. Same bytes for every input, one min less.
+template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
+  if constexpr (kPreserveNaN) {
+    // The saturating CUDA conversion preserves NaN without the min below.
+    return fp8x2_e4m3_t{fp32x2_t{x, y}};
+  }
   return fp8x2_e4m3_t{fp32x2_t{fminf(x, kFP8E4M3Max), fminf(y, kFP8E4M3Max)}};
 }
 #else
@@ -55,15 +60,28 @@ SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
 //
 // gfx942 keeps the software cast below, top-segment bug and all -- this instruction does
 // not produce the fnuz flavour that arch needs, so it takes a separate fix.
+template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
   // NOSAT does not saturate, so clamp both sides here; min(NaN, max) also maps NaN to +max as on CUDA.
-  const fp32x2_t v{fmaxf(fminf(x, kFP8E4M3Max), -kFP8E4M3Max), fmaxf(fminf(y, kFP8E4M3Max), -kFP8E4M3Max)};
+  const fp32x2_t v{
+      kPreserveNaN && isnan(x) ? x : fmaxf(fminf(x, kFP8E4M3Max), -kFP8E4M3Max),
+      kPreserveNaN && isnan(y) ? y : fmaxf(fminf(y, kFP8E4M3Max), -kFP8E4M3Max)};
   return __hip_cvt_float2_to_fp8x2(v, __HIP_NOSAT, __HIP_E4M3);
 }
 #else
 // Software float -> FP8 E4M3 conversion for the archs the branch above skips: gfx942,
 // plus any target with no native fp8 convert.
+template <bool kPreserveNaN = false>
 SGL_DEVICE uint8_t cvt_float_to_fp8_e4m3(float val) {
+  if constexpr (kPreserveNaN) {
+    if (isnan(val)) {
+#if HIP_FP8_TYPE_FNUZ
+      return 0x80;
+#else
+      return 0x7F;
+#endif
+    }
+  }
   // Saturate to the format's range (kFP8E4M3Max is the fnuz / fn max); NaN maps to +max as on CUDA.
   val = fmaxf(fminf(val, kFP8E4M3Max), -kFP8E4M3Max);
   if (val == 0.0f) return 0;
@@ -129,13 +147,27 @@ SGL_DEVICE uint8_t cvt_float_to_fp8_e4m3(float val) {
 }
 
 // Pack two fp32 values into a single fp8x2_e4m3 (uint16_t on HIP).
+template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
-  uint8_t x8 = cvt_float_to_fp8_e4m3(x);
-  uint8_t y8 = cvt_float_to_fp8_e4m3(y);
+  uint8_t x8 = cvt_float_to_fp8_e4m3<kPreserveNaN>(x);
+  uint8_t y8 = cvt_float_to_fp8_e4m3<kPreserveNaN>(y);
   return static_cast<uint16_t>(x8) | (static_cast<uint16_t>(y8) << 8);
 }
 #endif  // SGL_ROCM_FP8_HW_CVT
 #endif
+
+SGL_DEVICE void zero_padded_mxfp8_scales(
+    uint8_t* scales, uint32_t num_tokens, uint32_t col_blocks, uint64_t global_tid, uint64_t total_threads) {
+  const uint32_t rem = num_tokens & 127u;
+  if (rem == 0u) return;
+  const uint64_t base = ((static_cast<uint64_t>(num_tokens) >> 7) * col_blocks) << 7;
+  const uint64_t total_slots = static_cast<uint64_t>(col_blocks) * 128ull;
+  auto* scales_u32 = reinterpret_cast<uint32_t*>(scales);
+  for (uint64_t idx = global_tid; idx < total_slots; idx += total_threads) {
+    const uint32_t r_in_tile = static_cast<uint32_t>(((idx & 3ull) << 5) + ((idx & 127ull) >> 2));
+    if (r_in_tile >= rem) scales_u32[base + idx] = 0u;
+  }
+}
 
 }  // namespace device::fp8
 

@@ -48,8 +48,8 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=160, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=35, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 PAGE_SIZE = 64  # c4 page size = 256 // 4
 PAGE_BITS = PAGE_SIZE.bit_length() - 1
@@ -495,11 +495,6 @@ def _narrow_seed(dist, *rest):
     return seed
 
 
-# Longest row that never reaches the CUDA cluster path (the smallest
-# get_static_cluster_floor in topk_v2.cuh).
-CUDA_MAX_NON_CLUSTER_SEQ = 24576
-
-
 # SGLANG_TOPK_V2_MODE values
 MODE_FAST, MODE_EXACT, MODE_DETERMINISTIC = 0, 1, 2
 
@@ -530,7 +525,9 @@ def _assert_smallest_index_ties(scores_cpu, our_raw, batch, seq_lens, k):
 
 
 @pytest.mark.parametrize("dist", NARROW_DISTRIBUTIONS)
-@pytest.mark.parametrize("batch,seq", [(6, 8192), (4, 20480), (4, 32768), (4, 65536)])
+@pytest.mark.parametrize(
+    "batch,seq", [(6, 8192), (4, 20480), (34, 24576), (4, 32768), (4, 65536)]
+)
 @torch.inference_mode()
 def test_topk_v2_single_coarse_bin_is_exact(batch: int, seq: int, dist: str) -> None:
     """No tolerance here: the threshold bin holds the whole row at k=2048, so a
@@ -568,10 +565,14 @@ def _mode_check() -> None:
         for batch, seq in [
             (6, 8192),
             (4, 16384),
-            (4, CUDA_MAX_NON_CLUSTER_SEQ),
+            (4, 16385),
+            (4, 24576),
+            # Past the B200 / H200 small-batch kernel: streams below the plan's floor.
+            (34, 24576),
             (4, 65536),
             (12, 40960),
             (34, 131076),
+            (64, 131072),  # on Blackwell the pool takes all 64 rows (wave admission)
             (1, 131072),  # ROCm: the split path
         ]:
             torch.manual_seed(_narrow_seed(dist, batch, seq))
@@ -790,6 +791,49 @@ def test_topk_v2_ragged_no_row_starts(k: int) -> None:
     implicit = _run_ragged(scores.clone(), lengths, None, offsets, k)
     for i in range(len(rows)):
         assert sorted(explicit[i]) == sorted(implicit[i]), f"row {i} differs"
+
+
+def _unfused_scores(fill, rows, width, device):
+    if fill == "randn":
+        return torch.randn(rows, width, device=device)
+    if fill == "binary":  # extreme duplication at the threshold bin
+        return torch.randint(0, 2, (rows, width), device=device).float()
+    if fill == "few_levels":  # a handful of distinct levels, negatives included
+        levels = torch.tensor([-5.0, -1.0, 0.0, 0.5, 2.0], device=device)
+        return levels[torch.randint(0, 5, (rows, width), device=device)]
+    assert fill == "constant"  # whole rows of one value
+    return torch.full((rows, width), 3.25, device=device)
+
+
+@pytest.mark.parametrize("k", [512, 2048])
+@pytest.mark.parametrize("fill", ["randn", "binary", "few_levels", "constant"])
+@pytest.mark.parametrize("stride_pad", [0, 4096])
+@torch.inference_mode()
+def test_topk_v2_ragged_unfused(k: int, fill: str, stride_pad: int) -> None:
+    """The DSA / QSA unfused top-k: zero offsets, no row starts, row-local indices.
+
+    The logical width is not a multiple of 4 (QSA pads only the row stride), rows
+    shorter than k select every key and rows longer than k fill every slot.
+    """
+    torch.manual_seed(k + stride_pad)
+    device = "cuda"
+    lens = [1, k // 3, k - 1, k, k + 1, k + 7, 2 * k + 2, 4 * k + 3]
+    width = max(lens)
+    stride = (width + 3) // 4 * 4 + stride_pad
+    scores = _unfused_scores(fill, len(lens), stride, device)[:, :width]
+    lengths = torch.tensor(lens, dtype=torch.int32, device=device)
+    before = scores.clone()
+    out = torch.empty(len(lens), k, dtype=torch.int32, device=device)
+    topk_transform_ragged_v2(
+        scores, lengths, out_offsets=torch.zeros_like(lengths), out_indices=out
+    )
+    assert torch.equal(scores, before), "windows start at 0: no column to mask"
+    for row, n in enumerate(lens):
+        if n <= k:
+            assert torch.equal(out[row, :n].sort().values.cpu(), torch.arange(n))
+            assert (out[row, n:] == -1).all()
+        else:
+            _assert_topk_values(scores[row, :n], out[row], k)
 
 
 @pytest.mark.parametrize("k", [512, 2048])
