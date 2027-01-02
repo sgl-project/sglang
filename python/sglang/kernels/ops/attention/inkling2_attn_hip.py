@@ -687,6 +687,23 @@ def rel_verify_attention(
     context_len is the most keys a prefix can hold (the server's context length): with
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV it bounds the splits, and so the partial
     buffers, of the global layers; None takes the kernels' most."""
+    if causal and is_gfx95_supported():
+        if window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1.get():
+            from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
+                _k1_rel_verify_attention as small_batch_attention,
+            )
+        elif window >= 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LOCAL_LA.get():
+            from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
+                _la_rel_verify_attention as small_batch_attention,
+            )
+        else:
+            small_batch_attention = None
+        if small_batch_attention is not None:
+            return small_batch_attention(
+                q, k_ext, v_ext, k_buf, v_buf, rel_bias, o, lse, qo_indptr,
+                kv_indptr, kv_indices, max_extend_len, sm_scale,
+                window=window, page_size=page_size, causal=causal, gate_sink=gate_sink,
+            )  # fmt: skip
     tokens, heads, d = q.shape
     kv_heads = k_ext.shape[1]
     group = heads // kv_heads
