@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKVPoolHost,
     _is_cuda,
     _is_hip,
+    mha_bytes_per_token,
 )
 
 
@@ -117,12 +118,56 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         scales = (self.k_sf_page_bytes + self.v_sf_page_bytes) // self.page_size
         return payload + scales * self.layer_num
 
-    def get_mapping_lengths(self) -> list[int]:
+    @staticmethod
+    def _mxfp8_mapping_lengths(
+        *,
+        payload_bytes: int,
+        page_num: int,
+        layer_num: int,
+        k_sf_page_bytes: int,
+        v_sf_page_bytes: int,
+    ) -> list[int]:
         return [
-            self.size * super().get_size_per_token(),
-            self.page_num * self.layer_num * self.k_sf_page_bytes,
-            self.page_num * self.layer_num * self.v_sf_page_bytes,
+            payload_bytes,
+            page_num * layer_num * k_sf_page_bytes,
+            page_num * layer_num * v_sf_page_bytes,
         ]
+
+    def get_mapping_lengths(self) -> list[int]:
+        return self._mxfp8_mapping_lengths(
+            payload_bytes=self.size * super().get_size_per_token(),
+            page_num=self.page_num,
+            layer_num=self.layer_num,
+            k_sf_page_bytes=self.k_sf_page_bytes,
+            v_sf_page_bytes=self.v_sf_page_bytes,
+        )
+
+    @classmethod
+    def mapping_lengths_for_buffer_info(
+        cls,
+        buffer_info: MHABufferInfo,
+        *,
+        page_num: int,
+        page_size: int,
+        draft_layer_num: int = 0,
+    ) -> list[int]:
+        layer_num = len(buffer_info.buffers.k) + draft_layer_num
+        if (
+            layer_num <= 0
+            or buffer_info.scales is None
+            or not buffer_info.scales.k
+            or not buffer_info.scales.v
+        ):
+            return []
+        return cls._mxfp8_mapping_lengths(
+            payload_bytes=page_num
+            * page_size
+            * mha_bytes_per_token(buffer_info, layer_num),
+            page_num=page_num,
+            layer_num=layer_num,
+            k_sf_page_bytes=buffer_info.scales.k[0][0].numel(),
+            v_sf_page_bytes=buffer_info.scales.v[0][0].numel(),
+        )
 
     def _init_scale_buffers(self, k_scales, v_scales):
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
@@ -316,9 +361,49 @@ class NPUModelSlimMXFP8KDynamicVPerChannelHost(MHATokenToKVPoolHost):
         k_scale_bytes = self.layer_num * self.head_num * (self.head_dim // 32)
         return super().get_size_per_token() + k_scale_bytes
 
+    @staticmethod
+    def _modelslim_mapping_lengths(
+        *,
+        host_tokens: int,
+        payload_bytes: int,
+        layer_num: int,
+        head_num: int,
+        head_dim: int,
+    ) -> list[int]:
+        return [
+            payload_bytes,
+            host_tokens * layer_num * head_num * (head_dim // 32),
+        ]
+
     def get_mapping_lengths(self) -> list[int]:
-        payload_bytes = self.size * super().get_size_per_token()
-        return [payload_bytes, self.size * self.size_per_token - payload_bytes]
+        return self._modelslim_mapping_lengths(
+            host_tokens=self.size,
+            payload_bytes=self.size * super().get_size_per_token(),
+            layer_num=self.layer_num,
+            head_num=self.head_num,
+            head_dim=self.head_dim,
+        )
+
+    @classmethod
+    def mapping_lengths_for_buffer_info(
+        cls,
+        buffer_info: MHABufferInfo,
+        *,
+        page_num: int,
+        page_size: int,
+        draft_layer_num: int = 0,
+    ) -> list[int]:
+        layer_num = len(buffer_info.buffers.k) + draft_layer_num
+        if layer_num <= 0:
+            return []
+        host_tokens = page_num * page_size
+        return cls._modelslim_mapping_lengths(
+            host_tokens=host_tokens,
+            payload_bytes=host_tokens * mha_bytes_per_token(buffer_info, layer_num),
+            layer_num=layer_num,
+            head_num=buffer_info.head_num,
+            head_dim=buffer_info.head_dim,
+        )
 
     def init_kv_buffer(self):
         if self.layout != "page_first_direct":

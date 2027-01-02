@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
+from sglang.srt.utils.common import ceil_align
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -150,16 +151,16 @@ class DSAIndexerPoolHost(HostKVCache):
         self.packed_device_index_buffers = list(buffers)
         self.page_num = num_host_pages
         self.size = num_host_pages * self.page_size
-        self.indexer_page_stride_size = (
-            buffer_info.kernel_page_bytes // buffer_info.page_size
-        ) * transfer_page_size
+        self.indexer_page_stride_size = self.indexer_stride(
+            buffer_info, transfer_page_size
+        )
         self._initialize_host_buffers()
 
     def _initialize_host_buffers(self):
         if self.indexer_page_stride_size % self.page_size:
             raise ValueError("DSA index page bytes must split into whole token bytes")
         self.indexer_layout_dim = self.indexer_page_stride_size * self.layer_num
-        self.indexer_page_num = (self.size + self.page_size + 1) // self.page_size
+        self.indexer_page_num = self.indexer_pages(self.size, self.page_size)
         self.size_per_token = self.indexer_layout_dim // self.page_size
         self.can_use_write_back_jit = False
         # Built by prepare_io_backend("direct_kernel").
@@ -243,10 +244,26 @@ class DSAIndexerPoolHost(HostKVCache):
             self.layer_num * self.indexer_page_stride_size * self.indexer_dtype.itemsize
         )
 
+    @staticmethod
+    def indexer_stride(info, page_size):
+        return info.kernel_page_bytes // info.page_size * page_size
+
+    @staticmethod
+    def indexer_pages(size, page_size):
+        return (size + page_size + 1) // page_size
+
     @property
     def page_stride_bytes(self) -> int:
-        align = self.storage_page_align
-        return -(-self.page_bytes // align) * align
+        return ceil_align(self.page_bytes, self.storage_page_align)
+
+    @classmethod
+    def mapping_lengths_for_buffer_info(cls, info, *, page_num, page_size, align):
+        layers = sum(buf.shape[0] > 0 for buf in info.buffers)
+        if not layers:
+            return []
+        pages = cls.indexer_pages(page_num * page_size, page_size)
+        stride = cls.indexer_stride(info, page_size)
+        return [pages * ceil_align(layers * stride, align)]
 
     def get_mapping_lengths(self) -> list[int]:
         return [self.indexer_page_num * self.page_stride_bytes]
@@ -692,11 +709,12 @@ class DSAIndexerPoolHost(HostKVCache):
             raise ValueError(f"Unsupported layout: {self.layout}")
         ptr_list = []
         indices = indices.tolist()
+        page_stride = self.page_stride_bytes
         key_bytes = self.page_bytes * self.storage_pages_per_key
         base_ptr = self.index_k_with_scale_buffer.data_ptr()
         for i in range(0, len(indices), self.storage_page_span):
             page_index = self._storage_page_number(indices[i])
-            ptr_list.append(base_ptr + page_index * self.page_stride_bytes)
+            ptr_list.append(base_ptr + page_index * page_stride)
         return ptr_list, [key_bytes] * len(ptr_list)
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:

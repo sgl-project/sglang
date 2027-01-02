@@ -71,6 +71,8 @@ class TestRetractionBackupGate(CustomTestCase):
                     disaggregation_mode="decode",
                     disaggregation_decode_retraction_backup=requested,
                     kv_canary=mode,
+                    # Isolate canary selection from automatic host sizing.
+                    hicache_host_memory_fraction=None,
                 ),
             ):
                 if expected is None:

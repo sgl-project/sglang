@@ -124,6 +124,23 @@ def mha_bytes_per_token(buffer_info: MHABufferInfo, layer_num: int) -> int:
     )
 
 
+def mha_host_mapping_lengths(
+    buffer_info: MHABufferInfo,
+    *,
+    page_num: int,
+    page_size: int,
+    draft_layer_num: int = 0,
+) -> list[int]:
+    """Host mapping byte lengths from the selected MHA host pool class."""
+    pool_cls = get_mha_host_pool_cls(buffer_info)
+    return pool_cls.mapping_lengths_for_buffer_info(
+        buffer_info,
+        page_num=page_num,
+        page_size=page_size,
+        draft_layer_num=draft_layer_num,
+    )
+
+
 def write_back_staging_page_chunk(page_size: int, bytes_per_token: int) -> int:
     """Pages per write-back staging round: 64 pages, or more for small pages
     up to the token and byte caps, so page size 1 does not stage 64 tokens."""
@@ -205,6 +222,21 @@ class MHATokenToKVPoolHost(HostKVCache):
     @property
     def storage_rank_sharded(self) -> bool:
         return True
+
+    @classmethod
+    def mapping_lengths_for_buffer_info(
+        cls,
+        buffer_info: MHABufferInfo,
+        *,
+        page_num: int,
+        page_size: int,
+        draft_layer_num: int = 0,
+    ) -> list[int]:
+        """Host mapping byte lengths for preflight, shared with construction."""
+        layer_num = len(buffer_info.buffers.k) + draft_layer_num
+        if layer_num <= 0:
+            return []
+        return [page_num * page_size * mha_bytes_per_token(buffer_info, layer_num)]
 
     def __init__(
         self,
@@ -1574,10 +1606,50 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
     def get_ksize_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize
 
+    @staticmethod
+    def _split_kv_mapping_lengths(
+        *,
+        host_tokens: int,
+        head_dim: int,
+        v_head_dim: int,
+        head_num: int,
+        layer_num: int,
+        itemsize: int,
+    ) -> list[int]:
+        k_bytes = host_tokens * head_dim * head_num * layer_num * itemsize
+        v_bytes = host_tokens * v_head_dim * head_num * layer_num * itemsize
+        return [k_bytes, v_bytes]
+
     def get_mapping_lengths(self) -> list[int]:
-        kv_bytes = self.size * self.size_per_token
-        k_bytes = self.size * self.get_ksize_per_token()
-        return [k_bytes, kv_bytes - k_bytes]
+        return self._split_kv_mapping_lengths(
+            host_tokens=self.size,
+            head_dim=self.head_dim,
+            v_head_dim=self.v_head_dim,
+            head_num=self.head_num,
+            layer_num=self.layer_num,
+            itemsize=self.dtype.itemsize,
+        )
+
+    @classmethod
+    def mapping_lengths_for_buffer_info(
+        cls,
+        buffer_info: MHABufferInfo,
+        *,
+        page_num: int,
+        page_size: int,
+        draft_layer_num: int = 0,
+    ) -> list[int]:
+        layer_num = len(buffer_info.buffers.k) + draft_layer_num
+        if layer_num <= 0:
+            return []
+        return cls._split_kv_mapping_lengths(
+            host_tokens=page_num * page_size,
+            head_dim=buffer_info.head_dim,
+            v_head_dim=buffer_info.v_head_dim,
+            head_num=buffer_info.head_num,
+            layer_num=layer_num,
+            itemsize=buffer_info.dtype.itemsize,
+        )
 
     def init_kv_buffer(self):
         if self.layout == "page_first":

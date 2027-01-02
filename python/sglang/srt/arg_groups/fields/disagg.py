@@ -140,7 +140,9 @@ class Disagg(msgspec.Struct):
                 "a reserved HiCache pool and does not fall back on exhaustion. "
                 "'none' keeps no backup: a retracted request is aborted with "
                 "503 for the client to retry. "
-                "If omitted, the backend is inferred from the decode KV pool."
+                "If omitted, the backend is inferred from the decode KV pool "
+                "and falls back to 'none' when host memory headroom is "
+                "insufficient."
             ),
             choices=["cpu_tensor", "host_pool", "none"],
         ),

@@ -389,5 +389,67 @@ class TestPinnedStaging(CustomTestCase):
         self.assertTrue(torch.equal(hm._pinned_inflight[0][0], cpu))
 
 
+class TestNpuCpuRetractionSizing(CustomTestCase):
+    def test_npu_static_pools_match_cpu_retraction_copy_bytes(self):
+        """NPUMHATokenToKVPool (non-FIA 5D layout) and combined
+        NPUMLATokenToKVPool (with index-K) must estimate exact copied row bytes
+        without reading layer or page dimensions as token rows."""
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+            NPUMHATokenToKVPool,
+            NPUMLATokenToKVPool,
+        )
+        from sglang.srt.mem_cache import hicache_auto_size as sizing
+        from sglang.srt.runtime_context import get_parallel
+
+        npu_mha = NPUMHATokenToKVPool(
+            size=512,
+            page_size=128,
+            dtype=torch.float16,
+            head_num=2,
+            head_dim=16,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        fake_npu = SimpleNamespace(synchronize=lambda: None)
+        with patch.object(torch, "npu", fake_npu, create=True):
+            mha_snap = npu_mha.get_cpu_copy(torch.arange(1, 129, dtype=torch.int64))
+        actual_npu_mha = sum(
+            t.nbytes for layer in mha_snap for chunk in layer for t in chunk
+        )
+        self.assertEqual(
+            sizing._view_cpu_retraction_bytes(npu_mha, 128), actual_npu_mha
+        )
+
+        with get_parallel().override(
+            dcp_enabled=False, attn_dcp_size=1, attn_dcp_rank=0
+        ):
+            npu_mla = NPUMLATokenToKVPool(
+                size=512,
+                page_size=128,
+                dtype=torch.float16,
+                kv_lora_rank=16,
+                qk_rope_head_dim=16,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                index_head_dim=32,
+                index_kpool=1,
+                use_combined_kv_buffer=True,
+            )
+            with patch.object(torch, "npu", fake_npu, create=True):
+                mla_snap = npu_mla.get_cpu_copy(torch.arange(1, 129, dtype=torch.int64))
+            actual_npu_mla = sum(
+                t.nbytes
+                for group in (mla_snap["kv"], mla_snap["index"])
+                for layer in group
+                for chunk in layer
+                for t in chunk
+            )
+            self.assertEqual(
+                sizing._view_cpu_retraction_bytes(npu_mla, 128), actual_npu_mla
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
