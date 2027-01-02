@@ -145,30 +145,42 @@ class NPULayerSplitMixin:
                 )
             )
         st = self._ls_states[kind]
-        st.pending_dests = dests
-        st.pending_index = index
         if wait:
             for w in works:
-                w.wait()
+                if w is not None:
+                    w.wait()
             if not is_owner:
                 self._split_unpack_after_broadcast(kind, layer_id, index, dests)
+        else:
+            st.pending_dests = dests
+            st.pending_index = index
         return works
 
     def _finalize_pending_kind(
-        self, kind: str, *, set_remote_layer_id: bool = True, wait_works: bool = True
+        self,
+        kind: str,
+        *,
+        set_remote_layer_id: bool = True,
+        wait_works: bool = True,
+        unpack: bool = True,
     ) -> None:
         st = self._ls_states[kind]
         if not st.pending_remote_broadcast:
             return
         # Wait the async kick handles before any main-stream use of the
         # scratch (set-side scatter / get-side read) or of the owner's src
-        # buffer (the layer set overwrites the broadcast's source).
+        # buffer (the layer set overwrites the broadcast's source), and
+        # before releasing ``st.pending_dests`` so in-flight collectives
+        # never race with temporary buffer deallocation.
         if wait_works:
             for w in st.works:
                 if w is not None:
                     w.wait()
-            if self.layer_shard_rank != self._get_layer_owner_rank(
-                st.pending_remote_layer_id
+            if (
+                unpack
+                and st.pending_remote_layer_id is not None
+                and self.layer_shard_rank
+                != self._get_layer_owner_rank(st.pending_remote_layer_id)
             ):
                 self._split_unpack_after_broadcast(
                     kind,
@@ -178,6 +190,7 @@ class NPULayerSplitMixin:
                 )
         st.works = []
         st.pending_dests = []
+        st.pending_index = None
         st.pending_remote_broadcast = False
         if set_remote_layer_id and st.pending_remote_layer_id is not None:
             st.remote_layer_id = st.pending_remote_layer_id
@@ -198,8 +211,9 @@ class NPULayerSplitMixin:
         if st.remote_layer_id == layer_id:
             return
         if st.pending_remote_broadcast:
+            matching = st.pending_remote_layer_id == layer_id
             self._finalize_pending_kind(
-                kind, set_remote_layer_id=st.pending_remote_layer_id == layer_id
+                kind, set_remote_layer_id=matching, unpack=matching
             )
             if st.remote_layer_id == layer_id:
                 return
@@ -226,7 +240,7 @@ class NPULayerSplitMixin:
             if st.pending_remote_layer_id == layer_id:
                 return
             self._finalize_pending_kind(
-                kind, set_remote_layer_id=False, wait_works=False
+                kind, set_remote_layer_id=False, wait_works=True, unpack=False
             )
         if layer_transfer_counter is not None and layer_transfer_idx is not None:
             layer_transfer_counter.wait_until(layer_transfer_idx)

@@ -726,6 +726,7 @@ class TestFinalizeAndPrefetchKv(CustomTestCase):
         st.pending_remote_layer_id = 3
         st.works = [stale]
         pool.prefetch_kv_buffer(7, used_bound=5)
+        self.assertTrue(stale.waited)
         self.assertEqual(pool.kicks, [(KIND_KV, 7, 5)])
         self.assertEqual(st.pending_remote_layer_id, 7)
         self.assertEqual(st.works, [])

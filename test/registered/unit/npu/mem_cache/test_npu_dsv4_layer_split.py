@@ -1,9 +1,11 @@
 """CPU unit tests for the NPU DSV4 cache layer-split pool."""
 
 import contextlib
+import gc
 import importlib.machinery
 import sys
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -575,6 +577,102 @@ class TestPatchWrite(CustomTestCase):
         )
         self.assertFalse(st.pending_remote_broadcast)
         self.assertEqual(st.remote_layer_id, 6)
+
+    def test_superseded_prefetch_waits_and_preserves_scratch(self):
+        """Superseding a pending prefetch waits on its async work handles while
+        temporary broadcast buffers stay alive, without unpacking over scratch."""
+        pool = _make_pool(shard_rank=1, shard_size=4)
+        pool.set_live_pages({KIND_SWA: torch.tensor([1, 3])})
+        st = pool._split_state(KIND_SWA)
+
+        # Seed non-owned layer 7 into the scratch via full-gather.
+        cached = torch.full((1, 1, 6), 3.0)
+        pool.set_swa_buffer(7, torch.tensor([9]), cached, cp_gathered_full=True)
+        self.assertEqual(st.remote_layer_id, 7)
+
+        payload_l6 = torch.full((2, *pool._split_scratch(KIND_SWA).shape[1:]), 5.0)
+        works = []
+        dest_refs = []
+
+        class _CheckingWork:
+            def __init__(self, ref):
+                self.ref = ref
+                self.waited = False
+                self.alive_at_wait = False
+
+            def wait(self):
+                self.waited = True
+                gc.collect()
+                self.alive_at_wait = self.ref() is not None
+
+        def _deliver(tensor, *, src, group, async_op):
+            if not works:
+                tensor.copy_(payload_l6)
+            ref = weakref.ref(tensor)
+            dest_refs.append(ref)
+            w = _CheckingWork(ref)
+            works.append(w)
+            return w
+
+        self._bcast_patch.stop()
+        self._bcast_patch = patch.object(
+            torch.distributed, "broadcast", _deliver, create=True
+        )
+        self._bcast_patch.start()
+
+        # Kick non-owned layer 6 (ratio 0 -> SWA), then supersede with layer 9.
+        pool.prefetch_layer(6)
+        self.assertEqual(st.pending_remote_layer_id, 6)
+        pool.prefetch_layer(9)
+
+        self.assertTrue(works[0].waited)
+        self.assertTrue(works[0].alive_at_wait)
+        gc.collect()
+        self.assertIsNone(dest_refs[0]())
+        self.assertEqual(st.pending_remote_layer_id, 9)
+        self.assertEqual(st.remote_layer_id, 7)
+        scratch = pool._split_scratch(KIND_SWA)
+        self.assertTrue(torch.equal(scratch.flatten(0, 1)[9], cached[0]))
+        self.assertEqual(scratch[3].abs().sum().item(), 0.0)
+
+    def test_ensure_remote_mismatch_waits_without_unpack_and_clears_pending(self):
+        """A mismatched pending broadcast is waited on without unpacking into
+        scratch, and synchronous fallback does not retain temporary buffers."""
+        pool = _make_pool(shard_rank=1, shard_size=4)
+        pool.set_live_pages({KIND_SWA: torch.tensor([2, 5])})
+        st = pool._split_state(KIND_SWA)
+        payload_l6 = torch.full((2, *pool._split_scratch(KIND_SWA).shape[1:]), 5.0)
+        works = []
+        dest_refs = []
+
+        def _deliver(tensor, *, src, group, async_op):
+            if not works:
+                tensor.copy_(payload_l6)
+            dest_refs.append(weakref.ref(tensor))
+            w = _FakeWork()
+            works.append(w)
+            return w
+
+        self._bcast_patch.stop()
+        self._bcast_patch = patch.object(
+            torch.distributed, "broadcast", _deliver, create=True
+        )
+        self._bcast_patch.start()
+
+        # Kick non-owned layer 6, then materialize owned layer 4 (mismatch).
+        pool.prefetch_layer(6)
+        pool._ensure_remote_kind(KIND_SWA, 4)
+
+        self.assertTrue(works[0].waited)
+        self.assertTrue(works[1].waited)
+        self.assertEqual(st.remote_layer_id, 4)
+        self.assertFalse(st.pending_remote_broadcast)
+        self.assertEqual(st.pending_dests, [])
+        self.assertIsNone(st.pending_index)
+        gc.collect()
+        self.assertIsNone(dest_refs[0]())
+        self.assertIsNone(dest_refs[1]())
+        self.assertEqual(pool._split_scratch(KIND_SWA).abs().sum().item(), 0.0)
 
     def test_compute_broadcast_pages(self):
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_cache_layer_split import (
