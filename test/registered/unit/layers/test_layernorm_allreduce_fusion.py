@@ -11,6 +11,7 @@ import torch
 
 from sglang.srt.distributed import communication_op
 from sglang.srt.layers import flashinfer_comm_fusion, layernorm
+from sglang.srt.layers.communication import pcie_ar_fusion
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.runtime_context import get_parallel
@@ -165,6 +166,141 @@ class TestDeclinedFusedAllReduceNorm(CustomTestCase):
 
             torch.testing.assert_close(residual, residual_before)
             torch.testing.assert_close(residual_out, residual_before + x * PEERS)
+
+    def test_declined_kernel_runs_rmsnorm_forward_hooks(self):
+        reduced = []
+        hook_calls = []
+        with declined_fused_kernel(reduced, moe_ep_size=1, moe_tp_size=4):
+            norm = rmsnorm()
+
+            def stamp_hook(_mod, _inp, output):
+                hook_calls.append(1)
+                out_tensor, res_tensor = output
+                out_patched = out_tensor.clone()
+                out_patched[0, 0] = 113.0
+                return out_patched, res_tensor
+
+            norm.register_forward_hook(stamp_hook)
+            self.assertFalse(pcie_ar_fusion._is_standard_rmsnorm_module(norm))
+
+            x, residual = torch.randn(3, HIDDEN), torch.randn(3, HIDDEN)
+            expected = norm.forward_native(x * PEERS, residual.clone())
+            out, residual_out = norm.forward_with_allreduce_fusion(
+                x, residual, use_attn_tp_group=True
+            )
+
+            self.assertEqual(reduced, ["attn_tp"])
+            self.assertEqual(len(hook_calls), 1)
+            self.assertEqual(float(out[0, 0].item()), 113.0)
+            torch.testing.assert_close(out[1:], expected[0][1:])
+            torch.testing.assert_close(residual_out, expected[1])
+
+
+class TestPciePushArFusionRouting(CustomTestCase):
+    def test_detect_pcie_topology_and_thresholds(self):
+        # 8-GPU dual-switch 4+4 server: [0..3] under switch 0, [4..7] under switch 1.
+        def fake_switch(devs):
+            s = set(devs)
+            return s.issubset({0, 1, 2, 3}) or s.issubset({4, 5, 6, 7})
+
+        with patch.object(
+            pcie_ar_fusion, "_all_under_pcie_switch", side_effect=fake_switch
+        ):
+            self.assertEqual(pcie_ar_fusion.detect_pcie_topology([0, 1]), (2, True))
+            self.assertEqual(pcie_ar_fusion.detect_pcie_topology([0, 4]), (2, False))
+            self.assertEqual(
+                pcie_ar_fusion.detect_pcie_topology([0, 1, 2, 3]), (4, True)
+            )
+            self.assertEqual(
+                pcie_ar_fusion.detect_pcie_topology([0, 1, 4, 5]), (2, False)
+            )
+            self.assertEqual(
+                pcie_ar_fusion.detect_pcie_topology([0, 1, 2, 3, 4, 5, 6, 7]),
+                (4, False),
+            )
+
+        self.assertEqual(pcie_ar_fusion.default_max_fused_bytes(2, 2, True), 512 * 1024)
+        self.assertEqual(pcie_ar_fusion.default_max_fused_bytes(4, 4, True), 256 * 1024)
+        self.assertEqual(
+            pcie_ar_fusion.default_max_fused_bytes(4, 2, False), 512 * 1024
+        )
+        self.assertEqual(
+            pcie_ar_fusion.default_max_fused_bytes(8, 4, False), 1024 * 1024
+        )
+
+    def test_workspace_selects_oneshot_then_island(self):
+        ws = pcie_ar_fusion.PciePushArWorkspace(
+            rank=0,
+            world_size=8,
+            island_size=4,
+            switch_fabric=False,
+            slab_ptrs=[0] * 8,
+            own_ptr=0,
+            phase_bytes=9 * 256 * 1024,
+            oneshot_slot_bytes=64 * 1024,
+            island_slot_bytes=256 * 1024,
+            oneshot_max_bytes=4 * 1024,
+            max_fused_bytes=1024 * 1024,
+            device=torch.device("cpu"),
+        )
+        # Single-row M=1 at H=2048 (4 KiB) takes 1-hop 1-shot push; >= 8 KiB takes 4+4 island routing.
+        self.assertEqual(ws.select_mode(4096), (8, 64 * 1024))
+        self.assertEqual(ws.select_mode(8 * 1024), (4, 256 * 1024))
+        self.assertEqual(ws.select_mode(32 * 1024), (4, 256 * 1024))
+        self.assertEqual(ws.select_mode(256 * 1024), (4, 256 * 1024))
+
+    def test_applies_predicate_and_norm_guards(self):
+        ws = pcie_ar_fusion.PciePushArWorkspace(
+            rank=0,
+            world_size=4,
+            island_size=4,
+            switch_fabric=True,
+            slab_ptrs=[0] * 4,
+            own_ptr=0,
+            phase_bytes=4 * 1024 * 1024,
+            oneshot_slot_bytes=1024 * 1024,
+            island_slot_bytes=1024 * 1024,
+            oneshot_max_bytes=256 * 1024,
+            max_fused_bytes=256 * 1024,
+            device=torch.device("cpu"),
+        )
+        x_ok = torch.zeros(32, 2048, dtype=torch.bfloat16)  # 128 KiB <= 256 KiB
+        x_big = torch.zeros(128, 2048, dtype=torch.bfloat16)  # 512 KiB > 256 KiB
+        with (
+            patch.object(pcie_ar_fusion, "_is_cuda", True),
+            patch.object(pcie_ar_fusion, "is_dp_attention_enabled", return_value=False),
+            patch.object(
+                pcie_ar_fusion, "_workspace_store", return_value={"attn_tp": ws}
+            ),
+            patch.object(
+                pcie_ar_fusion.ar_fusion, "fused_push_plane_allowed", return_value=True
+            ),
+        ):
+            self.assertTrue(
+                pcie_ar_fusion.pcie_push_ar_fusion_applies(x_ok, use_attn_tp_group=True)
+            )
+            self.assertFalse(
+                pcie_ar_fusion.pcie_push_ar_fusion_applies(
+                    x_big, use_attn_tp_group=True
+                )
+            )
+            self.assertFalse(
+                pcie_ar_fusion.pcie_push_ar_fusion_applies(
+                    x_ok, use_attn_tp_group=False
+                )
+            )
+
+        norm = RMSNorm(256)
+        self.assertTrue(pcie_ar_fusion._is_standard_rmsnorm_module(norm))
+        self.assertFalse(
+            pcie_ar_fusion._is_standard_rmsnorm_module(RMSNorm(256, force_native=True))
+        )
+        hook_handle = norm.register_forward_hook(lambda *_a: None)
+        self.assertFalse(pcie_ar_fusion._is_standard_rmsnorm_module(norm))
+        hook_handle.remove()
+        self.assertTrue(pcie_ar_fusion._is_standard_rmsnorm_module(norm))
+        norm.fp32_residual = True
+        self.assertFalse(pcie_ar_fusion._is_standard_rmsnorm_module(norm))
 
 
 if __name__ == "__main__":

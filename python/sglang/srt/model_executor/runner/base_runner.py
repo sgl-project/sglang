@@ -299,6 +299,7 @@ class BaseRunner(ABC):
         attach_flashinfer_managed_autotune_cache(mr)
 
         self._pre_initialize_flashinfer_allreduce_workspace()
+        self._pre_initialize_pcie_push_ar_workspace()
         self._pre_initialize_fi_a2a_workspace()
         self._pre_initialize_dcp_push_combine()
         self._pre_initialize_pcie_ipc_workspace()
@@ -467,6 +468,21 @@ class BaseRunner(ABC):
             max_token_num=FUSE_ALLREDUCE_MAX_BATCH_SIZE,
             hidden_dim=mr.model_config.hidden_size,
             dtype=mr.dtype,
+        )
+
+    def _pre_initialize_pcie_push_ar_workspace(self) -> None:
+        """Allocate PCIe P2P push AR+RMSNorm Lamport workspaces before CG capture."""
+        mr = self.model_runner
+        if mr.is_draft_worker:
+            return
+        from sglang.srt.layers.communication.pcie_ar_fusion import (
+            pre_initialize_pcie_push_ar_workspaces,
+        )
+
+        pre_initialize_pcie_push_ar_workspaces(
+            hidden_dim=mr.model_config.hidden_size,
+            dtype=mr.dtype,
+            device=torch.device(f"cuda:{mr.gpu_id}"),
         )
 
     def _pre_initialize_fi_a2a_workspace(self):

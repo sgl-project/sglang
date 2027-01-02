@@ -20,6 +20,9 @@ from typing import Callable, Optional, Tuple
 
 import torch
 
+from sglang.srt.layers.communication.pcie_ar_fusion import (
+    pcie_push_ar_fusion_applies,
+)
 from sglang.srt.layers.layer_boundary.contracts import FfnInputFusion
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
@@ -106,6 +109,9 @@ def fused_attn_input(
     if not (
         aiter_ar_fusion_applies(hidden_states, forward_batch)
         or flashinfer_ar_fusion_applies(hidden_states.shape[0])
+        or pcie_push_ar_fusion_applies(
+            hidden_states, forward_batch, use_attn_tp_group=False
+        )
     ):
         return None
     if fuses_quant:
@@ -184,7 +190,10 @@ def flashinfer_preserves_residual(value, forward_batch):
     return (
         not _use_aiter
         and get_parallel().attn_tp_size > 1
-        and flashinfer_ar_fusion_applies(value.shape[0])
+        and (
+            flashinfer_ar_fusion_applies(value.shape[0])
+            or pcie_push_ar_fusion_applies(value, forward_batch, use_attn_tp_group=True)
+        )
     )
 
 
@@ -196,11 +205,14 @@ def fused_ffn_input(
     *,
     use_attn_tp_group: bool = True,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """The attention-TP all-reduce, residual add and norm in one aiter or
-    flashinfer kernel; None when neither takes the batch."""
+    """The attention-TP all-reduce, residual add and norm in one aiter,
+    PCIe push, or flashinfer kernel; None when none takes the batch."""
     if not (
         aiter_ar_fusion_applies(hidden_states, forward_batch)
         or flashinfer_ar_fusion_applies(hidden_states.shape[0])
+        or pcie_push_ar_fusion_applies(
+            hidden_states, forward_batch, use_attn_tp_group=use_attn_tp_group
+        )
     ):
         return None
     return plan.norm.forward_with_allreduce_fusion(
