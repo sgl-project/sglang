@@ -17,7 +17,7 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 # ── Unicode normalization ─────────────────────────────────────────────────────
 
@@ -206,11 +206,16 @@ def _parse_markdown_table(text: str) -> List[List[str]]:
     return rows
 
 
+_BBOX_RE = re.compile(r"\[\[\d+,\s*\d+,\s*\d+,\s*\d+\]\]")
+
+
 class _HTMLTableParser(HTMLParser):
     """Minimal HTML table parser (does not handle colspan/rowspan)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, implicit_ends: bool = False) -> None:
         super().__init__()
+        self._implicit_ends = implicit_ends
+        self._in_row = False
         self.rows: List[List[str]] = []
         self._current_row: List[str] = []
         self._current_cell: str = ""
@@ -218,8 +223,13 @@ class _HTMLTableParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs) -> None:
         if tag == "tr":
+            if self._implicit_ends and self._in_row:
+                self.handle_endtag("tr")
+            self._in_row = True
             self._current_row = []
         elif tag in ("td", "th"):
+            if self._implicit_ends and self._in_cell:
+                self.handle_endtag("td")
             self._in_cell = True
             self._current_cell = ""
 
@@ -227,26 +237,45 @@ class _HTMLTableParser(HTMLParser):
         if tag in ("td", "th"):
             self._current_row.append(self._current_cell.strip())
             self._in_cell = False
-        elif tag == "tr" and self._current_row:
-            self.rows.append(self._current_row)
+        elif tag == "tr" or (self._implicit_ends and tag == "table" and self._in_row):
+            if self._implicit_ends and self._in_cell:
+                self.handle_endtag("td")
+            if self._current_row:
+                self.rows.append(self._current_row)
+            self._in_row = False
 
     def handle_data(self, data: str) -> None:
         if self._in_cell:
             self._current_cell += data
 
 
-def _extract_tables(ocr_output: str) -> List[List[List[str]]]:
-    """Extract all tables (HTML + Markdown) from OCR output."""
+def _extract_tables(
+    ocr_output: str, *, positional: bool = False
+) -> Tuple[List[List[List[str]]], List[str]]:
     tables: List[List[List[str]]] = []
+    flat_blocks: List[str] = []
 
-    # HTML tables
     for match in re.finditer(
-        r"<table[^>]*>.*?</table>", ocr_output, re.DOTALL | re.IGNORECASE
+        r"<table[^>]*>(.*?)</table>", ocr_output, re.DOTALL | re.IGNORECASE
     ):
-        parser = _HTMLTableParser()
-        parser.feed(match.group(0))
-        if parser.rows:
-            tables.append(parser.rows)
+        block = match.group(0)
+        parser = _HTMLTableParser(implicit_ends=positional)
+        parser.feed(block)
+        if not parser.rows:
+            flat_blocks.append(match.group(1))
+            continue
+        tables.append(parser.rows)
+
+        # Preserve the text fallback's spacing within cells, without losing their positions.
+        if positional:
+            spaced = re.sub(
+                r"<(?!/?(?:table|tr|th|td)\b)[^>]+>", " ", block, flags=re.IGNORECASE
+            )
+            spaced = _BBOX_RE.sub(" ", spaced)
+            if spaced != block:
+                parser = _HTMLTableParser(implicit_ends=True)
+                parser.feed(spaced)
+                tables.append(parser.rows)
 
     # Markdown tables
     md_pattern = re.compile(
@@ -257,7 +286,7 @@ def _extract_tables(ocr_output: str) -> List[List[List[str]]]:
         if len(rows) >= 2:  # At least header + one data row
             tables.append(rows)
 
-    return tables
+    return tables, flat_blocks
 
 
 def eval_table_flat(test: dict, ocr_output: str) -> bool:
@@ -289,7 +318,8 @@ def eval_table_flat(test: dict, ocr_output: str) -> bool:
     checks = [(d, v) for d, v in directional.items() if v is not None]
 
     # ── 1. Structured tables (HTML <tr>/<td> or Markdown) ────────────────────
-    for rows in _extract_tables(ocr_output):
+    tables, flat_blocks = _extract_tables(ocr_output, positional=True)
+    for rows in tables:
         if not rows:
             continue
         header_row = rows[0]
@@ -343,13 +373,10 @@ def eval_table_flat(test: dict, ocr_output: str) -> bool:
     # The model emits <table>AllCellsConcatenated</table> without <tr>/<td>.
     # Fall back to checking that cell + all non-null headings/neighbors appear
     # somewhere within the same table block.
-    flat_blocks = re.findall(
-        r"<table[^>]*>(.*?)</table>", ocr_output, re.DOTALL | re.IGNORECASE
-    )
     for flat_text in flat_blocks:
         # Strip any residual HTML tags (e.g. inline <br>) and bounding-box annotations
         flat_clean = re.sub(r"<[^>]+>", " ", flat_text)
-        flat_clean = re.sub(r"\[\[\d+,\s*\d+,\s*\d+,\s*\d+\]\]", " ", flat_clean)
+        flat_clean = _BBOX_RE.sub(" ", flat_clean)
         if not fuzzy_contains(cell_text, flat_clean, threshold=0.85):
             continue
         if top_heading is not None and not fuzzy_contains(
@@ -399,7 +426,8 @@ def eval_table_accuracy(test: dict, ocr_output: str) -> bool:
     neighbor_text = test.get("neighbor_text", "")
     relationship = test.get("relationship", "")
 
-    for rows in _extract_tables(ocr_output):
+    tables, _ = _extract_tables(ocr_output)
+    for rows in tables:
         for r_idx, row in enumerate(rows):
             for c_idx, cell in enumerate(row):
                 if not fuzzy_contains(cell_text, cell, threshold=0.88):
