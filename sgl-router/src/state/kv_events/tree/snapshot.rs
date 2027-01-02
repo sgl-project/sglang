@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use super::{add_tiers, now_millis, shard_of, tally_tiers, HashTree, KvWorkerId, NodeId};
+use super::{
+    now_millis, shard_of, tally_tiers, HashTree, KvWorkerId, NodeId, TreeState, WorkerIdx,
+};
 use super::{TierCounts, Tiers, N_SHARDS, ROOT_ID};
 
 /// One node of a tree snapshot, as produced by
@@ -239,10 +241,11 @@ impl HashTree {
             // own children, which are chain roots.
             let mut stack: Vec<(NodeId, Option<u32>)> = {
                 let st = shard.read();
-                st.nodes
-                    .get(&ROOT_ID)
-                    .map(|root| root.children.values().map(|&id| (id, None)).collect())
-                    .unwrap_or_default()
+                let mut roots = Vec::new();
+                if let Some(root) = st.nodes.get(&ROOT_ID) {
+                    root.children.for_each_value(|id| roots.push((id, None)));
+                }
+                roots
             };
             while !stack.is_empty() {
                 let st = shard.read();
@@ -254,7 +257,8 @@ impl HashTree {
                         continue;
                     };
                     carriers.clear();
-                    carriers.extend(node.workers.iter().map(|(w, tiers)| {
+                    node.workers.for_each(|w_idx, tiers| {
+                        let w = st.workers.resolve(w_idx);
                         let idx = match worker_index.get(w) {
                             Some(&idx) => idx,
                             None => {
@@ -264,8 +268,8 @@ impl HashTree {
                                 idx
                             }
                         };
-                        (idx, tiers.bits())
-                    }));
+                        carriers.push((idx, tiers.bits()));
+                    });
                     // Deterministic order; tiers ride along.
                     carriers.sort_unstable();
                     let (workers, tiers): (Vec<u32>, Vec<u8>) = carriers.iter().copied().unzip();
@@ -277,9 +281,8 @@ impl HashTree {
                         workers,
                         tiers,
                     });
-                    for &child in node.children.values() {
-                        stack.push((child, Some(my_idx)));
-                    }
+                    node.children
+                        .for_each_value(|child| stack.push((child, Some(my_idx))));
                 }
             }
         }
@@ -394,8 +397,13 @@ impl HashTree {
         let now = now_millis();
         let _writer = self.writer.lock();
         for (shard_idx, bucket) in buckets.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut interned_workers: Vec<Option<WorkerIdx>> = vec![None; worker_table.len()];
             for chunk in bucket.chunks(SNAPSHOT_LOCK_CHUNK) {
                 booked.fill(TierCounts::default());
+                interned_workers.fill(None);
                 let mut failed: Option<RestoreError> = None;
                 let mut st = self.shards[shard_idx].write();
                 for &ri in chunk {
@@ -410,19 +418,24 @@ impl HashTree {
                         failed = Some(RestoreError::TreeInvariant { index: i });
                         break;
                     };
-                    if let Some(node) = st.nodes.get_mut(&id) {
-                        // Only a fresh node: on a populated one `reserve`
-                        // would grow capacity for carriers it already holds.
-                        if node.workers.is_empty() {
-                            node.workers.reserve(rec.workers.len());
-                        }
+                    let TreeState {
+                        nodes: ref mut shard_nodes,
+                        workers: ref mut shard_workers,
+                        ..
+                    } = *st;
+                    if let Some(node) = shard_nodes.get_mut(&id) {
                         for (k, &w) in rec.workers.iter().enumerate() {
                             let tiers = rec.carrier_tiers(k);
                             if tiers.is_empty() {
                                 continue;
                             }
-                            let added =
-                                add_tiers(&mut node.workers, &worker_table[w as usize], tiers);
+                            let idx = *interned_workers[w as usize].get_or_insert_with(|| {
+                                shard_workers.intern(&worker_table[w as usize])
+                            });
+                            let (added, newly_present) = node.workers.add_tiers(idx, tiers);
+                            if newly_present {
+                                shard_workers.add_ref(idx);
+                            }
                             tally_tiers(&mut booked[w as usize], added);
                         }
                         node.last_used.store(now, Ordering::Relaxed);
@@ -433,8 +446,10 @@ impl HashTree {
                 // this chunk did apply are already in the nodes, so bailing
                 // without booking would leave the occupancy gauge permanently
                 // short by exactly those.
-                for (worker, delta) in worker_table.iter().zip(&booked) {
-                    st.account_add(worker, *delta);
+                for (w, delta) in booked.iter().enumerate() {
+                    if let Some(idx) = interned_workers[w] {
+                        st.account_add_idx(idx, *delta);
+                    }
                 }
                 drop(st);
                 if let Some(e) = failed {

@@ -397,28 +397,455 @@ fn tally_tiers(counts: &mut TierCounts, bits: Tiers) {
     }
 }
 
-/// Add `tiers` to `worker`'s hold in `carriers`, creating the entry on first
-/// sight, and return the bits that were newly set. One lookup on the re-store
-/// path — under a hierarchical cache the host backup of a chain the worker
-/// already holds on device, the common case — and two on first sight. Never
-/// leaves an entry with no bits, which [`TreeState::remove`] relies on.
-fn add_tiers(
-    carriers: &mut HashMap<KvWorkerId, Tiers>,
-    worker: &KvWorkerId,
-    tiers: Tiers,
-) -> Tiers {
-    match carriers.get_mut(worker) {
-        Some(held) => {
-            let added = tiers.difference(*held);
-            held.insert(tiers);
-            added
+/// Shard-local interned handle for a [`KvWorkerId`], keeping `String` URLs
+/// out of per-node maps and replacing SipHash over strings with `u32` FxHash.
+type WorkerIdx = u32;
+
+#[derive(Debug, Default)]
+struct WorkerInterner {
+    to_idx: FxHashMap<KvWorkerId, WorkerIdx>,
+    /// Each live slot stores `(worker, node_refs)` where `node_refs` is the
+    /// exact count of non-root nodes currently referencing this slot. A slot
+    /// is reclaimed as soon as `node_refs` reaches zero, independent of
+    /// occupancy bookkeeping.
+    slots: Vec<Option<(KvWorkerId, usize)>>,
+    free: Vec<WorkerIdx>,
+}
+
+impl WorkerInterner {
+    fn intern(&mut self, worker: &KvWorkerId) -> WorkerIdx {
+        if let Some(&idx) = self.to_idx.get(worker) {
+            return idx;
         }
-        None => {
-            carriers.insert(worker.clone(), tiers);
-            tiers
+        let idx = if let Some(reused) = self.free.pop() {
+            self.slots[reused as usize] = Some((worker.clone(), 0));
+            reused
+        } else {
+            let idx = u32::try_from(self.slots.len()).expect("worker table overflow");
+            self.slots.push(Some((worker.clone(), 0)));
+            idx
+        };
+        self.to_idx.insert(worker.clone(), idx);
+        idx
+    }
+
+    #[inline]
+    fn get_idx(&self, worker: &KvWorkerId) -> Option<WorkerIdx> {
+        self.to_idx.get(worker).copied()
+    }
+
+    #[inline]
+    fn resolve(&self, idx: WorkerIdx) -> &KvWorkerId {
+        &self.slots[idx as usize]
+            .as_ref()
+            .expect("live WorkerIdx must resolve to an interned worker")
+            .0
+    }
+
+    #[inline]
+    fn add_ref(&mut self, idx: WorkerIdx) {
+        if let Some((_, refs)) = self.slots[idx as usize].as_mut() {
+            *refs += 1;
+        }
+    }
+
+    /// Decrements `node_refs` by `count` and reclaims the slot when it hits 0.
+    fn dec_refs(&mut self, idx: WorkerIdx, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let should_release = if let Some((_, refs)) = self.slots[idx as usize].as_mut() {
+            *refs = refs.saturating_sub(count);
+            *refs == 0
+        } else {
+            false
+        };
+        if should_release {
+            self.release_slot(idx);
+        }
+    }
+
+    fn release_if_unused(&mut self, idx: WorkerIdx) {
+        if self.slots[idx as usize]
+            .as_ref()
+            .is_some_and(|(_, refs)| *refs == 0)
+        {
+            self.release_slot(idx);
+        }
+    }
+
+    fn release_slot(&mut self, idx: WorkerIdx) {
+        if let Some((worker, _)) = self.slots[idx as usize].take() {
+            self.to_idx.remove(&worker);
+            self.free.push(idx);
         }
     }
 }
+
+/// Compact per-node carrier set: 0 heap allocations for single-worker nodes
+/// (the common case in a radix tree) and a `Box<FxHashMap>` for shared blocks,
+/// demoting back to `Single` or `Empty` as carriers leave.
+#[derive(Debug, Default)]
+enum CompactWorkers {
+    #[default]
+    Empty,
+    Single(WorkerIdx, Tiers),
+    Map(Box<FxHashMap<WorkerIdx, Tiers>>),
+}
+
+impl CompactWorkers {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, _) => false,
+            Self::Map(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, worker: WorkerIdx) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Single(w, _) => *w == worker,
+            Self::Map(map) => map.contains_key(&worker),
+        }
+    }
+
+    /// Add `tiers` to `worker`'s hold, creating the entry on first sight, and
+    /// return `(newly_set_bits, newly_present_on_node)`. Never leaves an entry
+    /// with no bits.
+    fn add_tiers(&mut self, worker: WorkerIdx, tiers: Tiers) -> (Tiers, bool) {
+        if tiers.is_empty() {
+            return (Tiers::default(), false);
+        }
+        match self {
+            Self::Empty => {
+                *self = Self::Single(worker, tiers);
+                (tiers, true)
+            }
+            Self::Single(existing, held) => {
+                if *existing == worker {
+                    let added = tiers.difference(*held);
+                    held.insert(tiers);
+                    (added, false)
+                } else {
+                    let prev_worker = *existing;
+                    let prev_tiers = *held;
+                    let mut map = FxHashMap::with_capacity_and_hasher(2, Default::default());
+                    map.insert(prev_worker, prev_tiers);
+                    map.insert(worker, tiers);
+                    *self = Self::Map(Box::new(map));
+                    (tiers, true)
+                }
+            }
+            Self::Map(map) => match map.get_mut(&worker) {
+                Some(held) => {
+                    let added = tiers.difference(*held);
+                    held.insert(tiers);
+                    (added, false)
+                }
+                None => {
+                    map.insert(worker, tiers);
+                    (tiers, true)
+                }
+            },
+        }
+    }
+
+    fn demote_if_small(&mut self) {
+        if let Self::Map(map) = self {
+            if map.is_empty() {
+                *self = Self::Empty;
+            } else if map.len() == 1 {
+                let (&w, &t) = map.iter().next().unwrap();
+                *self = Self::Single(w, t);
+            }
+        }
+    }
+
+    /// Removes `tiers` from `worker`'s hold; returns `(released_bits, removed_from_node)`.
+    fn remove_tiers(&mut self, worker: WorkerIdx, tiers: Tiers) -> (Tiers, bool) {
+        match self {
+            Self::Empty => (Tiers::default(), false),
+            Self::Single(existing, held) => {
+                if *existing != worker {
+                    return (Tiers::default(), false);
+                }
+                let released = held.intersection(tiers);
+                held.remove(tiers);
+                if held.is_empty() {
+                    *self = Self::Empty;
+                    (released, true)
+                } else {
+                    (released, false)
+                }
+            }
+            Self::Map(map) => {
+                let mut released = Tiers::default();
+                let mut departed = false;
+                if let Some(held) = map.get_mut(&worker) {
+                    released = held.intersection(tiers);
+                    held.remove(tiers);
+                    if held.is_empty() {
+                        map.remove(&worker);
+                        departed = true;
+                    }
+                }
+                self.demote_if_small();
+                (released, departed)
+            }
+        }
+    }
+
+    fn remove(&mut self, worker: WorkerIdx) -> Option<Tiers> {
+        match self {
+            Self::Empty => None,
+            Self::Single(existing, held) => {
+                if *existing == worker {
+                    let prev = *held;
+                    *self = Self::Empty;
+                    Some(prev)
+                } else {
+                    None
+                }
+            }
+            Self::Map(map) => {
+                let removed = map.remove(&worker);
+                self.demote_if_small();
+                removed
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(WorkerIdx, Tiers)) {
+        match self {
+            Self::Empty => {}
+            Self::Single(w, t) => f(*w, *t),
+            Self::Map(map) => {
+                for (&w, &t) in map.iter() {
+                    f(w, t);
+                }
+            }
+        }
+    }
+
+    fn to_worker_map(&self, interner: &WorkerInterner) -> HashMap<KvWorkerId, Tiers> {
+        match self {
+            Self::Empty => HashMap::new(),
+            Self::Single(w, t) => {
+                let mut out = HashMap::with_capacity(1);
+                out.insert(interner.resolve(*w).clone(), *t);
+                out
+            }
+            Self::Map(map) => {
+                let mut out = HashMap::with_capacity(map.len());
+                for (&w, &t) in map.iter() {
+                    out.insert(interner.resolve(w).clone(), t);
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Compact per-node child map: 0 heap allocations for leaves and linear chains.
+#[derive(Debug, Default)]
+enum CompactChildren {
+    #[default]
+    Empty,
+    Single(i64, NodeId),
+    Map(Box<FxHashMap<i64, NodeId>>),
+}
+
+impl CompactChildren {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, _) => false,
+            Self::Map(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: i64) -> Option<NodeId> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, v) => (*k == key).then_some(*v),
+            Self::Map(map) => map.get(&key).copied(),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: i64) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert(&mut self, key: i64, value: NodeId) {
+        match self {
+            Self::Empty => *self = Self::Single(key, value),
+            Self::Single(existing_k, existing_v) => {
+                if *existing_k == key {
+                    *existing_v = value;
+                } else {
+                    let prev_k = *existing_k;
+                    let prev_v = *existing_v;
+                    let mut map = FxHashMap::with_capacity_and_hasher(2, Default::default());
+                    map.insert(prev_k, prev_v);
+                    map.insert(key, value);
+                    *self = Self::Map(Box::new(map));
+                }
+            }
+            Self::Map(map) => {
+                map.insert(key, value);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: i64) {
+        match self {
+            Self::Empty => {}
+            Self::Single(existing_k, _) => {
+                if *existing_k == key {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Map(map) => {
+                map.remove(&key);
+                if map.is_empty() {
+                    *self = Self::Empty;
+                } else if map.len() == 1 {
+                    let (&k, &v) = map.iter().next().unwrap();
+                    *self = Self::Single(k, v);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each_value(&self, mut f: impl FnMut(NodeId)) {
+        match self {
+            Self::Empty => {}
+            Self::Single(_, v) => f(*v),
+            Self::Map(map) => {
+                for &v in map.values() {
+                    f(v);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn keys_vec(&self) -> Vec<i64> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(k, _) => vec![*k],
+            Self::Map(map) => map.keys().copied().collect(),
+        }
+    }
+}
+
+/// Compact reverse-index entry: 0 heap allocations for unique block hashes.
+#[derive(Debug)]
+enum CompactNodeIds {
+    Single(NodeId),
+    Many(Box<FxHashSet<NodeId>>),
+}
+
+impl CompactNodeIds {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(_) => false,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn only(&self) -> Option<NodeId> {
+        match self {
+            Self::Single(id) => Some(*id),
+            Self::Many(set) if set.len() == 1 => set.iter().next().copied(),
+            Self::Many(_) => None,
+        }
+    }
+
+    fn insert(&mut self, id: NodeId) {
+        match self {
+            Self::Single(existing) => {
+                if *existing != id {
+                    let prev = *existing;
+                    let mut set = FxHashSet::with_capacity_and_hasher(2, Default::default());
+                    set.insert(prev);
+                    set.insert(id);
+                    *self = Self::Many(Box::new(set));
+                }
+            }
+            Self::Many(set) => {
+                set.insert(id);
+            }
+        }
+    }
+
+    /// Removes `id`; returns `true` when the entry becomes empty and should be
+    /// removed from `by_hash`.
+    #[must_use]
+    fn remove(&mut self, id: NodeId) -> bool {
+        match self {
+            Self::Single(existing) => *existing == id,
+            Self::Many(set) => {
+                set.remove(&id);
+                if set.is_empty() {
+                    true
+                } else {
+                    if set.len() == 1 {
+                        let only = *set.iter().next().unwrap();
+                        *self = Self::Single(only);
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn any(&self, mut f: impl FnMut(NodeId) -> bool) -> bool {
+        match self {
+            Self::Single(id) => f(*id),
+            Self::Many(set) => set.iter().copied().any(f),
+        }
+    }
+
+    #[inline]
+    fn find(&self, mut f: impl FnMut(NodeId) -> bool) -> Option<NodeId> {
+        match self {
+            Self::Single(id) => f(*id).then_some(*id),
+            Self::Many(set) => set.iter().copied().find(|&id| f(id)),
+        }
+    }
+
+    #[inline]
+    fn extend_into(&self, out: &mut Vec<NodeId>) {
+        match self {
+            Self::Single(id) => out.push(*id),
+            Self::Many(set) => out.extend(set.iter().copied()),
+        }
+    }
+}
+
+const _: () = assert!(size_of::<CompactWorkers>() <= 16);
+const _: () = assert!(size_of::<CompactChildren>() <= 24);
+const _: () = assert!(size_of::<CompactNodeIds>() <= 16);
 
 /// Result of [`HashTree::match_prefix`]. `Default` is the no-match result:
 /// zero depth, no carriers on any tier.
@@ -501,9 +928,9 @@ struct Node {
     /// Carriers of the chain ending here, each with the tiers it holds the
     /// block on. A carrier is dropped the moment its last tier bit clears;
     /// an entry with empty tiers never exists (see [`TreeState::insert`]).
-    workers: HashMap<KvWorkerId, Tiers>,
+    workers: CompactWorkers,
     /// Children keyed by next-block hash.
-    children: FxHashMap<i64, NodeId>,
+    children: CompactChildren,
     last_used: AtomicU64,
 }
 
@@ -513,8 +940,8 @@ impl Node {
             block_hash,
             parent_block_hash,
             parent: Some(parent),
-            workers: HashMap::new(),
-            children: FxHashMap::default(),
+            workers: CompactWorkers::Empty,
+            children: CompactChildren::Empty,
             last_used: AtomicU64::new(now_millis()),
         }
     }
@@ -552,13 +979,16 @@ struct ParentLink {
 #[derive(Debug)]
 struct TreeState {
     nodes: FxHashMap<NodeId, Node>,
-    by_hash: FxHashMap<i64, FxHashSet<NodeId>>,
+    by_hash: FxHashMap<i64, CompactNodeIds>,
     next_id: NodeId,
+    /// Shard-local worker interner so per-node maps store 4-byte `WorkerIdx`
+    /// handles instead of cloning `KvWorkerId` strings on every block.
+    workers: WorkerInterner,
     /// Nodes each carrier holds, per tier. Booked at every site where a
-    /// carrier's tier bits on a node change (`account_add` /
-    /// `account_remove`), so a scrape reads it without walking the tree. A
-    /// carrier holding nothing has no row.
-    occupancy: HashMap<KvWorkerId, TierCounts>,
+    /// carrier's tier bits on a node change (`account_add_idx` /
+    /// `account_remove_idx` / `account_remove_counts_idx`), so a scrape reads
+    /// it without walking the tree. A carrier holding nothing has no row.
+    occupancy: FxHashMap<WorkerIdx, TierCounts>,
     /// Times the occupancy bookkeeping contradicted itself, by reason. Both
     /// reasons mean the same class of bug — bits added without being booked —
     /// but the symptom the operator sees is a worker's
@@ -588,8 +1018,8 @@ impl TreeState {
                 block_hash: ROOT_HASH_SENTINEL,
                 parent_block_hash: None,
                 parent: None,
-                workers: HashMap::new(),
-                children: FxHashMap::default(),
+                workers: CompactWorkers::Empty,
+                children: CompactChildren::Empty,
                 last_used: AtomicU64::new(now_millis()),
             },
         );
@@ -597,7 +1027,8 @@ impl TreeState {
             nodes,
             by_hash: FxHashMap::default(),
             next_id: 1,
-            occupancy: HashMap::new(),
+            workers: WorkerInterner::default(),
+            occupancy: FxHashMap::default(),
             accounting_errors: [0; ACCOUNTING_REASONS.len()],
         }
     }
@@ -609,28 +1040,28 @@ impl TreeState {
     }
 
     /// Book `delta` nodes-per-tier newly held by `worker` — one row lookup
-    /// for a whole chain, which is how `insert` uses it.
-    fn account_add(&mut self, worker: &KvWorkerId, delta: TierCounts) {
+    /// per chain in `insert`, or per chunk-carrier in snapshot restore.
+    fn account_add_idx(&mut self, worker: WorkerIdx, delta: TierCounts) {
         if delta.iter().all(|&c| c == 0) {
             return;
         }
-        match self.occupancy.get_mut(worker) {
+        match self.occupancy.get_mut(&worker) {
             Some(counts) => {
                 for (acc, d) in counts.iter_mut().zip(delta) {
                     *acc += d;
                 }
             }
             None => {
-                self.occupancy.insert(worker.clone(), delta);
+                self.occupancy.insert(worker, delta);
             }
         }
     }
 
     /// Book one node's worth of `removed` tier bits `worker` no longer holds.
-    fn account_remove(&mut self, worker: &KvWorkerId, removed: Tiers) {
+    fn account_remove_idx(&mut self, worker: WorkerIdx, removed: Tiers) {
         let mut delta = TierCounts::default();
         tally_tiers(&mut delta, removed);
-        self.account_remove_counts(worker, delta);
+        self.account_remove_counts_idx(worker, delta);
     }
 
     /// Book `delta` nodes-per-tier `worker` no longer holds, dropping the
@@ -641,15 +1072,16 @@ impl TreeState {
     /// node would emit one `error!` per node on the failure path below, which
     /// is hundreds of thousands of lines written while holding the tree's
     /// write lock — every routing decision blocked behind a log flood.
-    fn account_remove_counts(&mut self, worker: &KvWorkerId, delta: TierCounts) {
+    fn account_remove_counts_idx(&mut self, worker: WorkerIdx, delta: TierCounts) {
         if delta.iter().all(|&c| c == 0) {
             return;
         }
-        let Some(counts) = self.occupancy.get_mut(worker) else {
+        let Some(counts) = self.occupancy.get_mut(&worker) else {
             self.accounting_errors[REASON_MISSING_ROW] += 1;
+            let resolved = self.workers.resolve(worker);
             error!(
-                worker = %worker.url,
-                dp_rank = worker.dp_rank,
+                worker = %resolved.url,
+                dp_rank = resolved.dp_rank,
                 "tree invariant violation: releasing tiers for a carrier with no occupancy row",
             );
             return;
@@ -672,7 +1104,7 @@ impl TreeState {
             );
         }
         if counts.iter().all(|&c| c == 0) {
-            self.occupancy.remove(worker);
+            self.occupancy.remove(&worker);
         }
     }
 
@@ -704,7 +1136,10 @@ impl TreeState {
             return None;
         };
         parent.children.insert(block_hash, id);
-        self.by_hash.entry(block_hash).or_default().insert(id);
+        self.by_hash
+            .entry(block_hash)
+            .and_modify(|ids| ids.insert(id))
+            .or_insert(CompactNodeIds::Single(id));
         Some(id)
     }
 
@@ -720,7 +1155,7 @@ impl TreeState {
         let existing = self
             .nodes
             .get(&parent_id)
-            .and_then(|n| n.children.get(&block_hash).copied());
+            .and_then(|n| n.children.get(block_hash));
         existing.or_else(|| self.create_child(parent_id, block_hash, parent_block_hash))
     }
 
@@ -745,7 +1180,12 @@ impl TreeState {
     /// here, and case 2 arrives pointing into this shard. The
     /// remaining root fallback is defence against a routing/local
     /// disagreement.
-    fn resolve_parent(&self, worker: &KvWorkerId, parent_hash: Option<i64>) -> NodeId {
+    fn resolve_parent(
+        &self,
+        worker: &KvWorkerId,
+        worker_idx: WorkerIdx,
+        parent_hash: Option<i64>,
+    ) -> NodeId {
         let Some(parent_hash) = parent_hash else {
             return ROOT_ID;
         };
@@ -761,14 +1201,12 @@ impl TreeState {
         // Only a carrier this worker holds: hanging the chain under another
         // worker's node would hide it from `prefix_depths`, which counts a
         // worker from level 1.
-        for &cand in candidates {
-            if self
-                .nodes
+        if let Some(cand) = candidates.find(|cand| {
+            self.nodes
                 .get(&cand)
-                .is_some_and(|n| n.workers.contains_key(worker))
-            {
-                return cand;
-            }
+                .is_some_and(|n| n.workers.contains(worker_idx))
+        }) {
+            return cand;
         }
         debug!(
             worker = %worker.url,
@@ -794,7 +1232,8 @@ impl TreeState {
         if block_hashes.is_empty() || tiers.is_empty() {
             return;
         }
-        let mut current = self.resolve_parent(worker, parent.attach);
+        let worker_idx = self.workers.intern(worker);
+        let mut current = self.resolve_parent(worker, worker_idx, parent.attach);
         let mut prev_hash = parent.breadcrumb;
         let now = now_millis();
         // Occupancy is booked once for the whole chain, not per block.
@@ -815,13 +1254,17 @@ impl TreeState {
                 );
                 break;
             };
-            let added = add_tiers(&mut child.workers, worker, tiers);
+            let (added, newly_present) = child.workers.add_tiers(worker_idx, tiers);
             child.last_used.store(now, Ordering::Relaxed);
+            if newly_present {
+                self.workers.add_ref(worker_idx);
+            }
             tally_tiers(&mut delta, added);
             current = child_id;
             prev_hash = Some(h);
         }
-        self.account_add(worker, delta);
+        self.account_add_idx(worker_idx, delta);
+        self.workers.release_if_unused(worker_idx);
     }
 
     /// Whether this shard's reverse index carries any of `block_hashes`, so
@@ -835,26 +1278,26 @@ impl TreeState {
     /// `block_hashes`. The worker leaves a node once no tier bit remains, and
     /// a node that becomes empty + childless is pruned.
     fn remove(&mut self, worker: &KvWorkerId, block_hashes: &[i64], tiers: Tiers) {
+        let Some(worker_idx) = self.workers.get_idx(worker) else {
+            return;
+        };
         // Collect all node ids to touch (fixed snapshot — avoids iterator
         // invalidation when pruning mutates `by_hash`).
         let mut targets: Vec<NodeId> = Vec::new();
         for h in block_hashes {
-            if let Some(set) = self.by_hash.get(h) {
-                targets.extend(set.iter().copied());
+            if let Some(ids) = self.by_hash.get(h) {
+                ids.extend_into(&mut targets);
             }
         }
+        let mut departed_nodes = 0usize;
         for id in targets {
             // Node may already be gone if a previous prune in this batch
             // cascaded through it — skip silently.
             let (prunable, released) = match self.nodes.get_mut(&id) {
                 Some(node) => {
-                    let mut released = Tiers::default();
-                    if let Some(held) = node.workers.get_mut(worker) {
-                        released = held.intersection(tiers);
-                        held.remove(tiers);
-                        if held.is_empty() {
-                            node.workers.remove(worker);
-                        }
+                    let (released, departed) = node.workers.remove_tiers(worker_idx, tiers);
+                    if departed {
+                        departed_nodes += 1;
                     }
                     (
                         node.workers.is_empty() && node.children.is_empty(),
@@ -863,14 +1306,18 @@ impl TreeState {
                 }
                 None => (false, Tiers::default()),
             };
-            self.account_remove(worker, released);
+            self.account_remove_idx(worker_idx, released);
             if prunable {
                 self.prune_cascade(id);
             }
         }
+        self.workers.dec_refs(worker_idx, departed_nodes);
     }
 
     fn clear_worker(&mut self, worker: &KvWorkerId) {
+        let Some(worker_idx) = self.workers.get_idx(worker) else {
+            return;
+        };
         // Snapshot ids before mutation.
         let ids: Vec<NodeId> = self
             .nodes
@@ -880,22 +1327,31 @@ impl TreeState {
             .collect();
         let mut prune_candidates: Vec<NodeId> = Vec::new();
         // Accumulated over every node, then booked once — see
-        // `account_remove_counts`.
+        // `account_remove_counts_idx`.
         let mut delta = TierCounts::default();
+        let mut departed_nodes = 0usize;
         for id in ids {
             let removed = self.nodes.get_mut(&id).and_then(|node| {
                 node.workers
-                    .remove(worker)
+                    .remove(worker_idx)
                     .map(|held| (held, node.workers.is_empty() && node.children.is_empty()))
             });
             if let Some((held, prunable)) = removed {
+                departed_nodes += 1;
                 tally_tiers(&mut delta, held);
                 if prunable {
                     prune_candidates.push(id);
                 }
             }
         }
-        self.account_remove_counts(worker, delta);
+        self.account_remove_counts_idx(worker_idx, delta);
+        debug_assert!(
+            !self.occupancy.contains_key(&worker_idx),
+            "occupancy row remained after clearing every node for worker",
+        );
+        self.occupancy.remove(&worker_idx);
+        self.workers.dec_refs(worker_idx, departed_nodes);
+        self.workers.release_if_unused(worker_idx);
         for id in prune_candidates {
             // Re-check: cascading prune from a sibling may have already
             // removed this id.
@@ -938,12 +1394,11 @@ impl TreeState {
             }
             // Detach from parent's children map.
             if let Some(parent) = self.nodes.get_mut(&parent_id) {
-                parent.children.remove(&block_hash);
+                parent.children.remove(block_hash);
             }
             // Remove from reverse index.
-            if let Some(set) = self.by_hash.get_mut(&block_hash) {
-                set.remove(&cursor);
-                if set.is_empty() {
+            if let Some(ids) = self.by_hash.get_mut(&block_hash) {
+                if ids.remove(cursor) {
                     self.by_hash.remove(&block_hash);
                 }
             }
@@ -967,7 +1422,7 @@ impl TreeState {
     fn is_chain_root(&self, hash: i64) -> bool {
         self.nodes
             .get(&ROOT_ID)
-            .is_some_and(|root| root.children.contains_key(&hash))
+            .is_some_and(|root| root.children.contains_key(hash))
     }
 
     /// Read-only match path. Takes `&self` (not `&mut self`) so the public
@@ -992,20 +1447,18 @@ impl TreeState {
         // have a single canonical context).
         let start = match parent_hash {
             None => ROOT_ID,
-            Some(p) => match self.by_hash.get(&p) {
-                Some(set) if set.len() == 1 => *set.iter().next().unwrap(),
-                _ => ROOT_ID,
-            },
+            Some(p) => self
+                .by_hash
+                .get(&p)
+                .and_then(CompactNodeIds::only)
+                .unwrap_or(ROOT_ID),
         };
 
         let mut current = start;
         let mut matched = 0usize;
         let now = now_millis();
         for &h in block_hashes {
-            let next = self
-                .nodes
-                .get(&current)
-                .and_then(|n| n.children.get(&h).copied());
+            let next = self.nodes.get(&current).and_then(|n| n.children.get(h));
             match next {
                 Some(child_id) => {
                     // Touch as we descend. Atomic store under a shared
@@ -1025,7 +1478,7 @@ impl TreeState {
         let tiers: HashMap<KvWorkerId, Tiers> = (matched > 0)
             .then(|| self.nodes.get(&current))
             .flatten()
-            .map(|n| n.workers.clone())
+            .map(|n| n.workers.to_worker_map(&self.workers))
             .unwrap_or_default();
         MatchResult {
             matched_blocks: matched,
@@ -1050,23 +1503,21 @@ impl TreeState {
         // has no worker context to disambiguate, so fall back to root.
         let start = match parent_hash {
             None => ROOT_ID,
-            Some(p) => match self.by_hash.get(&p) {
-                Some(set) if set.len() == 1 => *set.iter().next().unwrap(),
-                _ => ROOT_ID,
-            },
+            Some(p) => self
+                .by_hash
+                .get(&p)
+                .and_then(CompactNodeIds::only)
+                .unwrap_or(ROOT_ID),
         };
-        // Keys borrow the arena for the walk; ids are cloned once on the way out.
-        let mut depths: HashMap<&KvWorkerId, usize> = HashMap::new();
-        let mut alive: Vec<&KvWorkerId> = Vec::new();
+        // Track interned `WorkerIdx` values in-place across the walk; resolve
+        // and clone `KvWorkerId` once on the way out.
+        let mut depths: Vec<(WorkerIdx, usize)> = Vec::new();
+        let mut alive: Vec<WorkerIdx> = Vec::new();
         let mut current = start;
         let mut reached = 0usize;
         let now = now_millis();
         for &h in block_hashes {
-            let Some(child_id) = self
-                .nodes
-                .get(&current)
-                .and_then(|n| n.children.get(&h).copied())
-            else {
+            let Some(child_id) = self.nodes.get(&current).and_then(|n| n.children.get(h)) else {
                 break;
             };
             let Some(child) = self.nodes.get(&child_id) else {
@@ -1076,31 +1527,35 @@ impl TreeState {
             current = child_id;
             reached += 1;
             if reached == 1 {
+                debug_assert!(alive.is_empty());
                 // Absent here means never in `alive`: a tail held without
                 // block 0 is reported as holding nothing. Presence is "on any
                 // tier" — a worker whose device copy was evicted but whose
                 // host backup remains still holds the level.
-                alive = child.workers.keys().collect();
+                child.workers.for_each(|w, _| alive.push(w));
             } else {
-                let mut still = Vec::with_capacity(alive.len());
-                for w in alive {
-                    if child.workers.contains_key(w) {
-                        still.push(w);
+                alive.retain(|&w| {
+                    if child.workers.contains(w) {
+                        true
                     } else {
-                        depths.insert(w, reached - 1);
+                        depths.push((w, reached - 1));
+                        false
                     }
-                }
-                alive = still;
+                });
             }
             if alive.is_empty() {
                 break;
             }
         }
         // Whoever is still tracked held every level the walk reached.
-        for w in alive {
-            depths.insert(w, reached);
+        let mut out = HashMap::with_capacity(depths.len() + alive.len());
+        for (w, d) in depths {
+            out.insert(self.workers.resolve(w).clone(), d);
         }
-        depths.into_iter().map(|(w, d)| (w.clone(), d)).collect()
+        for w in alive {
+            out.insert(self.workers.resolve(w).clone(), reached);
+        }
+        out
     }
 
     /// Count of *non-root* nodes in this shard.
@@ -1171,12 +1626,22 @@ impl TreeState {
             return 0;
         }
         let count_before = self.nodes.len();
-        let carriers: Vec<(KvWorkerId, Tiers)> = match self.nodes.get_mut(&victim) {
-            Some(node) => node.workers.drain().collect(),
-            None => Vec::new(),
+        let drained = match self.nodes.get_mut(&victim) {
+            Some(node) => std::mem::take(&mut node.workers),
+            None => CompactWorkers::Empty,
         };
-        for (worker, held) in &carriers {
-            self.account_remove(worker, *held);
+        match drained {
+            CompactWorkers::Empty => {}
+            CompactWorkers::Single(worker, held) => {
+                self.account_remove_idx(worker, held);
+                self.workers.dec_refs(worker, 1);
+            }
+            CompactWorkers::Map(map) => {
+                for (worker, held) in *map {
+                    self.account_remove_idx(worker, held);
+                    self.workers.dec_refs(worker, 1);
+                }
+            }
         }
         self.prune_cascade(victim);
         count_before - self.nodes.len()
@@ -1339,14 +1804,16 @@ impl HashTree {
                 continue;
             }
             total_carriers += ids.len();
-            if worker_owned_shard.is_none()
-                && ids.iter().any(|id| {
-                    st.nodes
-                        .get(id)
-                        .is_some_and(|n| n.workers.contains_key(worker))
-                })
-            {
-                worker_owned_shard = Some(idx);
+            if worker_owned_shard.is_none() {
+                if let Some(worker_idx) = st.workers.get_idx(worker) {
+                    if ids.any(|id| {
+                        st.nodes
+                            .get(&id)
+                            .is_some_and(|n| n.workers.contains(worker_idx))
+                    }) {
+                        worker_owned_shard = Some(idx);
+                    }
+                }
             }
         }
         let breadcrumb = Some(p);
@@ -1758,8 +2225,11 @@ impl HashTree {
     pub fn tier_occupancy(&self) -> Vec<(KvWorkerId, TierCounts)> {
         let mut total: HashMap<KvWorkerId, TierCounts> = HashMap::new();
         for shard in &self.shards {
-            for (worker, counts) in &shard.read().occupancy {
-                let acc = total.entry(worker.clone()).or_default();
+            let st = shard.read();
+            for (&worker_idx, counts) in &st.occupancy {
+                let acc = total
+                    .entry(st.workers.resolve(worker_idx).clone())
+                    .or_default();
                 for (a, c) in acc.iter_mut().zip(counts) {
                     *a += c;
                 }
@@ -1851,10 +2321,16 @@ impl HashTree {
     /// dropped.
     fn debug_no_empty_carrier(&self) -> bool {
         self.shards.iter().all(|s| {
-            s.read()
-                .nodes
-                .values()
-                .all(|n| n.workers.values().all(|t| !t.is_empty()))
+            let st = s.read();
+            st.nodes.values().all(|n| {
+                let mut ok = true;
+                n.workers.for_each(|_, t| {
+                    if t.is_empty() {
+                        ok = false;
+                    }
+                });
+                ok
+            })
         })
     }
 
@@ -1865,8 +2341,9 @@ impl HashTree {
         self.shards.iter().enumerate().all(|(idx, s)| {
             s.read().nodes[&ROOT_ID]
                 .children
-                .keys()
-                .all(|&h| shard_of(h) == idx)
+                .keys_vec()
+                .into_iter()
+                .all(|h| shard_of(h) == idx)
         })
     }
 
@@ -1898,8 +2375,9 @@ impl HashTree {
         for shard in &self.shards {
             let st = shard.read();
             if let Some(set) = st.by_hash.get(&hash) {
-                assert_eq!(set.len(), 1, "debug_parent_block_hash: hash not unique");
-                let id = *set.iter().next().unwrap();
+                let id = set
+                    .only()
+                    .expect("debug_parent_block_hash: hash not unique");
                 assert!(
                     found.is_none(),
                     "debug_parent_block_hash: hash present in multiple shards",
@@ -1928,10 +2406,12 @@ impl HashTree {
                 if id == ROOT_ID {
                     continue;
                 }
-                for (worker, held) in &node.workers {
-                    let acc = total.entry(worker.clone()).or_default();
-                    tally_tiers(acc, *held);
-                }
+                node.workers.for_each(|worker_idx, held| {
+                    let acc = total
+                        .entry(st.workers.resolve(worker_idx).clone())
+                        .or_default();
+                    tally_tiers(acc, held);
+                });
             }
         }
         let mut rows: Vec<(KvWorkerId, TierCounts)> = total.into_iter().collect();
@@ -3181,5 +3661,159 @@ mod tests {
             assert_eq!(m.matched_blocks, 2, "chain {r} must match fully");
             assert_eq!(m.workers(), workers(&[&a]));
         }
+    }
+
+    #[test]
+    fn compact_storage_transitions_and_unknown_worker_noop() {
+        // CompactWorkers: Empty -> Single -> Map -> Single -> Empty + empty-tier guard
+        let mut w = CompactWorkers::Empty;
+        assert!(w.is_empty());
+        assert_eq!(w.add_tiers(0, Tiers::default()), (Tiers::default(), false));
+        assert!(matches!(w, CompactWorkers::Empty));
+        assert_eq!(w.add_tiers(0, Tiers::DEVICE), (Tiers::DEVICE, true));
+        assert!(matches!(w, CompactWorkers::Single(0, _)));
+        assert_eq!(w.add_tiers(0, Tiers::DEVICE), (Tiers::default(), false));
+        assert_eq!(w.add_tiers(0, Tiers::HOST), (Tiers::HOST, false));
+        assert_eq!(w.add_tiers(1, Tiers::DEVICE), (Tiers::DEVICE, true));
+        assert!(matches!(w, CompactWorkers::Map(_)));
+        assert_eq!(w.add_tiers(1, Tiers::DEVICE), (Tiers::default(), false));
+        assert_eq!(w.remove_tiers(0, Tiers::DEVICE), (Tiers::DEVICE, false));
+        assert!(w.contains(0));
+        assert_eq!(w.remove_tiers(0, Tiers::HOST), (Tiers::HOST, true));
+        assert!(!w.contains(0));
+        assert!(matches!(w, CompactWorkers::Single(1, _)));
+        assert_eq!(w.remove(1), Some(Tiers::DEVICE));
+        assert!(matches!(w, CompactWorkers::Empty));
+
+        // CompactChildren: Empty -> Single -> Map -> Single -> Empty
+        let mut c = CompactChildren::Empty;
+        assert!(c.is_empty());
+        c.insert(10, 1);
+        assert!(matches!(c, CompactChildren::Single(10, 1)));
+        c.insert(10, 2);
+        assert_eq!(c.get(10), Some(2));
+        c.insert(20, 3);
+        assert!(matches!(c, CompactChildren::Map(_)));
+        assert_eq!(c.get(10), Some(2));
+        assert_eq!(c.get(20), Some(3));
+        c.remove(10);
+        assert!(matches!(c, CompactChildren::Single(20, 3)));
+        c.remove(20);
+        assert!(matches!(c, CompactChildren::Empty));
+
+        // CompactNodeIds: Single miss, Single -> Many -> Single -> empty
+        let mut ids = CompactNodeIds::Single(1);
+        assert_eq!(ids.only(), Some(1));
+        assert!(!ids.remove(99));
+        assert_eq!(ids.only(), Some(1));
+        ids.insert(1);
+        assert!(matches!(ids, CompactNodeIds::Single(1)));
+        ids.insert(2);
+        assert!(matches!(ids, CompactNodeIds::Many(_)));
+        assert_eq!(ids.only(), None);
+        assert!(!ids.remove(1));
+        assert!(matches!(ids, CompactNodeIds::Single(2)));
+        assert_eq!(ids.only(), Some(2));
+        assert!(ids.remove(2));
+
+        // Removing / clearing a worker never seen by the tree is a safe no-op.
+        let tree = HashTree::new();
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 0);
+        let c_w = worker("http://c", 0);
+        let ghost = worker("http://ghost", 0);
+        tree.insert(&a, None, &[1, 2, 3, 4]);
+        tree.insert(&b, None, &[1, 2]);
+        tree.insert(&c_w, None, &[1, 2, 3]);
+        tree.remove(&ghost, &[1, 2, 3]);
+        tree.clear_worker(&ghost);
+        let depths = tree.prefix_depths(None, &[1, 2, 3, 4]);
+        assert_eq!(depths.get(&a), Some(&4));
+        assert_eq!(depths.get(&b), Some(&2));
+        assert_eq!(depths.get(&c_w), Some(&3));
+        assert_eq!(tree.tier_occupancy(), tree.debug_recount_occupancy());
+    }
+
+    #[test]
+    fn worker_interner_reclaims_slots_under_churn_and_lazy_snapshot_restore() {
+        let tree = HashTree::new();
+        let anchor = worker("http://steady:8000", 0);
+        tree.insert(&anchor, None, &[42, 43]);
+
+        // 1) Churn ephemeral pod IPs via clear_worker on an anchored shard.
+        for i in 0..500u32 {
+            let ephemeral = worker(&format!("http://10.0.{}.{}:8000", i / 256, i % 256), 0);
+            tree.insert(&ephemeral, None, &[42, 43, 100 + i as i64]);
+            tree.clear_worker(&ephemeral);
+        }
+        // 2) Churn via block-level remove only (never calling clear_worker).
+        for i in 500..1_000u32 {
+            let ephemeral = worker(&format!("http://10.0.{}.{}:8000", i / 256, i % 256), 0);
+            let chain = [42, 43, 100 + i as i64];
+            tree.insert(&ephemeral, None, &chain);
+            tree.remove(&ephemeral, &chain);
+        }
+        // 3) Churn via LRU leaf eviction only (with anchor kept newer on the same shard).
+        let anchor_shard = shard_of(42);
+        let mut same_shard_hash = 200_000i64;
+        for i in 1_000..1_100u32 {
+            while shard_of(same_shard_hash) != anchor_shard {
+                same_shard_hash += 1;
+            }
+            let h = same_shard_hash;
+            same_shard_hash += 1;
+            let ephemeral = worker(&format!("http://10.0.{}.{}:8000", i / 256, i % 256), 0);
+            tree.insert(&ephemeral, None, &[h]);
+            // Mark the ephemeral leaf oldest so evict_lru(2) deterministically evicts it.
+            {
+                let st = tree.shards[anchor_shard].read();
+                let id = st.by_hash[&h].only().unwrap();
+                st.nodes[&id].last_used.store(0, Ordering::Relaxed);
+            }
+            tree.evict_lru(2);
+        }
+        {
+            let st = tree.shards[anchor_shard].read();
+            assert_eq!(st.workers.to_idx.len(), 1);
+            assert_eq!(
+                st.workers.slots.len(),
+                2,
+                "interner must reuse the single freed slot across clear/remove/evict"
+            );
+        }
+        assert_eq!(
+            tree.match_prefix(None, &[42, 43]).workers(),
+            workers(&[&anchor])
+        );
+        assert_eq!(tree.tier_occupancy(), tree.debug_recount_occupancy());
+
+        // Sparse snapshot restore must NOT eagerly intern empty-tier or
+        // unreferenced workers into any shard.
+        let dst = HashTree::new();
+        let empty_tier_worker = worker("http://empty-tier:8000", 0);
+        let used = worker("http://used:8000", 0);
+        let unreferenced = worker("http://unreferenced:8000", 0);
+        let snap_nodes = vec![SnapshotNode {
+            parent: None,
+            block_hash: 42,
+            workers: vec![0, 1],
+            tiers: vec![0, Tiers::DEVICE.bits()],
+        }];
+        dst.restore_snapshot(
+            &[
+                empty_tier_worker.clone(),
+                used.clone(),
+                unreferenced.clone(),
+            ],
+            &snap_nodes,
+        )
+        .unwrap();
+        for (idx, shard) in dst.shards.iter().enumerate() {
+            let st = shard.read();
+            assert!(st.workers.get_idx(&empty_tier_worker).is_none());
+            assert!(st.workers.get_idx(&unreferenced).is_none());
+            assert_eq!(st.workers.get_idx(&used).is_some(), idx == anchor_shard);
+        }
+        assert_eq!(dst.tier_occupancy(), dst.debug_recount_occupancy());
     }
 }
