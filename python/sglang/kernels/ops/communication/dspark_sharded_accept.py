@@ -19,7 +19,11 @@ from typing import Callable, Optional
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
+
+try:
+    from triton.language.extra import libdevice
+except ImportError:
+    libdevice = None
 
 from sglang.kernels.ops.speculative.dspark.markov_sample import (
     _markov_sample_finish_kernel,
@@ -266,6 +270,28 @@ def accept_sampling_sharded(
     target_col_offset  overrides the default column (0 for target_sharded, otherwise vocab_start)
     target_row_align   > 1: every target row offset is a multiple of it (_target_row)
     """
+    if candidates.device.type == "npu":
+        from sgl_kernel_npu.operators.speculative import (
+            accept_sampling_sharded as _npu_accept_sampling_sharded,
+        )
+
+        return _npu_accept_sampling_sharded(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_logits=draft_logits,
+            temperatures=temperatures,
+            vocab_start=vocab_start,
+            width=width,
+            gather_stacked=gather_stacked,
+            key=key,
+            offset=offset,
+            verify_lens=verify_lens,
+            target_sharded=target_sharded,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
+            target_col_offset=target_col_offset,
+            target_row_align=target_row_align,
+        )
+
     bs, slots = candidates.shape
     _, gamma, padded = draft_logits.shape
     assert slots - 1 <= gamma and target_logits.stride(1) == 1

@@ -18,6 +18,13 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
 )
+
+try:
+    from sgl_kernel_npu.operators.activation import (
+        gathered_shards_to_fp32 as _npu_gathered_shards_to_fp32,
+    )
+except ImportError:
+    _npu_gathered_shards_to_fp32 = None
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     v2_push_slot_bytes,
 )
@@ -106,6 +113,12 @@ def row_all_to_all(
         return out
     if stacked.is_cuda:
         return gathered_softcap_logits(stacked, softcap, out)
+    if (
+        stacked.device.type == "npu"
+        and softcap is None
+        and _npu_gathered_shards_to_fp32 is not None
+    ):
+        return _npu_gathered_shards_to_fp32(stacked, out)
     full = stacked[:, :local_rows].permute(1, 0, 2).reshape(local_rows, -1)
     full = full[:, :vocab_size].float()
     if softcap:
