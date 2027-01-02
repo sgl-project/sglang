@@ -13,8 +13,31 @@
 #   qg  = scale * q * exp(g_cu)             (kernel_o Q@H)
 #   qg2 = scale * q * exp(g_cu - g_last)    (kernel_o Aqk-Q)
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
+
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
+
+
+@cache_once
+def _jit_kda_blackwell_prologue_module():
+    args = make_cpp_args(is_arch_support_pdl())
+    kernel = f"KdaBlackwellPrologueKernel<{args}>"
+    return load_jit(
+        "kda_blackwell_prologue",
+        *args,
+        cuda_files=["attention/kda_blackwell_prologue.cuh"],
+        cuda_wrappers=[
+            ("run_prologue", f"{kernel}::run_prologue"),
+            ("run_pack_m_inj", f"{kernel}::run_pack_m_inj"),
+        ],
+    )
 
 
 @triton.jit
@@ -100,3 +123,136 @@ def kda_prologue(q, k, g_act, scale, cu_seqlens, chunk_indices, num_chunks):
         num_warps=8,
     )
     return kL, kR, kgw, qg, qg2, g_cu
+
+
+def kda_prologue_fused(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    num_chunks: int,
+    *,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    out_kR: torch.Tensor | None = None,
+    out_kgw: torch.Tensor | None = None,
+    out_qg: torch.Tensor | None = None,
+    out_gcu: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused Blackwell CUDA JIT KDA prefill prologue.
+
+    Fuses optional gate activation ``-exp(A_log) * softplus(g + dt_bias)``,
+    per-chunk cumsum ``g_cu``, and the three bounded pre-scaled outputs
+    ``(kR, kgw, qg)`` into a single launch, omitting the unused ``kL``/``qg2``
+    tensors and reusing caller-supplied workspace buffers when provided.
+    """
+    T, Hv, K = q.shape
+    kR = (
+        torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device)
+        if out_kR is None
+        else out_kR
+    )
+    kgw = (
+        torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device)
+        if out_kgw is None
+        else out_kgw
+    )
+    qg = (
+        torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device)
+        if out_qg is None
+        else out_qg
+    )
+    g_cu = (
+        torch.empty((T, Hv, K), dtype=torch.float32, device=q.device)
+        if out_gcu is None
+        else out_gcu
+    )
+
+    can_use_jit = (
+        K == 128
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and g.dtype in (torch.float32, torch.bfloat16)
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and g.stride(-1) == 1
+        and (q.stride(0) % 4 == 0 and q.stride(1) % 4 == 0)
+        and (k.stride(0) % 4 == 0 and k.stride(1) % 4 == 0)
+        and (g.stride(0) % 4 == 0 and g.stride(1) % 4 == 0)
+        and (A_log is None or A_log.dtype in (torch.float32, torch.bfloat16))
+        and (dt_bias is None or dt_bias.dtype in (torch.float32, torch.bfloat16))
+        and cu_seqlens.dtype in (torch.int32, torch.int64)
+        and chunk_indices.dtype == torch.int32
+    )
+    if can_use_jit:
+        a_log_arg = A_log.contiguous() if A_log is not None else None
+        dt_bias_arg = (
+            dt_bias.contiguous()
+            if (A_log is not None and dt_bias is not None)
+            else None
+        )
+        _jit_kda_blackwell_prologue_module().run_prologue(
+            q,
+            k,
+            g,
+            a_log_arg,
+            dt_bias_arg,
+            kR,
+            kgw,
+            qg,
+            g_cu,
+            cu_seqlens.contiguous(),
+            chunk_indices.contiguous(),
+            float(scale),
+            int(num_chunks),
+        )
+        return kR, kgw, qg, g_cu
+
+    # Fallback path for unsupported head_dim / dtypes.
+    if A_log is not None:
+        x = g.float()
+        if dt_bias is not None:
+            x = x + dt_bias.float().view(1, Hv, K)
+        g_act = -torch.exp(A_log.float()).view(1, Hv, 1) * F.softplus(x)
+    else:
+        g_act = g.float()
+    _, kR_fb, kgw_fb, qg_fb, _, gcu_fb = kda_prologue(
+        q, k, g_act, float(scale), cu_seqlens, chunk_indices, num_chunks
+    )
+    if out_kR is not None:
+        kR.copy_(kR_fb)
+        kgw.copy_(kgw_fb)
+        qg.copy_(qg_fb)
+        g_cu.copy_(gcu_fb)
+        return kR, kgw, qg, g_cu
+    return kR_fb, kgw_fb, qg_fb, gcu_fb
+
+
+def kda_pack_m_inj(
+    m_kk: torch.Tensor,
+    m_qk: torch.Tensor,
+    kL_inj: torch.Tensor,
+    qg2_inj: torch.Tensor,
+) -> None:
+    """Cast ``m_kk`` and ``m_qk`` ([T, Hv, 64]) to bf16 and pack into ``[:, :, :64]``
+    of ``kL_inj`` and ``qg2_inj`` ([T, Hv, 128]) in one kernel launch."""
+    if (
+        m_kk.is_cuda
+        and m_kk.is_contiguous()
+        and m_qk.is_contiguous()
+        and kL_inj.is_contiguous()
+        and qg2_inj.is_contiguous()
+        and m_kk.dtype == m_qk.dtype
+        and m_kk.dtype in (torch.float32, torch.bfloat16)
+        and kL_inj.dtype == torch.bfloat16
+        and qg2_inj.dtype == torch.bfloat16
+        and m_kk.shape[-1] == 64
+        and kL_inj.shape[-1] == 128
+    ):
+        _jit_kda_blackwell_prologue_module().run_pack_m_inj(m_kk, m_qk, kL_inj, qg2_inj)
+        return
+    kL_inj[:, :, :64] = m_kk.to(torch.bfloat16)
+    qg2_inj[:, :, :64] = m_qk.to(torch.bfloat16)
