@@ -117,7 +117,7 @@ class PhaseConfig:
 
 
 def default_prefill_backend() -> str:
-    """Enable BCG by default on CUDA; other platforms remain opt-in."""
+    """Enable BCG by default on CUDA; elsewhere a model hook or a flag opts in."""
     from sglang.srt.utils import is_cuda
 
     return Backend.BREAKABLE if is_cuda() else Backend.DISABLED

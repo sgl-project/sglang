@@ -85,7 +85,7 @@ def forward(self, x):
     return x
 ```
 
-Breakable CUDA graph is selected per phase. Prefill uses it by default on CUDA; to use it for decode (without debug mode), pass `--cuda-graph-backend-decode breakable`:
+Breakable CUDA graph is selected per phase. Prefill uses it by default on CUDA, and for short prefills of Mistral-Large-4 on MI300X / MI325X; to use it for decode (without debug mode), pass `--cuda-graph-backend-decode breakable`:
 
 ```bash
 sglang serve \
@@ -122,7 +122,7 @@ sglang serve \
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--cuda-graph-backend-prefill"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>breakable</code> on CUDA</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Prefill capture backend; <code>breakable</code> is the CUDA default.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Prefill capture backend; <code>breakable</code> is the default on CUDA, and for Mistral-Large-4 on MI300X / MI325X.</td>
     </tr>
   </tbody>
 </table>
