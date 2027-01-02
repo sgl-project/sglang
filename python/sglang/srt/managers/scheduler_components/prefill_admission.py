@@ -1141,15 +1141,21 @@ class PrefillAdder:
 
     @staticmethod
     def _known_output_tokens(req: Req) -> int:
-        # Under overlap scheduling, an in-flight decode slot is already
-        # accounted for in kv_committed_len before output_ids is updated.
+        # At admission time, a running request with k output_ids has committed
+        # prompt + k - 1 tokens when idle or prompt + k when a decode step is
+        # in flight (the newest output token has not been fed in yet).
         return max(
             len(req.output_ids),
-            req.kv.kv_committed_len - len(req.origin_input_ids),
+            req.kv.kv_committed_len - len(req.origin_input_ids) + 1,
         )
 
     def _tokens_left(self, req: Req) -> int:
-        return req.sampling_params.max_new_tokens - self._known_output_tokens(req)
+        max_new_tokens = req.sampling_params.max_new_tokens
+        # Last token in flight: keep 1 so the projection still frees its memory.
+        return max(
+            max_new_tokens - self._known_output_tokens(req),
+            min(max_new_tokens - len(req.output_ids), 1),
+        )
 
     def _exact_tokens(self, reqs: List[Req]) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
@@ -1185,6 +1191,7 @@ class PrefillAdder:
             if shares_prefixes
             else [()] * len(reqs)
         )
+        running_ids = {id(r) for r in self._running_reqs()}
         requests = []
         for r, path in zip(reqs, paths, strict=True):
             # With sharing, the tree owns [0, cache_protected_len); a prefix the
@@ -1197,8 +1204,11 @@ class PrefillAdder:
             requests.append(
                 DecodingRequest(
                     tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
-                    private_tokens=len(r.origin_input_ids)
-                    + self._known_output_tokens(r)
+                    private_tokens=(
+                        r.kv.kv_committed_len
+                        if id(r) in running_ids
+                        else len(r.origin_input_ids) + len(r.output_ids)
+                    )
                     - tree_tokens,
                     prefix_path=path,
                     start_delay=(start_delays.get(id(r), 0) if start_delays else 0),

@@ -1279,17 +1279,43 @@ class TestDecodeProjection(unittest.TestCase):
             rem_input_tokens=1024,
             rem_chunk_tokens=None,
         )
-        req = SimpleNamespace(
+        # At admission time, 100 prompt + 5 output_ids has kv_committed_len=105
+        # when a decode step is in flight, and 104 when idle.
+        in_flight = SimpleNamespace(
             origin_input_ids=[1] * 100,
             output_ids=[2] * 5,
             sampling_params=SimpleNamespace(max_new_tokens=10, ignore_eos=True),
             beam_group=None,
-            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=106, kv_committed_len=106),
+            finished=lambda: False,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=105, kv_committed_len=105),
         )
-        self.assertEqual(adder._tokens_left(req), 4)
-        projected = adder._decoding_requests([req])
+        idle = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 5,
+            sampling_params=SimpleNamespace(max_new_tokens=10, ignore_eos=True),
+            beam_group=None,
+            finished=lambda: False,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=104, kv_committed_len=104),
+        )
+        last_in_flight = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 5,
+            sampling_params=SimpleNamespace(max_new_tokens=6, ignore_eos=True),
+            beam_group=None,
+            finished=lambda: False,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=105, kv_committed_len=105),
+        )
+        adder.running_batch = SimpleNamespace(reqs=[in_flight, idle, last_in_flight])
+        self.assertEqual(adder._tokens_left(in_flight), 4)
+        self.assertEqual(adder._tokens_left(idle), 5)
+        self.assertEqual(adder._tokens_left(last_in_flight), 1)
+        projected = adder._decoding_requests([in_flight, idle, last_in_flight])
         self.assertEqual(projected[0].tokens_left, 4)
-        self.assertEqual(projected[0].private_tokens, 106)
+        self.assertEqual(projected[0].private_tokens, 105)
+        self.assertEqual(projected[1].tokens_left, 5)
+        self.assertEqual(projected[1].private_tokens, 104)
+        self.assertEqual(projected[2].tokens_left, 1)
+        self.assertEqual(projected[2].private_tokens, 105)
 
 
 def _dllm_admission(allocator, cache, *, block_size):
