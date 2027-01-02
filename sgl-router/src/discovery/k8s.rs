@@ -211,10 +211,15 @@ async fn emit_diff(
     per_slice: &HashMap<String, HashMap<WorkerId, WorkerSpec>>,
     prev_union: &mut HashMap<WorkerId, WorkerSpec>,
 ) -> Result<(), mpsc::error::SendError<DiscoveryEvent>> {
+    // A dual-stack Service lists each pod once per address family. Sort so that
+    // the same URL always wins; IPv4 digits sort before IPv6's `[`.
+    let mut workers: Vec<_> = per_slice.values().flatten().collect();
+    workers.sort_unstable_by_key(|(_, spec)| &spec.url);
+
     // A pod can be selected by several Services or temporarily appear in
     // overlapping slices. Keep every membership until its last slice leaves.
     let mut union: HashMap<WorkerId, WorkerSpec> = HashMap::new();
-    for (id, spec) in per_slice.values().flat_map(|slice| slice.iter()) {
+    for (id, spec) in workers {
         union
             .entry(id.clone())
             .and_modify(|worker| worker.services.extend(spec.services.iter().cloned()))
@@ -1199,6 +1204,37 @@ mod tests {
         );
         // Same URL across both, confirming the IP didn't change.
         assert_eq!(added[0].url, added[1].url);
+    }
+
+    /// A dual-stack Service lists a pod in one slice per address family. The
+    /// router must use the IPv4 URL and keep the worker across relists.
+    #[tokio::test]
+    async fn dual_stack_pod_keeps_ipv4_url_across_relists() {
+        let v4 = with_uid(
+            make_slice_with_uids(&["10.0.0.1"], 30000, &["pod"]),
+            "slice-v4",
+        );
+        let mut v6 = with_uid(
+            make_slice_with_uids(&["fd00::1"], 30000, &["pod"]),
+            "slice-v6",
+        );
+        v6.address_type = "IPv6".into();
+        let relist = [
+            watcher::Event::Init,
+            watcher::Event::InitApply(v4),
+            watcher::Event::InitApply(v6),
+            watcher::Event::InitDone,
+        ];
+        // Map order changes per relist; 32 of them rule out passing by luck.
+        let events = std::iter::repeat_n(relist, 32).flatten().map(Ok);
+        let (tx, mut rx) = mpsc::channel(128);
+        process_events(futures::stream::iter(events), tx, plain_mode(), None).await;
+
+        let Some(DiscoveryEvent::Added(worker)) = rx.recv().await else {
+            panic!("the first event must add the worker");
+        };
+        assert_eq!(worker.url, "http://10.0.0.1:30000");
+        assert_eq!(rx.recv().await, None, "a relist must not change the worker");
     }
 
     /// Service pools must survive pod replacement, and a shared pod must retain
