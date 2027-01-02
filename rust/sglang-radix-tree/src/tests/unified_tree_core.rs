@@ -10570,3 +10570,163 @@ fn access_events_skip_the_host_only_child_of_a_dropped_subtree() {
         vec![(last_access, 2)]
     );
 }
+
+fn two_window_mamba_core() -> (UnifiedTreeCore<Vec<i64>>, ComponentType) {
+    let w16 = ComponentType::from_raw(3);
+    let params = CacheInitParams {
+        swa_sliding_window_size: Some(16),
+        mamba_cache_chunk_size: Some(8),
+        ..Default::default()
+    };
+    let tc = UnifiedTreeCore::new_with_slot_specs(
+        params,
+        vec![
+            TreeSlotSpec {
+                component_type: FULL,
+                family: Family::Token,
+                window_size: None,
+                host_pool: None,
+            },
+            TreeSlotSpec {
+                component_type: SWA,
+                family: Family::Window,
+                window_size: Some(8),
+                host_pool: None,
+            },
+            TreeSlotSpec {
+                component_type: w16,
+                family: Family::Window,
+                window_size: Some(16),
+                host_pool: None,
+            },
+            TreeSlotSpec {
+                component_type: MAMBA,
+                family: Family::State,
+                window_size: None,
+                host_pool: None,
+            },
+        ],
+    );
+    (tc, w16)
+}
+
+fn insert_and_publish_windows(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    key: &Vec<i64>,
+    value: &[i64],
+    mamba_slot: i64,
+) -> NodeId {
+    let inserted = tc.insert(&InsertParams {
+        mamba_value: Some(Tensor::from_slice(&[mamba_slot])),
+        ..insert_params(key, value)
+    });
+    for action in &inserted.cache_actions {
+        if let Some(rebuild) = action.as_any().downcast_ref::<SwaRebuild>() {
+            let idx = tc.arena.resolve(rebuild.node_id).expect("live node");
+            tc.set_component_device_value_(
+                idx,
+                rebuild.component_type,
+                rebuild.source_value.shallow_clone(),
+            );
+        }
+    }
+    tc.match_prefix(&match_params(key)).last_device_node_id
+}
+
+fn evict_window_device(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    ct: ComponentType,
+    all_cts: &[ComponentType],
+    request_cnt: usize,
+) -> HashMap<ComponentType, usize> {
+    let mut tracker: HashMap<ComponentType, usize> = all_cts.iter().map(|&c| (c, 0)).collect();
+    let (mut df, mut hf) = (HashMap::new(), HashMap::new());
+    tc.evict_device_start(ct, request_cnt);
+    loop {
+        let (next, step) = tc.evict_device_next_node(ct, &tracker);
+        let progressed = !step.tracker.is_empty();
+        accumulate_step(step, &mut tracker, &mut df, &mut hf);
+        if let Some(leaf) = next {
+            let (_, step) = tc
+                .evict_device_leaf(leaf, /* is_write_back = */ false)
+                .expect("live leaf");
+            accumulate_step(step, &mut tracker, &mut df, &mut hf);
+        } else if !progressed {
+            break;
+        }
+    }
+    tc.evict_device_end(ct);
+    tracker
+}
+
+#[test]
+fn multi_window_early_evict_spares_mamba_while_peer_window_locked() {
+    let (mut tc, w16) = two_window_mamba_core();
+    let key: Vec<i64> = (0..16).collect();
+    let value: Vec<i64> = (100..116).collect();
+    let node_id = insert_and_publish_windows(&mut tc, &key, &value, 7);
+    let inc = tc
+        .inc_lock_ref(node_id, ComponentSet::default())
+        .expect("live node");
+    let mut receipt = DecLockRefParams {
+        node_id: inc.node_id,
+        skipped_lock_components: inc.skipped_lock_components,
+        component_lock_uuids: inc.component_lock_uuids,
+        component_host_lock_uuids: inc.component_host_lock_uuids,
+    };
+
+    // Release the narrower window early while w16 and Mamba remain pinned.
+    let (mut df, mut hf, mut actions) = (HashMap::new(), HashMap::new(), Vec::new());
+    tc.dec_window_lock_only(node_id, SWA, &receipt, &mut df, &mut hf, &mut actions)
+        .expect("live node");
+    receipt.skipped_lock_components.insert(SWA);
+    tc.sanity_check(&[], &[]);
+
+    // Evicting the narrower window must succeed and spare locked Mamba + w16.
+    let cts = [FULL, SWA, w16, MAMBA];
+    let tracker = evict_window_device(&mut tc, SWA, &cts, 16);
+    assert_eq!(tracker[&SWA], 16);
+    assert_eq!(tracker[&w16], 0);
+    assert_eq!(tc.mamba_protected_size(), 1);
+    tc.sanity_check(&[], &[]);
+
+    // Once w16 also retires, dec_locks_below_windows unlocks Mamba; evicting
+    // w16 then cascades to Mamba cleanly.
+    tc.dec_window_lock_only(node_id, w16, &receipt, &mut df, &mut hf, &mut actions)
+        .expect("live node");
+    receipt.skipped_lock_components.insert(w16);
+    let released = tc
+        .dec_locks_below_windows(node_id, &receipt)
+        .expect("live node");
+    assert_eq!(released, vec![MAMBA]);
+    for ct in released {
+        receipt.skipped_lock_components.insert(ct);
+    }
+    assert_eq!(tc.mamba_protected_size(), 0);
+    assert_eq!(tc.mamba_evictable_size(), 1);
+
+    let tracker2 = evict_window_device(&mut tc, w16, &cts, 16);
+    assert_eq!(tracker2[&w16], 16);
+    assert_eq!(tc.mamba_evictable_size(), 0);
+    tc.sanity_check(&[], &[]);
+
+    tc.dec_lock_ref(node_id, &receipt, /* skip_swa = */ false)
+        .expect("live node");
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn cascade_evict_still_flags_genuine_mamba_strand_without_peer_window_lock() {
+    let (mut tc, _w16) = two_window_mamba_core();
+    let key: Vec<i64> = (0..16).collect();
+    let value: Vec<i64> = (100..116).collect();
+    let node_id = insert_and_publish_windows(&mut tc, &key, &value, 7);
+    let node_idx = tc.arena.resolve(node_id).expect("live node");
+    tc.arena.node_mut(node_idx).inc_device_lock_ref(MAMBA);
+
+    assert!(matches!(
+        tc.inspect_validate_cascade_evict(node_id, SWA, EvictLayer::Device),
+        Err(TreeCoreRuntimeError::InspectionAssertion(message))
+            if message.contains("Mamba") && message.contains("strands")
+    ));
+}

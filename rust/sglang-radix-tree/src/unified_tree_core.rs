@@ -3911,6 +3911,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let trigger_priority = trigger_component.eviction_priority(is_leaf);
         let trigger_internal_priority =
             trigger_component.eviction_priority(/* is_leaf = */ false);
+        let peer_locks = self.peer_locks_at_priority_(
+            node_id,
+            trigger_component_type,
+            trigger_internal_priority,
+            target,
+        );
 
         for i in 0..self.components.len() {
             let component = Arc::clone(&self.components[i]);
@@ -3922,8 +3928,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     component.as_ref(),
                     target,
                     is_leaf,
-                    trigger_priority,
-                    trigger_internal_priority,
+                    (trigger_priority, trigger_internal_priority),
+                    peer_locks,
                 )
                 .unwrap_or_else(|message| panic!("{message}"));
             if !should_evict {
@@ -3950,6 +3956,36 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.update_evictable_leaf_sets_(node_id);
     }
 
+    /// Whether any peer component at `trigger_internal_priority` still holds a
+    /// device or host lock on `node_id` (e.g. a wider window while a narrower
+    /// window releases early before `dec_locks_below_windows`).
+    fn peer_locks_at_priority_(
+        &self,
+        node_id: NodeIdx_,
+        trigger_component_type: ComponentType,
+        trigger_internal_priority: i64,
+        target: EvictLayer,
+    ) -> (bool, bool) {
+        let node = self.arena.node(node_id);
+        let mut peer_device_locked = false;
+        let mut peer_host_locked = false;
+        for other in &self.components {
+            let ct = other.component_type();
+            if ct == trigger_component_type
+                || other.eviction_priority(/* is_leaf = */ false) != trigger_internal_priority
+            {
+                continue;
+            }
+            if target.contains(EvictLayer::Device) && node.device_lock_ref(ct) != 0 {
+                peer_device_locked = true;
+            }
+            if target.contains(EvictLayer::Host) && node.host_lock_ref(ct) != 0 {
+                peer_host_locked = true;
+            }
+        }
+        (peer_device_locked, peer_host_locked)
+    }
+
     /// Decide whether one component participates in a cascade eviction.
     ///
     /// Lock violations are returned instead of panicking so the inspection
@@ -3962,8 +3998,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         component: &dyn TreeComponent<K>,
         target: EvictLayer,
         is_leaf: bool,
-        trigger_priority: i64,
-        trigger_internal_priority: i64,
+        (trigger_priority, trigger_internal_priority): (i64, i64),
+        (peer_device_locked, peer_host_locked): (bool, bool),
     ) -> Result<bool, String> {
         let component_type = component.component_type();
         if component.eviction_priority(is_leaf) > trigger_priority
@@ -3981,25 +4017,28 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             return Ok(false);
         }
 
+        let comp_internal_priority = component.eviction_priority(/* is_leaf = */ false);
         let lock_ref = node.device_lock_ref(component_type);
         let host_lock_ref = node.host_lock_ref(component_type);
-        // A component whose true internal priority outranks the trigger is
-        // present only because leaf-collapse flattened priorities. Its lock is
-        // a legitimate pin; a lower-priority component's lock is a strand.
-        if component.eviction_priority(/* is_leaf = */ false) >= trigger_internal_priority {
-            if target.contains(EvictLayer::Device) && lock_ref != 0 {
-                return Ok(false);
-            }
-            if target.contains(EvictLayer::Host) && host_lock_ref != 0 {
-                return Ok(false);
-            }
-        }
+        // A component whose true internal priority is >= the trigger is present
+        // only via leaf-collapse or peer-tier cascade; its lock is a legitimate
+        // pin. A strictly-lower-priority tier (e.g. Mamba below windows) is
+        // also legitimately pinned while a peer at the trigger's internal
+        // priority still holds a lock (multi-window early release defers
+        // `dec_locks_below_windows` until every window releases). Without a
+        // peer lock, a lock on a strictly-lower tier is a real strand.
         if target.contains(EvictLayer::Device) && lock_ref != 0 {
+            if comp_internal_priority >= trigger_internal_priority || peer_device_locked {
+                return Ok(false);
+            }
             return Err(format!(
                 "cascade_evict_: a {component_type:?} device lock strands node {node_id}"
             ));
         }
         if target.contains(EvictLayer::Host) && host_lock_ref != 0 {
+            if comp_internal_priority >= trigger_internal_priority || peer_host_locked {
+                return Ok(false);
+            }
             return Err(format!(
                 "cascade_evict_: a {component_type:?} host lock strands node {node_id}"
             ));
@@ -6864,6 +6903,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let trigger_priority = trigger_component.eviction_priority(is_leaf);
         let trigger_internal_priority =
             trigger_component.eviction_priority(/* is_leaf = */ false);
+        let peer_locks = self.peer_locks_at_priority_(
+            node_id,
+            trigger_component_type,
+            trigger_internal_priority,
+            target,
+        );
         for component in &self.components {
             self.should_cascade_evict_component_(
                 node_id,
@@ -6871,8 +6916,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 component.as_ref(),
                 target,
                 is_leaf,
-                trigger_priority,
-                trigger_internal_priority,
+                (trigger_priority, trigger_internal_priority),
+                peer_locks,
             )
             .map_err(TreeCoreRuntimeError::InspectionAssertion)?;
         }
