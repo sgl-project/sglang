@@ -503,6 +503,18 @@ def _rename_mxfp8_scales(
     )
 
 
+@runtime_checkable
+class SplitPostLoad(Protocol):
+    """A model that does in two steps what others do in ``post_load_weights``.
+
+    ``transform_weights`` finishes the weights. ``bind_runtime`` sets up the process that
+    serves them. It changes no weight, and a second call changes nothing.
+    """
+
+    def transform_weights(self) -> None: ...
+    def bind_runtime(self) -> None: ...
+
+
 def _modules_with_quant_method(model: nn.Module):
     from sglang.srt.lora.layers import BaseLayerWithLoRA
 
@@ -1456,6 +1468,8 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 # The plan is gone, so packing frees each parameter that it replaces.
                 self.postprocess_weights(model, target_device)
+                if isinstance(model, SplitPostLoad):
+                    model.bind_runtime()
                 return model.eval()
         return self.load_weights(
             model=model, model_config=model_config, device_config=device_config
@@ -1562,7 +1576,12 @@ class DefaultModelLoader(BaseModelLoader):
             _load_validated_weights(model, weights, validate_complete=validate_complete)
         else:
             plan.load(weights)
-            post_load_weights(model)
+            if isinstance(model, SplitPostLoad):
+                # The second step is in load_model, after the packing.
+                model.transform_weights()
+                clear_vision_geometry_caches(model)
+            else:
+                post_load_weights(model)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
