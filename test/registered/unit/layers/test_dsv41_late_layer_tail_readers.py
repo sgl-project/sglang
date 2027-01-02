@@ -355,8 +355,12 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
     """Decoder SWA bounded replay under attention DP needs every rank's late-layer
     row count wired into the MoE path, which TP MoE and MegaMoE have."""
 
-    def _validate(self, *, platform, a2a, replay=True):
-        view = SimpleNamespace(
+    def _view(self, *, a2a="none", replay=False):
+        return SimpleNamespace(
+            engram_config=None,
+            nnodes=1,
+            max_running_requests=32,
+            speculative_eagle_topk=1,
             dsv4_attn_backend="dsv4",
             cuda_graph_config=SimpleNamespace(
                 prefill=SimpleNamespace(backend=Backend.DISABLED)
@@ -379,6 +383,49 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
             moe_a2a_backend=a2a,
             enable_decoder_swa_bounded_replay=replay,
         )
+
+    def test_speculative_admission(self):
+        """Both V4.1 hooks must agree on DSpark and explain rejected algorithms."""
+        view = self._view()
+        model = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+        hook = deepseek_v4_hook
+        args = object()
+        with (
+            patch.object(hook, "resolving_view", return_value=view),
+            patch.object(hook, "model_config_of", return_value=model),
+            patch.object(hook, "run_post_process_pass"),
+            patch.object(hook, "declare_resolution"),
+        ):
+            arch = "DeepseekV4ForCausalLM"
+            for algorithm in (None, "DSPARK", "dspark", "DsPaRk"):
+                view.speculative_algorithm = algorithm
+                hook.apply_deepseek_v4_defaults(args, arch)
+                hook.validate_deepseek_v41_features(args)
+
+            blocker = (
+                r"DeepSeek-V4\.1.*only DSPARK.*"
+                r"DeepSeekV4TokenToKVPool\.move_kv_cache.*#54347"
+            )
+            for algorithm in ("EAGLE", "NGRAM"):
+                view.speculative_algorithm = algorithm
+                with self.subTest(algorithm=algorithm, gate="defaults"):
+                    with self.assertRaisesRegex(ValueError, blocker):
+                        hook.apply_deepseek_v4_defaults(args, arch)
+                with self.subTest(algorithm=algorithm, gate="features"):
+                    with self.assertRaisesRegex(ValueError, blocker):
+                        hook.validate_deepseek_v41_features(args)
+
+            model.hf_config.model_type = "deepseek_v4"
+            for algorithm in ("DSPARK", "EAGLE"):
+                view.speculative_algorithm = algorithm
+                hook.apply_deepseek_v4_defaults(args, arch)
+                hook.validate_deepseek_v41_features(args)
+            view.speculative_eagle_topk = 2
+            with self.assertRaisesRegex(AssertionError, "topk == 1"):
+                hook.apply_deepseek_v4_defaults(args, arch)
+
+    def _validate(self, *, platform, a2a, replay=True):
+        view = self._view(a2a=a2a, replay=replay)
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v41")
         )
