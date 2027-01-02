@@ -10,6 +10,7 @@ import concurrent.futures
 import copy
 import dataclasses
 import fnmatch
+import functools
 import gc
 import glob
 import hashlib
@@ -1931,6 +1932,47 @@ def _checkpoint_shard_rank() -> int:
     return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
+_SHARDED_COPY_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+@functools.lru_cache(maxsize=None)
+def _is_integrated_cuda_device(device_index: int) -> bool:
+    return bool(torch.cuda.get_device_properties(device_index).is_integrated)
+
+
+def _copy_sharded_tensor(
+    destination: torch.Tensor,
+    source: torch.Tensor,
+    chunk_bytes: int = _SHARDED_COPY_CHUNK_BYTES,
+) -> None:
+    """Copy a sharded tensor into ``destination``.
+
+    On unified-memory (integrated) CUDA GPUs such as GB10, copying directly
+    from a file-backed safetensors mmap view to CUDA hits a ~70x slower driver
+    path. Stage through chunked anonymous CPU clones to keep peak extra host
+    memory bounded while hitting full bandwidth. Discrete GPUs copy directly.
+    """
+    if (
+        source.device.type != "cpu"
+        or destination.device.type != "cuda"
+        or not _is_integrated_cuda_device(destination.device.index)
+    ):
+        destination.copy_(source)
+        return
+    nbytes = source.numel() * source.element_size()
+    if source.dim() == 0 or nbytes <= chunk_bytes or source.shape[0] <= 1:
+        destination.copy_(source.clone())
+        return
+    row_bytes = (source.numel() // source.shape[0]) * source.element_size()
+    if row_bytes == 0 or row_bytes > chunk_bytes:
+        destination.copy_(source.clone())
+        return
+    rows = chunk_bytes // row_bytes
+    for start in range(0, source.shape[0], rows):
+        end = min(start + rows, source.shape[0])
+        destination[start:end].copy_(source[start:end].clone())
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
@@ -2135,7 +2177,7 @@ class ShardedStateLoader(BaseModelLoader):
                             key,
                             param_shape,
                         )
-                    param_data.copy_(tensor)
+                    _copy_sharded_tensor(param_data, tensor)
                     state_dict.pop(key)
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
@@ -2173,7 +2215,7 @@ class ShardedStateLoader(BaseModelLoader):
             source.chunk(num_parts, dim=split_dim),
             destination.chunk(num_parts, dim=split_dim),
         ):
-            dst.narrow(split_dim, 0, src.shape[split_dim]).copy_(src)
+            _copy_sharded_tensor(dst.narrow(split_dim, 0, src.shape[split_dim]), src)
 
     @staticmethod
     def save_model(
