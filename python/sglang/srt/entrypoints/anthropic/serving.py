@@ -58,12 +58,15 @@ from sglang.srt.entrypoints.anthropic.protocol import (
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
+    ChatCompletionResponseStreamChoice,
     ChatCompletionStreamResponse,
     ResponseFormat,
     StreamOptions,
     Tool,
+    ToolCall,
     ToolChoice,
     ToolChoiceFuncName,
+    UsageInfo,
 )
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
@@ -96,6 +99,61 @@ STOP_REASON_MAP = {
     "length": "max_tokens",
     "tool_calls": "tool_use",
 }
+
+
+_StreamFinishReason = ChatCompletionResponseStreamChoice.model_fields[
+    "finish_reason"
+].annotation
+_StreamToolCallType = ToolCall.model_fields["type"].annotation
+
+
+class _StreamPromptTokensDetails(msgspec.Struct, frozen=True):
+    cached_tokens: int = 0
+
+
+class _StreamUsage(msgspec.Struct, frozen=True):
+    prompt_tokens: int = 0
+    completion_tokens: Optional[int] = 0
+    prompt_tokens_details: Optional[_StreamPromptTokensDetails] = None
+
+
+class _StreamFunctionDelta(msgspec.Struct, frozen=True):
+    name: Optional[str] = None
+    arguments: Optional[Union[str, dict[str, Any]]] = None
+
+
+class _StreamToolCallDelta(msgspec.Struct, frozen=True):
+    function: _StreamFunctionDelta
+    id: Optional[str] = None
+    index: Optional[int] = None
+    type: _StreamToolCallType = "function"
+
+
+class _StreamDelta(msgspec.Struct, frozen=True):
+    role: Optional[str] = None
+    content: Optional[str] = None
+    reasoning_content: Optional[str] = None
+    tool_calls: Optional[list[_StreamToolCallDelta]] = None
+
+
+class _StreamChoice(msgspec.Struct, frozen=True):
+    index: int
+    delta: _StreamDelta
+    finish_reason: _StreamFinishReason = None
+    matched_stop: Union[None, int, str] = None
+
+
+# Subset read by _generate_anthropic_stream; add new fields here too.
+class _StreamChunk(msgspec.Struct, frozen=True):
+    id: str
+    model: str
+    choices: list[_StreamChoice]
+    object: str = "chat.completion.chunk"
+    created: int = 0
+    usage: Optional[_StreamUsage] = None
+
+
+_STREAM_CHUNK_DECODER = msgspec.json.Decoder(_StreamChunk)
 
 ERROR_TYPE_MAP = {
     400: "invalid_request_error",
@@ -1807,7 +1865,7 @@ class AnthropicServing:
         captured_thinking_signature: str = ""
         finish_reason: Optional[str] = None
         matched_stop: Optional[Union[int, str]] = None
-        final_usage: Optional[AnthropicUsage] = None
+        last_usage: Optional[Union[UsageInfo, _StreamUsage]] = None
         message_started = False
         had_content_delta = False
         message_id = f"msg_{uuid.uuid4().hex}"
@@ -2033,50 +2091,61 @@ class AnthropicServing:
                             stop_reason=stop_reason,
                             stop_sequence=stop_sequence,
                         ),
-                        usage=final_usage or AnthropicUsage(output_tokens=0),
+                        usage=(
+                            _anthropic_usage_from_openai(
+                                last_usage,
+                                include_input=False,
+                                include_output=True,
+                            )
+                            if last_usage is not None
+                            else AnthropicUsage(output_tokens=0)
+                        ),
                     )
                 )
 
                 yield _emit(MessageStopEvent())
                 continue
 
-            # Parse the OpenAI chunk
+            # Fall back to Pydantic on mismatch so validation and error handling match.
             try:
-                chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
-            except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
-                # First check whether this is the OpenAI handler's
-                # streaming error envelope (validator rejects it because
-                # it lacks id/choices/created/model). Forwarding the real
-                # type/message keeps the failure debuggable instead of
-                # collapsing every backend error into "Stream processing
-                # error".
-                upstream = _parse_upstream_error(data_str)
-                if upstream is not None:
-                    error_type, error_message = upstream
+                chunk: Union[_StreamChunk, ChatCompletionStreamResponse] = (
+                    _STREAM_CHUNK_DECODER.decode(data_str)
+                )
+            except (msgspec.DecodeError, msgspec.ValidationError, UnicodeError):
+                try:
+                    chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
+                except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
+                    # First check whether this is the OpenAI handler's
+                    # streaming error envelope (validator rejects it because
+                    # it lacks id/choices/created/model). Forwarding the real
+                    # type/message keeps the failure debuggable instead of
+                    # collapsing every backend error into "Stream processing
+                    # error".
+                    upstream = _parse_upstream_error(data_str)
+                    if upstream is not None:
+                        error_type, error_message = upstream
+                        logger.warning(
+                            "Forwarding upstream stream error (%s): %s",
+                            error_type,
+                            error_message,
+                        )
+                        for frame in _flush_on_error(error_type, error_message):
+                            yield frame
+                        return
+
                     logger.warning(
-                        "Forwarding upstream stream error (%s): %s",
-                        error_type,
-                        error_message,
+                        "Failed to parse Anthropic stream chunk (%s): %s",
+                        type(e).__name__,
+                        data_str[:200],
                     )
-                    for frame in _flush_on_error(error_type, error_message):
+                    for frame in _flush_on_error(
+                        "api_error", "Stream processing error"
+                    ):
                         yield frame
                     return
 
-                logger.warning(
-                    "Failed to parse Anthropic stream chunk (%s): %s",
-                    type(e).__name__,
-                    data_str[:200],
-                )
-                for frame in _flush_on_error("api_error", "Stream processing error"):
-                    yield frame
-                return
-
             if chunk.usage is not None:
-                final_usage = _anthropic_usage_from_openai(
-                    chunk.usage,
-                    include_input=False,
-                    include_output=True,
-                )
+                last_usage = chunk.usage
 
             # Usage-only chunk (empty choices with usage info)
             if not chunk.choices and chunk.usage:
