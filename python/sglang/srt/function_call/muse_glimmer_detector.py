@@ -31,9 +31,10 @@ from sglang.srt.function_call.muse_glimmer_format import (
 logger = logging.getLogger(__name__)
 
 _INVOKE_OPEN_RE = re.compile(r'<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)"[^>]*?>')
+_PARAM_CLOSE = "</atem:parameter>"
 _PARAM_RE = re.compile(
     r'<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>(?P<value>.*?)'
-    r"</atem:parameter>",
+    + _PARAM_CLOSE,
     re.DOTALL,
 )
 
@@ -44,6 +45,22 @@ _NON_TOOL_RECIPIENTS = frozenset({"commentary", "self", "user"})
 def _is_tool_channel(recipient: Optional[str]) -> bool:
     """True when this channel routes to a tool."""
     return recipient is not None and recipient not in _NON_TOOL_RECIPIENTS
+
+
+def _find_invoke_close(chunk: str, pos: int) -> int:
+    # ATEM leaves literal </atem:invoke> in parameter text, including code snippets.
+    close_at = chunk.find(INVOKE_CLOSE, pos)
+    while close_at != -1:
+        start = chunk.find("<atem:parameter", pos, close_at)
+        if start == -1:
+            break
+        end = chunk.find(_PARAM_CLOSE, start)
+        if end == -1:
+            return -1
+        pos = end + len(_PARAM_CLOSE)
+        if pos > close_at:
+            close_at = chunk.find(INVOKE_CLOSE, pos)
+    return close_at
 
 
 def _decode_value(raw: str):
@@ -232,7 +249,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                 pos = m.end()
                 continue
 
-            close_at = chunk.find(INVOKE_CLOSE, pos)
+            close_at = _find_invoke_close(chunk, pos)
             if close_at == -1:
                 return pos if not final else len(chunk)
             body = chunk[pos:close_at]
