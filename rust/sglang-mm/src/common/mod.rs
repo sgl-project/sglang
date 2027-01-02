@@ -66,6 +66,7 @@ pub fn decode_rescale(
     rescale_frac: Option<f64>,
     rescale_cap: Option<i64>,
 ) -> Result<(Vec<u8>, usize, usize), String> {
+    resize::validate_rescale(rescale_frac, rescale_cap)?;
     let (rgb, h, w) = decode_rgb(data)?;
     let (tw, th) = resize::scaled_dims(w, h, rescale_frac, rescale_cap);
     if (tw, th) == (w, h) {
@@ -204,7 +205,7 @@ pub use python::register;
 
 #[cfg(test)]
 mod tests {
-    use super::decode_rgb;
+    use super::{decode_rescale, decode_rgb, resize};
     use image::ImageFormat;
 
     fn encode(img: &image::DynamicImage, fmt: ImageFormat) -> Vec<u8> {
@@ -236,6 +237,90 @@ mod tests {
         ));
         let err = decode_rgb(&encode(&img, ImageFormat::Png)).err().unwrap();
         assert!(err.contains("unsupported color"), "{err}");
+    }
+
+    /// `_validate_image_rescale`: the Python Inkling processor raises on these settings.
+    #[test]
+    fn rescale_settings_are_validated_like_python() {
+        for (frac, cap) in [
+            (None, None),
+            (Some(0.5), None),
+            (Some(1.5), Some(1)),
+            (Some(2.0), Some(2048)),
+        ] {
+            assert_eq!(
+                resize::validate_rescale(frac, cap),
+                Ok(()),
+                "{frac:?} {cap:?}"
+            );
+        }
+        for (frac, cap, want) in [
+            (
+                Some(0.0),
+                None,
+                "rescale_image_frac must be positive and finite or None, got 0.0",
+            ),
+            (
+                Some(-1.5),
+                None,
+                "rescale_image_frac must be positive and finite or None, got -1.5",
+            ),
+            (
+                Some(f64::NAN),
+                None,
+                "rescale_image_frac must be positive and finite or None, got nan",
+            ),
+            (
+                Some(f64::INFINITY),
+                None,
+                "rescale_image_frac must be positive and finite or None, got inf",
+            ),
+            (
+                Some(2.5),
+                Some(0),
+                "rescale_image_max_upscaled_long_edge must be positive or None, got 0",
+            ),
+            (
+                Some(2.5),
+                Some(-4),
+                "rescale_image_max_upscaled_long_edge must be positive or None, got -4",
+            ),
+            (
+                None,
+                Some(2048),
+                "rescale_image_max_upscaled_long_edge requires rescale_image_frac > 1, got None",
+            ),
+            (
+                Some(1.0),
+                Some(2048),
+                "rescale_image_max_upscaled_long_edge requires rescale_image_frac > 1, got 1.0",
+            ),
+            (
+                Some(0.5),
+                Some(2048),
+                "rescale_image_max_upscaled_long_edge requires rescale_image_frac > 1, got 0.5",
+            ),
+        ] {
+            assert_eq!(
+                resize::validate_rescale(frac, cap),
+                Err(want.to_owned()),
+                "{frac:?} {cap:?}"
+            );
+        }
+    }
+
+    /// Settings are checked before the image decodes, as `_encode_image_bytes` orders them.
+    #[test]
+    fn decode_rescale_validates_before_decoding() {
+        for (frac, cap, want) in [
+            (Some(0.0), None, "rescale_image_frac"),
+            (None, Some(2048), "rescale_image_max_upscaled_long_edge"),
+        ] {
+            let err = decode_rescale(b"not an image", frac, cap).unwrap_err();
+            assert!(err.contains(want), "{frac:?} {cap:?}: {err}");
+        }
+        let err = decode_rescale(b"not an image", Some(2.0), Some(2048)).unwrap_err();
+        assert!(err.contains("image decode"), "{err}");
     }
 }
 

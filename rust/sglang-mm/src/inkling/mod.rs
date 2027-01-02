@@ -244,6 +244,8 @@ mod python {
         rescale_cap: Option<i64>,
     ) -> PyResult<(usize, usize, Bound<'py, PyArray1<u16>>, u64)> {
         check_ps(patch_size)?;
+        common::resize::validate_rescale(rescale_frac, rescale_cap)
+            .map_err(PyValueError::new_err)?;
         let shape = arr.shape();
         let (h, w, c) = (shape[0], shape[1], shape[2]);
         if c != 3 {
@@ -286,3 +288,44 @@ mod python {
 
 #[cfg(feature = "python")]
 pub use python::register;
+
+#[cfg(test)]
+mod tests {
+    use super::InklingProcessor;
+    use crate::registry::ImageProcessorSpec;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let img =
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([(x % 251) as u8, (y % 251) as u8, 7])
+            }));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    /// Invalid rescale settings fail like `_validate_image_rescale`, not as a 1x1 image.
+    #[test]
+    fn invalid_rescale_settings_are_rejected() {
+        let data = png(40, 20);
+        for (frac, cap) in [
+            (Some(0.0), None),
+            (Some(-1.0), None),
+            (Some(f64::NAN), None),
+            (None, Some(64)),
+            (Some(1.0), Some(64)),
+            (Some(2.0), Some(0)),
+        ] {
+            let err = InklingProcessor
+                .preprocess_batch(std::slice::from_ref(&data), 8, frac, cap)
+                .unwrap_err();
+            assert!(err.contains("rescale_image_"), "{frac:?} {cap:?}: {err}");
+        }
+        let out = InklingProcessor
+            .preprocess_batch(&[data], 8, Some(2.0), Some(64))
+            .unwrap();
+        let (h, w, patches, _) = &out[0];
+        assert_eq!((*h, *w), (32, 64));
+        assert_eq!(patches.len(), h.div_ceil(8) * (w / 8 + 1) * 8 * 8 * 3);
+    }
+}
