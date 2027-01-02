@@ -44,6 +44,7 @@ from sglang.srt.layers.layer_boundary.layout import (
     CpTransportPolicy,
     TokenAxis,
     _batch_shards_over_cp,
+    batch_on_attention_rows,
 )
 from sglang.srt.layers.layer_boundary.prepare import (
     _attn_input_default,
@@ -224,8 +225,9 @@ class StagePlan:
             return BatchVariant.INPUT_SCATTERED
         if _batch_shards_over_cp(forward_batch):
             return BatchVariant.CONTEXT_PARALLEL
-        if self._unpadded_attn_tp_size is not None and _rows_indivisible_over_attn_tp(
-            forward_batch, self._unpadded_attn_tp_size
+        if self._unpadded_attn_tp_size is not None and (
+            _rows_indivisible_over_attn_tp(forward_batch, self._unpadded_attn_tp_size)
+            or batch_on_attention_rows(forward_batch)
         ):
             return BatchVariant.UNPADDED
         return BatchVariant.ORDINARY

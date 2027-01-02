@@ -1297,6 +1297,18 @@ class Envs:
     # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
     # in place of masked_fill on the rows plus the all-gather's own copy-in.
     SGLANG_HIP_DP_FUSED_PAD_GATHER = EnvBool(False)
+    # MORI EPv2 with attention TP: decode batches take the unpadded batch's
+    # path, so one attention-TP all-reduce of the attention's whole rows
+    # replaces the reduce-scatter before the MoE and the all-gather after it.
+    # Where the MORI build and the row count allow it, each rank dispatches its
+    # half of the rows and MORI's pair combine returns all of them to both;
+    # otherwise every rank dispatches the whole rows.
+    SGLANG_A2A_DECODE_ON_ATTENTION_ROWS = EnvBool(True)
+    # Off forces the whole-rows dispatch on those batches, the same path MORI
+    # builds without a pair combine take. It is there to tell the pair combine
+    # apart from the rest of the change on a running server, without giving up
+    # the all-reduce above.
+    SGLANG_MORI_PAIR_COMBINE = EnvBool(True)
     # MAX_LEN DP gather + aiter MoE runner on HIP: route the gathered pad rows (zero-filled
     # before the gather) to an expert this rank masks off, so the MoE sort drops them
     # instead of piling them (bias-only router logits) onto the same few local experts.

@@ -504,6 +504,10 @@ class BaseDispatcher(ABC):
         self.overlap_args = None
         self.meta_overlap_args = None
 
+    def set_attention_rows(self, on_attention_rows: bool) -> None:
+        """Whether the next dispatch gets the attention's whole rows on every
+        attention-TP rank (see batch_on_attention_rows)."""
+
     @property
     def prebuild_pending(self) -> bool:
         """True while ``prebuild()`` would still create state;

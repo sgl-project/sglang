@@ -20,6 +20,7 @@ from typing import Dict, FrozenSet, List, Mapping, Optional
 import msgspec
 
 from sglang.srt.distributed import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
@@ -117,6 +118,41 @@ def batches_are_unpadded() -> bool:
         and not parallel.attn_dp_enabled
         and parallel.disable_attn_tp_gather
     )
+
+
+# Above this many padded rows a DP group keeps the reduce-scatter and all-gather: the
+# whole-rows path is only taken where MORI's pair combine, or failing that the doubled
+# dispatch it falls back to, costs less than that pair.
+_WHOLE_ROWS_MAX_ROWS = 32
+
+
+def decode_on_attention_rows() -> bool:
+    """Whether decode batches take the unpadded batch's path: a MORI EPv2 MoE
+    dispatches the attention's whole rows from every attention-TP rank. Its
+    receive bound (mori_recv_bound) is the only one that counts them."""
+    return (
+        envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS.get()
+        and get_parallel().attn_tp_size > 1
+        and get_moe_a2a_backend().is_mori_epv2()
+    )
+
+
+def batch_on_attention_rows(forward_batch, padded_rows: Optional[int] = None) -> bool:
+    """Whether this batch's MoE gets the attention's whole rows (see
+    decode_on_attention_rows). Every DP group must agree, so only in steps
+    without an extend anywhere and on the DP-synchronized row count:
+    ``padded_rows`` is a graph replay's bucket, else the batch's largest
+    group."""
+    if not (
+        decode_on_attention_rows()
+        and forward_batch.forward_mode.is_decode_or_idle()
+        and not forward_batch.is_extend_in_batch
+    ):
+        return False
+    if padded_rows is None:
+        rows = forward_batch.global_num_tokens_cpu
+        padded_rows = max(rows) if rows else forward_batch.input_ids.shape[0]
+    return padded_rows <= _WHOLE_ROWS_MAX_ROWS
 
 
 def _prefill_cp_shards_tokens() -> bool:
