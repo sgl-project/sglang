@@ -586,23 +586,20 @@ class ComponentLoader(ABC):
         )
 
     @classmethod
-    def _ensure_loaders_registered(cls):
-        """
-        avoid multiple registration
-        """
-        if cls._loaders_registered:
+    def _ensure_loader_registered(cls, loader_type: str) -> None:
+        # The module named after the type comes first, as the others import the
+        # models of their own components.
+        if cls._loaders_registered or loader_type in component_name_to_loader_cls:
             return
-
-        package_dir = os.path.dirname(__file__)
-        for _, name, _ in pkgutil.iter_modules([package_dir]):
-            # skip importing self to avoid circular dependency issues
-            if name == "component_loader":
-                continue
+        own_module = f"{loader_type}_loader"
+        names = [m.name for m in pkgutil.iter_modules([os.path.dirname(__file__)])]
+        for name in sorted(names, key=lambda name: name != own_module):
             try:
                 importlib.import_module(f".{name}", package=__package__)
             except ImportError as e:
                 logger.warning(f"Failed to import loader component {name}: {e}")
-
+            if loader_type in component_name_to_loader_cls:
+                return
         cls._loaders_registered = True
 
     @classmethod
@@ -657,8 +654,6 @@ class ComponentLoader(ABC):
             component_type: Structural role (e.g. "vae" or "text_encoder")
             transformers_or_diffusers: Whether the component is from transformers or diffusers
         """
-        cls._ensure_loaders_registered()
-
         # Map of component types to their loader classes and expected library
         structural_component_name = component_type
         loader_type = _normalize_component_type(component_type)
@@ -668,6 +663,7 @@ class ComponentLoader(ABC):
         )
 
         if loader_cls is None:
+            cls._ensure_loader_registered(loader_type)
             loader_cls = component_name_to_loader_cls.get(loader_type)
         if loader_cls is not None:
             expected_library = loader_cls.expected_library
