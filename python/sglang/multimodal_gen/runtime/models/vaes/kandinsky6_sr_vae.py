@@ -13,7 +13,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.models.autoencoders.vae import DecoderOutput
 
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.kandinsky6_sr import (
@@ -34,6 +33,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DecoderOutput,
     can_install_spatial_shard_parallel_decode,
     should_run_spatial_shard_parallel_decode,
 )

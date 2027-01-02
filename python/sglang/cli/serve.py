@@ -23,17 +23,19 @@ from sglang.cli.utils import (
     get_is_diffusion_model,
     get_model_path,
     get_pipeline_class_name,
+    is_diffusers_model_on_disk,
     is_registered_native_pipeline,
+    start_diffusion_workers,
     try_get_model_path,
+)
+from sglang.multimodal_gen.runtime.managers.early_workers import (
+    stop_early_workers,
+    stop_early_workers_on_change,
 )
 from sglang.multimodal_gen.runtime.utils.process import (
     defer_full_gc_for_imports,
     hold_nvml,
 )
-from sglang.srt.utils import kill_process_tree
-from sglang.srt.utils.log_utils import suppress_noisy_warnings
-
-suppress_noisy_warnings()
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +138,7 @@ def _run_diffusion(request: ServeRequest) -> None:
         return
 
     hold_nvml()
+    start_diffusion_workers(request.argv)
     # no full collections while the diffusion runtime imports: they only trace
     # the growing heap of new modules
     with defer_full_gc_for_imports():
@@ -222,8 +225,21 @@ def serve(args, extra_argv):
         model_path_is_positional=positional_model_path,
     )
     registry = _create_backend_registry()
+    wants_help = any(h in request.argv for h in ("-h", "--help"))
+    starts_workers = not (dry_run or wants_help) and (
+        backend_name == "diffusion"
+        or (backend_name == "auto" and is_diffusers_model_on_disk(request.model_path))
+    )
+    if starts_workers:
+        # Before torch, whose import takes longer than all of the above.
+        start_diffusion_workers(request.argv)
 
-    if any(h in request.argv for h in ("-h", "--help")):
+    from sglang.srt.utils import kill_process_tree
+    from sglang.srt.utils.log_utils import suppress_noisy_warnings
+
+    suppress_noisy_warnings()
+
+    if wants_help:
         if backend_name == "auto":
             _print_general_help(registry)
         else:
@@ -235,11 +251,15 @@ def serve(args, extra_argv):
 
     from sglang.srt.plugins import load_plugins
 
-    load_plugins()
-
     try:
+        with stop_early_workers_on_change():
+            load_plugins()
+        if starts_workers:
+            start_diffusion_workers(request.argv)
         if backend_name == "auto":
             registered = registry.auto_detect(request)
+            if registered.name != "diffusion":
+                stop_early_workers()
             logger.info("Selected serve backend %r", registered.name)
         else:
             registered = registry.get(backend_name)

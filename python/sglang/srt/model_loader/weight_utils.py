@@ -29,6 +29,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    Type,
     Union,
 )
 
@@ -60,7 +61,7 @@ from sglang.srt.configs.model_config import (
     is_qwen3_5_mtp_draft,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization import QuantizationConfig, get_quantization_config
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -459,6 +460,13 @@ def get_quant_config(
             not _is_moe_model(model_config, model_config.hf_config.architectures)
         )
     return quant_config
+
+
+def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+    # lazy: the registry imports the kernels of every quantization method
+    from sglang.srt.layers import quantization as methods
+
+    return methods.get_quantization_config(quantization)
 
 
 def _get_quant_config(

@@ -16,7 +16,8 @@ class TestMonolithicGpuIds(unittest.TestCase):
             node_rank=node_rank,
             gpu_ids=gpu_ids,
             stage_role=None,
-            ulysses_degree=1,
+            master_port=30005,
+            dist_timeout=None,
             numa_node=None,
         )
         workers = [Mock() for _ in range(num_gpus // nnodes)]
@@ -31,6 +32,7 @@ class TestMonolithicGpuIds(unittest.TestCase):
         ):
             result = launcher.launch_server(args, launch_http_server=False)
         self.assertIs(result, workers)
+        self.gpu_setup = start.call_args.kwargs["gpu_setup"]
         return start.call_args.args[1]
 
     def test_explicit_device_order_does_not_change_distributed_ranks(self):
@@ -40,6 +42,16 @@ class TestMonolithicGpuIds(unittest.TestCase):
                     self._launch(gpu_ids, num_gpus=len(gpu_ids)),
                     list(zip(gpu_ids, range(len(gpu_ids)))),
                 )
+                self.assertEqual(
+                    self.gpu_setup,
+                    launcher.GpuSetup(
+                        init_method=(
+                            "tcp://127.0.0.1:30005" if len(gpu_ids) > 1 else None
+                        ),
+                        world_size=len(gpu_ids),
+                        timeout=None,
+                    ),
+                )
 
     def test_device_ids_are_local_while_global_ranks_include_node_offset(self):
         for gpu_ids, expected_devices in ((None, [0, 1]), ([6, 2], [6, 2])):
@@ -48,6 +60,7 @@ class TestMonolithicGpuIds(unittest.TestCase):
                     self._launch(gpu_ids, num_gpus=4, nnodes=2, node_rank=1),
                     list(zip(expected_devices, [2, 3])),
                 )
+                self.assertIsNone(self.gpu_setup)
 
     def test_invalid_device_count_fails_before_payload_or_workers_are_created(self):
         for gpu_ids in ([], [6], [6, 2, 3]):

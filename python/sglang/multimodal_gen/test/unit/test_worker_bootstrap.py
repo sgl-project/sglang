@@ -12,10 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sglang.multimodal_gen.runtime.managers import worker_bootstrap
+from sglang.multimodal_gen.runtime.utils import process as process_utils
 
 WORKER_MODULE = "sglang.multimodal_gen.runtime.managers.gpu_worker"
 GENERATOR_MODULE = "sglang.multimodal_gen.runtime.entrypoints.diffusion_generator"
@@ -147,15 +151,34 @@ class TestTqdmThreadLock(unittest.TestCase):
 
 
 class TestPackageDistributionsCache(unittest.TestCase):
-    def test_transformers_and_diffusers_share_one_mapping(self):
-        from sglang.multimodal_gen.runtime.utils.process import (
-            cache_package_distributions,
-        )
+    def test_only_files_that_exist_name_a_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wheel = pathlib.Path(folder, "zipped-1.0-py3-none-any.whl")
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("zipped/__init__.py", "")
+                archive.writestr("zipped-1.0.dist-info/METADATA", "Name: zipped\n")
+                archive.writestr(
+                    "zipped-1.0.dist-info/RECORD", "zipped/__init__.py,,\n"
+                )
+            info = pathlib.Path(folder, "single-1.0.dist-info")
+            info.mkdir()
+            (info / "METADATA").write_text("Name: single\n")
+            (info / "RECORD").write_text("single.py,,\nremoved/__init__.py,,\n")
+            pathlib.Path(folder, "single.py").touch()
+            with patch.object(sys, "path", [str(wheel), folder]):
+                self.assertEqual(
+                    process_utils._packages_distributions(),
+                    {"zipped": ["zipped"], "single": ["single"]},
+                )
 
-        with patch.object(
-            importlib.metadata, "packages_distributions", return_value={"pkg": ["dist"]}
-        ) as build:
-            with cache_package_distributions():
+    def test_transformers_and_diffusers_share_one_mapping(self):
+        # Python 3.10 uses the standard function.
+        build = Mock(return_value={"pkg": ["dist"]})
+        with (
+            patch.object(process_utils, "_packages_distributions", build),
+            patch.object(importlib.metadata, "packages_distributions", build),
+        ):
+            with process_utils.cache_package_distributions():
                 lookup = importlib.metadata.packages_distributions
                 lookup()["pkg"].clear()
                 self.assertEqual(
@@ -165,6 +188,50 @@ class TestPackageDistributionsCache(unittest.TestCase):
             self.assertIs(importlib.metadata.packages_distributions, build)
             build.return_value = {"new": ["plugin"]}
             self.assertEqual(lookup(), {"new": ["plugin"]})
+
+
+class TestEarlyGpuSetup(unittest.TestCase):
+    def test_the_default_group_is_the_one_that_later_code_would_create(self):
+        """A rank without an early worker creates it there, and all ranks must agree."""
+        import torch
+
+        from sglang.multimodal_gen.runtime.distributed import parallel_state
+
+        method = "tcp://127.0.0.1:30005"
+        for timeout in (None, 60):
+            coming = Future()
+            coming.set_result(
+                SimpleNamespace(
+                    gpu_setup=worker_bootstrap.GpuSetup(method, 2, timeout),
+                    local_rank=1,
+                    rank=1,
+                )
+            )
+            with (
+                self.subTest(timeout=timeout),
+                patch.object(torch.distributed, "init_process_group") as create,
+                patch.object(torch.distributed, "get_world_size", return_value=2),
+                patch.object(torch.cuda, "set_device"),
+                patch.object(worker_bootstrap, "_create_cuda_context") as context,
+                patch.object(parallel_state, "_WORLD", None),
+                patch.object(parallel_state, "init_world_group"),
+                patch.object(parallel_state, "_sync_srt_world_group"),
+            ):
+                worker_bootstrap._set_up_gpu_early(coming).result(10)
+                parallel_state.init_distributed_environment(
+                    world_size=2,
+                    rank=1,
+                    distributed_init_method=method,
+                    local_rank=1,
+                    device_id=torch.device("cuda", 1),
+                    timeout=timeout,
+                )
+                context.assert_called_once_with(1)
+                early, late = (
+                    {k: v for k, v in call.kwargs.items() if v is not None}
+                    for call in create.call_args_list
+                )
+                self.assertEqual(early, late)
 
 
 class TestBootstrapImportBoundary(unittest.TestCase):
@@ -202,6 +269,12 @@ class TestSpawnedWorkerReceivesPluginOverride(unittest.TestCase):
     """
 
     def test_lifecycle_precedes_worker_import_and_argument_materialization(self):
+        self._check_lifecycle(early=False)
+
+    def test_a_worker_started_before_its_spec_keeps_the_lifecycle(self):
+        self._check_lifecycle(early=True)
+
+    def _check_lifecycle(self, early):
         # The parent has a real ServerArgs object; the process boundary must
         # keep its class opaque until bootstrap chooses to materialize it.
         # Imported before the fake dist reaches sys.path: this resolves the
@@ -226,12 +299,19 @@ class TestSpawnedWorkerReceivesPluginOverride(unittest.TestCase):
                 pipe_writer=writer,
             )
 
+            spec_reader, spec_writer = mp.Pipe(duplex=False)
             process = mp.get_context("spawn").Process(
-                target=worker_bootstrap.bootstrap_scheduler_process,
-                args=(spec,),
+                target=(
+                    worker_bootstrap.bootstrap_early_scheduler_process
+                    if early
+                    else worker_bootstrap.bootstrap_scheduler_process
+                ),
+                args=(spec_reader, writer, True) if early else (spec,),
             )
             process.start()
             writer.close()
+            if early:
+                spec_writer.send(("early", replace(spec, pipe_writer=None)))
             self.addCleanup(process.join, 10)
             self.addCleanup(process.kill)
 

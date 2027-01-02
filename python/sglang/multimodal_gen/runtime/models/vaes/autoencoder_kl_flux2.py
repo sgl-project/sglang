@@ -3,21 +3,18 @@ from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
-from diffusers.models.autoencoders.vae import (
-    Decoder,
-    DecoderOutput,
-    DiagonalGaussianDistribution,
-    Encoder,
-)
 
 from sglang.multimodal_gen.configs.models.vaes.flux import Flux2VAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl import AutoencoderKLMixin
 from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DecoderOutput,
+    DiagonalGaussianDistribution,
     ParallelTiledVAE,
     can_install_spatial_shard_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
+from sglang.multimodal_gen.runtime.models.vaes.kl_blocks import Decoder, Encoder
 from sglang.multimodal_gen.runtime.models.vaes.parallel.diffusers_spatial import (
     enable_diffusers_decoder_spatial_parallel,
 )

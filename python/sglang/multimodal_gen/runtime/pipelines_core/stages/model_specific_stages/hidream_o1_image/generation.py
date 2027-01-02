@@ -1372,8 +1372,6 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
 
 
 def _register_hidream_o1_cache_dit_spec() -> None:
-    from cache_dit import ForwardPattern
-
     from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
         _CUSTOM_BLOCK_ADAPTER_SPECS,
         CustomBlockAdapterSpec,
@@ -1381,9 +1379,7 @@ def _register_hidream_o1_cache_dit_spec() -> None:
 
     _CUSTOM_BLOCK_ADAPTER_SPECS.setdefault(
         HiO1CacheBlockAdapter.__name__,
-        CustomBlockAdapterSpec(
-            blocks_attr="blocks", forward_pattern=ForwardPattern.Pattern_3
-        ),
+        CustomBlockAdapterSpec(blocks_attr="blocks", forward_pattern="Pattern_3"),
     )
 
 

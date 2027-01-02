@@ -49,12 +49,8 @@ from sglang.multimodal_gen.configs.cfg_policy import (
     _unwrap,
     _wrap,
 )
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.pipeline_configs.base import STA_Mode
-from sglang.multimodal_gen.configs.pipeline_configs.flux import (
-    Flux2PipelineConfig,
-    FluxPipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
     resolve_skip_softmax_params,
@@ -1339,9 +1335,10 @@ class DenoisingStage(PipelineStage):
     @lru_cache(maxsize=8)
     def _build_guidance(self, batch_size, target_dtype, device, guidance_val):
         """Builds a guidance tensor. This method is cached."""
-        if isinstance(
-            self.server_args.pipeline_config, FluxPipelineConfig
-        ) and not isinstance(self.server_args.pipeline_config, Flux2PipelineConfig):
+        config = self.server_args.pipeline_config
+        if is_config(config, "FluxPipelineConfig") and not is_config(
+            config, "Flux2PipelineConfig"
+        ):
             guidance_val = guidance_val * 1000.0
         return torch.full(
             (batch_size,),
@@ -2080,7 +2077,7 @@ class DenoisingStage(PipelineStage):
                 # - video: [b, num_steps, c, t_local, h, w] -> gather on dim=3
                 # - image: [b, num_steps, s_local, d] -> gather on dim=2
                 trajectory_tensor = trajectory_tensor.to(get_local_torch_device())
-                if isinstance(self.server_args.pipeline_config, ZImagePipelineConfig):
+                if is_config(self.server_args.pipeline_config, "ZImagePipelineConfig"):
                     trajectory_tensor = (
                         self.server_args.pipeline_config.gather_latents_for_sp(
                             trajectory_tensor, batch=batch

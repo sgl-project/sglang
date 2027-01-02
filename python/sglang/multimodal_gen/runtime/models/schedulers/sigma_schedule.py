@@ -7,10 +7,6 @@ import math
 
 import numpy as np
 import torch
-from diffusers.utils import is_scipy_available
-
-if is_scipy_available():
-    import scipy.stats
 
 
 class SigmaScheduleMixin:
@@ -51,6 +47,8 @@ class SigmaScheduleMixin:
         beta: float = 0.6,
     ) -> np.ndarray:
         """Construct the Beta Sampling (Lee et al., 2024) noise schedule."""
+        import scipy.stats
+
         sigma_min, sigma_max = self._sigma_bounds(in_sigmas)
         return np.array(
             [

@@ -120,6 +120,11 @@ from sglang.srt.configs.inkling2 import (
 from sglang.srt.configs.internvl import InternVLChatConfig
 from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
+from sglang.srt.utils.gguf_reference import check_gguf_file as check_gguf_file
+from sglang.srt.utils.gguf_reference import (
+    resolve_hf_gguf_reference as resolve_hf_gguf_reference,
+)
+from sglang.srt.utils.hf_transformers_patches import get_rope_config as get_rope_config
 from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
@@ -451,98 +456,6 @@ def _remote_file_exists(repo_id, filename, revision=None) -> bool:
         return False
 
 
-def check_gguf_file(model: Union[str, os.PathLike]) -> bool:
-    model = Path(model)
-    if not model.is_file():
-        return False
-    elif model.suffix == ".gguf":
-        return True
-
-    with open(model, "rb") as f:
-        header = f.read(4)
-    return header == b"GGUF"
-
-
-def resolve_hf_gguf_reference(
-    model: str, revision: Optional[str] = None
-) -> Optional[str]:
-    """Download a .gguf named by Hub reference and return its local path.
-
-    owner/repo/path/inside/repo.gguf   -> exactly that file
-    owner/repo:QUANT_TYPE              -> the only matching quantization
-    owner/repo                         -> the only .gguf in the repo
-    """
-    from sglang.srt.utils import is_remote_url
-
-    if not model or os.path.exists(model) or is_remote_url(model):
-        return None
-
-    from huggingface_hub import hf_hub_download
-
-    if ":" in model:
-        repo_id, _, quant_type = model.rpartition(":")
-        if repo_id.count("/") != 1 or not quant_type:
-            return None
-
-        from huggingface_hub import HfApi
-
-        files = [
-            sibling.rfilename
-            for sibling in HfApi().repo_info(repo_id, revision=revision).siblings
-        ]
-        suffix = f"-{quant_type}.gguf"
-        candidates = [filename for filename in files if filename.endswith(suffix)]
-        if not candidates:
-            available = sorted(
-                filename for filename in files if filename.endswith(".gguf")
-            )
-            raise ValueError(
-                f"No file matching quant type {quant_type!r} in {repo_id}. "
-                f"Available GGUF files: {available}"
-            )
-        if len(candidates) > 1:
-            raise ValueError(
-                f"Quant type {quant_type!r} is ambiguous in {repo_id}: "
-                f"{sorted(candidates)}. Pass the full owner/repo/path/file.gguf "
-                "reference instead."
-            )
-        return hf_hub_download(repo_id, candidates[0], revision=revision)
-
-    parts = model.strip("/").split("/")
-    if len(parts) < 2:
-        return None
-
-    if len(parts) > 2 and model.endswith(".gguf"):
-        repo_id = "/".join(parts[:2])
-        filename = "/".join(parts[2:])
-        return hf_hub_download(repo_id, filename, revision=revision)
-
-    if len(parts) != 2:
-        return None
-
-    from huggingface_hub import HfApi
-
-    try:
-        files = [
-            s.rfilename for s in HfApi().repo_info(model, revision=revision).siblings
-        ]
-    except Exception:
-        return None
-    if any(f == "config.json" for f in files):
-        return None
-
-    candidates = [f for f in files if f.endswith(".gguf")]
-    if not candidates:
-        return None
-    if len(candidates) > 1:
-        listing = "\n  ".join(f"{model}/{f}" for f in sorted(candidates))
-        raise ValueError(
-            f"{model} contains {len(candidates)} .gguf files; name the one to "
-            f"serve:\n  {listing}"
-        )
-    return hf_hub_download(model, candidates[0], revision=revision)
-
-
 def gguf_sidecar_dir(
     gguf_path: Union[str, os.PathLike], sentinel: str
 ) -> Optional[Path]:
@@ -554,25 +467,6 @@ def gguf_sidecar_dir(
 # ---------------------------------------------------------------------------
 # Rope / text config helpers
 # ---------------------------------------------------------------------------
-
-
-def get_rope_config(config):
-    """Get (rope_theta, rope_params) from config, supporting both v4 and v5.
-
-    Trust-remote-code configs or parent configs passed to sub-models may not
-    have the v5 ``rope_parameters`` property, so we fall back to the v4-style
-    ``config.rope_theta`` / ``config.rope_scaling`` attributes.
-
-    Returns:
-        (rope_theta, rope_params): In v5, rope_params is the full
-        rope_parameters dict (which subsumes rope_scaling and includes
-        rope_theta). In v4, rope_params is the rope_scaling dict or None.
-    """
-    rope_params = getattr(config, "rope_parameters", None)
-    if rope_params is not None:
-        rope_theta = rope_params.get("rope_theta", getattr(config, "rope_theta", 10000))
-        return rope_theta, rope_params
-    return getattr(config, "rope_theta", 10000), getattr(config, "rope_scaling", None)
 
 
 def _patch_text_config(parent_config: PretrainedConfig, text_config):

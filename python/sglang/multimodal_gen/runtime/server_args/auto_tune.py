@@ -10,9 +10,8 @@ import sys
 from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
-    DiffusersGenericPipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
@@ -31,6 +30,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     checkpoint_component_config,
     checkpoint_component_sizes,
     dit_parameter_count,
+    text_encoder_index,
 )
 from sglang.multimodal_gen.runtime.loader.weights.overlay import resolve_model_overlay
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
@@ -316,24 +316,32 @@ class ServerArgsAutoTuner:
         return self.server_args.pipeline_config.get_model_deployment_config()
 
     def _checkpoint_subfolder(self) -> str | None:
-        """The partition the pipeline will load, by the pipeline's own rule."""
+        """The partition the pipeline will load. Its config states that rule, so
+        the launcher answers without the pipeline, whose import brings every
+        loader."""
+        args = self.server_args
+        config = args.pipeline_config
+        states_own_rule = (
+            type(config).checkpoint_subfolder is not PipelineConfig.checkpoint_subfolder
+        )
         from sglang.multimodal_gen.registry import (
+            get_imported_pipeline_class,
             get_non_diffusers_pipeline_name,
             get_pipeline_class,
         )
 
-        args = self.server_args
-        # as build_pipeline picks it; a pipeline named by model_index.json, or the
-        # diffusers fallback, finds that index at model_subfolder
-        name = args.pipeline_class_name or get_non_diffusers_pipeline_name(
-            args.model_path
-        )
-        pipeline_cls = (
-            get_pipeline_class(name)
-            if name
-            and not isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
-            else None
-        )
+        known_name = get_non_diffusers_pipeline_name(args.model_path)
+        name = args.pipeline_class_name or known_name
+        if name is None or is_config(config, "DiffusersGenericPipelineConfig"):
+            return config.checkpoint_subfolder(args)
+        # the config of an external pipeline may not state the rule
+        pipeline_cls = get_imported_pipeline_class(name)
+        if pipeline_cls is None:
+            if not states_own_rule or name == known_name:
+                return config.checkpoint_subfolder(args)
+            # --pipeline-class-name may name another pipeline than the one whose
+            # rule this config states: ask the named one
+            pipeline_cls = get_pipeline_class(name)
         if pipeline_cls is None:
             return args.model_subfolder
         try:
@@ -1114,12 +1122,8 @@ class ServerArgsAutoTuner:
             component_name, LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP
         ):
             return None
-        from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
-            TextEncoderLoader,
-        )
-
         try:
-            index = TextEncoderLoader._extract_encoder_index(component_name)
+            index = text_encoder_index(component_name)
         except ValueError:
             return None
         configs = args.pipeline_config.text_encoder_configs
@@ -1138,8 +1142,8 @@ class ServerArgsAutoTuner:
 
     def _uses_diffusers_backend(self) -> bool:
         args = self.server_args
-        return args.backend == "diffusers" or isinstance(
-            args.pipeline_config, DiffusersGenericPipelineConfig
+        return args.backend == "diffusers" or is_config(
+            args.pipeline_config, "DiffusersGenericPipelineConfig"
         )
 
     def _effective_weight_tp_size(self) -> int:
@@ -1167,7 +1171,7 @@ class ServerArgsAutoTuner:
         encoder_config = self._encoder_config_for_component(component_name)
         if encoder_config is None:
             return tp_size
-        from sglang.multimodal_gen.runtime.models.encoders.base import (
+        from sglang.multimodal_gen.runtime.models.encoders.folding import (
             resolve_encoder_dims_config,
             should_keep_encoder_folding,
         )
@@ -1211,7 +1215,7 @@ class ServerArgsAutoTuner:
         # diffusers loads every component of the fallback pipeline in one dtype
         fallback_dtype = (
             resolve_precision(args, "dit", precision_attr="dit_precision")
-            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
+            if is_config(args.pipeline_config, "DiffusersGenericPipelineConfig")
             else None
         )
         has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())

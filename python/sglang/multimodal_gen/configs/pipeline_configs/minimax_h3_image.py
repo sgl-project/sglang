@@ -51,6 +51,8 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     One checkpoint serves the t2i/edit tasks its release metadata declares.
     """
 
+    default_model_subfolder: ClassVar[str | None] = None
+
     task_type: ModelTaskType = ModelTaskType.T2I
     supported_task_types: ClassVar[tuple[ModelTaskType, ...]] = (
         ModelTaskType.T2I,

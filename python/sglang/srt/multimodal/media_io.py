@@ -55,7 +55,6 @@ from sglang.srt.multimodal.media_budget import (
     check_decoded_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
-from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -848,6 +847,8 @@ def load_audio(
             mono=mono,
         )
 
+    from sglang.srt.utils.video_decoder import _BACKEND
+
     if _BACKEND == "torchcodec":
         from torchcodec.decoders import AudioDecoder
 
@@ -1227,6 +1228,8 @@ def load_video(video_file: Union[str, bytes, VideoData], use_gpu: bool = True):
     if source is None:
         raise ValueError(f"Unsupported video input type: {type(video_file)}")
 
+    from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+
     device = "cuda" if use_gpu else "cpu"
     try:
         return VideoDecoderWrapper(source, device=device)
@@ -1266,6 +1269,8 @@ def encode_video(video_path, frame_count_limit=None):
         gap = len(l) / n
         idxs = [int(i * gap + gap / 2) for i in range(n)]
         return [l[i] for i in idxs]
+
+    from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
     decoder = VideoDecoderWrapper(video_path)
     avg_fps = decoder.avg_fps

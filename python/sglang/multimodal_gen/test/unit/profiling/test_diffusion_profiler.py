@@ -11,6 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+
+# The profiler imports it. Modules first imported inside patch.dict would be
+# dropped after it, and this one cannot be imported twice.
+import torch._inductor
 from torch.profiler import profiler as torch_profiler
 
 from sglang.multimodal_gen.runtime.observability import profiler as profiler_module

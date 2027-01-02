@@ -14,12 +14,6 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.configs.model_config import (
-    dsa_shared_kv_providers,
-    get_dsa_index_kpool,
-    get_dsa_index_kpool_compress,
-    is_deepseek_dsa,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
@@ -60,7 +54,21 @@ def kv_shard_storage_backend_supported(name: Optional[str]) -> bool:
     return name in _KV_SHARD_STORAGE_BACKENDS
 
 
+def is_deepseek_dsa(hf_config: Any) -> bool:
+    # lazy: arg_groups stays torch/model_config-free at import time
+    from sglang.srt.configs import model_config
+
+    return model_config.is_deepseek_dsa(hf_config)
+
+
 def validate_kv_shard_attention_backend(server_args: Any, cfg: Any = None) -> None:
+    # lazy: arg_groups stays torch/model_config-free at import time
+    from sglang.srt.configs.model_config import (
+        dsa_shared_kv_providers,
+        get_dsa_index_kpool,
+        get_dsa_index_kpool_compress,
+    )
+
     cfg = cfg or resolving_view(server_args)
     if is_qwen_qsa(model_config_of(server_args).hf_config):
         # QwenSparseAttnBackend serves every full-attention layer whatever

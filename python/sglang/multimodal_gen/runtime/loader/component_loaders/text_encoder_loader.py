@@ -1,6 +1,5 @@
 import gc
 import os
-import re
 from collections.abc import Generator
 
 import torch
@@ -14,13 +13,7 @@ from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
 )
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
-from sglang.multimodal_gen.configs.pipeline_configs.longcat_image import (
-    LongCatImageEditPipelineConfig,
-    LongCatImagePipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
-    QwenImageEditPipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.runtime.distributed import (
     get_encoder_data_parallel_group,
     get_local_torch_device,
@@ -52,7 +45,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_confi
     QuantoInt8Config,
     inspect_quanto_int8_checkpoint,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
 from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
@@ -82,6 +74,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     initialize_model,
     keep_checkpoint_mapped,
     set_default_torch_dtype,
+    text_encoder_index,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
@@ -123,15 +116,15 @@ _ONLINE_ENCODER_QUANTIZATIONS = frozenset(
 )
 
 _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
-    "T5EncoderModel": transformers.T5EncoderModel,
-    "T5Model": transformers.T5EncoderModel,
-    "T5ForConditionalGeneration": transformers.T5EncoderModel,
-    "UMT5EncoderModel": transformers.UMT5EncoderModel,
-    "UMT5Model": transformers.UMT5EncoderModel,
-    "UMT5ForConditionalGeneration": transformers.UMT5EncoderModel,
-    "MT5EncoderModel": transformers.MT5EncoderModel,
-    "MT5Model": transformers.MT5EncoderModel,
-    "MT5ForConditionalGeneration": transformers.MT5EncoderModel,
+    "T5EncoderModel": "T5EncoderModel",
+    "T5Model": "T5EncoderModel",
+    "T5ForConditionalGeneration": "T5EncoderModel",
+    "UMT5EncoderModel": "UMT5EncoderModel",
+    "UMT5Model": "UMT5EncoderModel",
+    "UMT5ForConditionalGeneration": "UMT5EncoderModel",
+    "MT5EncoderModel": "MT5EncoderModel",
+    "MT5Model": "MT5EncoderModel",
+    "MT5ForConditionalGeneration": "MT5EncoderModel",
 }
 
 
@@ -224,6 +217,10 @@ def _get_srt_encoder_quant_config(
     return SrtFp8Config.from_config(config)
 
 
+def _is_gguf(quant_config: QuantizationConfig | None) -> bool:
+    return quant_config is not None and quant_config.get_name() == "gguf"
+
+
 def _get_encoder_quant_config(
     component_config: dict,
     component_model_path: str,
@@ -282,6 +279,8 @@ def _get_encoder_quant_config(
             parameter_name_mapper or (lambda name: name),
             dequantize_prefixes=dequantize_prefixes,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+
         return GGUFConfig(component_weights_path, tensor_meta)
 
     if (
@@ -503,7 +502,7 @@ def _require_quantized_encoder_layers(
     elif isinstance(quant_config, QuantoInt8Config):
         expected = quant_config.layer_prefixes
         selected = quant_config.selected
-    elif isinstance(quant_config, GGUFConfig):
+    elif _is_gguf(quant_config):
         expected = quant_config.quantized_prefixes
         selected = quant_config.selected
     else:
@@ -532,7 +531,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         if override is not None:
             return override
         return server_args.pipeline_config.text_encoder_precisions[
-            self._extract_encoder_index(self.structural_component_name(component_name))
+            text_encoder_index(self.structural_component_name(component_name))
         ]
 
     def should_raise_customized_load_error(
@@ -563,9 +562,9 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         """
         if config.is_encoder_decoder:
             for arch in config.architectures or []:
-                transformers_model_class = _TRANSFORMERS_ENCODER_ONLY_CLASSES.get(arch)
-                if transformers_model_class is not None:
-                    return transformers_model_class
+                class_name = _TRANSFORMERS_ENCODER_ONLY_CLASSES.get(arch)
+                if class_name is not None:
+                    return getattr(transformers, class_name)
         return transformers.AutoModel
 
     def load_native(
@@ -683,7 +682,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         diffusers_pretrained_config = AutoConfig.from_pretrained(
             component_model_path, trust_remote_code=True
         )
-        encoder_index = self._extract_encoder_index(
+        encoder_index = text_encoder_index(
             self.structural_component_name(component_name)
         )
         assert encoder_index < len(
@@ -700,28 +699,6 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             for key, value in diffusers_pretrained_config.__dict__.items():
                 setattr(encoder_config.arch_config, key, value)
         return encoder_config
-
-    @staticmethod
-    def _extract_encoder_index(component_name: str) -> int:
-        """
-        Map text encoder component names to zero-based indices.
-
-        Examples:
-        - text_encoder -> 0
-        - text_encoder_2 -> 1
-        - text_encoder_3 -> 2
-        """
-        match = re.search(r"_(\d+)$", component_name)
-        if match is None:
-            return 0
-
-        suffix_num = int(match.group(1))
-        if suffix_num <= 0:
-            raise ValueError(
-                f"Invalid text encoder component name '{component_name}': "
-                "numeric suffix must be >= 1."
-            )
-        return suffix_num - 1
 
     def load_model(
         self,
@@ -798,13 +775,14 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             model_cls, _ = ModelRegistry.resolve_model_cls(
                 model_config.arch_config.architectures
             )
-            model_config.enable_image_understanding = isinstance(
+            model_config.enable_image_understanding = is_config(
                 server_args.pipeline_config,
-                (QwenImageEditPipelineConfig, LongCatImageEditPipelineConfig),
+                "QwenImageEditPipelineConfig",
+                "LongCatImageEditPipelineConfig",
             )
             # longcat consumes the padded body without an attention cache
-            model_config.honor_cache_free_padding_mask = isinstance(
-                server_args.pipeline_config, LongCatImagePipelineConfig
+            model_config.honor_cache_free_padding_mask = is_config(
+                server_args.pipeline_config, "LongCatImagePipelineConfig"
             )
             keep_mapping = component_starts_on_cpu and (
                 current_platform.is_mps()
@@ -836,7 +814,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 )
             model.bind_encoder_tp_group(encoder_tp_group)
 
-            if isinstance(quant_config, GGUFConfig):
+            if _is_gguf(quant_config):
                 quant_config.retain_tensor_meta(
                     model.should_materialize_checkpoint_weight
                 )
@@ -849,7 +827,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 model._keep_checkpoint_mapping = True
 
             weights_to_load = {name for name, _ in model.named_parameters()}
-            if isinstance(quant_config, GGUFConfig):
+            if _is_gguf(quant_config):
                 checkpoint_weights = gguf_weights_iterator(
                     model_path,
                     quant_config.tensor_meta,
@@ -880,7 +858,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 if hasattr(quant_method, "process_weights_after_loading"):
                     quant_method.process_weights_after_loading(module)
 
-            if quant_config is not None and not isinstance(quant_config, GGUFConfig):
+            if quant_config is not None and not _is_gguf(quant_config):
                 postprocess_device: torch.device | None = local_torch_device
                 if isinstance(quant_config, (ComfyNvfp4Config, QuantoInt8Config)) or (
                     isinstance(quant_config, ConvRotInt8Config)

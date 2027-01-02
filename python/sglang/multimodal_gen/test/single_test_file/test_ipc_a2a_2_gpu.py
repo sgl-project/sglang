@@ -454,8 +454,8 @@ def _tp_worker() -> int:
 
 class TestIpcA2ATwoGpu(CustomTestCase):
     def test_ipc_matches_nccl_bitwise(self):
-        # CUDA only: the transport opens torch IPC handles through libcudart and
-        # cudaDeviceEnablePeerAccess. On ROCm/NPU it correctly refuses and both
+        # CUDA only: the transport opens torch CUDA IPC handles and signals with
+        # CUDA kernels. On ROCm/NPU it correctly refuses and both
         # arms run over NCCL, which the evidence assertion below reads -- rightly
         # -- as "the transport never engaged". That is unsupported, not broken.
         if not current_platform.is_cuda():

@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 
 import torch
 
+from sglang.multimodal_gen.configs.checkpoint_detection import MOTUBRAIN2_HF_PATHS
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
@@ -830,27 +831,11 @@ class Motubrain2PipelineConfig(PipelineConfig):
 
 def register():
     from sglang.multimodal_gen.configs.sample.motubrain2 import Motubrain2SamplingParams
-    from sglang.multimodal_gen.registry import (
-        KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS,
-        register_configs,
-    )
+    from sglang.multimodal_gen.registry import register_configs
 
-    paths = [
-        "GensPI/Motubrain2.0-Base",
-        "GensPI/Motubrain2.0-Distill",
-        "GensPI/Motubrain2.0-Base-AgileX-Piper",
-        "GensPI/Motubrain2.0-Base-serving",
-        "GensPI/Motubrain2.0-Distill-serving",
-        "GensPI/Motubrain2.0-Base-AgileX-Piper-serving",
-        "GensPI/motubrain2-serving",
-    ]
     register_configs(
         sampling_param_cls=Motubrain2SamplingParams,
         pipeline_config_cls=Motubrain2PipelineConfig,
-        hf_model_paths=paths,
+        hf_model_paths=MOTUBRAIN2_HF_PATHS,
         model_detectors=[lambda name: name.lower() == "motubrain2pipeline"],
     )
-    for path in paths:
-        KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS[path.lower()] = (
-            "Motubrain2Pipeline"
-        )

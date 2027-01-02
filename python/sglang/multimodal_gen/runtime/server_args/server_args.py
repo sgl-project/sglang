@@ -25,19 +25,13 @@ from sglang.multimodal_gen.configs.attention_roles import (
     AttentionRole,
     split_component_role_key,
 )
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
-    LTX2PipelineConfig,
-    is_ltx23_native_variant,
-)
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
 from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
-    NunchakuConfig,
-)
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     is_explicit_weight_file_reference,
@@ -94,11 +88,9 @@ from sglang.multimodal_gen.runtime.server_args.disagg import DisaggServerArgsMix
 from sglang.multimodal_gen.runtime.utils.argparse import (
     FlexibleArgumentParser,
     StoreBoolean,
-)
-from sglang.multimodal_gen.runtime.utils.common import (
-    is_port_available,
     normalize_gpu_ids,
 )
+from sglang.multimodal_gen.runtime.utils.common import is_port_available
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
 from sglang.srt.environ import envs as srt_envs
@@ -109,6 +101,10 @@ from sglang.srt.utils.network import is_valid_ipv6_address
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    # The runtime config imports the quantized linear layers; only annotated here.
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
+        NunchakuConfig,
+    )
     from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         HostPinBudget,
     )
@@ -558,7 +554,7 @@ class ServerArgs(DisaggServerArgsMixin):
     disable_autocast: bool | None = None
 
     # Quantization / Nunchaku SVDQuant configuration
-    nunchaku_config: NunchakuSVDQuantArgs | NunchakuConfig | None = field(
+    nunchaku_config: "NunchakuSVDQuantArgs | NunchakuConfig | None" = field(
         default_factory=NunchakuSVDQuantArgs, repr=False
     )
 
@@ -1055,7 +1051,7 @@ class ServerArgs(DisaggServerArgsMixin):
         """
 
         ncfg = self.nunchaku_config
-        if ncfg is None or isinstance(ncfg, NunchakuConfig):
+        if not isinstance(ncfg, NunchakuSVDQuantArgs):
             return
 
         resolution = ncfg.resolve_runtime_config()
@@ -1264,9 +1260,14 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
     def _is_ltx23_two_stage_pipeline(self) -> bool:
-        return is_ltx2_two_stage_pipeline_name(self.pipeline_class_name) and (
-            self._is_ltx23_model_path(self.model_path)
-            or is_ltx23_native_variant(self.pipeline_config.vae_config.arch_config)
+        if not is_ltx2_two_stage_pipeline_name(self.pipeline_class_name):
+            return False
+        from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
+            is_ltx23_native_variant,
+        )
+
+        return self._is_ltx23_model_path(self.model_path) or is_ltx23_native_variant(
+            self.pipeline_config.vae_config.arch_config
         )
 
     def _uses_ltx23_high_memory_resident_two_stage_mode(self) -> bool:
@@ -1317,8 +1318,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 self._parse_attention_backend_config(self.attention_backend_config)
             )
 
-        if self.backend != Backend.DIFFUSERS and isinstance(
-            self.pipeline_config, LTX2PipelineConfig
+        if self.backend != Backend.DIFFUSERS and is_config(
+            self.pipeline_config, "LTX2PipelineConfig"
         ):
             text_backend = self.component_attention_backends.get("text_encoder")
             if text_backend != "torch_sdpa":
@@ -4181,16 +4182,16 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
     def _normalize_quantization_overrides(self) -> None:
-        from sglang.multimodal_gen.runtime.layers.quantization import (
-            MIXED_PRECISION_FORMATS,
-        )
-        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
-            parse_precision_rules,
-        )
-
         if not self.quantization_overrides:
             self.quantization_overrides = None
             return
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            MIXED_PRECISION_FORMATS,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
+            parse_precision_rules,
+        )
+
         entries = [entry.strip() for entry in self.quantization_overrides]
         if not all(entries):
             raise ValueError("--quantization-overrides entries cannot be empty")

@@ -268,6 +268,13 @@ def test_parallel_executor_rank0_error_preserves_error_kinds():
 def _make_two_rank_sync():
     import threading
 
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+        _allowed_schedulers,
+    )
+
+    # The first lookup imports a stage and its loaders, which can take longer
+    # than a rank waits for its peer.
+    _allowed_schedulers()
     barrier = threading.Barrier(2)
     shared = {}
 
@@ -293,10 +300,13 @@ def _make_two_rank_sync():
 
 
 def test_broadcast_pyobj_encode_error_wakes_peers(monkeypatch):
+    from sglang.multimodal_gen.runtime.disaggregation.deployment import payload
     from sglang.multimodal_gen.runtime.distributed import utils as dist_utils
 
     _, fake_broadcast, run_two_ranks = _make_two_rank_sync()
     monkeypatch.setattr(dist_utils.dist, "broadcast", fake_broadcast)
+    # Only a scheduler may cost the import of every scheduler.
+    monkeypatch.setattr(payload, "_allowed_schedulers", lambda: pytest.fail("imported"))
 
     errors = {}
 

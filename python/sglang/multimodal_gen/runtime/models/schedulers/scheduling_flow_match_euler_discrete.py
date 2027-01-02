@@ -136,6 +136,9 @@ class FlowMatchEulerDiscreteScheduler(
                 "Only one of `config.use_beta_sigmas`, `config.use_exponential_sigmas`, "
                 "`config.use_karras_sigmas`, `config.use_uniform_sigmas` can be used."
             )
+        if self.config.use_beta_sigmas:
+            # Load with the scheduler, ahead of the first request.
+            import scipy.stats  # noqa: F401
         if time_shift_type not in {"exponential", "linear"}:
             raise ValueError(
                 "`time_shift_type` must either be 'exponential' or 'linear'."

@@ -38,22 +38,25 @@ def launch_stage_deployment(server_args: ServerArgs):
         raise ValueError(
             "Stage deployment uses named role replicas, not --disagg-role or --dp-size"
         )
-    pipeline_cls = (
-        get_pipeline_class(server_args.pipeline_class_name)
-        if server_args.pipeline_class_name
-        else get_model_info(
-            server_args.model_path,
-            backend=server_args.backend,
-            model_id=server_args.model_id,
-            revision=server_args.revision,
-        ).pipeline_cls
-    )
     deployment = Deployment.load(server_args.stage_deployment)
     if not deployment.stages and any(
         "model_path" in role.server_args for role in deployment.roles.values()
     ):
         raise ValueError("Per-role models require explicit deployment stage contracts")
-    plan = ExecutionPlan.compile(deployment, pipeline_cls.stage_specs)
+    default_stages = ()
+    if not deployment.stages:
+        pipeline_cls = (
+            get_pipeline_class(server_args.pipeline_class_name)
+            if server_args.pipeline_class_name
+            else get_model_info(
+                server_args.model_path,
+                backend=server_args.backend,
+                model_id=server_args.model_id,
+                revision=server_args.revision,
+            ).pipeline_cls
+        )
+        default_stages = pipeline_cls.stage_specs
+    plan = ExecutionPlan.compile(deployment, default_stages)
     if server_args.stage_node:
         if server_args.stage_role:
             raise ValueError("Use --stage-node or --stage-role, not both")

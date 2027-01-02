@@ -3,6 +3,7 @@
 attention checkpoint."""
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
@@ -19,6 +20,8 @@ class VDNH3PipelineConfig(MiniMaxH3PipelineConfig):
     distill; t2va and fl2va on one fl2va partition, plus Ref2VA-like image
     references zero-shot on the same transformer): the deployment envelope;
     the arch config comes from the materialized ``transformer/config.json``."""
+
+    default_model_subfolder: ClassVar[str | None] = None
 
     def zero_shot_tasks(self, server_args) -> tuple[str, ...]:
         # Ref2VA-like: the FL2VA weights generalize zero-shot to ordered image

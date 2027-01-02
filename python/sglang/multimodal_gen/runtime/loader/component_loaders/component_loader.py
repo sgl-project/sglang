@@ -8,20 +8,11 @@ import pkgutil
 import traceback
 from abc import ABC
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-import transformers
-from diffusers import AutoModel
 from torch import nn
-from transformers import (
-    AutoImageProcessor,
-    AutoProcessor,
-    AutoTokenizer,
-    PretrainedConfig,
-)
-from transformers.quantizers import AutoHfQuantizer
 
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
 from sglang.multimodal_gen.configs.models.base import ModelConfig
@@ -52,6 +43,7 @@ from sglang.multimodal_gen.runtime.loader.weights.hub import (
     get_diffusers_component_config,
     get_hf_config,
     prepare_diffusers_component_path_for_loading,
+    register_srt_configs_if_needed,
 )
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     materialize_weight,
@@ -79,8 +71,16 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
+from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 logger = init_logger(__name__)
+
+# Every loader and pipeline that calls a transformers `from_pretrained` runs
+# after this import.
+apply_all_hf_patches()
 
 
 class ComponentCheckpointUnsupportedError(ValueError):
@@ -108,6 +108,8 @@ def uses_native_transformers_quantization(config: object, component_name: str) -
             f"got metadata from {quant_spec.source!r}"
         )
 
+    from transformers.quantizers import AutoHfQuantizer
+
     try:
         supported = AutoHfQuantizer.supports_quant_method(dict(quant_spec.config))
     except (TypeError, ValueError) as error:
@@ -126,6 +128,7 @@ def uses_native_transformers_quantization(config: object, component_name: str) -
 
 def _load_auto_tokenizer_with_roberta_processing_compat(*args, **kwargs):
     from tokenizers import processors
+    from transformers import AutoTokenizer
 
     roberta_processing = processors.RobertaProcessing
 
@@ -309,7 +312,7 @@ class ComponentLoader(ABC):
             dict[AttentionRole, AttentionBackendEnum] | None
         ) = None,
         allow_native_fallback: bool = True,
-    ) -> tuple[AutoModel, float]:
+    ) -> tuple[nn.Module, float]:
         """
         Template method that standardizes logging around the core load implementation.
         The priority of loading method is:
@@ -327,6 +330,8 @@ class ComponentLoader(ABC):
         self.resolve_component_direct_gpu_loading(server_args, component_name)
         fsdp_requested = server_args.should_use_fsdp_for_component(component_name)
 
+        if transformers_or_diffusers == "transformers":
+            register_srt_configs_if_needed(component_model_path)
         gpu_mem_before_loading = current_platform.get_available_gpu_memory()
         logger.info(
             "Loading %s from %s. avail mem: %.2f GB",
@@ -500,7 +505,7 @@ class ComponentLoader(ABC):
         server_args: ServerArgs,
         transformers_or_diffusers: str,
         component_name: str | None = None,
-    ) -> AutoModel:
+    ) -> nn.Module:
         """
         Load the component using the native library (transformers/diffusers).
         """
@@ -572,8 +577,12 @@ class ComponentLoader(ABC):
         else:
             raise ValueError(f"Unsupported library: {transformers_or_diffusers}")
 
-    def resolve_native_transformers_model_class(self, config: PretrainedConfig) -> type:
-        return transformers.AutoModel
+    def resolve_native_transformers_model_class(
+        self, config: "PretrainedConfig"
+    ) -> type:
+        from transformers import AutoModel
+
+        return AutoModel
 
     def load_customized(
         self, component_model_path: str, server_args: ServerArgs, component_name: str
@@ -586,23 +595,20 @@ class ComponentLoader(ABC):
         )
 
     @classmethod
-    def _ensure_loaders_registered(cls):
-        """
-        avoid multiple registration
-        """
-        if cls._loaders_registered:
+    def _ensure_loader_registered(cls, loader_type: str) -> None:
+        # The module named after the type comes first, as the others import the
+        # models of their own components.
+        if cls._loaders_registered or loader_type in component_name_to_loader_cls:
             return
-
-        package_dir = os.path.dirname(__file__)
-        for _, name, _ in pkgutil.iter_modules([package_dir]):
-            # skip importing self to avoid circular dependency issues
-            if name == "component_loader":
-                continue
+        own_module = f"{loader_type}_loader"
+        names = [m.name for m in pkgutil.iter_modules([os.path.dirname(__file__)])]
+        for name in sorted(names, key=lambda name: name != own_module):
             try:
                 importlib.import_module(f".{name}", package=__package__)
             except ImportError as e:
                 logger.warning(f"Failed to import loader component {name}: {e}")
-
+            if loader_type in component_name_to_loader_cls:
+                return
         cls._loaders_registered = True
 
     @classmethod
@@ -657,8 +663,6 @@ class ComponentLoader(ABC):
             component_type: Structural role (e.g. "vae" or "text_encoder")
             transformers_or_diffusers: Whether the component is from transformers or diffusers
         """
-        cls._ensure_loaders_registered()
-
         # Map of component types to their loader classes and expected library
         structural_component_name = component_type
         loader_type = _normalize_component_type(component_type)
@@ -668,6 +672,7 @@ class ComponentLoader(ABC):
         )
 
         if loader_cls is None:
+            cls._ensure_loader_registered(loader_type)
             loader_cls = component_name_to_loader_cls.get(loader_type)
         if loader_cls is not None:
             expected_library = loader_cls.expected_library
@@ -920,6 +925,8 @@ class ImageProcessorLoader(ComponentLoader):
     def load_customized(
         self, component_model_path: str, server_args: ServerArgs, component_name: str
     ) -> Any:
+        from transformers import AutoImageProcessor
+
         return AutoImageProcessor.from_pretrained(
             component_model_path, backend="torchvision"
         )
@@ -934,6 +941,8 @@ class AutoProcessorLoader(ComponentLoader):
     def load_customized(
         self, component_model_path: str, server_args: ServerArgs, component_name: str
     ) -> Any:
+        from transformers import AutoProcessor
+
         return AutoProcessor.from_pretrained(component_model_path)
 
 
@@ -954,7 +963,11 @@ class TokenizerLoader(ComponentLoader):
             self.component_architecture is not None
             and self.component_architecture.endswith("Processor")
         ):
+            from transformers import AutoProcessor
+
             return AutoProcessor.from_pretrained(component_model_path)
+
+        from transformers import AutoTokenizer
 
         # Qwen-Image's model_index declares Qwen2Tokenizer; using the fast class
         # changes text preprocessing and shifts official GT comparisons.

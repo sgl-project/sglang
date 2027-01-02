@@ -19,6 +19,9 @@ from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     RaiseNotImplementedAction,
     add_resolved_pipeline_config_cli_args,
 )
+from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
+    launch_by_pipeline_name,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import GenerationResult
 from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
@@ -170,12 +173,20 @@ def generate_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None
         "use_diffusion_decoder"
     ):
         forced_args = {"load_diffusion_decoder": True}
-    server_args = ServerArgs.from_cli_args(args, unknown_args, forced_args=forced_args)
+    launch_by_pipeline_name(
+        lambda: ServerArgs.from_cli_args(args, unknown_args, forced_args=forced_args),
+        lambda server_args: _generate(args, server_args, config_args),
+    )
+
+
+def _generate(
+    args: argparse.Namespace, server_args: ServerArgs, config_args: dict
+) -> None:
     sampling_params_cls = _resolve_cli_sampling_params_cls(server_args)
 
     sampling_params_kwargs = {}
     # respect config file by overriding args with args parsed from it
-    if config_file:
+    if config_args:
         if hasattr(sampling_params_cls, "supported_override_fields"):
             sampling_param_fields = sampling_params_cls.supported_override_fields()
         else:

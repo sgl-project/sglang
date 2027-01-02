@@ -80,7 +80,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
-    PrecisionRule,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
@@ -98,6 +97,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
     ComfyMXFP8LinearMethod,
     MXFP8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
+    PrecisionRule,
 )
 from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     inspect_minimax_h3_safetensors,

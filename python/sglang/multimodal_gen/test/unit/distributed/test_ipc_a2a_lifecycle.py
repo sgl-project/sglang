@@ -53,10 +53,9 @@ def test_ipc_requires_nvlink_before_mapping_peer_memory(monkeypatch, rank, nvlin
             return_value=nvlink,
         ) as topology,
         patch(f"{_IPC}.torch.cuda.can_device_access_peer", return_value=True) as peer,
-        patch("ctypes.CDLL") as cudart,
         patch(f"{_IPC}.load_ipc_a2a_sync") as kernels,
         patch(f"{_IPC}.torch.zeros"),
-        patch.object(state, "_share"),
+        patch.object(state, "_share") as share,
     ):
         if nvlink:
             state.init(object())
@@ -68,7 +67,7 @@ def test_ipc_requires_nvlink_before_mapping_peer_memory(monkeypatch, rank, nvlin
                 state.init(object())
             assert not state.inited
             peer.assert_not_called()
-            cudart.assert_not_called()
+            share.assert_not_called()
             kernels.assert_not_called()
         topology.assert_called_once_with([1, 3])
 
@@ -262,7 +261,6 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         ),
         patch(f"{_MULTI}._StreamMemOps"),
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
-        patch("ctypes.CDLL"),
         patch.object(state, "_share", side_effect=share),
         patch.object(state, "_peer_writes_delivered", return_value=True),
     ):
@@ -321,7 +319,6 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
         ),
         patch(f"{_MULTI}._StreamMemOps", return_value=memops),
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
-        patch("ctypes.CDLL"),
         patch.object(state, "_share", side_effect=share),
     ):
         if lands:
@@ -446,7 +443,6 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             get_world_size=MagicMock(return_value=world),
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
-        patch("ctypes.CDLL"),
         patch.object(current_platform, "is_cuda", return_value=True),
         patch.object(state, "_share"),
         patch.object(state, "_peer_writes_delivered", return_value=True),
@@ -514,7 +510,6 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}._member_devices", return_value=[0, 1]),
         patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
         patch(f"{_TP}._StreamMemOps"),
-        patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
         patch.object(
             pynvml, "nvmlInit", side_effect=nvml if init_err else None

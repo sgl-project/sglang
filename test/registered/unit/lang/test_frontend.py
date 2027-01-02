@@ -7,6 +7,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,6 +18,7 @@ from unittest.mock import patch
 import httpx
 
 import sglang as sgl
+from sglang.lang import api
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
@@ -290,6 +292,23 @@ class TestAnthropicBackendSystemMessage(CustomTestCase):
         self.assertEqual("".join(text for text, _ in pieces), "hi")
         self.assertEqual(self.calls[0]["system"], "be brief")
         self.assertEqual(executor.messages()[0], self.SYSTEM)
+
+
+class TestPublicNames(CustomTestCase):
+    def test_every_public_name_resolves_on_first_use(self):
+        names = {name: getattr(sgl, name) for name in sgl.__all__}
+        # runtime_endpoint has another Runtime, the server behind this function.
+        self.assertIs(names["Runtime"], api.Runtime)
+
+    def test_modules_resolve_after_the_import_of_one(self):
+        code = """
+import sglang as sgl
+from sglang.lang.chat_template import get_chat_template
+
+sgl.lang.interpreter.ProgramState
+sgl.lang.backend.runtime_endpoint.RuntimeEndpoint
+"""
+        subprocess.run([sys.executable, "-c", code], check=True)
 
 
 if __name__ == "__main__":

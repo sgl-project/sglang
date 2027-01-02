@@ -141,7 +141,7 @@ def test_speed_mode_counts_extra_dit_and_routes_overflow_through_dual_policy(
         lambda *_a, **_kw: fl2va_only_sizes,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology",
+        "sglang.multimodal_gen.runtime.models.encoders.folding.group_has_measured_topology",
         lambda *_a, **_kw: True,
     )
     # 4x80 GiB H100 Ulysses4: FL2VA alone fits under AdaLN discount (~69.6 GiB),

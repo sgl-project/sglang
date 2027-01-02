@@ -12,14 +12,13 @@ import torch
 from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
-from sglang.multimodal_gen.configs.sample.cosmos3_multiview import MultiviewViewInput
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     SkipSoftmaxParams,
 )
 from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
-from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
-from sglang.multimodal_gen.configs.sample.wan import (
+from sglang.multimodal_gen.configs.sample.teacache import (
+    TeaCacheParams,
     _wan_1_3b_coefficients,
     _wan_14b_coefficients,
 )
@@ -117,7 +116,6 @@ def request_types(sampling_params_cls=SamplingParams):
         RequestMetrics,
         MemorySnapshot,
         BatchMetricsWindow,
-        MultiviewViewInput,
         SkipSoftmaxParams,
     }
     pending = [SamplingParams, sampling_params_cls, TeaCacheParams, SpectrumParams]

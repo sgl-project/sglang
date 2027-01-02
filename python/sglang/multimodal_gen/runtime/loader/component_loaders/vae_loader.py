@@ -14,19 +14,7 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
-from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
-from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
-    MiniMaxH3PipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
-    QwenImagePipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.wan import (
-    FastWan2_2_TI2V_5B_Config,
-    WanI2V480PConfig,
-    WanT2V480PConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
@@ -154,7 +142,7 @@ def _should_enable_vae_conv3d_winograd(server_args: ServerArgs) -> bool:
         return server_args.enable_vae_conv3d_winograd
     # Only auto-enable the measured FastWan deployment: Winograd costs extra VRAM.
     return (
-        isinstance(server_args.pipeline_config, FastWan2_2_TI2V_5B_Config)
+        is_config(server_args.pipeline_config, "FastWan2_2_TI2V_5B_Config")
         and server_args.num_gpus == 1
         and server_args.performance_mode != "memory"
         and current_platform.is_hopper()
@@ -184,12 +172,12 @@ def _should_use_channels_last_3d(
         return False
 
     pipeline_config = server_args.pipeline_config
-    if isinstance(pipeline_config, QwenImagePipelineConfig):
+    if is_config(pipeline_config, "QwenImagePipelineConfig"):
         return True
     # Wan's spatial-parallel decode exchanges halos in either layout
-    if isinstance(pipeline_config, (WanT2V480PConfig, Cosmos3Config)):
+    if is_config(pipeline_config, "WanT2V480PConfig", "Cosmos3Config"):
         return True
-    if isinstance(pipeline_config, LTX2PipelineConfig) and server_args.num_gpus == 1:
+    if is_config(pipeline_config, "LTX2PipelineConfig") and server_args.num_gpus == 1:
         return True
     return False
 
@@ -207,7 +195,7 @@ def _channels_last_3d_prefix(server_args: ServerArgs | None) -> str:
         not _channels_last_3d_overridden()
         and server_args is not None
         and server_args.num_gpus > 1
-        and isinstance(server_args.pipeline_config, (WanT2V480PConfig, Cosmos3Config))
+        and is_config(server_args.pipeline_config, "WanT2V480PConfig", "Cosmos3Config")
     ):
         return "decoder."
     return ""
@@ -524,11 +512,12 @@ def _auto_mmap_vae(
         or get_bool_env_var("SGLANG_USE_RUNAI_MODEL_STREAMER")
     ):
         return False
-    layout = (type(args.pipeline_config), component, class_name)
+    # A subclass can change the VAE, so the class itself has to match.
+    layout = (type(args.pipeline_config).__name__, component, class_name)
     if layout not in (
-        (MiniMaxH3PipelineConfig, "video_vae", "MiniMaxH3VideoVAE"),
-        (WanI2V480PConfig, "vae", "AutoencoderKLWan"),
-        (WanT2V480PConfig, "vae", "AutoencoderKLWan"),
+        ("MiniMaxH3PipelineConfig", "video_vae", "MiniMaxH3VideoVAE"),
+        ("WanI2V480PConfig", "vae", "AutoencoderKLWan"),
+        ("WanT2V480PConfig", "vae", "AutoencoderKLWan"),
     ):
         return False
     return torch.version.hip is None and torch.cuda.get_device_capability(device) in (

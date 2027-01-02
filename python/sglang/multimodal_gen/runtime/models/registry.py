@@ -6,9 +6,11 @@
 import ast
 import importlib
 import os
+import re
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Set
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import NoReturn, cast
@@ -50,6 +52,33 @@ def _parse_aliases_from_ast(value_node: ast.expr) -> list[str]:
     return aliases
 
 
+# A module-level class, and the aliases in the body of one
+_CLASS_OR_ALIASES = re.compile(
+    r"^(?:(class \w+)[(:\[]|    (_aliases = (?:\[[^]]*\]|\([^)]*\)))$)", re.MULTILINE
+)
+
+
+def _parse_model_file(source: str, filename: str) -> ast.Module:
+    # Discovery reads only EntryClass and the aliases, and parsing the bodies of all
+    # classes takes most of its time in every worker. A file whose aliases are
+    # written in another form is parsed whole.
+    if source.count("EntryClass") == 1:
+        _, entry_class, value = source.partition("\nEntryClass = ")
+        if entry_class and "\nclass " in source:
+            statements, name = ["class _: ..."], ""
+            if "_aliases" in source:
+                for class_name, aliases in _CLASS_OR_ALIASES.findall(source):
+                    name = class_name or name
+                    if aliases:
+                        statements.append(f"{name}:\n    {aliases}")
+            if len(statements) - 1 == source.count("_aliases"):
+                with suppress(SyntaxError):
+                    return ast.parse(
+                        "\n".join(statements) + entry_class + value, filename
+                    )
+    return ast.parse(source, filename)
+
+
 @lru_cache(maxsize=None)
 def _discover_and_register_models() -> dict[str, tuple[str, str, str]]:
     discovered_models = dict(_IMAGE_ENCODER_MODELS)
@@ -70,7 +99,7 @@ def _discover_and_register_models() -> dict[str, tuple[str, str, str]]:
                     source = f.read()
                 if "EntryClass" not in source:
                     continue
-                tree = ast.parse(source, filename=filename)
+                tree = _parse_model_file(source, filename)
 
                 entry_class_node = None
                 first_class_def = None

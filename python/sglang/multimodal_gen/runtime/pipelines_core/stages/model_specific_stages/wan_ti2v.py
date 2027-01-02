@@ -6,9 +6,6 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
-from sglang.multimodal_gen.configs.pipeline_configs.wan import (
-    Wan2_2_TI2V_5B_Config,
-)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
@@ -25,7 +22,7 @@ def should_apply_wan_ti2v(batch: Req, server_args: ServerArgs) -> bool:
     return bool(
         server_args.pipeline_config.task_type == ModelTaskType.TI2V
         and batch.condition_image is not None
-        and type(server_args.pipeline_config) is Wan2_2_TI2V_5B_Config
+        and type(server_args.pipeline_config).__name__ == "Wan2_2_TI2V_5B_Config"
     )
 
 

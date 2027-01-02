@@ -10,6 +10,8 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
     PrecisionRule,
     parse_precision_rules,
 )

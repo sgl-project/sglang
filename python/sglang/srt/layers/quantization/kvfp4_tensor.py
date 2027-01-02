@@ -15,6 +15,7 @@
 import torch
 
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.lazy_compile import lazy_compile
 
 E2M1_MAX = 6.0
 # E2M1 format: 1 sign bit + 2 exponent bits + 1 mantissa bit = 4 bits
@@ -82,7 +83,7 @@ class FP4MXBlock16KVQuantizeUtil:
     """
 
     @staticmethod
-    @torch.compile
+    @lazy_compile
     def batched_quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
 
@@ -125,7 +126,7 @@ class FP4MXBlock16KVQuantizeUtil:
         return packed, scale_factors
 
     @staticmethod
-    @torch.compile
+    @lazy_compile
     def batched_dequantize(
         quant_tensor: torch.Tensor,
         scale_factors: torch.Tensor,

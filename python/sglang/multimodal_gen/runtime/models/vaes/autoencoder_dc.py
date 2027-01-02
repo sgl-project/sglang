@@ -3,7 +3,6 @@
 from collections.abc import Iterable
 
 import torch
-from diffusers.models.autoencoders.vae import DecoderOutput
 from torch import nn
 
 from sglang.multimodal_gen.configs.models.vaes.sana import SanaVAEConfig
@@ -167,6 +166,8 @@ class AutoencoderDC(nn.Module, LayerwiseOffloadableModuleMixin):
     def decode(self, z: torch.Tensor, **kwargs):
         self._ensure_inner_model()
         if z.device.type == "mps":
+            from diffusers.models.autoencoders.vae import DecoderOutput
+
             orig_device = z.device
             torch.mps.synchronize()
             self._inner_model = self._inner_model.to("cpu", dtype=torch.float32)

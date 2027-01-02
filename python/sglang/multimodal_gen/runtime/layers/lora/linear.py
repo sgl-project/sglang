@@ -46,6 +46,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback 
 )
 from sglang.multimodal_gen.runtime.utils.precision import get_mixed_precision_state
 from sglang.srt.utils import use_intel_amx_backend
+from sglang.srt.utils.lazy_compile import lazy_compile
 
 torch._dynamo.config.recompile_limit = 64
 
@@ -254,7 +255,7 @@ class BaseLayerWithLoRA(nn.Module):
             return self._add_lora_output_offset(out), output_bias
         return self._forward_with_delta(x)
 
-    @torch.compile()
+    @lazy_compile
     def _forward_with_delta(self, x: torch.Tensor) -> torch.Tensor:
         runtime_lora_scale = self._runtime_lora_scale()
         if runtime_lora_scale == 0.0:
@@ -956,7 +957,9 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
         return B
 
     # disable the shared body itself, without re-entering its compile wrapper
-    _forward_with_delta = torch.compiler.disable(BaseLayerWithLoRA._forward_with_delta)
+    _forward_with_delta = torch.compiler.disable(
+        BaseLayerWithLoRA._forward_with_delta.__wrapped__
+    )
 
 
 class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
@@ -1101,7 +1104,7 @@ class LinearWithLoRA(BaseLayerWithLoRA):
     def out_features(self) -> int:
         return self.base_layer.out_features
 
-    @torch.compile()
+    @lazy_compile
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         runtime_lora_scale = self._runtime_lora_scale()
         if runtime_lora_scale == 0.0:

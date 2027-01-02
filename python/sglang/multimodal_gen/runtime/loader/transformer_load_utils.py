@@ -39,8 +39,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
-    parse_precision_rules,
     quant_sub_configs,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
+    parse_precision_rules,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     GGUFRuntimeLayout,
@@ -69,12 +71,12 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
-from sglang.srt.hf_transformers import (
-    check_gguf_file,
-    resolve_hf_gguf_reference,
-)
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
+)
+from sglang.srt.utils.gguf_reference import (
+    check_gguf_file,
+    resolve_hf_gguf_reference,
 )
 
 logger = init_logger(__name__)

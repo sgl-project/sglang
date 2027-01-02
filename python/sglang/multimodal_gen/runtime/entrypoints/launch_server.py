@@ -1,29 +1,42 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
+import atexit
+import gc
+import importlib
 import multiprocessing as mp
 import os
 import sys
 import threading
 import time
-from contextlib import ExitStack
-from multiprocessing.connection import wait
+import traceback
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
+from dataclasses import replace
+from functools import partial
+from multiprocessing.connection import Connection, wait
+from typing import TYPE_CHECKING
 
 import uvicorn
 
-from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
-    DiffusionServer,
+from sglang.multimodal_gen.registry import (
+    defer_pipeline_import,
+    is_pipeline_import_deferred,
+    register_builtin_configs,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
-from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
-from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
-    resolve_sampling_params_cls,
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    get_realtime_model_adapter_cls,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
+from sglang.multimodal_gen.runtime.managers.early_workers import take_early_workers
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+    PIPELINE_IMPORT_FAILED_EXIT_CODE,
     SDMA_FAILURE_EXIT_CODE,
+    GpuSetup,
     SchedulerProcessSpec,
     ServerArgsPayload,
+    WorkerPipelineImportError,
     bootstrap_http_server_process,
     bootstrap_scheduler_process,
 )
@@ -47,7 +60,13 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import logger
 from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
+from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.numa_utils import spawn_on_gpu_numa_node
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
+        DiffusionServer,
+    )
 
 _SCHEDULER_SHUTDOWN_TIMEOUT_MS = 5000
 _WORKER_JOIN_TIMEOUT_S = 10
@@ -113,6 +132,14 @@ def _kill_alive_processes(processes, timeout_s: float) -> None:
     _join_processes_with_deadline(alive, timeout_s)
 
 
+def _raise_if_pipeline_import_failed(process: mp.Process) -> None:
+    if process.exitcode == PIPELINE_IMPORT_FAILED_EXIT_CODE:
+        raise WorkerPipelineImportError(
+            f"{process.name} could not import the model's pipeline. "
+            "Check the worker logs."
+        )
+
+
 def _watch_sdma_workers(processes: list[mp.Process]) -> None:
     # A failed non-output rank cannot rely on the scheduler to broadcast shutdown.
     pending = {p.sentinel: p for p in processes}
@@ -161,36 +188,33 @@ def shutdown_scheduler_processes(
     _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
 
 
-def _ulysses_peer_devices(server_args: ServerArgs, devices: list[int]) -> dict:
-    """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
-    group whose exchanges run over CUDA IPC (else none)."""
-    local_num_gpus = len(devices)
-    if (
-        local_num_gpus < 2
-        or server_args.ulysses_degree != local_num_gpus
-        or (
-            server_args.nnodes > 1
-            and (
-                server_args.dp_size != 1
-                or server_args.tp_size != 1
-                or server_args.pp_size != 1
-                or server_args.enable_cfg_parallel
-                or server_args.sp_degree != server_args.num_gpus
-                or server_args.num_gpus != server_args.nnodes * local_num_gpus
-            )
-        )
-        or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
-    ):
-        return {}
-    return {i: tuple(d for d in devices if d != i) for i in devices}
+def _import_http_server(server_args: ServerArgs) -> None:
+    # In sequence: two threads that import at once can see each other's modules
+    # half loaded.
+    importlib.import_module("sglang.multimodal_gen.runtime.entrypoints.http_server")
+    # A realtime adapter imports its pipeline's stages, and they the loaders.
+    # Loaded here, the first session does not wait for it.
+    get_realtime_model_adapter_cls(server_args)
+
+
+def _report_preload(preload: Callable[[], None], writer: Connection) -> None:
+    # The launch may have failed meanwhile, which closes the other end.
+    with writer, suppress(OSError):
+        try:
+            preload()
+        except BaseException:
+            writer.send({"status": "error", "error": traceback.format_exc()})
+        else:
+            writer.send({"status": "ready"})
 
 
 def _start_scheduler_processes(
     server_args: ServerArgsPayload,
     ranks: list[tuple[int, int]],
     name_prefix: str,
-    ulysses_peer_devices: dict | None = None,
     numa_node: list[int] | None = None,
+    preload: Callable[[], None] | None = None,
+    gpu_setup: GpuSetup | None = None,
 ) -> list[mp.Process]:
     """Spawn a worker group, owning its pipes and children until all ranks are ready.
 
@@ -200,24 +224,42 @@ def _start_scheduler_processes(
     context = mp.get_context("spawn")
     processes = []
     pending = {}
+    # workers resolve the model the way this process did
+    import_deferred = is_pipeline_import_deferred()
     with ExitStack() as pipes:
         try:
+            # A worker that start_early_workers has started only gets its spec here,
+            # and does gpu_setup during its imports.
+            early_workers = take_early_workers([gpu for gpu, _ in ranks], numa_node)
+            processes.extend(worker.process for worker in early_workers.values())
+            # A rank that waits for rank 0 tries again at growing intervals, so all
+            # ranks create the default group at the same point of their start.
+            if len(early_workers) < len(ranks) or not all(
+                worker.numa_settled for worker in early_workers.values()
+            ):
+                gpu_setup = None
             # all ranks must start before any waits for NCCL initialization
             for local_rank, rank in ranks:
-                reader, writer = context.Pipe(duplex=False)
-                pipes.enter_context(reader)
-                pipes.enter_context(writer)
+                name = f"{name_prefix}{rank}"
                 spec = SchedulerProcessSpec(
                     local_rank,
                     rank,
                     server_args,
-                    writer,
-                    (ulysses_peer_devices or {}).get(local_rank, ()),
+                    None,
+                    import_deferred,
                 )
+                if worker := early_workers.get(local_rank):
+                    pipes.enter_context(worker.reader)
+                    worker.send_spec(name, replace(spec, gpu_setup=gpu_setup))
+                    pending[worker.reader] = worker.process
+                    continue
+                reader, writer = context.Pipe(duplex=False)
+                pipes.enter_context(reader)
+                pipes.enter_context(writer)
                 process = context.Process(
                     target=bootstrap_scheduler_process,
-                    args=(spec,),
-                    name=f"{name_prefix}{rank}",
+                    args=(replace(spec, pipe_writer=writer),),
+                    name=name,
                     daemon=True,
                 )
                 with spawn_on_gpu_numa_node(numa_node, local_rank):
@@ -226,6 +268,18 @@ def _start_scheduler_processes(
                 writer.close()
                 pending[reader] = process
 
+            # It counts as one more participant, so its failure stops the launch while
+            # the workers load, and nothing is served before it has ended.
+            if preload is not None:
+                reader, writer = context.Pipe(duplex=False)
+                pipes.enter_context(reader)
+                pending[reader] = threading.Thread(
+                    target=_report_preload,
+                    args=(preload, writer),
+                    name="HTTP server import",
+                    daemon=True,
+                )
+                pending[reader].start()
             # watch every child, including ready ranks, while its peers initialize
             sentinels = {p.sentinel: p for p in processes}
             while pending:
@@ -234,6 +288,8 @@ def _start_scheduler_processes(
                     if handle in sentinels:
                         process = sentinels[handle]
                         process.join()
+                        if import_deferred:
+                            _raise_if_pipeline_import_failed(process)
                         raise RuntimeError(
                             f"{process.name} exited during initialization "
                             f"(exit code {process.exitcode}). Check the worker logs."
@@ -243,13 +299,18 @@ def _start_scheduler_processes(
                     try:
                         data = reader.recv()
                     except EOFError as error:
+                        if import_deferred:
+                            # An exiting worker closes its pipe before its sentinel.
+                            process.join(_WORKER_JOIN_TIMEOUT_S)
+                            _raise_if_pipeline_import_failed(process)
                         raise RuntimeError(
                             f"{process.name} closed its startup pipe before ready. "
                             "Check the worker logs."
                         ) from error
                     if data["status"] != "ready":
                         raise RuntimeError(
-                            f"{process.name} failed to initialize: {data}"
+                            f"{process.name} failed to initialize: "
+                            f"{data.get('error', data)}"
                         )
                     reader.close()
         except BaseException:
@@ -294,8 +355,26 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         server_args_payload,
         [(gpu_id, rank_offset + i) for i, gpu_id in enumerate(local_gpu_ids)],
         "sglang-diffusionWorker-",
-        _ulysses_peer_devices(server_args, local_gpu_ids),
         numa_node=server_args.numa_node,
+        preload=(
+            partial(_import_http_server, server_args)
+            if launch_http_server and node_rank == 0
+            else None
+        ),
+        # The nodes start at times of their own.
+        gpu_setup=(
+            GpuSetup(
+                init_method=(
+                    NetworkAddress("127.0.0.1", server_args.master_port).to_tcp()
+                    if server_args.num_gpus > 1
+                    else None
+                ),
+                world_size=server_args.num_gpus,
+                timeout=server_args.dist_timeout,
+            )
+            if nnodes == 1
+            else None
+        ),
     )
 
     if local_num_gpus > 1:
@@ -337,7 +416,11 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
             logger.info("Launch FastAPI server in another process because of webui.")
             http_server_process = mp.get_context("spawn").Process(
                 target=bootstrap_http_server_process,
-                args=(server_args_payload, tuple(p.pid for p in processes)),
+                args=(
+                    server_args_payload,
+                    tuple(p.pid for p in processes),
+                    is_pipeline_import_deferred(),
+                ),
                 name="sglang-diffusion-webui",
                 daemon=True,
             )
@@ -386,6 +469,13 @@ def launch_pool_disagg_server(
             decoder_gpus=[[0], [2]],
         )
     """
+    from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
+        DiffusionServer,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+        resolve_sampling_params_cls,
+    )
+
     configure_logger(server_args)
 
     num_encoders = len(encoder_gpus)
@@ -482,6 +572,11 @@ def launch_pool_disagg_server(
                         [(gpu_id, rank) for rank, gpu_id in enumerate(gpu_ids)],
                         f"sglang-pool-{role_type.value}-{inst_idx}-r",
                         numa_node=role_args.numa_node,
+                        preload=(
+                            partial(_import_http_server, server_args)
+                            if launch_http_server and not all_processes
+                            else None
+                        ),
                     )
                 )
 
@@ -545,8 +640,15 @@ def launch_http_server_only(
     server_args,
     *,
     worker_pids: tuple[int, ...] = (),
-    disagg_server: DiffusionServer | None = None,
+    disagg_server: "DiffusionServer | None" = None,
 ):
+    # The HTTP stack imports most of the runtime; the launcher loads it after
+    # the workers have their spec.
+    from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
+
+    # Registered already unless the model is a single .safetensors file with its
+    # pipeline's name, and a request must not wait for it.
+    register_builtin_configs()
     init_diffusion_tracing(server_args, "DiffHTTPServer")
 
     # set for endpoints to access global_server_args
@@ -584,6 +686,13 @@ def launch_disagg_server(server_args: ServerArgs):
         denoiser result: scheduler_port + 2
         decoder result: scheduler_port + 3
     """
+    from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
+        DiffusionServer,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+        resolve_sampling_params_cls,
+    )
+
     configure_logger(server_args)
     set_global_server_args(server_args)
 
@@ -769,9 +878,44 @@ def launch_disagg_role(server_args: ServerArgs):
         shutdown_scheduler_processes(role_args, processes, request_shutdown=False)
 
 
+def launch_by_pipeline_name(
+    resolve: Callable[[], ServerArgs], launch: Callable[[ServerArgs], None]
+) -> None:
+    """Launch with the model resolved by its pipeline's name, so that the workers
+    start before the pipeline is imported. Only they import it.
+
+    If a worker cannot import it, both callables run again with the pipeline
+    imported here, which falls back to Diffusers under ``--backend auto``, or
+    reports why the model cannot be served.
+    """
+    environ = set(os.environ)
+    # variables that resolving for the native pipeline set, such as auto-tune's
+    # PYTORCH_CUDA_ALLOC_CONF
+    resolved_environ: set[str] = set()
+    try:
+        with defer_pipeline_import():
+            server_args = resolve()
+            resolved_environ = set(os.environ) - environ
+            launch(server_args)
+        return
+    except WorkerPipelineImportError:
+        logger.warning(
+            "A worker could not import the model's pipeline. Resolving the model "
+            "again with the pipeline imported in the launcher."
+        )
+    for name in resolved_environ:
+        os.environ.pop(name, None)
+    launch(resolve())
+
+
 def dispatch_launch(server_args: ServerArgs):
     """Route to the correct launch function based on --disagg-role."""
     apply_plugin_hooks()
+    # The modules imported so far stay. Frozen, they are not traced by the full
+    # collection that is due now, nor by those of the HTTP server. nanobind
+    # reports them as leaked if they are still frozen at exit.
+    gc.freeze()
+    atexit.register(gc.unfreeze)
 
     if "NCCL_NVLS_ENABLE" not in os.environ or server_args.enable_nccl_nvls:
         os.environ["NCCL_NVLS_ENABLE"] = str(int(server_args.enable_nccl_nvls))
@@ -797,9 +941,10 @@ def dispatch_launch(server_args: ServerArgs):
 
 if __name__ == "__main__":
     apply_plugin_hooks()
-    server_args = prepare_server_args(sys.argv[1:])
 
     try:
-        dispatch_launch(server_args)
+        launch_by_pipeline_name(
+            lambda: prepare_server_args(sys.argv[1:]), dispatch_launch
+        )
     finally:
         kill_process_tree(os.getpid(), include_parent=False)

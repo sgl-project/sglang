@@ -35,7 +35,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import msgspec
 
@@ -342,6 +342,8 @@ def validate_lidar_request(lidar: Any) -> dict[str, Any]:
 
 @dataclass
 class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
+    request_extra_types: ClassVar[tuple[type, ...]] = (MultiviewViewInput,)
+
     # Resolved from ``resolution`` and ``aspect_ratio`` on adjustment; an
     # explicit canvas must match the selected bucket.
     height: int | None = None

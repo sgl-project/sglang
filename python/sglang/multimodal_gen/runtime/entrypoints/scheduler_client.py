@@ -87,7 +87,7 @@ _CONTROL_REQ_TYPES = (
 
 
 def local_types_for_server(server_args):
-    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    from sglang.multimodal_gen.runtime.entrypoints.utils import (
         resolve_sampling_params_cls,
     )
 

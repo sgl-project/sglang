@@ -17,7 +17,6 @@ import filelock
 import torch
 from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import safe_open
-from torch.distributed.tensor import DTensor
 from tqdm.auto import tqdm
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
@@ -487,6 +486,8 @@ def compute_weights_checksum(
     compare the checksum of the in-GPU model weights against the checksum
     of the on-disk tensors or the tensors in the training engine.
     """
+    from torch.distributed.tensor import DTensor
+
     hasher = hashlib.sha256()
     for name, tensor in sorted(named_params, key=lambda x: x[0]):
         hasher.update(name.encode())

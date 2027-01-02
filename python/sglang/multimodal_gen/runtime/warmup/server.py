@@ -12,8 +12,8 @@ from typing import Any, Awaitable, Callable
 from tqdm.auto import tqdm
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.configs.pipeline_configs.nomas import NomasPipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
@@ -104,7 +104,7 @@ def should_run_synthetic_server_warmup(server_args: ServerArgs) -> bool:
         return True
     # The same Nomas server accepts independent offline event requests.
     return bool(
-        isinstance(server_args.pipeline_config, NomasPipelineConfig)
+        is_config(server_args.pipeline_config, "NomasPipelineConfig")
         and server_args.enable_breakable_cuda_graph
         and server_args.warmup_resolutions
         and server_args.warmup_num_frames

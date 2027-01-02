@@ -12,12 +12,10 @@ import inspect
 import torch
 
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     PipelineConfig,
     TextConditioningOutput,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.kandinsky6 import (
-    Kandinsky6TI2VAPipelineConfig,
 )
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
@@ -34,8 +32,8 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.models.encoders.base import (
-    TextEncoder,
+from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
+from sglang.multimodal_gen.runtime.models.encoders.folding import (
     encoder_dp_worthwhile,
     group_has_measured_topology,
 )
@@ -128,7 +126,7 @@ def _text_encoder_max_length_is_fixed(
     """
     if pipeline_config.is_flux_v1():
         return encoder_index == 0
-    if isinstance(pipeline_config, Kandinsky6TI2VAPipelineConfig):
+    if is_config(pipeline_config, "Kandinsky6TI2VAPipelineConfig"):
         return encoder_index == 1
     return False
 

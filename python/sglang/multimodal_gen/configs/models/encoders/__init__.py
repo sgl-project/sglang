@@ -1,40 +1,34 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-from sglang.multimodal_gen.configs.models.encoders.base import (
-    AudioEncoderConfig,
-    BaseEncoderOutput,
-    EncoderConfig,
-    ImageEncoderConfig,
-    TextEncoderConfig,
-)
-from sglang.multimodal_gen.configs.models.encoders.clip import (
-    CLIPTextConfig,
-    CLIPVisionConfig,
-)
-from sglang.multimodal_gen.configs.models.encoders.flux_2 import (
-    FLUX_2_SYSTEM_MESSAGE,
-    Flux2MistralTextConfig,
-    build_flux2_text_messages,
-)
-from sglang.multimodal_gen.configs.models.encoders.gemma2 import Gemma2Config
-from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
-from sglang.multimodal_gen.configs.models.encoders.gemma_4_unified import (
-    Gemma4UnifiedConfig,
-)
-from sglang.multimodal_gen.configs.models.encoders.ideogram import (
-    Ideogram4TextEncoderConfig,
-)
-from sglang.multimodal_gen.configs.models.encoders.llama import LlamaConfig
-from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
-    MiniMaxH3Qwen3VLArchConfig,
-    MiniMaxH3Qwen3VLConfig,
-)
-from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
-from sglang.multimodal_gen.configs.models.encoders.qwen3vl import Qwen3VLConfig
-from sglang.multimodal_gen.configs.models.encoders.t5 import T5Config
-from sglang.multimodal_gen.configs.models.encoders.wan_s2v_audio import (
-    WanS2VAudioEncoderConfig,
-)
+from sglang.multimodal_gen.configs.lazy_exports import lazy_exports
+
+# Every model's configs are here, and a process runs one model.
+_EXPORTS = {
+    "AudioEncoderConfig": "base",
+    "BaseEncoderOutput": "base",
+    "EncoderConfig": "base",
+    "ImageEncoderConfig": "base",
+    "TextEncoderConfig": "base",
+    "CLIPTextConfig": "clip",
+    "CLIPVisionConfig": "clip",
+    "FLUX_2_SYSTEM_MESSAGE": "flux_2",
+    "Flux2MistralTextConfig": "flux_2",
+    "build_flux2_text_messages": "flux_2",
+    "Gemma2Config": "gemma2",
+    "Gemma3Config": "gemma_3",
+    "Gemma4UnifiedConfig": "gemma_4_unified",
+    "Ideogram4TextEncoderConfig": "ideogram",
+    "LlamaConfig": "llama",
+    "MiniMaxH3Qwen3VLArchConfig": "minimax_h3_qwen3vl",
+    "MiniMaxH3Qwen3VLConfig": "minimax_h3_qwen3vl",
+    "Qwen3TextConfig": "qwen3",
+    "Qwen3VLConfig": "qwen3vl",
+    "T5Config": "t5",
+    "WanS2VAudioEncoderConfig": "wan_s2v_audio",
+}
+
+
+__getattr__, __dir__ = lazy_exports(globals(), _EXPORTS)
 
 __all__ = [
     "EncoderConfig",

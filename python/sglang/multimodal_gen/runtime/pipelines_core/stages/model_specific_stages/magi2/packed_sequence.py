@@ -7,14 +7,13 @@ from collections.abc import Sequence
 
 import torch
 
+from sglang.multimodal_gen.configs.sample.magi2 import AUDIO_TIME_COMPRESSION
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
     MAGI2_MODALITY_VIDEO,
     Magi2SegmentLayout,
 )
-
-AUDIO_TIME_COMPRESSION = 8
 
 # Ref images sit past the clip with a one-step gap so they cannot alias the last frame.
 REF_IMAGE_TIME_GAP = 2

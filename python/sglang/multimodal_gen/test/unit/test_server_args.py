@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 import subprocess
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import zmq
 
@@ -89,6 +90,7 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.registry import (
     _get_config_info,
     get_non_diffusers_pipeline_name,
+    is_pipeline_import_deferred,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.cli import generate as cli_generate
@@ -1007,6 +1009,84 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertEqual(server_args.warmup_mode, "off")
         self.assertTrue(server_args.is_arg_explicitly_set("warmup_mode"))
 
+    def test_serve_resolves_again_when_a_worker_cannot_import_the_pipeline(self):
+        # The serve command resolves the model without importing its pipeline
+        # and learns from a worker that the import fails. It must then serve
+        # what a launcher that imports the pipeline serves, Diffusers under the
+        # auto backend, from the environment it started in.
+        from sglang.multimodal_gen import registry
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+            execute_serve_cmd,
+        )
+        from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+            WorkerPipelineImportError,
+        )
+
+        launched = []
+
+        def config_for(kwargs):
+            if registry.is_pipeline_import_deferred():
+                # as auto-tune sets allocator variables for the model it sized
+                os.environ["SGLANG_TEST_RESOLVED_FOR_NATIVE"] = "1"
+            model_info = registry.get_model_info(
+                kwargs["model_path"], backend=kwargs.get("backend")
+            )
+            return model_info.pipeline_config_cls()
+
+        def launch(server_args):
+            deferred = registry.is_pipeline_import_deferred()
+            launched.append(
+                (
+                    type(server_args.pipeline_config),
+                    deferred,
+                    "SGLANG_TEST_RESOLVED_FOR_NATIVE" in os.environ,
+                )
+            )
+            if deferred:
+                raise WorkerPipelineImportError("as its exit status reports it")
+
+        with tempfile.TemporaryDirectory() as root:
+            model_path = os.path.join(root, "models--Qwen--Qwen-Image", "snapshots")
+            os.makedirs(os.path.join(model_path, "transformer"))
+            os.makedirs(os.path.join(model_path, "vae"))
+            with open(os.path.join(model_path, "model_index.json"), "w") as index:
+                json.dump(
+                    {
+                        "_class_name": "QwenImagePipeline",
+                        "_diffusers_version": "0.40.0.dev0",
+                    },
+                    index,
+                )
+            parser = FlexibleArgumentParser()
+            add_multimodal_gen_serve_args(parser)
+            argv = ["--model-path", model_path]
+            module_name = registry._BUILTIN_MODULES["QwenImagePipeline"]
+            with (
+                patch.object(sys, "argv", ["sglang", "serve"] + argv),
+                patch.dict(os.environ),
+                # None in sys.modules makes importing the module raise ImportError.
+                patch.dict(sys.modules, {module_name: None}),
+                patch.object(registry, "_PIPELINE_REGISTRY", {}),
+                patch.object(PipelineConfig, "from_kwargs", side_effect=config_for),
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.cli.serve.dispatch_launch",
+                    side_effect=launch,
+                ),
+            ):
+                args, unknown_args = parser.parse_known_args(argv)
+                try:
+                    execute_serve_cmd(args, unknown_args)
+                finally:
+                    registry.get_model_info.cache_clear()
+
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(launched[0], (QwenImagePipelineConfig, True, True))
+        fallback_config_cls, deferred, native_environ = launched[1]
+        self.assertTrue(issubclass(fallback_config_cls, DiffusersGenericPipelineConfig))
+        self.assertFalse(deferred)
+        self.assertFalse(native_environ)
+
     def test_retired_warmup_config_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "warmup.*warmup_mode"):
             _from_dict_without_model_resolution(
@@ -1422,6 +1502,86 @@ class TestMiniMaxH3Routing(unittest.TestCase):
                 model_variant=None, model_subfolder=None, model_path=root
             )
             self.assertIsNone(config.checkpoint_subfolder(args))
+
+    @staticmethod
+    def _h3_pipeline_config_pairs():
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+            FastH3OmniPipelineConfig,
+            PiH3PipelineConfig,
+            PikaH3FlexPipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
+            MiniMaxH3ImagePipelineConfig,
+        )
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+            FastH3Pipeline,
+            MiniMaxH3ImagePipeline,
+            PiH3Pipeline,
+            PikaH3FlexPipeline,
+        )
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_vdn_pipeline import (
+            VDNH3Pipeline,
+        )
+
+        return (
+            (MiniMaxH3Pipeline, MiniMaxH3PipelineConfig),
+            (FastH3Pipeline, FastH3PipelineConfig),
+            (FastH3Pipeline, FastH3OmniPipelineConfig),
+            (PikaH3FlexPipeline, PikaH3FlexPipelineConfig),
+            (PiH3Pipeline, PiH3PipelineConfig),
+            (VDNH3Pipeline, VDNH3PipelineConfig),
+            (MiniMaxH3ImagePipeline, MiniMaxH3ImagePipelineConfig),
+        )
+
+    def test_each_h3_config_sizes_the_partition_its_pipeline_loads(self):
+        # auto-tune sizes the checkpoint from the config so that the launcher
+        # does not import the pipeline; the answer must be the pipeline's own
+        pairs = self._h3_pipeline_config_pairs()
+        variants = (None, "", "fl2va", "Ref2VA", "hybrid", "fl2va+ref2va")
+        variants += ("2step", "4step_vae", "v2v")
+        with tempfile.TemporaryDirectory() as root:
+            open(os.path.join(root, "model_index.json"), "w").close()
+            for (pipeline, config_cls), variant, subfolder, path in itertools.product(
+                pairs, variants, (None, "custom"), ("MiniMaxAI/MiniMax-H3", root)
+            ):
+                args = SimpleNamespace(
+                    model_variant=variant, model_subfolder=subfolder, model_path=path
+                )
+                try:
+                    expected = pipeline.resolve_model_subfolder(args, path)
+                except ValueError:
+                    expected = subfolder
+                with self.subTest(
+                    pipeline=pipeline.__name__, variant=variant, subfolder=subfolder
+                ):
+                    self.assertEqual(config_cls().checkpoint_subfolder(args), expected)
+
+    def test_a_pipeline_with_a_partition_rule_has_a_config_that_states_it(self):
+        # Every other pipeline loads --model-subfolder, which is what the base
+        # config answers. One that sets a default partition or its own rule must
+        # be compared with its config in the test above.
+        from sglang.multimodal_gen import registry
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+
+        registry._discover_and_register_pipelines()
+        base_rule = ComposedPipelineBase.resolve_model_subfolder.__func__
+        compared = {pipeline for pipeline, _ in self._h3_pipeline_config_pairs()}
+        builtin = [
+            cls
+            for cls in registry._PIPELINE_REGISTRY.values()
+            if cls.__module__.startswith("sglang.multimodal_gen.runtime.pipelines.")
+        ]
+        self.assertGreater(len(builtin), 50)
+        for cls in builtin:
+            if (
+                cls.resolve_model_subfolder.__func__ is base_rule
+                and cls.default_model_subfolder is None
+            ):
+                continue
+            with self.subTest(pipeline=cls.__name__):
+                self.assertIn(cls, compared)
 
     def test_modelscope_id_resolves_to_the_huggingface_config(self):
         expected = _get_config_info("MiniMaxAI/MiniMax-H3")
@@ -2612,7 +2772,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     _P2P_TOPOLOGY_TARGET = (
-        "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"
+        "sglang.multimodal_gen.runtime.models.encoders.folding."
+        "group_has_measured_topology"
     )
 
     @staticmethod
@@ -2792,6 +2953,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 "prompt": "a cat",
                 **flags,
             }
+            deferred = []
             with (
                 patch.object(ServerArgs, "from_cli_args", side_effect=from_cli_args),
                 patch.object(
@@ -2801,7 +2963,12 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 ),
                 patch.object(cli_generate.DiffGenerator, "from_pretrained") as load,
             ):
+                load.side_effect = lambda **_: (
+                    deferred.append(is_pipeline_import_deferred()) or DEFAULT
+                )
                 cli_generate.generate_cmd(cli_args)
+            # only the workers may import the pipeline
+            self.assertEqual(deferred, [True])
             server_args = load.call_args.kwargs["server_args"]
             self.assertTrue(server_args.load_diffusion_decoder)
             return server_args.residency_mode("text_encoder")
@@ -3083,7 +3250,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         # without it each rank would hold the whole 62 GiB TE, so speed places
         # like auto
         target = (
-            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "sglang.multimodal_gen.runtime.models.encoders.folding."
             "group_has_measured_topology"
         )
         for p2p, mode in ((True, RESIDENT), (False, LAYERWISE_OFFLOAD)):
@@ -3134,7 +3301,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         # fit a 96 GB card whatever another process holds; free memory is never
         # read (reading it would leave a CUDA context on every GPU)
         target = (
-            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "sglang.multimodal_gen.runtime.models.encoders.folding."
             "group_has_measured_topology"
         )
         with patch(target, return_value=True):

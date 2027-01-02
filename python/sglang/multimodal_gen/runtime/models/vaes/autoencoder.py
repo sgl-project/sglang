@@ -3,12 +3,6 @@
 from typing import Tuple, Union
 
 import torch
-from diffusers.models.autoencoders.vae import (
-    Decoder,
-    DecoderOutput,
-    DiagonalGaussianDistribution,
-    Encoder,
-)
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from torch import nn
 
@@ -19,8 +13,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl import AutoencoderKLMixin
 from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DecoderOutput,
+    DiagonalGaussianDistribution,
     can_install_spatial_shard_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.kl_blocks import Decoder, Encoder
 from sglang.multimodal_gen.runtime.models.vaes.parallel.diffusers_spatial import (
     enable_diffusers_decoder_spatial_parallel,
 )

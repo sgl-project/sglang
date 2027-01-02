@@ -129,14 +129,10 @@ class Magi2PipelineConfig(PipelineConfig):
         hold for these strides and rates. A checkpoint with other strides would
         decode at the wrong speed, geometry or audio alignment without an error."""
         from sglang.multimodal_gen.configs.sample.magi2 import (
+            AUDIO_LATENT_FPS,
+            AUDIO_TIME_COMPRESSION,
             MAGI2_PREVIEW_FPS,
             MAGI2_REFINER_FPS,
-        )
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
-            AUDIO_TIME_COMPRESSION,
-        )
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
-            AUDIO_LATENT_FPS,
         )
 
         preview = self.dit_config.arch_config
@@ -328,24 +324,6 @@ class Magi2BasePipelineConfig(PipelineConfig):
 
     def supports_disaggregation(self) -> bool:
         return False
-
-    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
-        from sglang.multimodal_gen import envs
-        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-            _AUTO_PLAIN_MIN_BYTES,
-        )
-        from sglang.multimodal_gen.runtime.platforms import current_platform
-
-        if not current_platform.is_cuda():
-            return False
-        enabled = envs.SGLANG_DIFFUSION_IPC_A2A_MULTI
-        if enabled is not None:
-            return enabled
-        if server_args.ulysses_degree not in _AUTO_PLAIN_MIN_BYTES:
-            return False
-        # Query via NVML so the launcher parent does not initialize a CUDA context.
-        cap = current_platform.get_device_capability()
-        return cap is not None and cap.major == 10
 
     def validate_server_args(self, server_args) -> None:
         super().validate_server_args(server_args)

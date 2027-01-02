@@ -433,7 +433,7 @@ class SchedulerDisaggMixin:
         self._recv_prefetch_thread = None
 
         if self._disagg_role != RoleType.MONOLITHIC:
-            from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+            from sglang.multimodal_gen.runtime.entrypoints.utils import (
                 resolve_sampling_params_cls,
             )
 

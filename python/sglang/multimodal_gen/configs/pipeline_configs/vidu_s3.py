@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-import json
 from dataclasses import dataclass
-from pathlib import Path
 
+from sglang.multimodal_gen.configs.checkpoint_detection import (  # noqa: F401
+    VIDU_S3_HF_ID,
+    is_vidu_s3_model,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-
-VIDU_S3_HF_ID = "GensPI/Vidu-S3"
 
 
 def fold_text_encoder(server_args) -> bool:
@@ -18,23 +18,6 @@ def fold_text_encoder(server_args) -> bool:
     return server_args.num_gpus > 1 and server_args.encoder_parallel in (
         "auto",
         "fold",
-    )
-
-
-def is_vidu_s3_model(model_path: str) -> bool:
-    if model_path.rstrip("/").casefold() == VIDU_S3_HF_ID.casefold():
-        return True
-    index = Path(model_path) / "model_index.json"
-    if not index.is_file():
-        return False
-    try:
-        release = json.loads(index.read_text())
-    except (OSError, ValueError):
-        return False
-    return (
-        isinstance(release, dict)
-        and release.get("_library") == "vidu-s3"
-        and release.get("_class_name") == "ViduS3Pipeline"
     )
 
 

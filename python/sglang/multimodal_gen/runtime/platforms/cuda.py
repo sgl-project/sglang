@@ -29,6 +29,21 @@ from sglang.srt.environ import envs as srt_envs
 
 logger = init_logger(__name__)
 
+# Installer of the fast paths of each VAE class. An installer imports the model
+# it serves, so only the one of the loaded VAE is resolved.
+_VAE_FAST_PATHS = {
+    "AutoencoderKLFlux2": "flux2_vae_cuda_opt:maybe_optimize_flux2_vae",
+    "AutoencoderKL": "flux2_vae_cuda_opt:maybe_optimize_autoencoder_kl",
+    "AutoencoderDC": "autoencoder_dc_cuda_opt:maybe_optimize_autoencoder_dc",
+    "AutoencoderKLWan": "wan_vae_cuda_opt:maybe_optimize_wan_vae",
+    "AutoencoderKLQwenImage": "wan_vae_cuda_opt:maybe_optimize_qwen_image_vae",
+    "AutoencoderKLQwenImage21": (
+        "qwen_image21_vae_cuda_opt:maybe_optimize_qwen_image21_vae"
+    ),
+    "MiniMaxH3VideoVAE": "minimax_h3_vae_cuda_opt:maybe_optimize_minimax_h3_vae",
+    "AutoencoderKLLTX2Video": "ltx_2_vae_opt:maybe_optimize_ltx2_vae",
+}
+
 _SDPA_BACKEND_CLS_STR = (
     "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.SDPABackend"
 )
@@ -967,35 +982,12 @@ class CudaPlatformBase(Platform):
         details.
         """
         try:
-            from sglang.multimodal_gen.runtime.models.vaes.autoencoder_dc_cuda_opt import (
-                maybe_optimize_autoencoder_dc,
-            )
-            from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
-                maybe_optimize_autoencoder_kl,
-                maybe_optimize_flux2_vae,
-            )
-            from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae_opt import (
-                maybe_optimize_ltx2_vae,
-            )
-            from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_cuda_opt import (
-                maybe_optimize_minimax_h3_vae,
-            )
-            from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
-                maybe_optimize_qwen_image21_vae,
-            )
-            from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
-                maybe_optimize_qwen_image_vae,
-                maybe_optimize_wan_vae,
-            )
-
-            vae = maybe_optimize_flux2_vae(vae)
-            vae = maybe_optimize_autoencoder_kl(vae)
-            vae = maybe_optimize_autoencoder_dc(vae)
-            vae = maybe_optimize_wan_vae(vae)
-            vae = maybe_optimize_qwen_image_vae(vae)
-            vae = maybe_optimize_qwen_image21_vae(vae)
-            vae = maybe_optimize_minimax_h3_vae(vae)
-            vae = maybe_optimize_ltx2_vae(vae)
+            names = {base.__name__ for base in type(vae).__mro__}
+            for name, installer in _VAE_FAST_PATHS.items():
+                if name in names:
+                    vae = resolve_name(
+                        f"sglang.multimodal_gen.runtime.models.vaes.{installer}"
+                    )(vae)
         except Exception:
             logger.warning(
                 "Failed to apply CUDA VAE optimizations; using the unmodified VAE.",

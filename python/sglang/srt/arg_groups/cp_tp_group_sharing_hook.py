@@ -10,7 +10,6 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
@@ -35,6 +34,13 @@ _INTERLEAVE_MODELS: set[str] = {
     "Glm5NextForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
 }
+
+
+def mambaish_config(model: Any) -> Any:
+    # lazy: arg_groups stays torch/model_config-free at import time
+    from sglang.srt.configs import hybrid_arch
+
+    return hybrid_arch.mambaish_config(model)
 
 
 def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:

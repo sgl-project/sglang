@@ -2,16 +2,16 @@ from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from diffusers.models.autoencoders.vae import (
-    DecoderOutput,
-    DiagonalGaussianDistribution,
-)
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from torch import nn
 
 from sglang.multimodal_gen.configs.models.vaes.ltx_audio import LTXAudioVAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
-from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
+from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DecoderOutput,
+    DiagonalGaussianDistribution,
+    ParallelTiledVAE,
+)
 
 LATENT_DOWNSAMPLE_FACTOR = 4
 

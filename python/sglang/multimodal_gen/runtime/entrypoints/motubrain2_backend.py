@@ -47,20 +47,26 @@ def _run(request: ServeRequest) -> None:
         parser.print_help()
         return
     args, unknown = parser.parse_known_args(argv)
-    server_args = ServerArgs.from_cli_args(
-        args,
-        unknown,
-        argv=argv,
-        default_args={
-            "pipeline_class_name": "Motubrain2Pipeline",
-            "warmup_mode": "server",
-        },
+
+    def resolve() -> ServerArgs:
+        server_args = ServerArgs.from_cli_args(
+            args,
+            unknown,
+            argv=argv,
+            default_args={
+                "pipeline_class_name": "Motubrain2Pipeline",
+                "warmup_mode": "server",
+            },
+        )
+        if server_args.pipeline_class_name != "Motubrain2Pipeline" or not isinstance(
+            server_args.pipeline_config, Motubrain2PipelineConfig
+        ):
+            parser.error("the motubrain2 backend requires Motubrain2Pipeline")
+        return server_args
+
+    from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
+        dispatch_launch,
+        launch_by_pipeline_name,
     )
-    if server_args.pipeline_class_name != "Motubrain2Pipeline" or not isinstance(
-        server_args.pipeline_config, Motubrain2PipelineConfig
-    ):
-        parser.error("the motubrain2 backend requires Motubrain2Pipeline")
 
-    from sglang.multimodal_gen.runtime.entrypoints.launch_server import dispatch_launch
-
-    dispatch_launch(server_args)
+    launch_by_pipeline_name(resolve, dispatch_launch)

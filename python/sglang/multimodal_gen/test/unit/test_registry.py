@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import py_compile
+import subprocess
 import sys
 import zipfile
 from contextlib import ExitStack
@@ -135,7 +136,86 @@ def test_auto_backend_falls_back_when_the_pipeline_fails_to_import(
     assert not registry._PIPELINE_REGISTRY
 
 
+@pytest.mark.parametrize(
+    "index_class, pipeline",
+    [
+        ("QwenImagePipeline", "QwenImagePipeline"),
+        ("CogVideoXPipeline", "DiffusersPipeline"),
+    ],
+)
+def test_deferring_the_pipeline_import_leaves_it_to_first_use(
+    tmp_path, monkeypatch, undiscovered_pipelines, index_class, pipeline
+):
+    """A launcher that defers the import must resolve the classes an undeferred
+    one resolves, and import the pipeline only when its class is used."""
+    imported = []
+    register_pipeline_module = registry._register_pipeline_module
+
+    def record(module_name):
+        imported.append(module_name)
+        register_pipeline_module(module_name)
+
+    monkeypatch.setattr(registry, "_register_pipeline_module", record)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class=index_class,
+    )
+    with registry.defer_pipeline_import():
+        deferred = registry.get_model_info(path)
+        assert deferred.pipeline == pipeline
+        assert imported == []
+        pipeline_cls = deferred.pipeline_cls
+        assert imported == [pipeline_cls.__module__]
+    resolved = registry.get_model_info(path)
+    assert resolved.pipeline is pipeline_cls
+    assert (deferred.sampling_param_cls, deferred.pipeline_config_cls) == (
+        resolved.sampling_param_cls,
+        resolved.pipeline_config_cls,
+    )
+
+
+def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    """While the import is deferred, a pipeline that cannot be imported is not
+    known to be missing, so it fails where its class is first used. Resolving
+    again outside the context must then answer as it does without deferral:
+    Diffusers under the auto backend, nothing under the native one."""
+    module_name = registry._BUILTIN_MODULES["QwenImagePipeline"]
+    # None in sys.modules makes importing the module raise ImportError.
+    monkeypatch.setitem(sys.modules, module_name, None)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    for backend in ("auto", "sglang"):
+        with registry.defer_pipeline_import():
+            deferred = registry.get_model_info(path, backend=backend)
+            assert deferred.pipeline == "QwenImagePipeline"
+            with pytest.raises(registry.PipelineImportError):
+                deferred.pipeline_cls
+        resolved = registry.get_model_info(path, backend=backend)
+        if backend == "auto":
+            assert resolved.pipeline_cls.__name__ == "DiffusersPipeline"
+        else:
+            assert resolved is None
+
+
 def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipelines):
+    registry.register_builtin_configs()
+    named_by_configs = dict(registry._PIPELINE_CONFIG_REGISTRY)
+    registry._PIPELINE_CONFIG_REGISTRY.clear()
+    indexed = {
+        name: (
+            registry.get_pipeline_names(name),
+            registry.get_pipeline_config_classes(name),
+        )
+        for name in registry._BUILTIN_MODULES
+    }
+    assert not registry._PIPELINE_REGISTRY
+    for name in named_by_configs.keys() & indexed.keys():
+        assert indexed[name][1] == named_by_configs[name], name
+    registry._PIPELINE_CONFIG_REGISTRY.clear()
     registry.get_registered_pipeline_names()
     builtins = {
         name: cls
@@ -145,6 +225,10 @@ def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipeli
     assert builtins
     for name, cls in builtins.items():
         assert registry._BUILTIN_MODULES[name] == cls.__module__, name
+        assert indexed[name] == (
+            (name, cls.__name__),
+            registry._PIPELINE_CONFIG_REGISTRY.get(name),
+        ), name
 
 
 def test_unknown_pipeline_does_not_import_builtins(undiscovered_pipelines):
@@ -156,7 +240,11 @@ def test_unknown_pipeline_does_not_import_builtins(undiscovered_pipelines):
 def test_external_override_survives_lazy_sibling_import(
     monkeypatch, undiscovered_pipelines
 ):
-    class Override(registry.ComposedPipelineBase):
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
+
+    class Override(ComposedPipelineBase):
         pipeline_name = "QwenImagePipeline"
 
     monkeypatch.setattr(registry, "_CONFIG_REGISTRY", dict(registry._CONFIG_REGISTRY))
@@ -400,7 +488,8 @@ def test_flux2_nvfp4_base_model_is_not_guessed_for_an_unknown_checkpoint():
 
 @pytest.mark.parametrize("entry", ["Model", '[Model, "Model"]', '(Model, "Model")'])
 def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, entry):
-    """Skipping expression subtrees must retain declarations under statements."""
+    """Skipping expression subtrees must retain declarations under statements.
+    Other files are registered without parsing their class bodies."""
     component = tmp_path / "dits"
     component.mkdir()
     (component / "example.py").write_text(
@@ -412,6 +501,14 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
         "            return (x + 1) * 2\n"
         f"    EntryClass = {entry}\n"
     )
+    (component / "plain.py").write_text(
+        "import torch\nclass Plain:\n    plain_body = 1\n\nEntryClass = Plain\n"
+    )
+    (component / "aliased.py").write_text(
+        "class Base:\n    plain_body = 1\n\nclass Aliased(Base):\n"
+        "    _aliases = [\n        'external.Aliased',\n    ]\n\n"
+        "EntryClass = [Base, Aliased]\n"
+    )
     aliases = {}
     monkeypatch.setattr(model_registry, "MODELS_PATH", str(tmp_path))
     monkeypatch.setattr(model_registry, "COMPONENT_DIRS", ["dits"])
@@ -419,9 +516,18 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
     monkeypatch.setattr(model_registry, "_ALIAS_TO_MODEL", aliases)
 
     # bypass the cache without changing the registry used by other tests
-    discovered = model_registry._discover_and_register_models.__wrapped__()
-    assert discovered == {"Model": ("dits", "example", "Model")}
-    assert aliases == {"external.Model": "Model"}
+    with patch.object(
+        model_registry.ast, "parse", wraps=model_registry.ast.parse
+    ) as parse:
+        discovered = model_registry._discover_and_register_models.__wrapped__()
+    assert discovered == {
+        "Model": ("dits", "example", "Model"),
+        "Plain": ("dits", "plain", "Plain"),
+        "Base": ("dits", "aliased", "Base"),
+        "Aliased": ("dits", "aliased", "Aliased"),
+    }
+    assert aliases == {"external.Model": "Model", "external.Aliased": "Aliased"}
+    assert not any("plain_body" in call.args[0] for call in parse.call_args_list)
 
 
 SCHNELL_IDS = [
@@ -1029,3 +1135,217 @@ def test_diffusers_fallback_infers_video_task_from_pipeline_class(
     ckpt = _checkpoint_dir(tmp_path, index_class=index_class)
     info = registry.get_model_info(ckpt, backend="diffusers")
     assert info.pipeline_config_cls.task_type.name == expected
+
+
+def test_the_launcher_resolves_h3_without_the_pipeline_stack():
+    """Before it starts its workers, the launcher asks for the pipeline's config
+    classes, for the model's classes with the pipeline import deferred and, in
+    auto and speed mode, for the checkpoint partition to size. The config module
+    answers all three, with and without the pipeline's name given, so none may
+    import the pipeline, which brings every loader and the quantization
+    registry. The same holds for the stage constants that MAGI-2 checks, for the
+    --quantization-overrides rules and, when the checkpoint is sized, for the
+    ranks that share an encoder and the weights that H3 rebuilds. H3 needs none
+    of the large libraries listed below for this or to pack its config. Its
+    ServerArgs validation, which does not run here, imports some of them."""
+    code = """
+import sys
+from types import SimpleNamespace
+
+import torch
+
+# A device backend that torch loads by itself can bring some of the libraries.
+with_torch = set(sys.modules)
+from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.runtime.managers.worker_bootstrap import ServerArgsPayload
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
+
+assert registry.get_pipeline_config_classes("MiniMaxH3Pipeline") is not None
+with registry.defer_pipeline_import():
+    info = registry.get_model_info("MiniMaxAI/MiniMax-H3")
+assert info.pipeline == "MiniMaxH3Pipeline", info
+assert info.pipeline_config_cls is MiniMaxH3PipelineConfig, info
+for name in (None, "MiniMaxH3Pipeline"):
+    tuner = ServerArgsAutoTuner(
+        SimpleNamespace(
+            pipeline_class_name=name,
+            pipeline_config=MiniMaxH3PipelineConfig(),
+            model_path="MiniMaxAI/MiniMax-H3",
+            model_variant="fl2va",
+            model_subfolder=None,
+            is_arg_explicitly_set=lambda name: False,
+            explicit_residency_mode=lambda component: None,
+        )
+    )
+    assert tuner._checkpoint_subfolder() == "FL2VA"
+args = tuner.server_args
+vars(args).update(
+    backend="auto",
+    num_gpus=2,
+    disagg_mode=False,
+    encoder_parallel="fold",
+    batching_max_size=1,
+    performance_mode="manual",
+    transformer_weights_path=None,
+    component_quantizations={},
+    minimax_h3_adaln_online=None,
+    _resolve_cfg_and_sp_degrees=lambda: SimpleNamespace(
+        tp_size=1, dp_size=1, sp_degree=2
+    ),
+)
+tuner._checkpoint_configs["text_encoder"] = {
+    "num_attention_heads": 32,
+    "intermediate_size": 1024,
+}
+assert tuner._resolved_encoder_ranks("text_encoder") == 2
+assert args.pipeline_config.auto_resident_weight_savings_gb(args) == 0.0
+ServerArgsPayload.capture(args.pipeline_config)
+libraries = sys.modules.keys() - with_torch
+# The text config of MAGI-2 comes from transformers, which brings torch._dynamo.
+Magi2PipelineConfig().check_stage_invariants()
+ServerArgs._normalize_quantization_overrides(
+    SimpleNamespace(quantization="fp8", quantization_overrides=["blocks.0=mxfp4"])
+)
+runtime = "sglang.multimodal_gen.runtime."
+heavy = [
+    name
+    for name in (
+        runtime + "cache.conditioning",
+        runtime + "loader.component_loaders.text_encoder_loader",
+        runtime + "loader.gguf_weights",
+        runtime + "pipelines.minimax_h3_pipeline",
+        runtime + "pipelines_core.composed_pipeline_base",
+        runtime + "loader.fsdp_load",
+        runtime + "layers.quantization.configs.base_config",
+    )
+    if name in sys.modules
+]
+heavy += libraries & {
+    "diffusers",
+    "torch._dynamo",
+    "torch.distributed.fsdp",
+    "torch.distributed.tensor",
+    "torchcodec",
+    "torchvision",
+}
+assert not heavy, heavy
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_an_encoder_layer_does_not_import_the_model_runner():
+    """The runner brings about a thousand modules that a diffusion worker never uses."""
+    code = "import sys, sglang.srt.layers.qk_norm\n"
+    code += "assert 'sglang.srt.model_executor.runner' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=600)
+
+
+@pytest.mark.parametrize(
+    "model_path, pipeline_class_name",
+    [
+        ("Lightricks/LTX-2.5-Diffusers", "LTX2Pipeline"),
+        ("Efficient-Large-Model/SANA-Video_2.0_5B_720p", None),
+        ("tencent/HunyuanImage-3.0-Instruct", None),
+    ],
+)
+def test_the_launcher_reads_configs_not_pipelines(model_path, pipeline_class_name):
+    """Neither the parser's model-specific flags, nor the checkpoint partition,
+    nor whether the model is served in realtime need the pipeline or a stage,
+    with --pipeline-class-name or for a model that is not in the Diffusers
+    layout. Nor does telling a diffusion model by that flag."""
+    argv = ["--model-path", model_path]
+    if pipeline_class_name:
+        argv += ["--pipeline-class-name", pipeline_class_name]
+    code = f"""
+import argparse, sys
+from types import SimpleNamespace
+from sglang.cli.utils import is_registered_native_pipeline
+from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
+    add_resolved_pipeline_config_cli_args,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    has_realtime_model_adapter,
+)
+from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
+
+argv = {argv!r}
+assert is_registered_native_pipeline({pipeline_class_name!r}) is {bool(pipeline_class_name)}
+add_resolved_pipeline_config_cli_args(argparse.ArgumentParser(), argv=argv)
+config_info = registry._get_config_info(argv[1])
+assert config_info is not None, argv
+tuner = ServerArgsAutoTuner(
+    SimpleNamespace(
+        pipeline_class_name={pipeline_class_name!r},
+        pipeline_config=config_info.pipeline_config_cls(),
+        model_path=argv[1],
+        model_variant=None,
+        model_subfolder=None,
+        is_arg_explicitly_set=lambda name: False,
+        explicit_residency_mode=lambda component: None,
+    )
+)
+assert tuner._checkpoint_subfolder() is None
+assert not has_realtime_model_adapter(tuner.server_args)
+runtime = "sglang.multimodal_gen.runtime."
+heavy = [
+    name
+    for name in sys.modules
+    if name.startswith(runtime + "pipelines.")
+    or name.startswith(runtime + "entrypoints.openai.realtime.adapters.")
+    or name == runtime + "loader.fsdp_load"
+]
+assert not heavy, heavy
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_a_worker_imports_the_configs_of_its_model_only():
+    """A worker takes the launcher's answer about its model, and the modules that
+    serve every model do not import the configs of one."""
+    model_path = "black-forest-labs/FLUX.1-dev"
+    info = registry._get_config_info(model_path)
+    code = f"""
+import sys
+from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.runtime.managers import gpu_worker, scheduler
+
+registry.use_resolved_config_names({registry.get_resolved_config_names(model_path)!r})
+info = registry._get_config_info({model_path!r})
+# A process that starts workers itself passes the answer on.
+assert registry.get_resolved_config_names({model_path!r})
+print(info.sampling_param_cls.__name__, info.pipeline_config_cls.__name__)
+package = "sglang.multimodal_gen.configs.pipeline_configs."
+print(*sorted(name[len(package):] for name in sys.modules if name.startswith(package)))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    classes, modules = result.stdout.splitlines()[-2:]
+    assert classes.split() == [
+        info.sampling_param_cls.__name__,
+        info.pipeline_config_cls.__name__,
+    ]
+    assert modules.split() == ["base", "flux", "hunyuan", "model_deployment_config"]
+
+
+def test_is_config_names_the_defining_modules():
+    from sglang.multimodal_gen.configs import pipeline_configs
+
+    for name in pipeline_configs._EXPORTS:
+        config = object.__new__(getattr(pipeline_configs, name))
+        assert pipeline_configs.is_config(config, name), name
+        assert pipeline_configs.is_config(config, "PipelineConfig"), name
+    assert not pipeline_configs.is_config(config, "WanT2V480PConfig")

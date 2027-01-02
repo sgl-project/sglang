@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 
@@ -45,6 +46,12 @@ DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
 @dataclass
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
+
+    # The release partition a pipeline loads when no --model-variant names one
+    # and the path has no model_index.json of its own. The pipelines take their
+    # partition rule from their config, so that the checkpoint can be sized
+    # before startup without importing the pipeline.
+    default_model_subfolder: ClassVar[str | None] = "FL2VA"
 
     light_decoder_arch: str | None = "taeh3"
 
@@ -142,25 +149,44 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             supports_cfg_parallel=False,
         )
 
-    def checkpoint_subfolder(self, server_args) -> str | None:
-        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
-            MiniMaxH3Pipeline,
+    @staticmethod
+    def model_subfolder_for_variant(variant: str) -> str:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
+            MINIMAX_H3_DUAL_VARIANT,
         )
 
-        if server_args.model_variant:
+        if not isinstance(variant, str) or not variant.strip():
+            raise ValueError("MiniMax H3 model variant must be a non-empty string")
+        normalized = variant.strip().lower()
+        subfolders = {
+            "fl2va": "FL2VA",
+            "ref2va": "Ref2VA",
+            "hybrid": "Ref2VA",
+            # FL2VA serves the shared components; Ref2VA adds transformer_2
+            MINIMAX_H3_DUAL_VARIANT: "FL2VA",
+        }
+        try:
+            return subfolders[normalized]
+        except KeyError as exc:
+            raise ValueError(
+                f"unsupported MiniMax H3 model variant {variant!r}; "
+                f"supported: {sorted(subfolders)!r}"
+            ) from exc
+
+    def checkpoint_subfolder(self, server_args) -> str | None:
+        # as the pipeline resolves it: the variant's partition; otherwise the
+        # default unless a subfolder is given or the path is a directory with
+        # its own model_index.json
+        if server_args.model_variant is not None:
             try:
-                return MiniMaxH3Pipeline.model_subfolder_for_variant(
-                    server_args.model_variant
-                )
+                return self.model_subfolder_for_variant(server_args.model_variant)
             except ValueError:
                 return server_args.model_subfolder
-        # as the pipeline resolves it: FL2VA unless a subfolder is given or the
-        # path is a directory with its own model_index.json
         if server_args.model_subfolder is not None or os.path.isfile(
             os.path.join(server_args.model_path, "model_index.json")
         ):
             return server_args.model_subfolder
-        return MiniMaxH3Pipeline.default_model_subfolder
+        return self.default_model_subfolder
 
     def extra_dit_components(self, server_args) -> tuple[str, ...]:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
@@ -202,18 +228,6 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             return attention_backend
         attention_backend = self._server_arg_value(attention_backend)
         return AttentionBackendEnum[str(attention_backend).strip().upper()]
-
-    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
-        # dense attention pipelines its exchange over the copy-engine transport;
-        # a sparse backend's plain exchange picks its transport per call
-        from sglang.multimodal_gen.runtime.layers.attention.layer import (
-            PIPELINED_ATTENTION_BACKENDS,
-        )
-
-        return envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS not in (0, 1) and (
-            self.resolve_transformer_attention_backend(server_args)
-            in (None, *PIPELINED_ATTENTION_BACKENDS)
-        )
 
     def uses_subblock_attention(self, server_args) -> bool:
         """Return whether H3 must build SubBlock-only request metadata."""
@@ -325,16 +339,18 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
     def _is_auto_online_adaln_eligible(
         self, server_args, *, check_residency: bool = True
     ) -> bool:
-        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
-            names_gguf_checkpoint,
-        )
-
         dit_components = ("transformer", *self.extra_dit_components(server_args))
         weights_override = server_args.transformer_weights_path
-        is_gguf_override = bool(
-            weights_override
-            and names_gguf_checkpoint(os.path.expanduser(weights_override))
-        )
+        is_gguf_override = False
+        if weights_override:
+            # The GGUF reader imports transformers, and only an override needs it.
+            from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+                names_gguf_checkpoint,
+            )
+
+            is_gguf_override = names_gguf_checkpoint(
+                os.path.expanduser(weights_override)
+            )
         component_quant_ok = all(
             server_args.component_quantizations.get(comp) is None
             for comp in dit_components
@@ -588,6 +604,8 @@ def vsa_h3_execution_supported(
 class FastH3PipelineConfig(MiniMaxH3PipelineConfig):
     """FastH3 8-Step V2: VSA-distilled MiniMax-H3, t2va only."""
 
+    default_model_subfolder: ClassVar[str | None] = None
+
     # The checkpoint's trained sparsity (fastvideo_inference.json).
     vsa_sparsity: float = 0.8
 
@@ -702,6 +720,27 @@ class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
 @dataclass
 class PiH3PipelineConfig(MiniMaxH3PipelineConfig):
     """pi-H3: pi-Flow adapters of the AdaLN-pruned MiniMax-H3."""
+
+    default_model_subfolder: ClassVar[str | None] = None
+    VARIANT_SUBFOLDERS: ClassVar[dict[str, str]] = {
+        "2step": "2step",
+        "4step": "4step",
+        "2step-vae": "2step_vae",
+        "4step-vae": "4step_vae",
+    }
+
+    @staticmethod
+    def model_subfolder_for_variant(variant: str) -> str:
+        if not isinstance(variant, str) or not variant.strip():
+            raise ValueError("pi-H3 model variant must be a non-empty string")
+        normalized = variant.strip().lower().replace("_", "-")
+        try:
+            return PiH3PipelineConfig.VARIANT_SUBFOLDERS[normalized]
+        except KeyError as exc:
+            raise ValueError(
+                f"unsupported pi-H3 model variant {variant!r}; "
+                f"supported: {sorted(PiH3PipelineConfig.VARIANT_SUBFOLDERS)!r}"
+            ) from exc
 
     def _supports_auto_online_adaln(self, server_args) -> bool:
         # pi-H3 uses a pruned AdaLN curve table rather than native adaln_proj.

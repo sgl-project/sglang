@@ -2,13 +2,15 @@ import multiprocessing as mp
 import os
 import signal
 import sys
+import threading
 import time
 import unittest
 import warnings
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.multimodal_gen import registry
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints import launch_server as ls
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
@@ -22,6 +24,11 @@ def _startup_worker(spec):
     if spec.rank == 11:
         if outcome == "exit":
             os._exit(23)
+        if outcome == "pipeline_import":
+            # spawn closes the pipe first when the worker exits
+            spec.pipe_writer.close()
+            time.sleep(0.1)
+            os._exit(ls.PIPELINE_IMPORT_FAILED_EXIT_CODE)
         if outcome == "error":
             spec.pipe_writer.send({"status": "error", "error": "bad checkpoint"})
         elif outcome == "ready_exit":
@@ -89,8 +96,13 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 patch.object(ls, "configure_logger"),
                 patch.object(ls, "_find_available_port", side_effect=lambda port: port),
                 patch.object(ls, "_start_scheduler_processes", side_effect=starts),
-                patch.object(ls, "resolve_sampling_params_cls"),
-                patch.object(ls, "DiffusionServer", return_value=router) as server,
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.openai.utils.resolve_sampling_params_cls"
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.disaggregation.orchestrator.DiffusionServer",
+                    return_value=router,
+                ) as server,
             ):
                 with self.assertRaises(RuntimeError):
                     ls.launch_pool_disagg_server(args, [[0]], [[1]], [[0]])
@@ -121,9 +133,11 @@ class TestLaunchServerShutdown(unittest.TestCase):
         for outcome in (
             "ready",
             "exit",
+            "pipeline_import",
             "error",
             "eof",
             "ready_exit",
+            "preload_error",
             "spawn_error",
             "interrupt",
         ):
@@ -142,6 +156,15 @@ class TestLaunchServerShutdown(unittest.TestCase):
                     process.start = Mock(side_effect=OSError("cannot spawn"))
                 processes.append(process)
                 return process
+
+            preloaded, importers = [], []
+
+            def preload():
+                importers.append(threading.current_thread())
+                time.sleep(0.2)
+                if outcome == "preload_error":
+                    raise ImportError("no HTTP stack")
+                preloaded.append(outcome)
 
             previous = signal.signal(signal.SIGALRM, timed_out)
             try:
@@ -165,10 +188,16 @@ class TestLaunchServerShutdown(unittest.TestCase):
                         numa_spawns.clear()
                         self.assertEqual(
                             ls._start_scheduler_processes(
-                                payload, [(3, 10), (4, 11)], "test-r", numa_node=[0, 1]
+                                payload,
+                                [(3, 10), (4, 11)],
+                                "test-r",
+                                numa_node=[0, 1],
+                                preload=preload,
                             ),
                             processes,
                         )
+                        # No request may be served before the import has ended.
+                        self.assertEqual(preloaded, ["ready"])
                         self.assertTrue(all(p.is_alive() for p in processes))
                         # Each rank starts on its own GPU's NUMA node.
                         self.assertEqual(numa_spawns, [([0, 1], 3), ([0, 1], 4)])
@@ -176,12 +205,28 @@ class TestLaunchServerShutdown(unittest.TestCase):
                         error = {
                             "spawn_error": OSError,
                             "interrupt": KeyboardInterrupt,
+                            # the launcher resolves the model again on this one
+                            "pipeline_import": ls.WorkerPipelineImportError,
                         }.get(outcome, RuntimeError)
-                        with self.assertRaises(error):
-                            ls._start_scheduler_processes(
-                                payload, [(3, 10), (4, 11)], "test-r"
-                            )
+                        with ExitStack() as stack:
+                            if outcome == "pipeline_import":
+                                # the status is only read this way by a launcher
+                                # that left the import to its workers
+                                stack.enter_context(registry.defer_pipeline_import())
+                            with self.assertRaises(error) as raised:
+                                ls._start_scheduler_processes(
+                                    payload,
+                                    [(3, 10), (4, 11)],
+                                    "test-r",
+                                    preload=(
+                                        preload if outcome == "preload_error" else None
+                                    ),
+                                )
+                        self.assertIs(type(raised.exception), error)
                         self.assertFalse(any(p.is_alive() for p in processes))
+                    # The import closes its pipe after its last message.
+                    for importer in importers:
+                        importer.join(5)
                     self.assertTrue(all(pipe.closed for pipe in pipes))
             finally:
                 signal.alarm(0)
@@ -206,7 +251,9 @@ class TestLaunchServerShutdown(unittest.TestCase):
                     patch.object(ls, "init_diffusion_tracing"),
                     patch.object(ls, "set_global_server_args"),
                     patch.object(ls, "configure_media_url_policy"),
-                    patch.object(ls, "create_app"),
+                    patch(
+                        "sglang.multimodal_gen.runtime.entrypoints.http_server.create_app"
+                    ),
                     patch.object(ls.uvicorn, "run") as run,
                 ):
                     ls.launch_http_server_only(server_args)

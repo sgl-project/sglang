@@ -24,7 +24,7 @@ idempotent.
 
 import errno
 import importlib.abc
-import importlib.util
+import importlib.machinery
 import inspect
 import logging
 import os
@@ -58,8 +58,16 @@ def apply_all_hf_patches():
     _patch_rope_parameters_validation()
     _patch_layer_types_validation()
     _patch_removed_symbols()
-    _patch_image_processor_kwargs()
-    _patch_image_process_cuda_tensor()
+    # Both modules pull in modeling_utils and torchvision, so they are patched
+    # when they are imported.
+    _patch_when_imported(
+        "transformers.image_processing_utils",
+        lambda _module: _patch_image_processor_kwargs(),
+    )
+    _patch_when_imported(
+        "transformers.image_processing_backends",
+        lambda _module: _patch_image_process_cuda_tensor(),
+    )
 
     # v5 general patches
     _ensure_is_torch_fx_available_compat()
@@ -91,6 +99,25 @@ def _mute_diffusers_torchao_probe():
 # ---------------------------------------------------------------------------
 # Public API: on-demand helpers (called explicitly by other modules)
 # ---------------------------------------------------------------------------
+
+
+def get_rope_config(config):
+    """Get (rope_theta, rope_params) from config, supporting both v4 and v5.
+
+    Trust-remote-code configs or parent configs passed to sub-models may not
+    have the v5 ``rope_parameters`` property, so we fall back to the v4-style
+    ``config.rope_theta`` / ``config.rope_scaling`` attributes.
+
+    Returns:
+        (rope_theta, rope_params): In v5, rope_params is the full
+        rope_parameters dict (which subsumes rope_scaling and includes
+        rope_theta). In v4, rope_params is the rope_scaling dict or None.
+    """
+    rope_params = getattr(config, "rope_parameters", None)
+    if rope_params is not None:
+        rope_theta = rope_params.get("rope_theta", getattr(config, "rope_theta", 10000))
+        return rope_theta, rope_params
+    return getattr(config, "rope_theta", 10000), getattr(config, "rope_scaling", None)
 
 
 def normalize_rope_scaling_compat(config) -> None:
@@ -221,14 +248,9 @@ def _patch_removed_symbols():
 
     TODO(upstream): DeepSeek-OCR / deepseek_vl_v2 remote code needs update.
     """
-    module = sys.modules.get(_LLAMA_MODELING)
-    if module is not None:
-        _add_llama_flash_attention_2(module)
-    else:
-        sys.meta_path.insert(0, _PatchLlamaModelingOnImport())
-
-
-_LLAMA_MODELING = "transformers.models.llama.modeling_llama"
+    _patch_when_imported(
+        "transformers.models.llama.modeling_llama", _add_llama_flash_attention_2
+    )
 
 
 def _add_llama_flash_attention_2(modeling_llama):
@@ -237,16 +259,28 @@ def _add_llama_flash_attention_2(modeling_llama):
             modeling_llama.LlamaFlashAttention2 = modeling_llama.LlamaAttention
 
 
-class _PatchLlamaModelingOnImport(importlib.abc.MetaPathFinder):
+def _patch_when_imported(module_name, patch):
+    module = sys.modules.get(module_name)
+    if module is not None:
+        patch(module)
+    else:
+        sys.meta_path.insert(0, _PatchOnImport(module_name, patch))
+
+
+class _PatchOnImport(importlib.abc.MetaPathFinder):
+    def __init__(self, module_name, patch):
+        self.module_name = module_name
+        self.patch = patch
+
     def find_spec(self, fullname, path, target=None):
-        if fullname != _LLAMA_MODELING:
+        if fullname != self.module_name:
             return None
-        sys.meta_path.remove(self)
-        spec = importlib.util.find_spec(fullname)
+        # The finder stays registered: removing it here would shift sys.meta_path
+        # under an import that another thread is running.
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec is None or spec.loader is None:
             logger.warning(
-                f"Could not import {_LLAMA_MODELING}; "
-                "LlamaFlashAttention2 compat patch not applied."
+                f"Could not import {fullname}, so its compat patch is not applied."
             )
             return spec
         exec_module = spec.loader.exec_module
@@ -266,7 +300,7 @@ class _PatchLlamaModelingOnImport(importlib.abc.MetaPathFinder):
             finally:
                 for lg, level in zip(muted, prev_levels):
                     lg.setLevel(level)
-            _add_llama_flash_attention_2(module)
+            self.patch(module)
 
         spec.loader.exec_module = exec_and_patch
         return spec

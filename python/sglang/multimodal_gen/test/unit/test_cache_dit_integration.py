@@ -210,6 +210,7 @@ def _import_module_with_stub():
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(module)
+        module.load_cache_dit()
     return module
 
 
@@ -243,6 +244,7 @@ def _import_module_with_legacy_stub():
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(module)
+        module.load_cache_dit()
     return module, stub_modules
 
 

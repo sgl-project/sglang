@@ -14,10 +14,6 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import caller_supplied, max_prefill_buffer_tokens
-from sglang.srt.configs.model_config import (
-    is_minimax_sparse,
-    uses_compressed_kv_attention,
-)
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -108,6 +104,12 @@ class AutoKVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
+    # lazy: arg_groups stays torch/model_config-free at import time
+    from sglang.srt.configs.model_config import (
+        is_minimax_sparse,
+        uses_compressed_kv_attention,
+    )
+
     cfg = resolving_view(server_args)
     platform = get_platform()
     hf_config = model_config_of(server_args).hf_config

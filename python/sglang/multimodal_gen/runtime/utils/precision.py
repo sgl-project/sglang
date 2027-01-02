@@ -1,14 +1,16 @@
 import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, Iterator, List, Optional, Union
 
 import torch
 import torch.nn as nn
-from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
+
+if TYPE_CHECKING:
+    from torch.distributed.fsdp import MixedPrecisionPolicy
 
 
 def precision_to_dtype(precision: str, field_name: str = "precision") -> torch.dtype:
@@ -331,7 +333,7 @@ class MixedPrecisionState:
     reduce_dtype: torch.dtype | None = None
     output_dtype: torch.dtype | None = None
     compute_dtype: torch.dtype | None = None
-    mp_policy: MixedPrecisionPolicy | None = None
+    mp_policy: "MixedPrecisionPolicy | None" = None
 
 
 class _MixedPrecisionContext(threading.local):
@@ -353,7 +355,7 @@ def set_mixed_precision_policy(
     param_dtype: torch.dtype,
     reduce_dtype: torch.dtype,
     output_dtype: torch.dtype | None = None,
-    mp_policy: MixedPrecisionPolicy | None = None,
+    mp_policy: "MixedPrecisionPolicy | None" = None,
 ):
     """Set mixed precision policy for the current thread.
 

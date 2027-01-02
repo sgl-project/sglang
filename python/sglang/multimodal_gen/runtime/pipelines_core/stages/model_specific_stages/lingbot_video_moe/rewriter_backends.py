@@ -5,6 +5,7 @@ import io
 
 import PIL.Image
 import requests
+from diffusers.utils import is_peft_available
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -72,6 +73,9 @@ class TransformersRewriterBackend:
         self.trust_remote_code = trust_remote_code
         self.processor = None
         self.model = None
+        if is_peft_available():
+            # Ahead of the first request, which loads the model.
+            import peft  # noqa: F401
 
     def _load(self) -> None:
         import torch

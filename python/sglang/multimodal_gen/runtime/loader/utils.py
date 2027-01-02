@@ -407,6 +407,28 @@ def _normalize_component_type(module_type: str) -> str:
     return re.sub(r"_\d+$", "", module_type)
 
 
+def text_encoder_index(component_name: str) -> int:
+    """
+    Map text encoder component names to zero-based indices.
+
+    Examples:
+    - text_encoder -> 0
+    - text_encoder_2 -> 1
+    - text_encoder_3 -> 2
+    """
+    match = re.search(r"_(\d+)$", component_name)
+    if match is None:
+        return 0
+
+    suffix_num = int(match.group(1))
+    if suffix_num <= 0:
+        raise ValueError(
+            f"Invalid text encoder component name '{component_name}': "
+            "numeric suffix must be >= 1."
+        )
+    return suffix_num - 1
+
+
 def _clean_hf_config_inplace(model_config: dict) -> None:
     """Remove common extraneous HF fields if present."""
     for key in (

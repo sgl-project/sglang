@@ -36,7 +36,12 @@ from sglang.multimodal_gen.runtime.entrypoints.local_media import (
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
 )
-from sglang.multimodal_gen.runtime.entrypoints.utils import save_outputs
+from sglang.multimodal_gen.runtime.entrypoints.utils import (
+    resolve_sampling_params_cls as resolve_sampling_params_cls,
+)
+from sglang.multimodal_gen.runtime.entrypoints.utils import (
+    save_outputs,
+)
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
@@ -957,37 +962,6 @@ def build_sampling_params(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return sampling_params
-
-
-def resolve_sampling_params_cls(server_args: Any) -> type[SamplingParams]:
-    """Resolve the model-owned sampling contract selected for this server.
-
-    Shared API code must dispatch through this type instead of branching on a
-    model ID or importing individual model configurations.
-    """
-
-    sampling_params_cls = SamplingParams
-    if server_args.pipeline_class_name:
-        from sglang.multimodal_gen.registry import get_pipeline_config_classes
-
-        config_classes = get_pipeline_config_classes(server_args.pipeline_class_name)
-        if config_classes is not None:
-            _, sampling_params_cls = config_classes
-    if sampling_params_cls is SamplingParams:
-        from sglang.multimodal_gen.registry import get_model_info
-
-        model_info = get_model_info(
-            server_args.model_path,
-            backend=server_args.backend,
-            model_id=server_args.model_id,
-            revision=getattr(server_args, "revision", None),
-            transformer_path=(getattr(server_args, "component_paths", None) or {}).get(
-                "transformer"
-            ),
-        )
-        if model_info is not None:
-            sampling_params_cls = model_info.sampling_param_cls
-    return sampling_params_cls
 
 
 async def process_generation_batch(

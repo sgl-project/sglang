@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from functools import lru_cache
 from math import isqrt, prod
 from typing import Optional, cast
 
 import torch
 import torch.distributed as dist
-from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+from diffusers.utils import BaseOutput
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 
@@ -169,7 +170,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         pass
 
     @cached_vae_encode
-    def encode(self, x: torch.Tensor) -> DiagonalGaussianDistribution:
+    def encode(self, x: torch.Tensor) -> "DiagonalGaussianDistribution":
         batch_size, num_channels, num_frames, height, width = x.shape
         latent_num_frames = (num_frames - 1) // self.temporal_compression_ratio + 1
 
@@ -822,6 +823,11 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         decoding in one step.
         """
         self.use_tiling = False
+
+
+@dataclass
+class DecoderOutput(BaseOutput):
+    sample: torch.Tensor
 
 
 # adapted from https://github.com/huggingface/diffusers/blob/e7ffeae0a191f710881d1fbde00cd6ff025e81f2/src/diffusers/models/autoencoders/vae.py#L691

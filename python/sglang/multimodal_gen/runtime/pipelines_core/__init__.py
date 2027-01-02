@@ -7,28 +7,48 @@ Diffusion pipelines for sglang.multimodal_gen.
 This package contains diffusion pipelines for generating videos and images.
 """
 
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
-from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
-    ComposedPipelineBase,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
+        LoRAPipeline,
+    )
+
+    class PipelineWithLoRA(LoRAPipeline, ComposedPipelineBase):
+        """Type for a pipeline that has both ComposedPipelineBase and LoRAPipeline functionality."""
+
+
 logger = init_logger(__name__)
 
 
-class PipelineWithLoRA(LoRAPipeline, ComposedPipelineBase):
-    """Type for a pipeline that has both ComposedPipelineBase and LoRAPipeline functionality."""
+def __getattr__(name: str) -> Any:
+    # The pipeline classes import every loader, model layer and diffusers. Light
+    # importers of this package (Req, schedule_batch) must not.
+    if name == "ComposedPipelineBase":
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
 
-    pass
+        return ComposedPipelineBase
+    if name == "LoRAPipeline":
+        from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
+            LoRAPipeline,
+        )
+
+        return LoRAPipeline
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def build_pipeline(
     server_args: ServerArgs,
-) -> PipelineWithLoRA:
+) -> "PipelineWithLoRA":
     """
     Only works with valid hf diffusers configs. (model_index.json)
     We want to build a pipeline based on the inference args mode_path:
@@ -50,7 +70,6 @@ def build_pipeline(
         logger.info(f"Requested pipeline_class_name: {server_args.pipeline_class_name}")
         pipeline_cls = get_pipeline_class(server_args.pipeline_class_name)
         if pipeline_cls is None:
-            # Listing every pipeline imports them all, so only on failure.
             raise ValueError(
                 f"Pipeline class '{server_args.pipeline_class_name}' not found in registry. "
                 f"Known pipelines: {get_declared_pipeline_names()}"
@@ -75,7 +94,7 @@ def build_pipeline(
 
     logger.info("Pipeline instantiated")
 
-    return cast(PipelineWithLoRA, pipeline)
+    return cast("PipelineWithLoRA", pipeline)
 
 
 __all__ = [

@@ -17,8 +17,16 @@ def torch_built_with_hip() -> bool:
     """Whether torch is a ROCm build, without importing torch.
 
     Same answer as srt.utils.device.is_hip, but that one imports torch and this
-    has to run before torch is imported. torch/version.py is nothing but a few
-    constant assignments, so reading only that file is enough.
+    has to run before torch is imported.
+    """
+    return torch_built_with("hip")
+
+
+def torch_built_with(toolkit: str) -> bool:
+    """Whether torch is a ``cuda``, ``hip`` or ``xpu`` build, without importing it.
+
+    torch/version.py is nothing but a few constant assignments, so reading only
+    that file is enough.
     """
     torch_spec = importlib.util.find_spec("torch")
     if torch_spec is None or torch_spec.origin is None:
@@ -32,7 +40,7 @@ def torch_built_with_hip() -> bool:
         version_spec.loader.exec_module(version)
     except OSError:
         return False
-    return getattr(version, "hip", None) is not None
+    return getattr(version, toolkit, None) is not None
 
 
 def _rocprofiler_sdk_already_loaded() -> bool:

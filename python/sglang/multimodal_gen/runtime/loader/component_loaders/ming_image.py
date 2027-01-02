@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 
-from transformers import PreTrainedTokenizerFast
-
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -62,6 +60,8 @@ class MingImageTokenizerLoader(ComponentLoader):
     expected_library = "transformers"
 
     def load_customized(self, component_model_path, server_args, component_name):
+        from transformers import PreTrainedTokenizerFast
+
         return PreTrainedTokenizerFast.from_pretrained(
             component_model_path, padding_side="right"
         )

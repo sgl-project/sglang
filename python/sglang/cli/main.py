@@ -1,4 +1,5 @@
 import argparse
+import threading
 
 from sglang.cli.utils import get_git_commit_hash
 from sglang.version import __version__
@@ -50,6 +51,13 @@ def main():
     )
 
     args, extra_argv = parser.parse_known_args()
+
+    if args.subcommand in ("serve", "generate"):
+        from sglang.multimodal_gen.runtime.utils.process import init_gpu_drivers
+
+        # After the import of torch, the commands ask the drivers for the GPUs.
+        # Non-daemon: an early exit waits until the drivers have started.
+        threading.Thread(target=init_gpu_drivers).start()
 
     if args.subcommand == "serve":
         from sglang.cli.serve import serve

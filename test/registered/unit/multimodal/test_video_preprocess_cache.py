@@ -331,7 +331,7 @@ class TestVideoPreprocessCache(CustomTestCase):
                     "Neither native VideoDecoderWrapper nor PyAV is available"
                 )
             p = patch(
-                "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
+                "sglang.srt.utils.video_decoder.VideoDecoderWrapper",
                 _PyAVVideoDecoder,
             )
             p.start()

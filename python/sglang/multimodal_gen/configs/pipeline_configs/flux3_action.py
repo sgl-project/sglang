@@ -20,6 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from sglang.multimodal_gen.configs.checkpoint_detection import (
+    _policy_config_path,
+)
+from sglang.multimodal_gen.configs.checkpoint_detection import (  # noqa: F401
+    is_flux3_action_package as is_flux3_action_package,
+)
 from sglang.multimodal_gen.configs.models import DiTConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.flux3 import (
     Flux3ArchConfig,
@@ -74,17 +80,6 @@ def resolve_flux3_action_package(
     if not package.is_dir():
         raise FileNotFoundError(f"FLUX 3 Action package {package} does not exist")
     return package
-
-
-def _policy_config_path(package: Path) -> Path:
-    """``config.native.json`` when present, else ``config.json`` (FP8r packages)."""
-    for name in ("config.native.json", "config.json"):
-        path = package / name
-        if path.is_file():
-            config = json.loads(path.read_text())
-            if isinstance(config, dict) and "action_modality" in config:
-                return path
-    raise FileNotFoundError(f"{package} holds no FLUX 3 Action policy config")
 
 
 def read_flux3_action_config(package: Path) -> dict[str, Any]:
@@ -161,22 +156,6 @@ def flux3_arch_config(
     arch.sequence = {f"x_{s}": s for s in streams}
     arch.__post_init__()
     return arch
-
-
-def is_flux3_action_package(model_path: str) -> bool:
-    """Whether a local directory is a FLUX 3 Action policy export."""
-    package = Path(model_path).expanduser()
-    manifest = package / "manifest.json"
-    if not manifest.is_file():
-        return False
-    try:
-        manifest_data = json.loads(manifest.read_text())
-        _policy_config_path(package)
-    except (OSError, ValueError):
-        return False
-    return (
-        isinstance(manifest_data, dict) and manifest_data.get("kind") == "policy_export"
-    )
 
 
 def _validate_parallelism(server_args: Any, num_heads: int) -> None:

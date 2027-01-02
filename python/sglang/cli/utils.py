@@ -1,26 +1,25 @@
+import argparse
 import json
 import logging
 import os
 import subprocess
 from functools import lru_cache
 
-from huggingface_hub.errors import GatedRepoError
-
 from sglang.srt.environ import envs
-from sglang.utils import (
-    has_diffusion_overlay_registry_match,
-    load_diffusion_overlay_registry_from_env,
-)
 
 logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
 def _load_overlay_registry() -> dict:
+    from sglang.utils import load_diffusion_overlay_registry_from_env
+
     return load_diffusion_overlay_registry_from_env()
 
 
 def _is_overlay_diffusion_model(model_path: str) -> bool:
+    from sglang.utils import has_diffusion_overlay_registry_match
+
     return has_diffusion_overlay_registry_match(model_path, _load_overlay_registry())
 
 
@@ -55,16 +54,12 @@ def is_registered_native_pipeline(pipeline_class_name: str | None) -> bool:
     if not pipeline_class_name:
         return False
     try:
-        from sglang.multimodal_gen.registry import (
-            _PIPELINE_REGISTRY,
-            _discover_and_register_pipelines,
-        )
+        from sglang.multimodal_gen.registry import has_pipeline
     except ImportError:
         # if diffusion dependencies are not installed
         return False
 
-    _discover_and_register_pipelines()
-    return pipeline_class_name in _PIPELINE_REGISTRY
+    return has_pipeline(pipeline_class_name)
 
 
 def _is_diffusers_model_dir(model_dir: str) -> bool:
@@ -127,10 +122,73 @@ def get_is_diffusion_model(model_path: str) -> bool:
 
         return _is_diffusers_model_dir(os.path.dirname(file_path))
     except Exception as e:
+        from huggingface_hub.errors import GatedRepoError  # lazy: 0.1 s
+
         logger.debug("Failed to auto-detect diffusion model for %s: %s", model_path, e)
         if not use_modelscope and isinstance(e, GatedRepoError):
             return _is_gated_diffusion_repo(model_path)
         return False
+
+
+def is_diffusers_model_on_disk(model_path: str | None) -> bool:
+    """Whether local files alone show that ``get_is_diffusion_model`` is true.
+
+    Needs neither the network nor the diffusion registry, whose import takes a
+    large part of a server start.
+    """
+    if model_path is None or not _diffusion_deps_available():
+        return False
+    try:
+        if os.path.isdir(model_path):
+            return _is_diffusers_model_dir(model_path)
+        if envs.SGLANG_USE_MODELSCOPE.get():
+            return False
+        from huggingface_hub import try_to_load_from_cache
+
+        index = try_to_load_from_cache(model_path, "model_index.json")
+        return isinstance(index, str) and _is_diffusers_model_dir(
+            os.path.dirname(index)
+        )
+    except (OSError, ValueError):
+        # An unreadable index, or a path that is no repository name.
+        return False
+
+
+def start_diffusion_workers(extra_argv) -> None:
+    """Start the local workers of a diffusion launch before resolving its arguments.
+
+    Only reads the options that say which GPUs they run on. The full parser
+    reports invalid values, and the launch corrects a wrong guess.
+    """
+    from sglang.multimodal_gen.runtime.managers.early_workers import (
+        start_early_workers,
+    )
+    from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
+    from sglang.multimodal_gen.runtime.utils.argparse import normalize_gpu_ids
+
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument("--num-gpus", type=int, default=1)
+    parser.add_argument("--nnodes", type=int, default=1)
+    parser.add_argument("--gpu-ids", nargs="+")
+    parser.add_argument("--numa-node", type=int, nargs="+")
+    parser.add_argument("--disagg-role", default="monolithic")
+    parser.add_argument("--stage-deployment")
+    parser.add_argument("--enable-metrics", nargs="?", const=True, default=False)
+    try:
+        parser.set_defaults(**(_load_cli_config(extra_argv) or {}))
+        args, _ = parser.parse_known_args(extra_argv)
+        gpu_ids = normalize_gpu_ids(args.gpu_ids)
+        if gpu_ids is None:
+            gpu_ids = range(args.num_gpus // args.nnodes)
+    except (argparse.ArgumentError, SystemExit, ArithmeticError, TypeError, ValueError):
+        return
+    # These launches start no local workers, or place them on other GPUs.
+    if args.disagg_role != "monolithic" or args.stage_deployment:
+        return
+    if str(args.enable_metrics).lower() == "true":
+        # A worker reads the directory this sets when it imports prometheus_client.
+        configure_metrics()
+    start_early_workers(gpu_ids, args.numa_node)
 
 
 def _load_cli_config(extra_argv) -> dict | None:

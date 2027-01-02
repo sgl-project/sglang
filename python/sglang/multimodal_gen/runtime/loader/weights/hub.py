@@ -26,11 +26,8 @@ import tempfile
 import time
 from functools import reduce
 from pathlib import Path
-from typing import Any, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
-from diffusers.loaders.lora_base import (
-    _best_guess_weight_name,  # watch out for potetential removal from diffusers
-)
 from huggingface_hub.errors import (
     EntryNotFoundError,
     LocalEntryNotFoundError,
@@ -39,11 +36,7 @@ from huggingface_hub.errors import (
 )
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import RequestException
-from transformers import AutoConfig, PretrainedConfig
 
-from sglang.multimodal_gen.runtime.loader.quantization import (
-    normalize_flat_modelopt_quant_config,
-)
 from sglang.multimodal_gen.runtime.loader.utils import _clean_hf_config_inplace
 from sglang.multimodal_gen.runtime.loader.weight_utils import get_lock
 from sglang.multimodal_gen.runtime.loader.weights.overlay import (
@@ -57,8 +50,13 @@ from sglang.multimodal_gen.runtime.loader.weights.source import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import check_gguf_file
 from sglang.utils import is_in_ci
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
+# diffusers, transformers and the quantization utilities import in seconds; the
+# launcher reads model indexes through this module, so they load where used.
 
 logger = init_logger(__name__)
 
@@ -396,13 +394,34 @@ def _verify_diffusers_model_complete(path: str) -> bool:
     )
 
 
+def register_srt_configs_if_needed(component_model_path: str) -> None:
+    """Register SGLang's own config classes with transformers when a component
+    declares a model type that transformers does not know."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    def has_unknown_type(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        model_type = node.get("model_type")
+        if isinstance(model_type, str) and model_type not in CONFIG_MAPPING:
+            return True
+        return any(has_unknown_type(value) for value in node.values())
+
+    if has_unknown_type(load_dict(os.path.join(component_model_path, "config.json"))):
+        import sglang.srt.hf_transformers.common  # noqa: F401
+
+
 def get_hf_config(
     component_model_path: str,
     trust_remote_code: bool,
     revision: str | None = None,
     model_override_args: dict | None = None,
     **kwargs,
-) -> PretrainedConfig:
+) -> "PretrainedConfig":
+    from transformers import AutoConfig
+
+    from sglang.srt.utils.gguf_reference import check_gguf_file
+
     if check_gguf_file(component_model_path):
         raise NotImplementedError("GGUF models are not supported.")
 
@@ -471,6 +490,10 @@ def prepare_diffusers_component_path_for_loading(component_path: str) -> str:
         except Exception as exc:
             logger.warning("Failed to read component config %s: %s", config_path, exc)
             return local_component_path
+
+        from sglang.multimodal_gen.runtime.loader.quantization import (
+            normalize_flat_modelopt_quant_config,
+        )
 
         quant_config = config.get("quantization_config")
         normalized_quant_config = normalize_flat_modelopt_quant_config(quant_config)
@@ -563,6 +586,10 @@ def get_diffusers_component_config(
 
     quant_config = combined_config.get("quantization_config")
     if quant_config is not None:
+        from sglang.multimodal_gen.runtime.loader.quantization import (
+            normalize_flat_modelopt_quant_config,
+        )
+
         combined_config["quantization_config"] = normalize_flat_modelopt_quant_config(
             quant_config
         )
@@ -615,6 +642,9 @@ def maybe_download_lora(
                     f"{local_path}"
                 )
             return target
+        # watch out for potential removal from diffusers
+        from diffusers.loaders.lora_base import _best_guess_weight_name
+
         guessed = _best_guess_weight_name(local_path, file_extension=".safetensors")
         if guessed is None and current_platform.is_rocm():
             guessed = _best_guess_weight_name(

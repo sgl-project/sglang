@@ -1229,14 +1229,10 @@ def _ring_server_args(
 
 
 def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypatch):
-    """Cross-node Ulysses x Ring validation, peer access, Qwen TP, MoE layout, and LSE parity."""
-    from sglang.multimodal_gen import envs
+    """Cross-node Ulysses x Ring validation, Qwen TP, MoE layout, and LSE parity."""
     from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2BaseArchConfig
     from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
         Magi2BasePipelineConfig,
-    )
-    from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
-        _ulysses_peer_devices,
     )
     from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
         merge_two_lse,
@@ -1249,8 +1245,6 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
         is_qwen_tp_enabled,
         qwen_tp_world_size,
     )
-    from sglang.multimodal_gen.runtime.platforms import current_platform
-    from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
 
     cfg = Magi2BasePipelineConfig()
 
@@ -1276,37 +1270,6 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
     ):
         with pytest.raises(ValueError):
             cfg.validate_server_args(bad)
-
-    # Real Magi2BasePipelineConfig declares CUDA IPC peer setup matching plain_exchange_ready.
-    devices_4 = [0, 1, 2, 3]
-    devices_8 = list(range(8))
-    expected_4gpu = {
-        0: (1, 2, 3),
-        1: (0, 2, 3),
-        2: (0, 1, 3),
-        3: (0, 1, 2),
-    }
-    monkeypatch.setattr(envs, "SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
-    with (
-        patch.object(current_platform, "is_cuda", return_value=True),
-        patch.object(
-            current_platform,
-            "get_device_capability",
-            return_value=DeviceCapability(10, 3),
-        ),
-    ):
-        assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2), devices_4) == (
-            expected_4gpu
-        )
-        assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2, dp=2), devices_4) == {}
-        assert _ulysses_peer_devices(_args(16, 8, 2, nnodes=2), devices_8) == {}
-        monkeypatch.setattr(envs, "SGLANG_DIFFUSION_IPC_A2A_MULTI", True)
-        assert len(_ulysses_peer_devices(_args(16, 8, 2, nnodes=2), devices_8)) == 8
-        monkeypatch.setattr(envs, "SGLANG_DIFFUSION_IPC_A2A_MULTI", False)
-        assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2), devices_4) == {}
-    monkeypatch.setattr(envs, "SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
-    with patch.object(current_platform, "is_cuda", return_value=False):
-        assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2), devices_4) == {}
 
     # Intra-node Qwen3.5 TP selects ulysses_world_size when ring_world_size > 1.
     g_u4r2 = SimpleNamespace(world_size=8, ulysses_world_size=4, ring_world_size=2)

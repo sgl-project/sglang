@@ -138,12 +138,18 @@ def _init_srt_moe_ep_group():
     FusedMoE dispatch.
     """
     import sglang.srt.distributed.parallel_state as srt_parallel_state
+    from sglang.multimodal_gen.runtime.platforms import current_platform
 
     world_size = torch.distributed.get_world_size()
     return srt_parallel_state.init_model_parallel_group(
         group_ranks=[[r] for r in range(world_size)],
         local_rank=get_world_group().local_rank,
-        backend=torch.distributed.get_backend(get_world_group().device_group),
+        # As in new_device_group. NPU kernels ask this group for its HCCL name.
+        backend=(
+            torch.distributed.get_backend(get_world_group().device_group)
+            if current_platform.is_npu()
+            else "gloo"
+        ),
         use_pynccl=False,
         use_custom_allreduce=False,
         group_name="moe_ep",

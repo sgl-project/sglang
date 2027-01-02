@@ -10,6 +10,7 @@ import torch
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
+    PiH3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
     MiniMaxH3ImagePipelineConfig,
@@ -60,7 +61,9 @@ logger = init_logger(__name__)
 
 class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "MiniMaxH3Pipeline"
-    default_model_subfolder = "FL2VA"
+    # The partition rule lives on the config, which sizes the checkpoint before
+    # the pipeline is imported.
+    default_model_subfolder = MiniMaxH3PipelineConfig.default_model_subfolder
     is_video_pipeline = True
     pipeline_config_cls = MiniMaxH3PipelineConfig
     sampling_params_cls = MiniMaxH3SamplingParams
@@ -109,25 +112,9 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                     cache_merged=True,
                 )
 
-    @staticmethod
-    def model_subfolder_for_variant(variant: str) -> str:
-        if not isinstance(variant, str) or not variant.strip():
-            raise ValueError("MiniMax H3 model variant must be a non-empty string")
-        normalized = variant.strip().lower()
-        subfolders = {
-            "fl2va": "FL2VA",
-            "ref2va": "Ref2VA",
-            "hybrid": "Ref2VA",
-            # FL2VA serves the shared components; Ref2VA adds transformer_2
-            MINIMAX_H3_DUAL_VARIANT: "FL2VA",
-        }
-        try:
-            return subfolders[normalized]
-        except KeyError as exc:
-            raise ValueError(
-                f"unsupported MiniMax H3 model variant {variant!r}; "
-                f"supported: {sorted(subfolders)!r}"
-            ) from exc
+    model_subfolder_for_variant = staticmethod(
+        MiniMaxH3PipelineConfig.model_subfolder_for_variant
+    )
 
     @classmethod
     def partition_for_variant(cls, variant: str) -> str:
@@ -532,26 +519,11 @@ class PiH3Pipeline(MiniMaxH3Pipeline):
     """
 
     pipeline_name = "PiH3Pipeline"
-    default_model_subfolder = None
-    VARIANT_SUBFOLDERS = {
-        "2step": "2step",
-        "4step": "4step",
-        "2step-vae": "2step_vae",
-        "4step-vae": "4step_vae",
-    }
-
-    @staticmethod
-    def model_subfolder_for_variant(variant: str) -> str:
-        if not isinstance(variant, str) or not variant.strip():
-            raise ValueError("pi-H3 model variant must be a non-empty string")
-        normalized = variant.strip().lower().replace("_", "-")
-        try:
-            return PiH3Pipeline.VARIANT_SUBFOLDERS[normalized]
-        except KeyError as exc:
-            raise ValueError(
-                f"unsupported pi-H3 model variant {variant!r}; "
-                f"supported: {sorted(PiH3Pipeline.VARIANT_SUBFOLDERS)!r}"
-            ) from exc
+    default_model_subfolder = PiH3PipelineConfig.default_model_subfolder
+    VARIANT_SUBFOLDERS = PiH3PipelineConfig.VARIANT_SUBFOLDERS
+    model_subfolder_for_variant = staticmethod(
+        PiH3PipelineConfig.model_subfolder_for_variant
+    )
 
     @classmethod
     def partition_for_variant(cls, variant: str) -> str:

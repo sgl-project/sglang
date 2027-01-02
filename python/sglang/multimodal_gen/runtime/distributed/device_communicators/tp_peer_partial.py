@@ -159,8 +159,6 @@ class TpPeerPartials:
         self.__init__()
 
     def init(self, tp_group) -> None:
-        import ctypes
-
         from sglang.multimodal_gen.runtime.platforms.cuda import (
             device_id_to_physical_device_id,
             query_nvlink_connected,
@@ -188,8 +186,6 @@ class TpPeerPartials:
         dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
         if agreed.item() == 0:
             raise error or _Unsupported("the peer rank failed to set up")
-        # a kernel dereferencing the peer mapping needs explicit peer access
-        ctypes.CDLL("libcudart.so").cudaDeviceEnablePeerAccess(peer_dev, 0)
         if not _peer_signal_delivered(memops, group, self.rank):
             raise _Unsupported(
                 "a stream write into the peer's memory never arrived (peer access "

@@ -2,6 +2,7 @@ import torch
 
 from sglang.kernels.ops.diffusion import fuse_scale_shift_kernel
 from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
+from sglang.srt.utils.lazy_compile import lazy_compile
 
 
 class MulAdd(CustomOp):
@@ -39,7 +40,7 @@ class MulAdd(CustomOp):
     ):
         return self.forward_native(a, b, c, k=k).to(a.dtype)
 
-    @torch.compile
+    @lazy_compile
     def forward_musa(
         self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, k: int = 0
     ):

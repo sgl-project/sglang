@@ -12,7 +12,6 @@ from torch.nn import functional as F
 from sglang.kernels.jit.utils import load_jit
 from sglang.kernels.jit.utils.compile.toolchain import cuda_lib_dir
 from sglang.kernels.ops.diffusion import BitExactFusionGate
-from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_T2V_A14B_Config
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     get_request_lora_graph_key,
 )
@@ -181,6 +180,10 @@ def _has_installed_lora(pipeline) -> bool:
 
 
 def _supported_service(args, *, pipeline=None) -> bool:
+    from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        Wan2_2_T2V_A14B_Config,
+    )
+
     # Match the resolved pipeline rather than --model-id, which is optional.
     if not (
         type(args.pipeline_config) is Wan2_2_T2V_A14B_Config
@@ -285,7 +288,7 @@ def _run_fixed_tile(
 
 def prepare_wan_sm120_linear(args, device: torch.device) -> None:
     """Build the kernel before checkpoint weights occupy host memory."""
-    if _supported_service(args) and is_wan_sm120_hardware(device):
+    if is_wan_sm120_hardware(device) and _supported_service(args):
         _jit_module()
 
 

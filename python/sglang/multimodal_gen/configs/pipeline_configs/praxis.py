@@ -12,6 +12,9 @@ from typing import Any
 
 import msgspec
 
+from sglang.multimodal_gen.configs.checkpoint_detection import (  # noqa: F401
+    is_praxis_package,
+)
 from sglang.multimodal_gen.configs.models.dits.praxis import (
     PraxisArchConfig,
     PraxisDiTConfig,
@@ -41,21 +44,6 @@ class PraxisSettings(msgspec.Struct, frozen=True):
     max_context_chunks: int
     vae_id: str
     text_encoder_id: str
-
-
-def is_praxis_package(model_path: str) -> bool:
-    """Whether a local directory is a Praxis policy package (LeRobot or native layout)."""
-    config_file = Path(model_path).expanduser() / _CONFIG_FILE
-    if not config_file.is_file():
-        return False
-    try:
-        config = json.loads(config_file.read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(config, dict) and "praxis" in (
-        config.get("type"),
-        config.get("model_type"),
-    )
 
 
 def resolve_praxis_package(

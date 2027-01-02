@@ -19,12 +19,20 @@ Keep module scope limited to the standard library and import-neutral types.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import gc
+import importlib
 import logging
+import multiprocessing
+import os
 import sys
 import threading
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from concurrent.futures import Future
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from multiprocessing.connection import Connection
@@ -35,6 +43,9 @@ if TYPE_CHECKING:
 SDMA_FAILURE_EXIT_CODE = 72
 
 _DIFFUSION_PREFIX = "sglang.multimodal_gen."
+# Exit status of a worker that could not import the pipeline its launcher
+# resolved by name (EX_CONFIG).
+PIPELINE_IMPORT_FAILED_EXIT_CODE = 78
 _RUNTIME_NAMESPACES = (
     "sglang.multimodal_gen.runtime",
     "sglang.multimodal_gen.runtime.managers",
@@ -47,6 +58,7 @@ _PRE_ACTIVATION_MODULES = (
     "sglang.multimodal_gen.envs",
     "sglang.multimodal_gen.runtime.platforms",
     "sglang.multimodal_gen.runtime.utils",
+    "sglang.multimodal_gen.runtime.managers.early_workers",
     "sglang.multimodal_gen.runtime.managers.worker_bootstrap",
 )
 _MAX_REPORTED_MODULES = 5
@@ -82,29 +94,50 @@ def _warn_if_runtime_imported_early() -> None:
     )
 
 
+class GpuSetup(NamedTuple):
+    """What a worker needs to set up its GPU before it can read its server args."""
+
+    # None for a single GPU, whose group has no peers to connect
+    init_method: str | None
+    world_size: int
+    timeout: int | None
+
+
 @dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
     """Defer configuration imports until after backend activation."""
 
     data: bytes = field(repr=False)
     bindings: tuple[tuple[str, str], ...] = field(repr=False)
+    config_names: tuple = field(default=(), repr=False)
 
     @classmethod
     def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
+        from sglang.multimodal_gen import registry
         from sglang.multimodal_gen.runtime.managers.config_wire import ConfigEncoder
 
         encoder = ConfigEncoder()
         data = encoder.encode(server_args)
-        return cls(data, tuple(encoder.bindings))
+        config_names = registry.get_resolved_config_names(
+            getattr(server_args, "model_path", None),
+            (getattr(server_args, "component_paths", None) or {}).get("transformer"),
+        )
+        return cls(data, tuple(encoder.bindings), config_names)
 
     def materialize(self) -> ServerArgs:
+        from sglang.multimodal_gen import registry
         from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
         from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
         server_args = ConfigDecoder(self.bindings).decode(self.data)
         if not isinstance(server_args, ServerArgs):
             raise TypeError("Bootstrap payload did not contain diffusion ServerArgs")
+        registry.use_resolved_config_names(self.config_names)
         return server_args
+
+
+class WorkerPipelineImportError(RuntimeError):
+    """A worker could not import the pipeline its launcher resolved by name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,14 +147,58 @@ class SchedulerProcessSpec:
     local_rank: int
     rank: int
     server_args: ServerArgsPayload
-    pipe_writer: Connection
-    # CUDA ordinals of this rank's Ulysses peers when its exchanges will run
-    # over CUDA IPC (empty otherwise); see _enable_peer_access_early
-    ulysses_peer_devices: tuple[int, ...] = ()
+    # None for a worker that started before its spec and has the pipe already
+    pipe_writer: Connection | None
+    # The launcher resolved the model under registry.defer_pipeline_import(),
+    # so this process resolves it the same way and reports a failed import.
+    defer_pipeline_import: bool = False
+    # variables that the launcher set after it started this process
+    environ: dict[str, str] = field(default_factory=dict)
+    # None if the worker sets up its GPU after the imports
+    gpu_setup: GpuSetup | None = None
 
 
 def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     """Initialize a child in dependency order, then invoke its worker."""
+    known: Future[SchedulerProcessSpec] = Future()
+    known.set_result(spec)
+    # Every rank re-executes the same script, so one rank reporting is enough.
+    _bootstrap_scheduler_process(known, report_early_imports=spec.rank == 0)
+
+
+def bootstrap_early_scheduler_process(
+    spec_reader: Connection, pipe_writer: Connection, report_early_imports: bool
+) -> None:
+    """Run the worker whose spec arrives while this process imports the runtime.
+
+    Until then the launcher can fail or turn out not to need this worker. It
+    reports that itself, so this process ends without a message of its own.
+    """
+    from sglang.multimodal_gen.runtime.utils.process import init_gpu_drivers
+
+    coming: Future[SchedulerProcessSpec] = Future()
+
+    def receive() -> None:
+        try:
+            name, spec = spec_reader.recv()
+        except BaseException:
+            os._exit(1)
+        multiprocessing.current_process().name = name
+        os.environ.update(spec.environ)
+        coming.set_result(replace(spec, pipe_writer=pipe_writer))
+
+    threading.Thread(target=receive, name="worker spec", daemon=True).start()
+    threading.Thread(target=init_gpu_drivers, name="gpu-drivers", daemon=True).start()
+    try:
+        _bootstrap_scheduler_process(coming, report_early_imports)
+    except BaseException:
+        coming.result()
+        raise
+
+
+def _bootstrap_scheduler_process(
+    coming: Future[SchedulerProcessSpec], report_early_imports: bool
+) -> None:
     # Arm PDEATHSIG before any vendor code runs: everything below can block,
     # and a child that hangs there would outlive a dead launcher.
     from sglang.multimodal_gen.runtime.utils.process import (
@@ -136,18 +213,17 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     use_thread_lock_for_tqdm()
     hold_nvml()
 
-    # Every rank re-executes the same script, so one rank reporting is enough.
-    if spec.rank == 0:
+    if report_early_imports:
         _warn_if_runtime_imported_early()
 
-    with cache_package_distributions(), defer_full_gc_for_imports():
+    with cache_package_distributions(), defer_full_gc_for_imports(young=True):
         # Platform initialization is the first extensible runtime action. In
         # particular it precedes plugin callbacks and hook target resolution, both
         # of which may import arbitrary runtime modules.
         from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
 
         initialize_current_platform()
-        _enable_peer_access_early(spec.local_rank, spec.ulysses_peer_devices)
+        gpu_ready = _set_up_gpu_early(coming)
 
         from sglang.multimodal_gen.runtime.platforms.plugins import (
             apply_plugin_hooks,
@@ -157,9 +233,18 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         load_plugins()
         apply_plugin_hooks()
 
-        server_args = spec.server_args.materialize()
-
         from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        # An NPU worker needs its server args before this import, see below.
+        if not coming.done() and not current_platform.is_npu():
+            importlib.import_module("sglang.multimodal_gen.runtime.managers.gpu_worker")
+
+        spec = coming.result()
+        if allocator := spec.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+            import torch
+
+            torch._C._accelerator_setAllocatorSettings(allocator)
+        server_args = spec.server_args.materialize()
 
         # Importing gpu_worker can initialize the NPU via Triton autotuning.
         # CANN 9.2 must see MindIE-SD's custom operators before that happens.
@@ -170,12 +255,50 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
 
-    gpu_worker.run_scheduler_process(
-        local_rank=spec.local_rank,
-        rank=spec.rank,
-        server_args=server_args,
-        pipe_writer=spec.pipe_writer,
-    )
+        # Each later full collection would trace the million objects of these
+        # imports again. nanobind reports them as leaked if they are still
+        # frozen at exit.
+        gc.freeze()
+        atexit.register(gc.unfreeze)
+
+    _hash_triton_early()
+    if spec.gpu_setup is not None:
+        gpu_ready.result()
+
+    if not spec.defer_pipeline_import:
+        gpu_worker.run_scheduler_process(
+            local_rank=spec.local_rank,
+            rank=spec.rank,
+            server_args=server_args,
+            pipe_writer=spec.pipe_writer,
+        )
+        return
+
+    from sglang.multimodal_gen import registry
+
+    try:
+        with registry.defer_pipeline_import():
+            gpu_worker.run_scheduler_process(
+                local_rank=spec.local_rank,
+                rank=spec.rank,
+                server_args=server_args,
+                pipe_writer=spec.pipe_writer,
+            )
+    except registry.PipelineImportError as error:
+        # The launcher resolves the model again with the pipeline imported
+        # there, which falls back to Diffusers or reports the failure.
+        logging.getLogger(__name__).warning("Worker %d: %s", spec.rank, error)
+        sys.exit(PIPELINE_IMPORT_FAILED_EXIT_CODE)
+
+
+def _hash_triton_early() -> None:
+    # The key of every cached kernel contains a hash of the compiler library, which
+    # has 500 MB. Triton computes it once per process, without the GIL, so a thread
+    # does it while the model loads, before the first request needs it.
+    # Triton 3.2 to 3.4 keep the function elsewhere.
+    triton_key = getattr(sys.modules.get("triton.runtime.cache"), "triton_key", None)
+    if triton_key is not None:
+        threading.Thread(target=triton_key, name="triton-key", daemon=True).start()
 
 
 def _preload_mindiesd(server_args: ServerArgs) -> None:
@@ -228,33 +351,54 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
             )
 
 
-def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:
-    """Enable peer access to the Ulysses peers in the background, now.
-
-    The CUDA IPC exchange enables peer access to every peer on its first use,
-    which creates a context on each peer GPU: ~11.5 s for seven peers on
-    8x B200, every rank at once, and it holds up whatever CUDA work runs beside
-    it. Started here it overlaps this process's runtime imports instead of
-    sitting in the first request; the exchange's own enable then finds it done.
-    """
-    if not peers:
-        return
+def _set_up_gpu_early(coming: Future[SchedulerProcessSpec]) -> Future[None]:
+    # A thread creates the CUDA context and the default process group beside the
+    # imports. init_distributed_environment makes the same call for a worker that has
+    # no default group yet, so ranks that take either path meet. The thread imports
+    # nothing, since two threads that import the same module can see half of it.
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
-    if not current_platform.is_cuda():
-        return
+    done: Future[None] = Future()
 
-    def enable() -> None:
+    def set_up() -> None:
         try:
-            cudart = ctypes.CDLL("libcudart.so")
-        except OSError:
-            return  # no unversioned runtime: the exchange cannot load it either
-        cudart.cudaSetDevice(device)
-        for peer in peers:
-            cudart.cudaDeviceEnablePeerAccess(peer, 0)
-        cudart.cudaGetLastError()
+            spec = coming.result()
+            if spec.gpu_setup is not None and current_platform.is_cuda():
+                _create_cuda_context(spec.local_rank)
+                _create_default_group(spec.gpu_setup, spec.local_rank, spec.rank)
+        except BaseException as error:
+            done.set_exception(error)
+        else:
+            done.set_result(None)
 
-    threading.Thread(target=enable, name="peer-access", daemon=True).start()
+    threading.Thread(target=set_up, name="gpu-setup", daemon=True).start()
+    return done
+
+
+def _create_default_group(setup: GpuSetup, local_rank: int, rank: int) -> None:
+    import torch
+
+    if setup.init_method is None:
+        return
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(device)
+    torch.distributed.init_process_group(
+        backend="nccl",
+        init_method=setup.init_method,
+        world_size=setup.world_size,
+        rank=rank,
+        device_id=device,
+        timeout=None if setup.timeout is None else timedelta(seconds=setup.timeout),
+    )
+
+
+def _create_cuda_context(device: int) -> None:
+    # torch.cuda.set_device holds the GIL meanwhile, which would stop the imports.
+    import torch
+
+    major = str(torch.version.cuda).partition(".")[0]
+    with suppress(OSError):
+        ctypes.CDLL(f"libcudart.so.{major}").cudaSetDevice(device)
 
 
 def bootstrap_stage_role(server_args: ServerArgsPayload) -> None:
@@ -280,7 +424,9 @@ def bootstrap_stage_role(server_args: ServerArgsPayload) -> None:
 
 
 def bootstrap_http_server_process(
-    server_args: ServerArgsPayload, worker_pids: tuple[int, ...] = ()
+    server_args: ServerArgsPayload,
+    worker_pids: tuple[int, ...] = (),
+    defer_pipeline_import: bool = False,
 ) -> None:
     from sglang.multimodal_gen.runtime.utils.process import (
         defer_full_gc_for_imports,
@@ -302,8 +448,10 @@ def bootstrap_http_server_process(
         load_plugins()
         apply_plugin_hooks()
 
+        from sglang.multimodal_gen import registry
         from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 
-    launch_server.launch_http_server_only(materialized, worker_pids=worker_pids)
+    with registry.defer_pipeline_import() if defer_pipeline_import else nullcontext():
+        launch_server.launch_http_server_only(materialized, worker_pids=worker_pids)

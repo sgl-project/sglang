@@ -9,13 +9,13 @@ from diffusers.models.attention_processor import (
     AttnAddedKVProcessor,
     AttnProcessor,
 )
-from diffusers.models.autoencoders.vae import (
-    DecoderOutput,
-    DiagonalGaussianDistribution,
-)
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
-from sglang.multimodal_gen.runtime.models.vaes.common import blend_tile_overlap
+from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DecoderOutput,
+    DiagonalGaussianDistribution,
+    blend_tile_overlap,
+)
 from sglang.multimodal_gen.runtime.models.vaes.parallel.diffusers_spatial import (
     spatial_parallel_diffusers_decode,
 )

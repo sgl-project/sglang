@@ -42,12 +42,6 @@ TRACE_HEADERS = ["traceparent", "tracestate"]
 
 try:
     from opentelemetry import context, propagate, trace
-    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
-        OTLPSpanExporter as GRPCSpanExporter,
-    )
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-        OTLPSpanExporter as HTTPSpanExporter,
-    )
     from opentelemetry.sdk.environment_variables import (
         OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
     )
@@ -275,6 +269,11 @@ def process_tracing_init(
         )
         tracer_provider.add_span_processor(processor)
         trace.set_tracer_provider(tracer_provider)
+    except ImportError as e:
+        opentelemetry_initialized = False
+        raise RuntimeError(
+            f"opentelemetry package is not installed: {e}. Please not enable tracing or install opentelemetry"
+        )
     except Exception as e:
         opentelemetry_initialized = False
         raise RuntimeError(
@@ -311,8 +310,16 @@ def get_otlp_span_exporter(endpoint):
         )
 
     if protocol == "grpc":
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+            OTLPSpanExporter as GRPCSpanExporter,
+        )
+
         return GRPCSpanExporter(endpoint=endpoint, insecure=True)
     elif protocol == "http/protobuf":
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter as HTTPSpanExporter,
+        )
+
         return HTTPSpanExporter(endpoint=endpoint)
 
 

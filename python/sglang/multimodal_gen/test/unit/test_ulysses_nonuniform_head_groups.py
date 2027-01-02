@@ -909,7 +909,6 @@ def _init_heterogeneous_states(
                 data, dtype=dtype
             ),
         ),
-        mock.patch("ctypes.CDLL"),
     ):
         threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
         for t in threads:

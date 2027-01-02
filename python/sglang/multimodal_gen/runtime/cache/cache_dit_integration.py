@@ -8,7 +8,7 @@ on transformer modules in SGLang's modular pipeline architecture.
 
 import importlib
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -26,45 +26,73 @@ from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
 
-import cache_dit
-
-try:
-    from cache_dit import (
-        BlockAdapter,
-        BlockAdapterRegister,
-        DBCacheConfig,
-        DMDCalibratorConfig,
-        ForwardPattern,
-        ParamsModifier,
-        TaylorSeerCalibratorConfig,
-        steps_mask,
-    )
-except ImportError:
-    # cache-dit < 1.5.0 exports BlockAdapterRegister only via submodules;
-    # DMDCalibratorConfig does not exist at all before 1.5.0
-    from cache_dit import (
-        BlockAdapter,
-        DBCacheConfig,
-        ForwardPattern,
-        ParamsModifier,
-        TaylorSeerCalibratorConfig,
-        steps_mask,
-    )
-    from cache_dit.caching.block_adapters import BlockAdapterRegister
-
-    # DMD calibrator requires cache-dit >= 1.5.0; guarded at enable time
-    DMDCalibratorConfig = None
-
 from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
 
+if TYPE_CHECKING:
+    from cache_dit import BlockAdapter, DBCacheConfig
+
 _original_similarity = None
+_CACHE_DIT_NAMES = frozenset(
+    {
+        "cache_dit",
+        "BlockAdapter",
+        "BlockAdapterRegister",
+        "DBCacheConfig",
+        "DMDCalibratorConfig",
+        "ForwardPattern",
+        "ParamsModifier",
+        "TaylorSeerCalibratorConfig",
+        "steps_mask",
+    }
+)
+
+
+def load_cache_dit() -> None:
+    """Bind the cache-dit names of this module, before the first use of any.
+
+    The package imports the transformers and autoencoders of diffusers, which a
+    server without cache-dit has no use for.
+    """
+    global BlockAdapter, BlockAdapterRegister, DBCacheConfig, DMDCalibratorConfig
+    global ForwardPattern, ParamsModifier, TaylorSeerCalibratorConfig, steps_mask
+    global cache_dit
+    if "cache_dit" in globals():
+        return
+
+    from cache_dit import (
+        BlockAdapter,
+        DBCacheConfig,
+        ForwardPattern,
+        ParamsModifier,
+        TaylorSeerCalibratorConfig,
+        steps_mask,
+    )
+
+    try:
+        from cache_dit import BlockAdapterRegister, DMDCalibratorConfig
+    except ImportError:
+        # cache-dit < 1.5.0 exports BlockAdapterRegister only via submodules.
+        # DMDCalibratorConfig does not exist at all before 1.5.0.
+        from cache_dit.caching.block_adapters import BlockAdapterRegister
+
+        # The DMD calibrator requires cache-dit >= 1.5.0, checked at enable time.
+        DMDCalibratorConfig = None
+
+    import cache_dit
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _CACHE_DIT_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    load_cache_dit()
+    return globals()[name]
 
 
 def _mount_cache_adapter(
     *,
     transformer: torch.nn.Module,
-    adapter: BlockAdapter,
-    cache_config: Optional[DBCacheConfig] = None,
+    adapter: "BlockAdapter",
+    cache_config: "Optional[DBCacheConfig]" = None,
     calibrator_config=None,
 ) -> None:
     # cache-dit <= 1.5.1 marks the pipe's class as cached, blocking later mounts
@@ -83,6 +111,7 @@ def _mount_cache_adapter(
 def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Module:
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
+    load_cache_dit()
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
     extension = _cache_extension(transformer)
     if extension is not None:
@@ -403,6 +432,7 @@ def get_scm_mask(
     if preset == "none" and not (compute_bins and cache_bins):
         return None
 
+    load_cache_dit()
     # Use cache-dit's steps_mask() directly
     mask = steps_mask(
         compute_bins=compute_bins,
@@ -621,7 +651,8 @@ class DualTransformerBlockAdapterSpec:
 
     blocks_attr: tuple[str, str]
     blocks_name: Optional[List[str]]
-    forward_pattern: List[ForwardPattern]
+    # Names of cache_dit.ForwardPattern members
+    forward_pattern: List[str]
     check_forward_pattern: bool
     check_num_outputs: bool
     has_separate_cfg: bool
@@ -631,7 +662,7 @@ DUAL_TRANSFORMER_BLOCK_ADAPTER_SPECS: dict[str, DualTransformerBlockAdapterSpec]
     "wan2.2": DualTransformerBlockAdapterSpec(
         blocks_attr=("blocks", "blocks"),
         blocks_name=None,
-        forward_pattern=[ForwardPattern.Pattern_2, ForwardPattern.Pattern_2],
+        forward_pattern=["Pattern_2", "Pattern_2"],
         check_forward_pattern=True,
         check_num_outputs=False,
         has_separate_cfg=True,
@@ -639,7 +670,7 @@ DUAL_TRANSFORMER_BLOCK_ADAPTER_SPECS: dict[str, DualTransformerBlockAdapterSpec]
     "ideogram4": DualTransformerBlockAdapterSpec(
         blocks_attr=("layers", "layers"),
         blocks_name=["layers", "layers"],
-        forward_pattern=[ForwardPattern.Pattern_3, ForwardPattern.Pattern_3],
+        forward_pattern=["Pattern_3", "Pattern_3"],
         check_forward_pattern=False,
         check_num_outputs=False,
         has_separate_cfg=False,
@@ -650,7 +681,8 @@ DUAL_TRANSFORMER_BLOCK_ADAPTER_SPECS: dict[str, DualTransformerBlockAdapterSpec]
 @dataclass(frozen=True)
 class CustomBlockAdapterSpec:
     blocks_attr: str
-    forward_pattern: ForwardPattern
+    # Name of a cache_dit.ForwardPattern member
+    forward_pattern: str
     # Module with the model's own cache hooks: ``prepare`` (before the mount),
     # ``on_mount``, ``on_refresh`` and ``on_disable``.
     extension: str | None = None
@@ -660,41 +692,41 @@ class CustomBlockAdapterSpec:
 _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
     "AnimaTransformer3DModel": CustomBlockAdapterSpec(
         blocks_attr="transformer_blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "MingImageTransformer2DModel": CustomBlockAdapterSpec(
         blocks_attr="layers",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "QwenImage21Transformer2DModel": CustomBlockAdapterSpec(
         blocks_attr="transformer_blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "ErnieImageTransformer2DModel": CustomBlockAdapterSpec(
         blocks_attr="layers",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "Krea2Transformer2DModel": CustomBlockAdapterSpec(
         blocks_attr="transformer_blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "MiniMaxH3DiTModel": CustomBlockAdapterSpec(
         blocks_attr="blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     # The joint single-stream trunk; the per-modality mode blocks before it run
     # depth-major over a ModuleDict, which a BlockAdapter cannot express.
     "Flux3ImageDiT": CustomBlockAdapterSpec(
         blocks_attr="single_blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "LingBotVideoTransformer3DModel": CustomBlockAdapterSpec(
         blocks_attr="blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
     ),
     "Magi2BaseDiT": CustomBlockAdapterSpec(
         blocks_attr="blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
+        forward_pattern="Pattern_3",
         extension="sglang.multimodal_gen.runtime.cache.magi2_cache",
     ),
 }
@@ -720,9 +752,10 @@ def _get_context_manager(transformer: torch.nn.Module) -> Any:
 def _build_custom_block_adapter(
     transformer: torch.nn.Module,
     has_separate_cfg: bool = False,
-) -> Optional[BlockAdapter]:
+) -> "Optional[BlockAdapter]":
     """Build a manual BlockAdapter for a model absent from cache-dit's registry,
     or None if the class is unknown."""
+    load_cache_dit()
     # FSDP adds a runtime subclass; retain the native model's adapter contract.
     model_name = next(
         (
@@ -757,7 +790,7 @@ def _build_custom_block_adapter(
     return BlockAdapter(
         transformer=transformer,
         blocks=blocks,
-        forward_pattern=spec.forward_pattern,
+        forward_pattern=getattr(ForwardPattern, spec.forward_pattern),
         has_separate_cfg=has_separate_cfg,
     )
 
@@ -839,6 +872,7 @@ def enable_cache_on_transformer(
     if not config.enabled:
         return transformer
 
+    load_cache_dit()
     _assert_calibrator_exclusive(config, label=model_name)
     _assert_dmd_supported(config, label=model_name)
     extension = _cache_extension(transformer)
@@ -1077,6 +1111,7 @@ def enable_cache_on_dual_transformer(
     if not primary_config.enabled:
         return transformer, transformer_2
 
+    load_cache_dit()
     _check_modality_options(vars(primary_config))
     _check_modality_options(vars(secondary_config))
     _assert_calibrator_exclusive(primary_config, label="primary")
@@ -1235,7 +1270,9 @@ def enable_cache_on_dual_transformer(
             transformer=[transformer, transformer_2],
             blocks=[transformer_blocks, transformer_2_blocks],
             blocks_name=adapter_spec.blocks_name,
-            forward_pattern=adapter_spec.forward_pattern,
+            forward_pattern=[
+                getattr(ForwardPattern, name) for name in adapter_spec.forward_pattern
+            ],
             params_modifiers=[primary_modifier, secondary_modifier],
             check_forward_pattern=adapter_spec.check_forward_pattern,
             check_num_outputs=adapter_spec.check_num_outputs,
@@ -1260,6 +1297,7 @@ def refresh_context_on_transformer(
     steps_computation_policy: str | None = None,
 ) -> None:
     """Refresh cache-dit context for transformer."""
+    load_cache_dit()
     if steps_computation_mask is None and scm_preset is not None:
         steps_computation_mask = cache_dit.steps_mask(
             mask_policy=scm_preset, total_steps=num_inference_steps
@@ -1303,6 +1341,7 @@ def refresh_context_on_dual_transformer(
     steps_computation_policy: str | None = None,
 ) -> None:
     """Refresh cache-dit context for dual transformers."""
+    load_cache_dit()
     high_noise_steps_computation_mask = steps_computation_mask
     low_noise_steps_computation_mask = steps_computation_mask_2
     if high_noise_steps_computation_mask is None and scm_preset is not None:

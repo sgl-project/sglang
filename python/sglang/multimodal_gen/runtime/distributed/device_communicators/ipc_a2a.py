@@ -141,8 +141,6 @@ class IpcA2AState:
         return open_peer_tensor(theirs[0])
 
     def init(self, group):
-        import ctypes
-
         from sglang.multimodal_gen.runtime.platforms import current_platform
         from sglang.multimodal_gen.runtime.platforms.cuda import (
             device_id_to_physical_device_id,
@@ -170,12 +168,6 @@ class IpcA2AState:
             raise _Unsupported(
                 f"no peer-to-peer access between CUDA devices {dev} and {peer_dev}"
             )
-        # kernel-level dereference of peer mappings needs explicit peer access
-        cudart = ctypes.CDLL("libcudart.so")
-        cudart.cudaDeviceEnablePeerAccess(peer_dev, 0)
-        # access enabled at worker start (worker_bootstrap) leaves
-        # cudaErrorPeerAccessAlreadyEnabled behind; it is not this call's failure
-        cudart.cudaGetLastError()
         self.ops = load_ipc_a2a_sync()
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.my_seq = torch.zeros(1, dtype=torch.int32, device="cuda")
