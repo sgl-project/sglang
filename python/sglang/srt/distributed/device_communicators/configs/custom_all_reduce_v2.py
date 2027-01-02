@@ -6,10 +6,12 @@ on the listed GPUs; ``get_all_reduce_config`` picks the table for the current
 arch and world size.
 """
 
+import enum
 import os
 from functools import cache
-from typing import NamedTuple, Optional
+from typing import Callable, Iterator, Mapping, NamedTuple, Optional, Tuple
 
+import msgspec
 import torch
 
 KB, MB = 1024, 1024 * 1024
@@ -29,76 +31,104 @@ class Range(NamedTuple):
         )
 
 
-class Heuristic(NamedTuple):
-    """Self-contained algo ranges for one dispatch context (graph or eager).
+OFF = Range(0, 0)
 
-    Eight algos are tried in order of preference (fastest first):
-      1. ``1shot_push``:    nbytes <= ``one_shot_push_threshold``
-      2. ``hier_2shot_push``: nbytes in ``hier_2shot_push.min_bytes..max_bytes``
-                            (only when the group is made of DPX pairs)
-      3. ``hier_ring_simple``: nbytes in ``hier_ring_simple.min_bytes..max_bytes``
-                            (only when the group is made of partition pairs)
-      4. ``2shot_push``:    nbytes <= ``two_shot_push_threshold``
-      5. ``1shot_pull``:    nbytes <= ``one_shot_pull_threshold``
-      6. ``2shot_pull`` mc: nbytes in ``mc.min_bytes..mc.max_bytes``
-                            (only when multicast is enabled at runtime)
-      7. ``2shot_pull``:    nbytes <= ``two_shot_pull_threshold``
-      8. ``ring_simple``:   nbytes in ``ring_simple.min_bytes..max_bytes``
-    Above all of these, the caller falls back to NCCL.
 
-    Setting two adjacent thresholds equal effectively disables the middle
-    algo; leaving ``mc`` / ``two_shot_push_threshold`` / ``hier_2shot_push``
-    / ``hier_ring_simple`` / ``ring_simple`` at the default disables that algo.
+class Route(enum.Enum):
+    """One way to run an all-reduce. Declaration order is the preference order:
+    ``choose_route`` takes the first route whose range holds the size and whose
+    precondition holds; past the last one the caller falls back to NCCL."""
 
-    The field order below is the positional layout of the table rows
-    (``1shot_push, 1shot_pull, 2shot_pull, mc``); ``two_shot_push_threshold``
-    is set by keyword, see ``_sm100_configs``.
-    """
+    LAMPORT_TWO_SHOT = "lamport_two_shot"  # bf16 only, own symmetric buffer
+    ONE_SHOT_PUSH = "1shot_push"
+    HIER_2SHOT_PUSH = "hier_2shot_push"  # groups made of DPX pairs
+    HIER_RING_SIMPLE = "hier_ring_simple"  # groups made of partition pairs
+    TWO_SHOT_PUSH = "2shot_push"
+    ONE_SHOT_PULL = "1shot_pull"
+    MC_2SHOT_PULL = "mc_2shot_pull"  # multicast enabled at runtime
+    TWO_SHOT_PULL = "2shot_pull"
+    RING_SIMPLE = "ring_simple"
 
-    one_shot_push_threshold: int
-    one_shot_pull_threshold: int
-    two_shot_pull_threshold: int
-    mc: Range = Range(0, 0)  # default: multicast disabled in this context
-    two_shot_push_threshold: int = 0  # default: 2shot_push disabled
-    hier_2shot_push: Range = Range(0, 0)  # default: hier_2shot_push disabled
-    ring_simple: Range = Range(0, 0)  # default: ring_simple disabled
-    hier_ring_simple: Range = Range(0, 0)  # default: hier_ring_simple disabled
+
+class RouteTable(msgspec.Struct, frozen=True):
+    """The size range of every route in one dispatch context (graph or eager),
+    in ``Route`` order; ``OFF`` disables a route."""
+
+    ranges: Tuple[Range, ...]
+
+    @classmethod
+    def of(cls, ranges: Mapping[Route, Range]) -> "RouteTable":
+        return cls(tuple(ranges.get(route, OFF) for route in _ROUTES))
+
+    def __getitem__(self, route: Route) -> Range:
+        return self.ranges[_ROUTE_INDEX[route]]
+
+    def items(self) -> Iterator[Tuple[Route, Range]]:
+        return zip(_ROUTES, self.ranges)
+
+    def replace(self, ranges: Mapping[Route, Range]) -> "RouteTable":
+        return RouteTable.of({**dict(self.items()), **ranges})
 
     def max_push_bytes(self, world_size: int) -> int:
-        """Per-slot push plane bytes this heuristic needs."""
+        """Per-slot push plane bytes this table needs."""
         return max(
-            self.one_shot_push_threshold,
-            two_shot_push_slot_bytes(self.two_shot_push_threshold, world_size),
+            self[Route.ONE_SHOT_PUSH].max_bytes,
+            two_shot_push_slot_bytes(self[Route.TWO_SHOT_PUSH].max_bytes, world_size),
         )
 
     @property
     def max_pull_bytes(self) -> int:
         # The pull workspace hosts every pull-variant kernel, so it has to
         # fit whichever variant runs at the largest size.
-        return max(
-            self.one_shot_pull_threshold,
-            self.two_shot_pull_threshold,
-            self.mc.max_bytes,
-        )
+        return max(self[route].max_bytes for route in _PULL_ROUTES)
 
     def clip(
         self, *, max_push_bytes: int, max_pull_bytes: int, world_size: int
-    ) -> "Heuristic":
-        return Heuristic(
-            one_shot_push_threshold=min(self.one_shot_push_threshold, max_push_bytes),
-            one_shot_pull_threshold=min(self.one_shot_pull_threshold, max_pull_bytes),
-            two_shot_pull_threshold=min(self.two_shot_pull_threshold, max_pull_bytes),
-            mc=self.mc.clip(max_pull_bytes),
-            two_shot_push_threshold=min(
-                self.two_shot_push_threshold,
-                two_shot_push_max_bytes(max_push_bytes, world_size),
-            ),
-            # sized by its own range, outside the push slots
-            hier_2shot_push=self.hier_2shot_push,
-            # stream through their own FIFOs, so no workspace bounds them
-            ring_simple=self.ring_simple,
-            hier_ring_simple=self.hier_ring_simple,
+    ) -> "RouteTable":
+        # the other routes run over buffers of their own, sized by their ranges
+        caps = {
+            Route.ONE_SHOT_PUSH: max_push_bytes,
+            Route.TWO_SHOT_PUSH: two_shot_push_max_bytes(max_push_bytes, world_size),
+            **{route: max_pull_bytes for route in _PULL_ROUTES},
+        }
+        return self.replace(
+            {route: self[route].clip(cap) for route, cap in caps.items()}
         )
+
+
+# iterating the Enum class rebuilds its member list on every call
+_ROUTES = tuple(Route)
+_ROUTE_INDEX = {route: index for index, route in enumerate(_ROUTES)}
+_PULL_ROUTES = (Route.ONE_SHOT_PULL, Route.MC_2SHOT_PULL, Route.TWO_SHOT_PULL)
+
+
+def route_table(
+    one_shot_push: float,
+    one_shot_pull: float,
+    two_shot_pull: float,
+    mc: Range = OFF,
+    *,
+    two_shot_push: float = 0,
+    hier_2shot_push: Range = OFF,
+    hier_ring_simple: Range = OFF,
+    ring_simple: Range = OFF,
+    lamport_two_shot: Range = OFF,
+) -> RouteTable:
+    """One table row: the ``*_shot_*`` routes run from 0 up to the given size
+    (0 turns them off), the others over the given range."""
+    return RouteTable.of(
+        {
+            Route.LAMPORT_TWO_SHOT: lamport_two_shot,
+            Route.ONE_SHOT_PUSH: Range(0, int(one_shot_push)),
+            Route.HIER_2SHOT_PUSH: hier_2shot_push,
+            Route.HIER_RING_SIMPLE: hier_ring_simple,
+            Route.TWO_SHOT_PUSH: Range(0, int(two_shot_push)),
+            Route.ONE_SHOT_PULL: Range(0, int(one_shot_pull)),
+            Route.MC_2SHOT_PULL: mc,
+            Route.TWO_SHOT_PULL: Range(0, int(two_shot_pull)),
+            Route.RING_SIMPLE: ring_simple,
+        }
+    )
 
 
 def two_shot_push_slot_bytes(nbytes: int, world_size: int) -> int:
@@ -115,9 +145,8 @@ def two_shot_push_max_bytes(slot_bytes: int, world_size: int) -> int:
 class AllReduceConfig(NamedTuple):
     """All tuning knobs for a single (arch, world_size).
 
-    The two ``Heuristic`` entries describe the size crossover for each
-    dispatch context (CUDA-graph capture vs eager). Block-count knobs apply
-    to the kernel grid:
+    ``graph`` / ``eager`` are the route tables of each dispatch context
+    (CUDA-graph capture vs eager). Block-count knobs apply to the kernel grid:
       - ``num_push_blocks``: 1shot / 2shot push grid
       - ``num_pull_blocks``: 1shot_pull (any mode) and non-mc 2shot_pull
       - ``num_mc_blocks``  : mc 2shot_pull; ``None`` disables multicast
@@ -131,8 +160,8 @@ class AllReduceConfig(NamedTuple):
     the caller doesn't pass one; 0 keeps ``RING_SIMPLE_BUFFER_SIZE``.
     """
 
-    graph: Heuristic
-    eager: Heuristic
+    graph: RouteTable
+    eager: RouteTable
     num_push_blocks: int
     num_pull_blocks: int
     num_mc_blocks: Optional[int]
@@ -150,39 +179,52 @@ class AllReduceConfig(NamedTuple):
     def max_pull_bytes(self) -> int:
         return max(self.graph.max_pull_bytes, self.eager.max_pull_bytes)
 
+    def map_tables(self, fn: Callable[[RouteTable], RouteTable]) -> "AllReduceConfig":
+        return self._replace(graph=fn(self.graph), eager=fn(self.eager))
+
+    def replace_ranges(self, ranges: Mapping[Route, Range]) -> "AllReduceConfig":
+        """The same ranges in both contexts."""
+        return self.map_tables(lambda table: table.replace(ranges))
+
+    def served(self, route: Route) -> Range:
+        """The sizes ``route`` takes in either context; ``OFF`` when none."""
+        ranges = [t[route] for t in (self.graph, self.eager) if t[route].max_bytes]
+        if not ranges:
+            return OFF
+        return Range(min(r.min_bytes for r in ranges), max(r.max_bytes for r in ranges))
+
     def clip(self, **kwargs) -> "AllReduceConfig":
-        return self._replace(
-            graph=self.graph.clip(**kwargs), eager=self.eager.clip(**kwargs)
-        )
-
-
-def _pack_heuristic(*args) -> Heuristic:
-    arg_list: list = [int(p) if isinstance(p, float) else p for p in args]
-    return Heuristic(*arg_list)
+        return self.map_tables(lambda table: table.clip(**kwargs))
 
 
 # SM100 (Blackwell, B200/B300/GB200). Tuned on B200 (148 SMs); world 16 on GB200;
-# the 2shot_push rows (world 4 / 8) on B300.
+# the 2shot_push rows (world 4 / 8) on B300. ``sm103`` (B300/GB300) swaps in the
+# world 16 row measured on GB300 NVL72 (TP16 over 4 trays); SM100 keeps the GB200 one.
 @cache
-def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+def _sm100_configs(num_sm: int, sm103: bool = False) -> dict[int, AllReduceConfig]:
     mc_blocks = {5: 64, 6: 48, 7: 48, 8: 32, 16: 32}
 
     def config(
-        world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int = 0
+        world_size: int,
+        *,
+        graph: tuple,
+        eager: tuple,
+        two_shot_push: int = 0,
+        lamport_two_shot: Range = OFF,
     ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph)._replace(
-                two_shot_push_threshold=two_shot_push
+            graph=route_table(
+                *graph, two_shot_push=two_shot_push, lamport_two_shot=lamport_two_shot
             ),
-            eager=_pack_heuristic(*eager)._replace(
-                two_shot_push_threshold=two_shot_push
+            eager=route_table(
+                *eager, two_shot_push=two_shot_push, lamport_two_shot=lamport_two_shot
             ),
             num_push_blocks=num_sm,
             num_pull_blocks=num_sm if world_size == 2 else 96,
             num_mc_blocks=mc_blocks.get(world_size),
         )
 
-    return {
+    configs = {
         2: config(
             2,
             graph=(8.000 * MB, 32.00 * MB, 128.0 * MB),
@@ -226,6 +268,17 @@ def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             eager=(0.250 * MB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
         ),
     }
+    if sm103:
+        # 2shot_push up to 2 MB fits the 256 KB push slots of the SM100 row
+        configs[16] = config(
+            16,
+            graph=(192 * KB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
+            eager=(192 * KB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
+            two_shot_push=2 * MB,
+            # Measured 8-31% faster than 1shot_push / 2shot_push over the whole range
+            lamport_two_shot=Range(96 * KB, 2 * MB),
+        )
+    return configs
 
 
 # SM107 (Rubin, VR). World 2 / 4 / 8 / 16 tuned on VR;
@@ -237,12 +290,8 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int = 0
     ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph)._replace(
-                two_shot_push_threshold=two_shot_push
-            ),
-            eager=_pack_heuristic(*eager)._replace(
-                two_shot_push_threshold=two_shot_push
-            ),
+            graph=route_table(*graph, two_shot_push=two_shot_push),
+            eager=route_table(*eager, two_shot_push=two_shot_push),
             num_push_blocks=num_sm,
             num_pull_blocks=min(192, num_sm),
             num_mc_blocks=mc_blocks.get(world_size),
@@ -303,12 +352,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int
     ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph)._replace(
-                two_shot_push_threshold=two_shot_push
-            ),
-            eager=_pack_heuristic(*eager)._replace(
-                two_shot_push_threshold=two_shot_push
-            ),
+            graph=route_table(*graph, two_shot_push=two_shot_push),
+            eager=route_table(*eager, two_shot_push=two_shot_push),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,
@@ -365,8 +410,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 @cache
 def _rocm_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     default = AllReduceConfig(
-        graph=Heuristic(1 * MB, 1 * MB, 16 * MB),
-        eager=Heuristic(1 * MB, 1 * MB, 16 * MB),
+        graph=route_table(1 * MB, 1 * MB, 16 * MB),
+        eager=route_table(1 * MB, 1 * MB, 16 * MB),
         num_push_blocks=num_sm,
         # each pull block runs its own cross-GPU barrier: 32 blocks are 40-65%
         # faster than one per CU at TP8 from 1 MB, and within a few % of the
@@ -393,20 +438,18 @@ def _rocm_gfx1250_configs(
     ) -> AllReduceConfig:
         # 4 GB keeps every dtype's element count in 32 bits
         ring = Range(max(one_shot, two_shot_push) + 16, 4 * 1024 * MB)
-        hier_ring = (
-            Range(hier_ring_from, ring.max_bytes) if hier_ring_from else Range(0, 0)
-        )
-        heuristic = Heuristic(
+        hier_ring = Range(hier_ring_from, ring.max_bytes) if hier_ring_from else OFF
+        table = route_table(
             one_shot,
             0,
             0,
-            two_shot_push_threshold=two_shot_push,
+            two_shot_push=two_shot_push,
             ring_simple=ring,
             hier_ring_simple=hier_ring,
         )
         return AllReduceConfig(
-            graph=heuristic,
-            eager=heuristic,
+            graph=table,
+            eager=table,
             num_push_blocks=min(num_sm, 64),
             num_pull_blocks=32,
             num_mc_blocks=None,
@@ -480,11 +523,11 @@ def _rocm_gfx1250_configs(
     # sizes above, 19-23% ahead of 2shot_push at 48-64 MB and 10-20% ahead of
     # ring_simple at 128-256 MB. Other groups keep 2shot_push to 64 MB and
     # ring_simple above.
-    tp16 = Heuristic(
+    tp16 = route_table(
         256 * KB,
         0,
         0,
-        two_shot_push_threshold=64 * MB,
+        two_shot_push=64 * MB,
         hier_2shot_push=Range(2 * MB + 16, 64 * MB),
         ring_simple=Range(64 * MB + 16, 4 * 1024 * MB),
         hier_ring_simple=Range(40 * MB + 16, 4 * 1024 * MB),
@@ -496,11 +539,11 @@ def _rocm_gfx1250_configs(
     # and the rings up to 50% here, so the cutoffs keep every measured size
     # within 5% of the fastest path but 40 MB (RCCL 15% ahead). ring_simple
     # loses to RCCL at 64 MB, so other groups take RCCL above 48 MB.
-    tp12 = Heuristic(
+    tp12 = route_table(
         384 * KB,
         0,
         0,
-        two_shot_push_threshold=48 * MB,
+        two_shot_push=48 * MB,
         hier_ring_simple=Range(48 * MB + 16, 4 * 1024 * MB),
     )
     configs[12] = configs[8]._replace(graph=tp12, eager=tp12, num_push_blocks=num_sm)
@@ -513,16 +556,16 @@ def _rocm_gfx1250_configs(
         # ring FIFO per channel (one channel per CU) is as fast as 4 MB and
         # halves the ring's workspace.
         def spx_row(world_size: int, one_shot: int, two_shot: int) -> AllReduceConfig:
-            heuristic = Heuristic(
+            table = route_table(
                 one_shot,
                 0,
                 0,
-                two_shot_push_threshold=two_shot,
+                two_shot_push=two_shot,
                 ring_simple=Range(two_shot + 16, 4 * 1024 * MB),
             )
             return configs[world_size]._replace(
-                graph=heuristic,
-                eager=heuristic,
+                graph=table,
+                eager=table,
                 num_push_blocks=num_sm,
                 default_max_size=two_shot_push_slot_bytes(two_shot, world_size),
                 ring_simple_buffer_size=2 * MB,
@@ -549,11 +592,11 @@ def _get_all_reduce_configs(spx: bool = False) -> dict[int, AllReduceConfig]:
     if cuda_major == 10:
         if cuda_minor >= 7:
             return _sm107_configs(num_sm)
-        return _sm100_configs(num_sm)
+        return _sm100_configs(num_sm, sm103=cuda_minor == 3)
 
     default = AllReduceConfig(
-        graph=Heuristic(1 * MB, 1 * MB, 16 * MB),
-        eager=Heuristic(1 * MB, 1 * MB, 16 * MB),
+        graph=route_table(1 * MB, 1 * MB, 16 * MB),
+        eager=route_table(1 * MB, 1 * MB, 16 * MB),
         num_push_blocks=num_sm,
         num_pull_blocks=num_sm,
         num_mc_blocks=None,

@@ -16,8 +16,10 @@ from sglang.kernels.ops.communication.all_reduce import (
 from sglang.kernels.ops.communication.dpx_pair_push import custom_pair_stage
 
 from .configs.custom_all_reduce_v2 import (
+    OFF,
     AllReduceConfig,
     Range,
+    Route,
     two_shot_push_slot_bytes,
 )
 from .symm_workspace import SymmetricBuffer
@@ -40,7 +42,7 @@ def _hier_max_bytes(config, max_size: int, *, sizes_own_push: bool) -> int:
     if sizes_own_push:
         return 0
     hier = max(
-        (h.hier_2shot_push for h in (config.graph, config.eager)),
+        (table[Route.HIER_2SHOT_PUSH] for table in (config.graph, config.eager)),
         key=lambda r: r.max_bytes,
     )
     hier_max = min(hier.max_bytes, 2 * max_size) // 32 * 32
@@ -55,19 +57,19 @@ def _fit_hier(config, hier_max: int):
     that range, sizes it cannot halve into 16 B vectors fall back to NCCL.
     """
 
-    def fit(heuristic):
-        hier = heuristic.hier_2shot_push
+    def fit(table):
+        hier = table[Route.HIER_2SHOT_PUSH]
         if not hier_max:
-            return heuristic._replace(hier_2shot_push=Range(0, 0))
+            return table.replace({Route.HIER_2SHOT_PUSH: OFF})
         hier = Range(hier.min_bytes, min(hier.max_bytes, hier_max))
-        two_shot = heuristic.two_shot_push_threshold
+        two_shot = table[Route.TWO_SHOT_PUSH].max_bytes
         if hier.max_bytes >= two_shot:
             two_shot = min(two_shot, hier.min_bytes)
-        return heuristic._replace(
-            hier_2shot_push=hier, two_shot_push_threshold=two_shot
+        return table.replace(
+            {Route.HIER_2SHOT_PUSH: hier, Route.TWO_SHOT_PUSH: Range(0, two_shot)}
         )
 
-    return config._replace(graph=fit(config.graph), eager=fit(config.eager))
+    return config.map_tables(fit)
 
 
 class _Layout(msgspec.Struct, frozen=True, kw_only=True):
