@@ -300,10 +300,13 @@ def _make_two_rank_sync():
 
 
 def test_broadcast_pyobj_encode_error_wakes_peers(monkeypatch):
+    from sglang.multimodal_gen.runtime.disaggregation.deployment import payload
     from sglang.multimodal_gen.runtime.distributed import utils as dist_utils
 
     _, fake_broadcast, run_two_ranks = _make_two_rank_sync()
     monkeypatch.setattr(dist_utils.dist, "broadcast", fake_broadcast)
+    # Only a scheduler may cost the import of every scheduler.
+    monkeypatch.setattr(payload, "_allowed_schedulers", lambda: pytest.fail("imported"))
 
     errors = {}
 

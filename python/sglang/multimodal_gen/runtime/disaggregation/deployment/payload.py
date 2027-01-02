@@ -158,7 +158,8 @@ class _ContextEncoder(RequestEncoder):
         if cls is HeliosSchedulerConfig:
             return ["helios_config", self.pack(vars(obj))]
         name = _name(cls)
-        if _allowed_schedulers().get(name) is cls:
+        # The name goes first because building the allowlist imports every scheduler.
+        if name.endswith("Scheduler") and _allowed_schedulers().get(name) is cls:
             return ["schedule", name, self.pack(vars(obj))]
         if isinstance(obj, torch.nn.Module):
             raise TypeError("Model modules cannot cross a request-context boundary")
