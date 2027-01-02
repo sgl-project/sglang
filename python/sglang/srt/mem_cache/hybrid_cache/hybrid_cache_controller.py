@@ -139,6 +139,7 @@ class PPPrefetchTicket:
     pool_specs: tuple[PPPrefetchPoolSpec, ...]
     storage_read_metadata: Optional[dict[str, Any]] = None
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    ticket_id: int = 0
 
 
 class PPPrefetchDecision(Enum):
@@ -428,7 +429,9 @@ class HybridCacheController(BaseHiCacheController):
         self.pp_prefetch_command_queue: Queue[Optional[PPPrefetchTicket]] = Queue()
         self.pp_prefetch_state_lock = threading.Lock()
         self.pp_prefetch_states: dict[str, PPPrefetchState] = {}
+        self.pp_prefetch_retiring_states: dict[int, PPPrefetchState] = {}
         self.pp_prefetch_decisions: dict[str, PPPrefetchDecision] = {}
+        self._next_pp_prefetch_ticket_id = 0
         # The pool names a collective over a set of sync groups reduces, with
         # the groups they were agreed on (`_host_pool_schema`).
         self._host_pool_schemas: List[tuple] = []
@@ -606,6 +609,7 @@ class HybridCacheController(BaseHiCacheController):
             self.pp_prefetch_command_group = None
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
+            self.pp_prefetch_retiring_states.clear()
             self.pp_prefetch_decisions.clear()
 
     def register_host_pool_entry(self, entry: PoolEntry) -> None:
@@ -764,6 +768,7 @@ class HybridCacheController(BaseHiCacheController):
         super().reset()
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
+            self.pp_prefetch_retiring_states.clear()
             self.pp_prefetch_decisions.clear()
         if self.enable_storage and self.pp_prefetch_command_group is not None:
             self.pp_prefetch_command_queue = Queue()
@@ -1506,6 +1511,8 @@ class HybridCacheController(BaseHiCacheController):
         with self.pp_prefetch_state_lock:
             if rid in self.pp_prefetch_states:
                 raise RuntimeError(f"Duplicate PP prefetch request id: {rid}")
+            self._next_pp_prefetch_ticket_id += 1
+            ticket.ticket_id = self._next_pp_prefetch_ticket_id
             self.pp_prefetch_states[rid] = state
             self.pp_prefetch_decisions[rid] = PPPrefetchDecision.TICKETED
 
@@ -1639,6 +1646,9 @@ class HybridCacheController(BaseHiCacheController):
             if state.ready_event.is_set():
                 self._free_pp_prefetch_state(state)
                 self.pp_prefetch_states.pop(rid, None)
+            else:
+                self.pp_prefetch_states.pop(rid, None)
+                self.pp_prefetch_retiring_states[id(state.operation)] = state
             return True
 
     def pp_prefetch_command_thread_func(self) -> None:
@@ -1666,6 +1676,17 @@ class HybridCacheController(BaseHiCacheController):
                 rid = ticket.handle.rid
                 with self.pp_prefetch_state_lock:
                     state = self.pp_prefetch_states.get(rid)
+                    if state is not None and state.ticket.ticket_id != ticket.ticket_id:
+                        state = None
+                    if state is None and ticket.ticket_id:
+                        state = next(
+                            (
+                                retiring
+                                for retiring in self.pp_prefetch_retiring_states.values()
+                                if retiring.ticket.ticket_id == ticket.ticket_id
+                            ),
+                            None,
+                        )
                     if state is None:
                         operation = PrefetchOperation(
                             ticket.handle,
@@ -1694,9 +1715,14 @@ class HybridCacheController(BaseHiCacheController):
                         state = PPPrefetchState(ticket=ticket, operation=operation)
                         self.pp_prefetch_states[rid] = state
                     decision = self.pp_prefetch_decisions.get(rid)
-                    if decision is PPPrefetchDecision.CANCELLED:
+                    if (
+                        decision is PPPrefetchDecision.CANCELLED
+                        and not state.release_requested
+                    ):
                         state.release_requested = True
                         self.pp_prefetch_decisions.pop(rid)
+                        self.pp_prefetch_states.pop(rid, None)
+                        self.pp_prefetch_retiring_states[id(state.operation)] = state
                     operation = state.operation
 
                 try:
@@ -2491,7 +2517,13 @@ class HybridCacheController(BaseHiCacheController):
                     continue
 
                 with self.pp_prefetch_state_lock:
-                    state = self.pp_prefetch_states.get(operation.request_id)
+                    active = self.pp_prefetch_states.get(operation.request_id)
+                    if active is not None and active.operation is operation:
+                        state = active
+                        is_retiring = False
+                    else:
+                        state = self.pp_prefetch_retiring_states.get(id(operation))
+                        is_retiring = True
                     if state is None:
                         continue
                     operation.hash_value = operation.hash_value[
@@ -2501,6 +2533,9 @@ class HybridCacheController(BaseHiCacheController):
                     state.ready_event.set()
                     if state.release_requested:
                         self._free_pp_prefetch_state(state)
-                        self.pp_prefetch_states.pop(operation.request_id, None)
+                        if is_retiring:
+                            self.pp_prefetch_retiring_states.pop(id(operation), None)
+                        else:
+                            self.pp_prefetch_states.pop(operation.request_id, None)
             except Empty:
                 continue

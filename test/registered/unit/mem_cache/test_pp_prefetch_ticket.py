@@ -138,6 +138,8 @@ class TestPPPrefetchTicket(CustomTestCase):
         c.pp_prefetch_command_thread = None
         c.prefetch_hits_sync_groups = c.prefetch_completion_sync_groups = ["pp", "tp"]
         c.pp_prefetch_states, c.pp_prefetch_decisions = {}, {}
+        c.pp_prefetch_retiring_states = {}
+        c._next_pp_prefetch_ticket_id = 0
         c.pp_prefetch_state_lock = threading.Lock()
         c.pp_prefetch_command_queue = Queue()
         c.prefetch_queue = Queue()
@@ -1005,6 +1007,82 @@ class TestPPPrefetchTicket(CustomTestCase):
                 ]
                 self.assertEqual(len(sidecar_frees), 1)
                 self.assertIs(sidecar_frees[0].args[0], borrowed_indices)
+
+    def test_same_rid_retry_while_aborted_ticket_in_flight(self):
+        """A same-rid retry submitted before an aborted read's ACK gets its own ticket."""
+        c = self.c
+        rid = "reused"
+        first_op = self.submit(rid, attempt_id=0).operation
+        first_ticket_id = c.pp_prefetch_states[rid].ticket.ticket_id
+
+        # Abort request A before its final ACK arrives.
+        self.assertTrue(c.release_pp_prefetch(rid))
+        self.assertIsNone(c.get_prefetch_submission(rid))
+        self.assertFalse(c.is_pp_prefetch_ready(rid))
+
+        # Request B reuses rid before A's command executes or A's ACK lands.
+        second_op = self.submit(rid, attempt_id=0).operation
+        second_ticket_id = c.pp_prefetch_states[rid].ticket.ticket_id
+        self.assertNotEqual(first_ticket_id, second_ticket_id)
+        self.assertIs(c.pp_prefetch_states[rid].operation, second_op)
+
+        self.run_commands()
+        self.assertIs(c.prefetch_buffer.get_nowait(), first_op)
+        self.assertIs(c.prefetch_buffer.get_nowait(), second_op)
+        self.assertFalse(c.is_pp_prefetch_ready(rid))
+
+        # A's ACK frees A's buffers without disturbing B's active ticket.
+        self.sync_acks(
+            PrefetchAck(rid, first_op, completed_tokens=8, completed_req=True)
+        )
+        self.assertIsNone(first_op.host_indices)
+        self.assertEqual(c.pp_prefetch_retiring_states, {})
+        self.assertIs(c.pp_prefetch_states[rid].operation, second_op)
+        self.assertFalse(c.is_pp_prefetch_ready(rid))
+        self.assertEqual(c.prefetch_tokens_occupied, 8)
+        self.assertEqual(c.mem_pool_host.free.call_count, 1)
+
+        # Request B's ACK completes and B is admitted cleanly.
+        self.sync_acks(
+            PrefetchAck(rid, second_op, completed_tokens=8, completed_req=True)
+        )
+        self.assertTrue(c.is_pp_prefetch_ready(rid))
+        taken = c.take_ready_pp_prefetch(rid)
+        self.assertIs(taken.operation, second_op)
+        self.assertFalse(c.release_pp_prefetch(rid))
+        self.assertEqual(c.pp_prefetch_states, {})
+        self.assertEqual(c.pp_prefetch_decisions, {})
+
+    def test_follower_same_rid_retry_while_aborted_ticket_in_flight(self):
+        """Follower ranks isolate retiring tickets from same-rid retries."""
+        c = self.c
+        rid = "reused_follower"
+        self.submit(rid, attempt_id=0)
+        t1 = pickle.loads(pickle.dumps(c.pp_prefetch_command_queue.get_nowait()))
+        self.assertTrue(c.release_pp_prefetch(rid))
+        self.submit(rid, attempt_id=0)
+        t2 = pickle.loads(pickle.dumps(c.pp_prefetch_command_queue.get_nowait()))
+
+        c.storage_config.pp_rank = 1
+        c.pp_prefetch_states.clear()
+        c.pp_prefetch_retiring_states.clear()
+        c.pp_prefetch_decisions.clear()
+
+        self.run_commands(t1)
+        op1 = c.prefetch_buffer.get_nowait()
+        self.assertTrue(c.release_pp_prefetch(rid))
+        self.run_commands(t2)
+        op2 = c.prefetch_buffer.get_nowait()
+        self.assertIsNot(op1, op2)
+        self.assertIs(c.pp_prefetch_states[rid].operation, op2)
+
+        self.sync_acks(PrefetchAck(rid, op1, completed_tokens=8, completed_req=True))
+        self.assertIsNone(op1.host_indices)
+        self.assertEqual(c.pp_prefetch_retiring_states, {})
+        self.assertFalse(c.is_pp_prefetch_ready(rid))
+        self.sync_acks(PrefetchAck(rid, op2, completed_tokens=8, completed_req=True))
+        self.assertTrue(c.is_pp_prefetch_ready(rid))
+        self.assertIs(c.take_ready_pp_prefetch(rid).operation, op2)
 
 
 if __name__ == "__main__":
