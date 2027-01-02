@@ -200,6 +200,7 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
     backend.device = torch.device("cpu")
     backend.dcp_size = 1
     backend.enable_deterministic = deterministic
+    backend.deterministic_eagle3_chain = False
     backend.use_dense_fp8_chunked_prefill = False
     backend.allow_bidirectional_attention_in_extend = False
     backend.page_size = 1

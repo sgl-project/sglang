@@ -25,7 +25,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+from sglang.kernels.ops.attention.decode_attention import (
+    _GROUPED_BLOCK_H,
+    _GROUPED_BLOCK_N,
+    _extract_kv_strides,
+)
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
@@ -1290,8 +1294,6 @@ def _fwd_kernel_unified(
     kv_indptr,
     kv_indices,
     prefix_lens,
-    mask_ptr,
-    mask_indptr,
     sink_ptr,
     window_start_pos,
     sm_scale_withk,
@@ -1310,6 +1312,8 @@ def _fwd_kernel_unified(
     stride_buf_ktok,
     stride_buf_vpage,
     stride_buf_vtok,
+    mask_ptr,
+    mask_indptr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
     logit_cap: tl.constexpr,
     xai_temperature_len: tl.constexpr,
@@ -1334,6 +1338,8 @@ def _fwd_kernel_unified(
     stride_lse_bs=0,
     stride_lse_h=0,
     STORE_LSE: tl.constexpr = False,
+    DECODE_SPLIT_TILE_SIZE: tl.constexpr = 0,
+    SINGLE_SPLIT: tl.constexpr = False,
 ):
     """
     Unified 1-stage kernel for deterministic extend attention.
@@ -1350,6 +1356,16 @@ def _fwd_kernel_unified(
     cur_seq_kv_start_idx = tl.load(kv_indptr + cur_seq)
     cur_seq_kv_len = tl.load(kv_indptr + cur_seq + 1) - cur_seq_kv_start_idx
     cur_seq_prefix_len = tl.load(prefix_lens + cur_seq)
+
+    # A chain can straddle the first decode split. Partition its query rows
+    # on device so mixed lengths and graph replay use the same reduction.
+    if DECODE_SPLIT_TILE_SIZE:
+        split_row = DECODE_SPLIT_TILE_SIZE - cur_seq_prefix_len
+        if SINGLE_SPLIT:
+            cur_seq_q_len = tl.minimum(cur_seq_q_len, split_row)
+            cur_seq_kv_len = tl.minimum(cur_seq_kv_len, DECODE_SPLIT_TILE_SIZE)
+        elif tl.minimum(cur_seq_q_len, (cur_block_m + 1) * BLOCK_M) <= split_row:
+            return
 
     # Grid axis 2 spans the batch-max extend length; the store is masked by mask_m.
     if cur_block_m * BLOCK_M >= cur_seq_q_len:
@@ -1369,6 +1385,8 @@ def _fwd_kernel_unified(
     offs_dv = tl.arange(0, BLOCK_DV)
     offs_m = tl.arange(0, BLOCK_M)
     mask_m = (cur_block_m * BLOCK_M + offs_m) < cur_seq_q_len
+    if DECODE_SPLIT_TILE_SIZE and not SINGLE_SPLIT:
+        mask_m &= cur_block_m * BLOCK_M + offs_m >= split_row
     mask_d = offs_d < Lq
     mask_dv = offs_dv < Lv
 
@@ -1667,6 +1685,7 @@ def extend_attention_fwd_unified(
     score_mod=None,
     aux_tensors=None,
     lse=None,
+    chain_decode_split_tile_size: int = 0,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1691,6 +1710,8 @@ def extend_attention_fwd_unified(
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
+        chain_decode_split_tile_size: For a causal GQA verify chain, match
+            grouped decode on rows that fit in its first KV split.
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
@@ -1738,7 +1759,7 @@ def extend_attention_fwd_unified(
         score_mod, aux_tensors
     )
 
-    _fwd_kernel_unified[grid](
+    args = (
         q,
         o,
         k_buffer,
@@ -1747,8 +1768,6 @@ def extend_attention_fwd_unified(
         kv_indptr,
         kv_indices,
         prefix_lens,
-        custom_mask,
-        mask_indptr,
         sinks,
         window_start_pos,
         sm_scale * k_scale,
@@ -1766,6 +1785,10 @@ def extend_attention_fwd_unified(
         k_tok_stride,
         v_page_stride,
         v_tok_stride,
+    )
+    kwargs = dict(
+        mask_ptr=custom_mask,
+        mask_indptr=mask_indptr,
         SLIDING_WINDOW_SIZE=sliding_window_size,
         logit_cap=logit_cap,
         xai_temperature_len=xai_temperature_len,
@@ -1790,10 +1813,32 @@ def extend_attention_fwd_unified(
         stride_lse_bs=lse.stride(0) if lse is not None else 0,
         stride_lse_h=lse.stride(1) if lse is not None else 0,
         STORE_LSE=lse is not None,
+        DECODE_SPLIT_TILE_SIZE=chain_decode_split_tile_size,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,
     )
+    # The slot capacity bounds every row, even for overallocated graph buffers.
+    if (
+        not chain_decode_split_tile_size
+        or kv_indices.numel() > chain_decode_split_tile_size
+    ):
+        _fwd_kernel_unified[grid](*args, **kwargs)
+    if chain_decode_split_tile_size:
+        # Use decode's dot shape with query rows in place of heads. A redundant
+        # bool mask can change Triton's P @ V layout and FP32 accumulation.
+        kwargs.update(
+            BLOCK_M=_GROUPED_BLOCK_H,
+            BLOCK_N=_GROUPED_BLOCK_N,
+            num_warps=4,
+            num_stages=3,
+            mask_ptr=None,
+            mask_indptr=None,
+            USE_CUSTOM_MASK=False,
+            SINGLE_SPLIT=True,
+        )
+        grid = (batch_size, head_num, triton.cdiv(max_len_extend, _GROUPED_BLOCK_H))
+        _fwd_kernel_unified[grid](*args, **kwargs)
 
 
 @triton.jit
