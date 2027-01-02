@@ -111,9 +111,10 @@ class HiCacheL3Cleaner:
             8, 8 * max(len(self.storage_dirs), 1)
         )
 
-        if self.low_watermark >= self.high_watermark:
+        if not 0 < self.low_watermark < self.high_watermark <= 100:
             raise ValueError(
-                "L3 cleaner low_watermark must be lower than high_watermark "
+                "L3 cleaner watermarks must satisfy 0 < low_watermark < "
+                "high_watermark <= 100 "
                 f"(low_watermark={self.low_watermark}, "
                 f"high_watermark={self.high_watermark})"
             )
