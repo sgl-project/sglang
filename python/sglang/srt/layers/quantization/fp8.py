@@ -1448,7 +1448,6 @@ class Fp8LinearMethod(LinearMethodBase):
             n, k = layer.weight.shape
             if scale_u8 is None:
                 scale_u8 = layer.weight_scale_inv.data
-            layer.weight_scale_inv_swizzled = None
             if n % 64 != 0 or k % 128 != 0:
                 if not (get_platform().is_blackwell and is_flashinfer_available()):
                     raise RuntimeError(
@@ -1463,6 +1462,8 @@ class Fp8LinearMethod(LinearMethodBase):
                     "weight_scale_inv_swizzled",
                     block_scale_interleave(scale_u8.contiguous()).contiguous(),
                 )
+            else:
+                layer.weight_scale_inv_swizzled = None
             if DEEPGEMM_SCALE_UE8M0:
                 # Pre-packed; GEMM must be called with disable_ue8m0_cast=True.
                 scale_packed = pack_mxfp8_weight_scale_for_deepgemm(scale_u8, n, k)
@@ -1493,6 +1494,22 @@ class Fp8LinearMethod(LinearMethodBase):
                     swizzle_scale_to_sfatom(scale_u8.contiguous().view(torch.uint8)),
                 )
 
+    @staticmethod
+    def _store_mxfp8_weight(layer: Module, qweight: torch.Tensor) -> None:
+        packed_buf = getattr(layer, "_mxfp8_packed_weight_buf", None)
+        layer._mxfp8_packed_weight_buf = None
+        if (
+            packed_buf is not None
+            and packed_buf.shape == qweight.shape
+            and packed_buf.dtype == qweight.dtype
+            and packed_buf.device == qweight.device
+        ):
+            packed_buf.copy_(qweight)
+            layer.weight.data = packed_buf
+            layer.weight.requires_grad_(False)
+        else:
+            copy_or_rebind_param(layer, "weight", qweight)
+
     def _quantize_mxfp8_weights(self, layer: Module) -> None:
         weight = layer.weight.data
         if self.mxfp8_dense_backend.is_halops():
@@ -1503,32 +1520,17 @@ class Fp8LinearMethod(LinearMethodBase):
 
             if weight_supported(n=weight.shape[0], k=weight.shape[1]):
                 qweight, sf_sfatom, weight_scale = quantize_weight(weight)
-                copy_or_rebind_param(layer, "weight", qweight)
-                if (
-                    hasattr(layer, "weight_scale_inv")
-                    and layer.weight_scale_inv is not None
-                ):
-                    copy_or_rebind_param(layer, "weight_scale_inv", weight_scale)
-                else:
-                    layer.register_parameter(
-                        "weight_scale_inv", Parameter(weight_scale, requires_grad=False)
-                    )
+                self._store_mxfp8_weight(layer, qweight)
+                copy_or_rebind_param(layer, "weight_scale_inv", weight_scale)
                 layer.weight_scale_inv.format_ue8m0 = True
                 copy_or_rebind_param(layer, "weight_scale_inv_halops", sf_sfatom)
                 layer.input_scale = None
                 return
         qweight, weight_scale = mxfp8_group_quantize(weight)
-        # Keep parameter objects to preserve weight_loader attrs for hot reload.
-        layer.weight.data = qweight
-        layer.weight.requires_grad_(False)
-        if hasattr(layer, "weight_scale_inv") and layer.weight_scale_inv is not None:
-            layer.weight_scale_inv.data = weight_scale
-            layer.weight_scale_inv.requires_grad_(False)
-        else:
-            # First-time online MXFP8 quantization (no serialized scales).
-            layer.register_parameter(
-                "weight_scale_inv", Parameter(weight_scale, requires_grad=False)
-            )
+        # Keep parameter identities and storage pointers stable for hot reload
+        # and captured CUDA graphs.
+        self._store_mxfp8_weight(layer, qweight)
+        copy_or_rebind_param(layer, "weight_scale_inv", weight_scale)
         layer.weight_scale_inv.format_ue8m0 = True
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
@@ -1552,6 +1554,37 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.cpu_fp8_packed = True
 
     def restore_weights_before_loading(self, layer: Module) -> None:
+        if self.use_mxfp8 and not self.is_checkpoint_fp8_serialized:
+            weight = layer.weight.data
+            orig_dtype = getattr(layer, "orig_dtype", None)
+            if orig_dtype is None or weight.dtype == orig_dtype:
+                return
+            layer._mxfp8_packed_weight_buf = weight
+            scale = getattr(layer, "weight_scale_inv", None)
+            if (
+                scale is not None
+                and weight.ndim == 2
+                and weight.shape[1] % 32 == 0
+                and scale.ndim == 2
+                and scale.shape == (weight.shape[0], weight.shape[1] // 32)
+            ):
+                # Filtered reloads also re-quantize untouched layers, so seed the
+                # staging buffer with dequantized weights instead of empty memory.
+                from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                    dequant_mxfp8_2d_to_bf16,
+                )
+
+                layer.weight.data = dequant_mxfp8_2d_to_bf16(
+                    weight, scale.data.contiguous().view(torch.uint8)
+                ).to(orig_dtype)
+            else:
+                layer.weight.data = torch.empty(
+                    weight.shape,
+                    dtype=orig_dtype,
+                    device=weight.device,
+                )
+            return
+
         if not _is_cpu or not layer.cpu_fp8_packed:
             return
 
