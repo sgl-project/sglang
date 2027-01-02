@@ -88,8 +88,12 @@ class AgenticTraceDataset(BaseDataset):
             if not prompt:
                 continue
 
-            # Informational only: multi-turn replay ignores per-row prompt_len.
-            prompt_len = int(conversation[0].get("prompt_tokens", 0))
+            # Empty turns are excluded from prompt replay, so their token
+            # metadata must not be used for the conversation's prompt length.
+            first_non_empty_turn = next(
+                turn for turn in conversation if turn.get("messages")
+            )
+            prompt_len = int(first_non_empty_turn.get("prompt_tokens") or 0)
 
             filtered_dataset.append(
                 DatasetRow(
