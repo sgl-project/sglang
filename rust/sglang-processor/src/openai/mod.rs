@@ -105,7 +105,13 @@ pub struct OpenAiSettings {
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
+    /// Whether the worker renders chat prompts with a built-in Python chat
+    /// template instead of Jinja (`None` for workers predating this field).
+    pub has_python_chat_template: Option<bool>,
     pub incremental_streaming_output: bool,
+    /// Whether rendering the worker's chat template to text and re-encoding is
+    /// lossy (`None` for workers predating this field).
+    pub prompt_text_round_trip_is_lossy: Option<bool>,
     pub supports_mistral_common_thinking: bool,
     pub reasoning_parser: Option<String>,
     pub return_input_ids: bool,

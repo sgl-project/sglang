@@ -33,7 +33,7 @@ fn tokenizer(
     path: &str,
     backend: TokenizerBackend,
 ) -> (
-    std::sync::Arc<dynamo_tokenizers::Tokenizer>,
+    std::sync::Arc<sglang_processor::dynamo_tokenizers::Tokenizer>,
     std::sync::Arc<sgl_router::tokenizer::stats::TokenizerStats>,
 ) {
     tokenizer_with_l1(path, backend, 64)
@@ -44,7 +44,7 @@ fn tokenizer_with_l1(
     backend: TokenizerBackend,
     l1_cache_mb: usize,
 ) -> (
-    std::sync::Arc<dynamo_tokenizers::Tokenizer>,
+    std::sync::Arc<sglang_processor::dynamo_tokenizers::Tokenizer>,
     std::sync::Arc<sgl_router::tokenizer::stats::TokenizerStats>,
 ) {
     adapter::load_with(

@@ -225,6 +225,7 @@ fn load_checkpoint_template(
             .is_some_and(|parser| parser.eq_ignore_ascii_case("qwen4"));
     let loaded = load_chat_formatter_with_options(&LoadChatFormatterOptions {
         config_file: tokenizer_config_file.as_deref(),
+        tokenizer_source: Some((&config.tokenizer_path, config.revision.as_deref())),
         model_path: (!config.model_path.is_empty()).then_some(config.model_path.as_str()),
         model_type: identity.model_type.as_deref(),
         model_version: identity.version.as_deref(),

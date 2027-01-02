@@ -205,7 +205,7 @@ impl ChatModel {
     /// Match Python chat's detokenization for models whose parsers need special tokens.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
         self.model_type.as_deref().is_some_and(|model_type| {
-            ["gemma4", "gemma4_text", "gemma4_unified"]
+            ["gpt_oss", "gemma4", "gemma4_text", "gemma4_unified"]
                 .iter()
                 .any(|name| model_type.eq_ignore_ascii_case(name))
         }) || self.is_kimi_k3()
@@ -577,6 +577,13 @@ pub fn lower_chat_value(
                 return Err(Unsupported("invalid_request"));
             }
             if last["content"].is_array() && parser.is_some() {
+                return Err(Unsupported("continue_final_message"));
+            }
+            // `_continued_tool_call`: Python recovers a continued `qwen` /
+            // `qwen3_coder` tool-call opening before parsing tool output.
+            if matches!(tool_parsing.as_ref(), Some((p, _)) if matches!(p.as_str(), "qwen" | "qwen3_coder"))
+                && tools.as_ref().is_some_and(RequestTools::is_auto)
+            {
                 return Err(Unsupported("continue_final_message"));
             }
             Some(last["content"].as_str().unwrap_or_default().to_owned())
@@ -2163,6 +2170,55 @@ mod tests {
                 &beam_settings,
                 &ChatModel::default(),
                 |_: &Value| panic!("render must not run when lowering declines early"),
+                None,
+            )
+            .err(),
+            Some(Unsupported("continue_final_message"))
+        );
+
+        let gpt_oss = ChatModel {
+            model_type: Some("gpt_oss".into()),
+            ..Default::default()
+        };
+        let simple = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let (lowered, _) = lower_chat_value(
+            &simple,
+            &OpenAiHeaders::default(),
+            &OpenAiSettings::default(),
+            &gpt_oss,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let Some(sampling_params_or_list::Value::One(sampling)) = lowered
+            .sampling_params
+            .as_ref()
+            .and_then(|p| p.value.as_ref())
+        else {
+            panic!("expected one sampling configuration");
+        };
+        assert_eq!(sampling.skip_special_tokens, Some(false));
+
+        let tool_cont = json!({
+            "model": "m",
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<tool_call><function=f><parameter=x>"},
+            ],
+            "continue_final_message": true,
+        });
+        let qwen_coder = OpenAiSettings {
+            tool_call_parser: Some("qwen3_coder".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            lower_chat_value(
+                &tool_cont,
+                &OpenAiHeaders::default(),
+                &qwen_coder,
+                &ChatModel::default(),
+                |_: &Value| panic!("render must not run when qwen3_coder continuation declines"),
                 None,
             )
             .err(),

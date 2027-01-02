@@ -61,6 +61,8 @@ pub(crate) struct ServerInfo {
     /// `launch_fields.instance_id` when serialized for HTTP.
     pub(crate) instance_id: String,
     pub(crate) frontend: &'static str,
+    pub(crate) has_python_chat_template: bool,
+    pub(crate) prompt_text_round_trip_is_lossy: bool,
     /// The server's startup phase durations in seconds, Python's
     /// `TokenizerManager.startup_time` shape.
     #[serde(skip_serializing_if = "Option::is_none")]

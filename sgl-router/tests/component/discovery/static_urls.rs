@@ -150,6 +150,7 @@ async fn static_urls_pd_role_resolved_end_to_end() {
             eligibility: None,
             sampling_overrides: Default::default(),
             default_chat_template_kwargs: Default::default(),
+            hf_chat_template_name: None,
         },
         discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
             urls: vec![url.clone()],

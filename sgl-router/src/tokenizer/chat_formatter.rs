@@ -12,11 +12,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use serde_json::Value as JsonValue;
+use sglang_processor::dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use sglang_processor::{
     select_chat_formatter, ChatFormatter as ProcessorFormatter, ChatFormatterOptions,
-    ProcessorError, TemplateError, TextTokenizer,
+    ProcessorError, PromptAffixes, TemplateError, TextTokenizer,
 };
 
 pub type ChatTemplateKwargs = HashMap<String, JsonValue>;
@@ -32,7 +32,7 @@ pub struct ChatFormatter {
     worker_defaults: ChatTemplateKwargs,
     /// The special tokens the tokenizer adds around a text, which SGLang keeps on
     /// a separately encoded continuation prefix; `None` adds none.
-    prompt_affixes: Option<super::adapter::PromptAffixes>,
+    prompt_affixes: Option<PromptAffixes>,
     /// DeepSeek-V4 / V4.1 prompts encode with the router's tokenizer; see
     /// [`Self::with_router_tokenizer`].
     router_encodes_segments: bool,
@@ -66,11 +66,24 @@ impl ChatFormatter {
 
     /// [`Self::load`] over already opened model files.
     pub fn load_from(model_id: &str, files: &super::adapter::ModelFiles) -> Result<Option<Self>> {
+        Self::load_from_with_template_name(model_id, files, None)
+    }
+
+    /// [`Self::load_from`] selecting a named checkpoint template when
+    /// `hf_chat_template_name` is non-empty.
+    pub fn load_from_with_template_name(
+        model_id: &str,
+        files: &super::adapter::ModelFiles,
+        hf_chat_template_name: Option<&str>,
+    ) -> Result<Option<Self>> {
         let Some(source) = files.processor_source()? else {
             return Ok(None);
         };
         let source_dir = std::path::Path::new(&source);
         let has_config = read_optional_json(source_dir, "config.json")?.is_some();
+        let hf_chat_template_name = hf_chat_template_name
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
         let (processor, error) = select_chat_formatter(&ChatFormatterOptions {
             tokenizer_path: if std::path::Path::new(files.tokenizer_source()).is_file() {
                 files.tokenizer_source().to_owned()
@@ -82,6 +95,7 @@ impl ChatFormatter {
             } else {
                 model_id.into()
             },
+            hf_chat_template_name,
             ..Default::default()
         });
         let Some(processor) = processor else {
@@ -107,7 +121,17 @@ impl ChatFormatter {
             ),
             "DeepSeek-V4 prompts need the checkpoint's tokenizer.json"
         );
-        let cfg = read_optional_json(source_dir, "tokenizer_config.json")?.unwrap_or_default();
+        let mut cfg = match read_optional_json(source_dir, "tokenizer_config.json")? {
+            Some(cfg) => cfg,
+            None => JsonValue::Object(Default::default()),
+        };
+        if cfg.get("added_tokens_decoder").is_none() {
+            if let Some(stm) = read_optional_json(source_dir, "special_tokens_map.json")? {
+                if let (Some(bos), Some(obj)) = (stm.get("bos_token"), cfg.as_object_mut()) {
+                    obj.insert("bos_token".into(), bos.clone());
+                }
+            }
+        }
         Ok(Some(Self::new(processor, &cfg)))
     }
 
@@ -158,9 +182,14 @@ impl ChatFormatter {
         Ok(Some(Self::new(formatter, &cfg)))
     }
 
-    /// Native recipes may forward any text request the shared preparation accepts.
+    /// Native recipes and verified strict Jinja templates may forward any text
+    /// request the shared preparation accepts.
     pub fn forwarding_scope(&self) -> super::ForwardingScope {
         self.processor.forwarding_scope()
+    }
+
+    pub fn requires_worker_jinja_capabilities(&self) -> bool {
+        self.processor.requires_worker_jinja_capabilities()
     }
 
     pub(super) fn compatible(&self, settings: &sglang_processor::openai::OpenAiSettings) -> bool {
@@ -207,7 +236,7 @@ impl ChatFormatter {
     }
 
     /// The tokenizer's own special tokens around a text (`adapter::prompt_affixes`).
-    pub fn with_prompt_affixes(mut self, affixes: Option<&super::adapter::PromptAffixes>) -> Self {
+    pub fn with_prompt_affixes(mut self, affixes: Option<&PromptAffixes>) -> Self {
         self.prompt_affixes = affixes.cloned();
         self
     }
@@ -510,18 +539,15 @@ impl TextTokenizer for RouterTokenizer<'_> {
                 .map(|enc| enc.into_token_ids())
         }
         .map_err(|error| ProcessorError::Tokenize(error.to_string()))?;
-        if let Some(affixes) = self
+        let ids = match self
             .formatter
             .prompt_affixes
             .as_ref()
             .filter(|_| add_special_tokens)
         {
-            return Ok(affixes
-                .apply(&ids)
-                .into_iter()
-                .map(|id| id as i32)
-                .collect());
-        }
+            Some(affixes) => affixes.apply_owned(ids),
+            None => ids,
+        };
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 }
@@ -872,7 +898,7 @@ mod tests {
             "[gMASK]<sop>Reasoning Effort: max<|user|>AB"
         );
         let other = jinja(json!({ "chat_template": template.replace("Reasoning Effort", "R") }));
-        assert_eq!(other.forwarding_scope(), ForwardingScope::Guarded);
+        assert!(other.requires_worker_jinja_capabilities());
     }
 
     /// Qwen3.8, known by its template, renders every text chat through `sglang_processor`:
@@ -893,7 +919,7 @@ mod tests {
             json!([{"role": "user", "content": "A"}, {"role": "system", "content": "B"}]);
         assert!(enc.render(&request(mid_system)).is_err());
         let other = jinja(json!({ "chat_template": template.replace("preserve_thinking", "") }));
-        assert_eq!(other.forwarding_scope(), ForwardingScope::Guarded);
+        assert!(other.requires_worker_jinja_capabilities());
     }
 
     /// MiniMax-M3, known by its template, renders every text chat through `sglang_processor`:
@@ -924,7 +950,7 @@ mod tests {
         let late_root = json!([{"role": "user", "content": "Q"}, {"role": "root", "content": "R"}]);
         assert!(enc.render(&request(late_root)).is_err());
         let other = jinja(json!({ "chat_template": template.replace("<mm:think>", "") }));
-        assert_eq!(other.forwarding_scope(), ForwardingScope::Guarded);
+        assert!(other.requires_worker_jinja_capabilities());
         assert!(!other.is_minimax_m31());
     }
 
@@ -948,7 +974,7 @@ mod tests {
             "<s><|im_start|>user|Q<|im_start|>observation|O"
         );
         let other = jinja(json!({ "chat_template": template.replace("<im_patch>", "") }));
-        assert_eq!(other.forwarding_scope(), ForwardingScope::Guarded);
+        assert!(other.requires_worker_jinja_capabilities());
     }
 
     #[test]
@@ -1379,7 +1405,7 @@ mod tests {
         // A tokenizer that adds BOS itself keeps the prefix's own: SGLang encodes
         // `[BOS, BOS, b]` and drops only the first.
         let bos = super::super::adapter::encode(&tokenizer, "<|endoftext|>").unwrap();
-        let affixes = super::super::adapter::PromptAffixes {
+        let affixes = PromptAffixes {
             prefix: bos.clone(),
             ..Default::default()
         };
@@ -1434,6 +1460,85 @@ mod tests {
         assert!(
             err.to_string().contains("syntax error"),
             "expected Jinja syntax error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn load_from_with_template_name_selects_named_checkpoint_template() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            include_str!("../../tests/fixtures/tiny_tokenizer.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({
+                "chat_template": [
+                    {"name": "default", "template": "DEF:{{ messages[0].content }}"},
+                    {"name": "tool_use", "template": "TOOL:{{ messages[0].content }}"},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let files = super::super::adapter::ModelFiles::open(
+            dir.path().join("tokenizer.json").to_str().unwrap(),
+        );
+        let req = request(json!([{"role": "user", "content": "hi"}]));
+        let default_fmt = ChatFormatter::load_from_with_template_name("m", &files, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_fmt.render(&req).unwrap(), "DEF:hi");
+        let named_fmt = ChatFormatter::load_from_with_template_name("m", &files, Some("tool_use"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(named_fmt.render(&req).unwrap(), "TOOL:hi");
+        let err = ChatFormatter::load_from_with_template_name("m", &files, Some("missing"))
+            .err()
+            .expect("missing template name should error")
+            .to_string();
+        assert!(err.contains("missing"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn special_tokens_map_bos_applies_only_without_added_tokens_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tok_path,
+            include_str!("../../tests/fixtures/tiny_tokenizer.json"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("chat_template.jinja"), "a").unwrap();
+        std::fs::write(
+            dir.path().join("special_tokens_map.json"),
+            json!({"bos_token": "<|endoftext|>"}).to_string(),
+        )
+        .unwrap();
+        let tokenizer = super::super::adapter::load(tok_path.to_str().unwrap()).unwrap();
+        let files = super::super::adapter::ModelFiles::open(tok_path.to_str().unwrap());
+        let mut req = request(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "<|endoftext|>b"},
+        ]));
+        req["continue_final_message"] = json!(true);
+
+        // Absent `tokenizer_config.json` (no `added_tokens_decoder`): merges `bos_token` and strips it.
+        let legacy = ChatFormatter::load_from("m", &files).unwrap().unwrap();
+        assert_eq!(legacy.encode(&tokenizer, &req).unwrap(), vec![97, 98]);
+
+        // With `added_tokens_decoder`: ignores `special_tokens_map.json`, keeping `<|endoftext|>`.
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"added_tokens_decoder": {}}).to_string(),
+        )
+        .unwrap();
+        let modern = ChatFormatter::load_from("m", &files).unwrap().unwrap();
+        let bos = super::super::adapter::encode(&tokenizer, "<|endoftext|>").unwrap();
+        assert_eq!(
+            modern.encode(&tokenizer, &req).unwrap(),
+            [vec![97], bos, vec![98]].concat()
         );
     }
 }

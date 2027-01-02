@@ -7,8 +7,8 @@ use crate::server::error::ApiError;
 use crate::tokenizer::adapter;
 use axum::extract::State;
 use axum::Json;
-use dynamo_tokenizers::Tokenizer;
 use serde::{Deserialize, Serialize};
+use sglang_processor::dynamo_tokenizers::Tokenizer;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -85,19 +85,21 @@ pub async fn detokenize(
     Json(req): Json<DetokenizeRequest>,
 ) -> Result<Json<DetokenizeResponse>, ApiError> {
     let tok = served_tokenizer(&ctx)?;
-    let text =
-        off_worker::run(|| adapter::decode_complete(&tok, &req.tokens, req.skip_special_tokens))
-            .map_err(|e| {
-                tracing::error!(
-                    route = "/v1/detokenize",
-                    model = %req.model,
-                    n_tokens = req.tokens.len(),
-                    skip_special = req.skip_special_tokens,
-                    error = ?e,
-                    "detokenize.decode_complete failed",
-                );
-                ApiError::Internal(e)
-            })?;
+    let text = off_worker::run(|| {
+        sglang_processor::decode_complete(&tok, &req.tokens, req.skip_special_tokens)
+            .map_err(anyhow::Error::from)
+    })
+    .map_err(|e| {
+        tracing::error!(
+            route = "/v1/detokenize",
+            model = %req.model,
+            n_tokens = req.tokens.len(),
+            skip_special = req.skip_special_tokens,
+            error = ?e,
+            "detokenize.decode_complete failed",
+        );
+        ApiError::Internal(e)
+    })?;
     Ok(Json(DetokenizeResponse {
         model: req.model,
         text,
@@ -144,6 +146,7 @@ mod tests {
                 eligibility: None,
                 sampling_overrides: Default::default(),
                 default_chat_template_kwargs: Default::default(),
+                hf_chat_template_name: None,
             },
             discovery: crate::config::DiscoveryBackend::StaticUrls(
                 crate::config::StaticUrlsDiscoveryConfig {

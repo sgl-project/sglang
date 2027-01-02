@@ -11,13 +11,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
-use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
+use sglang_processor::dynamo_tokenizers::Tokenizer;
 use sglang_processor::openai::{
     ChatModel, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Responder, TokenPieces, lower_chat,
     lower_completion,
 };
 use sglang_processor::{
-    ChatFormatter, ChatFormatterOptions, load_tokenizer, resolve_model_file, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, decode_complete, load_tokenizer, resolve_model_file,
+    select_chat_formatter,
 };
 
 struct FixtureTokenizer {
@@ -27,9 +28,7 @@ struct FixtureTokenizer {
 
 impl OpenAiTokenizer for FixtureTokenizer {
     fn decode(&self, ids: &[u32]) -> Option<String> {
-        match self.tokenizer.decode(ids, true).ok()? {
-            DecodeResult::Complete(text) | DecodeResult::Partial(text) => Some(text),
-        }
+        decode_complete(&self.tokenizer, ids, true).ok()
     }
 
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {

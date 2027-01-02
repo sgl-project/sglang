@@ -9,8 +9,9 @@ pub mod stats;
 use anyhow::Result;
 use chat_formatter::ChatFormatter;
 use dashmap::DashMap;
-use dynamo_tokenizers::{EncodeSegment, Tokenizer};
+use sglang_processor::dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use sglang_processor::openai::{ChatModel, OpenAiTokenizer, TokenPieces};
+use sglang_processor::PromptAffixes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -26,6 +27,13 @@ pub enum InputIdsForwarding {
     Ineligible,
     IneligibleMultimodal,
     TokenizeFailed,
+}
+
+/// Formatter forwarding properties fetched under a single registry lookup.
+pub(crate) struct ChatForwardingInfo {
+    pub(crate) compatible: bool,
+    pub(crate) requires_worker_jinja_capabilities: bool,
+    pub(crate) scope: ForwardingScope,
 }
 
 /// Result of rendering and tokenizing a chat request for routing/forwarding.
@@ -86,7 +94,7 @@ pub struct TokenizerRegistry {
     /// Resolved encode backend and L1 cache counters of the served model's tokenizer.
     stats: Arc<stats::TokenizerStats>,
     /// Special tokens the engine adds around a raw prompt; `None` if unknown.
-    prompt_affixes: Option<adapter::PromptAffixes>,
+    prompt_affixes: Option<PromptAffixes>,
     /// What SGLang's OpenAI layer asks of the tokenizer; needs `tokenizer.json`.
     openai: Option<Arc<dyn OpenAiTokenizer>>,
     /// The model config SGLang's OpenAI chat layer reads.
@@ -196,7 +204,7 @@ struct OpenAiTokens {
 
 impl OpenAiTokenizer for OpenAiTokens {
     fn decode(&self, ids: &[u32]) -> Option<String> {
-        adapter::decode_complete(&self.tokenizer, ids, true).ok()
+        sglang_processor::decode_complete(&self.tokenizer, ids, true).ok()
     }
 
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
@@ -264,7 +272,11 @@ impl TokenizerRegistry {
                      /v1/classify forward text")
             })
             .ok();
-        match ChatFormatter::load_from(&m.id, &files) {
+        match ChatFormatter::load_from_with_template_name(
+            &m.id,
+            &files,
+            m.hf_chat_template_name.as_deref(),
+        ) {
             Ok(Some(formatter)) => {
                 let mut formatter = formatter
                     .with_defaults(&m.default_chat_template_kwargs)
@@ -298,17 +310,33 @@ impl TokenizerRegistry {
                 "router-generated input_ids forwarding disabled; workers tokenize messages; \
                  routing tokenization remains available");
         } else {
-            match me.forwarding_scope(&m.id) {
+            let (scope, requires_jinja_caps) =
+                me.formatters
+                    .get(&m.id)
+                    .map_or((ForwardingScope::Never, false), |entry| {
+                        (
+                            entry.formatter.forwarding_scope(),
+                            entry.formatter.requires_worker_jinja_capabilities(),
+                        )
+                    });
+            match scope {
+                ForwardingScope::AllText if requires_jinja_caps => {
+                    tracing::info!(model = %m.id,
+                        "router-generated input_ids forwarding enabled for strict HuggingFace Jinja \
+                         text chats when workers report no Python chat template and lossless prompt \
+                         round-trip (older workers downgrade to guarded shapes); requires matching \
+                         model files, --hf-chat-template-name, and --default-chat-template-kwargs");
+                }
                 ForwardingScope::AllText => tracing::info!(model = %m.id,
                     "router-generated input_ids forwarding enabled for all text chats; requires the \
                      workers' model files, --default-chat-template-kwargs, SGLANG_DEFAULT_THINKING, \
                      and SGLANG_DSV4_REASONING_EFFORT or SGLANG_DSV41_REASONING_EFFORT"),
                 ForwardingScope::Guarded => tracing::warn!(model = %m.id,
-                    "UNVERIFIED input_ids forwarding: router rendering is verified against SGLang only \
-                     for DeepSeek-V4, V4.1, GLM-5.3, Kimi-K3, MiniMax-M3, Qwen3.8 and StepFun, so this \
-                     model forwards only guarded shapes (plain text chat). Requires the workers' \
-                     model files and --default-chat-template-kwargs. Pass \
-                     --disable-input-ids-forwarding unless you have verified parity for this model"),
+                    "GUARDED input_ids forwarding: this template uses non-standard variables, \
+                     time-dependent globals, or an unparsed content format, so only guarded plain \
+                     text chats forward input_ids. Requires the workers' model files, \
+                     --hf-chat-template-name, and --default-chat-template-kwargs. Pass \
+                     --disable-input-ids-forwarding to disable forwarding"),
                 ForwardingScope::Never => {}
             }
         }
@@ -365,7 +393,7 @@ impl TokenizerRegistry {
             adapter::encode(&tokenizer, text)
         }
         .ok()?;
-        (!ids.is_empty()).then(|| affixes.apply(&ids))
+        (!ids.is_empty()).then(|| affixes.apply_owned(ids))
     }
 
     /// Whether this model has a chat formatter (and thus the chat-aware
@@ -399,14 +427,18 @@ impl TokenizerRegistry {
             })
     }
 
-    pub(crate) fn compatible(
+    pub(crate) fn chat_forwarding_info(
         &self,
         model_id: &str,
         settings: &sglang_processor::openai::OpenAiSettings,
-    ) -> bool {
-        self.formatters
-            .get(model_id)
-            .is_some_and(|entry| entry.formatter.compatible(settings))
+    ) -> Option<ChatForwardingInfo> {
+        let entry = self.formatters.get(model_id)?;
+        let formatter = &entry.formatter;
+        Some(ChatForwardingInfo {
+            compatible: formatter.compatible(settings),
+            requires_worker_jinja_capabilities: formatter.requires_worker_jinja_capabilities(),
+            scope: formatter.forwarding_scope(),
+        })
     }
 
     /// Render with the shared chat formatter and tokenize; return `None` when unavailable or unsuccessful.
@@ -600,6 +632,7 @@ mod tests {
                 eligibility: None,
                 sampling_overrides: Default::default(),
                 default_chat_template_kwargs: Default::default(),
+                hf_chat_template_name: None,
             },
             discovery: crate::config::DiscoveryBackend::StaticUrls(
                 crate::config::StaticUrlsDiscoveryConfig {
@@ -635,46 +668,9 @@ mod tests {
         let t = r.get("tiny").unwrap();
         let ids = adapter::encode(&t, "hello world").unwrap();
         assert!(!ids.is_empty());
-        let text = adapter::decode_complete(&t, &ids, true).unwrap();
+        let text = sglang_processor::decode_complete(&t, &ids, true).unwrap();
         // tiny BPE fixture is byte-level and lossless for ASCII.
         assert_eq!(text, "hello world");
-    }
-
-    /// Forces `decode_complete` through its `DecodeResult::Partial` branch.
-    ///
-    /// The fixture is a no-merge byte-level BPE. The 4-byte UTF-8 emoji
-    /// `😀` (`\xF0\x9F\x98\x80`) encodes to its raw byte token ids:
-    /// `[240, 159, 152, 128]`. Decoding only a prefix yields leading bytes
-    /// that the HF adapter passes through `String::from_utf8_lossy`,
-    /// producing a trailing U+FFFD. dynamo's `DecodeResult::from_decoded`
-    /// then classifies that as `Partial`.
-    ///
-    /// Pinning the literal token ids keeps the test deterministic: if the
-    /// fixture shape or upstream byte-level handling ever shifts, this fails
-    /// loudly rather than silently dropping back into `Complete` and losing
-    /// coverage.
-    #[test]
-    fn decode_complete_returns_string_on_partial_utf8() {
-        let r = TokenizerRegistry::load_from_config(&cfg()).unwrap();
-        let t = r.get("tiny").unwrap();
-
-        // Sanity-check that the fixture still tokenises `😀` the way we
-        // expect; if upstream changes this we want a loud failure here.
-        let full = adapter::encode(&t, "😀").unwrap();
-        assert_eq!(
-            full,
-            vec![240, 159, 152, 128],
-            "fixture tokenisation drift: '😀' no longer encodes to [240, 159, 152, 128]"
-        );
-
-        // Feed only the first three bytes of a 4-byte UTF-8 codepoint,
-        // which is incomplete.
-        let s = adapter::decode_complete(&t, &full[..3], false).unwrap();
-
-        // We pin the exact output: the lossy decoder folds the 3 leading
-        // bytes into a single U+FFFD. Anything else (empty string, Err, or
-        // the original bytes) would be a regression.
-        assert_eq!(s, "\u{FFFD}");
     }
 
     /// Concurrent encode against one shared `Arc<Tokenizer>`. Pins that the

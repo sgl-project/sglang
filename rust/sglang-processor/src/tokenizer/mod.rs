@@ -1,12 +1,21 @@
-//! Tokenizer loading and encoding over Dynamo tokenizers.
+//! Tokenizer loading, encoding, and decoding over Dynamo tokenizers.
+
+mod affixes;
+mod fast;
 
 use std::{path::Path, sync::Arc};
 
-use dynamo_tokenizers::traits::Tokenizer as _;
-use dynamo_tokenizers::{HuggingFaceTokenizer, Tokenizer, TokenizerOptions};
+use dynamo_tokenizers::{DecodeResult, TekkenTokenizer, Tokenizer, TokenizerOptions};
 
 use crate::ProcessorError as Error;
 use crate::model_files::resolve_tokenizer_file;
+
+pub use affixes::{PromptAffixes, prompt_affixes};
+#[cfg(feature = "render")]
+pub(crate) use fast::bpe_covers_input;
+pub use fast::{EncodeBackend, load_encoder};
+
+use affixes::SpecialTokenPolicy;
 
 /// Pluggable text→token-ids backend. `Send + Sync` so one instance is shared
 /// (read-only) across all pinned workers.
@@ -141,9 +150,7 @@ pub struct DynamoTokenizer {
     with_specials: Tokenizer,
     fast: Option<Box<fastokens::Tokenizer>>,
     bos: Option<i32>,
-    /// Set when Python restores `add_bos_token` (see [`restores_add_bos`]): an
-    /// encode with specials is then this BOS plus the encode without them.
-    restored_bos: Option<i32>,
+    special_tokens: SpecialTokenPolicy,
 }
 
 /// Load the default tokenizer from a file, model directory, or HF Hub repo id
@@ -156,6 +163,32 @@ pub fn load_tokenizer(
     let path =
         tokenizer_path.ok_or_else(|| "no tokenizer configured: set tokenizer_path".to_string())?;
     load_resolved_tokenizer(&tokenizer_file(path, revision)?, add_special_tokens)
+}
+
+/// Decode token ids to a complete UTF-8 string for non-streaming callers.
+///
+/// Both `DecodeResult::Complete(s)` and `DecodeResult::Partial(s)` (trailing
+/// U+FFFD from an incomplete multibyte sequence) return `s` verbatim.
+/// Streaming callers must consume `DecodeResult` directly instead.
+pub fn decode_complete(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    skip_special_tokens: bool,
+) -> Result<String, Error> {
+    let res = tokenizer
+        .decode(ids, skip_special_tokens)
+        .map_err(|e| Error::Tokenize(e.to_string()))?;
+    Ok(match res {
+        DecodeResult::Complete(s) => s,
+        DecodeResult::Partial(s) => {
+            tracing::debug!(
+                n_tokens = ids.len(),
+                trailing_bytes = s.len(),
+                "decode_complete: tokenizer returned Partial for non-streaming call"
+            );
+            s
+        }
+    })
 }
 
 fn tokenizer_file(path: &str, revision: Option<&str>) -> Result<String, String> {
@@ -174,46 +207,6 @@ fn load_resolved_tokenizer(file: &str, add_special_tokens: bool) -> Result<Token
     Ok(tokenizer)
 }
 
-/// GPT-2 / Hugging Face `ByteLevel::alphabet()` (256 Unicode scalar values).
-fn byte_level_alphabet() -> impl Iterator<Item = char> {
-    (b'!'..=b'~')
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .map(char::from)
-        .chain((256u32..324).filter_map(char::from_u32))
-}
-
-/// Without an UNK id or complete byte coverage, fastokens can return
-/// different merges around characters the BPE vocabulary does not cover.
-pub(crate) fn bpe_covers_input(spec: &serde_json::Value) -> bool {
-    let model = &spec["model"];
-    if model["type"] != "BPE" || model["unk_token"].is_string() {
-        return true;
-    }
-    let vocab = &model["vocab"];
-    if model["byte_fallback"] == true
-        && (0..=255).all(|byte| vocab.get(format!("<0x{byte:02X}>")).is_some())
-    {
-        return true;
-    }
-
-    let mut pre_tokenizer = &spec["pre_tokenizer"];
-    while pre_tokenizer["type"] == "Sequence" {
-        let Some(last) = pre_tokenizer["pretokenizers"]
-            .as_array()
-            .and_then(|steps| steps.last())
-        else {
-            return false;
-        };
-        pre_tokenizer = last;
-    }
-    pre_tokenizer["type"] == "ByteLevel"
-        // Qwen2.5/Qwen3 and MiniMax checkpoints spell "no affix" as "".
-        && model["continuing_subword_prefix"].as_str().is_none_or(str::is_empty)
-        && model["end_of_word_suffix"].as_str().is_none_or(str::is_empty)
-        && byte_level_alphabet().all(|ch| vocab.get(ch.to_string()).is_some())
-}
-
 impl DynamoTokenizer {
     /// Over loaded handles, with no configured BOS for
     /// [`TextTokenizer::encode_chat`] to drop; [`Self::load`] reads it.
@@ -226,7 +219,7 @@ impl DynamoTokenizer {
             with_specials,
             fast: None,
             bos: None,
-            restored_bos: None,
+            special_tokens: SpecialTokenPolicy::PostProcessor,
         }
     }
 
@@ -244,100 +237,79 @@ impl DynamoTokenizer {
         backend: TokenizerBackend,
     ) -> Result<Self, String> {
         let file = tokenizer_file(path, revision)?;
-        let mut tokenizer = if backend == TokenizerBackend::Fastokens && file.ends_with(".json") {
-            Self::load_fastokens(Path::new(&file))?
-        } else {
-            if backend == TokenizerBackend::Fastokens {
-                tracing::warn!(%file, "using the checkpoint's tiktoken backend with --tokenizer-backend fastokens");
-            }
-            Self::new(
-                load_resolved_tokenizer(&file, false)?,
-                load_resolved_tokenizer(&file, true)?,
-            )
-        };
+        let file_path = Path::new(&file);
         let config = crate::resolve_model_file(path, revision, "tokenizer_config.json")
             .and_then(|file| std::fs::read_to_string(file).ok())
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        if let Some(config) = config {
-            tokenizer.bos = configured_bos(&tokenizer.without_specials, &config);
-            tokenizer.restored_bos = tokenizer.bos.filter(|_| restores_add_bos(&config));
-        }
-        Ok(tokenizer)
-    }
-
-    fn load_fastokens(file: &Path) -> Result<Self, String> {
-        let data = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        let mut spec: serde_json::Value =
-            serde_json::from_slice(&data).map_err(|e| format!("parse {}: {e}", file.display()))?;
-        if let Some(model_dir) = file.parent() {
-            dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut spec, model_dir);
-        }
-
-        // Build the HF decoder/fallback and fastokens encoder from the same merged
-        // JSON spec so both backends share the exact added tokens and matching flags.
-        let plain_hf = HuggingFaceTokenizer::from_json(spec.clone())
-            .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?;
-        let adds_specials = plain_hf.num_special_tokens_added().unwrap_or(0) != 0;
-        let (without_specials, with_specials) = if adds_specials {
-            let special_hf = HuggingFaceTokenizer::from_json(spec.clone())
-                .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?
-                .with_options(TokenizerOptions {
-                    add_special_tokens: true,
-                });
-            (Arc::new(plain_hf).into(), Arc::new(special_hf).into())
-        } else {
-            let plain: Tokenizer = Arc::new(plain_hf).into();
-            (plain.clone(), plain)
-        };
-
-        // Sync each added token's ID with the effective ID assigned by HF 1.x
-        // (HF ignores declared IDs for out-of-vocab added tokens and assigns
-        // sequential IDs in order, whereas fastokens uses the JSON "id" field).
-        if let Some(added) = spec
-            .get_mut("added_tokens")
-            .and_then(serde_json::Value::as_array_mut)
+        if backend == TokenizerBackend::Fastokens
+            && file.ends_with(".json")
+            && !TekkenTokenizer::is_tekken_file(file_path)
         {
-            for entry in added.iter_mut() {
-                if let Some(content) = entry.get("content").and_then(serde_json::Value::as_str)
-                    && let Ok(Some(id)) = without_specials.token_to_id(content)
-                {
-                    entry["id"] = serde_json::Value::from(id);
-                }
-            }
+            return Self::load_fastokens(file_path, config.as_ref());
         }
-
-        let fast = if !bpe_covers_input(&spec) {
-            tracing::warn!(path = %file.display(), "fastokens needs an UNK token or full byte coverage for BPE; using Hugging Face");
-            None
+        if backend == TokenizerBackend::Fastokens {
+            tracing::warn!(%file, "using the checkpoint's native tokenizer backend with --tokenizer-backend fastokens");
+        }
+        let without_specials = load_resolved_tokenizer(&file, false)?;
+        let (bos, special_tokens) =
+            affixes::resolve_bos_and_policy(without_specials.as_ref(), config.as_ref());
+        // Ergo reports `num_special_tokens_added() == 0` when loaded without specials,
+        // so it still needs a distinct `add_special_tokens = true` handle under PostProcessor.
+        let is_ergo = file_path
+            .file_name()
+            .is_some_and(|name| name == "tokenizer.model")
+            && dynamo_tokenizers::ErgoTokenizer::declared_in(
+                file_path.parent().unwrap_or_else(|| Path::new(".")),
+            )
+            .unwrap_or(false);
+        let need_with_specials = matches!(special_tokens, SpecialTokenPolicy::PostProcessor)
+            && (is_ergo || without_specials.num_special_tokens_added().unwrap_or(1) != 0);
+        let with_specials = if need_with_specials {
+            load_resolved_tokenizer(&file, true)?
         } else {
-            match fastokens::Tokenizer::from_json(spec) {
-                Ok(mut fast) => {
-                    fast.set_truncation(None);
-                    fast.set_padding(None);
-                    tracing::info!(path = %file.display(), "loaded fastokens encoder");
-                    Some(Box::new(fast))
-                }
-                Err(error) => {
-                    tracing::warn!(path = %file.display(), %error, "fastokens could not load tokenizer; using Hugging Face");
-                    None
-                }
-            }
+            without_specials.clone()
         };
         Ok(Self {
             without_specials,
             with_specials,
-            fast,
-            bos: None,
-            restored_bos: None,
+            fast: None,
+            bos,
+            special_tokens,
         })
     }
 
-    /// The handle to encode with, and the BOS to put before its ids.
-    fn handle(&self, add_special_tokens: bool) -> (&Tokenizer, Option<i32>) {
-        match (add_special_tokens, self.restored_bos) {
-            (false, _) => (&self.without_specials, None),
-            (true, None) => (&self.with_specials, None),
-            (true, Some(bos)) => (&self.without_specials, Some(bos)),
+    fn load_fastokens(file: &Path, config: Option<&serde_json::Value>) -> Result<Self, String> {
+        let loaded = fast::load_hf_and_fastokens(
+            file,
+            Some(|plain_hf: &dynamo_tokenizers::HuggingFaceTokenizer| {
+                let (_, policy) = affixes::resolve_bos_and_policy(plain_hf, config);
+                matches!(policy, SpecialTokenPolicy::PostProcessor)
+            }),
+            false,
+        )?;
+        let without_specials: Tokenizer = Arc::new(loaded.plain_hf).into();
+        let with_specials = loaded
+            .with_specials
+            .map_or_else(|| without_specials.clone(), |hf| Arc::new(hf).into());
+        let (bos, special_tokens) =
+            affixes::resolve_bos_and_policy(without_specials.as_ref(), config);
+        Ok(Self {
+            without_specials,
+            with_specials,
+            fast: loaded.fast.map(Box::new),
+            bos,
+            special_tokens,
+        })
+    }
+
+    /// Resolve `(hf_handle, use_fast_post_processor, prepend_bos)` for an encode call.
+    fn encode_mode(&self, add_special_tokens: bool) -> (&Tokenizer, bool, Option<i32>) {
+        if !add_special_tokens {
+            return (&self.without_specials, false, None);
+        }
+        match self.special_tokens {
+            SpecialTokenPolicy::PostProcessor => (&self.with_specials, true, None),
+            SpecialTokenPolicy::OverrideBos(bos) => (&self.without_specials, false, bos),
         }
     }
 
@@ -347,54 +319,18 @@ impl DynamoTokenizer {
     }
 }
 
-/// `bos_token` from `tokenizer_config.json`, looked up as Python's `bos_token_id`;
-/// tiktoken has no vocab lookup, so it encodes the token as a special, which must
-/// give one id.
-fn configured_bos(
-    tokenizer: &dynamo_tokenizers::Tokenizer,
-    config: &serde_json::Value,
-) -> Option<i32> {
-    let bos = &config["bos_token"];
-    let bos = bos.as_str().or_else(|| bos["content"].as_str())?;
-    if let Ok(Some(id)) = tokenizer.token_to_id(bos) {
-        return i32::try_from(id).ok();
-    }
-    let ids = tokenizer
-        .encode_segments(&[dynamo_tokenizers::EncodeSegment::new(bos, true)])
-        .ok()?;
-    match ids.token_ids() {
-        &[id] => i32::try_from(id).ok(),
-        _ => None,
-    }
-}
-
-/// Tokenizer classes whose `add_bos_token` Python's `_fix_v5_add_bos_eos_token`
-/// (`python/sglang/srt/hf_transformers/tokenizer.py`) restores; keep in sync.
-const RESTORED_ADD_BOS_CLASSES: &[&str] = &[
-    "LlamaTokenizer",
-    "LlamaTokenizerFast",
-    "CodeLlamaTokenizer",
-    "CodeLlamaTokenizerFast",
-    "GemmaTokenizer",
-    "GemmaTokenizerFast",
-    "CohereTokenizerFast",
-];
-
-/// Whether Python restores `add_bos_token=True`, which rebuilds the post-processor
-/// to `<bos> $A` whatever `tokenizer.json` holds. A missing or null flag takes the
-/// transformers v4 default of these classes, true.
-fn restores_add_bos(config: &serde_json::Value) -> bool {
-    config["tokenizer_class"]
-        .as_str()
-        .is_some_and(|class| RESTORED_ADD_BOS_CLASSES.contains(&class))
-        && config["add_bos_token"].as_bool().unwrap_or(true)
-}
-
 /// Vocab ids are non-negative and fit in i32.
-fn with_bos(bos: Option<i32>, encoding: &dynamo_tokenizers::Encoding) -> Vec<i32> {
-    bos.into_iter()
-        .chain(encoding.token_ids().iter().map(|&id| id as i32))
-        .collect()
+fn u32_to_i32_with_bos(bos: Option<i32>, ids: Vec<u32>) -> Vec<i32> {
+    match bos {
+        // Reuses the Vec<u32> buffer in place via std's InPlaceIterable specialization.
+        None => ids.into_iter().map(|id| id as i32).collect(),
+        Some(bos) => {
+            let mut out = Vec::with_capacity(ids.len() + 1);
+            out.push(bos);
+            out.extend(ids.into_iter().map(|id| id as i32));
+            out
+        }
+    }
 }
 
 impl TextTokenizer for DynamoTokenizer {
@@ -403,21 +339,17 @@ impl TextTokenizer for DynamoTokenizer {
     }
 
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, Error> {
-        let (handle, bos) = self.handle(add_special_tokens);
+        let (handle, use_post_processor, bos) = self.encode_mode(add_special_tokens);
         if let Some(fast) = &self.fast
-            && let Ok(ids) =
-                fast.encode_with_special_tokens(text, add_special_tokens && bos.is_none())
+            && let Ok(ids) = fast.encode_with_special_tokens(text, use_post_processor)
         {
-            return Ok(bos
-                .into_iter()
-                .chain(ids.into_iter().map(|id| id as i32))
-                .collect());
+            return Ok(u32_to_i32_with_bos(bos, ids));
         }
         // An input rejected by the fast encoder may still work on Hugging Face.
         let encoding = handle
             .encode(text)
             .map_err(|e| Error::Tokenize(e.to_string()))?;
-        Ok(with_bos(bos, &encoding))
+        Ok(u32_to_i32_with_bos(bos, encoding.into_token_ids()))
     }
 
     fn encode_segments(
@@ -425,22 +357,96 @@ impl TextTokenizer for DynamoTokenizer {
         segments: &[dynamo_tokenizers::EncodeSegment<'_>],
         add_special_tokens: bool,
     ) -> Result<Vec<i32>, Error> {
+        if let [segment] = segments
+            && segment.allow_special
+        {
+            return self.encode(segment.text, add_special_tokens);
+        }
         // Segments that all allow special tokens encode one by one, which keeps their
         // boundaries on backends without segmented encoding, such as Hugging Face's.
         if segments.iter().all(|segment| segment.allow_special) {
             let mut ids = Vec::new();
             for (index, segment) in segments.iter().enumerate() {
-                ids.extend(self.encode(segment.text, add_special_tokens && index == 0)?);
+                let segment_ids = self.encode(segment.text, add_special_tokens && index == 0)?;
+                if ids.is_empty() {
+                    ids = segment_ids;
+                } else {
+                    ids.extend(segment_ids);
+                }
             }
             return Ok(ids);
         }
         // The checkpoint tokenizer enforces Dynamo's control-token checks for
         // ordinary segments, including IDs produced by base-vocabulary merges.
-        let (handle, bos) = self.handle(add_special_tokens);
+        let (handle, _, bos) = self.encode_mode(add_special_tokens);
         let encoding = handle
             .encode_segments(segments)
             .map_err(|error| Error::Tokenize(error.to_string()))?;
-        Ok(with_bos(bos, &encoding))
+        Ok(u32_to_i32_with_bos(bos, encoding.into_token_ids()))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct TestDir(PathBuf);
+
+    impl TestDir {
+        pub(super) fn new(label: &str) -> Self {
+            let seq = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sglang-processor-tok-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// No-merge GPT-2 byte-level BPE where byte `b` maps to token id `b`, plus
+    /// `<|endoftext|>` at id 256.
+    pub(super) fn byte_level_tokenizer_json() -> serde_json::Value {
+        let mut vocab = serde_json::Map::new();
+        let mut next_extra = 256u32;
+        for byte in 0u8..=255 {
+            let ch = if matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                char::from(byte)
+            } else {
+                let ch = char::from_u32(next_extra).unwrap();
+                next_extra += 1;
+                ch
+            };
+            vocab.insert(ch.to_string(), usize::from(byte).into());
+        }
+        vocab.insert("<|endoftext|>".into(), 256.into());
+        serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [{"id": 256, "special": true, "content": "<|endoftext|>",
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": true}],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true},
+            "post_processor": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                "continuing_subword_prefix": "", "end_of_word_suffix": "",
+                "fuse_unk": false, "vocab": vocab, "merges": []},
+        })
     }
 }
 
@@ -448,6 +454,7 @@ impl TextTokenizer for DynamoTokenizer {
 mod tests {
     use dynamo_tokenizers::EncodeSegment;
 
+    use super::test_support::{TestDir, byte_level_tokenizer_json};
     use super::*;
 
     /// A WordLevel tokenizer over `<s>`=0, `Hi`=2, `It`=3, whose post-processor adds
@@ -497,9 +504,7 @@ mod tests {
     }
 
     /// A BPE `tokenizer.json` whose post-processor adds `<s>` when `bos` is set.
-    fn write_bpe_tokenizer(name: &str, bos: bool, unk: Option<&str>) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("processor-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn write_bpe_tokenizer_in(dir: &Path, bos: bool, unk: Option<&str>) {
         let words = ["a", "b", "c", "\u{2581}", "ab", "\u{2581}ab", "bc", "<s>"];
         let vocab: serde_json::Map<String, serde_json::Value> = words
             .iter()
@@ -534,6 +539,12 @@ mod tests {
                 "merges": [["a", "b"], ["\u{2581}", "ab"], ["b", "c"]]},
         });
         std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    }
+
+    fn write_bpe_tokenizer(name: &str, bos: bool, unk: Option<&str>) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("processor-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_bpe_tokenizer_in(&dir, bos, unk);
         dir
     }
 
@@ -649,27 +660,11 @@ mod tests {
     #[test]
     fn fastokens_handles_byte_level_bpe_with_empty_affixes() {
         let dir = write_bpe_tokenizer("fast-byte-level-empty-affix", false, None);
-        let file = dir.join("tokenizer.json");
-        let mut spec: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        let mut alphabet: Vec<char> = byte_level_alphabet().collect();
-        alphabet.sort_unstable();
-        let vocab: serde_json::Map<String, serde_json::Value> = alphabet
-            .iter()
-            .enumerate()
-            .map(|(id, ch)| (ch.to_string(), id.into()))
-            .collect();
-        spec["normalizer"] = serde_json::Value::Null;
-        spec["pre_tokenizer"] = serde_json::json!({"type": "ByteLevel",
-            "add_prefix_space": false, "trim_offsets": true, "use_regex": true});
-        spec["decoder"] = serde_json::json!({"type": "ByteLevel",
-            "add_prefix_space": true, "trim_offsets": true, "use_regex": true});
+        let mut spec = byte_level_tokenizer_json();
+        spec["pre_tokenizer"]["use_regex"] = true.into();
+        spec["post_processor"] = serde_json::Value::Null;
         spec["added_tokens"] = serde_json::json!([]);
-        spec["model"]["vocab"] = vocab.into();
-        spec["model"]["merges"] = serde_json::json!([]);
-        spec["model"]["continuing_subword_prefix"] = "".into();
-        spec["model"]["end_of_word_suffix"] = "".into();
-        std::fs::write(file, spec.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), spec.to_string()).unwrap();
 
         assert_fastokens_parity(&dir, "ab q \u{1F680}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -799,7 +794,8 @@ mod tests {
 
     /// Gemma's `tokenizer.json` adds no BOS, but Python restores `add_bos_token` for
     /// its class, so an encode with specials starts with exactly one BOS, as on
-    /// Python. An explicit `false` or an unlisted class keeps `tokenizer.json`'s.
+    /// Python. An unlisted class or a non-CodeLlama class with explicit `false`
+    /// keeps `tokenizer.json`'s post-processor.
     #[test]
     fn restored_add_bos_token_prepends_one_bos() {
         let gemma = r#"{"bos_token": "<s>", "tokenizer_class": "GemmaTokenizer"}"#;
@@ -841,8 +837,185 @@ mod tests {
         }
     }
 
+    fn write_bpe_bos_eos_tokenizer(name: &str) -> TestDir {
+        let dir = TestDir::new(name);
+        write_bpe_tokenizer_in(dir.path(), true, Some("c"));
+        let file = dir.path().join("tokenizer.json");
+        let mut spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        spec["added_tokens"].as_array_mut().unwrap().extend([
+            serde_json::json!({
+                "id": 8, "content": "</s>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }),
+            serde_json::json!({
+                "id": 9, "content": "<bos>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }),
+        ]);
+        spec["model"]["vocab"]
+            .as_object_mut()
+            .unwrap()
+            .extend([("</s>".into(), 8.into()), ("<bos>".into(), 9.into())]);
+        spec["post_processor"] = serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "</s>", "type_id": 0}},
+            ],
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "special_tokens": {
+                "<s>": {"id": "<s>", "ids": [7], "tokens": ["<s>"]},
+                "</s>": {"id": "</s>", "ids": [8], "tokens": ["</s>"]},
+            },
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        dir
+    }
+
+    /// Matches Python `_fix_v5_add_bos_eos_token` across `HuggingFace` and `Fastokens`:
+    /// `CodeLlamaTokenizer*` with `add_bos_token: false` and BOS-flag classes with
+    /// explicit `bos_token: null` suppress `tokenizer.json`'s BOS/EOS; omitted
+    /// `bos_token` resolves the HF class default when present (else preserves the
+    /// post-processor); other `add_bos_token: false` and unlisted classes preserve
+    /// `tokenizer.json`'s post-processor.
+    #[test]
+    fn explicit_add_bos_false_suppresses_post_processor_specials() {
+        let dir = write_bpe_bos_eos_tokenizer("explicit-add-bos-false");
+        let path = dir.path().to_str().unwrap();
+        let cfg_path = dir.path().join("tokenizer_config.json");
+        let prompt = [EncodeSegment::new("ab", true)];
+        let pair = [prompt[0], EncodeSegment::new("bc", true)];
+        std::fs::write(
+            &cfg_path,
+            r#"{"bos_token":"<s>","tokenizer_class":"CodeLlamaTokenizerFast","add_bos_token":false}"#,
+        )
+        .unwrap();
+        for backend in [TokenizerBackend::HuggingFace, TokenizerBackend::Fastokens] {
+            let tok = DynamoTokenizer::load_with_backend(path, None, backend).unwrap();
+            assert_eq!(tok.fast.is_some(), backend == TokenizerBackend::Fastokens);
+            assert!(
+                Arc::ptr_eq(&tok.without_specials, &tok.with_specials),
+                "OverrideBos must reuse without_specials instead of loading a second handle"
+            );
+            assert_eq!(tok.bos_token_id(), Some(7));
+            assert_eq!(tok.encode("ab", true).unwrap(), [4]);
+            assert_eq!(tok.encode("ab", false).unwrap(), [4]);
+            assert_eq!(
+                tok.encode_segments(&[EncodeSegment::ordinary("ab")], true)
+                    .unwrap(),
+                [4]
+            );
+            assert_eq!(tok.encode_segments(&pair, true).unwrap(), [4, 6]);
+            assert_eq!(
+                tok.encode_chat_with_special_tokens(&prompt, "<s>bc", true)
+                    .unwrap(),
+                [4, 6]
+            );
+        }
+        let cases: &[(&str, Option<i32>, &[i32])] = &[
+            (
+                r#"{"bos_token":"<s>","tokenizer_class":"LlamaTokenizerFast","add_bos_token":false}"#,
+                Some(7),
+                &[7, 4, 8],
+            ),
+            (
+                r#"{"bos_token":"<s>","tokenizer_class":"GemmaTokenizer","add_bos_token":false,"add_eos_token":true}"#,
+                Some(7),
+                &[7, 4, 8],
+            ),
+            (
+                r#"{"bos_token":null,"tokenizer_class":"LlamaTokenizerFast"}"#,
+                None,
+                &[4],
+            ),
+            (
+                r#"{"tokenizer_class":"LlamaTokenizerFast"}"#,
+                Some(7),
+                &[7, 4],
+            ),
+            (r#"{"tokenizer_class":"GemmaTokenizer"}"#, Some(9), &[9, 4]),
+            (
+                r#"{"tokenizer_class":"CohereTokenizerFast"}"#,
+                None,
+                &[7, 4, 8],
+            ),
+            (
+                r#"{"bos_token":"<s>","tokenizer_class":"PreTrainedTokenizerFast","add_bos_token":false}"#,
+                Some(7),
+                &[7, 4, 8],
+            ),
+        ];
+        for &(config, expected_bos, expected) in cases {
+            std::fs::write(&cfg_path, config).unwrap();
+            for backend in [TokenizerBackend::HuggingFace, TokenizerBackend::Fastokens] {
+                let tok = DynamoTokenizer::load_with_backend(path, None, backend).unwrap();
+                assert_eq!(tok.fast.is_some(), backend == TokenizerBackend::Fastokens);
+                let expects_override =
+                    matches!(tok.special_tokens, SpecialTokenPolicy::OverrideBos(_));
+                assert_eq!(
+                    Arc::ptr_eq(&tok.without_specials, &tok.with_specials),
+                    expects_override,
+                    "{backend:?} {config}"
+                );
+                assert_eq!(tok.bos_token_id(), expected_bos, "{backend:?} {config}");
+                assert_eq!(
+                    tok.encode("ab", true).unwrap(),
+                    expected,
+                    "{backend:?} {config}"
+                );
+            }
+        }
+    }
+
+    /// `load_encoder` enforces BPE coverage fallback, merges sibling config
+    /// special tokens, and rejects ordinary segments that merge into added IDs.
+    #[test]
+    fn load_encoder_guards_fastokens_oov_and_config_specials() {
+        let oov = TestDir::new("encoder-oov");
+        write_bpe_tokenizer_in(oov.path(), false, None);
+        let oov_file = oov.path().join("tokenizer.json");
+        let (enc, backend) =
+            load_encoder(oov_file.to_str().unwrap(), TokenizerBackend::Fastokens).unwrap();
+        assert_eq!(backend, EncodeBackend::FastFallbackHf);
+        assert_eq!(enc.encode("aqb").unwrap().token_ids(), [4]);
+
+        let cfg = TestDir::new("encoder-cfg");
+        write_bpe_tokenizer_in(cfg.path(), false, Some("c"));
+        let cfg_file = cfg.path().join("tokenizer.json");
+        let mut spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        spec["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": 4, "content": "ab", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": false
+            }));
+        std::fs::write(&cfg_file, spec.to_string()).unwrap();
+        std::fs::write(
+            cfg.path().join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder":{"99":{"content":"abc","special":true,"normalized":false}}}"#,
+        )
+        .unwrap();
+        let (hf, hf_backend) =
+            load_encoder(cfg_file.to_str().unwrap(), TokenizerBackend::HuggingFace).unwrap();
+        let (fast, fast_backend) =
+            load_encoder(cfg_file.to_str().unwrap(), TokenizerBackend::Fastokens).unwrap();
+        assert_eq!(hf_backend, EncodeBackend::Hf);
+        assert_eq!(fast_backend, EncodeBackend::Fast);
+        assert_eq!(hf.encode("abc").unwrap().token_ids(), [8]);
+        assert_eq!(fast.encode("abc").unwrap().token_ids(), [8]);
+        assert_eq!(fast.num_special_tokens_added().unwrap(), 0);
+        let err = fast
+            .encode_segments(&[EncodeSegment::ordinary("ab")])
+            .unwrap_err();
+        assert!(err.to_string().contains("control-token id 4"), "{err}");
+    }
+
     /// Legacy chat encoding (`add_special_tokens = true`) through
-    /// `encode_chat_with_special_tokens` prepends `restored_bos` exactly once on
+    /// `encode_chat_with_special_tokens` prepends the restored BOS exactly once on
     /// the prompt and still strips the leading BOS from any continuation suffix.
     #[test]
     fn encode_chat_with_special_tokens_prepends_restored_bos() {
@@ -893,6 +1066,24 @@ mod tests {
                 .encode_chat_with_special_tokens(&prompt, "", true)
                 .unwrap(),
             vec![2]
+        );
+    }
+
+    /// `decode_complete` preserves complete UTF-8 round-trips and returns the
+    /// lossy string (trailing U+FFFD) verbatim when decoding stops mid-codepoint.
+    #[test]
+    fn decode_complete_returns_string_on_partial_utf8() {
+        let dir = TestDir::new("decode-complete");
+        let file = dir.path().join("tokenizer.json");
+        std::fs::write(&file, byte_level_tokenizer_json().to_string()).unwrap();
+        let tok = load_tokenizer(file.to_str(), None, false).unwrap();
+        let ascii = tok.encode("hello world").unwrap().into_token_ids();
+        assert_eq!(decode_complete(&tok, &ascii, true).unwrap(), "hello world");
+        let full = tok.encode("😀").unwrap().into_token_ids();
+        assert_eq!(full, vec![240, 159, 152, 128]);
+        assert_eq!(
+            decode_complete(&tok, &full[..3], false).unwrap(),
+            "\u{FFFD}"
         );
     }
 }

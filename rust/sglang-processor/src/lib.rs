@@ -73,7 +73,10 @@ pub use render::{
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};
 #[cfg(feature = "tokenizer")]
-pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
+pub use tokenizer::{
+    DynamoTokenizer, EncodeBackend, PromptAffixes, TextTokenizer, TokenizerBackend,
+    decode_complete, load_encoder, load_tokenizer, prompt_affixes,
+};
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use tool_call::tool_call_id;
 

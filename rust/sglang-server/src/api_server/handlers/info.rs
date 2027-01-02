@@ -122,6 +122,8 @@ impl CoreHandle {
             version: metadata.version.clone(),
             instance_id: self.inner.instance_id.clone(),
             frontend: "rust",
+            has_python_chat_template: false,
+            prompt_text_round_trip_is_lossy: false,
             startup_time,
             internal_states,
             host: metadata.host.clone(),
@@ -371,10 +373,10 @@ mod tests {
         assert_eq!(first.instance_id, second.instance_id);
         assert_eq!(first.instance_id, from_clone.instance_id);
         assert_ne!(first.instance_id, "stale-launch-instance-id");
-        assert_eq!(
-            first.to_json().unwrap()["instance_id"],
-            first.instance_id.as_str()
-        );
+        let info_json = first.to_json().unwrap();
+        assert_eq!(info_json["instance_id"], first.instance_id.as_str());
+        assert_eq!(info_json["has_python_chat_template"], false);
+        assert_eq!(info_json["prompt_text_round_trip_is_lossy"], false);
 
         let (other, other_rx) = handle_with_metadata(metadata);
         let (other_info, ()) = tokio::join!(

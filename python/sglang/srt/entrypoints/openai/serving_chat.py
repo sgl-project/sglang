@@ -5422,6 +5422,14 @@ class OpenAIServingChat(OpenAIServingBase):
         return None
 
     @property
+    def has_python_chat_template(self) -> bool:
+        return self.template_manager.python_chat_template is not None
+
+    @property
+    def prompt_text_round_trip_is_lossy(self) -> bool:
+        return self._prompt_text_round_trip_is_lossy
+
+    @property
     def supports_mistral_common_thinking(self) -> bool:
         if (
             self.reasoning_parser != "mistral"

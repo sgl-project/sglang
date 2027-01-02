@@ -2,6 +2,7 @@
 //! `template_detection.py::_has_toggle_default_assignment`.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use minijinja::machinery::{Token, ast, parse, tokenize};
 use minijinja::value::ValueKind;
@@ -109,30 +110,43 @@ pub(super) struct DefaultFilters {
     toggles: [ToggleDefaults; 2],
 }
 
+/// Summary of top-level variables read before any binding in scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::render) struct UndeclaredVarsSummary {
+    pub(in crate::render) reads_response_format: bool,
+    pub(in crate::render) all_in_allowlist: bool,
+}
+
+fn parse_preprocessed_ast<R>(source: &str, visit: impl FnOnce(&ast::Stmt<'_>) -> R) -> Option<R> {
+    let source = preprocess_hf_jinja(source)?;
+    let tree = parse(
+        &source,
+        "chat_template",
+        Default::default(),
+        Default::default(),
+    )
+    .ok()?;
+    Some(visit(&tree))
+}
+
 impl DefaultFilters {
     pub(super) fn parse(source: &str) -> Option<Self> {
-        let source = preprocess_hf_jinja(source)?;
-        let tree = parse(
-            &source,
-            "chat_template",
-            Default::default(),
-            Default::default(),
-        )
-        .ok()?;
-        let mut defaults = Self::default();
-        let mut writes = [0usize; 2];
-        walk_stmt(&tree, &mut |stmt| {
-            count_store_writes(stmt, &mut writes);
-            for_each_stmt_expr(stmt, &mut |expr| {
-                walk_expr(expr, &mut |node| {
-                    if let ast::Expr::Filter(filter) = node {
-                        defaults.record(filter);
-                    }
+        parse_preprocessed_ast(source, |tree| {
+            let mut defaults = Self::default();
+            let mut writes = [0usize; 2];
+            walk_stmt(tree, &mut |stmt| {
+                count_store_writes(stmt, &mut writes);
+                for_each_stmt_expr(stmt, &mut |expr| {
+                    walk_expr(expr, &mut |node| {
+                        if let ast::Expr::Filter(filter) = node {
+                            defaults.record(filter);
+                        }
+                    });
                 });
             });
-        });
-        record_guarded_defaults(&tree, writes, &mut defaults.toggles);
-        Some(defaults)
+            record_guarded_defaults(tree, writes, &mut defaults.toggles);
+            defaults
+        })
     }
 
     pub(super) fn has(&self, key: &str, enabled: bool) -> bool {
@@ -387,4 +401,185 @@ fn count_target_writes(target: &ast::Expr<'_>, counts: &mut [usize; 2]) {
             .for_each(|item| count_target_writes(item, counts)),
         _ => {}
     }
+}
+
+/// Inspect every top-level variable read before any binding in scope, returning
+/// `None` on templates that cannot be analyzed cleanly (e.g. `{% do %}`,
+/// `{% include %}`, or non-empty `{% with %}` where MiniJinja's sequential
+/// scoping differs from Python Jinja2's simultaneous assignment evaluation).
+pub(in crate::render) fn summarize_undeclared(
+    source: &str,
+    allowed: &[&str],
+) -> Option<UndeclaredVarsSummary> {
+    parse_preprocessed_ast(source, |tree| {
+        let mut bound = vec!["self"];
+        let mut out = HashSet::new();
+        collect_undeclared(tree, &mut bound, &mut out)?;
+        Some(UndeclaredVarsSummary {
+            reads_response_format: out.contains("response_format"),
+            all_in_allowlist: out.iter().all(|name| allowed.contains(name)),
+        })
+    })
+    .flatten()
+}
+
+fn push_bound<'a>(bound: &mut Vec<&'a str>, name: &'a str) {
+    if !bound.contains(&name) {
+        bound.push(name);
+    }
+}
+
+fn bind_target<'a>(target: &ast::Expr<'a>, bound: &mut Vec<&'a str>, out: &mut HashSet<&'a str>) {
+    match target {
+        ast::Expr::Var(var) => push_bound(bound, var.id),
+        ast::Expr::List(list) => list.items.iter().for_each(|i| bind_target(i, bound, out)),
+        ast::Expr::GetAttr(attr) => record_expr(&attr.expr, bound, out),
+        _ => {}
+    }
+}
+
+fn record_expr<'a>(expr: &ast::Expr<'a>, bound: &[&'a str], out: &mut HashSet<&'a str>) {
+    walk_expr(expr, &mut |node| {
+        if let ast::Expr::Var(var) = node
+            && !bound.contains(&var.id)
+        {
+            out.insert(var.id);
+        }
+    });
+}
+
+fn walk_scoped<'a>(
+    stmts: &[ast::Stmt<'a>],
+    bound: &mut Vec<&'a str>,
+    out: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let base = bound.len();
+    for stmt in stmts {
+        collect_undeclared(stmt, bound, out)?;
+    }
+    bound.truncate(base);
+    Some(())
+}
+
+fn walk_macro<'a>(
+    m: &ast::Macro<'a>,
+    bound: &mut Vec<&'a str>,
+    out: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let base = bound.len();
+    for name in ["caller", "varargs", "kwargs"] {
+        push_bound(bound, name);
+    }
+    m.args.iter().for_each(|a| bind_target(a, bound, out));
+    let ok = m
+        .body
+        .iter()
+        .try_for_each(|child| collect_undeclared(child, bound, out));
+    bound.truncate(base);
+    ok
+}
+
+fn collect_undeclared<'a>(
+    stmt: &ast::Stmt<'a>,
+    bound: &mut Vec<&'a str>,
+    out: &mut HashSet<&'a str>,
+) -> Option<()> {
+    use ast::Stmt;
+    match stmt {
+        Stmt::Template(node) => {
+            for child in &node.children {
+                collect_undeclared(child, bound, out)?;
+            }
+        }
+        Stmt::EmitExpr(node) => record_expr(&node.expr, bound, out),
+        Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
+        Stmt::ForLoop(node) => {
+            record_expr(&node.iter, bound, out);
+            let base = bound.len();
+            bind_target(&node.target, bound, out);
+            node.filter_expr
+                .iter()
+                .for_each(|f| record_expr(f, bound, out));
+            push_bound(bound, "loop");
+            let ok = node
+                .body
+                .iter()
+                .try_for_each(|child| collect_undeclared(child, bound, out));
+            bound.truncate(base);
+            ok?;
+            walk_scoped(&node.else_body, bound, out)?;
+        }
+        Stmt::IfCond(node) => {
+            record_expr(&node.expr, bound, out);
+            if node.false_body.is_empty() {
+                return walk_scoped(&node.true_body, bound, out);
+            }
+            let base = bound.len();
+            for child in &node.true_body {
+                collect_undeclared(child, bound, out)?;
+            }
+            let true_added: Vec<&'a str> = bound.drain(base..).collect();
+            for child in &node.false_body {
+                collect_undeclared(child, bound, out)?;
+            }
+            let false_added: Vec<&'a str> = bound.drain(base..).collect();
+            for name in true_added {
+                if false_added.contains(&name) {
+                    push_bound(bound, name);
+                }
+            }
+        }
+        Stmt::WithBlock(node) => {
+            if !node.assignments.is_empty() {
+                return None;
+            }
+            walk_scoped(&node.body, bound, out)?;
+        }
+        Stmt::Set(node) => {
+            record_expr(&node.expr, bound, out);
+            bind_target(&node.target, bound, out);
+        }
+        Stmt::SetBlock(node) => {
+            node.filter.iter().for_each(|e| record_expr(e, bound, out));
+            walk_scoped(&node.body, bound, out)?;
+            bind_target(&node.target, bound, out);
+        }
+        Stmt::AutoEscape(node) => {
+            record_expr(&node.enabled, bound, out);
+            walk_scoped(&node.body, bound, out)?;
+        }
+        Stmt::FilterBlock(node) => {
+            record_expr(&node.filter, bound, out);
+            walk_scoped(&node.body, bound, out)?;
+        }
+        Stmt::Block(node) => {
+            let base = bound.len();
+            push_bound(bound, "super");
+            let ok = node
+                .body
+                .iter()
+                .try_for_each(|child| collect_undeclared(child, bound, out));
+            bound.truncate(base);
+            ok?;
+        }
+        Stmt::Macro(m) => {
+            m.defaults.iter().for_each(|e| record_expr(e, bound, out));
+            push_bound(bound, m.name);
+            walk_macro(m, bound, out)?;
+        }
+        Stmt::CallBlock(node) => {
+            for_each_call_expr(&node.call, &mut |e| record_expr(e, bound, out));
+            node.macro_decl
+                .defaults
+                .iter()
+                .for_each(|e| record_expr(e, bound, out));
+            walk_macro(&node.macro_decl, bound, out)?;
+        }
+        Stmt::Import(_)
+        | Stmt::FromImport(_)
+        | Stmt::Include(_)
+        | Stmt::Extends(_)
+        | Stmt::Do(_) => return None,
+    }
+    Some(())
 }

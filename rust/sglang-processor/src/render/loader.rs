@@ -23,6 +23,7 @@ use crate::model_files::CheckpointChatTemplates;
 
 pub(super) struct LoadChatFormatterOptions<'a> {
     pub(super) config_file: Option<&'a str>,
+    pub(super) tokenizer_source: Option<(&'a str, Option<&'a str>)>,
     pub(super) model_path: Option<&'a str>,
     pub(super) model_type: Option<&'a str>,
     pub(super) model_version: Option<&'a str>,
@@ -42,6 +43,7 @@ pub fn load_chat_formatter(
 ) -> Result<ChatFormatter, TemplateError> {
     let (formatter, _) = load_chat_formatter_with_options(&LoadChatFormatterOptions {
         config_file,
+        tokenizer_source: None,
         model_path,
         model_type,
         model_version: None,
@@ -147,6 +149,7 @@ pub(super) fn load_chat_formatter_with_options(
         }
         None => return Err(TemplateError::MissingConfig),
     };
+    merge_legacy_special_tokens_map(&mut config, options.tokenizer_source)?;
 
     if let Some(template) = explicit_file {
         set_chat_template(&mut config, template)?;
@@ -376,6 +379,45 @@ const SPECIAL_TOKEN_KEYS: &[&str] = &[
     "mask_token",
 ];
 
+/// Mirror Transformers' `PreTrainedTokenizerBase._from_pretrained`: when
+/// `tokenizer_config.json` lacks `added_tokens_decoder`, resolve and merge
+/// special tokens from a sibling `special_tokens_map.json` into the config
+/// before normalization. When `added_tokens_decoder` is present, Transformers
+/// ignores `special_tokens_map.json`, so skip resolving it altogether.
+fn merge_legacy_special_tokens_map(
+    config: &mut Value,
+    tokenizer_source: Option<(&str, Option<&str>)>,
+) -> Result<(), TemplateError> {
+    let Some((tokenizer_path, revision)) = tokenizer_source else {
+        return Ok(());
+    };
+    let Some(fields) = config.as_object_mut() else {
+        return Err(TemplateError::ConfigNotObject);
+    };
+    if fields.contains_key("added_tokens_decoder") {
+        return Ok(());
+    }
+    let Some(resolved) =
+        crate::model_files::resolve_model_file(tokenizer_path, revision, "special_tokens_map.json")
+    else {
+        return Ok(());
+    };
+    let path = Path::new(&resolved);
+    let map = parse_json(
+        &read_to_string(path, "special tokens map")?,
+        path,
+        "special tokens map",
+    )?;
+    if let Value::Object(entries) = map {
+        for (key, value) in entries {
+            if SPECIAL_TOKEN_KEYS.contains(&key.as_str()) || key == "additional_special_tokens" {
+                fields.insert(key, value);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn normalize_tokenizer_config(config: &mut Value) -> Result<(), TemplateError> {
     // Dynamo reads tokenizer configuration too. Keep only the fields used
     // to render and normalize HF AddedToken objects to their spellings.
@@ -474,6 +516,7 @@ impl ChatFormatter {
         let (thinking, template_effort) = ThinkingTemplates::from_config_with_effort(&config);
         let unported_jinja =
             chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
+        let mut strict_analysis = super::template::StrictTemplateAnalysis::default();
         let message_context = if !preserve_model_context || force_compat {
             String::new()
         } else if glm53 {
@@ -487,6 +530,10 @@ impl ChatFormatter {
         } else if qwen38 || unported_jinja {
             String::new()
         } else {
+            strict_analysis = super::template::StrictTemplateAnalysis::analyze(
+                config["chat_template"].as_str(),
+                content_parts,
+            );
             super::models::preserve_jinja_context(&mut config)
         };
         let template = ChatTemplate::deserialize(&config)
@@ -568,7 +615,7 @@ impl ChatFormatter {
             make_hf(super::HuggingFaceMode::CompatJinja)
         } else {
             make_hf(super::HuggingFaceMode::Strict(Box::new(
-                JinjaTemplate::new(&config, message_context, content_parts),
+                JinjaTemplate::new(&config, message_context, content_parts, strict_analysis),
             )))
         })
     }
@@ -1241,6 +1288,7 @@ mod tests {
         let (explicit_legacy, source) =
             super::load_chat_formatter_with_options(&super::LoadChatFormatterOptions {
                 config_file: None,
+                tokenizer_source: None,
                 model_path: None,
                 model_type: None,
                 model_version: None,
@@ -1258,6 +1306,7 @@ mod tests {
         let (jinja_fb, source) =
             super::load_chat_formatter_with_options(&super::LoadChatFormatterOptions {
                 config_file: None,
+                tokenizer_source: None,
                 model_path: None,
                 model_type: None,
                 model_version: None,

@@ -7,37 +7,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Encode backend actually in use, which can differ from the requested `--tokenizer-backend`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EncodeBackend {
-    #[default]
-    Hf,
-    Fast,
-    /// `fast` was requested but fastokens could not load the tokenizer.
-    FastFallbackHf,
-    /// A tiktoken `.model` tokenizer encoded with tiktoken-rs.
-    Tiktoken,
-    /// A tiktoken `.model` tokenizer encoded with fastokens; inputs holding U+017F after
-    /// an apostrophe encode on tiktoken-rs, where fastokens diverges from the engine.
-    FastTiktoken,
-}
-
-impl EncodeBackend {
-    /// Whether the tokenizer was loaded from a tiktoken `.model`, whichever engine encodes it.
-    pub fn is_tiktoken(self) -> bool {
-        matches!(self, Self::Tiktoken | Self::FastTiktoken)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Hf => "hf",
-            Self::Fast => "fast",
-            Self::FastFallbackHf => "fast_fallback_hf",
-            Self::Tiktoken => "tiktoken",
-            Self::FastTiktoken => "fast_tiktoken",
-        }
-    }
-}
+pub use sglang_processor::EncodeBackend;
 
 /// L1 prefix-tokenization cache state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

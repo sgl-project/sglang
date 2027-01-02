@@ -968,6 +968,8 @@ async def server_info(request: Request):
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": chat.supports_inline_system,
                 "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
+                "has_python_chat_template": chat.has_python_chat_template,
+                "prompt_text_round_trip_is_lossy": chat.prompt_text_round_trip_is_lossy,
             }
         )
     )

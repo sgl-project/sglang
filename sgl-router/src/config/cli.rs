@@ -102,6 +102,11 @@ pub struct ModelArgs {
     #[arg(long, value_name = "JSON")]
     pub default_chat_template_kwargs: Option<String>,
 
+    /// Same as SGLang's --hf-chat-template-name; selects a named checkpoint
+    /// chat template and must match the workers.
+    #[arg(long, value_name = "NAME")]
+    pub hf_chat_template_name: Option<String>,
+
     /// Fleet sampling defaults as JSON, e.g. {"temperature": 1, "top_p": 0.95}.
     /// Accepts temperature, top_p, top_k, min_p, repetition_penalty,
     /// frequency_penalty, presence_penalty, and n. Numeric values fill absent
@@ -834,6 +839,11 @@ impl Cli {
             .context("--default-chat-template-kwargs must be a JSON object")?
             .unwrap_or_default();
 
+        let hf_chat_template_name = self
+            .model
+            .hf_chat_template_name
+            .filter(|name| !name.is_empty());
+
         let worker_auth = self
             .server
             .worker_api_key
@@ -892,6 +902,7 @@ impl Cli {
                 eligibility,
                 sampling_overrides,
                 default_chat_template_kwargs,
+                hf_chat_template_name,
             },
             discovery,
             proxy: ProxyConfig {
@@ -3823,6 +3834,28 @@ mod tests {
 
         let defaults = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
         assert!(defaults.model.default_chat_template_kwargs.is_empty());
+        assert_eq!(defaults.model.hf_chat_template_name, None);
+
+        let named = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--hf-chat-template-name",
+            "tool_use",
+        ]))
+        .unwrap();
+        assert_eq!(
+            named.model.hf_chat_template_name.as_deref(),
+            Some("tool_use")
+        );
+
+        let empty = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--hf-chat-template-name",
+            "",
+        ]))
+        .unwrap();
+        assert_eq!(empty.model.hf_chat_template_name, None);
     }
 
     #[test]

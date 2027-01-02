@@ -6,6 +6,7 @@ use serde_json::Value;
 
 mod default_filters;
 use self::default_filters::DefaultFilters;
+pub(super) use self::default_filters::summarize_undeclared;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ThinkingPolicy {
