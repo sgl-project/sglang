@@ -4,14 +4,24 @@ import unittest
 import torch
 
 from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.srt.utils import is_npu
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_npu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_npu_ci(est_time=10, suite="extra-a-test-npu")
+
+_DEVICE = "npu" if is_npu() else "cuda"
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA or HIP")
+@unittest.skipUnless(
+    torch.cuda.is_available() or is_npu(), "requires CUDA, HIP, or NPU"
+)
 class TestSwaPageFree(CustomTestCase):
     def test_resolve_and_clear_matches_reference(self):
         generator = torch.Generator().manual_seed(0)
@@ -43,11 +53,11 @@ class TestSwaPageFree(CustomTestCase):
                 for page in pages.tolist():
                     expected_mapping[page * page_size : (page + 1) * page_size] = 0
 
-                indices = torch.empty(num_pages * stride, dtype=dtype, device="cuda")[
+                indices = torch.empty(num_pages * stride, dtype=dtype, device=_DEVICE)[
                     ::stride
                 ]
                 indices.copy_(representatives)
-                mapping = mapping_cpu.cuda()
+                mapping = mapping_cpu.to(_DEVICE)
                 swa_pages, peers_mapped, page_mappings_valid = get_and_clear_swa_pages(
                     indices, mapping, page_size
                 )
@@ -69,10 +79,10 @@ class TestSwaPageFree(CustomTestCase):
                 representative = mapping_cpu.numel() - 2
                 expected_mapping = mapping_cpu.clone()
                 expected_mapping[4 * page_size : 5 * page_size] = 0
-                mapping = mapping_cpu.cuda()
+                mapping = mapping_cpu.to(_DEVICE)
 
                 swa_pages, peers_mapped, page_mappings_valid = get_and_clear_swa_pages(
-                    torch.tensor([representative], dtype=torch.int32, device="cuda"),
+                    torch.tensor([representative], dtype=torch.int32, device=_DEVICE),
                     mapping,
                     page_size,
                     check_page_mappings=check_page_mappings,
@@ -86,7 +96,7 @@ class TestSwaPageFree(CustomTestCase):
                 self.assertTrue(torch.equal(mapping.cpu(), expected_mapping))
 
     def test_debug_rejects_out_of_bounds(self):
-        mapping = torch.arange(33, device="cuda")
+        mapping = torch.arange(33, device=_DEVICE)
         expected_mapping = mapping.clone()
         for representative in (-1, 32, 33):
             with self.subTest(representative=representative):
@@ -94,7 +104,7 @@ class TestSwaPageFree(CustomTestCase):
                     AssertionError, "FULL page representative out of bounds"
                 ):
                     get_and_clear_swa_pages(
-                        torch.tensor([representative], device="cuda"), mapping, 4, True
+                        torch.tensor([representative], device=_DEVICE), mapping, 4, True
                     )
                 self.assertTrue(torch.equal(mapping, expected_mapping))
 
@@ -129,10 +139,10 @@ class TestSwaPageFree(CustomTestCase):
                 expected_mapping[
                     full_page * page_size : (full_page + 1) * page_size
                 ] = 0
-                mapping = mapping.cuda()
+                mapping = mapping.to(_DEVICE)
 
                 swa_pages, peers_mapped, page_mappings_valid = get_and_clear_swa_pages(
-                    torch.tensor([representative], device="cuda"),
+                    torch.tensor([representative], device=_DEVICE),
                     mapping,
                     page_size,
                     check_page_mappings=True,
