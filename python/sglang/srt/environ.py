@@ -1463,6 +1463,15 @@ class Envs:
     SGLANG_AITER_MEGA_RANK_SYNC = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
+    # Only for the older MegaMoEV2 API. Builds with forward(max_tokens=...)
+    # already select the fused routes automatically.
+    # Run MegaMoE calls whose DP-global max fits the aiter small-input runtimes
+    # through forward_small_m (needs AITER_MEGA_SMALL_M=1).
+    SGLANG_OPT_USE_AITER_MEGA_SMALL_M = EnvBool(False)
+    # Run extend steps through the aiter large-input path (needs AITER_MEGA_LARGE_M=1).
+    SGLANG_OPT_USE_AITER_MEGA_LARGE_M = EnvBool(False)
+    # Extend steps whose DP-global max is below this stay on the main path.
+    SGLANG_OPT_AITER_MEGA_LARGE_M_MIN_TOKENS = EnvInt(1024)
     # gfx950 DeepSeek-V4 aiter MegaMoE: route (gate, top-k, EPLB map, pad fill) in one Triton
     # launch, which on the fixed-slot decode instance also MXFP8-quantizes the MoE input for
     # MegaMoEV2.forward_prequant (layers/moe/mega_moe_dsv4_router.py). Routing is bit-equal.

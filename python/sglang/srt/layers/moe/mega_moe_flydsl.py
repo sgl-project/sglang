@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 
 _MORI_SHMEM_READY = False
 _MEGA_MOE_INSTANCE: dict = {}
+# The older bind_layer API assigns a slot per module (draft layers reuse ids).
+_LAYER_SLOTS: dict = {}
+_LAYER_SLOT_MARGIN = 8
 _is_gfx1250 = is_gfx1250_supported()
 # Large-input slots past the target stack's: an MTP stack shares its instance and
 # has one layer.
@@ -189,7 +192,7 @@ def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
     """Whether aiter routes this call to a small- or large-input kernel."""
     max_tokens = forward_kwargs.get("max_tokens")
     if max_tokens is None:
-        return False
+        return "use_large_m" in forward_kwargs
     # route_for: a small capacity that covers max_tokens, else the large route when
     # it is built, else staged.
     return max_tokens <= mega.small_m_mtpr or mega.large_m_available
@@ -304,12 +307,15 @@ def _get_or_build_mega_moe(
     _ensure_mori_shmem()
     backend = _import_aiter_megamoe()
     extra = {}
-    if _routes_per_call(backend.op):
+    routed = _routes_per_call(backend.op)
+    if routed:
         # routed builds every fused route the layout and capacity support.
         extra["routed"] = True
         # Slots cost memory only on a capacity that builds the large-input route.
         extra["large_m_state_slots"] = num_layers + _MTP_LAYER_SLOTS
-    else:
+    elif _large_m_enabled():
+        extra["large_m_state_slots"] = num_layers + _LAYER_SLOT_MARGIN
+    elif not envs.SGLANG_OPT_USE_AITER_MEGA_SMALL_M.get():
         logger.warning(
             "Aiter MegaMoE: this aiter's MegaMoEV2.forward takes no max_tokens, so "
             "every call runs the staged route"
@@ -339,9 +345,82 @@ def _get_or_build_mega_moe(
         )
         # Load every route's kernels now, on every rank together: a first-use load
         # mid-serving stalls the peers already waiting inside a MegaMoE kernel.
-        _MEGA_MOE_INSTANCE[key].preload_aot_bundles()
+        if routed or hasattr(_MEGA_MOE_INSTANCE[key], "preload_aot_bundles"):
+            _MEGA_MOE_INSTANCE[key].preload_aot_bundles()
         logger.info("Aiter MegaMoE: built capacity max_tok_per_rank=%d", capacity)
+    # The large-input path exists only on the full-capacity instance.
+    if (
+        not routed
+        and _large_m_enabled()
+        and not _MEGA_MOE_INSTANCE[(*shape_key, _mtpr())].large_m_available
+    ):
+        raise RuntimeError(
+            "SGLANG_OPT_USE_AITER_MEGA_LARGE_M is set but the aiter large-input path "
+            "is not available (is AITER_MEGA_LARGE_M=1 set?)"
+        )
     return _MEGA_MOE_INSTANCE[(*shape_key, mtpr)]
+
+
+def _large_m_enabled() -> bool:
+    return envs.SGLANG_OPT_USE_AITER_MEGA_LARGE_M.get()
+
+
+def _use_large_m(forward_batch: ForwardBatch | None) -> bool:
+    if not (
+        _large_m_enabled()
+        and forward_batch is not None
+        and not get_is_capture_mode()
+        and forward_batch.is_extend_in_batch
+    ):
+        return False
+    # Use the scheduler's raw all-gathered counts, which match on every rank;
+    # global_num_tokens_cpu is rewritten to [1] * dp when an idle rank runs a
+    # one-token extend.
+    gathered = forward_batch.original_global_num_tokens_cpu
+    width = dp_gather_width()
+    if width > 1 and len(gathered or ()) < width:
+        return False
+    min_tokens = envs.SGLANG_OPT_AITER_MEGA_LARGE_M_MIN_TOKENS.get()
+    return not (gathered and max(gathered) < min_tokens)
+
+
+def _small_m_tokens(mega, forward_batch) -> int:
+    """DP-global max rows when this call takes the small-input path, else 0."""
+    if not envs.SGLANG_OPT_USE_AITER_MEGA_SMALL_M.get() or forward_batch is None:
+        return 0
+    if mega.small_m_mtpr <= 0:
+        raise RuntimeError(
+            "SGLANG_OPT_USE_AITER_MEGA_SMALL_M is set but the aiter small-input path is "
+            "not available (is AITER_MEGA_SMALL_M=1 set?)"
+        )
+    if forward_batch.is_extend_in_batch:
+        return 0
+    # DP-gathered counts (or, in capture, the DP-synchronized graph bucket) are
+    # the same on every rank, so every EP rank makes the same choice.
+    global_num_tokens = get_dp_global_num_tokens()
+    if not global_num_tokens or len(global_num_tokens) < dp_gather_width():
+        return 0
+    max_tokens = max(global_num_tokens)
+    return max_tokens if max_tokens <= mega.small_m_mtpr else 0
+
+
+def _legacy_fused_paths(op_cls) -> bool:
+    return not _routes_per_call(op_cls) and (
+        _large_m_enabled() or envs.SGLANG_OPT_USE_AITER_MEGA_SMALL_M.get()
+    )
+
+
+def _bind_fused_paths(mega, layer, *, use_large_m: bool) -> None:
+    """Bind this layer's weights and protocol slot; one operator serves every path."""
+    if _large_m_enabled() and mega.large_m_available:
+        mega.set_large_m_enabled(use_large_m)
+    mega.bind_layer(
+        layer_slot=_LAYER_SLOTS.setdefault(id(layer), len(_LAYER_SLOTS)),
+        w1=layer._mega_w1,
+        w1_scale=layer._mega_w1_scale,
+        w2=layer._mega_w2,
+        w2_scale=layer._mega_w2_scale,
+    )
 
 
 def _get_or_build_mega_moe_gfx1250(
@@ -464,7 +543,9 @@ def forward_mega_moe(
         plan = _mega_call_plan(moe, num_tokens, forward_batch)
         fused_route = _takes_fused_route(plan[0], plan[2])
     shared_in = (
-        _shared_expert_input(moe, plan[0], hidden_states) if fused_route else None
+        _shared_expert_input(moe, plan[0], hidden_states)
+        if fused_route and _routes_per_call(type(plan[0]))
+        else None
     )
     if shared_in is not None:
         # aiter returns routed + shared.
@@ -559,7 +640,7 @@ def _shared_expert_fits_shared_in(moe: DeepseekV2MoE) -> bool:
 
 
 def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
-    """This call's instance, its MTPR and the route-bound kwargs of its forward."""
+    """This call's instance, its MTPR and the route arguments for binding or forward."""
     hidden_size = moe.config.hidden_size
     inter_dim = moe.config.moe_intermediate_size
     experts = moe.experts.num_experts
@@ -576,6 +657,14 @@ def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
         num_layers=moe.config.num_hidden_layers,
     )
     forward_kwargs = _row_bound_kwargs(mega, num_rows, selected_mtpr)
+    # Plan the older API here too: shared-stream overlap and forward_prequant
+    # must see the same route that the collective will run.
+    if _legacy_fused_paths(type(mega)) and not is_dsa_enable_prefill_cp():
+        small_m_tokens = _small_m_tokens(mega, forward_batch)
+        if small_m_tokens:
+            forward_kwargs = {"max_tokens": small_m_tokens}
+        elif _use_large_m(forward_batch):
+            forward_kwargs = {"use_large_m": True}
     return mega, selected_mtpr, forward_kwargs
 
 
@@ -717,8 +806,14 @@ def _run_mega_routed(
         assert x_in.shape[0] <= selected_mtpr, (
             f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
         )
-        _swap_layer_weights(mega, moe.experts)
-        _select_layer_slot(mega, _layer_slot(moe))
+        legacy = _legacy_fused_paths(type(mega))
+        if legacy:
+            _bind_fused_paths(
+                mega, moe.experts, use_large_m="use_large_m" in forward_kwargs
+            )
+        else:
+            _swap_layer_weights(mega, moe.experts)
+            _select_layer_slot(mega, _layer_slot(moe))
         # forward_prequant takes neither the route bound nor the shared expert
         prequant = (
             mega_prequant_inputs(mega, route, num_tokens)
@@ -729,8 +824,14 @@ def _run_mega_routed(
             output = mega.forward_prequant(
                 *prequant, topk_weights, topk_ids, slice_output=False
             )[:num_tokens]
+        elif legacy and "max_tokens" in forward_kwargs:
+            output = mega.forward_small_m(
+                x_in, topk_weights, topk_ids, slice_output=False, **forward_kwargs
+            )[:num_tokens]
         else:
-            if shared_in is not None:
+            if legacy:
+                forward_kwargs = {}  # use_large_m was consumed by bind_layer
+            elif shared_in is not None:
                 forward_kwargs = dict(forward_kwargs, shared_in=shared_in)
             output = mega.forward(
                 x_in,
