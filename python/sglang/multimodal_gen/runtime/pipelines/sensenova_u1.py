@@ -30,6 +30,7 @@ logger = init_logger(__name__)
 
 class SenseNovaU1Pipeline(ComposedPipelineBase):
     pipeline_name = "SenseNovaU1Pipeline"
+    supports_model_checksum = False
     pipeline_config_cls = SenseNovaU1PipelineConfig
     sampling_params_cls = SenseNovaU1SamplingParams
     _required_config_modules: list[str] = []

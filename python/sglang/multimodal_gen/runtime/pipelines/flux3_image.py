@@ -50,6 +50,7 @@ logger = init_logger(__name__)
 
 class Flux3ImagePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Flux3ImagePipeline"
+    supports_model_checksum = False
     pipeline_config_cls = Flux3ImagePipelineConfig
     sampling_params_cls = Flux3ImageSamplingParams
     _required_config_modules: list[str] = []

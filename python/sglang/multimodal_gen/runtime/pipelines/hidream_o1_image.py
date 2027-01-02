@@ -55,6 +55,7 @@ logger = init_logger(__name__)
 
 class HiDreamO1ImagePipeline(ComposedPipelineBase):
     pipeline_name = "HiDreamO1ImagePipeline"
+    supports_model_checksum = False
     pipeline_config_cls = HiDreamO1ImagePipelineConfig
     sampling_params_cls = HiDreamO1ImageSamplingParams
     _required_config_modules: list[str] = []

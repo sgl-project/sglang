@@ -65,6 +65,7 @@ class SanaVideo2TransformerLoader(ComponentLoader):
 
 class SanaVideo2Pipeline(ComposedPipelineBase):
     pipeline_name = "SanaVideo2Pipeline"
+    supports_model_checksum = False
     is_video_pipeline = True
     _required_config_modules: ClassVar[list[str]] = [
         "text_encoder",

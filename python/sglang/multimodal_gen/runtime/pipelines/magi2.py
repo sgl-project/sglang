@@ -55,6 +55,7 @@ _COMPONENT_DIRS: dict[str, str] = {
 
 class Magi2Pipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Magi2Pipeline"
+    supports_model_checksum = False
     is_video_pipeline = True
     pipeline_config_cls = Magi2PipelineConfig
     sampling_params_cls = Magi2SamplingParams

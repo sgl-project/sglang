@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 
 class Pi05Pipeline(ComposedPipelineBase):
     pipeline_name = "Pi05Pipeline"
+    supports_model_checksum = False
     pipeline_config_cls = Pi05PipelineConfig
     sampling_params_cls = Pi05SamplingParams
     _required_config_modules: list[str] = []
