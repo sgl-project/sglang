@@ -550,6 +550,29 @@ def _stream_fields(template, text):
 
 
 class ResponseEventStreamTest(CustomTestCase):
+    def test_end_anchor_before_chunk_final_newline(self):
+        """A newline at a chunk boundary must not close a field and discard its first line."""
+        first, second = "firstEND\n", "secondEND"
+        cases = (
+            ("$", first + second),
+            ("(?=$)", first + second),
+            ("END$", first + "second"),
+            (r"(?=\n\Z)", first + second),
+        )
+        for pattern, expected in cases:
+            with self.subTest(pattern=pattern):
+                spec = {"start_anchor": "[BEGIN]", "fields": {"content": {"close_pattern": pattern}}}
+                stream = ResponseParser(spec, prefix="")
+                events = stream.feed(first)
+                self.assertNotIn("region_close", [event["type"] for event in events])
+                stream.feed(second)
+                self.assertEqual(stream.finalize()[0], {"content": expected})
+
+        # A multiline anchor really does close the field at the first newline.
+        spec = {"start_anchor": "[BEGIN]", "fields": {"content": {"close_pattern": "(?m)$"}}}
+        events = ResponseParser(spec, prefix="").feed("first\n")
+        self.assertEqual([e["value"] for e in events if e["type"] == "region_close"], ["first"])
+
     def test_stream_matches_whole_string_all_templates_fixed_chunking(self):
         """For every fixed chunking step we try, the streamed finalize()
         output must equal the whole-string parse. Regression coverage for
