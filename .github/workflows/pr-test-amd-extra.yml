@@ -64,6 +64,11 @@ on:
         required: false
         type: boolean
         default: false
+      pr_image:
+        description: "Run on a PR's Dockerfile images: the AMD_CI_PR_IMAGE prefix PR Test (AMD) logs"
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       ref:
@@ -96,10 +101,16 @@ on:
         required: false
         type: boolean
         default: false
+      pr_image:
+        description: "Run on a PR's Dockerfile images: the AMD_CI_PR_IMAGE prefix PR Test (AMD) logs"
+        required: false
+        type: string
+        default: ''
 
 env:
   AITER_COMMIT_OVERRIDE: ${{ inputs.aiter_ref }}
   AMD_CI_IMAGE: ${{ inputs.amd_ci_image }}
+  AMD_CI_PR_IMAGE: ${{ inputs.pr_image }}
   DOCKERHUB_AMD_USERNAME: ${{ secrets.DOCKERHUB_AMD_USERNAME }}
   DOCKERHUB_AMD_TOKEN: ${{ secrets.DOCKERHUB_AMD_TOKEN }}
 
