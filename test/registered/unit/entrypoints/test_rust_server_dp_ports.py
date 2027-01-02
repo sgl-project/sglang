@@ -45,6 +45,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
         ),
         page_size=16,
         tree_cache=None,
+        _mm_processor=None,
         rust_server_tokenizer_path=lambda: "tokenizer",
         tokenizer=None,
         max_total_num_tokens=1024,

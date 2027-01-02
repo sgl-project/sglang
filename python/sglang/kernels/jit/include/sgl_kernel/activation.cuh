@@ -164,6 +164,13 @@ SGL_DEVICE float gelu_tanh(float x) {
   }
 }
 
+/// \brief QuickGELU: x * sigmoid(1.702 * x).
+template <bool kFastMath = true>
+SGL_DEVICE float quick_gelu(float x) {
+  constexpr float kAlpha = 1.702f;
+  return x * sigmoid<kFastMath>(kAlpha * x);
+}
+
 /// \brief softplus(x) = log(1 + e^x).
 template <bool kFastMath = true>
 SGL_DEVICE float softplus(float x) {
@@ -237,7 +244,7 @@ SGL_DEVICE float sqrt_softplus(float x) {
 /// \brief relu2(x) = max(x, 0)^2. No transcendental, so both modes are equal.
 template <bool kFastMath = true>
 SGL_DEVICE float relu2(float x) {
-  const auto r = fmaxf(x, 0.0f);
+  const auto r = x < 0.0f ? 0.0f : x;
   return r * r;
 }
 

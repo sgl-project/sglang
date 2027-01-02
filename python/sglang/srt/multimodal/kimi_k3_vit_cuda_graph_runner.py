@@ -112,7 +112,12 @@ class KimiK3ViTCudaGraphRunner:
         graph = torch.cuda.CUDAGraph()
         if self._graph_memory_pool is None:
             self._graph_memory_pool = get_or_create_global_graph_memory_pool(torch.cuda)
-        with torch.cuda.graph(graph, pool=self._graph_memory_pool):
+        with torch.cuda.graph(
+            graph,
+            pool=self._graph_memory_pool,
+            # Captured while serving: background CUDA threads may run meanwhile.
+            capture_error_mode="thread_local",
+        ):
             outputs = self.tower._forward_eager(
                 input_buffer,
                 grid_thws,

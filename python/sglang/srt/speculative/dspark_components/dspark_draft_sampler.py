@@ -123,6 +123,8 @@ class DsparkDraftSampler:
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
         self._vp_shard = DsparkVpShard.for_head(self.model.lm_head)
+        # Plugin samplers take a TP rank's shard of the step logits, not a VP rank's.
+        is_vp_sharded_accept = sharded_accept and self._vp_shard is not None
         if self._vp_shard is not None and not (
             self._vp_shard.spans_replicas
             and self.markov_head is not None
@@ -188,7 +190,7 @@ class DsparkDraftSampler:
             ),
             specialize=acceptance_estimator is None
             and self.vp_size == 1
-            and not self.sharded_accept,
+            and not is_vp_sharded_accept,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits: Optional[torch.Tensor] = (

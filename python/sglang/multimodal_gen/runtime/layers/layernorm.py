@@ -5,6 +5,7 @@
 """Custom normalization layers."""
 
 import functools
+import weakref
 from typing import Optional, Tuple, Union
 
 import torch
@@ -79,6 +80,21 @@ if _is_musa:
 if USE_AITER:
     from aiter import rmsnorm2d_fwd as rms_norm
     from aiter import rmsnorm2d_fwd_with_add as fused_add_rms_norm
+
+
+def _aiter_rmsnorm_reads_strided_rows(x_2d: torch.Tensor) -> bool:
+    # aiter's HIP rmsnorm reads input.stride(0) and moves rows in 16-byte vectors;
+    # it serves 2-byte dtypes with hidden <= 8192 and hidden % 8 == 0 (opus does the rest).
+    hidden = x_2d.shape[-1]
+    return (
+        x_2d.stride(-1) == 1
+        and hidden <= 8192
+        and hidden % 8 == 0
+        and x_2d.stride(0) % 8 == 0
+        and x_2d.stride(0) < 2**31
+        and x_2d.data_ptr() % 16 == 0
+    )
+
 
 if _is_xpu:
     from sgl_kernel import fused_inplace_qknorm_rope
@@ -318,7 +334,7 @@ class RMSNorm(CustomOp):
         x_2d = x.reshape(
             -1, shape[-1]
         )  # (bs, seq_len, hidden_size) -> (bs*seq_len, hidden_size)
-        if not x_2d.is_contiguous():
+        if residual is not None or not _aiter_rmsnorm_reads_strided_rows(x_2d):
             x_2d = x_2d.contiguous()
 
         if residual is not None:
@@ -557,6 +573,11 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         if torch.is_grad_enabled():
             return param.float().to(device=device)
 
+        # Inference tensors do not track a version counter and can be mutated
+        # in place under inference_mode, so caching them is never sound.
+        if param.is_inference():
+            return param.detach().to(device=device, dtype=torch.float32)
+
         key = (
             param.data_ptr(),
             param._version,
@@ -565,12 +586,21 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
             param.dtype,
         )
         cache = self.__dict__.get(attr)
-        if cache is not None and cache[0] == key:
+        if cache is not None and cache[0] == key and cache[2]() is param:
             return cache[1]
 
         fp32_param = param.detach().to(device=device, dtype=torch.float32)
-        self.__dict__[attr] = (key, fp32_param)
+        self.__dict__[attr] = (key, fp32_param, weakref.ref(param))
         return fp32_param
+
+    def _apply(self, fn, recurse=True):
+        out = super()._apply(fn, recurse=recurse)
+        # .to()/.cuda() replace param.data in place; the allocator may reuse a
+        # freed address with version 0, which the (data_ptr, version) key
+        # alone cannot distinguish from the cached entry.
+        self.__dict__.pop("_weight_fp32_cache", None)
+        self.__dict__.pop("_bias_fp32_cache", None)
+        return out
 
     def forward_native(self, inputs: torch.Tensor) -> torch.Tensor:
         origin_dtype = inputs.dtype

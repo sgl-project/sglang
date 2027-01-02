@@ -180,6 +180,15 @@ class WatchdogRaw:
             self.parent_process.send_signal(signal.SIGQUIT)
 
 
+def is_expected_drain_exit(exitcode: Optional[int]) -> bool:
+    """Return True for exit codes consistent with a clean SIGTERM drain
+    (0, positive codes, or -SIGTERM), False for fatal signals such as
+    -SIGKILL/-SIGSEGV/-SIGABRT or an unknown (None) exit code."""
+    if exitcode is None:
+        return False
+    return exitcode >= 0 or exitcode == -signal.SIGTERM
+
+
 class SubprocessWatchdog:
     """Monitors subprocess liveness and triggers SIGQUIT when a crash is detected.
 
@@ -196,10 +205,12 @@ class SubprocessWatchdog:
         processes: List[Process],
         process_names: Optional[List[str]] = None,
         interval: float = 1.0,
+        ignore_exits: Optional[Callable[[Optional[int]], bool]] = None,
     ):
         self._processes = processes
         self._names = process_names or [f"process_{i}" for i in range(len(processes))]
         self._interval = interval
+        self._ignore_exits = ignore_exits
         self._stop_event = threading.Event()
         self._stop_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -230,14 +241,21 @@ class SubprocessWatchdog:
 
     def _check_processes(self) -> bool:
         for proc, name in zip(self._processes, self._names):
-            if proc.is_alive() or proc.exitcode == 0:
+            if proc.is_alive():
+                continue
+            code = proc.exitcode
+            if code is None or code == 0:
+                continue
+            if self._ignore_exits is not None and self._ignore_exits(code):
                 continue
 
             logger.error(
                 f"Subprocess {name} (pid={proc.pid}) crashed "
-                f"with exit code {proc.exitcode}. "
+                f"with exit code {code}. "
                 f"Triggering SIGQUIT for cleanup..."
             )
+            if self._ignore_exits is not None and self._ignore_exits(code):
+                continue
             os.kill(os.getpid(), signal.SIGQUIT)
             return True
         return False
