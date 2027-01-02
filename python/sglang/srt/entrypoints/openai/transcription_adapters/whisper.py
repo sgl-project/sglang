@@ -261,7 +261,9 @@ class WhisperAdapter(TranscriptionAdapter):
         usage: TranscriptionUsage,
     ) -> TranscriptionVerboseResponse:
         output_ids = ret.get("output_ids", [])
-        parsed_text, segments = self._parse_segments(output_ids, tokenizer)
+        parsed_text, segments = self._parse_segments(
+            output_ids, tokenizer, time_limit_s=request.audio_duration_s
+        )
         return TranscriptionVerboseResponse(
             # Pass None through when fused auto-detect failed to parse a
             # language — the client should see detection-failed, not a silent
@@ -284,12 +286,19 @@ class WhisperAdapter(TranscriptionAdapter):
         usage: TranscriptionUsage,
     ) -> TranscriptionVerboseResponse:
         segments: list[TranscriptionSegment] = []
-        for ret, offset_s in zip(rets, chunk_offsets_s):
+        for i, (ret, offset_s) in enumerate(zip(rets, chunk_offsets_s)):
+            # Energy-aware cuts can end a chunk before the 30 s decoder window.
+            end_s = (
+                chunk_offsets_s[i + 1]
+                if i + 1 < len(chunk_offsets_s)
+                else request.audio_duration_s
+            )
             _, part_segments = self._parse_segments(
                 ret.get("output_ids", []),
                 tokenizer,
                 time_offset_s=offset_s,
                 seg_id_start=len(segments),
+                time_limit_s=end_s,
             )
             segments.extend(part_segments)
         return TranscriptionVerboseResponse(
@@ -309,6 +318,7 @@ class WhisperAdapter(TranscriptionAdapter):
         tokenizer,
         time_offset_s: float = 0.0,
         seg_id_start: int = 0,
+        time_limit_s: float = 0.0,
     ) -> tuple[str, List[TranscriptionSegment]]:
         """Parse Whisper timestamp tokens from *output_ids* into segments.
 
@@ -323,7 +333,8 @@ class WhisperAdapter(TranscriptionAdapter):
         ``time_offset_s`` / ``seg_id_start`` shift segment times and ids for
         audio that was split into chunks — timestamp tokens are relative to
         the chunk's own 30 s window, so each chunk's segments are offset by
-        the chunk's start time within the original audio.
+        the chunk's start time within the original audio. A positive
+        ``time_limit_s`` is the absolute end of the input audio for this chunk.
         """
         eos_token_id = getattr(tokenizer, "eos_token_id", 50257)
         ts_base = WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID
@@ -339,6 +350,9 @@ class WhisperAdapter(TranscriptionAdapter):
         for token_id in output_ids:
             if token_id >= ts_base:
                 timestamp = (token_id - ts_base) * ts_step + time_offset_s
+                if time_limit_s > 0:
+                    timestamp = min(timestamp, time_limit_s)
+                timestamp = max(current_start, timestamp)
 
                 if current_text_tokens:
                     seg_text = tokenizer.decode(
