@@ -1,4 +1,4 @@
-"""SM120 gate_up GEMM with SwiGLU fused into its epilogue (quack).
+"""SM120 and SM100 / SM90 gate_up GEMM with SwiGLU fused into its epilogue (quack).
 
 The activation reads the fp32 accumulator, so gate and up are not rounded to bf16
 first, unlike ``SiluAndMul`` after a separate GEMM.
@@ -75,5 +75,68 @@ def quack_swiglu_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         persistent=True,
         is_dynamic_persistent=True,
         concat_layout=("B",),
+    )
+    return out
+
+
+# B200 / B300 sweep, quack's default SM10x config: batches whose cluster tiles fill
+# less than 3/4 of the waves they take lose 8-40 % to cuBLAS + silu_and_mul.
+_MIN_PREFILL_WAVE_EFFICIENCY = 0.75
+# A last wave under 1/10 full still costs a whole wave. QuACK's ~1/8 lead per full
+# wave only absorbs that over 8+ waves; below that such batches lose 2-20 %.
+_MIN_PREFILL_LAST_WAVE_FILL = 0.1
+_MIN_PREFILL_WAVES_FOR_SHORT_LAST_WAVE = 8
+
+
+@cache_once
+def _prefill_tiling(device_index: int) -> tuple[int, int, int]:
+    """(tile_m, tile_n, clusters resident per wave) of the prefill op's config."""
+    from quack.gemm_config import default_config
+
+    config = default_config(torch.device("cuda", device_index))
+    clusters = current_arch().num_sms // (config.cluster_m * config.cluster_n)
+    return config.tile_m, config.tile_n, clusters
+
+
+def quack_swiglu_gemm_prefill_fills_waves(
+    x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Whether the prefill op's tiles keep the GPU busy enough to beat the unfused
+    path. Measured on SM10x only; SM90 is not gated."""
+    if not current_arch().is_sm(10):
+        return True
+    return _prefill_fills_waves(x.shape[0], weight.shape[0], x.device.index)
+
+
+@cache_once
+def _prefill_fills_waves(m: int, n: int, device_index: int) -> bool:
+    # Cached: every MLP of a step asks with the same shape.
+    tile_m, tile_n, clusters = _prefill_tiling(device_index)
+    tiles = ceil_div(m, tile_m) * ceil_div(n, tile_n)
+    waves = ceil_div(tiles, clusters)
+    if tiles < _MIN_PREFILL_WAVE_EFFICIENCY * waves * clusters:
+        return False
+    last_wave_tiles = tiles - (waves - 1) * clusters
+    return (
+        last_wave_tiles >= _MIN_PREFILL_LAST_WAVE_FILL * clusters
+        or waves >= _MIN_PREFILL_WAVES_FOR_SHORT_LAST_WAVE
+    )
+
+
+def quack_swiglu_gemm_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """SM100 / SM90 prefill path: quack's default config (no runtime autotuning, so it is
+    safe under CUDA-graph capture). It only wins at prefill sizes; DualGemm gates
+    it by ``QUACK_PREFILL_MIN_TOKENS`` and to the modes ``ForwardMode.is_prefill_cuda_graph()``
+    covers."""
+    from quack.gemm_interface import gemm_act
+
+    # concat_layout=("B",): weight rows are [gate; up], as MergedColumnParallelLinear stores them.
+    _, out = gemm_act(
+        x,
+        weight.T,
+        activation="swiglu",
+        store_preact=False,
+        concat_layout=("B",),
+        tuned=False,
     )
     return out
