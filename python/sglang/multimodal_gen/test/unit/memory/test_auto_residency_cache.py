@@ -75,6 +75,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.warmup import request_builder
 from sglang.multimodal_gen.runtime.warmup import server as server_warmup
 from sglang.multimodal_gen.test.unit.memory._helpers import _FakeDeviceModule
@@ -256,10 +257,22 @@ def _resident_report(
     )
 
 
-def test_cache_key_exclusion_list_model_metadata_and_dirty_git_bypass(tmp_path):
+def _enable_cuda_startup_gate(monkeypatch) -> None:
+    """Exercise the real default-on auto_residency_args_skip_reason on CPU CI."""
+    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
+    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
+    monkeypatch.setattr(
+        auto_tune_module, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+
+
+def test_cache_key_exclusion_list_model_metadata_and_dirty_git_bypass(
+    tmp_path, monkeypatch
+):
     """Excluded non-compute ServerArgs stay key-invariant, any non-excluded
     flag or model metadata change invalidates the key, and dirty git trees
     bypass caching."""
+    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ", raising=False)
     model_dir = _make_model_dir(tmp_path)
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -320,6 +333,12 @@ def test_cache_key_exclusion_list_model_metadata_and_dirty_git_bypass(tmp_path):
     k_hw = compute_calibration_cache_key(base, runtime_hw=changed_hw, repo_root=repo)
     assert k_hw.cache_key != k_base.cache_key
 
+    # Toggling mapped O_DIRECT streaming alters unified-memory measurements.
+    monkeypatch.setenv("SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ", "1")
+    k_direct = compute_calibration_cache_key(base, runtime_hw=_TEST_HW, repo_root=repo)
+    assert k_direct.cache_key != k_base.cache_key
+    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ", raising=False)
+
     # Modifying a checkpoint metadata file changes the key without reading weights.
     (model_dir / "transformer" / "config.json").write_text('{"num_layers": 8}')
     k_meta = compute_calibration_cache_key(base, runtime_hw=_TEST_HW, repo_root=repo)
@@ -347,7 +366,14 @@ def test_atomic_json_roundtrip_permissions_corrupt_fail_closed_and_invalidation(
     and path traversal, fail closed on corruption, and delete cleanly."""
     key = "a" * 32
     records = [
-        _record(num_inference_steps=4),
+        msgspec.structs.replace(
+            _record(num_inference_steps=4),
+            baseline_reserved_bytes=2 * GIB_BYTES,
+            phase_prefetched_components={"0:encode": ("dit",)},
+            phase_full_weight_transition_components={"1:denoise": ("dit",)},
+            step_duration_ms_by_stage={"DenoisingStage": (700.0, 600.0, 600.0, 600.0)},
+            stage_iterations={"DenoisingStage": (4, 20)},
+        ),
         _record(width=1280, height=720, num_frames=81, num_inference_steps=4),
         _record(num_inference_steps=2),
     ]
@@ -472,6 +498,7 @@ def test_multi_rank_veto_and_dp_mixed_hit_miss_restart(tmp_path, monkeypatch):
     a DP=2 mixed hit/miss restart fans out through AsyncSchedulerClient, runs
     remaining probes on both replicas, discards the hitting replica's staged
     cache records, and saves fresh measurements on both replicas."""
+    _enable_cuda_startup_gate(monkeypatch)
     monkeypatch.setenv("SGLANG_AUTO_RESIDENCY_CACHE", "1")
     key = "c" * 32
     probe_a = _record(num_inference_steps=4)
@@ -557,19 +584,12 @@ def test_multi_rank_veto_and_dp_mixed_hit_miss_restart(tmp_path, monkeypatch):
         return OutputBatch()
 
     client._forward_one = forward_one
+    assert server_warmup.auto_residency_skip_reason(args) is None
 
-    with (
-        patch.object(
-            request_builder,
-            "get_model_sampling_defaults",
-            return_value=_VIDEO_DEFAULTS,
-        ),
-        patch.object(
-            request_builder, "auto_residency_args_skip_reason", return_value=None
-        ),
-        patch.object(
-            server_warmup, "auto_residency_args_skip_reason", return_value=None
-        ),
+    with patch.object(
+        request_builder,
+        "get_model_sampling_defaults",
+        return_value=_VIDEO_DEFAULTS,
     ):
         asyncio.run(server_warmup.run_async_client_warmup(args, client.forward))
         apply_res = asyncio.run(client.forward(AutoResidencyReq(action="apply")))
@@ -586,62 +606,88 @@ def test_multi_rank_veto_and_dp_mixed_hit_miss_restart(tmp_path, monkeypatch):
         assert saved.records[1].peak_allocated_bytes == 15 * GIB_BYTES
 
 
-@pytest.mark.parametrize(
-    "cache_enabled,check_status,expected_sequence",
-    [
-        (True, PLACEMENT_STATUS_CACHE_HIT, [((832, 480, 17), 4), "check_cache"]),
-        (
-            True,
-            PLACEMENT_STATUS_CACHE_MISS,
-            [
-                ((832, 480, 17), 4),
-                "check_cache",
-                ((1280, 720, 81), 4),
-                ((832, 480, 17), 2),
-            ],
-        ),
-        (
-            False,
-            PLACEMENT_STATUS_CACHE_HIT,
-            [((832, 480, 17), 4), ((1280, 720, 81), 4), ((832, 480, 17), 2)],
-        ),
-    ],
-    ids=["cache-hit-skips-b-c", "cache-miss-runs-b-c", "cache-disabled-runs-all"],
-)
-def test_warmup_splits_probe_a_check_cache_and_remaining_probes(
-    monkeypatch, cache_enabled, check_status, expected_sequence
-):
-    """Initial auto-residency warmup builds real probes via build_warmup_reqs,
-    runs Probe A, queries check_cache, and skips Probes B/C only on a hit."""
-    monkeypatch.setenv("SGLANG_AUTO_RESIDENCY_CACHE", "1" if cache_enabled else "0")
+def test_warmup_splits_probe_a_check_cache_and_remaining_probes(tmp_path, monkeypatch):
+    """Real default-on startup warmup builds probes via build_warmup_reqs,
+    seeds the disk cache on miss, skips Probes B/C on a warm restart hit,
+    and runs all probes without check_cache when caching is disabled."""
+    _enable_cuda_startup_gate(monkeypatch)
+    key = "f" * 32
     args = _warmup_args(task_type=ModelTaskType.T2V)
-    events: list[object] = []
+    assert server_warmup.auto_residency_skip_reason(args) is None
 
-    async def forward(item, **_kwargs):
-        if isinstance(item, AutoResidencyReq):
-            events.append(item.action)
-            return OutputBatch(output={"status": check_status})
-        events.append(
-            ((item.width, item.height, item.num_frames), item.num_inference_steps)
+    def run_startup(
+        cache_enabled: bool,
+    ) -> tuple[list[object], list[WarmupMemoryRecord]]:
+        monkeypatch.setenv("SGLANG_AUTO_RESIDENCY_CACHE", "1" if cache_enabled else "0")
+        events: list[object] = []
+        recorded: list[WarmupMemoryRecord] = []
+        seen_records: list[list[WarmupMemoryRecord]] = []
+        ctrl, _, _ = _make_controller(
+            cache_root=tmp_path,
+            resolve_cache_key=lambda: CacheKeyResolution(cache_key=key),
+            reports=[_resident_report()],
+            modes={"vae": RESIDENT},
+            workload=DefaultWorkload(1280, 720, 81, 35),
+            seen_records=seen_records,
         )
-        return OutputBatch()
 
-    with (
-        patch.object(
+        async def forward(item, **_kwargs):
+            if isinstance(item, AutoResidencyReq):
+                events.append(item.action)
+                if item.action == "check_cache":
+                    return ctrl.check_cache_round(recorded)
+                if item.action == "apply":
+                    return ctrl.apply_round(recorded)
+                raise AssertionError(f"Unexpected action: {item.action}")
+            events.append(
+                ((item.width, item.height, item.num_frames), item.num_inference_steps)
+            )
+            ctrl.discard_pending_cache_hit()
+            recorded.append(
+                _record(
+                    width=item.width,
+                    height=item.height,
+                    num_frames=item.num_frames,
+                    num_inference_steps=item.num_inference_steps,
+                )
+            )
+            return OutputBatch()
+
+        with patch.object(
             request_builder,
             "get_model_sampling_defaults",
             return_value=_VIDEO_DEFAULTS,
-        ),
-        patch.object(
-            request_builder, "auto_residency_args_skip_reason", return_value=None
-        ),
-        patch.object(
-            server_warmup, "auto_residency_args_skip_reason", return_value=None
-        ),
-    ):
-        asyncio.run(server_warmup.run_async_client_warmup(args, forward))
+        ):
+            asyncio.run(server_warmup.run_async_client_warmup(args, forward))
+            asyncio.run(server_warmup.maybe_apply_auto_residency(args, forward))
+        return events, seen_records[0]
 
-    assert events == expected_sequence
+    # 1. Cold seed: Probe A -> check_cache (miss) -> Probes C & B -> apply saves cache.
+    cold_events, cold_planned = run_startup(cache_enabled=True)
+    assert cold_events == [
+        ((832, 480, 17), 4),
+        "check_cache",
+        ((1280, 720, 81), 4),
+        ((832, 480, 17), 2),
+        "apply",
+    ]
+    assert len(cold_planned) == 3
+    assert calibration_cache_entry_path(key, rank=0, cache_root=tmp_path).exists()
+
+    # 2. Warm restart: Probe A -> check_cache (hit) skips B/C; apply still plans on 3 records.
+    warm_events, warm_planned = run_startup(cache_enabled=True)
+    assert warm_events == [((832, 480, 17), 4), "check_cache", "apply"]
+    assert len(warm_planned) == 3
+
+    # 3. Cache disabled: all 3 probes run without sending check_cache.
+    disabled_events, disabled_planned = run_startup(cache_enabled=False)
+    assert disabled_events == [
+        ((832, 480, 17), 4),
+        ((1280, 720, 81), 4),
+        ((832, 480, 17), 2),
+        "apply",
+    ]
+    assert len(disabled_planned) == 3
 
 
 def test_startup_cache_lifecycle_save_reuse_and_rollback_invalidation(tmp_path):
@@ -838,6 +884,7 @@ def test_gpu_worker_oom_recovery_propagates_cache_invalidation(tmp_path, monkeyp
     assert worker.apply_auto_residency().output["status"] == PLACEMENT_STATUS_SKIPPED
     assert worker._auto_residency.active_cache_key == key
     assert len(worker._auto_residency_warmup_records) == 3
+    assert len(worker._auto_residency_last_round_records) == 3
 
     worker._runtime_residency.calibrate(
         worker._auto_residency_warmup_records,

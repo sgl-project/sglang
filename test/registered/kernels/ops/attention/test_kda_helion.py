@@ -1079,6 +1079,36 @@ def test_prefill_diagonal_uses_midpoint_gate_anchor(is_varlen: bool) -> None:
     torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
 
 
+@pytest.mark.parametrize("is_varlen", [False, True])
+def test_prefill_unbounded_gate_strong_decay(is_varlen: bool) -> None:
+    """Decay past +/-126 within a diagonal block must still forget old keys."""
+    torch.manual_seed(0)
+    tokens, heads, dim = 32, 1, 32
+    q = torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    gate = torch.full((1, tokens, heads, dim), -40.0, device="cuda")
+    beta = torch.rand(1, tokens, heads, device="cuda")
+    state = torch.zeros(1, heads, dim, dim, device="cuda")
+    cu_seqlens = (
+        torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+        if is_varlen
+        else None
+    )
+
+    _compare_prefill(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state,
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
+    )
+
+
 def test_fp16_preactivated_gate_with_bf16_state_contract() -> None:
     torch.manual_seed(1213)
     batch, tokens, heads, key_dim, value_dim = 1, 17, 1, 32, 32

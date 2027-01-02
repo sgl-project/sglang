@@ -513,6 +513,11 @@ def compute_calibration_cache_key(
         "model": _collect_model_fingerprint(server_args),
         "code": code_section,
         "runtime_hw": runtime_hw_section,
+        "env": {
+            "disable_mapped_direct_read": bool(
+                envs.SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ
+            ),
+        },
         "server_args": _serialize_server_args_for_key(server_args),
     }
     canonical = msgspec.json.encode(payload, order="deterministic")
