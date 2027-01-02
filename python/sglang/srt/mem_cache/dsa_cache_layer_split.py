@@ -39,6 +39,7 @@ from sglang.kernels.ops.kvcache import dsa_index_k_cache
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.dsa_layer_broadcast import broadcast_layer_pages
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -119,6 +120,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             self.remote_layer_id = None
 
     def get_broadcastable_buffer(self, layer_id: int) -> torch.Tensor:
+        self.pool._refresh_broadcast_plan()
         if self.remote_layer_id != layer_id:
             local_idx = layer_id - self.pool.start_layer
             src_tensor = (
@@ -128,6 +130,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 self.remote_buffer,
                 layer_id,
                 src_tensor=src_tensor,
+                rows_per_page=1,
             )
             self.remote_layer_id = layer_id
         return self.remote_buffer
@@ -161,6 +164,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.layer_shard_size = layer_shard_size
         self.layer_shard_enabled = True
         self.layer_broadcast_comm = None
+        self._layer_broadcast_plan = None
         super().__init__(*args, **kwargs)
         # First global layer index owned by this rank (used by PD transfer to
         # label the contiguous owned-buffer range).
@@ -203,6 +207,27 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
     # ---- broadcast plumbing -----------------------------------------------
 
+    def _refresh_broadcast_plan(self) -> None:
+        from sglang.srt.model_executor.forward_context import (
+            get_attn_backend,
+            has_forward_context,
+        )
+
+        plan = None
+        if has_forward_context():
+            backend = get_attn_backend()
+            backend = getattr(backend, "full_attn_backend", backend)
+            plan = getattr(
+                getattr(backend, "forward_metadata", None), "layer_broadcast_plan", None
+            )
+        if plan is self._layer_broadcast_plan:
+            return
+        # Join an old prefetch before replacing its page set or scratch bytes.
+        self._finalize_pending_kv_broadcast(set_remote_layer_id=False)
+        self.remote_kv_layer_id = None
+        self.index_key_cache.remote_layer_id = None
+        self._layer_broadcast_plan = plan
+
     def _init_layer_broadcast_comm(self) -> None:
         cp_group = get_parallel().attn_cp_group
         if cp_group.world_size <= 1 or cp_group.get_available_pynccl_comm() is None:
@@ -230,12 +255,39 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_id: int,
         src_tensor: Optional[torch.Tensor] = None,
         use_layer_broadcast_comm: bool = False,
+        rows_per_page: Optional[int] = None,
     ) -> torch.Tensor:
         owner_rank = self._get_layer_owner_rank(layer_id)
         if self.layer_shard_rank == owner_rank:
             assert src_tensor is not None
-            if tensor.data_ptr() != src_tensor.data_ptr():
-                tensor.copy_(src_tensor)
+        else:
+            src_tensor = None
+
+        def transfer(broadcast):
+            # BCG attention/indexer breaks execute eagerly and can select live
+            # pages on every replay. A caller inside an actual CUDA capture
+            # must keep the shape-independent full-buffer path: capturing the
+            # page indices here would freeze the capture batch's addresses.
+            compact = self._layer_broadcast_plan is not None and not (
+                tensor.is_cuda and torch.cuda.is_current_stream_capturing()
+            )
+            if compact:
+                broadcast_layer_pages(
+                    tensor,
+                    src_tensor,
+                    self._layer_broadcast_plan,
+                    rows_per_page=self.page_size
+                    if rows_per_page is None
+                    else rows_per_page,
+                    broadcast=broadcast,
+                )
+            else:
+                if (
+                    src_tensor is not None
+                    and tensor.data_ptr() != src_tensor.data_ptr()
+                ):
+                    tensor.copy_(src_tensor)
+                broadcast(tensor)
 
         cp_group = get_parallel().attn_cp_group
         comm = (
@@ -250,10 +302,12 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             # stale remote buffers, corrupting layer-split attention. Mirror the
             # standard usage in parallel_state.py.
             with comm.change_state(enable=True):
-                comm.broadcast(tensor, src=owner_rank)
+                transfer(lambda payload: comm.broadcast(payload, src=owner_rank))
         else:
-            torch.distributed.broadcast(
-                tensor, src=owner_rank, group=cp_group.cpu_group
+            transfer(
+                lambda payload: torch.distributed.broadcast(
+                    payload, src=owner_rank, group=cp_group.cpu_group
+                )
             )
         return tensor
 
@@ -416,6 +470,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         finish loading this layer, since the caller has only waited for the
         layers it has already read.
         """
+        self._refresh_broadcast_plan()
         if self.remote_kv_layer_id == layer_id:
             return
         if self.pending_remote_kv_broadcast:
@@ -454,6 +509,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.pending_remote_kv_broadcast = True
 
     def _get_broadcastable_kv_buffer(self, layer_id: int) -> torch.Tensor:
+        self._refresh_broadcast_plan()
         if self.pending_remote_kv_broadcast:
             self._finalize_pending_kv_broadcast(
                 set_remote_layer_id=self.pending_remote_kv_layer_id == layer_id
