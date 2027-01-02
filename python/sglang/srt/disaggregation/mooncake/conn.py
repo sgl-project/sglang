@@ -4500,7 +4500,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             self._run_one_probe_pass()
 
-    def _registration(self) -> KVArgsRegisterInfo:
+    def _registration(self, send_aux_item_lens: bool = False) -> KVArgsRegisterInfo:
         """This decode rank as a prefill rank will see it."""
         if self.enable_staging and self._staging_ctx.allocator is not None:
             staging_base_ptr = self._staging_ctx.allocator.get_base_ptr()
@@ -4519,7 +4519,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             layout=PeerLayout(
                 aux_item_lens=(
                     list(self.kv_args.aux_item_lens)
-                    if self.exchange_aux_item_lens
+                    if self.exchange_aux_item_lens or send_aux_item_lens
                     else None
                 ),
                 # Note(shangming): No need to add pp rank here since decode pp size should be equal to prefill pp size or 1
@@ -4546,13 +4546,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ),
         )
 
-    def build_receiver_registration_message(self) -> List[bytes]:
-        return mooncake_legacy.encode_register(self._registration())
+    def build_receiver_registration_message(
+        self, send_aux_item_lens: bool = False
+    ) -> List[bytes]:
+        return mooncake_legacy.encode_register(self._registration(send_aux_item_lens))
 
-    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+    def build_registration_frames(
+        self, *, version: WireVersion, send_aux_item_lens: bool = False
+    ) -> List[bytes]:
         if version.header_ver == 0:
-            return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+            return self.build_receiver_registration_message(send_aux_item_lens)
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(send_aux_item_lens)
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

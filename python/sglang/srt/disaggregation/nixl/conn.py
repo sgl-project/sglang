@@ -3688,7 +3688,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _has_staging_allocator(self) -> bool:
         return self.enable_staging and self._staging_ctx.allocator is not None
 
-    def _registration(self) -> KVArgsRegisterInfo:
+    def _registration(self, send_aux_item_lens: bool = False) -> KVArgsRegisterInfo:
         """This decode rank's own REGISTER contents."""
         kv_args = self.kv_args
         keys = self._local_keys.flat()
@@ -3717,7 +3717,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 kv_item_len=kv_item_len,
                 kv_item_lens=list(kv_args.kv_item_lens),
                 aux_item_lens=(
-                    list(kv_args.aux_item_lens) if self.exchange_aux_item_lens else None
+                    list(kv_args.aux_item_lens)
+                    if self.exchange_aux_item_lens or send_aux_item_lens
+                    else None
                 ),
                 state_item_lens=[list(lens) for lens in kv_args.state_item_lens or []],
                 state_dim_per_tensor=[
@@ -3740,16 +3742,21 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             ),
         )
 
-    def build_receiver_registration_message(self) -> List[bytes]:
+    def build_receiver_registration_message(
+        self, send_aux_item_lens: bool = False
+    ) -> List[bytes]:
         return nixl_legacy.encode_register(
-            self._registration(), has_staging=self._has_staging_allocator()
+            self._registration(send_aux_item_lens),
+            has_staging=self._has_staging_allocator(),
         )
 
-    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+    def build_registration_frames(
+        self, *, version: WireVersion, send_aux_item_lens: bool = False
+    ) -> List[bytes]:
         if version.header_ver == 0:
-            return self.build_receiver_registration_message()
+            return self.build_receiver_registration_message(send_aux_item_lens)
         body, blobs = nixl_v1.encode_register(
-            self._registration(), version.transport_ver
+            self._registration(send_aux_item_lens), version.transport_ver
         )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
