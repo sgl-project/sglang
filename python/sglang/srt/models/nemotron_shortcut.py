@@ -78,7 +78,10 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
 from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    register_gfx950_unquantized_gemm_shapes,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -114,8 +117,26 @@ from sglang.srt.runtime_context import (
     get_stream,
     should_skip_vision_tower,
 )
+from sglang.srt.utils.aiter import use_aiter_gfx95
 
 logger = logging.getLogger(__name__)
+
+# Mistral 5 Flash's unquantized weights (N, K) at TP2 that bf16_tiled_small_m_gemm.ROW_MAJOR
+# tunes for decode and verify rows on gfx950.
+_GFX950_ROWMAJOR_WEIGHTS = (
+    (15440, 5632),
+    (5632, 1280),
+    (4608, 5632),
+    (1024, 5632),
+    (160, 5632),
+    (5632, 4096),
+    (3584, 5632),
+    (5632, 3584),
+    (1536, 5632),
+    (5632, 1536),
+    (11264, 5632),
+    (5632, 11264),
+)
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
@@ -1070,6 +1091,11 @@ class NemotronShortcutTextModel(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        # These launches split K by the row count, so a row's bits would vary with the batch.
+        if use_aiter_gfx95() and not batch_invariant_or_deterministic():
+            register_gfx950_unquantized_gemm_shapes(
+                rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
+            )
         self.config = config
         self.num_streams = config.wide_residual_num_streams
         self.embed_tokens = VocabParallelEmbedding(
