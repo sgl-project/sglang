@@ -8,6 +8,7 @@ bootstrap server reports concurrent arrivals from all Prefills.
 import math
 import os
 import struct
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -629,9 +630,13 @@ def install_transport_hooks():
         return original_get_kv_class(utils.TransferBackend.FAKE, class_type)
 
     def maybe_init_engine(*, gpu_id):
-        from sglang.srt.runtime_context import get_disagg
+        from sglang.srt.runtime_context import get_disagg, get_memory
 
-        if get_disagg().disaggregation_mode in ("prefill", "decode"):
+        memory = get_memory()
+        if get_disagg().disaggregation_mode in ("prefill", "decode") or (
+            memory.enable_hierarchical_cache
+            and memory.hicache_storage_backend == "mooncake"
+        ):
             return
         return original_init(gpu_id=gpu_id)
 
@@ -639,6 +644,11 @@ def install_transport_hooks():
     mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine = (
         maybe_init_engine
     )
+    bootstrap = sys.modules.get("sglang.srt.distributed.bootstrap")
+    if bootstrap is not None and hasattr(
+        bootstrap, "maybe_init_shared_mooncake_transfer_engine"
+    ):
+        bootstrap.maybe_init_shared_mooncake_transfer_engine = maybe_init_engine
     if blocking:
         # Import after installing get_kv_class: this module captures the selector.
         from sglang.srt.managers import disagg_service
