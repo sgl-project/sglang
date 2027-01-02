@@ -275,5 +275,180 @@ class TestModelSlimMapping(CustomTestCase):
             )
 
 
+class TestRmsnormBiasKeyDecisionTable(CustomTestCase):
+    """The fake-RMSNorm bias guard's decision table, tested directly.
+
+    ``_is_rmsnorm_bias_key`` decides whether a quant key may trigger
+    ``_patch_rmsnorm_with_bias``: the patch only touches the ``RMSNorm``
+    class — LayerNorm instances are never patched and keep their own
+    forward — so a false positive would only make ``RMSNorm`` instances
+    carry unnecessary bias handling. Each row pins one decision the
+    trigger depends on, covering the config shapes seen in practice —
+    attribute-style, dict-style, and nested ``text_config``.
+    """
+
+    INDEXER_KEY = "model.layers.0.indexer.k_norm.bias"
+
+    def test_decision_table(self):
+        rows = [
+            # (name, hf_config, expected_is_rmsnorm_bias)
+            # Non-string keys and bias-free names are never quant targets.
+            (None, None, False),
+            ("model.layers.0.post_attention_layernorm.weight", None, False),
+            # A plain RMSNorm bias is genuine with or without a config.
+            ("model.layers.0.post_attention_layernorm.bias", None, True),
+            (
+                "model.layers.0.post_attention_layernorm.bias",
+                SimpleNamespace(index_k_norm_type="layer"),
+                True,
+            ),
+            # The indexer k_norm follows the config's index_k_norm_type.
+            (self.INDEXER_KEY, SimpleNamespace(index_k_norm_type="rms"), True),
+            (self.INDEXER_KEY, SimpleNamespace(index_k_norm_type="layer"), False),
+            (
+                self.INDEXER_KEY,
+                SimpleNamespace(index_k_norm_type="layernorm"),
+                False,
+            ),
+            # Key absent from an attribute-style config: the indexer builds
+            # a LayerNorm (its own getattr default is "layer").
+            (self.INDEXER_KEY, SimpleNamespace(), False),
+            # Dict-style configs carry the same value at the top level...
+            (self.INDEXER_KEY, {"index_k_norm_type": "rms"}, True),
+            (self.INDEXER_KEY, {"index_k_norm_type": "layernorm"}, False),
+            # ...and nested inside text_config (multimodal checkpoints).
+            (self.INDEXER_KEY, {"text_config": {"index_k_norm_type": "rms"}}, True),
+            (
+                self.INDEXER_KEY,
+                {"text_config": {"index_k_norm_type": "layer"}},
+                False,
+            ),
+            (
+                self.INDEXER_KEY,
+                SimpleNamespace(text_config=SimpleNamespace(index_k_norm_type="rms")),
+                True,
+            ),
+            (
+                self.INDEXER_KEY,
+                SimpleNamespace(
+                    text_config=SimpleNamespace(index_k_norm_type="layer")
+                ),
+                False,
+            ),
+            # No config at all: the norm type is undetermined, so the
+            # pre-guard behavior (patch) is preserved rather than risk
+            # silently dropping a genuine RMSNorm bias.
+            (self.INDEXER_KEY, None, True),
+            # The GLM vision merger norm is a LayerNorm regardless of the
+            # indexer setting.
+            (
+                "model.visual.merger.post_projection_norm.bias",
+                SimpleNamespace(index_k_norm_type="rms"),
+                False,
+            ),
+        ]
+        for name, hf_config, expected in rows:
+            with self.subTest(name=name, hf_config=hf_config):
+                self.assertEqual(
+                    ModelSlimConfig._is_rmsnorm_bias_key(name, hf_config), expected
+                )
+
+
+class TestNonContigResidualGuard(CustomTestCase):
+    """add_rmsnorm_bias must never see a non-contiguous residual.
+
+    The sgl_kernel_npu op silently returns wrong results for a
+    non-contiguous residual view (unlike torch_npu.npu_add_rms_norm,
+    which tolerates them), so the wrapper forces a dense copy first —
+    same treatment x already gets.
+    """
+
+    def _wrapped(self):
+        import sglang.srt.layers.quantization.modelslim.modelslim as mod
+
+        return mod.npu_wrapper_rmsnorm_forward(lambda self, *a, **k: None), mod
+
+    def _fake_norm_module(self, fake_add):
+        import sys
+        import types
+
+        norm = types.ModuleType("sgl_kernel_npu.operators.norm")
+        norm.add_rmsnorm_bias = fake_add
+        backup = sys.modules.get("sgl_kernel_npu.operators.norm")
+        sys.modules["sgl_kernel_npu.operators.norm"] = norm
+        return backup
+
+    def test_wrapper_forces_residual_contiguous(self):
+        import sys
+        import torch
+
+        T, H = 8, 64
+        x = torch.randn(T, H)
+        residual = torch.randn(H, T).t()  # non-contiguous [T, H]
+        self.assertFalse(residual.is_contiguous())
+
+        captured = {}
+
+        def fake_add(x_, res_, w_, b_, eps_):
+            captured["contig"] = res_.is_contiguous()
+            captured["values_equal"] = torch.equal(res_, residual.contiguous())
+            return x_, res_
+
+        backup = self._fake_norm_module(fake_add)
+        try:
+            wrapped, _ = self._wrapped()
+            wrapped(
+                SimpleNamespace(
+                    weight=SimpleNamespace(data=None),
+                    bias=None,
+                    variance_epsilon=1e-6,
+                ),
+                x,
+                residual,
+            )
+        finally:
+            if backup is None:
+                sys.modules.pop("sgl_kernel_npu.operators.norm", None)
+            else:
+                sys.modules["sgl_kernel_npu.operators.norm"] = backup
+
+        self.assertTrue(captured["contig"], "residual not forced contiguous")
+        self.assertTrue(captured["values_equal"], "values changed by the copy")
+
+    def test_contiguous_residual_passes_through(self):
+        import sys
+        import torch
+
+        T, H = 8, 64
+        x = torch.randn(T, H)
+        residual = torch.randn(T, H)  # already contiguous
+
+        captured = {}
+
+        def fake_add(x_, res_, w_, b_, eps_):
+            captured["same_obj"] = res_ is residual
+            return x_, res_
+
+        backup = self._fake_norm_module(fake_add)
+        try:
+            wrapped, _ = self._wrapped()
+            wrapped(
+                SimpleNamespace(
+                    weight=SimpleNamespace(data=None),
+                    bias=None,
+                    variance_epsilon=1e-6,
+                ),
+                x,
+                residual,
+            )
+        finally:
+            if backup is None:
+                sys.modules.pop("sgl_kernel_npu.operators.norm", None)
+            else:
+                sys.modules["sgl_kernel_npu.operators.norm"] = backup
+
+        self.assertTrue(captured["same_obj"], "copy made for contiguous input")
+
+
 if __name__ == "__main__":
     unittest.main()
