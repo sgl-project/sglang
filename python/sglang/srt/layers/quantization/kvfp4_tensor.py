@@ -228,7 +228,9 @@ class NVFP4KVQuantizeUtil:
                 nvfp4_kv_quantize_triton,
             )
 
-            fp4_2d, scales_2d = nvfp4_kv_quantize_triton(tensor_2d, global_scale)
+            fp4_2d, scales_2d = nvfp4_kv_quantize_triton(
+                tensor_2d, global_scale, four_over_six=True
+            )
         elif get_platform().is_sm100 or get_platform().is_sm120:
             from flashinfer import nvfp4_kv_quantize
 

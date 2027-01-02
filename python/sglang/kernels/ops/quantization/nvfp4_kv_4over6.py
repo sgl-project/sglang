@@ -68,7 +68,7 @@ def _nvfp4_kv_quantize_kernel(
 
 
 def nvfp4_kv_quantize_triton(
-    x: torch.Tensor, global_scale: torch.Tensor, four_over_six: bool = True
+    x: torch.Tensor, global_scale: torch.Tensor, four_over_six: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x`` of shape [R, N] to packed NVFP4 with linear block scales.
 

@@ -44,7 +44,7 @@ def test_default_search_matches_flashinfer(global_scale):
     x = torch.randn(1024, 128, dtype=torch.bfloat16, device="cuda")
     scale = torch.tensor([global_scale], device="cuda")
     ref_data, ref_scales = nvfp4_kv_quantize(x, scale)
-    data, scales = nvfp4_kv_quantize_triton(x, scale, four_over_six=False)
+    data, scales = nvfp4_kv_quantize_triton(x, scale)
     assert torch.equal(scales, ref_scales.view(torch.uint8))
     assert torch.equal(data, ref_data.view(torch.uint8))
 
@@ -124,8 +124,10 @@ def test_long_prefill_keeps_offsets_past_int32():
     x = torch.zeros((2 * rows + 1, 128), device="cuda", dtype=torch.bfloat16)[rows:]
     x[-1].fill_(6.0)
     scale = torch.ones(1, device="cuda")
-    data, scales = nvfp4_kv_quantize_triton(x, scale)
-    expected, expected_scales = nvfp4_kv_quantize_triton(x[-1:], scale)
+    data, scales = nvfp4_kv_quantize_triton(x, scale, four_over_six=True)
+    expected, expected_scales = nvfp4_kv_quantize_triton(
+        x[-1:], scale, four_over_six=True
+    )
     assert torch.equal(data[-1:], expected)
     assert torch.equal(scales[-1:], expected_scales)
 

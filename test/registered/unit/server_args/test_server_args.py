@@ -1914,6 +1914,12 @@ class TestKV4Compatibility(unittest.TestCase):
         handle_nvfp4_prefill_kv_dequant_dtype(args)
         self.assertEqual(args.nvfp4_kv_scale_search, "4over6")
 
+    def test_nvfp4_kv_scale_search_rejects_unknown_value(self):
+        """A typo in Python ServerArgs must not silently select the default quantizer."""
+        args = self._make_unrouted_nvfp4_args(nvfp4_kv_scale_search="4-over-6")
+        with self.assertRaisesRegex(ValueError, "--nvfp4-kv-scale-search"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_kv_scale_search_rejects_non_nvfp4_storage(self):
         args = ServerArgs(
