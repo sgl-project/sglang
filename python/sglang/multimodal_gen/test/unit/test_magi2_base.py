@@ -501,6 +501,173 @@ def test_sol_protects_anchor_boundaries_and_partial_audio_block():
     assert mask.tolist() == [True, False, True, True, True]
 
 
+def test_rocm_sol_plan_enforces_quality_step_layer_seq_and_video_ref_gates():
+    """ROCm Sol-Attn plan must fall back on non-high quality, dense steps/layers,
+    short sequences, and video references while recording each reason."""
+    from sglang.multimodal_gen.runtime.layers.attention.backends import magi2_sol_attn
+
+    def _batch(quality: str):
+        return SimpleNamespace(
+            sampling_params=SimpleNamespace(quality=quality), extra={}
+        )
+
+    args = SimpleNamespace(
+        attention_backend="sol_attn",
+        component_attention_backends={},
+        attention_backend_config={
+            "version": 2,
+            "beta": 0.8,
+            "dense_steps": 3,
+            "dense_layers": "0,1",
+            "min_seq_len": 65536,
+        },
+    )
+    with patch.object(magi2_sol_attn.current_platform, "is_rocm", return_value=True):
+        stats = magi2_sol_attn.Magi2SolRuntimeStats()
+        assert stats.last_backend == "aiter"
+
+        with set_forward_context(
+            5, None, forward_batch=_batch("lossless"), quality="lossless"
+        ):
+            assert (
+                magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                    layer_idx=5, valid=227280, stats=stats, server_args=args
+                )
+                is None
+            )
+            assert stats.fallback_reasons == {"quality_not_high": 1}
+
+        with set_forward_context(2, None, forward_batch=_batch("high"), quality="high"):
+            assert (
+                magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                    layer_idx=5, valid=227280, stats=stats, server_args=args
+                )
+                is None
+            )
+            assert stats.fallback_reasons["dense_step"] == 1
+
+        with set_forward_context(5, None, forward_batch=_batch("high"), quality="high"):
+            assert (
+                magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                    layer_idx=1, valid=227280, stats=stats, server_args=args
+                )
+                is None
+            )
+            assert stats.fallback_reasons["dense_layer"] == 1
+
+            assert (
+                magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                    layer_idx=5, valid=4096, stats=stats, server_args=args
+                )
+                is None
+            )
+            assert stats.fallback_reasons["short_seq"] == 1
+
+            assert (
+                magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                    layer_idx=5,
+                    valid=227280,
+                    has_video_ref=True,
+                    stats=stats,
+                    server_args=args,
+                )
+                is None
+            )
+            assert stats.fallback_reasons["video_ref_fallback"] == 1
+
+            plan = magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                layer_idx=5, valid=227280, stats=stats, server_args=args
+            )
+            assert plan is not None
+            assert plan[:3] == ("f6f4", 0.8, None)
+
+            args.attention_backend_config = {
+                "version": 1,
+                "dense_steps": 3,
+                "block_tile": "64x64",
+            }
+            plan_v1 = magi2_sol_attn.resolve_magi2_rocm_sol_plan(
+                layer_idx=5, valid=227280, stats=stats, server_args=args
+            )
+            assert plan_v1 is not None
+            assert plan_v1[:3] == ("mxfp8", 1.35, (64, 64))
+
+
+def test_magi2_sol_attn_rocm_startup_and_component_override_contract():
+    """MAGI-2 exposes projected head_dim=128, validates ROCm gfx950 sol_attn,
+    and claims deferred transformer=sol_attn component overrides during init."""
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.selector import (
+        component_attn_backend_context_manager,
+    )
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+    # DenoisingStage reads dit_config.attention_head_dim; must be 128, not 6144 // 64 = 96.
+    assert Magi2BaseConfig().attention_head_dim == 128
+
+    cfg_pipe = Magi2BasePipelineConfig()
+    sa = SimpleNamespace(
+        attention_backend="sol_attn",
+        component_attention_backends={},
+        enable_cfg_parallel=False,
+        dp_size=1,
+        num_gpus=8,
+        tp_size=1,
+        ring_degree=1,
+        nnodes=1,
+        ulysses_degree=8,
+        component_residency={},
+        layerwise_offload_components=None,
+        dit_layerwise_offload=False,
+        text_encoder_cpu_offload=False,
+        dit_cpu_offload=False,
+        explicit_residency_mode=lambda _: None,
+    )
+    with (
+        patch(
+            "sglang.multimodal_gen.configs.pipeline_configs.base.PipelineConfig.validate_server_args"
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.is_npu",
+            return_value=False,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.is_rocm",
+            return_value=True,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
+            return_value=False,
+        ),
+    ):
+        with patch("sglang.srt.utils.is_gfx95_supported", return_value=True):
+            cfg_pipe.validate_server_args(sa)
+        with (
+            patch("sglang.srt.utils.is_gfx95_supported", return_value=False),
+            pytest.raises(ValueError, match="ROCm gfx950"),
+        ):
+            cfg_pipe.validate_server_args(sa)
+
+    # Component override transformer=sol_attn must be claimed cleanly without error.
+    cfg = _tiny()
+    cfg.arch_config.head_dim = 128
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.models.dits.magi2_base.current_platform.is_rocm",
+            return_value=False,
+        ),
+        component_attn_backend_context_manager(
+            AttentionBackendEnum.SOL_ATTN,
+            component_name="transformer",
+            require_backend_selection=True,
+        ),
+        torch.device("meta"),
+    ):
+        Magi2BaseDiT(cfg)
+
+
 def test_stage1_parallel_assignment_balances_videos_images_and_audio(monkeypatch):
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
         base_references,

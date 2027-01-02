@@ -44,7 +44,7 @@ def _load_mha_v4(enabled: bool):
 _MHA_V4 = _load_mha_v4(USE_AITER_GFX95)
 
 _MHA_V4_SUPPORTED_FORMATS = frozenset(
-    {"bf16", "bf16fp8", "i8fp8", "fp8", "mxfp8", "mxfp6", "mxfp6_all", "f6f4"}
+    {"bf16", "bf16fp8", "i8fp8", "fp8", "mxfp8", "mxfp6", "mxfp6_all", "f6f4", "mxfp4"}
 )
 _MHA_V4_SOL_SUPPORTED_FORMATS = _MHA_V4_SUPPORTED_FORMATS
 _MHA_V4_SOL_MIN_SEQLEN = 1024
@@ -61,7 +61,9 @@ _MHA_V4_SOL_FORMAT_LIMITS: dict[str, tuple[int, int, int]] = {
     "mxfp6": (256, 128, 65536),
     "mxfp6_all": (256, 128, 65536),
     "f6f4": (256, 128, 65536),
+    "mxfp4": (256, 128, 65536),
 }
+_MHA_V4_SOL_64X64_MAX_KV_BLOCKS = 65536
 
 
 @triton.jit
@@ -131,9 +133,14 @@ def _load_mha_v4_sol_helpers():
         "_sol_attn_pool_q",
         "_sol_attn_route",
         "_sol_attn_pool_reuse_descale",
+        "_sol_attn_pool_kernel_ok",
         "_sol_attn_pool_mx",
         "_sol_attn_pool_packed_k",
         "_sol_attn_pool_fp6_p_v",
+        "_sol_attn_pack_k",
+        "_sol_attn_pad_to_tile",
+        "_sol_attn_pad_scale_rows",
+        "_e8m0_quantize",
         "_e8m0_dequantize",
         "block_attn_mask_to_ragged_lut",
     )
@@ -144,6 +151,7 @@ def _load_mha_v4_sol_helpers():
 
 _MHA_V4_SOL_KV_SPLIT_FORMATS = frozenset({"bf16", "bf16fp8", "fp8"})
 _MHA_V4_MAX_TENSOR_BYTES = (1 << 32) - 1
+_MHA_V4_SOL_MAX_TOTAL_LUT_ENTRIES = (1 << 31) - 1
 
 
 @triton.jit(
@@ -286,24 +294,227 @@ def _sol_attn_pool_e8m0(
     return _sol_attn_block_mean_zero_sync(sol_mod._e8m0_dequantize(x_q, x_s), block_t)
 
 
-def _mha_v4_sol_max_kv_blocks(fmt: str) -> int:
+@triton.jit(
+    do_not_specialize=[
+        "seqlen",
+        "x_stride_b",
+        "x_stride_s",
+        "x_stride_h",
+        "s_stride_b",
+        "s_stride_h",
+        "o_stride_b",
+        "o_stride_blk",
+        "o_stride_h",
+    ]
+)
+def _sol_attn_pool_bf16_kernel(
+    x_ptr,
+    shift_ptr,
+    out_ptr,
+    seqlen,
+    x_stride_b,
+    x_stride_s,
+    x_stride_h,
+    s_stride_b,
+    s_stride_h,
+    o_stride_b,
+    o_stride_blk,
+    o_stride_h,
+    HAS_SHIFT: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    CHUNK_T: tl.constexpr,
+    D: tl.constexpr,
+):
+    """Fused zero-sync BF16 block-mean pool with optional per-head shift subtraction.
+
+    Accumulates directly in FP32 registers without materializing a full-sequence
+    FP32 temporary in HBM.
+    """
+    blk = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
+    t0 = blk * BLOCK_T
+    valid_cnt = tl.minimum(BLOCK_T, seqlen - t0)
+    d = tl.arange(0, D)
+    acc = tl.zeros((D,), dtype=tl.float32)
+    x_base = x_ptr + b * x_stride_b + h * x_stride_h
+    for off in tl.static_range(0, BLOCK_T, CHUNK_T):
+        t = t0 + off + tl.arange(0, CHUNK_T)
+        m = t < seqlen
+        t64 = t.to(tl.int64)
+        xv = tl.load(
+            x_base + t64[:, None] * x_stride_s + d[None, :],
+            mask=m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(xv, axis=0)
+    mean = acc / valid_cnt.to(tl.float32)
+    if HAS_SHIFT:
+        sh = tl.load(shift_ptr + b * s_stride_b + h * s_stride_h + d).to(tl.float32)
+        mean = mean - sh
+    tl.store(
+        out_ptr + b * o_stride_b + blk * o_stride_blk + h * o_stride_h + d,
+        mean.to(tl.bfloat16),
+    )
+
+
+def _sol_attn_pool_bf16(
+    x: torch.Tensor,
+    block_t: int,
+    shift: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-sync fused BF16 block-mean pool ``[B, nblk, H, D]`` bf16."""
+    batch, seqlen, heads, dim = x.shape
+    if batch == 0 or seqlen == 0 or heads == 0:
+        nblk = (seqlen + block_t - 1) // block_t if seqlen > 0 else 0
+        return torch.empty(
+            (batch, nblk, heads, dim), dtype=torch.bfloat16, device=x.device
+        )
+    if (
+        x.is_cuda
+        and x.ndim == 4
+        and x.dtype == torch.bfloat16
+        and x.stride(-1) == 1
+        and dim == 128
+        and block_t in (64, 128, 256)
+        and (
+            shift is None
+            or (
+                shift.is_cuda
+                and shift.device == x.device
+                and shift.ndim == 3
+                and shift.shape == (batch, heads, dim)
+                and shift.stride(-1) == 1
+            )
+        )
+    ):
+        nblk = (seqlen + block_t - 1) // block_t
+        out = torch.empty(
+            (batch, nblk, heads, dim), dtype=torch.bfloat16, device=x.device
+        )
+        has_shift = shift is not None
+        s_ptr = shift if has_shift else x
+        sb = shift.stride(0) if has_shift else 0
+        sh = shift.stride(1) if has_shift else 0
+        _sol_attn_pool_bf16_kernel[(nblk, heads, batch)](
+            x,
+            s_ptr,
+            out,
+            seqlen,
+            x.stride(0),
+            x.stride(1),
+            x.stride(2),
+            sb,
+            sh,
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            HAS_SHIFT=has_shift,
+            BLOCK_T=block_t,
+            CHUNK_T=32,
+            D=dim,
+            num_warps=4,
+        )
+        return out
+    pooled = _sol_attn_block_mean_zero_sync(x.float(), block_t)
+    if shift is not None:
+        pooled = pooled - shift.float().unsqueeze(1)
+    return pooled.to(torch.bfloat16)
+
+
+def _mha_v4_format_supported_by_aiter(fmt: str) -> bool:
+    if _MHA_V4 is None:
+        return False
+    if fmt == "mxfp8":
+        return all(
+            hasattr(_MHA_V4, attr)
+            for attr in ("quantize_mxfp8_q", "quantize_mxfp8_k", "quantize_fp8")
+        )
+    if fmt == "fp8":
+        return hasattr(_MHA_V4, "quantize_fp8_rotated") and hasattr(
+            _MHA_V4, "quantize_fp8"
+        )
+    if fmt == "i8fp8":
+        return hasattr(_MHA_V4, "quantize_int8") and hasattr(_MHA_V4, "quantize_fp8")
+    if fmt == "bf16fp8":
+        return hasattr(_MHA_V4, "quantize_fp8")
+    if fmt == "mxfp4":
+        return all(
+            hasattr(_MHA_V4, attr)
+            for attr in (
+                "quantize_mxfp4_q",
+                "quantize_mxfp4_k",
+                "quantize_v_mxfp4_fp6_p",
+                "mxfp4_k_view",
+                "mxfp4_v_view",
+            )
+        )
+    if fmt in _MHA_V4_MX6_FORMATS:
+        base_ok = all(
+            hasattr(_MHA_V4, attr)
+            for attr in (
+                "quantize_mxfp6_q",
+                "quantize_mxfp6_k",
+                "mxfp6_k_view",
+                "mha_v4_mx_producers",
+            )
+        )
+        if not base_ok:
+            return False
+        if fmt == "f6f4":
+            return hasattr(_MHA_V4, "quantize_v_mxfp4_fp6_p") and hasattr(
+                _MHA_V4, "mxfp4_v_view"
+            )
+        if fmt == "mxfp6_all":
+            return hasattr(_MHA_V4, "quantize_v_mxfp6_fp6_p")
+        return hasattr(_MHA_V4, "quantize_v_fp8")
+    return True
+
+
+def _mha_v4_tensor_byte_span(t: torch.Tensor) -> int:
+    """Maximum byte span touched by a 4D ``[B, S, H, D]`` view in AITER ASM."""
+    if t.numel() == 0:
+        return 0
+    max_elem_offset = sum(
+        (size - 1) * stride for size, stride in zip(t.shape, t.stride())
+    )
+    return (max_elem_offset + 1) * t.element_size()
+
+
+def _mha_v4_sol_max_kv_blocks(
+    fmt: str, block_tile: tuple[int, int] | None = None
+) -> int:
+    if block_tile == (64, 64):
+        return _MHA_V4_SOL_64X64_MAX_KV_BLOCKS
     return _MHA_V4_SOL_FORMAT_LIMITS[fmt][2]
 
 
-def _mha_v4_sol_max_seqlen_k(fmt: str, tile_n: int | None = None) -> int:
-    _, default_tn, max_blocks = _MHA_V4_SOL_FORMAT_LIMITS[fmt]
-    tn = default_tn if tile_n is None else tile_n
+def _mha_v4_sol_max_seqlen_k(
+    fmt: str,
+    tile_n: int | None = None,
+    block_tile: tuple[int, int] | None = None,
+) -> int:
+    _, default_tn, _ = _MHA_V4_SOL_FORMAT_LIMITS[fmt]
+    max_blocks = _mha_v4_sol_max_kv_blocks(fmt, block_tile)
+    tn = (
+        block_tile[1]
+        if block_tile is not None
+        else (default_tn if tile_n is None else tile_n)
+    )
     return max_blocks * tn
 
 
 def _mha_v4_sol_seqlen_supported(
-    fmt: str, seqlen_k: int, tile_n: int | None = None
+    fmt: str,
+    seqlen_k: int,
+    tile_n: int | None = None,
+    block_tile: tuple[int, int] | None = None,
 ) -> bool:
     if seqlen_k < _MHA_V4_SOL_MIN_SEQLEN:
         return False
     if fmt in _MHA_V4_SOL_KV_SPLIT_FORMATS:
         return True
-    return seqlen_k <= _mha_v4_sol_max_seqlen_k(fmt, tile_n)
+    return seqlen_k <= _mha_v4_sol_max_seqlen_k(fmt, tile_n, block_tile)
 
 
 def _mha_v4_sol_launch_bytes_fit(
@@ -315,14 +526,30 @@ def _mha_v4_sol_launch_bytes_fit(
     head_dim: int,
     fmt: str,
     tile_n: int | None = None,
+    block_tile: tuple[int, int] | None = None,
 ) -> bool:
-    """Verify Q/O and per-chunk K/V byte spans stay within AITER's 4 GiB addressing limit."""
+    """Verify operand spans stay within AITER's 4 GiB addressing limit and
+    worst-case aggregate LUT entries fit signed int32 offsets."""
+    default_tm, default_tn, _ = _MHA_V4_SOL_FORMAT_LIMITS[fmt]
+    eff_tm = block_tile[0] if block_tile is not None else default_tm
+    eff_tn = (
+        block_tile[1]
+        if block_tile is not None
+        else (default_tn if tile_n is None else tile_n)
+    )
     qo_bytes = batch * seqlen_q * heads_q * head_dim * 2
     if qo_bytes > _MHA_V4_MAX_TENSOR_BYTES:
         return False
-    chunk_sk = min(seqlen_k, _mha_v4_sol_max_seqlen_k(fmt, tile_n))
-    kv_bytes = batch * chunk_sk * heads_kv * head_dim * 2
-    return kv_bytes <= _MHA_V4_MAX_TENSOR_BYTES
+    chunk_sk = min(seqlen_k, _mha_v4_sol_max_seqlen_k(fmt, tile_n, block_tile))
+    # AITER rounds KV sequence spans up to whole tile_n multiples at launch.
+    rounded_sk = ((chunk_sk + eff_tn - 1) // eff_tn) * eff_tn
+    kv_bytes = batch * rounded_sk * heads_kv * head_dim * 2
+    if kv_bytes > _MHA_V4_MAX_TENSOR_BYTES:
+        return False
+    num_q_tiles = (seqlen_q + eff_tm - 1) // eff_tm
+    chunk_kv_blocks = (chunk_sk + eff_tn - 1) // eff_tn
+    total_lut_entries = batch * heads_q * num_q_tiles * chunk_kv_blocks
+    return total_lut_entries <= _MHA_V4_SOL_MAX_TOTAL_LUT_ENTRIES
 
 
 def _mha_v4_kv_valid(k: torch.Tensor, v: torch.Tensor) -> bool:
@@ -367,19 +594,46 @@ def _mha_v4_common_gqa_inputs_valid(
 
 
 def mha_v4_sol_gqa_lse_supported(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, fmt: str = "bf16"
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    fmt: str = "bf16",
+    block_tile: tuple[int, int] | None = None,
 ) -> bool:
     """Whether gfx950 AITER Sol-Attn can run this non-causal BSHD GQA call with LSE."""
     if _load_mha_v4_sol_helpers() is None:
         return False
-    if fmt not in _MHA_V4_SOL_SUPPORTED_FORMATS:
+    if (
+        fmt not in _MHA_V4_SOL_SUPPORTED_FORMATS
+        or not _mha_v4_format_supported_by_aiter(fmt)
+    ):
         return False
     if not _mha_v4_common_gqa_inputs_valid(q, k, v):
         return False
-    if not _mha_v4_sol_seqlen_supported(fmt, k.shape[1]):
+    if block_tile is not None:
+        if not hasattr(_MHA_V4, "mha_v4_block_tiles"):
+            return False
+        q_fmt, v_fmt, recipe = _mha_v4_recipe(fmt, sparse=True)
+        operands = _MHA_V4.mha_v4_operands(
+            q_fmt, q_fmt, v_fmt, *recipe.scale_modes, recipe.v_pack
+        )
+        if block_tile not in _MHA_V4.mha_v4_block_tiles(
+            operands, _MHA_V4.MHA_V4_SOL_MODE
+        ):
+            return False
+    tile_n = block_tile[1] if block_tile is not None else None
+    if not _mha_v4_sol_seqlen_supported(fmt, k.shape[1], tile_n, block_tile):
         return False
     return _mha_v4_sol_launch_bytes_fit(
-        q.shape[0], q.shape[1], q.shape[2], k.shape[1], k.shape[2], q.shape[3], fmt
+        q.shape[0],
+        q.shape[1],
+        q.shape[2],
+        k.shape[1],
+        k.shape[2],
+        q.shape[3],
+        fmt,
+        tile_n,
+        block_tile,
     )
 
 
@@ -389,9 +643,18 @@ def mha_v4_gqa_lse_supported(
     """Whether ``aiter.ops.mha_v4`` can run this non-causal BSHD GQA call with LSE."""
     if _MHA_V4 is None or not USE_AITER_GFX95:
         return False
-    if fmt not in _MHA_V4_SUPPORTED_FORMATS:
+    if fmt not in _MHA_V4_SUPPORTED_FORMATS or not _mha_v4_format_supported_by_aiter(
+        fmt
+    ):
         return False
-    return _mha_v4_common_gqa_inputs_valid(q, k, v)
+    if not _mha_v4_common_gqa_inputs_valid(q, k, v):
+        return False
+    # Check logical contiguous BF16 byte sizes (strided views are compacted
+    # automatically on launch when their span exceeds 4 GiB).
+    return (
+        q.numel() * 2 <= _MHA_V4_MAX_TENSOR_BYTES
+        and k.numel() * 2 <= _MHA_V4_MAX_TENSOR_BYTES
+    )
 
 
 @dataclass(slots=True, kw_only=True, eq=False, repr=False)
@@ -454,10 +717,13 @@ def _resolve_mha_v4_format_spec(fmt: str) -> tuple[object, object, dict[str, obj
         return af.MXFP6, af.MXFP6, {}
     if fmt == "f6f4":
         return af.MXFP6, af.MXFP4, {}
+    if fmt == "mxfp4":
+        return af.MXFP4, af.MXFP4, {}
     raise ValueError(f"Unsupported MHA v4 format {fmt!r}")
 
 
 _MHA_V4_MX6_FORMATS = ("mxfp6", "mxfp6_all", "f6f4")
+_MHA_V4_MX_PACKED_FORMATS = ("mxfp6", "mxfp6_all", "f6f4", "mxfp4")
 
 
 def _mha_v4_recipe(fmt: str, *, sparse: bool):
@@ -478,6 +744,12 @@ def _mha_v4_quantize_kv(k, v, fmt, recipe, *, sparse: bool):
     if fmt == "bf16":
         return k, k, v, v, None
     k_mean = None if fmt == "bf16fp8" else _MHA_V4._k_mean(k, recipe.kind)
+    if fmt == "mxfp4":
+        raw, k_s = _MHA_V4.quantize_mxfp4_k(k, k_mean)
+        k_q = _MHA_V4.mxfp4_k_view(raw, k_s)
+        v_raw, v_s = _MHA_V4.quantize_v_mxfp4_fp6_p(v)
+        v_q = _MHA_V4.mxfp4_v_view(v_raw, v_s, k.shape[1])
+        return k_q, k_s, v_q, v_s, k_mean
     if fmt in _MHA_V4_MX6_FORMATS:
         # Dense consumes raw packed tensors. Sol-Attn needs the logical views.
         if sparse:
@@ -544,6 +816,8 @@ def _mha_v4_quantize_q(q, fmt, softmax_scale, *, sparse: bool):
         return _MHA_V4.quantize_int8(q)
     if fmt == "mxfp8":
         return _MHA_V4.quantize_mxfp8_q(q, _MHA_V4.mha_v4_q_multiplier(softmax_scale))
+    if fmt == "mxfp4":
+        return _MHA_V4.quantize_mxfp4_q(q, _MHA_V4.mha_v4_q_multiplier(softmax_scale))
     if fmt in _MHA_V4_MX6_FORMATS:
         mult = _MHA_V4.mha_v4_q_multiplier(softmax_scale)
         if sparse:
@@ -560,7 +834,12 @@ def mha_v4_prepare_kv(
     k: torch.Tensor, v: torch.Tensor, *, fmt: str
 ) -> MhaV4PreparedKV | None:
     """Pre-quantize K and V once for reuse across GQA Q-head groups."""
-    if _MHA_V4 is None or fmt == "bf16" or fmt not in _MHA_V4_SUPPORTED_FORMATS:
+    if (
+        _MHA_V4 is None
+        or fmt == "bf16"
+        or fmt not in _MHA_V4_SUPPORTED_FORMATS
+        or not _mha_v4_format_supported_by_aiter(fmt)
+    ):
         return None
     if not _mha_v4_kv_valid(k, v):
         return None
@@ -724,10 +1003,14 @@ def mha_v4_sol_prepare_kv(
 ) -> MhaV4SolPreparedKV | None:
     """Quantize and pool K/V once for reuse across Sol-Attn GQA Q-head groups."""
     sol_mod = _load_mha_v4_sol_helpers()
-    if sol_mod is None or fmt not in _MHA_V4_SOL_SUPPORTED_FORMATS:
+    if (
+        sol_mod is None
+        or fmt not in _MHA_V4_SOL_SUPPORTED_FORMATS
+        or not _mha_v4_format_supported_by_aiter(fmt)
+    ):
         return None
     if not _mha_v4_kv_valid(k, v) or not _mha_v4_sol_seqlen_supported(
-        fmt, k.shape[1], block_tile[1] if block_tile else None
+        fmt, k.shape[1], block_tile[1] if block_tile else None, block_tile
     ):
         return None
     k_c = k.contiguous()
@@ -736,15 +1019,30 @@ def mha_v4_sol_prepare_kv(
     q_sm, k_sm, v_sm = recipe.scale_modes
     v_pack = recipe.v_pack
     operands = _MHA_V4.mha_v4_operands(q_fmt, q_fmt, v_fmt, q_sm, k_sm, v_sm, v_pack)
+    if block_tile is not None:
+        if not hasattr(_MHA_V4, "mha_v4_block_tiles"):
+            return None
+        if block_tile not in _MHA_V4.mha_v4_block_tiles(
+            operands, _MHA_V4.MHA_V4_SOL_MODE
+        ):
+            return None
     tile_m, tile_n = (
         _MHA_V4.mha_v4_block_tile(operands, _MHA_V4.MHA_V4_SOL_MODE)
         if block_tile is None
         else block_tile
     )
-    if not _mha_v4_sol_seqlen_supported(fmt, k_c.shape[1], tile_n):
+    if not _mha_v4_sol_seqlen_supported(fmt, k_c.shape[1], tile_n, (tile_m, tile_n)):
         return None
     if not _mha_v4_sol_launch_bytes_fit(
-        k_c.shape[0], 1, 1, k_c.shape[1], k_c.shape[2], k_c.shape[3], fmt, tile_n
+        k_c.shape[0],
+        1,
+        1,
+        k_c.shape[1],
+        k_c.shape[2],
+        k_c.shape[3],
+        fmt,
+        tile_n,
+        (tile_m, tile_n),
     ):
         return None
 
@@ -753,12 +1051,10 @@ def mha_v4_sol_prepare_kv(
         v_pack = _MHA_V4.AttentionPack.DEFAULT
     mean_k_scale: torch.Tensor | None = None
     mean_v_scale: torch.Tensor | None = None
-    if fmt in _MHA_V4_MX6_FORMATS:
-        pooled_k = _sol_attn_block_mean_zero_sync(k_c.float(), tile_n)
-        if k_mean is not None:
-            pooled_k = pooled_k - k_mean.float().unsqueeze(1)
-        pooled_k = pooled_k.to(torch.bfloat16)
-        mean_k, mean_k_scale = sol_mod._sol_attn_pack_k(pooled_k, "mxfp6", tile_n)
+    if fmt in _MHA_V4_MX_PACKED_FORMATS:
+        pooled_k = _sol_attn_pool_bf16(k_c, tile_n, shift=k_mean)
+        k_packed_fmt = "mxfp4" if fmt == "mxfp4" else "mxfp6"
+        mean_k, mean_k_scale = sol_mod._sol_attn_pack_k(pooled_k, k_packed_fmt, tile_n)
         k_routing = pooled_k
     elif fmt != "mxfp8":
         mean_k = _sol_attn_pool_reuse_descale_zero_sync(sol_mod, k_q, tile_n)
@@ -769,13 +1065,11 @@ def mha_v4_sol_prepare_kv(
         mean_k_scale = sol_mod._sol_attn_pad_scale_rows(raw_ks)
         k_routing = sol_mod._e8m0_dequantize(mean_k, raw_ks)
 
-    if fmt in ("mxfp6_all", "f6f4"):
-        pooled_v = _sol_attn_block_mean_zero_sync(v_c.float(), tile_n).to(
-            torch.bfloat16
-        )
+    if fmt in ("mxfp6_all", "f6f4", "mxfp4"):
+        pooled_v = _sol_attn_pool_bf16(v_c, tile_n)
         blocks_v = pooled_v.shape[1]
         padded_v = sol_mod._sol_attn_pad_to_tile(pooled_v, tile_n)
-        if fmt == "f6f4":
+        if fmt in ("f6f4", "mxfp4"):
             raw_mv, mean_v_scale = _MHA_V4.quantize_v_mxfp4_fp6_p(padded_v)
             mean_v = _MHA_V4.mxfp4_v_view(raw_mv, mean_v_scale, blocks_v)
         else:
@@ -844,6 +1138,7 @@ def mha_v4_sol_forward_with_prepared_kv(
         q_c.shape[3],
         fmt,
         tile_n,
+        (tile_m, tile_n),
     ):
         raise ValueError(
             f"Sol-Attn operands exceed AITER's 4 GiB addressing limit "
@@ -853,7 +1148,7 @@ def mha_v4_sol_forward_with_prepared_kv(
     if fmt == "mxfp8":
         q_pooled = _sol_attn_pool_e8m0(sol_mod, q_q, q_s, tile_m)
     else:
-        q_routing = q_c if fmt in _MHA_V4_MX6_FORMATS else q_q
+        q_routing = q_c if fmt in _MHA_V4_MX_PACKED_FORMATS else q_q
         q_pooled = sol_mod._sol_attn_pool_q(q_routing, tile_m)
         del q_routing
 
@@ -901,7 +1196,7 @@ def mha_v4_sol_forward_with_prepared_kv(
         block_attn_mask = block_attn_mask | force_block_mask
 
     num_work_items = batch * nhead_q * num_q_tiles
-    max_kv_blocks = _mha_v4_sol_max_kv_blocks(fmt)
+    max_kv_blocks = _mha_v4_sol_max_kv_blocks(fmt, (tile_m, tile_n))
     if num_kv_blocks <= max_kv_blocks:
         kv_block_indices, lut_start, lut_count = sol_mod.block_attn_mask_to_ragged_lut(
             block_attn_mask
@@ -1028,6 +1323,39 @@ def mha_v4_sol_forward_with_prepared_kv(
 
 
 @torch.compiler.disable
+def mha_v4_sol_attend(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    *,
+    fmt: str = "f6f4",
+    beta: float = 1.35,
+    block_tile: tuple[int, int] | None = None,
+    force_block_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-call gfx950 AITER Sol-Attn returning ``(out, lse)`` or ``None``.
+
+    Shares the fast zero-sync BF16/E8M0 pooling, bitmap packing, KV-split, and
+    ``k_mean`` LSE restoration pipeline with ``MhaV4SolPreparedKV``.
+    """
+    if not mha_v4_sol_gqa_lse_supported(q, k, v, fmt=fmt, block_tile=block_tile):
+        return None
+    prepared = mha_v4_sol_prepare_kv(k, v, fmt=fmt, block_tile=block_tile)
+    if prepared is None:
+        return None
+    out, lse, _ = mha_v4_sol_forward_with_prepared_kv(
+        q,
+        prepared,
+        softmax_scale,
+        beta=beta,
+        force_block_mask=force_block_mask,
+        restore_k_mean=True,
+    )
+    return out, lse
+
+
+@torch.compiler.disable
 def mha_v4_forward_with_lse(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1041,13 +1369,19 @@ def mha_v4_forward_with_lse(
     need zero contiguous copies, and splits an under-occupied final CU wave
     across key ranges merged by LSE (``_mha_v4_bf16_split_plan``) when that
     improves gfx950 CU utilization. Quantized formats (``mxfp8``, ``fp8``,
-    ``bf16fp8``, ``i8fp8``, ``mxfp6``, ``mxfp6_all``, ``f6f4``) run ``mha_v4``
+    ``bf16fp8``, ``i8fp8``, ``mxfp6``, ``mxfp6_all``, ``f6f4``, ``mxfp4``) run ``mha_v4``
     on contiguous BSHD views and return the ``[B, H, S]`` FP32 softmax LSE for
     exact sink rescaling.
     """
     if _MHA_V4 is None:
         raise RuntimeError("aiter.ops.mha_v4 is not available on this device")
     if fmt == "bf16":
+        if _mha_v4_tensor_byte_span(q) > _MHA_V4_MAX_TENSOR_BYTES:
+            q = q.contiguous()
+        if _mha_v4_tensor_byte_span(k) > _MHA_V4_MAX_TENSOR_BYTES:
+            k = k.contiguous()
+        if _mha_v4_tensor_byte_span(v) > _MHA_V4_MAX_TENSOR_BYTES:
+            v = v.contiguous()
         if q.shape[0] == 1:
             plan = _mha_v4_bf16_split_plan(
                 q.shape[1], k.shape[1], q.shape[2], q.shape[3], q.device
