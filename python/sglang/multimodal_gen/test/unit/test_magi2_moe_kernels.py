@@ -137,6 +137,22 @@ class TestMagi2FusedRouter(unittest.TestCase):
         self.assertIsNone(router.route_ranked(tokens))  # fp32 tokens
         self.assertIsNone(router.cpu().route_ranked(tokens.cpu().bfloat16()))
 
+    @unittest.skipUnless(torch.version.cuda, "requires the CUDA Base router")
+    def test_base_span_ranks(self):
+        """A sliced A16 span must rank each head independently from zero."""
+        from sglang.kernels.ops.diffusion.routing.magi2_route_triton import (
+            _head_expert_ranks,
+        )
+
+        # Distinct experts per head, with 65 rows spanning two rank CTAs.
+        ids = torch.arange(HEADS * 8, device="cuda", dtype=torch.int32)
+        span = ids.view(HEADS, 1, 8).repeat(1, 73, 1)[:, 5:70]
+        ranks, counts = _head_expert_ranks(span, 256)
+        for h in range(HEADS):
+            expected, histogram = _ranks(span[h], 256)
+            self.assertTrue(torch.equal(counts[h], histogram))
+            self.assertTrue(torch.equal(ranks[h].sort(dim=0).values, expected))
+
 
 @unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon or sm100")
 class TestMagi2MoeRanked(unittest.TestCase):
