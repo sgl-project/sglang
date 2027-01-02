@@ -809,6 +809,9 @@ class ForwardFlags:
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
         "attn_tp_sequence_sharded": False,
+        # FlashInfer MegaMoE: row count last written to the shared
+        # num_valid_tokens tensor in this forward; None outside a forward scope.
+        "megamoe_valid_rows": None,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
         # Scoped to one Ascend 950 MoE call, from routing through combine.
@@ -841,6 +844,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "megamoe_valid_rows",
             "moe_input_attn_tp_sliced",
             "npu_mega_moe_shared_args",
             "npu_moe_valid_topk_ids",
