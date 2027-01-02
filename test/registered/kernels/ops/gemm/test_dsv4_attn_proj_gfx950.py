@@ -317,7 +317,7 @@ class TestOProjAgainstStock(CustomTestCase):
             self.assertIsNotNone(y, t)
         else:
             y = self.fp8_utils.aiter_w8a8_block_fp8_linear(
-                x, self.wb_shuffled, [128, 128], self.wb_scale
+                x, self.wb_shuffled, [128, 128], self.wb_scale, bpreshuffled=True
             )
         return a, y
 

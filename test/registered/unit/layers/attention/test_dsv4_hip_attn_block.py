@@ -169,7 +169,12 @@ class TestGemmAndQNorm(_Gfx950):
                 lambda *a: mine, claims=lambda w, r: False
             ):
                 out = fp8_utils.aiter_w8a8_block_fp8_linear(
-                    x, weight, [128, 128], torch.ones(16, 56), input_scale=x_scale
+                    x,
+                    weight,
+                    [128, 128],
+                    torch.ones(16, 56),
+                    input_scale=x_scale,
+                    bpreshuffled=True,
                 )
             self.assertTrue(torch.equal(out, mine))
             stock.assert_not_called()
@@ -177,7 +182,12 @@ class TestGemmAndQNorm(_Gfx950):
                 lambda *a: None, claims=lambda w, r: False
             ):
                 out = fp8_utils.aiter_w8a8_block_fp8_linear(
-                    x, weight, [128, 128], torch.ones(16, 56), input_scale=x_scale
+                    x,
+                    weight,
+                    [128, 128],
+                    torch.ones(16, 56),
+                    input_scale=x_scale,
+                    bpreshuffled=True,
                 )
             stock.assert_called_once()
             self.assertIsNone(fp8_utils._bpreshuffle_gemm_override)
@@ -198,6 +208,7 @@ class TestGemmAndQNorm(_Gfx950):
                 [128, 128],
                 torch.ones(16, 56),
                 input_scale=torch.ones(3, 56),
+                bpreshuffled=True,
             )
 
         with (

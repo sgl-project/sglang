@@ -14,8 +14,10 @@ from sglang.kernels.ops.gemm import (
 )
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
+_is_gfx95 = is_gfx95_supported()
 
 
 _IDX_SENTINEL = tl.constexpr(2147483647)
@@ -344,6 +346,7 @@ def commit_kv_proj_fused(
             )
     elif stacked.fp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
+        layout_kwargs = {"bpreshuffled": True} if stacked.bpreshuffled else {}
         kv_all = quant_method.w8a8_block_fp8_linear(
             input=main_x,
             weight=stacked.weight,
@@ -351,6 +354,7 @@ def commit_kv_proj_fused(
             weight_scale=stacked.fp8_scale,
             input_scale=None,
             bias=None,
+            **layout_kwargs,
         )
     else:
         kv_all = torch.nn.functional.linear(main_x, stacked.weight)
@@ -370,6 +374,7 @@ class _StackedWkvWeight(msgspec.Struct):
     weight: torch.Tensor
     fp8_scale: Optional[torch.Tensor]
     mxfp8_scale: Optional[torch.Tensor] = None
+    bpreshuffled: bool = False
 
 
 def _stacked_wkv_weight(*, wkv_linears: list[torch.nn.Module]) -> _StackedWkvWeight:
@@ -399,17 +404,24 @@ def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
         ):
             return False
     block_out = quant_method.quant_config.weight_block_size[0]
+    bpreshuffled = getattr(wkv_linears[0], "aiter_bpreshuffled", False)
     # the gfx950 native MXFP8 route keeps the weight in a 3-D lane-order layout
     return all(
         linear.weight.dtype == torch.float8_e4m3fn
         and linear.weight.dim() == 2
         and linear.weight.shape[0] % block_out == 0
+        and (
+            not _is_gfx95
+            or getattr(linear, "aiter_bpreshuffled", False) == bpreshuffled
+        )
         for linear in wkv_linears
     )
 
 
 def _dequant_supported(linear: torch.nn.Module) -> bool:
     """Mirrors the preconditions asserted in _dequant_linear_weight."""
+    if _is_gfx95 and getattr(linear, "aiter_bpreshuffled", False):
+        return False
     weight = linear.weight
     if weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
         return True
@@ -479,9 +491,16 @@ def _build_stacked_wkv_weight(
             scale = transform_scale_ue8m0(sf_fp32, mn=weight.shape[0])
             return _StackedWkvWeight(weight=weight, fp8_scale=scale)
         scale = torch.cat([linear.weight_scale_inv for linear in wkv_linears], dim=0)
-        if scale.dim() >= 2 and scale.stride(-2) != 1:
+        # Stacking whole block rows preserves the weight shuffle. CK reads
+        # its block scales in row-major order.
+        bpreshuffled = _is_gfx95 and getattr(
+            wkv_linears[0], "aiter_bpreshuffled", False
+        )
+        if not bpreshuffled and scale.dim() >= 2 and scale.stride(-2) != 1:
             scale = scale.transpose(-2, -1).contiguous().transpose(-2, -1)
-        return _StackedWkvWeight(weight=weight, fp8_scale=scale)
+        return _StackedWkvWeight(
+            weight=weight, fp8_scale=scale, bpreshuffled=bpreshuffled
+        )
     weight = torch.cat(
         [_dequant_linear_weight(linear) for linear in wkv_linears], dim=0
     )

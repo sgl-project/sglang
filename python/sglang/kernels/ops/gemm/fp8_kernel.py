@@ -2,6 +2,7 @@ import functools
 import json
 import logging
 import os
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -17,14 +18,35 @@ from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
     get_device_name,
     is_cuda,
+    is_gfx95_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
+_is_gfx95 = is_gfx95_supported()
 _is_gfx1250 = is_gfx1250_supported()
 logger = logging.getLogger(__name__)
+
+
+# https://github.com/triton-lang/triton/pull/9541 fixes pointer canonicalization.
+# Stock Triton 3.8.0 intermittently gives wrong results for three-stage AITER
+# GEMMs on gfx950. Exempt builds only after validating their tuned schedules.
+def _needs_gfx950_m1_triton_workaround() -> bool:
+    # The ROCm 7.2 and ROCm 10 builds pinned in docker/rocm.Dockerfile passed
+    # both M=1 block-FP8 kernels at their original stage counts. Use the
+    # distribution version because triton.__version__ omits the revision.
+    try:
+        return version("triton") not in (
+            "3.7.0+amd.rocm7.2.0.git89002410",
+            "3.9.0+gitb7ddcf86",
+        )
+    except PackageNotFoundError:
+        return True
+
+
+GFX950_M1_TRITON_WORKAROUND = _is_gfx95 and _needs_gfx950_m1_triton_workaround()
 
 
 @register_custom_op(mutates_args=["C"])
@@ -739,6 +761,10 @@ def w8a8_block_fp8_matmul_triton(
         config = {**config, "num_stages": 1}
         kernel = _w8a8_block_fp8_matmul_gfx1250
     else:
+        if GFX950_M1_TRITON_WORKAROUND and M == 1 and (block_n, block_k) == (128, 128):
+            # Two stages avoid the M=1 TritonAMDGPUCanonicalizePointers failure
+            # for SGLang's plain block-FP8 kernel.
+            config = {**config, "num_stages": min(config.get("num_stages", 2), 2)}
         kernel = _w8a8_block_fp8_matmul
 
     split_k = config.get("SPLIT_K", 1) if hopper_tuned else 1

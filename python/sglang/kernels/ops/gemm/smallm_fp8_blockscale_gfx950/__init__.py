@@ -64,11 +64,13 @@ def prefers_bf16_input(M, N, K) -> bool:
     )
 
 
-def try_smallm_fp8_bs_linear(x, WQ, w_scale):
+def try_smallm_fp8_bs_linear(x, WQ, w_scale, *, bpreshuffled: bool | None = None):
     """Run the fused kernel, or return None for fallback."""
     global _mod
     (M, K), N = x.shape, WQ.shape[0]
     cfg = _config(M, N, K)
+    if bpreshuffled is None:
+        bpreshuffled = getattr(WQ, "is_shuffled", False)
     if not (
         _mod is not False
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
@@ -76,7 +78,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         and x.stride(1) == 1
         and x.stride(0) % 8 == 0
         and x.data_ptr() % 16 == 0
-        and getattr(WQ, "is_shuffled", False)
+        and bpreshuffled
         and w_scale.shape == (N // 128, K // 128)
         and w_scale.is_contiguous()
         and cfg is not None
