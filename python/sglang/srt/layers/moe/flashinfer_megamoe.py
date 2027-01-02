@@ -151,6 +151,45 @@ def _forward_megamoe_bucketed(mega: Any, tensors: Any) -> torch.Tensor:
     return mega.compute_staged(output=None)
 
 
+# Cold-L2 crossover (tokens/rank) where SM120 Cake overtakes Split-CuTeDSL / Nosync:
+# on 8-rank dual-switch PCIe P2P, Split-CuTeDSL leads through 64 rows/rank (1.39x-2.37x)
+# and Cake leads at >=128 rows/rank; on <=4-rank intra-switch P2P, Split-CuTeDSL leads
+# through 512 rows/rank (1.81x-2.66x).
+def _sm120_low_batch_max_tokens(world_size: int, max_tokens_per_rank: int) -> int:
+    if world_size <= 1 or max_tokens_per_rank <= 0:
+        return 0
+    cap = 64 if world_size >= 8 else 512
+    return min(cap, max_tokens_per_rank)
+
+
+def _make_sm120_hybrid_megamoe_forward(
+    low_mega: Any,
+    *,
+    low_max_tokens: int,
+    low_widen_ids: bool = False,
+) -> Callable[[Any, Any], torch.Tensor]:
+    from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+
+    def _forward(cake_mega: Any, tensors: Any) -> torch.Tensor:
+        counts = get_dp_global_num_tokens()
+        if counts is None:
+            raise RuntimeError(
+                "FlashInfer SM120 MegaMOE requires the DP-attention token counts "
+                "of the current step."
+            )
+        max_tokens = max(counts, default=0)
+        if 0 < max_tokens <= low_max_tokens:
+            if low_widen_ids:
+                tensors.topk_ids = tensors.topk_ids.to(torch.int64)
+            low_mega.stage_inputs(tensors, compile_tokens_per_rank=max_tokens)
+            return low_mega.compute_staged(output=None)
+        tensors.topk_ids = tensors.topk_ids.to(torch.int64)
+        cake_mega.stage_inputs(tensors, compile_tokens_per_rank=max_tokens)
+        return cake_mega.compute_staged(output=None)
+
+    return _forward
+
+
 def _resolve_max_tokens_per_rank() -> int:
     """Per-rank symmetric-buffer sizing for the mega kernel.
 
@@ -261,9 +300,12 @@ def _bind_transformed_weights(
 
 def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
     layer._flashinfer_megamoe_layer = None
+    layer._flashinfer_megamoe_low_layer = None
     layer._flashinfer_megamoe_forward = None
     layer._flashinfer_megamoe_input_norm_const = None
     layer._flashinfer_megamoe_cake_weights = None
+    layer._flashinfer_megamoe_low_kind = None
+    layer._flashinfer_megamoe_low_weights = None
     layer._flashinfer_megamoe_mxfp4_weights = None
 
 
@@ -370,12 +412,7 @@ def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
         return mega
 
     if _uses_sm120_cake():
-        return _ensure_flashinfer_megamoe_layer(
-            layer,
-            megakernel_config=_sm120_cake_megamoe_config(layer),
-            transformed_weights=layer._flashinfer_megamoe_cake_weights,
-            bucketed_forward=True,
-        )
+        return _ensure_sm120_fp4_megamoe_layer(layer)
 
     if layer._mega_moe_w4a4:
         from flashinfer.moe_ep import Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
@@ -562,9 +599,160 @@ def _sm120_cake_megamoe_config(layer: FusedMoE) -> Any:
     )
 
 
+def _detect_sm120_low_batch_kind(layer: FusedMoE) -> str | None:
+    import importlib.util
+
+    import flashinfer.moe_ep as moe_ep
+
+    world_size = int(getattr(layer, "moe_ep_size", 1))
+    if (
+        world_size <= 1
+        or layer.hidden_size % 128 != 0
+        or layer.intermediate_size_per_partition % 32 != 0
+        or layer.num_experts % world_size != 0
+    ):
+        return None
+    if (
+        hasattr(moe_ep, "Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig")
+        and hasattr(moe_ep, "preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights")
+        and hasattr(moe_ep, "PrequantizedMoEWeights")
+        and importlib.util.find_spec("nvshmem") is not None
+        and importlib.util.find_spec("nvshmem.core") is not None
+    ):
+        return "cutedsl"
+    if hasattr(moe_ep, "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig") and hasattr(
+        moe_ep, "preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights"
+    ):
+        return "nosync"
+    return None
+
+
+def _sm120_low_batch_megamoe_config(layer: FusedMoE, kind: str) -> Any:
+    import flashinfer.moe_ep as moe_ep
+
+    world_size, _ = _layer_ep_world_rank(layer)
+    if kind == "cutedsl":
+        return moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=layer.intermediate_size_per_partition,
+            top_k=layer.top_k,
+            gate_up_clamp=layer.moe_runner_config.swiglu_limit,
+            data_parallel_size=world_size,
+            tensor_parallel_size=max(1, int(getattr(layer, "moe_tp_size", 1))),
+        )
+    if kind == "nosync":
+        return moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
+            intermediate_size=layer.intermediate_size_per_partition,
+            top_k=layer.top_k,
+            swiglu_limit=_cake_swiglu_limit(layer.moe_runner_config.swiglu_limit),
+            transport_table=envs.SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE.get(),
+        )
+    raise ValueError(f"Unsupported SM120 low-batch MegaMOE kind: {kind!r}")
+
+
+@mark_stage(Stage.CONSTRUCT)
+def _ensure_sm120_fp4_megamoe_layer(layer: FusedMoE) -> Any:
+    cake_mega = _ensure_flashinfer_megamoe_layer(
+        layer,
+        megakernel_config=_sm120_cake_megamoe_config(layer),
+        transformed_weights=layer._flashinfer_megamoe_cake_weights,
+        bucketed_forward=True,
+    )
+    low_kind = getattr(layer, "_flashinfer_megamoe_low_kind", None)
+    low_weights = getattr(layer, "_flashinfer_megamoe_low_weights", None)
+    if not low_kind or low_weights is None:
+        return cake_mega
+
+    world_size, rank = _layer_ep_world_rank(layer)
+    max_tokens_per_rank = _resolve_max_tokens_per_rank()
+    low_max_tokens = _sm120_low_batch_max_tokens(world_size, max_tokens_per_rank)
+    if low_max_tokens <= 0:
+        return cake_mega
+
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        MegaConfig,
+        MoEEpMegaLayer,
+    )
+
+    process_group = None
+    ep_group = None
+    if world_size > 1:
+        from sglang.srt.runtime_context import get_parallel
+
+        ep_group = get_parallel().moe_ep_group
+        process_group = ep_group.device_group
+
+    low_mega = None
+    try:
+        low_cfg = _sm120_low_batch_megamoe_config(layer, low_kind)
+        low_mega = MoEEpMegaLayer(
+            bootstrap=BootstrapConfig(
+                world_size=world_size,
+                rank=rank,
+                device=torch.cuda.current_device(),
+                process_group=process_group,
+            ),
+            fleet_params=FleetParams(
+                num_experts=layer.num_experts,
+                max_tokens_per_rank=low_max_tokens,
+                token_hidden_size=layer.hidden_size,
+            ),
+            weights=None,
+            backend=MegaConfig(
+                megakernel=low_cfg,
+                preprocess_weights=False,
+                transformed_weights=low_weights,
+            ),
+        )
+    except Exception as exc:
+        logger.warning(
+            "FlashInfer SM120 low-batch MegaMOE (%s) unavailable on layer[%s] (%s); "
+            "using Cake for all token buckets.",
+            low_kind,
+            getattr(layer, "layer_id", "?"),
+            exc,
+        )
+
+    if world_size > 1 and torch.distributed.is_initialized():
+        ok_tensor = torch.tensor(
+            [1 if low_mega is not None else 0], dtype=torch.int32, device="cpu"
+        )
+        torch.distributed.all_reduce(
+            ok_tensor,
+            op=torch.distributed.ReduceOp.MIN,
+            group=ep_group.cpu_group,
+        )
+        if int(ok_tensor.item()) == 0:
+            if low_mega is not None and hasattr(low_mega, "destroy"):
+                low_mega.destroy()
+            return cake_mega
+    elif low_mega is None:
+        return cake_mega
+
+    layer._flashinfer_megamoe_low_layer = low_mega
+    layer._flashinfer_megamoe_forward = _make_sm120_hybrid_megamoe_forward(
+        low_mega,
+        low_max_tokens=low_max_tokens,
+        low_widen_ids=(low_kind != "cutedsl"),
+    )
+    return cake_mega
+
+
+def _alias_if_matching_bytes(
+    candidate: torch.Tensor, target: torch.Tensor
+) -> torch.Tensor:
+    cand_bytes = candidate.view(torch.uint8)
+    target_bytes = target.view(torch.uint8)
+    if cand_bytes.shape == target_bytes.shape and torch.equal(cand_bytes, target_bytes):
+        return target_bytes.view(candidate.dtype).view(candidate.shape)
+    return candidate
+
+
 def _prepare_sm120_cake_weights(layer: FusedMoE) -> None:
     import dataclasses
 
+    import flashinfer.moe_ep as moe_ep
     from flashinfer.moe_ep import (
         MoEWeightPack,
         preprocess_sm120_mxfp4_mxfp8_cake_mega_weights,
@@ -574,29 +762,77 @@ def _prepare_sm120_cake_weights(layer: FusedMoE) -> None:
 
     w13 = layer.w13_weight.data.view(torch.uint8)
     w2 = layer.w2_weight.data.view(torch.uint8)
+    # Checkpoint block scales are UE8M0 widened to float32: exact cast.
+    w13_scale_e8m0 = layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu)
+    w2_scale_e8m0 = layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu)
+
+    low_kind = _detect_sm120_low_batch_kind(layer)
+    low_fc1_meta = None
+    low_scales = None
+    low_nosync = None
+    if low_kind == "cutedsl":
+        (fc1, fc1_sf), (fc2, fc2_sf) = (
+            moe_ep.preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights(
+                moe_ep.PrequantizedMoEWeights(w13, w2, w13_scale_e8m0, w2_scale_e8m0),
+                hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition,
+            )
+        )
+        low_fc1_meta = ((fc1.dtype, fc1.shape), (fc2.dtype, fc2.shape))
+        low_scales = (fc1_sf, fc2_sf)
+        del fc1, fc2
+    elif low_kind == "nosync":
+        low_nosync = moe_ep.preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights(
+            MoEWeightPack(
+                w13=w13,
+                w2=w2,
+                w13_scale=w13_scale_e8m0.view(torch.uint8),
+                w2_scale=w2_scale_e8m0.view(torch.uint8),
+            ),
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+        )
+
     transformed = preprocess_sm120_mxfp4_mxfp8_cake_mega_weights(
         MoEWeightPack(
             w13=w13,
             w2=w2,
-            # Checkpoint block scales are UE8M0 widened to float32: exact cast.
-            w13_scale=layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu).view(
-                torch.uint8
-            ),
-            w2_scale=layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu).view(
-                torch.uint8
-            ),
+            w13_scale=w13_scale_e8m0.view(torch.uint8),
+            w2_scale=w2_scale_e8m0.view(torch.uint8),
         ),
         hidden_size=layer.hidden_size,
         intermediate_size=layer.intermediate_size_per_partition,
     )
-    # FC1 is a gate/up row permutation of w13 and FC2 is w2 itself: write FC1
-    # back into w13 so the experts stay resident only once.
+    # FC1 is a gate/up 8-row permutation of w13 shared identically by Cake,
+    # Split-CuTeDSL, and Nosync, and FC2 is w2 itself: write FC1 back into w13
+    # so the packed FP4 experts stay resident in VRAM only once.
     w13.copy_(transformed.w1_fp4)
     copy_or_rebind_param(layer, "w13_weight_scale_inv", transformed.w1_sfb)
     copy_or_rebind_param(layer, "w2_weight_scale_inv", transformed.w2_sfb)
-    layer._flashinfer_megamoe_cake_weights = dataclasses.replace(
-        transformed, w1_fp4=w13
-    )
+    cake_weights = dataclasses.replace(transformed, w1_fp4=w13)
+    layer._flashinfer_megamoe_cake_weights = cake_weights
+
+    if low_kind == "cutedsl" and low_fc1_meta is not None and low_scales is not None:
+        (fc1_dtype, fc1_shape), (fc2_dtype, fc2_shape) = low_fc1_meta
+        fc1_sf, fc2_sf = low_scales
+        fc1_sf = _alias_if_matching_bytes(fc1_sf, cake_weights.w1_sfb)
+        fc2_sf = _alias_if_matching_bytes(fc2_sf, cake_weights.w2_sfb)
+        layer._flashinfer_megamoe_low_kind = "cutedsl"
+        layer._flashinfer_megamoe_low_weights = (
+            (w13.view(fc1_dtype).view(fc1_shape), fc1_sf),
+            (w2.view(fc2_dtype).view(fc2_shape), fc2_sf),
+        )
+    elif low_kind == "nosync" and low_nosync is not None:
+        w1_sfb = _alias_if_matching_bytes(low_nosync.w1_sfb, cake_weights.w1_sfb)
+        w2_sfb = _alias_if_matching_bytes(low_nosync.w2_sfb, cake_weights.w2_sfb)
+        layer._flashinfer_megamoe_low_kind = "nosync"
+        layer._flashinfer_megamoe_low_weights = dataclasses.replace(
+            low_nosync,
+            w1_fp4=w13,
+            w2_fp4=w2,
+            w1_sfb=w1_sfb,
+            w2_sfb=w2_sfb,
+        )
 
 
 def _as_e8m0_scale(scale: torch.Tensor) -> torch.Tensor:
@@ -928,8 +1164,6 @@ def warmup_all_flashinfer_megamoe_layers(model: torch.nn.Module) -> None:
     and it raises rather than silently recovering. Call this once, explicitly,
     right before capture begins (see ``ModelRunner.init_cuda_graphs``) so
     every layer is built eagerly outside any graph.
-    Only the nvfp4 path is wired up below; extend the dispatch if fp4/mxfp8
-    MegaMOE hits the same gap.
     """
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
@@ -945,10 +1179,19 @@ def warmup_all_flashinfer_megamoe_layers(model: torch.nn.Module) -> None:
         if getattr(module, "_flashinfer_megamoe_layer", None) is not None:
             continue  # already built (e.g. warmup's dummy batch hit it)
 
-        # Dispatch mirrors modelopt_quant.py's apply(): only the nvfp4
-        # method is wired up here today.
-        if type(module.quant_method).__name__ == "ModelOptNvFp4FusedMoEMethod":
+        qm_name = type(module.quant_method).__name__
+        if qm_name == "ModelOptNvFp4FusedMoEMethod":
             ensure_nvfp4_moe_layer_for_flashinfer_megamoe(module)
+            n_built += 1
+        elif qm_name == "Fp8MoEMethod" and getattr(
+            module.quant_method, "use_mxfp8", False
+        ):
+            ensure_mxfp8_moe_layer_for_flashinfer_megamoe(module)
+            n_built += 1
+        elif qm_name == "Fp8MoEMethod" and getattr(
+            module.quant_method, "is_fp4_expert", False
+        ):
+            ensure_fp4_moe_layer_for_flashinfer_megamoe(module)
             n_built += 1
         else:
             logger.warning(
