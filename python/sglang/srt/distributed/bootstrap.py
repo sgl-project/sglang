@@ -151,6 +151,7 @@ def init_parallel_runtime(
 
         reserve_runtime_memory(device=device, gpu_id=get_device().gpu_id)
     maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
+    _init_nccl_process_state(device=device, backend=backend)
     if device == "xpu":
         _set_xpu_ccl_defaults()
 
@@ -247,6 +248,39 @@ def measure_pre_model_load_memory(*, device: str, is_draft_worker: bool) -> floa
         f"{(before_avail_memory - local_gpu_memory):.2f} GB"
     )
     return pre_model_load_memory
+
+
+#: The single-rank communicator of `_init_nccl_process_state`, kept for the process.
+_NCCL_PROCESS_STATE_COMM = None
+
+
+def _init_nccl_process_state(*, device: str, backend: str) -> None:
+    """Run NCCL's once-per-process setup on a single-rank communicator.
+
+    The first communicator of a process loads NCCL's device code and allocates its
+    per-process state (0.5-1.3 s per rank on 8x H200). Inside the first multi-rank
+    communicator every rank pays it after the last one has arrived; here each rank
+    pays it before the WORLD rendezvous, while later ranks are still starting.
+    """
+    global _NCCL_PROCESS_STATE_COMM
+    parallel = get_parallel()
+    if (
+        _NCCL_PROCESS_STATE_COMM is not None
+        or not envs.SGLANG_NCCL_EARLY_PROCESS_INIT.get()
+        or device != "cuda"
+        or backend != "nccl"
+        or current_platform.is_rocm()
+        or max(parallel.tp_size, parallel.pp_size, parallel.moe_ep_size) == 1
+    ):
+        return
+    from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
+        NCCLLibrary,
+    )
+
+    tic = time.perf_counter()
+    nccl = NCCLLibrary()
+    _NCCL_PROCESS_STATE_COMM = nccl.ncclCommInitRank(1, nccl.ncclGetUniqueId(), 0)
+    logger.info("NCCL process state initialized in %.2f s", time.perf_counter() - tic)
 
 
 def _resolve_backend(*, device: str) -> str:
