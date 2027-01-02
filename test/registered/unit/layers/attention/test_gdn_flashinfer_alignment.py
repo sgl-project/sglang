@@ -31,6 +31,7 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     # Match the SM100 path used by the CPU-only fake prefill and verify tests.
     # Real instances initialize these from the detected SM architecture in __init__.
     kernel._prefill_needs_fp32_state = False
+    kernel._prefill_supports_inplace_state_indices = False
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._verify_intermediate_buffers = {}
@@ -83,7 +84,7 @@ def _make_kernel_with_fake_mtp(sm_major: int, calls: list) -> FlashInferGDNKerne
         workspace.fill_(1)
         return torch.zeros_like(kwargs["v"])
 
-    loader = (True, object(), fp32_mtp, object(), bf16_mtp)
+    loader = (True, lambda **kwargs: None, fp32_mtp, object(), bf16_mtp)
     with (
         mock.patch(
             "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer."
