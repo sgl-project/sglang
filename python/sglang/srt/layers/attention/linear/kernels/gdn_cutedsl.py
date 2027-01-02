@@ -16,10 +16,10 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.cutedsl_gdn import (
     cutedsl_fused_sigmoid_gating_delta_rule_update,
 )
+from sglang.kernels.ops.mamba.gdn_prefill_track import gdn_zero_padding_tail
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.layers.attention.linear.kernels.state_pool_io import state_pool_indices
 from sglang.srt.layers.attention.linear.selection import (
     cutedsl_gdn_prefill_supported,
 )
@@ -36,6 +36,8 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
     unsupported; callers should query :attr:`supports_prefill` and fall back
     to another backend (e.g. Triton).
     """
+
+    supports_cutedsl_prefill_graph: bool = True
 
     def __init__(self):
         # The extend kernel uses tcgen05/TMA-bulk-swizzle features that exist
@@ -120,6 +122,8 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        chunk_indices: Optional[torch.Tensor] = None,
+        chunk_offsets: Optional[torch.Tensor] = None,
         needs_track_state: bool = False,
         **kwargs,
     ) -> tuple:
@@ -138,34 +142,20 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
 
         cu_seqlens = query_start_loc.to(torch.int32)
 
-        # Pool state I/O is fused into the h kernel's TMA load/store: pass the
-        # pool + per-seq slots and the kernel reads h0/writes ht in place at
-        # those rows (no gather/scatter kernels, no [N, Hv, V, K] intermediates).
-        ssm_cache_indices = state_pool_indices(cache_indices, dtype=torch.int32)
+        # Preserve PAD_SLOT_ID (-1) for padded CUDA-graph rows so Sm100ChunkHKernel
+        # exits early instead of reading/writing pool slot 0.
+        ssm_cache_indices = cache_indices.to(torch.int32)
 
-        chunk_indices, chunk_offsets = self._prepare_meta_fn(
-            cu_seqlens, total_seq_len, chunk_size=64
-        )
-
-        if needs_track_state:
-            # reuse the per-chunk entering states already computed by h_cutedsl
-            # for mamba radix-cache extra_buffer tracking (zero extra kernel work)
-            output, _, h = self._extend_fn(
-                q=q_norm,
-                k=k_norm,
-                v=v_in,
-                g=g_in,
-                beta=beta_in,
-                initial_state=ssm_states,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                chunk_offsets=chunk_offsets,
-                initial_state_indices=ssm_cache_indices,
-                return_intermediate_states=True,
+        in_graph = chunk_indices is not None and chunk_offsets is not None
+        if not in_graph:
+            chunk_indices, chunk_offsets = self._prepare_meta_fn(
+                cu_seqlens, total_seq_len, chunk_size=64
             )
-            return output, None, h
+        extend_kwargs = {}
+        if needs_track_state:
+            extend_kwargs["return_intermediate_states"] = True
 
-        output, _ = self._extend_fn(
+        res = self._extend_fn(
             q=q_norm,
             k=k_norm,
             v=v_in,
@@ -176,11 +166,21 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             initial_state_indices=ssm_cache_indices,
+            **extend_kwargs,
         )
+        if needs_track_state:
+            output, _, h = res
+        else:
+            output, _ = res
+            h = None
+        if in_graph:
+            # Inside CUDA-graph replay, o_cutedsl leaves padded rows past
+            # cu_seqlens[-1] unwritten; zero only that tail (no-op when full).
+            gdn_zero_padding_tail(output[0], cu_seqlens[-1:])
 
         # Match Triton extend interface: (output, last_recurrent_state, h).
         # The kernel already wrote state back into the pool in place.
-        return output, None, None
+        return output, None, h
 
     def target_verify(self, *args, **kwargs):
         raise NotImplementedError("CuteDSLGDNKernel does not support target_verify")

@@ -101,11 +101,13 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         max_seqs = max(1, min(num_tokens, max_seqs_cap))
         max_chunks = triton.cdiv(num_tokens, GDN_CHUNK_SIZE) + max_seqs
         max_conv_blocks = triton.cdiv(num_tokens, CAUSAL_CONV1D_FWD_BLOCK_M) + max_seqs
+        # Place [*, 2] int32 tables first so chunk_indices stays 8-byte aligned
+        # (required by CuTeDSL's divisibility=2 int2 loads) even when max_seqs+1 is odd.
         sizes = [
-            max_seqs + 1,  # cu_seqlens
             2 * max_chunks,  # chunk_indices
-            max_seqs + 1,  # chunk_offsets
             2 * max_conv_blocks,  # conv_block_table
+            max_seqs + 1,  # cu_seqlens
+            max_seqs + 1,  # chunk_offsets
             max_seqs,  # track_mode
             max_seqs,  # track_h_row
             max_seqs,  # track_chunk_idx
@@ -121,10 +123,10 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             max_conv_blocks=max_conv_blocks,
             track=track,
             packed=packed,
-            cu_seqlens=views[0],
-            chunk_indices=views[1].view(max_chunks, 2),
-            chunk_offsets=views[2],
-            conv_block_table=views[3].view(max_conv_blocks, 2),
+            chunk_indices=views[0].view(max_chunks, 2),
+            conv_block_table=views[1].view(max_conv_blocks, 2),
+            cu_seqlens=views[2],
+            chunk_offsets=views[3],
             track_mode=views[4],
             track_h_row=views[5],
             track_chunk_idx=views[6],
@@ -166,14 +168,15 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         # A pinned block from the caching host allocator keeps the copy
         # asynchronous and is not reused before the copy completes.
         self.packed.copy_(torch.from_numpy(self.host).pin_memory(), non_blocking=True)
-        self.cache_indices[:bs].copy_(cache_indices[:bs])
+        if bs > 0:
+            self.cache_indices[:bs].copy_(cache_indices[:bs])
+            torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
+            if retained_recurrent_state is not None:
+                self.has_initial_state[:bs].logical_or_(retained_recurrent_state[:bs])
+            if track_rows is not None:
+                self.track_dst[:bs].copy_(track_rows.dst[:bs])
         self.cache_indices[bs:].fill_(PAD_SLOT_ID)
-        torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
-        if retained_recurrent_state is not None:
-            self.has_initial_state[:bs].logical_or_(retained_recurrent_state[:bs])
         self.has_initial_state[bs:].fill_(False)
-        if track_rows is not None:
-            self.track_dst[:bs].copy_(track_rows.dst[:bs])
 
     def _write_host_tables(
         self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
@@ -187,7 +190,6 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         cu[0] = 0
         np.cumsum(lens, out=cu[1 : bs + 1])
         cu[bs + 1 :] = total
-        o = self._write(o=0, values=cu)
 
         # Sequence-major (seq, chunk) rows: chunk_fwd_o reads the per-chunk states
         # by row, chunk_gated_delta_rule_fwd_h writes them at chunk_offsets[seq] + chunk.
@@ -195,18 +197,22 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         # kernel masks or returns on.
         n_chunks = (lens + GDN_CHUNK_SIZE - 1) // GDN_CHUNK_SIZE
         o = self._write_pairs(
-            o=o, counts=n_chunks, rows=self.max_chunks, pad=(0, int(n_chunks[0]))
+            o=0,
+            counts=n_chunks,
+            rows=self.max_chunks,
+            pad=(0, int(n_chunks[0]) if bs > 0 else 0),
         )
+        n_blocks = (lens + CAUSAL_CONV1D_FWD_BLOCK_M - 1) // CAUSAL_CONV1D_FWD_BLOCK_M
+        o = self._write_pairs(
+            o=o, counts=n_blocks, rows=self.max_conv_blocks, pad=(PAD_SLOT_ID, 0)
+        )
+        o = self._write(o=o, values=cu)
+
         offsets = np.empty(self.max_seqs + 1, dtype=np.int64)
         offsets[0] = 0
         np.cumsum(n_chunks, out=offsets[1 : bs + 1])
         offsets[bs + 1 :] = offsets[bs]
         o = self._write(o=o, values=offsets)
-
-        n_blocks = (lens + CAUSAL_CONV1D_FWD_BLOCK_M - 1) // CAUSAL_CONV1D_FWD_BLOCK_M
-        o = self._write_pairs(
-            o=o, counts=n_blocks, rows=self.max_conv_blocks, pad=(PAD_SLOT_ID, 0)
-        )
 
         track_mode = np.zeros(self.max_seqs, dtype=np.int64)
         track_h_row = np.zeros(self.max_seqs, dtype=np.int64)
