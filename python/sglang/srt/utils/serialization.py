@@ -80,6 +80,14 @@ class MultiprocessingSerializer:
 
         return SafeUnpickler(io.BytesIO(data)).load()
 
+    @staticmethod
+    def release(data):
+        """Load serialized data without opening its CUDA tensors: each loads as None,
+        and its sender's reference is released as freeing an opened tensor would."""
+        if isinstance(data, str):
+            data = pybase64.b64decode(data, validate=True)
+        return _CudaReleasingUnpickler(io.BytesIO(data)).load()
+
 
 SerializedTensorPayload = Union[str, bytes, bytearray, memoryview]
 
@@ -352,6 +360,42 @@ class SafeUnpickler(pickle.Unpickler):
         raise RuntimeError(
             f"Blocked unsafe global ({module}.{name}) during pickle deserialization"
         )
+
+
+# Same arguments as torch.multiprocessing.reductions.rebuild_cuda_tensor.
+def _release_cuda_tensor(
+    tensor_cls,
+    tensor_size,
+    tensor_stride,
+    tensor_offset,
+    storage_cls,
+    dtype,
+    storage_device,
+    storage_handle,
+    storage_size_bytes,
+    storage_offset_bytes,
+    requires_grad,
+    ref_counter_handle,
+    ref_counter_offset,
+    event_handle,
+    event_sync_required,
+) -> None:
+    # rebuild_cuda_tensor makes this call for a storage it has already opened;
+    # an empty storage is sent without a reference
+    if storage_handle is not None and storage_size_bytes != 0:
+        storage_cls._release_ipc_counter(ref_counter_handle, ref_counter_offset)
+
+
+class _CudaReleasingUnpickler(SafeUnpickler):
+    CUDA_TENSOR_REBUILDS = {
+        ("torch.multiprocessing.reductions", "rebuild_cuda_tensor"),
+        ("sglang.srt.utils.patch_torch", "_rebuild_cuda_tensor_modified"),
+    }
+
+    def find_class(self, module, name):
+        if (module, name) in self.CUDA_TENSOR_REBUILDS:
+            return _release_cuda_tensor
+        return super().find_class(module, name)
 
 
 def safe_pickle_load(fp):

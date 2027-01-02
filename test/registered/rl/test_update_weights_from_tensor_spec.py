@@ -91,6 +91,33 @@ class TestUpdateWeightsFromTensorWithDraft(CustomTestCase):
                 leaked = torch.cuda.memory_allocated() - memory_before
                 self.assertLessEqual(leaked, 1024, f"{leaked} bytes still held")
 
+    def test_a_refused_update_releases_every_producer_tensor(self):
+        """A refused update must still release each copy it was sent,
+        or the producer never frees the tensor behind it."""
+        monkey_patch_torch_reductions()
+        gc.collect()
+        torch.cuda.ipc_collect()
+        memory_before = torch.cuda.memory_allocated()
+        named_tensors = [(name, self.weights[name].cuda()) for name in PARAMS]
+        payload = [
+            (
+                name,
+                LocalSerializedTensor(
+                    values=[MultiprocessingSerializer.serialize(tensor)]
+                ),
+            )
+            for name, tensor in named_tensors
+        ]
+        # no weight-update session is open, so the scheduler refuses the load
+        success, message = self.engine.update_weights_from_tensor(payload)
+        self.assertFalse(success, message)
+        del named_tensors, payload
+        gc.collect()
+        torch.cuda.ipc_collect()
+        torch.cuda.empty_cache()
+        leaked = torch.cuda.memory_allocated() - memory_before
+        self.assertLessEqual(leaked, 1024, f"{leaked} bytes still held")
+
 
 if __name__ == "__main__":
     unittest.main()
