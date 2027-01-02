@@ -5,9 +5,11 @@ clock. In BLOCKING the Prefill bootstrap server times each send and the Decode
 bootstrap server reports concurrent arrivals from all Prefills.
 """
 
+import json
 import math
 import os
 import struct
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -18,6 +20,7 @@ import zmq
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.manager.state import StateManager
+from sglang_simulator.simulation.sglang.wire_layout import DirectLayout
 
 # Fixed latency and uncontended data time, in seconds.
 _WAVE_TIMES = struct.Struct("!dd")
@@ -192,6 +195,16 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
             peer, op, room, *payload = frames
             # The socket wait consumed wall time at the previous rates.
             link.advance(time.monotonic())
+            if op == b"http_port":
+                from sglang.srt.runtime_context import get_serving
+
+                try:
+                    port = get_serving().port
+                except (AttributeError, ValueError):
+                    # A serving namespace may not be published during startup.
+                    port = None
+                self._send(peer, room, str(port or 0).encode())
+                continue
             if op == b"load" and len(payload) == 1:
                 count = int.from_bytes(payload[0], "big")
                 if count:
@@ -268,6 +281,19 @@ def _try_send(socket, frames):
     except zmq.Again:
         return False
     return True
+
+
+def _query_prefill_http_port(address: str, timeout_ms: int = 5000) -> int:
+    sock = _connect(address)
+    try:
+        if not _try_send(sock, [b"http_port", b"0"]):
+            return 0
+        if not sock.poll(timeout_ms):
+            return 0
+        _, port_bytes = sock.recv_multipart()
+        return int(port_bytes.decode())
+    finally:
+        sock.close(linger=0)
 
 
 class _DecodeBootstrapServer(_FakeBootstrapServer):
@@ -411,6 +437,8 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.matched = False
             self.reply = None
             self.connection = None
+            self._recompute_future = None
+            self._recompute_error = None
             # SGLang reduces native poll results within the attention TP group
             # and aggregates PP stage status onto PP rank 0.
             parallel = get_parallel()
@@ -421,19 +449,24 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     )
                 self.connection = mgr.connections[address]
 
+        def start_handoff(self):
+            if self.connection is None or self.reply is not None:
+                return
+            op = b"finish" if self.matched else self.role
+            self.reply = self.connection.arrive(op, self.room)
+            timeout = (
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+                if self.matched
+                else envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+            )
+            self.timeout_at = time.monotonic() + timeout.get()
+
         def handoff(self):
             if self.connection is None:
                 self.matched = True
                 return KVPoll.Success
             if self.reply is None:
-                op = b"finish" if self.matched else self.role
-                self.reply = self.connection.arrive(op, self.room)
-                timeout = (
-                    envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
-                    if self.matched
-                    else envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
-                )
-                self.timeout_at = time.monotonic() + timeout.get()
+                self.start_handoff()
             self.connection.poll()
             if self.reply.done() and self.reply.result():
                 self.matched = True
@@ -451,17 +484,24 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             return state
 
         def abort(self):
+            self._recompute_future = None
             if self.connection is not None and self.conclude_state != KVPoll.Failed:
                 self.connection.abort(self.room)
             super().abort()
 
         def clear(self):
+            self._recompute_future = None
             if self.conclude_state is None:
                 self.abort()
 
         def failure_exception(self):
+            detail = (
+                f" ({self._recompute_error})"
+                if self._recompute_error is not None
+                else ""
+            )
             raise RuntimeError(
-                f"Simulated KV handoff failed for bootstrap room {self.room.decode()}"
+                f"Simulated KV handoff failed for bootstrap room {self.room.decode()}{detail}"
             )
 
     class Sender(Handoff, fake_sender):
@@ -509,25 +549,109 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     )
             return self.finish() if self.has_sent else super().poll()
 
+    class DirectSender(Sender):
+        """Submit one wave per segment using its registered buffer groups."""
+
+        peak_send_tokens = 0
+
+        def send(self, kv_indices, state_indices=None, *args, **kwargs):
+            send_aux = kwargs.pop("send_aux", True)
+            kwargs.pop("indices_event", None)
+            # Run the native state transition once. Sender.send would also
+            # charge a page-only wave for this same segment.
+            fake_sender.send(self, kv_indices, state_indices, *args, **kwargs)
+            if self.connection is None:
+                return
+            pages = len(kv_indices)
+            # Handoff floors use main token extent, independent of state bytes.
+            self.peak_send_tokens = max(
+                self.peak_send_tokens, pages * self.kv_mgr.kv_args.page_size
+            )
+            groups = self.kv_mgr.direct_layout.calls(
+                pages, state_indices, send_aux=send_aux
+            )
+            if not groups:
+                return
+            nbytes = sum(groups)
+            work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
+                nbytes, str(self.bootstrap_room), self.wave_index
+            )
+            self.wave_index += 1
+            wave = _WAVE_TIMES.pack(len(groups) * self.estimator.alpha, work)
+            if not self.connection.send(b"wave", self.room, wave):
+                self.abort()
+
+    def create_sender(mgr, bootstrap_addr, bootstrap_room, **kwargs):
+        cls = (
+            DirectSender if getattr(mgr, "direct_layout", None) is not None else Sender
+        )
+        sender = cls(mgr, bootstrap_addr, bootstrap_room, **kwargs)
+        sender.start_handoff()
+        return sender
+
     class Receiver(Handoff, fake_receiver):
+        def attach_recompute(self, future: Future) -> None:
+            if self.conclude_state is None:
+                self._recompute_future = future
+
+        def _check_recompute_failure(self):
+            fut = self._recompute_future
+            if fut is None or not fut.done():
+                return None
+            self._recompute_future = None
+            if fut.cancelled():
+                return None
+            exc = fut.exception()
+            if exc is not None and self.conclude_state is None:
+                self._recompute_error = exc
+                self.abort()
+                return KVPoll.Failed
+            return None
+
+        def send_metadata(self, *args, **kwargs):
+            out = super().send_metadata(*args, **kwargs)
+            if (
+                self.conclude_state is None
+                and self.has_sent_metadata
+                and not self.matched
+            ):
+                self.start_handoff()
+            return out
+
         def poll(self):
-            if self.conclude_state is not None or not self.has_sent_metadata:
+            if self.conclude_state is not None:
+                self._recompute_future = None
+                return self.conclude_state
+            if not self.has_sent_metadata:
+                failed = self._check_recompute_failure()
+                if failed is not None:
+                    return failed
                 return super().poll()
             if not self.matched:
                 state = self.handoff()
                 if state != KVPoll.Success:
+                    if state == KVPoll.Transferring:
+                        failed = self._check_recompute_failure()
+                        if failed is not None:
+                            return failed
                     return state
-            return self.finish()
+            state = self.finish()
+            if state == KVPoll.Transferring:
+                failed = self._check_recompute_failure()
+                if failed is not None:
+                    return failed
+            return state
 
     def create_receiver(mgr, bootstrap_addr, bootstrap_room):
         address = NetworkAddress.parse(bootstrap_addr)
         if address.host == FAKE_BOOTSTRAP_HOST:
             return fake_receiver(mgr, bootstrap_addr, bootstrap_room)
         receiver = Receiver(mgr, bootstrap_addr, bootstrap_room)
+        receiver.bootstrap_addr = bootstrap_addr
         receiver.connect(mgr, address.to_tcp(), bootstrap_room, b"D")
         return receiver
 
-    return Sender, create_receiver
+    return create_sender, create_receiver
 
 
 _TRANSPORT_HOOKS_INSTALLED = False
@@ -589,9 +713,12 @@ def install_transport_hooks():
             super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
             if blocking:
                 self.connections = {}
+                self._prefill_http_ports = {}
+                self._recompute_executor = None
                 if disaggregation_mode.value == "prefill":
                     self.estimator = None
                     self.page_bytes = 0
+                    self.direct_layout = None
                     config = ConfigManager.get_kv_transfer_config()
                     if config:
                         from sglang.srt.runtime_context import get_parallel
@@ -599,12 +726,66 @@ def install_transport_hooks():
                         self.page_bytes = _pp_page_bytes(
                             self.kv_args.kv_item_lens, get_parallel()
                         )
+                        if "direct_layout" in config:
+                            self.direct_layout = DirectLayout.from_registration(
+                                self.kv_args, get_parallel(), config["direct_layout"]
+                            )
                         nominal = (
                             ConfigManager.get_accelerator_info().inter_node_bandwidth_gb
                         )
                         self.estimator = KVTransferEstimator(
                             config, nominal * 1e9 if nominal else None
                         )
+
+        def submit_prefill_recompute(self, kv_receiver, payload: dict) -> None:
+            import urllib.request
+            from concurrent.futures import ThreadPoolExecutor
+
+            from sglang.srt.runtime_context import get_parallel
+            from sglang.srt.utils.network import NetworkAddress
+
+            parallel = get_parallel()
+            if (
+                parallel.attn_tp_rank != 0
+                or getattr(parallel, "attn_cp_rank", 0) != 0
+                or parallel.pp_rank != 0
+            ):
+                return
+            if self._recompute_executor is None:
+                self._recompute_executor = ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="sim-rebootstrap"
+                )
+            bootstrap_addr = kv_receiver.bootstrap_addr
+
+            def _run():
+                addr = NetworkAddress.parse(bootstrap_addr)
+                http_port = self._prefill_http_ports.get(bootstrap_addr)
+                if not http_port:
+                    http_port = _query_prefill_http_port(addr.to_tcp())
+                    if http_port:
+                        self._prefill_http_ports[bootstrap_addr] = http_port
+                if not http_port:
+                    raise RuntimeError(
+                        f"Cannot resolve simulated prefill HTTP port for {bootstrap_addr}"
+                    )
+                url = (
+                    NetworkAddress(addr.host, http_port).to_url().rstrip("/")
+                    + "/generate"
+                )
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    if resp.status >= 400:
+                        raise RuntimeError(f"status={resp.status}")
+                    resp.read()
+
+            fut = self._recompute_executor.submit(_run)
+            if hasattr(kv_receiver, "attach_recompute"):
+                kv_receiver.attach_recompute(fut)
 
     # The fake manager and KV layout are shared. Only live, paired requests
     # need endpoints that gate completion on the wall-clock link model.
@@ -639,6 +820,14 @@ def install_transport_hooks():
     mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine = (
         maybe_init_engine
     )
+    # bootstrap.py imports maybe_init_shared_mooncake_transfer_engine by value;
+    # if it is already loaded, rebind its cached reference too so isolated CPU
+    # runs skip real RDMA TE init without forcing an eager import in unit tests.
+    _dist_bootstrap = sys.modules.get("sglang.srt.distributed.bootstrap")
+    if _dist_bootstrap is not None and hasattr(
+        _dist_bootstrap, "maybe_init_shared_mooncake_transfer_engine"
+    ):
+        _dist_bootstrap.maybe_init_shared_mooncake_transfer_engine = maybe_init_engine
     if blocking:
         # Import after installing get_kv_class: this module captures the selector.
         from sglang.srt.managers import disagg_service
@@ -729,6 +918,24 @@ class C_DecodeReceiverHook(BaseHook):
             return original_add(self, req, *args, **kwargs)
 
         target.add = wrapped_add
+
+        if blocking and hasattr(target, "_submit_prefill_recompute"):
+            original_recompute = target._submit_prefill_recompute
+
+            def wrapped_submit_prefill_recompute(self, decode_req):
+                from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+
+                if decode_req.req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
+                    return
+                if hasattr(self.kv_manager, "submit_prefill_recompute"):
+                    self.kv_manager.submit_prefill_recompute(
+                        decode_req.kv_receiver,
+                        decode_req.req.build_rebootstrap_payload(),
+                    )
+                    return
+                return original_recompute(self, decode_req)
+
+            target._submit_prefill_recompute = wrapped_submit_prefill_recompute
 
 
 class C_DecodeTransferQueueHook(BaseHook):

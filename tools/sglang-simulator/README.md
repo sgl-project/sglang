@@ -472,6 +472,26 @@ from its `/server_info`, pass that value to the simulator's `--max-total-tokens`
 and verify that the simulator reports the same capacity. Set the host-to-device
 cache size ratio with the native `--hicache-ratio` option.
 
+For a deployment with bounded decoder SWA replay, copy its resolved
+`enable_decoder_swa_bounded_replay` boolean into the simulator's
+`target_cache` object. Omit the key to keep the native setting. This projects
+the target's prefix lookup policy without enabling accelerator kernels on the
+simulator host. For DSPARK, the native KV sizing and allocation paths use
+the same verification width, including the request-scoped compression ring.
+
+In BLOCKING mode, add `"copy_timing": {}` to time HiCache transfers from
+their actual submission. Each direction has a FIFO stream. Write-back fences
+protect evicted slots, while layer-wise restores may overlap compute. A copy
+that has already finished adds no delay. Without this option, or if a step
+contains untracked transfers, the simulator keeps the step-local estimate.
+
+To supply independently measured stream times, set `copy_timing.service.d2h`
+and/or `copy_timing.service.h2d` to objects containing `latency_us` and
+`bandwidth_gbs` (decimal GB/s). Each submission pays one latency plus payload
+divided by bandwidth. Missing directions use the existing transport model.
+An optional `copy_timing.trace_dir` writes per-rank JSONL for diagnosis.
+Use a separate directory per instance and disable tracing during measurement.
+
 Supported predictors:
 
 | Predictor | Purpose |
@@ -531,6 +551,18 @@ For each routed request the
 workers use its bootstrap room to signal Decode allocation and Prefill completion.
 Only control messages cross the network. The client receives tokens from Decode
 after Prefill and the simulated KV sends complete.
+
+For a verified one-to-one direct transfer, `kv_transfer_config.direct_layout`
+can describe the registered buffers. This requires PP, attention TP and
+attention CP of one, `one_to_one: true` and `staging_buffer: false`.
+Use byte lengths per entry from the target registration for `kv_item_lens`,
+`aux_item_lens` and the `widths` of each item in `states`. Each item names
+its `type` and zero-based native `index` (`swa` or `c128_state`). A
+`request_row` uses a null index. A second SWA group can share an index only
+with matching row widths and an explicitly verified `same_window: true`.
+Each nonempty group incurs one setup delay. State and auxiliary groups are
+charged on the final segment, even if it carries no main pages. Leave out
+`direct_layout` for the existing page-count model.
 
 With `kv_transfer_config`, each native KV send incurs the configured latency
 and bandwidth cost for its page count plus any sampled excursion. Sends within

@@ -137,22 +137,43 @@ def _is_page_row_pool(pool) -> bool:
     return hasattr(pool, "row_bytes") and hasattr(pool, "page_bytes")
 
 
+def _dspark_swa_layer_scale(pool, device_pool=None) -> float:
+    """Include packed DSpark draft SWA layers in HiCache H2D/D2H byte accounting."""
+    if getattr(pool, "pool_name", None) != "swa":
+        return 1.0
+    base_layers = int(getattr(pool, "layer_num", 0) or 0)
+    draft_layers = int(
+        getattr(pool, "_sim_dspark_draft_swa_layers", 0)
+        or getattr(device_pool, "_sim_dspark_draft_swa_layers", 0)
+        or getattr(
+            getattr(device_pool, "swa_kv_pool", None),
+            "_sim_dspark_draft_swa_layers",
+            0,
+        )
+        or 0
+    )
+    if base_layers <= 0 or draft_layers <= 0:
+        return 1.0
+    return (base_layers + draft_layers) / base_layers
+
+
 def get_transfer_size_per_unit(
     pool, device_pool, indices, *, layer_id=None, page_indexed: bool = False
 ) -> float:
+    scale = _dspark_swa_layer_scale(pool, device_pool)
     layers = getattr(pool, "layer_num", 1) if layer_id is None else 1
     if _is_partial_page(pool, indices):
-        return device_pool.get_bytes_per_token() * layers
+        return device_pool.get_bytes_per_token() * layers * scale
     if _is_unified_envelope_pool(pool):
-        return float(pool.item_bytes)
+        return float(pool.item_bytes) * scale
     if _is_page_row_pool(pool):
         # Packed quantized rows already include scales; avoid KV dtype scaling.
         unit_bytes = float(pool.page_bytes if layer_id is None else pool.row_bytes)
-        return unit_bytes if page_indexed else unit_bytes / pool.page_size
+        return (unit_bytes if page_indexed else unit_bytes / pool.page_size) * scale
     if hasattr(pool, "item_bytes") and hasattr(pool, "slot_page_size"):
-        return pool.item_bytes * layers
+        return pool.item_bytes * layers * scale
     if hasattr(pool, "state_page_bytes"):
-        return pool.state_page_bytes * layers
+        return pool.state_page_bytes * layers * scale
     if hasattr(pool, "num_mamba_layers"):
         size = pool.get_size_per_token()
         if layer_id is None:
@@ -164,7 +185,7 @@ def get_transfer_size_per_unit(
 
     size = get_refined_cache_size_per_token(pool)
     layer_num = max(int(getattr(pool, "layer_num", 1)), 1)
-    return size if layer_id is None else size / layer_num
+    return (size if layer_id is None else size / layer_num) * scale
 
 
 def _transport_estimator() -> HicacheTransportEstimator:
@@ -285,19 +306,20 @@ def _sim_load_to_device_per_layer_impl(
         layer_id=layer_id,
         page_indexed=page_indexed,
     )
+    payload = float(np.sum(size_bytes))
     StateManager.inc_hicache_l2_load_stats(
         call_count=1,
         segment_count=len(size_bytes),
         units=int(np.sum(segment_lengths)),
-        bytes_=float(np.sum(size_bytes)),
+        bytes_=payload,
     )
     eff_chunks = _effective_transfer_chunks(size_bytes, io_backend)
     bandwidth = _transport_estimator().estimate_bandwidth(
         eff_chunks, TransportDirection.H2D
     )
-    StateManager.inc_hicache_l2_load_dur(
-        float(np.sum(eff_chunks / bandwidth)), layer_id=layer_id
-    )
+    duration = float(np.sum(eff_chunks / bandwidth))
+    StateManager.record_copy(payload, duration)
+    StateManager.inc_hicache_l2_load_dur(duration, layer_id=layer_id)
 
 
 def _sim_load_to_device_per_layer(
@@ -373,7 +395,10 @@ def _sim_backup_from_device_all_layer_impl(
     bandwidth = _transport_estimator().estimate_bandwidth(
         eff_chunks, TransportDirection.D2H
     )
-    StateManager.inc_hicache_l2_backup_dur(float(np.sum(eff_chunks / bandwidth)))
+    duration = float(np.sum(eff_chunks / bandwidth))
+    if StateManager.copy_timeline is not None:
+        StateManager.record_copy(float(np.sum(size_bytes)), duration)
+    StateManager.inc_hicache_l2_backup_dur(duration)
 
 
 def _sim_backup_from_device_all_layer(

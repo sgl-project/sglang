@@ -1,8 +1,11 @@
 from contextlib import contextmanager
 from typing import Optional
 
+from sglang_simulator.simulation.copy_timing import CopyTimeline
+
 
 class StateManager:
+    copy_timeline: Optional[CopyTimeline] = None
     _iteration: int = 0
     _global_clock: float = 0
     _current_inference_dur: float = 0
@@ -14,6 +17,8 @@ class StateManager:
     _hicache_l2_outer_loop_pipelined: bool = True
     _hicache_l2_outer_layer_has_load: bool = False
     _hicache_l2_backup_dur: float = 0
+    _hicache_l2_write_back_dur: float = 0
+    _hicache_l2_write_back_depth: int = 0
     _hicache_l2_load_call_count: int = 0
     _hicache_l2_load_segment_count: int = 0
     _hicache_l2_load_units: int = 0
@@ -54,10 +59,14 @@ class StateManager:
 
     @classmethod
     def reset(cls):
+        if cls.copy_timeline is not None:
+            cls.copy_timeline.reset()
         cls._iteration = 0
         cls._global_clock = 0
         cls._current_inference_dur = 0
         cls._hicache_l2_backup_dur = 0
+        cls._hicache_l2_write_back_dur = 0
+        cls._hicache_l2_write_back_depth = 0
         cls._hicache_l2_load_dur = 0
         cls._hicache_l2_load_layer_ids = set()
         cls._hicache_l2_load_serialized = False
@@ -143,8 +152,32 @@ class StateManager:
         cls._hicache_l2_load_bytes += bytes_
 
     @classmethod
+    @contextmanager
+    def hicache_l2_write_back_scope(cls):
+        """Mark D2H copies issued during write_back eviction as step-fenced."""
+        cls._hicache_l2_write_back_depth += 1
+        try:
+            yield
+        finally:
+            cls._hicache_l2_write_back_depth = max(
+                cls._hicache_l2_write_back_depth - 1, 0
+            )
+
+    @classmethod
+    def record_copy(cls, payload: float, duration: float) -> None:
+        timeline = cls.copy_timeline
+        if timeline is not None and timeline.active is not None:
+            timeline.active.account(payload, duration)
+
+    @classmethod
+    def in_write_back(cls) -> bool:
+        return cls._hicache_l2_write_back_depth > 0
+
+    @classmethod
     def inc_hicache_l2_backup_dur(cls, dur: float) -> None:
         cls._hicache_l2_backup_dur += dur
+        if cls._hicache_l2_write_back_depth > 0:
+            cls._hicache_l2_write_back_dur += dur
 
     @classmethod
     def pop_hicache_l2_load_dur(cls) -> float:
@@ -189,6 +222,12 @@ class StateManager:
     def pop_hicache_l2_backup_dur(cls) -> float:
         dur = cls._hicache_l2_backup_dur
         cls._hicache_l2_backup_dur = 0
+        return dur
+
+    @classmethod
+    def pop_hicache_l2_write_back_dur(cls) -> float:
+        dur = cls._hicache_l2_write_back_dur
+        cls._hicache_l2_write_back_dur = 0
         return dur
 
     @classmethod

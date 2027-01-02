@@ -1,4 +1,7 @@
+from functools import wraps
+
 from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.manager import ConfigManager, StateManager
 
 
 class C_UnifiedRadixCacheHook(BaseHook):
@@ -10,6 +13,21 @@ class C_UnifiedRadixCacheHook(BaseHook):
 
     @classmethod
     def hook(cls, target):
+        original_init = target.__init__
+
+        @wraps(original_init)
+        def init_cache(self, *args, **kwargs):
+            # Apply the target's prefix policy without changing the CPU kernel flags.
+            if args:
+                params = ConfigManager.target_cache().cache_params(args[0])
+                return original_init(self, params, *args[1:], **kwargs)
+            if "params" in kwargs:
+                kwargs["params"] = ConfigManager.target_cache().cache_params(
+                    kwargs["params"]
+                )
+            return original_init(self, **kwargs)
+
+        target.__init__ = init_cache
         original_check_hicache_events = target.check_hicache_events
 
         def handle_pending_operations(controller):
@@ -32,3 +50,27 @@ class C_UnifiedRadixCacheHook(BaseHook):
             return result
 
         target.check_hicache_events = wrapped_check_hicache_events
+
+        original_fence_write_back = getattr(
+            target, "_fence_write_back_on_streams", None
+        )
+        if original_fence_write_back is not None:
+
+            def wrapped_fence_write_back(self, *args, **kwargs):
+                with StateManager.hicache_l2_write_back_scope():
+                    return original_fence_write_back(self, *args, **kwargs)
+
+            target._fence_write_back_on_streams = wrapped_fence_write_back
+
+        original_writing_check = getattr(target, "writing_check", None)
+        if original_writing_check is not None:
+
+            @wraps(original_writing_check)
+            def wrapped_writing_check(self, *args, **kwargs):
+                write_back = args[0] if args else kwargs.get("write_back", False)
+                if write_back:
+                    with StateManager.hicache_l2_write_back_scope():
+                        return original_writing_check(self, *args, **kwargs)
+                return original_writing_check(self, *args, **kwargs)
+
+            target.writing_check = wrapped_writing_check

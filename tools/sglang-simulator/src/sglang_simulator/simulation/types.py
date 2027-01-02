@@ -30,6 +30,7 @@ class TargetExecutionConfig:
     attention_backend: Optional[str] = None
     prefill_attention_backend: Optional[str] = None
     decode_attention_backend: Optional[str] = None
+    dsv4_attn_backend: Optional[str] = None
     sampling_backend: Optional[str] = None
     moe_a2a_backend: Optional[str] = None
     moe_runner_backend: Optional[str] = None
@@ -120,6 +121,7 @@ class SchedulerConfig:
     native_attention_backend = _execution_field("attention_backend")
     native_prefill_attention_backend = _execution_field("prefill_attention_backend")
     native_decode_attention_backend = _execution_field("decode_attention_backend")
+    native_dsv4_attn_backend = _execution_field("dsv4_attn_backend")
     native_sampling_backend = _execution_field("sampling_backend")
     native_moe_a2a_backend = _execution_field("moe_a2a_backend")
     native_moe_runner_backend = _execution_field("moe_runner_backend")

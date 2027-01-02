@@ -305,6 +305,148 @@ def test_pp_rank_filter_excludes_untagged_files_and_rows(tmp_path):
     assert [r[2] for r in rows_legacy] == pytest.approx([0.100])
 
 
+def test_dp_step_regressor_decode_extrapolates_sublinearly():
+    import numpy as np
+    from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+
+    # Synthetic C24 Fit: DP4, local_bs in {1, 2}, latency grows with bs + peak_kv.
+    rng = np.random.RandomState(42)
+    rows = []
+    lat = []
+    for _ in range(300):
+        lbs = rng.choice([1, 2])
+        tot = lbs * 4
+        kv = rng.uniform(20_000, 120_000)
+        rows.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
+        lat.append(0.008 + 0.0012 * np.log1p(lbs) + 1e-9 * lbs * kv)
+    X = np.asarray(rows)
+    y = np.asarray(lat)
+    reg = DPStepRegressor(decode=True).fit(X, y, seed=42)
+
+    # Out-of-distribution C64 batches (lbs = 4, 6) must strictly increase above lbs = 2
+    # rather than flatlining, and grow sublinearly.
+    p2, p4, p6 = [
+        float(
+            reg.predict(np.array([[b * 4, b, b * 4 * 80_000, b * 80_000, 0.0, 1.0]]))[0]
+        )
+        for b in (2, 4, 6)
+    ]
+    assert p6 > p4 > p2
+    assert (p6 - p4) < (p4 - p2) * 1.2
+
+    # Constant (total, peak) must not leak intercept into zero-variance slopes.
+    X_const = np.column_stack(
+        [
+            np.full(80, 4.0),
+            np.full(80, 1.0),
+            np.linspace(10_000, 100_000, 80) * 4,
+            np.linspace(10_000, 100_000, 80),
+            np.zeros(80),
+            np.ones(80),
+        ]
+    )
+    y_const = 0.008 + 1e-8 * X_const[:, 3]
+    reg_const = DPStepRegressor(decode=True).fit(X_const, y_const, seed=42)
+    assert reg_const.coef[1] == 0.0 and reg_const.coef[2] == 0.0
+
+
+def test_dp_step_regressor_legacy_two_coef_backward_compatible():
+    import pickle
+
+    import numpy as np
+    from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+    from sklearn.ensemble import GradientBoostingRegressor
+
+    # Construct a legacy v1 pickled DP Decode regressor (no _trend_version, 2 coefs).
+    rng = np.random.RandomState(7)
+    work = np.column_stack(
+        [
+            rng.choice([4.0, 8.0], size=40),
+            rng.choice([1.0, 2.0], size=40),
+            rng.uniform(10_000, 60_000, size=40),
+            rng.uniform(10_000, 120_000, size=40),
+        ]
+    )
+    kv_max = work[:, 2:].max(axis=0)
+    legacy_coef = np.array([2e-8, 3e-8], dtype=float)
+    base = 0.008 + 0.0005 * work[:, 1]
+    tree = GradientBoostingRegressor(
+        loss="absolute_error", n_estimators=20, max_depth=2, random_state=7
+    ).fit(work[:, :2], base)
+
+    legacy = DPStepRegressor(decode=True)
+    del legacy._trend_version
+    legacy.kv_max = kv_max
+    legacy.coef = legacy_coef
+    legacy.tree = tree
+
+    restored = pickle.loads(pickle.dumps(legacy))
+    # Include both in-range and above-kv_max samples to verify legacy clamping semantics.
+    X_eval = np.array(
+        [
+            [4.0, 1.0, 4.0 * 30_000.0, 30_000.0, 0.0, 1.0],
+            [16.0, 4.0, 16.0 * 200_000.0, 800_000.0, 0.0, 1.0],
+        ]
+    )
+    pred = restored.predict(X_eval)
+    eval_work = restored._work(X_eval)
+    expected = np.maximum(
+        tree.predict(eval_work[:, :2])
+        + np.minimum(eval_work[:, 2:], kv_max) @ legacy_coef,
+        0.0,
+    )
+    assert np.allclose(pred, expected, rtol=0.0, atol=1e-12)
+
+
+def test_dp_step_regressor_decode_decouples_kv_and_clamps_peak_kv():
+    import numpy as np
+    from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+
+    # Case 1: KV grows with batch across groups, but within each (total, peak)
+    # group latency is independent of KV. Within-group centering must prevent
+    # batch scaling from leaking into the KV slopes.
+    rng = np.random.RandomState(123)
+    rows = []
+    lat = []
+    for _ in range(400):
+        lbs = int(rng.choice([1, 2, 3]))
+        tot = lbs * 4
+        # Make KV strongly correlated with lbs across groups, noisy within group.
+        kv = lbs * 50_000.0 + rng.uniform(-10_000.0, 10_000.0)
+        rows.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
+        lat.append(0.007 + 0.0015 * np.log1p(tot) + rng.normal(0.0, 5e-5))
+    reg_no_kv = DPStepRegressor(decode=True).fit(
+        np.asarray(rows), np.asarray(lat), seed=42
+    )
+    assert reg_no_kv.coef[3] < 1e-10 and reg_no_kv.coef[4] < 1e-10
+
+    # Case 2: genuine within-group KV slope is clamped above observed kv_max so
+    # OOD peak_attn cannot extrapolate linearly without bound.
+    rows2 = []
+    lat2 = []
+    for _ in range(400):
+        lbs = int(rng.choice([1, 2]))
+        tot = lbs * 4
+        kv = rng.uniform(20_000.0, 100_000.0)
+        rows2.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
+        lat2.append(0.007 + 0.001 * np.log1p(tot) + 2e-8 * (lbs * kv))
+    reg_kv = DPStepRegressor(decode=True).fit(
+        np.asarray(rows2), np.asarray(lat2), seed=42
+    )
+    assert reg_kv.coef[4] > 1e-8
+    p_at_cap = float(
+        reg_kv.predict(np.array([[16.0, 4.0, 16.0 * 100_000.0, 250_000.0, 0.0, 1.0]]))[
+            0
+        ]
+    )
+    p_far_ood = float(
+        reg_kv.predict(
+            np.array([[16.0, 4.0, 16.0 * 100_000.0, 2_000_000.0, 0.0, 1.0]])
+        )[0]
+    )
+    assert p_far_ood == pytest.approx(p_at_cap, rel=0.0, abs=1e-12)
+
+
 class _PhaseConstReg:
     last_rows: list[list[float]] = []
 

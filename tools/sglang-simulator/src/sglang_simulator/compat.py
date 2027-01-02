@@ -27,6 +27,12 @@ CPU_ATTENTION_OVERRIDES = {
     "decode_attention_backend": "torch_native",
 }
 
+# DeepSeek-V4.1 attention backends that require CUDA GPUs.
+_CUDA_ONLY_DSV4_ATTN_BACKENDS = frozenset(("flashmla_mega", "trtllm"))
+
+# DeepSeek-V4.1 Engram lookup modes that require CUDA in deepseek_v4_hook.
+_CUDA_ONLY_ENGRAM_LOOKUPS = frozenset(("peer_read", "reduce_scatter", "all_to_all"))
+
 # GPU-only MoE runner / A2A / EPLB / Waterfill runtime options are neutralized
 # as a cohesive group on the local CPU mock worker while their original target
 # values remain preserved on ServerArgs._simulator_execution.
@@ -130,7 +136,7 @@ _FALLBACK_A2A_EP_SPANNING_BACKENDS = frozenset(
 )
 
 _STR_EXECUTION_FIELDS = (
-    "attention_backend prefill_attention_backend decode_attention_backend "
+    "attention_backend prefill_attention_backend decode_attention_backend dsv4_attn_backend "
     "sampling_backend moe_runner_backend deepep_mode quantization kv_cache_dtype "
     "ep_dispatch_algorithm dcp_comm_backend "
     "cuda_graph_backend_prefill cuda_graph_backend_decode"
@@ -296,6 +302,28 @@ def attach_target_execution_config(server_args, execution) -> None:
         server_args._simulator_execution = execution
 
 
+def _neutralize_engram_config(raw):
+    """Replace CUDA-only Engram lookup modes with auto on CPU, preserving placement."""
+    if raw is None:
+        return None
+    was_str = isinstance(raw, str)
+    if was_str:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return raw
+    elif isinstance(raw, dict):
+        parsed = dict(raw)
+    else:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    if parsed.get("lookup") in _CUDA_ONLY_ENGRAM_LOOKUPS:
+        parsed["lookup"] = "auto"
+        return json.dumps(parsed) if was_str else parsed
+    return raw
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _server_option(target, "disaggregation_mode")
@@ -322,6 +350,13 @@ def apply_simulator_server_args(target) -> None:
                 overrides["ep_size"] = target_ep_size
         _validate_target_moe_args(target, effective_a2a, target_ep_size)
         overrides.update(CPU_ATTENTION_OVERRIDES)
+        if execution.dsv4_attn_backend in _CUDA_ONLY_DSV4_ATTN_BACKENDS:
+            overrides["dsv4_attn_backend"] = "flashmla"
+        raw_engram = _server_option(target, "engram_config")
+        if raw_engram is not None:
+            neut_engram = _neutralize_engram_config(raw_engram)
+            if neut_engram != raw_engram:
+                overrides["engram_config"] = neut_engram
         for mapping in (CPU_MOE_OVERRIDES, CPU_SAMPLING_OVERRIDES):
             for name, value in mapping.items():
                 if _has_server_option(target, name, supported):

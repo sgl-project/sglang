@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.copy_timing import CopyTimeline
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
 from sglang_simulator.simulation.sglang.forward_timing import (
     SIM_PP_TIMING_KEY,
@@ -67,6 +68,109 @@ def _make_mock_model_loader(model_runner_type):
     if hasattr(model_runner_type, "preloaded_weights_bytes"):
         return _MockModelLoader()
     return None
+
+
+def _dspark_draft_swa_layers(server_args, model_config) -> int:
+    if getattr(server_args, "_simulator_spec_algorithm", None) != "DSPARK":
+        return 0
+    if not getattr(server_args, "_simulator_verify_width", None):
+        return 0
+    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    return len(getattr(hf_cfg, "dspark_target_layer_ids", ()) or ())
+
+
+def _attach_dspark_draft_swa_layers(pool, draft_layers: int) -> None:
+    if pool is None or draft_layers <= 0:
+        return
+    setattr(pool, "_sim_dspark_draft_swa_layers", draft_layers)
+    swa_pool = getattr(pool, "swa_kv_pool", None)
+    if swa_pool is not None:
+        setattr(swa_pool, "_sim_dspark_draft_swa_layers", draft_layers)
+
+
+@contextmanager
+def _dsv4_target_kv_layout_scope(server_args):
+    """Preserve deployment DeepSeek-V4.1 KV layout during pool sizing and creation.
+
+    CPU compatibility neutralizes CUDA-only ``dsv4_attn_backend`` values
+    (``flashmla_mega`` / ``trtllm``) to ``flashmla`` for worker startup, but
+    memory-pool sizing, meta-buffer allocation, and HiCache transfer accounting
+    must still use the target deployment's KV page layout.
+    """
+    from sglang_simulator.compat import capture_target_execution_config
+
+    target_backend = capture_target_execution_config(server_args).dsv4_attn_backend
+    if target_backend not in ("flashmla_mega", "trtllm"):
+        yield
+        return
+
+    with ExitStack() as stack:
+        if target_backend == "flashmla_mega":
+            from sglang.srt.environ import envs
+            from sglang.srt.mem_cache import deepseek_v4_memory_pool
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import KVLayout
+
+            def _select_target_dsv4_kv_layout():
+                mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+                option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
+                if mode != "v41_new":
+                    mode = "v41"
+                return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
+
+            stack.enter_context(
+                patch.object(
+                    deepseek_v4_memory_pool,
+                    "select_dsv4_kv_layout",
+                    _select_target_dsv4_kv_layout,
+                )
+            )
+            for mod_name in (
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator",
+                "sglang.srt.mem_cache.kv_cache_configurator",
+            ):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and hasattr(mod, "select_dsv4_kv_layout"):
+                    stack.enter_context(
+                        patch.object(
+                            mod,
+                            "select_dsv4_kv_layout",
+                            _select_target_dsv4_kv_layout,
+                        )
+                    )
+            yield
+            return
+
+        # Native sizing and allocation both read this leaf for uniform FP8 pages.
+        from sglang.srt.runtime_context import get_exec
+
+        with get_exec().kernel.override(dsv4_attn_backend=target_backend):
+            yield
+
+
+@contextmanager
+def _dspark_kv_layout_scope(server_args):
+    """Expose the deployment spec only while native KV pools are configured.
+
+    The simulator runs a target-only worker. Native sizing, allocation and
+    request-state transport all derive their geometry from the spec bag, so
+    they need the same width even though no real draft model is loaded.
+    """
+    algorithm = getattr(server_args, "_simulator_spec_algorithm", None)
+    if algorithm != "DSPARK":
+        yield
+        return
+    width = getattr(server_args, "_simulator_verify_width", None)
+    if type(width) is not int or width < 1:
+        raise ValueError("Missing or invalid DSPARK verification width")
+
+    from sglang.srt.runtime_context import get_spec
+
+    with get_spec().override(
+        speculative_algorithm=algorithm, speculative_num_draft_tokens=width
+    ):
+        yield
 
 
 @contextmanager
@@ -203,6 +307,12 @@ class C_ModelRunnerHook(BaseHook):
             self.simulation_coordinator = coordinator
             self.simulation_ready_at = 0.0
             self.simulation_mode = SimulationMode(Envs.simulation_mode())
+            cfg = ConfigManager.copy_timing()
+            StateManager.copy_timeline = None
+            if self.simulation_mode == SimulationMode.BLOCKING and cfg is not None:
+                StateManager.copy_timeline = CopyTimeline.from_config(
+                    cfg, int(parallel.tp_rank)
+                )
             self.simulation_ignore_cpu_overhead = ConfigManager.ignore_cpu_overhead()
             self.simulation_pp_rank = int(getattr(parallel, "pp_rank", 0))
             self.simulation_pp_size = int(getattr(parallel, "pp_size", 1))
@@ -231,6 +341,7 @@ class C_ModelRunnerHook(BaseHook):
             )
             coordinator = self.simulation_coordinator
             load, load_layers, load_fenced = StateManager.pop_hicache_l2_load_timing()
+            write_back_backup = StateManager.pop_hicache_l2_write_back_dur()
             batches = coordinator.gather_batches(local_batch)
             stage_duration, hop_comm, error = None, 0.0, None
             stage_metrics_local: dict = {}
@@ -310,6 +421,16 @@ class C_ModelRunnerHook(BaseHook):
                 if load > 0 and self.server_args.hicache_io_backend == "kernel"
                 else load_layers
             )
+            timeline = StateManager.copy_timeline
+            dependencies = None
+            if timeline is not None and self.simulation_mode == SimulationMode.BLOCKING:
+                dependencies = timeline.consume(
+                    now=now,
+                    previous=self.simulation_ready_at,
+                    layers=effective_load_layers,
+                    load=load,
+                    backup=write_back_backup,
+                )
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
                 prev_ready_at=self.simulation_ready_at,
@@ -318,6 +439,8 @@ class C_ModelRunnerHook(BaseHook):
                 load_duration=load,
                 load_layers=effective_load_layers,
                 load_start=load_start,
+                backup_duration=write_back_backup,
+                dependencies=dependencies,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
 
@@ -574,9 +697,10 @@ class C_KVCacheConfiguratorHook(BaseHook):
             limit = self._apply_token_constraints(get_schedule().max_total_tokens)
             if cap_tokens is not None:
                 limit = min(limit, cap_tokens)
-            return create_memory_pool_configurator(
-                self
-            ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
+            with _dsv4_target_kv_layout_scope(self.server_args):
+                return create_memory_pool_configurator(
+                    self
+                ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
 
         def resolve_memory_pool_config(self, pre_model_load_memory):
             # Request limits and finalization must use per-rank physical rows.
@@ -596,11 +720,23 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 return replace(sizes, max_total_num_tokens=logical)
 
         def wrapped_build_kv(self, *args, **kwargs):
-            with MetaFactories(payload_only=True):
-                return original_build_kv(self, *args, **kwargs)
+            with (
+                _dsv4_target_kv_layout_scope(self.server_args),
+                MetaFactories(payload_only=True),
+            ):
+                pool = original_build_kv(self, *args, **kwargs)
+            draft_layers = _dspark_draft_swa_layers(
+                self.server_args, getattr(self, "model_config", None)
+            )
+            _attach_dspark_draft_swa_layers(pool, draft_layers)
+            return pool
 
         def configure(self, *args, **kwargs):
-            with model_parallel_layout(self.server_args):
+            with (
+                model_parallel_layout(self.server_args),
+                _dsv4_target_kv_layout_scope(self.server_args),
+                _dspark_kv_layout_scope(self.server_args),
+            ):
                 return wrapped_configure(self, *args, **kwargs)
 
         target.config_from_budget = config_from_budget
