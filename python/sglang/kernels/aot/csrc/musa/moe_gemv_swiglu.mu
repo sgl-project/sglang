@@ -29,7 +29,7 @@
 
 using namespace musa::dnn;
 
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310 || __MUSA_ARCH__ == 320)
 #define ThreadNumPerWarp 32
 #else
 #define ThreadNumPerWarp 128

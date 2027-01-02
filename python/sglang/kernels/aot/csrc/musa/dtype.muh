@@ -185,7 +185,7 @@ template <> struct DeduceVectorizedType<bfloat16_t> {
 };
 #endif
 
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310 // MUSIFY_EXCL_LINE
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310 || __MUSA_ARCH__ == 320) // MUSIFY_EXCL_LINE
 #define LD_BYP_SLC(_BITS, _BYTES)                                              \
   VecType dst;                                                                 \
   const BaseType *addr = ptr + idx;                                            \

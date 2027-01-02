@@ -48,7 +48,10 @@ python -c 'import triton.backends.mtgpu'
 
 cd python/sglang/kernels/aot
 cp pyproject_musa.toml pyproject.toml
-MTGPU_TARGET=mp_31 python setup_musa.py install
+# Auto-detects the visible MUSA GPU (mp_31 for MTT S5000, mp_32 for MTT S6000);
+# when cross-building without a visible GPU, set MTGPU_TARGET,
+# TORCH_MUSA_ARCH_LIST, and MATE_MUSA_ARCH_LIST explicitly.
+python setup_musa.py install
 ```
 
 ### Install Using Docker
@@ -61,6 +64,12 @@ git clone https://github.com/sgl-project/sglang.git
 cd sglang
 
 docker build -f docker/musa.Dockerfile -t sglang:main-musa .
+# For MTT S6000 (mp_32), pass matching arch build args:
+# docker build -f docker/musa.Dockerfile \
+#   --build-arg MTGPU_TARGET=mp_32 \
+#   --build-arg TORCH_MUSA_ARCH_LIST=32 \
+#   --build-arg MATE_MUSA_ARCH_LIST=3.2 \
+#   -t sglang:main-musa-s6000 .
 ```
 
 Run the image with MUSA devices exposed by the host container toolkit.

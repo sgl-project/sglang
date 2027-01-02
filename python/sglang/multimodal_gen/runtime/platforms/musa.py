@@ -12,8 +12,8 @@ import psutil
 import pymtml
 
 # isort: off
-import torch
 import torchada  # noqa: F401
+import torch
 
 # isort: on
 from typing_extensions import ParamSpec
@@ -82,6 +82,20 @@ class MusaPlatformBase(Platform):
     @classmethod
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
         raise NotImplementedError
+
+    @classmethod
+    def supports_fp8(cls, device_id: int = 0) -> bool:
+        from torchada import arch as musa_arch
+
+        cap = cls.get_device_capability(device_id=device_id)
+        return cap is not None and musa_arch.MusaArch(*cap).fp8
+
+    @classmethod
+    def supports_fp4(cls, device_id: int = 0) -> bool:
+        from torchada import arch as musa_arch
+
+        cap = cls.get_device_capability(device_id=device_id)
+        return cap is not None and musa_arch.MusaArch(*cap).fp4
 
     @classmethod
     def is_full_mtlink(cls, device_ids: list[int]) -> bool:
@@ -239,6 +253,22 @@ class MtmlMusaPlatform(MusaPlatformBase):
     ) -> bool:
         try:
             return bool(super().has_device_capability(capability, device_id))
+        except RuntimeError:
+            return False
+
+    @classmethod
+    @with_mtml_context
+    def supports_fp8(cls, device_id: int = 0) -> bool:
+        try:
+            return bool(super().supports_fp8(device_id=device_id))
+        except RuntimeError:
+            return False
+
+    @classmethod
+    @with_mtml_context
+    def supports_fp4(cls, device_id: int = 0) -> bool:
+        try:
+            return bool(super().supports_fp4(device_id=device_id))
         except RuntimeError:
             return False
 

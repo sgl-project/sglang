@@ -34,8 +34,8 @@ readonly MUSA_TRITON_VERSION="3.2.0"
 # MUSA stack required by dev_musa; constraints preserve the installed versions.
 readonly MUSA_TRITON_SHA256="9dbf79ce4437b34d3b9681436e7ed3d37c957b787b140384cb5b4cc2f60a7c3e"
 readonly MUSA_TRITON_INDEX_URL="https://dl.mthreads.com/repo/api/pypi/pypi/simple"
-readonly MUSA_TORCHADA_VERSION="0.1.118"
-readonly MUSA_TORCHADA_SHA256="6caa7f3d0cf4aa2b25761515ae50763a87e03e50eff2d8dbec52d6a54f0dd6a7"
+readonly MUSA_TORCHADA_VERSION="0.1.123"
+readonly MUSA_TORCHADA_SHA256="05fd66a507987596784c2131c60159526eabe286a960f01d16532223d19d635d"
 readonly MUSA_TORCHADA_INDEX_URL="https://pypi.org/simple"
 readonly MUSA_PACKAGING_SPEC="packaging>=23.2"
 readonly MUSA_SETUPTOOLS_SPEC="setuptools<82"
@@ -264,7 +264,7 @@ else
         --user
 
     cd "${REPO_ROOT}/python/sglang/kernels/aot"
-    rm -f pyproject.toml && mv pyproject_musa.toml pyproject.toml && MTGPU_TARGET=mp_31 python3 setup_musa.py install --user
+    rm -f pyproject.toml && mv pyproject_musa.toml pyproject.toml && python3 setup_musa.py install --user
     python3 "$STACK_HELPER" verify \
         --expected-triton-version "$MUSA_TRITON_VERSION" \
         --require-driver \

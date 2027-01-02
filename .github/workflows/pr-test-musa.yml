@@ -87,7 +87,13 @@ jobs:
               - "scripts/ci/musa/**"
             sgl_kernel:
               - ".github/workflows/pr-test-musa.yml"
-              - "python/sglang/kernels/aot/csrc/musa/**"
+              - "docker/check_musa_arch_env.py"
+              - "docker/musa.Dockerfile"
+              - "python/sglang/kernels/aot/**"
+              - "python/sglang/kernels/arch/**"
+              - "python/sglang/srt/hardware_backend/musa/**"
+              - "python/sglang/srt/platforms/musa.py"
+              - "test/registered/unit/hardware_backend/musa/**"
               - "scripts/ci/musa/**"
 
       - name: Test MUSA dependency constraints
@@ -234,6 +240,7 @@ jobs:
           pytest test/registered/kernels/ops/speculative/test_eagle_utils.py
           pytest test/registered/kernels/ops/speculative/test_ngram_utils.py
           pytest test/registered/kernels/ops/speculative/test_speculative_sampling.py
+          pytest test/registered/unit/hardware_backend/musa/test_musa_multi_arch.py
           pytest python/sglang/kernels/aot/tests/test_torch_defaults_reset.py
 
 

@@ -416,7 +416,7 @@
         #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 220))
             curr = *(SrcVec *)(p_src+j);
             res_vec = *(SrcVec *)(p_res+j);
-        #elif ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
+        #elif ((defined __MUSA_ARCH__) && ((__MUSA_ARCH__ == 310) || (__MUSA_ARCH__ == 320)))
             curr = SrcVec::load_byp_slc(p_src, j);
             res_vec = SrcVec::load_byp_slc(p_res, j);
         #endif
@@ -444,7 +444,7 @@
           x_vec = *(ComputeVec *)(smem + j);
           #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 220))
             weight_val = *(SrcVec *)(weight + j);
-          #elif ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
+          #elif ((defined __MUSA_ARCH__) && ((__MUSA_ARCH__ == 310) || (__MUSA_ARCH__ == 320)))
             weight_val = SrcVec::load_byp_slc(weight, j);
           #endif
   #pragma unroll

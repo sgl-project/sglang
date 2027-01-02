@@ -35,7 +35,7 @@ template <typename T> __device__ __host__ inline T sigmoid(T x) {
 
 #define MUDNN_ATTR_INLINE inline __attribute__((always_inline))
 
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310 // MUSIFY_EXCL_LINE
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310 || __MUSA_ARCH__ == 320) // MUSIFY_EXCL_LINE
 #define __SYNCTHREADS_LM __syncthreads_lm()
 #else
 #define __SYNCTHREADS_LM __syncthreads()
