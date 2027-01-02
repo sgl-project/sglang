@@ -772,6 +772,8 @@ class DsparkStepObservers:
                 "SGLANG_DSPARK_STS_COLLECT_PATH requires real acceptance results. "
                 "Disable SGLANG_SIMULATE_ACC_LEN to collect STS data."
             )
+        # Shard selection must agree across TP ranks even though only rank 0 writes.
+        self._sts_collect_enabled = bool(sts_collect_path)
         self._sts_collect_path = sts_collect_path if tp_rank == 0 else ""
         self._sts_recorder: Optional[StsDataRecorder] = None
 
@@ -818,6 +820,13 @@ class DsparkStepObservers:
         )
 
     # --- per-step observation --------------------------------------------
+
+    def reads_folded_target_logits(self) -> bool:
+        """Whether a folded step's observers read the full-vocabulary target logits."""
+        return (
+            envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            or self._sts_collect_enabled
+        )
 
     def observe_verify_step(
         self,

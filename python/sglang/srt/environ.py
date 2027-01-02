@@ -2591,6 +2591,10 @@ class Envs:
     # DSpark static verify: record the post-verify engram history commit in the
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(_nv_mega_default)
+    # DSV4 HIP decode round: the replay metadata loads (req pool indices, seq lens,
+    # cache locations) and the spec-decode KV length loads run as one small_field_copy
+    # launch each instead of one copy per field.
+    SGLANG_OPT_DSV41_LEAN_ROUND_COPIES = EnvBool(False)
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
 
     # ===================================================================
