@@ -316,6 +316,48 @@ def test_ideogram46_magic_prompt_rewrites_brief_and_reads_ordered_references(tmp
     )
 
 
+def test_ideogram46_rejects_unreadable_reference_image(tmp_path):
+    """An unreadable Ideogram reference is a 400, not an uncaught image error."""
+    adapter = tmp_path / "magic_prompt_lora"
+    adapter.mkdir()
+    (adapter / "system_prompts.json").write_text(
+        json.dumps(
+            {
+                key: {"text": key}
+                for key in (
+                    "text_to_image_brief",
+                    "text_to_image_caption",
+                    "image_to_image",
+                )
+            }
+        )
+    )
+    broken = tmp_path / "broken.png"
+    broken.write_bytes(b"not an image")
+
+    async def run():
+        enhancer = PromptEnhancer(
+            PromptEnhancerConfig(
+                base_url="http://localhost/v1",
+                model="magic",
+                protocol="ideogram46-magic-prompt",
+                protocol_source=str(tmp_path),
+            )
+        )
+        try:
+            with pytest.raises(HTTPException) as error:
+                await enhancer.enhance(
+                    "turn it blue", task="image_edit", image_paths=[str(broken)]
+                )
+            return error.value
+        finally:
+            await enhancer.close()
+
+    error = asyncio.run(run())
+    assert error.status_code == 400
+    assert error.detail == "Cannot read reference image for prompt enhancement"
+
+
 def test_flux3_pup_protocol_follows_the_reference_upsampler(tmp_path):
     (tmp_path / "system_prompts.json").write_text(
         json.dumps({"t2i": "T2I", "i2i": "I2I", "t2i_bbox": "-", "i2i_bbox": "-"})
