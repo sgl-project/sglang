@@ -1,5 +1,6 @@
-"""Weight-free TileLang MQA operators for the simple QSA indexer;
-the torch implementations are the fallback and the reference."""
+"""Weight-free TileLang MQA operators for the simple QSA indexer; Triton
+kernels serve HIP devices without TileLang, and the torch implementations are
+the fallback and the reference."""
 
 import functools
 import math
@@ -8,9 +9,11 @@ from typing import Optional
 import torch
 
 from sglang.kernels.jit.utils import parallel_compile
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import (
     is_cuda,
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     is_sail,
@@ -33,6 +36,29 @@ except ImportError:
     tilelang = None
     T = None
     HAS_TILELANG = False
+
+# TileLang's HIP copy.h has no buffer-resource descriptor for gfx1250, so its
+# kernels fail to compile there; the Triton kernels serve it instead.
+if is_hip() and is_gfx1250_supported():
+    HAS_TILELANG = False
+
+HAS_TRITON_QSA_MQA = (
+    is_hip()
+    and is_gfx1250_supported()
+    and not HAS_TILELANG
+    and envs.SGLANG_QSA_HIP_TRITON_MQA.get()
+)
+if HAS_TRITON_QSA_MQA:
+    from sglang.kernels.ops.attention.qsa_mqa import (
+        triton_qsa_mqa_decode,
+        triton_qsa_mqa_prefill,
+        triton_qsa_mqa_prefill_relative,
+    )
+
+
+def has_fast_qsa_mqa(q: torch.Tensor) -> bool:
+    """Whether ``q`` scores on a TileLang or Triton kernel, not the torch reference."""
+    return q.is_cuda and (HAS_TILELANG or HAS_TRITON_QSA_MQA)
 
 
 def _qsa_decode_padded_heads(query_heads: int, *, grouped: bool = False) -> int:
@@ -897,6 +923,8 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if q.is_cuda and HAS_TRITON_QSA_MQA:
+        return triton_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -911,6 +939,10 @@ def qsa_mqa_prefill_relative(
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
+            q, k, row_starts, row_ends, width, score_scale
+        )
+    if q.is_cuda and HAS_TRITON_QSA_MQA:
+        return triton_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
         )
     return torch_qsa_mqa_prefill_relative(
@@ -948,6 +980,18 @@ def qsa_mqa_decode(
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
         )
+    if q.is_cuda and HAS_TRITON_QSA_MQA:
+        return triton_qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
+            rows_per_request=rows_per_request,
+            num_query_heads=num_query_heads,
+        )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
@@ -956,6 +1000,8 @@ def qsa_mqa_decode(
 __all__ = [
     "HAS_TILELANG",
     "precompile_qsa_mqa_prefill_relative",
+    "HAS_TRITON_QSA_MQA",
+    "has_fast_qsa_mqa",
     "qsa_mqa_decode",
     "qsa_mqa_prefill",
     "qsa_mqa_prefill_relative",

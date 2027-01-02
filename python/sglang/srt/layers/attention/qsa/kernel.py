@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import torch
@@ -9,6 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 
@@ -25,6 +27,158 @@ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
             f"got {key_groups.shape}"
         )
     return key_groups.float().mean(dim=1).to(key_groups.dtype)
+
+
+@functools.cache
+def _hip_radix_topk_enabled() -> bool:
+    if not is_hip() or not envs.SGLANG_QSA_HIP_RADIX_TOPK.get():
+        return False
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+        from aiter.ops.flydsl.topk.topk_per_row import (  # noqa: F401
+            flydsl_radix_topk_one_block,
+        )
+    except ImportError:
+        return False
+    # Measured (and index-set checked against fast_topk) on gfx1250 only.
+    return get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
+
+
+def _use_hip_radix_topk(logits: torch.Tensor, topk: int) -> bool:
+    return (
+        _hip_radix_topk_enabled()
+        and logits.ndim == 2
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and topk <= logits.shape[1]
+    )
+
+
+@triton.jit
+def _packed_row_offsets_kernel(starts, offsets, rows, row_stride, BLOCK: tl.constexpr):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < rows
+    start = tl.load(starts + row, mask=mask)
+    tl.store(offsets + row, start + row * row_stride, mask=mask)
+
+
+@triton.jit
+def _rebase_topk_indices_kernel(
+    indices, starts, TOPK: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < TOPK
+    index = tl.load(indices + row * TOPK + cols, mask=mask)
+    start = tl.load(starts + row)
+    tl.store(
+        indices + row * TOPK + cols,
+        tl.where(index >= 0, index - start, index),
+        mask=mask,
+    )
+
+
+def _hip_radix_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: Optional[torch.Tensor],
+    topk: int,
+) -> torch.Tensor:
+    """fast_topk's contract on aiter's FlyDSL one-block radix select: the same
+    index set, valid indices first, -1 padding, rows of length <= topk written
+    as 0..length-1 without reading their scores. Stable: among scores tied at
+    the k-th value the smallest indices win (fast_topk keeps an arbitrary,
+    run-dependent subset of them)."""
+    from aiter.ops.flydsl.topk.topk_per_row import flydsl_radix_topk_one_block
+
+    rows = logits.shape[0]
+    indices = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+    if rows == 0:
+        return indices
+    lengths = lengths.contiguous()
+    if starts is None:
+        flydsl_radix_topk_one_block(
+            logits, None, lengths, indices, None, rows, logits.stride(0), 1,
+            topk, True, is_decode=True, next_n=1,
+        )  # fmt: skip
+        return indices
+    starts = starts.contiguous()
+    stride = logits.stride(0)
+    if (rows - 1) * stride + logits.shape[1] < 2**31:
+        # Packed rows: row r is read from flat element r * stride + starts[r] and
+        # its indices come back relative to that element, as fast_topk's do.
+        offsets = torch.empty_like(starts)
+        _packed_row_offsets_kernel[(triton.cdiv(rows, 1024),)](
+            starts, offsets, rows, stride, BLOCK=1024
+        )
+        flydsl_radix_topk_one_block(
+            logits, offsets, lengths, indices, None, rows, stride, 1, topk, True,
+            is_decode=True, next_n=1, packed_rows=True, plane_width=logits.shape[1],
+        )  # fmt: skip
+        return indices
+    flydsl_radix_topk_one_block(
+        logits, starts, starts + lengths, indices, None, rows, stride, 1, topk, True,
+        is_decode=False,
+    )  # fmt: skip
+    # The prefill form returns column indices; fast_topk's are row-relative.
+    _rebase_topk_indices_kernel[(rows,)](
+        indices, starts, TOPK=topk, BLOCK=triton.next_power_of_2(topk), num_warps=4
+    )
+    return indices
+
+
+def qsa_relative_topk_supported(logits: torch.Tensor, topk: int) -> bool:
+    """Whether ``qsa_fast_topk`` takes these request-relative logits to the
+    FlyDSL packed-row top-k, the launch ``qsa_relative_topk`` repeats."""
+    return (
+        topk == 512
+        and _use_hip_radix_topk(logits, topk)
+        and (logits.shape[0] - 1) * logits.stride(0) + logits.shape[1] < 2**31
+    )
+
+
+def qsa_relative_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    row_offsets: torch.Tensor,
+    topk: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``qsa_fast_topk(logits, zeros, lengths, topk)`` for request-relative
+    logits (every row starts at column 0), written to ``out`` [rows, topk]:
+    the same FlyDSL launch, given int32 ``lengths`` and ``row_offsets[r] = r *
+    logits.stride(0)`` (int32) the caller keeps across row chunks."""
+    from aiter.ops.flydsl.topk.topk_per_row import flydsl_radix_topk_one_block
+
+    rows = logits.shape[0]
+    if (
+        lengths.shape != (rows,)
+        or row_offsets.shape != (rows,)
+        or lengths.dtype != torch.int32
+        or row_offsets.dtype != torch.int32
+        or not lengths.is_contiguous()
+        or not row_offsets.is_contiguous()
+        or out.dtype != torch.int32
+        or out.shape != (rows, topk)
+        or not out.is_contiguous()
+    ):
+        raise ValueError("qsa_relative_topk: unexpected lengths/offsets/out layout")
+    if rows:
+        flydsl_radix_topk_one_block(
+            logits, row_offsets, lengths, out, None, rows, logits.stride(0), 1, topk,
+            True, is_decode=True, next_n=1, packed_rows=True, plane_width=logits.shape[1],
+        )  # fmt: skip
+    return out
+
+
+def qsa_decode_topk(
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """qsa_fast_topk for rows that all start at column 0 (decode), on CUDA/HIP."""
+    lengths = lengths.to(torch.int32)
+    if _use_hip_radix_topk(logits, topk):
+        return _hip_radix_topk(logits, lengths, None, topk)
+    return topk_unfused_v2(logits, lengths, topk)
 
 
 def qsa_fast_topk(
@@ -62,6 +216,8 @@ def qsa_fast_topk(
                 dsa_graph_safe=True,
                 row_starts=starts,
             )
+        if topk == 512 and _use_hip_radix_topk(logits, topk):
+            return _hip_radix_topk(logits, lengths, starts, topk)
         # ROCm's AOT fast_topk_v2 only supports k=2048.
         if _is_cuda or topk == 512:
             return topk_unfused_v2(logits, lengths, topk, row_starts=starts)
@@ -233,13 +389,24 @@ def triton_expand_qsa_block_indices(
     sequence_lengths: torch.Tensor,
     compress_ratio: int,
     token_topk: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding)."""
+    """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding).
+    ``out``: int32 [rows, token_topk + compress_ratio - 1] with unit column
+    stride, e.g. rows of a larger output."""
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
-    output = torch.empty(
-        (rows, final_topk), dtype=torch.int32, device=block_indices.device
-    )
+    output = out
+    if output is None:
+        output = torch.empty(
+            (rows, final_topk), dtype=torch.int32, device=block_indices.device
+        )
+    elif (
+        output.dtype != torch.int32
+        or output.shape != (rows, final_topk)
+        or output.stride(1) != 1
+    ):
+        raise ValueError("triton_expand_qsa_block_indices: unexpected out layout")
     if rows == 0:
         return output
     _expand_qsa_block_indices_kernel[(rows,)](
@@ -439,6 +606,7 @@ __all__ = [
     "gather_qsa_compressed_keys",
     "torch_expand_qsa_block_indices",
     "triton_expand_qsa_block_indices",
+    "qsa_decode_topk",
     "qsa_fast_topk",
     "qsa_sparse_attention",
     "qsa_sparse_attention_reference",
