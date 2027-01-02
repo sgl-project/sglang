@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
 
 _HEAD_DIM = 128
 _ALIGN = 32
+_WARMED = False
 
 
 @cache_once
@@ -76,6 +78,7 @@ def try_fused_qwen_qkv_epilogue(
     The caller retains an explicit unfused path for every unsupported shape,
     layout, architecture, or compilation mode.
     """
+    global _WARMED
     if torch.compiler.is_compiling():
         return None
     if not (
@@ -86,9 +89,10 @@ def try_fused_qwen_qkv_epilogue(
         and _qkv_tensor(txt_k, txt_q)
         and _qkv_tensor(txt_v, txt_q)
         and img_q.shape[2] == txt_q.shape[2]
-        and torch.version.cuda is not None
-        and torch.cuda.get_device_capability(img_q.device)[0] >= 9
+        and current_arch().is_sm_at_least(9)
     ):
+        return None
+    if not _WARMED and torch.cuda.is_current_stream_capturing():
         return None
 
     heads = img_q.shape[2]
@@ -149,4 +153,5 @@ def try_fused_qwen_qkv_epilogue(
         float(img_eps),
         float(txt_eps),
     )
+    _WARMED = True
     return joint_q, joint_k, joint_v

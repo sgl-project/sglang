@@ -5,25 +5,228 @@
 //! chat completions, completions, the native `/generate` endpoint, embeddings,
 //! classify and rerank.
 
-use crate::config::{ConflictPolicy, ParamSpec, SamplingField, SamplingOverrides};
+use super::pd_metadata::{Layout, PrefillMetadata};
+use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
-use crate::policies::{has_caller_input_ids, request_tokens_for, RequestTokens};
+pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
-use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
-use crate::server::metrics::{InputIdsForwarding, MetricsRegistry};
+use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
+use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
 use crate::state::kv_events::CacheNamespace;
-use crate::tokenizer::ForwardingScope;
+use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
+use crate::tokenizer::prompt::{
+    has_caller_input_ids, request_tokens_for, request_tokens_outcome_for_worker, RequestTokens,
+};
+use crate::tokenizer::{ChatTokenOutcome, ForwardingScope, TokenizerRegistry};
+use crate::workers::{MediaUrlPolicy, Worker};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    lower_chat, lower_completion, GenerateRequest, OpenAiHeaders, OpenAiSettings, Responder,
+    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
+    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Startup-owned rendering and tokenization resources. Engine settings and routing
+/// requirements are request snapshots, passed to methods rather than retained here.
+pub struct Preprocessor {
+    tokenizers: Arc<TokenizerRegistry>,
+    sampling_overrides: SamplingOverrides,
+    default_chat_template_kwargs: ChatTemplateKwargs,
+    disable_input_ids_forwarding: bool,
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl Preprocessor {
+    pub fn new(
+        model: &ModelConfig,
+        tokenizers: Arc<TokenizerRegistry>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        Self {
+            tokenizers,
+            sampling_overrides: model.sampling_overrides.clone(),
+            default_chat_template_kwargs: model.default_chat_template_kwargs.clone(),
+            disable_input_ids_forwarding: model.disable_input_ids_forwarding,
+            metrics,
+        }
+    }
+
+    /// Shared registry used by inference, tokenize/detokenize, and token counting.
+    pub fn tokenizers(&self) -> &Arc<TokenizerRegistry> {
+        &self.tokenizers
+    }
+
+    fn forwarding_scope(
+        &self,
+        model: &ModelId,
+        settings: Result<&OpenAiSettings, &'static str>,
+    ) -> Result<ForwardingScope, &'static str> {
+        let settings = settings?;
+        if !self.tokenizers.has_chat_formatter(&model.0) {
+            return Ok(ForwardingScope::Never);
+        }
+        if !self.tokenizers.compatible(&model.0, settings) {
+            return Err("worker_chat_encoder_differs");
+        }
+        if settings
+            .chat_template
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || settings
+                .hf_chat_template_name
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err("worker_chat_template_override");
+        }
+        let defaults_match = match &settings.default_chat_template_kwargs {
+            None => self.default_chat_template_kwargs.is_empty(),
+            Some(kwargs) => {
+                kwargs.len() == self.default_chat_template_kwargs.len()
+                    && kwargs
+                        .iter()
+                        .all(|(key, val)| self.default_chat_template_kwargs.get(key) == Some(val))
+            }
+        };
+        if !defaults_match {
+            return Err("default_chat_template_kwargs_differ");
+        }
+        if self.disable_input_ids_forwarding {
+            return Ok(ForwardingScope::Never);
+        }
+        Ok(self.tokenizers.forwarding_scope(&model.0))
+    }
+
+    /// The `/generate` body and response builder SGLang's OpenAI layer would use,
+    /// or why the request goes to the engine's own route.
+    fn lower_openai(
+        &self,
+        settings: Result<&OpenAiSettings, &'static str>,
+        scope: Result<ForwardingScope, &'static str>,
+        path: &str,
+        render: impl FnOnce(&Value) -> Option<Vec<u32>>,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(GenerateRequest, Responder), &'static str> {
+        let settings = settings?;
+        let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
+        let headers = OpenAiHeaders {
+            // The router owns DP ranks; a client's header is never forwarded.
+            routing_key: header_str(headers, ROUTING_KEY_HEADER),
+            custom_labels: settings
+                .tokenizer_metrics_custom_labels_header
+                .as_deref()
+                .and_then(|name| header_str(headers, name)),
+            sglext_ids: ["x-sglext-return-input-ids", "x-sglext-return-output-ids"]
+                .iter()
+                .any(|name| header_str(headers, name) == Some("1")),
+        };
+        let tokenizer = self.tokenizers.openai();
+        if path == COMPLETIONS_PATH {
+            return lower_completion(body, &headers, settings, tokenizer)
+                .map(|(body, responder)| (body, Responder::Completion(Box::new(responder))))
+                .map_err(|unsupported| unsupported.0);
+        }
+        // Only renderers verified against SGLang render every chat.
+        if scope? != ForwardingScope::AllText {
+            return Err("chat_rendering_unverified");
+        }
+        let chat_model = self.tokenizers.chat_model();
+        lower_chat(body, &headers, settings, chat_model, render, tokenizer)
+            .map(|(body, mut responder)| {
+                if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
+                    responder.use_kimi_messages_stream();
+                }
+                (body, Responder::Chat(Box::new(responder)))
+            })
+            .map_err(|unsupported| unsupported.0)
+    }
+
+    /// `text` as the engine's `input_ids`, of the same shape; `None` when the caller sent ids.
+    fn tokenize_text(&self, model: &ModelId, value: &Value) -> Option<Value> {
+        if has_caller_input_ids(value) || !self.tokenizers.can_encode_prompt(&model.0) {
+            return None;
+        }
+        let encode = |text: &Value| self.tokenizers.encode_prompt(&model.0, text.as_str()?);
+        match &value["text"] {
+            // An empty batch stays text; as `input_ids: []` it would read as one empty prompt.
+            // One handoff for the whole batch: each `encode_prompt` inside runs inline.
+            Value::Array(texts) if !texts.is_empty() => crate::off_worker::run(|| {
+                texts
+                    .iter()
+                    .map(encode)
+                    .collect::<Option<Vec<_>>>()
+                    .map(Value::from)
+            }),
+            text => encode(text).map(Value::from),
+        }
+    }
+
+    /// Apply `--override-sampling-params` to each prompt's `sampling_params`, as chat
+    /// does to its top-level fields; `true` when a default was added.
+    fn apply_sampling_overrides(&self, value: &mut Value) -> Result<bool, ApiError> {
+        let overrides = &self.sampling_overrides;
+        if overrides.params.is_empty() {
+            return Ok(false);
+        }
+        let params = &mut value["sampling_params"];
+        if params.is_null() {
+            *params = json!({});
+        }
+        let items: Vec<&mut Value> = match params {
+            Value::Array(items) => items.iter_mut().collect(),
+            params => vec![params],
+        };
+        let mut added = false;
+        for params in items {
+            let fields = RoutingFields::deserialize(&*params).map_err(|_| invalid_request())?;
+            for (field, default) in resolve_sampling_defaults(overrides, &fields, &self.metrics)? {
+                params[field.wire_name()] = default.into();
+                added = true;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Whether `text` may reach the engine as `input_ids`: not when its processor expands
+    /// multimodal placeholders from the text, nor under `--disable-input-ids-forwarding`.
+    fn forwards_text_ids(&self, value: &Value) -> bool {
+        let engine_inputs = ["input_embeds", "image_data", "video_data", "audio_data"];
+        !self.disable_input_ids_forwarding && engine_inputs.iter().all(|key| value[key].is_null())
+    }
+
+    /// Text `input` as the engine's tokens, one row per prompt; `None` for other
+    /// input and for text the engine rejects: mixed lists and blank prompts.
+    fn tokenize_input_text(&self, model: &ModelId, input: &Value) -> Option<Vec<Vec<u32>>> {
+        let texts = match input {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(items) if items.first()?.is_string() => {
+                items.iter().map(Value::as_str).collect::<Option<_>>()?
+            }
+            _ => return None,
+        };
+        // Python's `str.strip()` also strips U+001C..U+001F.
+        let blank = |text: &&str| {
+            text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+                .is_empty()
+        };
+        if texts.iter().any(blank) || !self.tokenizers.can_encode_prompt(&model.0) {
+            return None;
+        }
+        // One handoff for the whole batch: each `encode_prompt` inside runs inline.
+        crate::off_worker::run(|| {
+            texts
+                .into_iter()
+                .map(|text| self.tokenizers.encode_prompt(&model.0, text))
+                .collect()
+        })
+    }
+}
 
 /// SGLang upstream's coarse bytes-per-token estimate; only relative load ordering matters.
 const BYTES_PER_TOKEN_ESTIMATE: usize = 4;
@@ -104,94 +307,91 @@ pub(super) struct PreparedRequest {
     pub(super) expected_peak_sequence_tokens: Option<u64>,
     pub(super) caller_set_rid: bool,
     pub(super) fans_out: bool,
+    /// Media items of chat `messages`, `/generate` or typed `Generate` media
+    /// fields, or multimodal embeddings and rerank inputs, for the access log.
+    pub(super) media: MediaCounts,
     /// Whether chat forwards `tokens` as `input_ids`; `None` for `/generate`,
     /// embeddings, classify and rerank, which prepare their own body.
     input_ids_forwarding: Option<InputIdsForwarding>,
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
     parsed_body: Option<Value>,
+    engine_body: Option<EngineBody>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
+    pub(super) prefill_metadata: PrefillMetadata,
 }
 
-impl PreparedRequest {
+struct EngineBody {
+    bytes: Bytes,
+    policy: MediaUrlPolicy,
+}
+
+impl Preprocessor {
     /// OpenAI chat and completions go to the engine's `/generate` when SGLang's
     /// OpenAI layer is reproduced for them, else to its own route as sent.
-    pub(super) fn openai(
-        ctx: &AppContext,
-        path: &'static str,
-        model: ModelId,
-        fields: RoutingFields,
-        headers: &HeaderMap,
-        body: Bytes,
-        policy_needs_request_tokens: bool,
-    ) -> Result<Self, ApiError> {
-        Self::openai_inner(
-            ctx,
-            path,
-            model,
-            fields,
-            headers,
-            body,
-            policy_needs_request_tokens,
-            true,
-        )
-    }
-
-    pub(super) fn openai_grpc(
-        ctx: &AppContext,
-        path: &'static str,
-        model: ModelId,
-        fields: RoutingFields,
-        headers: &HeaderMap,
-        body: Bytes,
-        policy_needs_request_tokens: bool,
-    ) -> Result<Self, ApiError> {
-        Self::openai_inner(
-            ctx,
-            path,
-            model,
-            fields,
-            headers,
-            body,
-            policy_needs_request_tokens,
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn openai_inner(
-        ctx: &AppContext,
+    pub(super) fn openai(
+        &self,
+        openai_settings: Result<Option<&OpenAiSettings>, ()>,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
         headers: &HeaderMap,
-        body: Bytes,
-        policy_needs_request_tokens: bool,
-        lower: bool,
-    ) -> Result<Self, ApiError> {
+        mut body: Bytes,
+        needs_request_tokens: bool,
+        strict_lowering: bool,
+    ) -> Result<PreparedRequest, ApiError> {
+        // MiniMax-M3.1's thinking contract, before anything renders or forwards the
+        // body, so the engine and the router's render see the same request.
+        if path == CHAT_PATH && self.tokenizers.is_minimax_m31(&model.0) {
+            if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
+                if enforce_minimax_m31_thinking(&mut value)? {
+                    body = Bytes::from(serde_json::to_vec(&value).map_err(|_| invalid_request())?);
+                }
+            }
+        }
         // The fleet's sampling contract applies to the client's body on both routes.
         let sampling_defaults =
-            resolve_sampling_defaults(&ctx.config.model.sampling_overrides, &fields, &ctx.metrics)?;
+            resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
         let defaults: Vec<_> = sampling_defaults
             .iter()
             .map(|(field, value)| (field.wire_name(), value.to_string()))
             .collect();
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
-        let lowered = if lower {
-            lower_openai(ctx, path, &model, headers, &with_defaults).and_then(
-                |(generate, responder)| {
-                    let generate =
-                        serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
-                    Ok((generate, responder))
-                },
-            )
-        } else {
-            Err("native_grpc")
+        let settings = openai_settings
+            .map_err(|_| "engine_settings_differ")
+            .and_then(|s| s.ok_or("engine_settings_unknown"));
+        let scope = self.forwarding_scope(&model, settings);
+        let mistral_common = settings.is_ok_and(|s| s.supports_mistral_common_thinking);
+        let mut lowered_fallback = false;
+        let render = |request: &Value| match self.tokenizers.chat_tokens_outcome(
+            &model.0,
+            request,
+            false,
+            mistral_common,
+        ) {
+            ChatTokenOutcome::Encoded(tokens) => Some(tokens.ids),
+            ChatTokenOutcome::Fallback => {
+                lowered_fallback = true;
+                None
+            }
+            ChatTokenOutcome::Failed => None,
         };
-        ctx.metrics
+        let lowered = self
+            .lower_openai(settings, scope, path, render, headers, &with_defaults)
+            .and_then(|(generate, responder)| {
+                let generate =
+                    serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
+                Ok((generate, responder))
+            });
+        self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        if let (true, Err(reason)) = (strict_lowering, &lowered) {
+            return Err(ApiError::OpenAiLowering(reason));
+        }
+        let render_declined = path == CHAT_PATH && matches!(lowered, Err("render"));
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -199,40 +399,65 @@ impl PreparedRequest {
                 fields.retain(|_, value| !value.is_null());
             }
             if path == CHAT_PATH {
-                ctx.metrics
+                self.metrics
                     .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
             }
-            return Ok(Self {
+            return Ok(PreparedRequest {
                 responder: Some(responder),
-                ..Self::generate_value(ctx, model, generate, None)?
+                media: fields.media,
+                ..self.generate_value(model, generate, None)?
             });
         }
-        // Router-rendered `input_ids` go only into chat; completions are forwarded as sent.
-        let forwarding_scope = (path == CHAT_PATH).then(|| forwarding_scope(ctx, &model));
+        // Router-rendered `input_ids` and local cache-aware routing tokens both
+        // require compatible worker settings: when settings are unknown,
+        // conflicting, or incompatible, keep caller-supplied `input_ids` only.
+        // `--disable-input-ids-forwarding` returns `Ok(ForwardingScope::Never)`,
+        // so cache-aware routing still scores locally while forwarding is off.
+        let forwarding_scope =
+            (path == CHAT_PATH).then_some(scope.unwrap_or(ForwardingScope::Never));
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
-        let needs_tokens = should_tokenize_request(
-            can_forward_input_ids,
-            policy_needs_request_tokens,
-            ctx.bucket_selector.is_enabled(),
-        );
+        let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
         // Parse the full body only when rendering or routing needs tokens.
         let parsed_body = needs_tokens
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&ctx.tokenizers, &model, parsed_body));
-        // Routing tokens can replace engine tokenization only for supported chat templates.
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
+        let (tokens, render_fallback) = match parsed_body.as_ref() {
+            Some(body)
+                if path == CHAT_PATH
+                    && (render_declined || scope.is_err())
+                    && !has_caller_input_ids(body) =>
+            {
+                (None, render_declined && lowered_fallback)
+            }
+            Some(body) => {
+                request_tokens_outcome_for_worker(&self.tokenizers, &model, body, mistral_common)
+            }
+            None => (None, false),
+        };
+        let forwarding = forwarding_scope.map(|scope| {
+            input_ids_forwarding(
+                scope,
+                parsed_body.as_ref(),
+                tokens.as_ref(),
+                render_fallback,
+            )
+        });
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
-        Ok(Self {
+        let streaming = fields.stream.unwrap_or(false);
+        let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
+            || (path == COMPLETIONS_PATH && fields.prompt_batch);
+        // The engine keeps one sample's tensor and sums `usage` over all of them.
+        let merges_routed_experts = fields.return_routed_experts
+            && !fields.routed_experts_start_unusable
+            && !streaming
+            && !fans_out;
+        Ok(PreparedRequest {
             path,
             model,
-            streaming: fields.stream.unwrap_or(false),
+            streaming,
             output_tokens,
             input_token_count: input_tokens,
             sequence_token_count: input_tokens,
@@ -245,110 +470,72 @@ impl PreparedRequest {
                 .map(|body| cache_namespace(path, body))
                 .unwrap_or_default(),
             caller_set_rid: fields.caller_set_rid,
-            fans_out: requests_multiple_samples(&fields, &sampling_defaults)
-                || (path == COMPLETIONS_PATH && fields.prompt_batch),
+            fans_out,
+            media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body,
             sampling_defaults,
             responder: None,
-        })
-    }
-
-    /// OpenAI completions: chat's sampling contract, with prompts counted as
-    /// `/generate` counts them (a prompt list is a batch the engine fans out).
-    /// The body is forwarded as sent.
-    pub(super) fn completion(
-        ctx: &AppContext,
-        model: ModelId,
-        fields: RoutingFields,
-        body: Bytes,
-        policy_needs_request_tokens: bool,
-    ) -> Result<Self, ApiError> {
-        let sampling_defaults =
-            resolve_sampling_defaults(&ctx.config.model.sampling_overrides, &fields, &ctx.metrics)?;
-        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid_request())?;
-        let prompts = completion_prompts(&value);
-        let needs_tokens = should_tokenize_request(
-            false,
-            policy_needs_request_tokens,
-            ctx.bucket_selector.is_enabled(),
-        );
-        // Text is tokenized per prompt, as `/generate` does, but only for routing.
-        let text_ids = needs_tokens
-            .then(|| tokenize_text(ctx, &model, &prompts))
-            .flatten();
-        let routed = text_ids.map_or(prompts, |ids| json!({ "input_ids": ids }));
-        let batch = batch_prompt_tokens(&routed);
-        let tokens = (batch.is_none() && has_caller_input_ids(&routed))
-            .then(|| request_tokens_for(&ctx.tokenizers, &model, &routed))
-            .flatten();
-        let lengths = batch
-            .clone()
-            .unwrap_or_else(|| vec![input_token_count(tokens.as_ref(), &body)]);
-        let samples = sample_count(&fields, &sampling_defaults);
-        let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
-        let output = fields.requested_max_output_tokens();
-        Ok(Self {
-            path: COMPLETIONS_PATH,
-            model,
-            streaming: fields.stream.unwrap_or(false),
-            output_tokens: output
-                .map(|output| output.saturating_mul(lengths.len() as u64 * samples)),
-            body,
-            tokens,
-            input_token_count: lengths
-                .iter()
-                .sum::<usize>()
-                .max(1)
-                .saturating_mul(samples as usize),
-            sequence_token_count: sequence_tokens,
-            expected_peak_sequence_tokens: output
-                .map(|output| (sequence_tokens as u64).saturating_add(output)),
-            caller_set_rid: fields.caller_set_rid,
-            fans_out: batch.is_some() || requests_multiple_samples(&fields, &sampling_defaults),
-            input_ids_forwarding: None,
-            forwarding_booked: false,
-            responder: None,
-            cache_namespace: cache_namespace(COMPLETIONS_PATH, &value),
-            parsed_body: Some(value),
-            sampling_defaults,
+            prefill_metadata: PrefillMetadata {
+                routed_experts_start: merges_routed_experts
+                    .then(|| fields.routed_experts_start_len.unwrap_or(0)),
+                layout: if path == CHAT_PATH && fields.return_meta_info {
+                    Layout::OPENAI_META_INFO
+                } else {
+                    Layout::OPENAI
+                },
+                ..PrefillMetadata::default()
+            },
         })
     }
 
     /// The engine's `GenerateReqInput`. With a tokenizer loaded, `text` becomes
     /// `input_ids` here, so the engine skips tokenizing and routing sees its tokens.
     pub(super) fn generate(
-        ctx: &AppContext,
+        &self,
         model: ModelId,
         body: Bytes,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        Self::generate_value(ctx, model, value, Some(body))
+        let input_logprobs = value["return_logprob"] == true;
+        let routed_experts_start = (value["return_routed_experts"] == true)
+            .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
+            .flatten();
+        let mut request = self.generate_value(model, value, Some(body))?;
+        if !request.streaming {
+            request.prefill_metadata = PrefillMetadata {
+                input_logprobs: input_logprobs && !request.fans_out,
+                routed_experts_start,
+                layout: Layout::NATIVE,
+            };
+        }
+        Ok(request)
     }
 
     /// [`Self::generate`] over a parsed body: the client's `body` gets the
     /// fleet's sampling overrides, while a lowered OpenAI body (`None`) had them
     /// applied to the OpenAI request.
     fn generate_value(
-        ctx: &AppContext,
+        &self,
         model: ModelId,
         mut value: Value,
         body: Option<Bytes>,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<PreparedRequest, ApiError> {
         let stream =
             Option::<bool>::deserialize(&value["stream"]).map_err(|_| invalid_request())?;
         let mut rewrite = match body {
-            Some(_) => apply_sampling_overrides(ctx, &mut value)?,
+            Some(_) => self.apply_sampling_overrides(&mut value)?,
             None => true,
         };
-        let text_ids = tokenize_text(ctx, &model, &value);
+        let text_ids = self.tokenize_text(&model, &value);
         // Routing sees `text` as the engine's ids, whether or not they are forwarded.
         let routed = text_ids.as_ref().map(|ids| json!({ "input_ids": ids }));
         let routed = routed.as_ref().unwrap_or(&value);
-        let tokens = request_tokens_for(&ctx.tokenizers, &model, routed);
+        let tokens = request_tokens_for(&self.tokenizers, &model, routed);
         let batch = batch_prompt_tokens(routed);
-        if let Some(input_ids) = text_ids.filter(|_| forwards_text_ids(ctx, &value)) {
+        if let Some(input_ids) = text_ids.filter(|_| self.forwards_text_ids(&value)) {
             let fields = value.as_object_mut().expect("parsed as an object");
             fields.remove("text");
             fields.insert("input_ids".into(), input_ids);
@@ -377,7 +564,7 @@ impl PreparedRequest {
                 .map(|output| vec![output; lengths.len()]),
         };
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
-        Ok(Self {
+        Ok(PreparedRequest {
             path: GENERATE_PATH,
             model,
             streaming: stream.unwrap_or(false),
@@ -401,26 +588,30 @@ impl PreparedRequest {
             cache_namespace: cache_namespace(GENERATE_PATH, &value),
             caller_set_rid: !value["rid"].is_null(),
             fans_out,
+            media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
+            prefill_metadata: PrefillMetadata::default(),
         })
     }
 
     /// The engine's OpenAI `EmbeddingRequest` or its `ClassifyRequest`, whose text
     /// `input` is forwarded as token IDs, as `/generate` forwards `text`.
     pub(super) fn embeddings(
-        ctx: &AppContext,
+        &self,
         path: &'static str,
         model: ModelId,
         mut body: Bytes,
         mut value: Value,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<PreparedRequest, ApiError> {
         let batch = is_embedding_batch(&value["input"]);
-        let text_ids = tokenize_input_text(ctx, &model, &value["input"]);
-        let forward = !ctx.config.model.disable_input_ids_forwarding;
+        let media = embedding_media(&value["input"]);
+        let text_ids = self.tokenize_input_text(&model, &value["input"]);
+        let forward = !self.disable_input_ids_forwarding;
         // `ClassifyRequest` takes the token IDs of one prompt, not of a batch.
         let takes_ids = !(batch && path == CLASSIFY_PATH);
         if let Some(ids) = text_ids.as_ref().filter(|_| forward && takes_ids) {
@@ -440,19 +631,26 @@ impl PreparedRequest {
         let tokens = prompts
             .filter(|_| !batch)
             .and_then(|prompts| prompts.into_iter().next())
-            .map(|ids| RequestTokens {
-                ids,
-                rendered_from_chat: false,
+            .map(|ids| {
+                let untagged_len = ids.len();
+                RequestTokens {
+                    ids,
+                    untagged_len,
+                    rendered_from_chat: false,
+                }
             });
-        Ok(Self {
+        Ok(PreparedRequest {
             tokens,
             cache_namespace: cache_namespace(path, &value),
             caller_set_rid: !value["rid"].is_null(),
             fans_out: batch,
-            ..Self::no_output(path, model, body, &lengths)
+            media,
+            ..PreparedRequest::no_output(path, model, body, &lengths)
         })
     }
+}
 
+impl PreparedRequest {
     /// SGLang's `V1RerankReqInput`, forwarded as sent: the engine renders and
     /// tokenizes each query-document pair as its own prompt.
     pub(super) fn rerank(model: ModelId, body: Bytes) -> Result<Self, ApiError> {
@@ -468,48 +666,55 @@ impl PreparedRequest {
         Ok(Self {
             // Each document is its own engine request, and the engine reads no `rid`.
             fans_out: true,
+            media: rerank_media(&value),
             ..Self::no_output(RERANK_PATH, model, body, &lengths)
         })
     }
+}
 
-    /// A typed gRPC request, prepared from its fields as `path` prepares its body.
-    /// It has no body: the router's additions travel as fields.
+impl Preprocessor {
+    /// A single native gRPC prompt; additions travel as typed fields.
     pub(super) fn typed(
-        ctx: &AppContext,
-        path: &'static str,
+        &self,
         model: ModelId,
         view: &RoutingView,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<PreparedRequest, ApiError> {
         let tokens = match (view.input_ids, view.text) {
-            ([], Some(text)) => ctx.tokenizers.encode_prompt(&model.0, text),
-            (ids, _) => Some(ids.iter().map(|&id| id as u32).collect()),
+            (Some(ids), _) => Some(
+                ids.iter()
+                    .map(|&id| u32::try_from(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| {
+                        ApiError::BadRequest(
+                            "input_ids must contain unsigned 32-bit token IDs".into(),
+                        )
+                    })?,
+            ),
+            (None, Some(text)) => self.tokenizers.encode_prompt(&model.0, text),
+            _ => None,
         };
         let estimate = || estimate_prefill_tokens(view.text.map_or(0, str::len));
         let input = tokens.as_ref().map_or_else(estimate, Vec::len).max(1);
-        let tokens = tokens.map(|ids| RequestTokens {
-            ids,
-            rendered_from_chat: false,
+        let tokens = tokens.map(|ids| {
+            let untagged_len = ids.len();
+            RequestTokens {
+                ids,
+                untagged_len,
+                rendered_from_chat: false,
+            }
         });
         let caller_set_rid = view.rid.is_some();
-        if path != GENERATE_PATH {
-            let request = Self::no_output(path, model, Bytes::new(), &[input]);
-            return Ok(Self {
-                tokens,
-                caller_set_rid,
-                ..request
-            });
-        }
         let fields = RoutingFields::typed(view);
         let sampling_defaults =
-            resolve_sampling_defaults(&ctx.config.model.sampling_overrides, &fields, &ctx.metrics)?;
+            resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults);
         let samples = sample_count(&fields, &sampling_defaults);
         let output = view
             .sampling_params
             .and_then(|params| params.max_new_tokens);
         let output = output.and_then(|output| u64::try_from(output).ok());
-        Ok(Self {
-            path,
+        Ok(PreparedRequest {
+            path: GENERATE_PATH,
             model,
             streaming: view.stream,
             output_tokens: output.map(|output| output.saturating_mul(samples)),
@@ -521,15 +726,20 @@ impl PreparedRequest {
                 .map(|output| (input as u64).saturating_add(output)),
             caller_set_rid,
             fans_out,
+            media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             responder: None,
+            prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             sampling_defaults,
         })
     }
+}
 
+impl PreparedRequest {
     /// Defaults the sampling contract adds, for a typed request's fields.
     pub(super) fn sampling_defaults(&self) -> Vec<(SamplingField, f64)> {
         let defaults = self.sampling_defaults.iter();
@@ -540,6 +750,23 @@ impl PreparedRequest {
 
     /// A request of `lengths` prompts that generates nothing. No PD serves it,
     /// so it keeps no parsed body for bootstrap fields.
+    /// A single-prompt, single-sample text generation whose whole output is the
+    /// at most one token a PD prefill samples itself.
+    pub(super) fn wants_at_most_one_token(&self) -> bool {
+        matches!(self.path, CHAT_PATH | COMPLETIONS_PATH | GENERATE_PATH)
+            && !self.fans_out
+            && matches!(self.output_tokens, Some(0 | 1))
+    }
+
+    /// A one-prompt `/generate` with this output budget, for dispatch tests.
+    #[cfg(test)]
+    pub(super) fn test_generate(output_tokens: Option<u64>) -> Self {
+        Self {
+            output_tokens,
+            ..Self::no_output(GENERATE_PATH, ModelId("m".into()), Bytes::new(), &[4])
+        }
+    }
+
     fn no_output(path: &'static str, model: ModelId, body: Bytes, lengths: &[usize]) -> Self {
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
         Self {
@@ -555,11 +782,14 @@ impl PreparedRequest {
             cache_namespace: CacheNamespace::default(),
             caller_set_rid: false,
             fans_out: false,
+            media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
+            prefill_metadata: PrefillMetadata::default(),
         }
     }
 
@@ -571,18 +801,72 @@ impl PreparedRequest {
 
     pub(super) fn engine_rid(&self) -> Option<String> {
         // Caller IDs are unsafe for prefix aborts; fan-out regenerates IDs.
-        // PD shares the minted ID, but only decode arms abort-on-drop.
+        // PD shares the minted ID; prefill and decode both arm abort-on-drop.
         if self.caller_set_rid || self.fans_out {
             return None;
         }
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
+    pub(super) async fn prefetch_media(
+        &mut self,
+        ctx: &crate::server::app_context::AppContext,
+    ) -> Result<(), ApiError> {
+        let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
+            return Ok(());
+        };
+        if self.path != CHAT_PATH || self.body.is_empty() {
+            return Ok(());
+        }
+        let workers = ctx.registry.workers_for(&self.model);
+        let Some(policy) = shared_media_url_policy(&workers) else {
+            return Ok(());
+        };
+        let value = match self.parsed_body.take() {
+            Some(value) => value,
+            None if !may_carry_http_image(&self.body) => return Ok(()),
+            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
+                Ok(value) => value,
+                // `parse_routing_fields` already accepted this body (for example
+                // an out-of-range float literal such as `1e400` that serde_json
+                // rejects). Skip prefetch and let the engine apply its own
+                // media URL policy.
+                Err(_) => return Ok(()),
+            },
+        };
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
+            self.parsed_body = Some(value);
+            return Ok(());
+        };
+        let (bytes, value) = crate::off_worker::run(|| {
+            let mut value = value;
+            media.apply(&mut value);
+            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+        })
+        .map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
+        })?;
+        self.engine_body = Some(EngineBody { bytes, policy });
+        self.parsed_body = Some(value);
+        Ok(())
+    }
+
+    pub(super) fn keep_prefetch_for<'w>(&mut self, mut workers: impl Iterator<Item = &'w Worker>) {
+        let Some(engine_body) = &self.engine_body else {
+            return;
+        };
+        if workers.all(|worker| worker.media_url_policy() == Some(&engine_body.policy)) {
+            return;
+        }
+        self.engine_body = None;
+        self.parsed_body = None;
+    }
+
     /// The engine body for one dispatch attempt; each attempt brings its own
     /// bootstrap fields and rid.
     pub(super) fn outgoing_body(
         &mut self,
-        ctx: &AppContext,
+        metrics: &MetricsRegistry,
         bootstrap: Option<&BootstrapFields>,
         engine_rid: Option<&str>,
     ) -> Result<Bytes, ApiError> {
@@ -596,7 +880,9 @@ impl PreparedRequest {
             .map(|tokens| tokens.ids.as_slice());
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
-            &self.body,
+            self.engine_body
+                .as_ref()
+                .map_or(&self.body, |engine_body| &engine_body.bytes),
             self.parsed_body.take(),
             input_ids,
             bootstrap,
@@ -607,153 +893,17 @@ impl PreparedRequest {
         // (an f64-overflow literal re-parsed for PD bootstrap) was never dispatched.
         if let (Some(forwarding), false) = (self.input_ids_forwarding, self.forwarding_booked) {
             self.forwarding_booked = true;
-            ctx.metrics
-                .record_input_ids_forwarding(&self.model.0, forwarding);
+            metrics.record_input_ids_forwarding(&self.model.0, forwarding);
             if forwarding == InputIdsForwarding::TokenizeFailed {
-                ctx.metrics.record_ingress_tokenize_error(&self.model.0);
+                metrics.record_ingress_tokenize_error(&self.model.0);
             }
         }
         Ok(body)
     }
 }
 
-fn forwarding_scope(ctx: &AppContext, model: &ModelId) -> ForwardingScope {
-    if ctx.config.model.disable_input_ids_forwarding {
-        return ForwardingScope::Never;
-    }
-    ctx.tokenizers.forwarding_scope(&model.0)
-}
-
-/// The `/generate` body and response builder SGLang's OpenAI layer would use,
-/// or why the request goes to the engine's own route.
-fn lower_openai(
-    ctx: &AppContext,
-    path: &str,
-    model: &ModelId,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(GenerateRequest, Responder), &'static str> {
-    let settings = model_openai_settings(ctx, model).ok_or("engine_settings_unknown")?;
-    let headers = OpenAiHeaders {
-        // The router owns DP ranks; a client's header is never forwarded.
-        routing_key: header_str(headers, "x-smg-routing-key"),
-        custom_labels: settings
-            .tokenizer_metrics_custom_labels_header
-            .as_deref()
-            .and_then(|name| header_str(headers, name)),
-        sglext_ids: ["x-sglext-return-input-ids", "x-sglext-return-output-ids"]
-            .iter()
-            .any(|name| header_str(headers, name) == Some("1")),
-    };
-    let tokenizer = ctx.tokenizers.openai();
-    if path == COMPLETIONS_PATH {
-        return lower_completion(body, &headers, &settings, tokenizer)
-            .map(|(body, responder)| (body, Responder::Completion(Box::new(responder))))
-            .map_err(|unsupported| unsupported.0);
-    }
-    // Only renderers verified against SGLang render every chat.
-    if forwarding_scope(ctx, model) != ForwardingScope::AllText {
-        return Err("chat_rendering_unverified");
-    }
-    let engine_kwargs = settings
-        .default_chat_template_kwargs
-        .clone()
-        .unwrap_or_default();
-    if engine_kwargs.into_iter().collect::<HashMap<_, _>>()
-        != ctx.config.model.default_chat_template_kwargs
-    {
-        return Err("default_chat_template_kwargs_differ");
-    }
-    let render = |request: &Value| ctx.tokenizers.encode_chat(&model.0, request);
-    let chat_model = ctx.tokenizers.chat_model();
-    lower_chat(body, &headers, &settings, chat_model, render, tokenizer)
-        .map(|(body, responder)| (body, Responder::Chat(Box::new(responder))))
-        .map_err(|unsupported| unsupported.0)
-}
-
-/// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
-fn model_openai_settings(ctx: &AppContext, model: &ModelId) -> Option<Arc<OpenAiSettings>> {
-    let workers = ctx.registry.workers_for(model);
-    let first = Arc::clone(workers.first()?.openai_settings()?);
-    let agree = workers.iter().all(|w| w.openai_settings() == Some(&first));
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !agree && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(model = %model.0, "workers report different OpenAI server args; \
-            serving OpenAI requests through the engines' own routes");
-    }
-    agree.then_some(first)
-}
-
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
-}
-
-/// A text prompt as the ids `path` forwards in its place over HTTP: `/generate`
-/// forwards any text, embeddings and classify only a non-blank prompt.
-pub(super) fn forwarded_prompt_ids(
-    ctx: &AppContext,
-    model: &ModelId,
-    path: &str,
-    text: &str,
-) -> Option<Vec<u32>> {
-    if ctx.config.model.disable_input_ids_forwarding {
-        return None;
-    }
-    if path == GENERATE_PATH {
-        return ctx.tokenizers.encode_prompt(&model.0, text);
-    }
-    tokenize_input_text(ctx, model, &Value::from(text))?.pop()
-}
-
-/// `text` as the engine's `input_ids`, of the same shape; `None` when the caller sent ids.
-fn tokenize_text(ctx: &AppContext, model: &ModelId, value: &Value) -> Option<Value> {
-    if has_caller_input_ids(value) {
-        return None;
-    }
-    let encode = |text: &Value| ctx.tokenizers.encode_prompt(&model.0, text.as_str()?);
-    match &value["text"] {
-        // An empty batch stays text; as `input_ids: []` it would read as one empty prompt.
-        Value::Array(texts) if !texts.is_empty() => texts
-            .iter()
-            .map(encode)
-            .collect::<Option<Vec<_>>>()
-            .map(Value::from),
-        text => encode(text).map(Value::from),
-    }
-}
-
-/// Apply `--override-sampling-params` to each prompt's `sampling_params`, as chat
-/// does to its top-level fields; `true` when a default was added.
-fn apply_sampling_overrides(ctx: &AppContext, value: &mut Value) -> Result<bool, ApiError> {
-    let overrides = &ctx.config.model.sampling_overrides;
-    if overrides.params.is_empty() {
-        return Ok(false);
-    }
-    let params = &mut value["sampling_params"];
-    if params.is_null() {
-        *params = json!({});
-    }
-    let items: Vec<&mut Value> = match params {
-        Value::Array(items) => items.iter_mut().collect(),
-        params => vec![params],
-    };
-    let mut added = false;
-    for params in items {
-        let fields = RoutingFields::deserialize(&*params).map_err(|_| invalid_request())?;
-        for (field, default) in resolve_sampling_defaults(overrides, &fields, &ctx.metrics)? {
-            params[field.wire_name()] = default.into();
-            added = true;
-        }
-    }
-    Ok(added)
-}
-
-/// Whether `text` may reach the engine as `input_ids`: not when its processor expands
-/// multimodal placeholders from the text, nor under `--disable-input-ids-forwarding`.
-fn forwards_text_ids(ctx: &AppContext, value: &Value) -> bool {
-    let engine_inputs = ["input_embeds", "image_data", "video_data", "audio_data"];
-    !ctx.config.model.disable_input_ids_forwarding
-        && engine_inputs.iter().all(|key| value[key].is_null())
 }
 
 /// `input_embeds`, which the engine reads only without `text` and `input_ids`.
@@ -815,30 +965,6 @@ fn is_embedding_batch(input: &Value) -> bool {
     }
 }
 
-/// Text `input` as the engine's tokens, one row per prompt; `None` for other
-/// input and for text the engine rejects: mixed lists and blank prompts.
-fn tokenize_input_text(ctx: &AppContext, model: &ModelId, input: &Value) -> Option<Vec<Vec<u32>>> {
-    let texts = match input {
-        Value::String(text) => vec![text.as_str()],
-        Value::Array(items) if items.first()?.is_string() => {
-            items.iter().map(Value::as_str).collect::<Option<_>>()?
-        }
-        _ => return None,
-    };
-    // Python's `str.strip()` also strips U+001C..U+001F.
-    let blank = |text: &&str| {
-        text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
-            .is_empty()
-    };
-    if texts.iter().any(blank) {
-        return None;
-    }
-    texts
-        .into_iter()
-        .map(|text| ctx.tokenizers.encode_prompt(&model.0, text))
-        .collect()
-}
-
 /// Prompt text bytes of a string, a multimodal item or a list of content parts;
 /// image tokens are the engine's to count.
 fn text_len(content: &Value) -> usize {
@@ -873,6 +999,14 @@ pub(super) struct RoutingFields {
     caller_set_rid: bool,
     /// A completions `prompt` listing several prompts, as strings or id lists.
     prompt_batch: bool,
+    /// Media content parts of chat `messages`, counted without retaining them.
+    media: MediaCounts,
+    return_routed_experts: bool,
+    routed_experts_start_len: Option<i64>,
+    /// The engine may still coerce a value serde cannot read as an integer.
+    routed_experts_start_unusable: bool,
+    /// Chat only: the engine moves the tensor into `choices[].meta_info`.
+    return_meta_info: bool,
 }
 
 impl RoutingFields {
@@ -1025,6 +1159,10 @@ enum RequestKey {
     Sampling(SamplingField),
     Rid,
     Prompt,
+    Messages,
+    ReturnRoutedExperts,
+    RoutedExpertsStartLen,
+    ReturnMetaInfo,
     Other,
 }
 
@@ -1046,6 +1184,10 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "max_completion_tokens" => RequestKey::Routing(RoutingKey::MaxCompletionTokens),
                     "rid" => RequestKey::Rid,
                     "prompt" => RequestKey::Prompt,
+                    "messages" => RequestKey::Messages,
+                    "return_routed_experts" => RequestKey::ReturnRoutedExperts,
+                    "routed_experts_start_len" => RequestKey::RoutedExpertsStartLen,
+                    "return_meta_info" => RequestKey::ReturnMetaInfo,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
                         None => RequestKey::Other,
@@ -1111,6 +1253,20 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     fields.prompt_batch =
                         prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
                 }
+                RequestKey::Messages => {
+                    fields.media = map.next_value::<MessagesMedia>()?.0;
+                }
+                RequestKey::ReturnRoutedExperts => {
+                    fields.return_routed_experts = map.next_value::<Value>()? == true;
+                }
+                RequestKey::RoutedExpertsStartLen => {
+                    let start = routed_experts_start_len(&map.next_value()?);
+                    fields.routed_experts_start_unusable = start.is_none();
+                    fields.routed_experts_start_len = start;
+                }
+                RequestKey::ReturnMetaInfo => {
+                    fields.return_meta_info = map.next_value::<Value>()? == true;
+                }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
                     map.next_value::<IgnoredAny>()?;
@@ -1153,12 +1309,17 @@ impl RoutingFields {
 }
 
 /// Tokens support engine offload, cache-aware policies, and bucket size checks.
-fn should_tokenize_request(
-    can_forward_input_ids: bool,
-    policy_needs_request_tokens: bool,
-    bucket_routing_enabled: bool,
-) -> bool {
-    can_forward_input_ids || policy_needs_request_tokens || bucket_routing_enabled
+fn should_tokenize_request(can_forward_input_ids: bool, needs_request_tokens: bool) -> bool {
+    can_forward_input_ids || needs_request_tokens
+}
+
+/// Null is 0, as on the engine. A value serde cannot read as an integer is
+/// None: the engine may still coerce it, so decode's response goes back as is.
+fn routed_experts_start_len(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => Some(0),
+        value => value.as_i64(),
+    }
 }
 
 // Use the effective n, including injected defaults; unreadable values opt out.
@@ -1190,21 +1351,10 @@ fn sample_count(fields: &RoutingFields, sampling_defaults: &[(SamplingField, Num
     n.filter(|n| *n >= 1.0).map_or(1, |n| n as u64)
 }
 
-/// A completions `prompt` in `/generate`'s shape: text or token ids, one or a batch.
-fn completion_prompts(value: &Value) -> Value {
-    let prompt = &value["prompt"];
-    let first = prompt.as_array().and_then(|items| items.first());
-    if first.is_some_and(|first| first.is_number() || first.is_array()) {
-        json!({ "input_ids": prompt })
-    } else {
-        json!({ "text": prompt })
-    }
-}
-
 /// Keep load accounting available even when tokenization is unavailable.
 fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
     tokens
-        .map(|tokens| tokens.ids.len().max(1))
+        .map(|tokens| tokens.untagged_len.max(1))
         .unwrap_or_else(|| estimate_prefill_tokens(body.len()))
 }
 
@@ -1222,12 +1372,6 @@ pub(super) fn generate_room_id() -> u64 {
 pub(super) fn generate_room_id_for_rank(rank: u32, dp_ranks: u32) -> u64 {
     let dp_ranks = u64::from(dp_ranks);
     (generate_room_id() >> 1) / dp_ranks * dp_ranks + u64::from(rank)
-}
-
-pub(super) struct BootstrapFields {
-    pub(super) host: String,
-    pub(super) port: Option<u16>,
-    pub(super) room: u64,
 }
 
 /// Append JSON-encoded `fields` before the closing brace, so they win over
@@ -1282,53 +1426,56 @@ fn build_outgoing_body(
             return Ok(spliced);
         }
     }
-    let parsed = match parsed_body {
-        Some(cached_body) => cached_body,
-        None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
-    };
-    let mut body_fields = match parsed {
-        Value::Object(map) => map,
-        _ => {
-            return Err(invalid_request());
+    crate::off_worker::run_for_body(body.len(), || {
+        let parsed = match parsed_body {
+            Some(cached_body) => cached_body,
+            None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
+        };
+        let mut body_fields = match parsed {
+            Value::Object(map) => map,
+            _ => {
+                return Err(invalid_request());
+            }
+        };
+        if let Some(rid) = rid {
+            body_fields.insert("rid".into(), Value::String(rid.to_owned()));
         }
-    };
-    if let Some(rid) = rid {
-        body_fields.insert("rid".into(), Value::String(rid.to_owned()));
-    }
-    for (field, default) in sampling_defaults {
-        body_fields.insert(field.wire_name().into(), default.clone().into());
-    }
-    if let Some(token_ids) = input_ids {
-        body_fields.insert("input_ids".into(), json!(token_ids));
-    }
-    if let Some(bootstrap) = bootstrap {
-        body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
-        // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
-        body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
-        body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
-    }
-    let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
-        ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
-    })?;
-    Ok(Bytes::from(bytes))
+        for (field, default) in sampling_defaults {
+            body_fields.insert(field.wire_name().into(), default.clone().into());
+        }
+        if let Some(token_ids) = input_ids {
+            body_fields.insert("input_ids".into(), json!(token_ids));
+        }
+        if let Some(bootstrap) = bootstrap {
+            body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
+            // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
+            body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
+            body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
+        }
+        let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
+        })?;
+        Ok(Bytes::from(bytes))
+    })
 }
 
 /// Forward generated IDs only for request shapes verified against the engine.
 /// The engine uses `input_ids` verbatim, bypassing its chat-template processing.
 ///
 /// Preserve caller-provided IDs. Exclude requests that may render differently
-/// with dynamo-render:
+/// with generic Jinja rendering:
 /// - Non-leading system turns or consecutive users, which strict templates rewrite.
-/// - Historical `reasoning_content`, which may be injected into message content.
+/// - Historical `reasoning_content` or its `reasoning` alias, which may be
+///   injected into message content.
 /// - Tools and tool-call history, which the engine merges and normalizes
 ///   before rendering.
 /// - Non-string or missing content, which the engine flattens or blanks.
 /// - Template overrides, kwargs, reasoning controls, or task selection.
 /// - Assistant continuations, whose final turn the engine handles separately.
 ///
-/// Matching model files and engine defaults are still required. Worker template
-/// overrides and default kwargs cannot be inferred from the request.
-/// `--disable-input-ids-forwarding` gates forwarding separately for such fleets.
+/// Matching model files and engine defaults are still required; worker
+/// `/server_info` settings gate fleet compatibility, and
+/// `--disable-input-ids-forwarding` disables forwarding separately.
 fn can_forward_chat_tokens(value: &Value) -> bool {
     if has_caller_input_ids(value)
         || request_has_tools(value)
@@ -1338,23 +1485,23 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
     {
         return false;
     }
-    // Request controls whose rendering has not been verified against the engine.
+    // Request controls whose rendering has not been verified against the engine,
+    // or that workers explicitly forbid combining with `input_ids`.
     for key in [
         "chat_template",
         "chat_template_kwargs",
         "reasoning",
         "reasoning_effort",
+        "response_format",
         "task",
+        "thinking",
+        "web_search_options",
     ] {
         if value.get(key).is_some_and(|v| !v.is_null()) {
             return false;
         }
     }
-    if value
-        .get("continue_final_message")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
+    if sglang_processor::continues_final_message(value).unwrap_or(true) {
         return false;
     }
     !last_message_is_assistant(value)
@@ -1363,13 +1510,16 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
 /// Whether router-rendered `input_ids` replace engine tokenization.
 ///
 /// Only chats with forwarding enabled that pass the forwarding guard are
-/// eligible; an eligible chat without chat-rendered tokens is a failed offload.
+/// eligible; an eligible chat without chat-rendered tokens is a failed offload
+/// unless the renderer intentionally declined to the engine fallback.
 /// Multimodal chats are reported apart from other guard exclusions;
-/// `AllText` models skip the guard.
+/// `AllText` models skip the guard except for reasoning the engine folds
+/// into `reasoning_content`.
 fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
     request_tokens: Option<&RequestTokens>,
+    render_fallback: bool,
 ) -> InputIdsForwarding {
     if scope == ForwardingScope::Never {
         return InputIdsForwarding::Disabled;
@@ -1379,18 +1529,28 @@ fn input_ids_forwarding(
     }
     let eligible = request_value.is_some_and(|v| {
         v.get("messages").is_some_and(|m| m.is_array())
+            && v.get("web_search_options").is_none_or(Value::is_null)
             && match scope {
-                ForwardingScope::AllText => !has_caller_input_ids(v),
+                ForwardingScope::AllText => {
+                    !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
+                }
                 _ => can_forward_chat_tokens(v),
             }
     });
-    if !eligible {
+    if !eligible || render_fallback {
         InputIdsForwarding::Ineligible
     } else if request_tokens.is_some_and(|t| t.rendered_from_chat) {
         InputIdsForwarding::Forwarded
     } else {
         InputIdsForwarding::TokenizeFailed
     }
+}
+
+fn role_eq_ascii_ignore_case(message: &Value, expected: &str) -> bool {
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case(expected))
 }
 
 /// Whether the final chat message has `role: "assistant"` (a prefix /
@@ -1400,14 +1560,12 @@ fn last_message_is_assistant(value: &Value) -> bool {
         .get("messages")
         .and_then(|m| m.as_array())
         .and_then(|msgs| msgs.last())
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str())
-        == Some("assistant")
+        .is_some_and(|m| role_eq_ascii_ignore_case(m, "assistant"))
 }
 
-/// Tool schemas and tool-call history require engine normalization before
-/// rendering: the engine merges message-level `tools` into the template's tools
-/// and parses `tool_calls` arguments; dynamo-render does neither the same way.
+/// Tool schemas and tool-call history require guarded exclusion on unverified
+/// generic Jinja templates until per-template tool normalization parity is
+/// established.
 fn request_has_tools(value: &Value) -> bool {
     let nonempty = |v: &Value| match v {
         Value::Array(a) => !a.is_empty(),
@@ -1425,7 +1583,7 @@ fn request_has_tools(value: &Value) -> bool {
         .and_then(|m| m.as_array())
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message["role"] == "tool"
+                role_eq_ascii_ignore_case(message, "tool")
                     || ["tools", "tool_calls", "function_call"]
                         .iter()
                         .any(|key| message.get(key).is_some_and(nonempty))
@@ -1433,33 +1591,55 @@ fn request_has_tools(value: &Value) -> bool {
         })
 }
 
-/// dynamo-render may inject historical reasoning into content the engine leaves unchanged.
+/// Guarded generic Jinja templates exclude historical `reasoning_content` / `reasoning`.
 fn request_has_reasoning_content(value: &Value) -> bool {
     value
         .get("messages")
         .and_then(|messages| messages.as_array())
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message
-                    .get("reasoning_content")
-                    .is_some_and(|v| !v.is_null())
+                ["reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| message.get(key).is_some_and(|v| !v.is_null()))
             })
         })
 }
 
-/// Message orders dynamo-render may rewrite for strict templates.
+/// Prior-turn reasoning the engine folds into `reasoning_content` and no
+/// renderer does: the assistant `reasoning` alias and thinking content parts.
+fn request_has_reasoning_alias_or_thinking_parts(value: &Value) -> bool {
+    let thinking_part =
+        |part: &Value| matches!(part["type"].as_str(), Some("thinking" | "reasoning"));
+    value
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                has_reasoning_alias(message)
+                    || message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(thinking_part))
+            })
+        })
+}
+
+/// Message orders that unverified generic Jinja templates may rewrite or reject differently.
 fn request_has_role_rewrites(value: &Value) -> bool {
     let Some(messages) = value.get("messages").and_then(|v| v.as_array()) else {
         return false;
     };
-    messages.iter().skip(1).any(|m| m["role"] == "system")
-        || messages
-            .windows(2)
-            .any(|pair| pair[0]["role"] == "user" && pair[1]["role"] == "user")
+    messages
+        .iter()
+        .skip(1)
+        .any(|m| role_eq_ascii_ignore_case(m, "system"))
+        || messages.windows(2).any(|pair| {
+            role_eq_ascii_ignore_case(&pair[0], "user")
+                && role_eq_ascii_ignore_case(&pair[1], "user")
+        })
 }
 
-/// Detect non-string or missing content, which requires engine tokenization:
-/// the engine normalizes arrays and nulls differently from dynamo-render.
+/// Detect non-string or missing content, which guarded generic Jinja templates
+/// leave to the engine.
 fn request_has_non_text_content(value: &Value) -> bool {
     value
         .get("messages")
@@ -1470,27 +1650,255 @@ fn request_has_non_text_content(value: &Value) -> bool {
         })
 }
 
-/// Image, video, and audio content parts need the engine's multimodal
+/// Image, video, audio, and file content parts need the engine's multimodal
 /// processor, so such chats can never carry `input_ids`. Other non-string
 /// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
-    value
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("content")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|parts| {
-                        parts.iter().any(|p| {
-                            matches!(
-                                p.get("type").and_then(|t| t.as_str()),
-                                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-                            )
-                        })
-                    })
-            })
-        })
+    sglang_processor::has_media_parts(&value["messages"])
+}
+
+/// Media items of `/generate`'s `image_data`, `video_data` and `audio_data`:
+/// one item, a list of items, or a batch's list of per-request lists.
+fn generate_media(value: &Value) -> MediaCounts {
+    fn items(field: &Value) -> u32 {
+        let count = match field {
+            Value::Null => 0,
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Null => 0,
+                    Value::Array(nested) => nested.iter().filter(|i| !i.is_null()).count(),
+                    _ => 1,
+                })
+                .sum(),
+            _ => 1,
+        };
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+    MediaCounts {
+        images: items(&value["image_data"]),
+        videos: items(&value["video_data"]),
+        audios: items(&value["audio_data"]),
+    }
+}
+
+/// `MultimodalEmbeddingInput` items' `image` and `video`; text inputs have none.
+fn embedding_media(input: &Value) -> MediaCounts {
+    let mut counts = MediaCounts::default();
+    for item in input.as_array().into_iter().flatten() {
+        if !item["image"].is_null() {
+            counts.images = counts.images.saturating_add(1);
+        }
+        if !item["video"].is_null() {
+            counts.videos = counts.videos.saturating_add(1);
+        }
+    }
+    counts
+}
+
+/// Media content parts of a rerank `query` and its `documents`, counted once
+/// each as the client sent them; string contents have none.
+fn rerank_media(value: &Value) -> MediaCounts {
+    let documents = value["documents"].as_array().into_iter().flatten();
+    let mut counts = MediaCounts::default();
+    for content in std::iter::once(&value["query"]).chain(documents) {
+        for part in content.as_array().into_iter().flatten() {
+            if let Some(part_type) = part["type"].as_str() {
+                counts.add_part(part_type);
+            }
+        }
+    }
+    counts
+}
+
+/// Media content parts of chat `messages`, counted as they deserialize so the
+/// router never holds them. Shapes the engine rejects count nothing rather than
+/// failing the parse, so the engine's own error still reaches the client.
+#[derive(Default)]
+struct MessagesMedia(MediaCounts);
+
+/// A chat message's media parts.
+#[derive(Default)]
+struct MessageMedia(MediaCounts);
+
+/// A message `content` value's media parts; string content has none.
+#[derive(Default)]
+struct ContentMedia(MediaCounts);
+
+/// One content part, counted by its `type`.
+#[derive(Default)]
+struct PartMedia(MediaCounts);
+
+/// JSON of another type than the visitor expects counts nothing.
+macro_rules! lenient_json_scalars {
+    () => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Self::Value::default())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Self::Value::default())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Self::Value::default())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Self::Value::default())
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Self::Value::default())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Self::Value::default())
+        }
+    };
+}
+
+impl<'de> Deserialize<'de> for MessagesMedia {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = MessagesMedia;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("chat messages")
+            }
+
+            lenient_json_scalars!();
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut counts = MediaCounts::default();
+                while let Some(MessageMedia(message)) = seq.next_element()? {
+                    counts.add(message);
+                }
+                Ok(MessagesMedia(counts))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_map(IgnoredAny, map).map(|_| Self::Value::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageMedia {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = MessageMedia;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a chat message")
+            }
+
+            lenient_json_scalars!();
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_seq(IgnoredAny, seq).map(|_| Self::Value::default())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut counts = MediaCounts::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "content" {
+                        counts = map.next_value::<ContentMedia>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(MessageMedia(counts))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentMedia {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ContentMedia;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("message content")
+            }
+
+            lenient_json_scalars!();
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut counts = MediaCounts::default();
+                while let Some(PartMedia(part)) = seq.next_element()? {
+                    counts.add(part);
+                }
+                Ok(ContentMedia(counts))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_map(IgnoredAny, map).map(|_| Self::Value::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for PartMedia {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PartMedia;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a content part")
+            }
+
+            lenient_json_scalars!();
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_seq(IgnoredAny, seq).map(|_| Self::Value::default())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut counts = MediaCounts::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "type" {
+                        // Last `type` wins, as it does for the engine's parser.
+                        counts = MediaCounts::default();
+                        if let Some(part_type) = map.next_value::<Value>()?.as_str() {
+                            counts.add_part(part_type);
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(PartMedia(counts))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// Validate supplied values and return exact defaults for missing or null parameters.
@@ -1567,16 +1975,119 @@ fn invalid_request() -> ApiError {
     ApiError::BadRequest("invalid request: body must be a JSON object".into())
 }
 
+/// MiniMax-M3.1's thinking contract (its inspection manual and MiniMax's Provider
+/// Verifier, `m3_a_reasoning_effort`), which the engine does not enforce:
+///
+/// - thinking is always adaptive, so `thinking: {"type": "disabled"}` and
+///   `chat_template_kwargs.thinking_mode: "disabled"` are a 400;
+/// - `reasoning_effort: "none"` is not accepted — a 400;
+/// - `reasoning_effort: "minimal"` is accepted and mapped to `low`.
+///
+/// The effort is read wherever the engine reads it: `reasoning_effort`,
+/// `reasoning.effort` / `reasoning.reasoning_effort` and
+/// `chat_template_kwargs.reasoning_effort`. Returns whether the request was
+/// rewritten, so the caller re-serializes the forwarded body.
+pub(crate) fn enforce_minimax_m31_thinking(value: &mut Value) -> Result<bool, ApiError> {
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(false);
+    };
+    let is = |v: Option<&Value>, want: &str| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(want))
+    };
+    if is(obj.get("thinking").and_then(|t| t.get("type")), "disabled")
+        || is(
+            obj.get("chat_template_kwargs")
+                .and_then(|c| c.get("thinking_mode")),
+            "disabled",
+        )
+    {
+        return Err(ApiError::BadRequest(
+            "thinking cannot be disabled for MiniMax-M3.1: thinking is always adaptive \
+             (set its depth with reasoning_effort: low, medium, high, xhigh or max)"
+                .into(),
+        ));
+    }
+    fn effort(slot: Option<&mut Value>) -> Result<bool, ApiError> {
+        let Some(effort) = slot else {
+            return Ok(false);
+        };
+        match effort.as_str() {
+            Some(s) if s.eq_ignore_ascii_case("none") => Err(ApiError::BadRequest(
+                "reasoning_effort \"none\" is not supported for MiniMax-M3.1: thinking is always \
+                 adaptive; use one of low, medium, high, xhigh, max"
+                    .into(),
+            )),
+            Some(s) if s.eq_ignore_ascii_case("minimal") => {
+                *effort = Value::from("low");
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    let mut changed = effort(obj.get_mut("reasoning_effort"))?;
+    if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+        changed |= effort(reasoning.get_mut("effort"))?;
+        changed |= effort(reasoning.get_mut("reasoning_effort"))?;
+    }
+    if let Some(kwargs) = obj
+        .get_mut("chat_template_kwargs")
+        .and_then(Value::as_object_mut)
+    {
+        changed |= effort(kwargs.get_mut("reasoning_effort"))?;
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimax_m31_thinking_contract() {
+        let run = |mut v: Value| enforce_minimax_m31_thinking(&mut v).map(|changed| (changed, v));
+        for bad in [
+            json!({"thinking": {"type": "disabled"}}),
+            json!({"thinking": {"type": "Disabled"}, "reasoning_effort": "high"}),
+            json!({"chat_template_kwargs": {"thinking_mode": "disabled"}}),
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning": {"effort": "none"}}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "NONE"}}),
+        ] {
+            assert!(
+                matches!(run(bad.clone()), Err(ApiError::BadRequest(_))),
+                "{bad} must be a 400"
+            );
+        }
+        // minimal -> low, wherever the effort is given.
+        let (changed, v) = run(json!({"reasoning_effort": "minimal", "messages": []})).unwrap();
+        assert!(changed);
+        assert_eq!(v["reasoning_effort"], "low");
+        let (changed, v) = run(json!({
+            "reasoning": {"effort": "minimal"},
+            "chat_template_kwargs": {"reasoning_effort": "minimal"},
+        }))
+        .unwrap();
+        assert!(changed);
+        assert_eq!(v["reasoning"]["effort"], "low");
+        assert_eq!(v["chat_template_kwargs"]["reasoning_effort"], "low");
+        // Accepted as-is.
+        for ok in [
+            json!({}),
+            json!({"reasoning_effort": "high", "thinking": {"type": "adaptive"}}),
+            json!({"chat_template_kwargs": {"thinking_mode": "adaptive"}}),
+            json!({"reasoning_effort": "max"}),
+        ] {
+            assert_eq!(run(ok.clone()).unwrap(), (false, ok));
+        }
+    }
     use crate::tokenizer::TokenizerRegistry;
     use std::sync::Arc;
 
     #[test]
-    fn bucket_routing_requests_tokens_even_for_a_non_token_policy() {
-        assert!(should_tokenize_request(false, false, true));
-        assert!(!should_tokenize_request(false, false, false));
+    fn requested_token_metadata_requires_tokenization() {
+        assert!(should_tokenize_request(false, true));
+        assert!(!should_tokenize_request(false, false));
     }
 
     #[test]
@@ -1588,10 +2099,12 @@ mod tests {
     }
 
     /// The stub context with the tiny tokenizer, whose post-processor prepends BOS (id 256).
-    fn tokenizer_ctx() -> AppContext {
+    fn tokenizer_ctx() -> Preprocessor {
         let tokenizer = std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap();
         let mut tokenizer: Value = serde_json::from_str(&tokenizer).unwrap();
-        tokenizer["post_processor"] = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        tokenizer["post_processor"] = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});
@@ -1599,79 +2112,99 @@ mod tests {
         let path = dir.path().join("tokenizer.json");
         std::fs::write(&path, tokenizer.to_string()).unwrap();
         std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
-        let mut ctx = AppContext::stub();
+        let mut ctx = crate::server::app_context::AppContext::stub();
         ctx.config.model.tokenizer_path = Some(path.to_str().unwrap().into());
-        ctx.tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
-        ctx
+        Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            ctx.metrics,
+        )
     }
 
     /// A `/generate` request prepared with the tiny test tokenizer loaded.
     fn prepare_generate(body: Value) -> PreparedRequest {
         let body = Bytes::from(body.to_string());
-        PreparedRequest::generate(&tokenizer_ctx(), ModelId("stub-model".into()), body).unwrap()
+        tokenizer_ctx()
+            .generate(ModelId("stub-model".into()), body)
+            .unwrap()
     }
 
-    fn prepare_embeddings(ctx: &AppContext, input: Value) -> (PreparedRequest, Value) {
+    fn prepare_embeddings(preprocessor: &Preprocessor, input: Value) -> (PreparedRequest, Value) {
         let body = Bytes::from(json!({"model": "stub-model", "input": input}).to_string());
         let (model, value) = parse_embedding_request(&body).unwrap();
-        let r = PreparedRequest::embeddings(ctx, EMBEDDINGS_PATH, model, body, value).unwrap();
+        let r = preprocessor
+            .embeddings(EMBEDDINGS_PATH, model, body, value)
+            .unwrap();
         let input = serde_json::from_slice::<Value>(&r.body).unwrap()["input"].take();
         (r, input)
     }
 
+    /// Only a whole output of at most one token may skip decode: a second
+    /// token, a second sample or prompt, an unknown budget, or a route that
+    /// generates nothing must keep the PD path.
     #[test]
-    fn completions_count_prompts_as_generate_does() {
-        let ctx = tokenizer_ctx();
-        let ids: Vec<u32> = (0..100).collect();
-        // (prompt, fans out, (input total, longest prompt))
-        for (prompt, fans_out, counts) in [
-            (json!(ids), false, (100, 100)),
-            (json!([[1, 2, 3], [4]]), true, (4, 3)),
-            (json!(["abcdefgh", "abcd"]), true, (3, 2)),
-        ] {
-            let body = json!({"model": "stub-model", "prompt": prompt, "max_tokens": 2});
-            let body = Bytes::from(body.to_string());
-            let fields = parse_routing_fields(&body).unwrap();
-            let model = ModelId("stub-model".into());
-            let r = PreparedRequest::completion(&ctx, model, fields, body, false).unwrap();
-            let got = (r.input_token_count, r.sequence_token_count);
-            assert_eq!((r.fans_out, got), (fans_out, counts), "{prompt}");
-        }
-        // With routing on tokens, text is counted by the tokenizer, batched or not.
-        let text = "hi ".repeat(40);
-        let n = ctx
-            .tokenizers
-            .encode_prompt("stub-model", &text)
-            .unwrap()
-            .len();
-        for prompt in [json!(text), json!([text])] {
-            let body = json!({"model": "stub-model", "prompt": prompt});
-            let body = Bytes::from(body.to_string());
-            let fields = parse_routing_fields(&body).unwrap();
-            let model = ModelId("stub-model".into());
-            let r = PreparedRequest::completion(&ctx, model, fields, body, true).unwrap();
-            assert_eq!(r.sequence_token_count, n, "{prompt}");
-        }
+    fn at_most_one_token_needs_one_prompt_one_sample_and_a_known_budget() {
+        let generate = |params: Value, text: Value| {
+            prepare_generate(json!({"text": text, "sampling_params": params}))
+                .wants_at_most_one_token()
+        };
+        assert!(generate(json!({"max_new_tokens": 1}), json!("hi")));
+        assert!(generate(json!({"max_new_tokens": 0}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 2}), json!("hi")));
+        assert!(!generate(json!({}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 1, "n": 2}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 1}), json!(["a", "b"])));
+
+        let (embeddings, _) = prepare_embeddings(&tokenizer_ctx(), json!("hi"));
+        assert_eq!(embeddings.output_tokens, Some(0));
+        assert!(!embeddings.wants_at_most_one_token());
     }
 
     #[test]
     fn typed_generate_counts_the_contract_default_n() {
-        let mut ctx = AppContext::stub();
-        ctx.config.model.sampling_overrides = overrides_of(ConflictPolicy::Allow, r#"{"n": 4}"#);
+        let mut ctx = crate::server::app_context::AppContext::stub().preprocessor;
+        ctx.sampling_overrides = overrides_of(ConflictPolicy::Allow, r#"{"n": 4}"#);
         let view = RoutingView {
-            input_ids: &[1, 2, 3],
+            input_ids: Some(&[1, 2, 3]),
             text: None,
-            sampling_params: Some(&sglang_api_types::runtime::v1::SamplingParams {
+            sampling_params: Some(&sglang_api_types::api::v1::SamplingParams {
                 max_new_tokens: Some(10),
                 ..Default::default()
             }),
             stream: false,
             rid: None,
+            media: MediaCounts::default(),
         };
         let model = ModelId("stub-model".into());
-        let r = PreparedRequest::typed(&ctx, GENERATE_PATH, model, &view).unwrap();
+        let r = ctx.typed(model, &view).unwrap();
         assert_eq!((r.input_token_count, r.output_tokens), (12, Some(40)));
         assert!(r.fans_out);
+    }
+
+    #[test]
+    fn embeddings_and_rerank_count_media_inputs() {
+        let ctx = crate::server::app_context::AppContext::stub().preprocessor;
+        let input = json!([{"text":"a","image":"x"},{"image":"y","video":"v"},{"text":"b"}]);
+        let (r, _) = prepare_embeddings(&ctx, input);
+        let want = MediaCounts {
+            images: 2,
+            videos: 1,
+            audios: 0,
+        };
+        assert_eq!(r.media, want);
+        assert_eq!(
+            prepare_embeddings(&ctx, json!("hi")).0.media,
+            MediaCounts::default()
+        );
+
+        let image = json!({"type":"image_url","image_url":{"url":"x"}});
+        let video = json!({"type":"video_url","video_url":{"url":"v"}});
+        let body = json!({
+            "query":[{"type":"text","text":"q"},image],
+            "documents":["text only",[image, video]]
+        });
+        let r = PreparedRequest::rerank(ModelId("stub-model".into()), body.to_string().into());
+        assert_eq!(r.unwrap().media, want);
     }
 
     #[test]
@@ -1695,7 +2228,7 @@ mod tests {
 
     #[test]
     fn embeddings_estimate_fallback_text_per_prompt() {
-        let ctx = AppContext::stub();
+        let ctx = crate::server::app_context::AppContext::stub().preprocessor;
         for (input, total, longest) in [
             (json!("abcdefgh"), 2, 2),
             (json!(["abcd", "abcdefgh"]), 3, 2),
@@ -1724,7 +2257,7 @@ mod tests {
             assert!(input == sent && r.tokens.is_none());
         }
         // Without forwarding, routing still sees the engine's tokens.
-        ctx.config.model.disable_input_ids_forwarding = true;
+        ctx.disable_input_ids_forwarding = true;
         let (r, input) = prepare_embeddings(&ctx, json!("hi"));
         let ids = ctx.tokenizers.encode_prompt("stub-model", "hi");
         assert_eq!((input, r.tokens.map(|t| t.ids)), (json!("hi"), ids));
@@ -1925,6 +2458,7 @@ mod tests {
     fn request_has_multimodal_content_detects_media_parts() {
         for part in [
             json!({"type":"image_url","image_url":{"url":"x"}}),
+            json!({"type":"input_image","image_url":"x"}),
             json!({"type":"video_url","video_url":{"url":"x"}}),
             json!({"type":"audio_url","audio_url":{"url":"x"}}),
             json!({"type":"input_audio","input_audio":{"data":"x"}}),
@@ -1963,7 +2497,7 @@ mod tests {
         ]});
         assert!(!can_forward_chat_tokens(&value));
         assert_eq!(
-            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
             InputIdsForwarding::Ineligible
         );
         value["messages"][1]["reasoning_content"] = Value::Null;
@@ -1973,6 +2507,8 @@ mod tests {
             .unwrap()
             .remove("reasoning_content");
         assert!(can_forward_chat_tokens(&value));
+        value["messages"][1]["reasoning"] = "prior reasoning".into();
+        assert!(!can_forward_chat_tokens(&value));
     }
 
     #[test]
@@ -1989,7 +2525,7 @@ mod tests {
             let value = json!({"messages": messages});
             assert!(!can_forward_chat_tokens(&value), "{roles:?}");
             assert_eq!(
-                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
                 InputIdsForwarding::Ineligible
             );
         }
@@ -2053,9 +2589,22 @@ mod tests {
             {"type":"text","text":"what is this?"},
             {"type":"image_url","image_url":{"url":"x"}}
         ]}]});
+        let input_image = json!({"messages":[{"role":"user","content":[
+            {"type":"input_image","image_url":"x"}
+        ]}]});
         let text_parts =
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]});
         let caller_ids = json!({"messages":[{"role":"user","content":"hi"}], "input_ids":[7]});
+        let web_search =
+            json!({"messages":[{"role":"user","content":"hi"}], "web_search_options":{}});
+        let history = |assistant: Value| json!({"messages":[{"role":"user","content":"hi"}, assistant, {"role":"user","content":"next"}]});
+        let reasoning_content =
+            history(json!({"role":"assistant","content":"a","reasoning_content":"r"}));
+        let reasoning_alias = history(json!({"role":"assistant","content":"a","reasoning":"r"}));
+        let thinking_part = history(json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"r"},
+            {"type":"text","text":"a"}
+        ]}));
         let (never, guarded, all) = (
             ForwardingScope::Never,
             ForwardingScope::Guarded,
@@ -2075,17 +2624,122 @@ mod tests {
             (all, Some(&tools), Some(true), Forwarded),
             (all, Some(&text_parts), Some(true), Forwarded),
             (all, Some(&image), None, IneligibleMultimodal),
+            (all, Some(&image), Some(true), IneligibleMultimodal),
+            (
+                guarded,
+                Some(&input_image),
+                Some(true),
+                IneligibleMultimodal,
+            ),
+            (all, Some(&input_image), Some(true), IneligibleMultimodal),
             (all, Some(&caller_ids), Some(false), Ineligible),
+            (all, Some(&web_search), Some(true), Ineligible),
+            (guarded, Some(&web_search), Some(true), Ineligible),
+            (all, Some(&reasoning_content), Some(true), Forwarded),
+            (all, Some(&reasoning_alias), Some(true), Ineligible),
+            (all, Some(&thinking_part), Some(true), Ineligible),
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
+                untagged_len: 3,
                 rendered_from_chat,
             });
             assert_eq!(
-                input_ids_forwarding(scope, value, tokens.as_ref()),
+                input_ids_forwarding(scope, value, tokens.as_ref(), false),
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
             );
+        }
+        assert_eq!(
+            input_ids_forwarding(guarded, Some(&chat), None, true),
+            Ineligible
+        );
+        for blocked in [
+            json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": "true"}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": 1}),
+            json!({"messages": [{"role": "user", "content": "hi"}, {"role": "Assistant", "content": "ok"}]}),
+            json!({"messages": [{"role": "user", "content": "hi"}, {"role": "System", "content": "late"}]}),
+            json!({"messages": [{"role": "User", "content": "a"}, {"role": "user", "content": "b"}]}),
+            json!({"messages": [{"role": "Tool", "content": "res"}]}),
+        ] {
+            assert!(!can_forward_chat_tokens(&blocked), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn forwarding_scope_checks_worker_encoder_template_and_default_kwargs() {
+        let tokenizers = Arc::new(TokenizerRegistry::default());
+        let affixes = crate::tokenizer::adapter::PromptAffixes::default();
+        let formatter = crate::tokenizer::chat_formatter::ChatFormatter::from_tokenizer_config(
+            json!({"chat_template": "{{ messages[0].content }}"}),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .with_prompt_affixes(Some(&affixes));
+        tokenizers.attach_chat_formatter_for_test("m", formatter);
+        let prep = Preprocessor {
+            tokenizers,
+            sampling_overrides: SamplingOverrides::default(),
+            default_chat_template_kwargs: ChatTemplateKwargs::new(),
+            disable_input_ids_forwarding: false,
+            metrics: Arc::new(MetricsRegistry::default()),
+        };
+        let model = ModelId("m".into());
+        let thinking_false: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"thinking": false})).unwrap();
+        assert_eq!(
+            prep.forwarding_scope(&model, Err("engine_settings_differ")),
+            Err("engine_settings_differ")
+        );
+        for (settings, expected) in [
+            (
+                OpenAiSettings {
+                    tool_call_parser: Some("deepseekv4".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_encoder_differs"),
+            ),
+            (
+                OpenAiSettings {
+                    chat_template: Some("llama-2".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    hf_chat_template_name: Some("tool_use".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    chat_template: Some(String::new()),
+                    hf_chat_template_name: Some(String::new()),
+                    ..Default::default()
+                },
+                Ok(ForwardingScope::Guarded),
+            ),
+            (
+                OpenAiSettings {
+                    default_chat_template_kwargs: Some(thinking_false),
+                    ..Default::default()
+                },
+                Err("default_chat_template_kwargs_differ"),
+            ),
+            (
+                OpenAiSettings {
+                    default_chat_template_kwargs: Some(serde_json::Map::new()),
+                    ..Default::default()
+                },
+                Ok(ForwardingScope::Guarded),
+            ),
+        ] {
+            assert_eq!(prep.forwarding_scope(&model, Ok(&settings)), expected);
         }
     }
 
@@ -2107,6 +2761,71 @@ mod tests {
         let fields = fields_of(r#"{"model":"tiny","messages":[]}"#);
         assert_eq!(fields.stream, None);
         assert_eq!(fields.model.as_deref(), Some("tiny"));
+    }
+
+    #[test]
+    fn routing_fields_count_media_parts_without_rejecting_odd_shapes() {
+        let fields = fields_of(
+            r#"{"model":"tiny","messages":[
+                {"role":"system","content":"text only"},
+                {"role":"user","content":[
+                    {"type":"text","text":"what is this?"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                    {"type":"image_url","image_url":"https://x/y.png"},
+                    {"type":"input_audio","input_audio":{"data":"BBBB","format":"wav"}},
+                    {"type":"video_url","video_url":{"url":"https://x/v.mp4"}},
+                    {"type":"audio_url","audio_url":{"url":"https://x/a.wav"}}
+                ]}
+            ]}"#,
+        );
+        assert_eq!(
+            fields.media,
+            MediaCounts {
+                images: 2,
+                videos: 1,
+                audios: 2
+            }
+        );
+        assert_eq!(
+            fields_of(r#"{"model":"tiny","messages":[]}"#).media,
+            MediaCounts::default()
+        );
+        // The engine rejects these; the router still forwards them, counting nothing.
+        for body in [
+            r#"{"model":"tiny","messages":"hi"}"#,
+            r#"{"model":"tiny","messages":[1,"x",null,[{"type":"image_url"}]]}"#,
+            r#"{"model":"tiny","messages":[{"role":"user","content":[1,"x",[],{"type":7}]}]}"#,
+            r#"{"model":"tiny","messages":{"type":"image_url"}}"#,
+        ] {
+            assert_eq!(fields_of(body).media, MediaCounts::default(), "{body}");
+        }
+    }
+
+    #[test]
+    fn generate_media_counts_single_list_and_batch_fields() {
+        let single = json!({"text":"a","image_data":"x","audio_data":"data:audio/wav;base64,BB"});
+        assert_eq!(
+            generate_media(&single),
+            MediaCounts {
+                images: 1,
+                videos: 0,
+                audios: 1
+            }
+        );
+        let batch = json!({
+            "text":["a","b","c"],
+            "image_data":[["x","y"],null,"z"],
+            "video_data":["v1","v2","v3"]
+        });
+        assert_eq!(
+            generate_media(&batch),
+            MediaCounts {
+                images: 3,
+                videos: 3,
+                audios: 0
+            }
+        );
+        assert_eq!(generate_media(&json!({"text":"a"})), MediaCounts::default());
     }
 
     #[test]
@@ -2710,5 +3429,96 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    #[test]
+    fn glm_image_tags_do_not_inflate_prepared_token_counts_or_bucket_admission() {
+        use crate::buckets_reorg::{Bucket, BucketGroups, BucketResolver, EngineGroup};
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+        use crate::tokenizer::{MEDIA_TAG_LEN, MEDIA_TAG_MARK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/tiny_tokenizer.json"
+        ))
+        .unwrap();
+        tok_json["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": 257, "content": "<|image|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        std::fs::write(&tok_path, tok_json.to_string()).unwrap();
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}{% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type == 'image_url' %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"chat_template": template}).to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(tok_path.to_str().unwrap().into());
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        let prep = Preprocessor::new(&ctx.config.model, Arc::clone(&tokenizers), ctx.metrics);
+
+        let base_req = json!({"model": "stub-model", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": ""}
+        ]}]});
+        let base_len = tokenizers
+            .encode_chat("stub-model", &base_req)
+            .unwrap()
+            .len();
+        let pad = "a".repeat(1_022usize.checked_sub(base_len).unwrap());
+        let raw = json!({"model": "stub-model", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": pad}
+        ]}]})
+        .to_string();
+        let settings = OpenAiSettings::default();
+        let prepared = prep
+            .openai(
+                Ok(Some(&settings)),
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                fields_of(&raw),
+                &HeaderMap::new(),
+                Bytes::from(raw),
+                true,
+                false,
+            )
+            .unwrap();
+
+        let tokens = prepared.tokens.as_ref().unwrap();
+        assert!(tokens.ids.contains(&MEDIA_TAG_MARK));
+        assert_eq!(tokens.ids.len(), 1_022 + MEDIA_TAG_LEN);
+        assert_eq!(prepared.input_token_count, 1_022);
+        assert_eq!(prepared.sequence_token_count, 1_022);
+
+        let mut bucket = Bucket::new(
+            "cap1024",
+            BucketGroups::Plain(EngineGroup::new(Arc::new(PowerOfTwoPolicy::new(
+                EngineReportedLoadTable::new(),
+            )))),
+        );
+        bucket.limits.max = Some(1_024);
+        let resolver = BucketResolver::new(vec![bucket]).unwrap();
+        assert_eq!(
+            resolver
+                .resolve(prepared.sequence_token_count as u64, None, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(resolver
+            .resolve(tokens.ids.len() as u64, None, None, None)
+            .unwrap()
+            .is_empty());
     }
 }

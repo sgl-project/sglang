@@ -102,6 +102,7 @@ class LRUFileEvictor:
         file_path: str,
         config_suffix: str,
         *,
+        owned_suffixes: Optional[tuple[str, ...]] = None,
         tp_rank: int,
         is_mla_model: bool,
         extra_config: dict,
@@ -109,6 +110,7 @@ class LRUFileEvictor:
     ) -> None:
         self.file_path = file_path
         self.config_suffix = config_suffix
+        self.owned_suffixes = tuple(dict.fromkeys(owned_suffixes or (config_suffix,)))
         self._tp_rank = tp_rank
         self._on_evict = on_evict
         # MLA ranks share one namespace, so rank 0 owns the bookkeeping.
@@ -404,11 +406,17 @@ class LRUFileEvictor:
         if not filename.endswith(".bin"):
             return None
         stem = filename[:-4]
-        return stem if stem.endswith(self.config_suffix) else None
+        return (
+            stem
+            if any(stem.endswith(suffix) for suffix in self.owned_suffixes)
+            else None
+        )
 
     def _is_matching_temp(self, filename: str) -> bool:
         stem, marker, _ = filename.partition(".bin.tmp.")
-        return bool(marker) and stem.endswith(self.config_suffix)
+        return bool(marker) and any(
+            stem.endswith(suffix) for suffix in self.owned_suffixes
+        )
 
     def _fs_stats(self) -> Optional[tuple[int, int]]:
         """(total, available) bytes of the filesystem; None if unavailable."""

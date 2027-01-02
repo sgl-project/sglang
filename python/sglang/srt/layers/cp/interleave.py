@@ -52,6 +52,20 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_gfx1250_supported
+
+# Stage CP gather inputs without a zero fill and cache the gather index.
+# TODO: try gfx950/gfx942.
+_FAST_CP_GATHER = is_gfx1250_supported()
+
+
+def _rows_for_gather(x: torch.Tensor, n: int, n_valid: int) -> torch.Tensor:
+    # Rows past n_valid are never selected after the gather, so they need no fill.
+    if x.shape[0] >= n and x.is_contiguous():
+        return x[:n]
+    out = x.new_empty((n, *x.shape[1:]))
+    out[:n_valid] = x[:n_valid]
+    return out
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -78,6 +92,8 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     per_rank_logical_token: Optional[List[int]] = None
     # Tail row -> packed all-gather slot; local tail metadata rows include padding.
     gather_index: Optional[torch.Tensor] = None
+    # Read only by the CP all-gather; the reorders keep their own index path.
+    cp_gather_index: Optional[torch.Tensor] = None
     local_index: Optional[torch.Tensor] = None
     moe_local_token_count: Optional[torch.Tensor] = None
     # Only sequence-dependent graph segments use this capacity. Eager cache
@@ -115,12 +131,21 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
         if metadata.graph_num_tokens is not None
         else metadata.total_seq_lens
     )
+    if _use_interleave_rows(hidden_states):
+        from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+        return interleave_rows(hidden_states, size, num_tokens)
     return (
         hidden_states.reshape(size, rows, *hidden_states.shape[1:])
         .transpose(0, 1)
         .flatten(0, 1)[:num_tokens]
         .contiguous()
     )
+
+
+def _use_interleave_rows(x) -> bool:
+    """interleave_rows is a Triton kernel: any GPU device, contiguous rows."""
+    return x.device.type != "cpu" and x.is_contiguous()
 
 
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
@@ -134,11 +159,15 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     if not is_interleave_extend(forward_batch):
         return hidden_states
     metadata = forward_batch.attn_cp_metadata
+    size = get_parallel().attn_cp_size
+    if metadata.gather_index is None and _use_interleave_rows(hidden_states):
+        from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+        return interleave_rows(hidden_states, size, gathered_rows, to_rank_major=True)
     padded = hidden_states.new_zeros((gathered_rows, *hidden_states.shape[1:]))
     if metadata.gather_index is not None:
         return padded.index_copy_(0, metadata.gather_index, hidden_states)
     padded[: hidden_states.shape[0]] = hidden_states
-    size = get_parallel().attn_cp_size
     return (
         padded.reshape(-1, size, *hidden_states.shape[1:])
         .transpose(0, 1)
@@ -208,6 +237,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def shard_position_ids(self, positions: Any, forward_batch) -> Any:
         metadata = forward_batch.attn_cp_metadata
+        if positions.ndim == 2:
+            # (3, num_tokens) mRoPE positions: shard the token axis, keep the rows.
+            tokens_major = positions[:, : metadata.total_seq_lens].t()
+            local_positions = self._interleave_shard(tokens_major).t().contiguous()
+            return pad_local_rows(local_positions, metadata, dim=-1)
         local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
         return pad_local_rows(local_positions, metadata, dim=0)
 
@@ -304,7 +338,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
         # Equal shards already have the collective shape. Avoid a zero fill
         # and D2D staging copy before launching the attention KV collective.
-        if local_logical_len == physical_rank_len and x.is_contiguous():
+        if _FAST_CP_GATHER:
+            padded_x = _rows_for_gather(x, physical_rank_len, local_logical_len)
+        elif local_logical_len == physical_rank_len and x.is_contiguous():
             padded_x = x[:physical_rank_len]
         else:
             padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
@@ -325,16 +361,24 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if total_tokens == self.cp_size * physical_rank_len and all(
             int(n) == physical_rank_len for n in actual
         ):
+            if _use_interleave_rows(gathered):
+                from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+                return interleave_rows(gathered, self.cp_size, total_tokens)
             return (
                 gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
                 .transpose(0, 1)
                 .reshape(total_tokens, *x.shape[1:])
             )
 
+        if metadata.cp_gather_index is not None:
+            return gathered.index_select(0, metadata.cp_gather_index)
         flat_indices = torch.arange(total_tokens, device=x.device)
         gather_indices = (
             flat_indices % self.cp_size
         ) * physical_rank_len + flat_indices // self.cp_size
+        if _FAST_CP_GATHER:
+            metadata.cp_gather_index = gather_indices
         return gathered.index_select(0, gather_indices)
 
     def get_supported_attention_backend(self):
@@ -375,7 +419,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         layer: Any = None,
         k: Any = None,
         v: Any = None,
-        swa_loc: Optional[Any] = None,
+        window_locs: Optional[Any] = None,
     ) -> Any:
         raise NotImplementedError(
             f"{self.name} strategy does not support dense K/V materialization"
@@ -433,6 +477,11 @@ class DSAInterleaveCPIndexerOverlap:
         )
 
     def _can_overlap(self):
+        # Function-local: dsa_backend imports sglang.srt.layers.cp, which imports this.
+        from sglang.srt.layers.attention.dsa_backend import (
+            DeepseekSparseAttnBackend,
+            uses_raw_fp8_dsa_kv_layout,
+        )
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.utils import is_cuda
 
@@ -445,9 +494,10 @@ class DSAInterleaveCPIndexerOverlap:
             return False
         if not attention._fuse_rope_for_trtllm_mla(self.forward_batch):
             return True
-        backend = get_attn_backend()
+        backend = get_attn_backend().resolve(self.forward_batch.forward_mode)
         return (
-            getattr(backend, "dsa_prefill_impl", None) == "trtllm"
+            isinstance(backend, DeepseekSparseAttnBackend)
+            and uses_raw_fp8_dsa_kv_layout(backend.dsa_prefill_impl)
             and not backend.use_mha
         )
 

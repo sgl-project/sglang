@@ -17,6 +17,7 @@ from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.radio import RadioConfig
 from sglang.srt.multimodal.internvl_utils import IMAGENET_MEAN, IMAGENET_STD
@@ -28,15 +29,6 @@ def float_triplet(seq: Any):
         "expected three floats"
     )
     return a, b, c
-
-
-def _nemotron_h_compatible_config(config: dict) -> dict:
-    config = dict(config)
-    aliases = {"linear_attention": "mamba", "full_attention": "attention"}
-    for field in ("layers_block_type", "mtp_layers_block_type"):
-        if config.get(field) is not None:
-            config[field] = [aliases.get(value, value) for value in config[field]]
-    return config
 
 
 class NemotronH_Nano_VL_V2_Config(PretrainedConfig):
@@ -190,9 +182,14 @@ class NemotronH_Omni_Reasoning_V3_Config(NemotronH_Nano_Omni_Reasoning_V3_Config
     model_type = "nemotron_h_omni"
 
     def __init__(self, *args, **kwargs):
-        args = list(args)
-        if len(args) > 1 and args[1] is not None:
-            args[1] = _nemotron_h_compatible_config(args[1])
-        elif kwargs.get("llm_config") is not None:
-            kwargs["llm_config"] = _nemotron_h_compatible_config(kwargs["llm_config"])
+        # Explicit __init__ prevents PretrainedConfig.__init_subclass__ from
+        # replacing the parent's custom __init__ with a dataclass-generated one.
         super().__init__(*args, **kwargs)
+
+
+register_draft_model_arch(
+    "NemotronH_Omni_Reasoning_V3",
+    "NemotronHForCausalLMMTP",
+    single_nextn_layer=True,
+    promote_text_config=True,
+)

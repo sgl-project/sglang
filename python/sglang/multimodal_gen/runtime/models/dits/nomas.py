@@ -11,28 +11,46 @@ each rank holds its local heads only.
 
 import torch
 from diffusers.models.embeddings import PixArtAlphaTextProjection
-from msgspec import Struct
 from torch import nn
 from torch.nn import functional as F
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_nomas_img_qk_norm_rope_bitexact,
+    can_use_nomas_qkv_norm_rope_pack_bitexact,
+    can_use_nomas_txt_qk_norm_bitexact,
+    nomas_img_qk_norm_rope_bitexact,
+    nomas_qkv_norm_rope_pack_bitexact,
+    nomas_txt_qk_norm_bitexact,
+    tensors_equal,
+)
 from sglang.multimodal_gen.configs.models.dits.nomas import (
     NomasArchConfig,
     NomasConfig,
+)
+from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
+    NomasAttentionPlan,
+    NomasCache,
+    NomasSegmentContext,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
+    QuantoInt8LinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.visual_embedding import ModulateProjection
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
+    NomasInt8Config,
+    configure_nomas_int8,
+    resolve_nomas_checkpoint_quantization,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.models.dits.nomas_kv_cache import (
-    NomasAttentionPlan,
-    NomasCache,
-)
 from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
     FinalLayerPerBlock,
     IndividualTokenRefiner,
@@ -48,11 +66,29 @@ from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
     rms_norm_rotate,
     sp_all_gather,
     ulysses_all_to_all,
+    ulysses_input_qkv,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+_QKV_PACK_FUSION = BitExactFusionGate(
+    "Nomas DiT QKV norm+RoPE+pack", per_signature=True
+)
+_IMG_QK_FUSION = BitExactFusionGate("Nomas DiT img QK norm+RoPE", per_signature=True)
+_TXT_QK_FUSION = BitExactFusionGate("Nomas DiT txt QK norm", per_signature=True)
+
+
+def _has_forward_hooks(*modules: nn.Module) -> bool:
+    return bool(
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or any(m._forward_hooks or m._forward_pre_hooks for m in modules)
+    )
 
 
 def _camera_rope_tables(device=None):
@@ -61,14 +97,12 @@ def _camera_rope_tables(device=None):
     )
 
 
-class NomasSegmentContext(Struct, frozen=True):
-    """Request-local metadata shared by the Euler steps of one segment."""
-
-    attention: NomasAttentionPlan
-    rope: tuple[torch.Tensor, torch.Tensor]
-    shape: tuple[int, int, int]
-    history_length: int
-    frame_offset: int
+def _add_camera_residual(img, values):
+    # The next block's residual-gate kernel uses the original token-strided layout.
+    axes = (values.shape[1], -1)
+    out = torch.empty_like(img, dtype=torch.result_type(img, values))
+    torch.add(img.unflatten(1, axes), values.unsqueeze(2), out=out.unflatten(1, axes))
+    return out
 
 
 class NomasTextRefiner(nn.Module):
@@ -142,37 +176,175 @@ class NomasDoubleStreamBlock(nn.Module):
                 MLP(d, 4 * d, act_type="gelu_pytorch_tanh", prefix=f"{stream}_mlp"),
             )
 
+    def _compute_mod(self, mod_proj: ModulateProjection, vec, vec_silu):
+        if vec_silu is not None and not _has_forward_hooks(
+            mod_proj, mod_proj.act, mod_proj.linear
+        ):
+            return mod_proj.linear(vec_silu)[0].chunk(6, -1)
+        return mod_proj(vec).chunk(6, -1)
+
+    def _prepare_qkv_reference(self, qi, ki, vi, qt, kt, vt, rope):
+        qi = rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype)
+        ki = rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype)
+        qi, ki, vi = ulysses_input_qkv(qi, ki, vi, self.info)
+        qt = self.txt_attn_q_norm(qt).to(vt)
+        kt = self.txt_attn_k_norm(kt).to(vt)
+        lo = self.info.sp_rank * self.attn_heads
+        hi = lo + self.attn_heads
+        if self.info.sp_size > 1:
+            qt, kt, vt = qt[:, :, lo:hi], kt[:, :, lo:hi], vt[:, :, lo:hi]
+        return (
+            torch.cat((qi, qt), 1),
+            torch.cat((ki, kt), 1),
+            torch.cat((vi, vt), 1),
+        )
+
     def forward(
-        self, img, txt, vec, rope, layer_cache, valid_length, attention, collect_cache
+        self,
+        img,
+        txt,
+        vec,
+        rope,
+        layer_cache,
+        valid_length,
+        attention,
+        collect_cache,
+        *,
+        vec_silu=None,
     ):
-        qkv, mods = [], []
-        for stream, x in (("img", img), ("txt", txt)):
-            mod = getattr(self, f"{stream}_mod")(vec).chunk(6, -1)
-            mods.append(mod)
-            x = modulate_for_linear(
-                getattr(self, f"{stream}_norm1")(x), shift=mod[0], scale=mod[1]
+        img_mod = self._compute_mod(self.img_mod, vec, vec_silu)
+        txt_mod = self._compute_mod(self.txt_mod, vec, vec_silu)
+        mods = [img_mod, txt_mod]
+        img_h = modulate_for_linear(
+            self.img_norm1(img), shift=img_mod[0], scale=img_mod[1]
+        )
+        txt_h = modulate_for_linear(
+            self.txt_norm1(txt), shift=txt_mod[0], scale=txt_mod[1]
+        )
+        qi = self.img_attn_q(img_h)[0].unflatten(-1, (self.heads, -1))
+        ki = self.img_attn_k(img_h)[0].unflatten(-1, (self.heads, -1))
+        vi = self.img_attn_v(img_h)[0].unflatten(-1, (self.heads, -1))
+        qt = self.txt_attn_q(txt_h)[0].unflatten(-1, (self.heads, -1))
+        kt = self.txt_attn_k(txt_h)[0].unflatten(-1, (self.heads, -1))
+        vt = self.txt_attn_v(txt_h)[0].unflatten(-1, (self.heads, -1))
+
+        cos, sin = rope
+        if _has_forward_hooks(self.txt_attn_q_norm, self.txt_attn_k_norm):
+            # Text norm hooks must see all heads before the SP slice.
+            q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
+        elif (
+            self.info.sp_size == 1
+            and self.img_attn_q_norm.eps
+            == self.img_attn_k_norm.eps
+            == self.txt_attn_q_norm.eps
+            == self.txt_attn_k_norm.eps
+            and can_use_nomas_qkv_norm_rope_pack_bitexact(
+                qi,
+                ki,
+                vi,
+                qt,
+                kt,
+                vt,
+                self.img_attn_q_norm.weight,
+                self.img_attn_k_norm.weight,
+                self.txt_attn_q_norm.weight,
+                self.txt_attn_k_norm.weight,
+                cos,
+                sin,
             )
-            q, k, v = [
-                getattr(self, f"{stream}_attn_{name}")(x)[0].unflatten(
-                    -1, (self.heads, -1)
+        ):
+            q, k, v = _QKV_PACK_FUSION.run(
+                lambda: nomas_qkv_norm_rope_pack_bitexact(
+                    qi,
+                    ki,
+                    vi,
+                    qt,
+                    kt,
+                    vt,
+                    self.img_attn_q_norm.weight,
+                    self.img_attn_k_norm.weight,
+                    self.txt_attn_q_norm.weight,
+                    self.txt_attn_k_norm.weight,
+                    cos,
+                    sin,
+                    eps=self.img_attn_q_norm.eps,
+                ),
+                lambda: self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope),
+                sig=(qi.shape, qt.shape, qi.device, self.img_attn_q_norm.eps),
+                equal=tensors_equal,
+                logger=logger,
+            )
+        elif self.info.sp_size > 1:
+            if (
+                self.img_attn_q_norm.eps == self.img_attn_k_norm.eps
+                and can_use_nomas_img_qk_norm_rope_bitexact(
+                    qi,
+                    ki,
+                    self.img_attn_q_norm.weight,
+                    self.img_attn_k_norm.weight,
+                    cos,
+                    sin,
                 )
-                for name in ("q", "k", "v")
-            ]
-            q_norm = getattr(self, f"{stream}_attn_q_norm")
-            k_norm = getattr(self, f"{stream}_attn_k_norm")
-            if stream == "img":
-                # QK norm, cast and RoPE fused; values are unchanged.
-                q = rms_norm_rotate(q_norm, q, rope, v.dtype)
-                k = rms_norm_rotate(k_norm, k, rope, v.dtype)
-                # Local tokens, all heads -> all tokens, local heads.
-                q, k, v = (ulysses_all_to_all(x, self.info, 2, 1) for x in (q, k, v))
+            ):
+                qi, ki = _IMG_QK_FUSION.run(
+                    lambda: nomas_img_qk_norm_rope_bitexact(
+                        qi,
+                        ki,
+                        self.img_attn_q_norm.weight,
+                        self.img_attn_k_norm.weight,
+                        cos,
+                        sin,
+                        eps=self.img_attn_q_norm.eps,
+                    ),
+                    lambda: (
+                        rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype),
+                        rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype),
+                    ),
+                    sig=(qi.shape, qi.device, self.img_attn_q_norm.eps),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
             else:
-                q, k = q_norm(q).to(v), k_norm(k).to(v)
-                # Text is replicated; keep this rank's head slice.
-                lo = self.info.sp_rank * self.attn_heads
-                q, k, v = (x[:, :, lo : lo + self.attn_heads] for x in (q, k, v))
-            qkv.append((q, k, v))
-        q, k, v = [torch.cat((qkv[0][i], qkv[1][i]), 1) for i in range(3)]
+                qi = rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype)
+                ki = rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype)
+            qi, ki, vi = ulysses_input_qkv(qi, ki, vi, self.info)
+
+            lo = self.info.sp_rank * self.attn_heads
+            hi = lo + self.attn_heads
+            qt, kt, vt = qt[:, :, lo:hi], kt[:, :, lo:hi], vt[:, :, lo:hi]
+            if (
+                self.txt_attn_q_norm.eps == self.txt_attn_k_norm.eps
+                and can_use_nomas_txt_qk_norm_bitexact(
+                    qt,
+                    kt,
+                    self.txt_attn_q_norm.weight,
+                    self.txt_attn_k_norm.weight,
+                )
+            ):
+                qt, kt = _TXT_QK_FUSION.run(
+                    lambda: nomas_txt_qk_norm_bitexact(
+                        qt,
+                        kt,
+                        self.txt_attn_q_norm.weight,
+                        self.txt_attn_k_norm.weight,
+                        eps=self.txt_attn_q_norm.eps,
+                    ),
+                    lambda: (
+                        self.txt_attn_q_norm(qt).to(vt),
+                        self.txt_attn_k_norm(kt).to(vt),
+                    ),
+                    sig=(qt.shape, qt.device, self.txt_attn_q_norm.eps),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+            else:
+                qt = self.txt_attn_q_norm(qt).to(vt)
+                kt = self.txt_attn_k_norm(kt).to(vt)
+            q = torch.cat((qi, qt), 1)
+            k = torch.cat((ki, kt), 1)
+            v = torch.cat((vi, vt), 1)
+        else:
+            q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
         entry = {"k": k, "v": v} if collect_cache else None
         video_tokens = q.shape[1] - txt.shape[1]
         img_attn, txt_attn = attention(q, k, v, layer_cache, valid_length).split(
@@ -215,46 +387,57 @@ class NomasCameraAttention(nn.Module):
         self.register_buffer("freqs_cos", cos, persistent=False)
         self.register_buffer("freqs_sin", sin, persistent=False)
 
+    def _project_single_key(self, camera, frame):
+        b, frames = camera.shape[:2]
+        v = self.keyboard_attn_kv(self.keyboard_embed(camera))
+        v = v.view(b, frames, 2, 16, 64)[:, :, 1]
+        return self.proj_keyboard(v[:, frame].flatten(2))
+
     def forward(self, x, camera, spatial_tokens, has_camera, token_offset=0):
         """``x`` holds video tokens [token_offset, token_offset + n) of the segment."""
         b, n, _ = x.shape
         frames = camera.shape[1]
-        q = self.img_attn_q(x).view(b, n, 16, 64)
-        k, v = (
-            self.keyboard_attn_kv(self.keyboard_embed(camera))
-            .view(b, frames, 2, 16, 64)
-            .unbind(2)
-        )
-        tokens = torch.arange(n, device=x.device) + token_offset
-        qids = (tokens // spatial_tokens).clamp(max=7499)
-        kids = torch.arange(frames, device=x.device).clamp(max=7499)
-        q = rms_norm_rotate(
-            self.key_attn_q_norm,
-            q,
-            (self.freqs_cos[qids], self.freqs_sin[qids]),
-            v.dtype,
-        )
-        k = rms_norm_rotate(
-            self.key_attn_k_norm,
-            k,
-            (self.freqs_cos[kids], self.freqs_sin[kids]),
-            v.dtype,
-        )
-        chunks = []
-        # Each camera chunk covers a contiguous token range; intersect with ours.
-        for start in range(0, frames, self.chunk_size):
-            end = min(start + self.chunk_size, frames)
-            lo = max(start * spatial_tokens, token_offset) - token_offset
-            hi = min(end * spatial_tokens, token_offset + n) - token_offset
-            if hi <= lo:
-                continue
-            out = F.scaled_dot_product_attention(
-                q[:, lo:hi].transpose(1, 2),
-                k[:, start:end].transpose(1, 2),
-                v[:, start:end].transpose(1, 2),
+        if self.chunk_size == 1:
+            # Softmax over a single key is exactly 1, so each token reads its frame's value.
+            frame = (torch.arange(n, device=x.device) + token_offset) // spatial_tokens
+            out = self._project_single_key(camera, frame)
+        else:
+            q = self.img_attn_q(x).view(b, n, 16, 64)
+            k, v = (
+                self.keyboard_attn_kv(self.keyboard_embed(camera))
+                .view(b, frames, 2, 16, 64)
+                .unbind(2)
             )
-            chunks.append(out.transpose(1, 2).flatten(2))
-        out = self.proj_keyboard(torch.cat(chunks, 1))
+            tokens = torch.arange(n, device=x.device) + token_offset
+            qids = (tokens // spatial_tokens).clamp(max=7499)
+            kids = torch.arange(frames, device=x.device).clamp(max=7499)
+            q = rms_norm_rotate(
+                self.key_attn_q_norm,
+                q,
+                (self.freqs_cos[qids], self.freqs_sin[qids]),
+                v.dtype,
+            )
+            k = rms_norm_rotate(
+                self.key_attn_k_norm,
+                k,
+                (self.freqs_cos[kids], self.freqs_sin[kids]),
+                v.dtype,
+            )
+            chunks = []
+            # Each camera chunk covers a contiguous token range; intersect with ours.
+            for start in range(0, frames, self.chunk_size):
+                end = min(start + self.chunk_size, frames)
+                lo = max(start * spatial_tokens, token_offset) - token_offset
+                hi = min(end * spatial_tokens, token_offset + n) - token_offset
+                if hi <= lo:
+                    continue
+                out = F.scaled_dot_product_attention(
+                    q[:, lo:hi].transpose(1, 2),
+                    k[:, start:end].transpose(1, 2),
+                    v[:, start:end].transpose(1, 2),
+                )
+                chunks.append(out.transpose(1, 2).flatten(2))
+            out = self.proj_keyboard(torch.cat(chunks, 1))
         if has_camera is not None:
             # Upstream intentionally promotes this residual to float32.
             out = out * has_camera.float()[:, None, None]
@@ -268,6 +451,11 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
     # general SGL attention backend.
     _supported_attention_backends = {AttentionBackendEnum.TORCH_SDPA}
 
+    @staticmethod
+    def resolve_checkpoint_quantization(weight_files):
+        """Detect and validate the official INT8 format before model creation."""
+        return resolve_nomas_checkpoint_quantization(weight_files)
+
     def __init__(
         self,
         config: NomasConfig,
@@ -276,10 +464,15 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         quant_config=None,
         attention_backend="auto",
     ):
-        if quant_config is not None:
-            raise ValueError("Nomas does not support quantized weights yet")
-        if config.quant_config is not None:
-            raise NotImplementedError("Nomas v1 does not implement quantized loading")
+        if (
+            quant_config is not None
+            and config.quant_config is not None
+            and quant_config is not config.quant_config
+        ):
+            raise ValueError("Conflicting Nomas quantization configs")
+        quant_config = quant_config or config.quant_config
+        if quant_config is not None and not isinstance(quant_config, NomasInt8Config):
+            raise ValueError("Nomas supports only its official INT8 checkpoint format")
         if attention_backend == "auto":
             # FA3 + log-sum-exp merge is about 2x FlexAttention on Hopper.
             attention_backend = "fa3" if current_platform.is_hopper() else "flex"
@@ -298,6 +491,8 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self.num_attention_heads = c.num_attention_heads
         self.local_attention_heads = c.num_attention_heads // self.parallel.head_shards
         self.num_channels_latents = c.in_channels
+        self._offline_graph = None
+        self.quant_config = quant_config
         self.attention_backend = attention_backend
         # Framework layerwise offload hooks this ModuleList; action_modules stay resident.
         self.layer_names = ["double_blocks"]
@@ -316,6 +511,25 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self.extrinsics_embedding_camctrl = nn.Linear(64, 64)
         self.c2ws_hidden_states_layer1 = nn.Linear(64, 64)
         self.c2ws_hidden_states_layer2 = nn.Linear(64, 64)
+        if quant_config is not None:
+            configure_nomas_int8(self, quant_config)
+
+    def _apply(self, fn, recurse=True):
+        # Protect INT8 scales at the model boundary. Byte views carry device and
+        # non_blocking transforms through without rounding the FP32 values.
+        modules = self.modules() if recurse else (self,)
+        protected = {
+            id(module.weight_scale)
+            for module in modules
+            if isinstance(getattr(module, "quant_method", None), QuantoInt8LinearMethod)
+        }
+
+        def preserve_scale_dtype(tensor):
+            if id(tensor) in protected:
+                return fn(tensor.view(torch.uint8)).view(tensor.dtype)
+            return fn(tensor)
+
+        return super()._apply(preserve_scale_dtype, recurse=recurse)
 
     def post_load_weights(self):
         # Meta initialization / to_empty() does not restore nonpersistent buffers
@@ -325,6 +539,20 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             p = module.img_attn_q.weight
             module.freqs_cos = cos.to(device=p.device, dtype=p.dtype)
             module.freqs_sin = sin.to(device=p.device, dtype=p.dtype)
+
+    def offline_graph(self, warmup):
+        if warmup and self._offline_graph is None:
+            from sglang.multimodal_gen.runtime.models.dits.nomas_graph import (
+                NomasGraphRunner,
+            )
+
+            self._offline_graph = NomasGraphRunner(self)
+        return self._offline_graph
+
+    def release_cuda_graphs(self):
+        if self._offline_graph is not None:
+            self._offline_graph.reset()
+            self._offline_graph = None
 
     def allocate_cache(self, capacity):
         p = next(self.parameters())
@@ -354,6 +582,25 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         return x + self.c2ws_hidden_states_layer2(
             F.silu(self.c2ws_hidden_states_layer1(x))
         )
+
+    def prepare_camera_residuals(self, latent, camera, mask):
+        if self.config.camera_chunk_size != 1 or self.parallel.sp_size != 1:
+            return None
+        t, h, w = latent.shape[2:]
+        self._check_camera(camera, mask, t, latent.dtype)
+        spatial = h * w
+        frame = torch.arange(t * spatial, device=latent.device) // spatial
+        gate = mask.float()[:, None, None] if mask is not None else None
+        residuals = []
+        for layer in self.action_modules:
+            # Keep the ordinary GEMM shape, but retain only one row per latent frame.
+            values = layer._project_single_key(camera, frame)[:, ::spatial].clone(
+                memory_format=torch.contiguous_format
+            )
+            if gate is not None:
+                values = values * gate
+            residuals.append(values)
+        return residuals
 
     def prepare_segment_context(
         self,
@@ -414,6 +661,7 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         hide_cached_action_tails=False,
         collect_cache=False,
         _context: NomasSegmentContext | None = None,
+        _camera_residuals=None,
     ):
         """Read-only prediction; optional new K/V are returned, never committed here."""
         if self.training or torch.is_grad_enabled():
@@ -435,20 +683,23 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 video_windows=video_windows,
                 hide_cached_action_tails=hide_cached_action_tails,
             )
-        if (
-            _context.shape != (t, h, w)
-            or _context.history_length != cache.valid_length
-            or _context.frame_offset != cache.frame_offset
-        ):
-            raise ValueError("stale Nomas segment context; rebuild after cache changes")
+        _context.validate((t, h, w), cache)
         attention, rope = _context.attention, _context.rope
         # Sequence parallel: this rank owns video tokens [lo, hi); text is replicated.
         lo, hi = local_token_range(t * h * w, self.parallel)
-        img = self.img_in(hidden_states)[:, lo:hi]
+        # img_in returns a strided view; one copy here saves a copy in every norm
+        img = self.img_in(hidden_states)[:, lo:hi].contiguous()
         txt = self.txt_in(encoder_hidden_states, timestep, text_mask)
         vec = self.time_in(timestep)
+        block_forward = f"{__name__}.NomasDoubleStreamBlock.forward"
+        vec_silu = (
+            None if block_forward in HookRegistry.applied_targets() else F.silu(vec)
+        )
         entries = []
         for index, block in enumerate(self.double_blocks):
+            # A block pre-hook can modify vec in place for all subsequent blocks.
+            if block._forward_pre_hooks:
+                vec_silu = None
             img, txt, entry = block(
                 img,
                 txt,
@@ -458,10 +709,13 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 cache.valid_length,
                 attention,
                 collect_cache,
+                vec_silu=vec_silu,
             )
             if collect_cache:
                 entries.append(entry)
-            if camera_embedding is not None:
+            if _camera_residuals is not None:
+                img = _add_camera_residual(img, _camera_residuals[index])
+            elif camera_embedding is not None:
                 img = self.action_modules[index](
                     img,
                     camera_embedding,

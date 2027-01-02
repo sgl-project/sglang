@@ -11,12 +11,8 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.common import (
-    get_nvidia_driver_version,
-    is_cpu,
-    is_mps,
-    is_triton_kernels_available,
-)
+from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import get_device_sm, is_cpu, is_mps, is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -25,12 +21,35 @@ logger = logging.getLogger(__name__)
 def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}
+    quantization_config = getattr(hf_config, "quantization_config", None)
+    is_mxfp4_quant_format = (
+        quantization_config is not None
+        and quantization_config.get("quant_method") == "mxfp4"
+    )
     # Set attention backend for GPT-OSS
     if is_attention_backend_not_set(cfg):
         if get_platform().is_sm100:
             overrides["attention_backend"] = "trtllm_mha"
-        elif get_platform().is_sm90:
+        elif get_platform().is_sm90 or is_sail():
             overrides["attention_backend"] = "fa3"
+        # FA4 on SM120 fails to start with an FP8 KV cache (#45871). "auto" is BF16
+        # for MXFP4 checkpoints, while others can declare an FP8 cache.
+        # Tree drafts need Triton, FA4 rejects them with page_size > 1.
+        elif (
+            get_platform().is_sm120
+            and (
+                cfg.kv_cache_dtype in ("bf16", "bfloat16")
+                or (cfg.kv_cache_dtype == "auto" and is_mxfp4_quant_format)
+            )
+            and (cfg.speculative_algorithm is None or cfg.speculative_eagle_topk == 1)
+        ):
+            overrides["attention_backend"] = "fa4"
+            # The draft inherits FA4, which can't read its own FP8 KV cache either.
+            if (
+                cfg.speculative_draft_attention_backend is None
+                and cfg.speculative_draft_kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2")
+            ):
+                overrides["speculative_draft_attention_backend"] = "triton"
         elif is_cpu() and get_platform().has_amx:
             overrides["attention_backend"] = "intel_amx"
         elif get_platform().is_xpu:
@@ -53,11 +72,6 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
                 f"GptOssForCausalLM on Intel XPU only supports bfloat16 dtype, "
                 f"but got '{cfg.dtype}'. Please use --dtype bfloat16 or remove --dtype to use auto."
             )
-    quantization_config = getattr(hf_config, "quantization_config", None)
-    is_mxfp4_quant_format = (
-        quantization_config is not None
-        and quantization_config.get("quant_method") == "mxfp4"
-    )
     if is_mxfp4_quant_format:
         # use bf16 for mxfp4 triton kernels
         overrides["dtype"] = "bfloat16"
@@ -73,9 +87,24 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Detected SM120 and MXFP4 quantization format for GPT-OSS model, "
                 "enabling FlashInfer CUTLASS MXFP4 MOE kernel."
             )
+        elif get_platform().is_sm90 and is_mxfp4_quant_format:
+            overrides["moe_runner_backend"] = "marlin"
+            logger.warning(
+                "Detected SM90 and MXFP4 quantization format for GPT-OSS model, "
+                "enabling Marlin MXFP4 MOE kernel."
+            )
         elif (
-            get_platform().is_hip and envs.SGLANG_USE_AITER.get()
-        ) and is_mxfp4_quant_format:
+            is_sail()
+            and get_device_sm() >= 89
+            and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
+            and is_mxfp4_quant_format
+        ):
+            # SAIL MXFP4 uses the DeepGEMM MoE runner.
+            overrides["moe_runner_backend"] = "deep_gemm"
+            logger.warning(
+                "Detected SAIL and GPT-OSS MXFP4 format, enabling DeepGEMM MoE kernel."
+            )
+        elif use_aiter() and is_mxfp4_quant_format:
             overrides["moe_runner_backend"] = "auto"
             logger.warning(
                 "Detected ROCm and MXFP4 quantization format for GPT-OSS model, enabling aiter MXFP4 MOE kernel."
@@ -87,7 +116,7 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
             ## callers default to INTERLEAVE; opt this path out
             ## unless the user explicitly overrode it.
             # envs.SGLANG_USE_AITER_MOE_GU_ITLV.set(False)
-        elif get_platform().is_hip and envs.SGLANG_USE_AITER.get():
+        elif use_aiter():
             # For GPT-OSS bf16 on ROCm with aiter, use triton backend
             # because aiter CK kernel doesn't support all GEMM dimensions
             overrides["moe_runner_backend"] = "triton"
@@ -101,21 +130,9 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
             )
         elif (
             cfg.ep_size == 1
-            and is_triton_kernels_available()
             and cfg.quantization is None
             and not (is_cpu() and get_platform().has_amx)
         ):
-            # The triton_kernels package segfaults on Blackwell (B200)
-            # with NVIDIA driver >= 595. Fall back to triton backend.
-            if get_platform().is_blackwell and get_nvidia_driver_version() >= (595,):
-                overrides["moe_runner_backend"] = "triton"
-                logger.warning(
-                    "Detected GPT-OSS model on Blackwell with driver >= 595, "
-                    "using triton MOE kernel to avoid triton_kernels SIGSEGV."
-                )
-            else:
-                overrides["moe_runner_backend"] = "triton_kernel"
-                logger.warning(
-                    "Detected GPT-OSS model, enabling triton_kernels MOE kernel."
-                )
+            overrides["moe_runner_backend"] = "triton"
+            logger.warning("Detected GPT-OSS model, enabling triton MOE kernel.")
     return overrides

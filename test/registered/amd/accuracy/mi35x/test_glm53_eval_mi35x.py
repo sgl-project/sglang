@@ -5,10 +5,10 @@ MI355X / FP8 / low-latency / single-node cell: TP8, DSA tilelang prefill+decode,
 131072 chunked prefill, 0.80 static memory fraction, and a 20-minute watchdog
 for weight loading. No MTP: the cookbook disables speculative decoding on AMD.
 
-The day-0 dashboard (https://rocm.github.io/sglang-ci/day0/) lists MI355X FP8 as
-a recipe cell with no CI behind it. The cookbook ships this cell as
-`verified: false` with no AMD benchmark numbers, so this nightly is also the
-first recurring measurement of it.
+The GLM-5.3 cookbook recipe's MI355X / FP8 cell had no AMD CI test before
+this one. The cookbook ships this cell as `verified: false` with no AMD
+benchmark numbers, so this nightly is also the first recurring measurement
+of it.
 
 GLM-5.3 keeps the GLM-5.2 base architecture (`glm_moe_dsa`, 78 layers, 256
 routed experts) and ships as FP8, so it runs into the hazard the GLM-5.2-FP8
@@ -36,7 +36,7 @@ Threshold: the cookbook's CUDA cells measure 97.12-97.73% on GSM8K. 0.92
 follows this repo's `measured - 0.05` convention for sgl-eval gsm8k thresholds
 and matches the GLM-5.2-FP8 and GLM-5.3-Flash tests on AMD.
 
-Registry: nightly-amd-8-gpu-mi35x-glm53 suite
+Registry: nightly-test-8-gpu-amd-mi35x-glm53 suite
 """
 
 import unittest
@@ -59,7 +59,7 @@ from sglang.test.test_utils import (
 # checkpoint dominates startup, then a full-split thinking GSM8K at TP8)
 register_amd_ci(
     est_time=7200,
-    suite="nightly-amd-8-gpu-mi35x-glm53",
+    suite="nightly-test-8-gpu-amd-mi35x-glm53",
     nightly=True,
 )
 

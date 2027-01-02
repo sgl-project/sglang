@@ -49,3 +49,25 @@ class GetDisaggStatsReq(msgspec.Struct):
     """Request to get disagg pipeline metrics from the scheduler."""
 
     pass
+
+
+class AutoResidencyReq(msgspec.Struct, frozen=True):
+    """Check cache, apply, validate, or roll back warmup-calibrated residency placement.
+
+    Sent by the server warmup orchestrator during startup warmup
+    and before the server reports ready.
+    """
+
+    action: str = "apply"  # "check_cache" | "apply" | "validate" | "rollback"
+
+
+class StartProfileReq(msgspec.Struct):
+    output_dir: str | None = None
+    profile_id: str | None = None
+    activities: list[str] | None = None
+    with_stack: bool | None = None
+    record_shapes: bool | None = None
+
+
+class StopProfileReq(msgspec.Struct):
+    export_trace: bool = True

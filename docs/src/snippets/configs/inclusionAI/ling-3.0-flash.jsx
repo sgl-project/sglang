@@ -2,7 +2,6 @@ export const config = {
   modelName: "Ling-3.0-flash",
 
   supportedHardware: ["h20-3e", "h200", "h800", "h100", "b200", "gb300", "dgx-spark"],
-  groupHardware: false,
 
   variants: [{ id: "default", label: "Ling-3.0-flash" }],
   quantizations: [
@@ -53,7 +52,7 @@ export const config = {
     flags.some((flag) => flag === "--hicache-storage-backend mooncake"),
 
   benchmarkCommands: {
-    speed: `python3 -m sglang.bench_serving \\
+    speed: `python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

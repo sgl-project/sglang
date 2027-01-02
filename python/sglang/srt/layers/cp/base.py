@@ -31,6 +31,7 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
 from sglang.srt.arg_groups.choices import add_cp_kv_layout_choices
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -70,11 +71,14 @@ class CPAttentionBackendKind(IntEnum):
     DSA = 1
     TRTLLM_MHA = 2
     DSV4 = 3
+    FLASHINFER = 4
 
     @classmethod
     def from_string(cls, value: str) -> CPAttentionBackendKind:
-        if value in ("fa3", "fa4", "flashinfer"):
+        if value in ("fa3", "fa4"):
             return cls.FLASH_ATTENTION
+        if value == "flashinfer":
+            return cls.FLASHINFER
         if value == "dsa":
             return cls.DSA
         if value == "trtllm_mha":
@@ -211,7 +215,7 @@ class ContextParallelStrategy(ABC):
         q: Any,
         forward_batch: ForwardBatch,
         device: Any,
-        attn_fn: Callable[[Any, Any, Any, int], Any],
+        attn_fn: Callable[..., Any],
         attention_backend: CPAttentionBackendKind = CPAttentionBackendKind.FLASH_ATTENTION,
     ) -> Any:
         """Dispatch CP attention using the selected backend convention."""
@@ -223,7 +227,7 @@ class ContextParallelStrategy(ABC):
         layer: Any = None,
         k: Any = None,
         v: Any = None,
-        swa_loc: Optional[Any] = None,
+        window_locs: Optional[Any] = None,
     ) -> Any:
         """Write full-layout K/V to the backend cache if needed."""
 
@@ -283,6 +287,7 @@ def disable_cp_strategy():
         _STRATEGY = strategy
 
 
+@mark_stage(Stage.CONSTRUCT)
 def init_cp_strategy(
     *,
     enable_prefill_cp: bool,

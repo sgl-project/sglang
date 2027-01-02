@@ -43,7 +43,10 @@ from sglang.multimodal_gen.configs.sample.cosmos3 import (
     Cosmos3SamplingParams,
     _parse_request_value,
 )
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -409,6 +412,24 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
                 "normalize_cfg",
             }
         )
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "multiview": MediaFieldSpec(
+                keys=frozenset(
+                    {
+                        "vision",
+                        "control",
+                        "vision_path",
+                        "control_path",
+                        "condition_path",
+                    }
+                )
+            ),
+            "lidar": MediaFieldSpec(keys=frozenset({"control_path", "condition_path"})),
+        }
 
     @classmethod
     def lower_video_request_kwargs(

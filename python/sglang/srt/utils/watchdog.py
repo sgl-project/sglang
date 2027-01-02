@@ -12,7 +12,11 @@ from typing import Callable, List, Optional
 
 import psutil
 
-from sglang.srt.utils.cudacore_pyspy_dump_utils import pyspy_dump_schedulers
+from sglang.srt.environ import envs
+from sglang.srt.utils.cudacore_pyspy_dump_utils import (
+    allow_pyspy_attach,
+    pyspy_dump_schedulers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +31,7 @@ class Watchdog:
     ) -> Watchdog:
         if watchdog_timeout is None:
             assert test_stuck_time == 0, (
-                f"stuck tester can be enabled only if soft watchdog is enabled."
+                "stuck tester can be enabled only if soft watchdog is enabled."
             )
             return _WatchdogNoop()
         return _WatchdogReal(
@@ -109,6 +113,7 @@ class WatchdogRaw:
         watchdog_timeout: float,
         soft: bool = False,
         dump_info: Optional[Callable[[], str]] = None,
+        before_crash: Optional[Callable[[], None]] = None,
     ):
         self.debug_name = debug_name
         self.get_counter = get_counter
@@ -116,8 +121,15 @@ class WatchdogRaw:
         self.watchdog_timeout = watchdog_timeout
         self.soft = soft
         self.dump_info = dump_info
+        # Runs on a (non-soft) timeout before the parent is told to kill the
+        # process tree; this thread runs even while the stuck main thread is
+        # blocked in C with the GIL released.
+        self.before_crash = before_crash
 
         self.parent_process = psutil.Process().parent()
+        # CI containers lack CAP_SYS_PTRACE, so py-spy cannot attach without this.
+        if envs.SGLANG_IS_IN_CI.get():
+            allow_pyspy_attach()
         t = threading.Thread(target=self._watchdog_thread, daemon=True)
         t.start()
 
@@ -158,9 +170,23 @@ class WatchdogRaw:
         print(file=sys.stdout, flush=True)
 
         if not self.soft:
+            if self.before_crash is not None:
+                try:
+                    self.before_crash()
+                except BaseException:  # e.g. a Rust panic; SIGQUIT must still go
+                    logger.exception(f"{self.debug_name} watchdog: before_crash failed")
             # Wait for some time so that the parent process can print the error.
             time.sleep(5)
             self.parent_process.send_signal(signal.SIGQUIT)
+
+
+def is_expected_drain_exit(exitcode: Optional[int]) -> bool:
+    """Return True for exit codes consistent with a clean SIGTERM drain
+    (0, positive codes, or -SIGTERM), False for fatal signals such as
+    -SIGKILL/-SIGSEGV/-SIGABRT or an unknown (None) exit code."""
+    if exitcode is None:
+        return False
+    return exitcode >= 0 or exitcode == -signal.SIGTERM
 
 
 class SubprocessWatchdog:
@@ -179,11 +205,14 @@ class SubprocessWatchdog:
         processes: List[Process],
         process_names: Optional[List[str]] = None,
         interval: float = 1.0,
+        ignore_exits: Optional[Callable[[Optional[int]], bool]] = None,
     ):
         self._processes = processes
         self._names = process_names or [f"process_{i}" for i in range(len(processes))]
         self._interval = interval
+        self._ignore_exits = ignore_exits
         self._stop_event = threading.Event()
+        self._stop_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -195,10 +224,12 @@ class SubprocessWatchdog:
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop monitoring; safe to call from several threads at once."""
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self._interval * 2)
-            self._thread = None
+        with self._stop_lock:
+            thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=self._interval * 2)
 
     def _monitor_loop(self) -> None:
         try:
@@ -210,14 +241,21 @@ class SubprocessWatchdog:
 
     def _check_processes(self) -> bool:
         for proc, name in zip(self._processes, self._names):
-            if proc.is_alive() or proc.exitcode == 0:
+            if proc.is_alive():
+                continue
+            code = proc.exitcode
+            if code is None or code == 0:
+                continue
+            if self._ignore_exits is not None and self._ignore_exits(code):
                 continue
 
             logger.error(
                 f"Subprocess {name} (pid={proc.pid}) crashed "
-                f"with exit code {proc.exitcode}. "
+                f"with exit code {code}. "
                 f"Triggering SIGQUIT for cleanup..."
             )
+            if self._ignore_exits is not None and self._ignore_exits(code):
+                continue
             os.kill(os.getpid(), signal.SIGQUIT)
             return True
         return False

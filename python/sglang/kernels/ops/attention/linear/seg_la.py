@@ -22,10 +22,6 @@ class SegLaMeta:
     s_offsets: torch.Tensor  # [bs], slot_ids
     q_lengths: torch.Tensor  # [bs], query length
     s_scales: torch.Tensor  # [bs], prefill = 0, decode = 1
-    s_offsets_stride: int = 0
-    q_offsets_stride: int = 0
-    s_scales_stride: int = 0
-    decay_scales_stride: int = 0
     mask: Optional[torch.Tensor] = None  # Currently not supported
 
 
@@ -69,13 +65,13 @@ def seg_la_p_kernel(
     s_scale = tl.load(s_scales + bid)
     q_length = tl.load(q_lengths + bid)
     q_offset = tl.load(q_offsets + bid)
-    s_offset = tl.load(s_offsets + bid)
+    s_offset = tl.load(s_offsets + bid).to(tl.int64)
     decay_scale = -tl.load(decay_scales + hid)
     track_len = 0
     track_state_offset = -1
     if TRACK_STATE:
         track_len = tl.load(track_lens + bid)
-        track_state_offset = tl.load(track_state_indices + bid)
+        track_state_offset = tl.load(track_state_indices + bid).to(tl.int64)
 
     offs_b = tl.arange(0, BLOCK)
     offs_k = tl.arange(0, K_SPLIT_DIM)
@@ -234,7 +230,7 @@ def seg_la_s_kernel(
     s_scale = tl.load(s_scales + bid)
     q_length = tl.load(q_lengths + bid)
     q_offset = tl.load(q_offsets + bid)
-    s_offset = tl.load(s_offsets + bid)
+    s_offset = tl.load(s_offsets + bid).to(tl.int64)
     decay_scale = -tl.load(decay_scales + hid)
 
     offs_b = tl.arange(0, BLOCK)
@@ -360,7 +356,7 @@ def seg_la_d_kernel(
     H = tl.num_programs(1)
 
     # s_scale is 0 (first prefill chunk) or 1 (next prefill chunk)
-    s_offset = tl.load(s_offsets + bid)
+    s_offset = tl.load(s_offsets + bid).to(tl.int64)
     if s_offset == -1:
         return
 
@@ -434,7 +430,7 @@ def seg_la_mtp_kernel(
     vid = kvid % N
     H = tl.num_programs(1)
 
-    s_offset = tl.load(s_offsets + bid)
+    s_offset = tl.load(s_offsets + bid).to(tl.int64)
     if s_offset == -1:
         return
 
@@ -467,7 +463,8 @@ def seg_la_mtp_kernel(
     )
     state = tl.load(s_ptrs).to(tl.float32)
     # (bs, step, kv_heads, d, d)
-    cache_indices = tl.load(cache_indices + bid)
+    # int64: a row stride spanning a whole state entry overflows int32 offsets.
+    cache_indices = tl.load(cache_indices + bid).to(tl.int64)
     c_ptrs = (
         CACHES
         + cache_indices * stride_c
@@ -526,7 +523,6 @@ def seg_la_fwd(
     if softmax_scale is None:
         softmax_scale = HEAD_DIM ** (-0.5)
 
-    # MAX_LENGTH = meta.max_q_length
     MAX_LENGTH = triton.cdiv(length, bs)
 
     assert qo_heads == kv_heads, "seg_la does NOT support GQA currently"

@@ -59,6 +59,12 @@ class IdSpace(msgspec.Struct, frozen=True):
     write: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
     read_v2p: Optional[torch.Tensor] = None
     table: Optional[torch.Tensor] = None
+    prepare_read: Optional[Callable[[], None]] = None
+
+    def read_mapping(self):
+        if self.prepare_read is not None:
+            self.prepare_read()
+        return self.read_v2p
 
     def ids(self, virtual_ids: torch.Tensor) -> torch.Tensor:
         """``virtual_ids`` as this sub-pool indexes them."""
@@ -79,8 +85,10 @@ class UnitIds:
     A unit has a virtual id, which the request table and the tree hold and which
     stays put while the band moves the unit, and a physical id, its position in
     the band now. `virtual_to_physical` and `physical_to_virtual` record the
-    pairing: unit 0 is the padding sink in both, and each table's trailing row
-    is the -1 sentinel. A token id is ``unit * unit_tokens + offset`` in either
+    pairing: virtual unit 0 names the padding unit, physical ``padding_unit``
+    (0, the sink, except for a request sub-pool, see
+    `KVStoragePlan.request_padding_unit`), and each table's trailing row is the
+    -1 sentinel. A token id is ``unit * unit_tokens + offset`` in either
     space, so translating one rewrites the unit and keeps the offset.
 
     The owner sub-pool mints its virtual units; a window binds the owner's, so
@@ -96,8 +104,10 @@ class UnitIds:
         unit_tokens: int,
         shards_under_dcp: bool,
         device: str,
+        padding_unit: int = 0,
     ):
         assert num_virtual_ids > 0, "virtual page count must be positive"
+        self.padding_unit = padding_unit
         # Under decode context parallelism `unit_tokens` stays the PHYSICAL rows
         # one unit occupies: read ids arrive DCP-collapsed, and only write ids
         # carry the widened owner rule (`translate_write`).
@@ -112,12 +122,12 @@ class UnitIds:
         )
 
     def reset(self) -> None:
-        """Nothing bound but the padding sink."""
+        """Nothing bound but the padding unit."""
         self.virtual_to_physical.fill_(-1)
-        self.virtual_to_physical[0] = 0
+        self.virtual_to_physical[0] = self.padding_unit
         self.virtual_to_physical[-1] = -1  # trailing sentinel
         self.physical_to_virtual.fill_(-1)
-        self.physical_to_virtual[0] = 0
+        self.physical_to_virtual[self.padding_unit] = 0
         self.physical_to_virtual[-1] = -1
 
     def bind(self, virtual_ids: torch.Tensor, physical_ids: torch.Tensor) -> None:
@@ -318,3 +328,39 @@ def window_read(
     return WindowRead(
         start=seq_lens - lens, lens=lens, window=window, window_left=window
     )
+
+
+class ReplicatedTokenIds:
+    """Draft coordinates over every logical token of an owner DCP page."""
+
+    def __init__(self, owner: UnitIds, factor: int):
+        self.owner = owner
+        self.factor = factor
+        self.expanded = torch.empty(
+            ((owner.virtual_to_physical.numel() - 1) * factor + 1,),
+            dtype=torch.int64,
+            device=owner.virtual_to_physical.device,
+        )
+
+    def refresh(self):
+        from sglang.kernels.ops.memory.virtual_slot import expand_page_mapping
+
+        expand_page_mapping(self.owner.virtual_to_physical, self.expanded, self.factor)
+
+    def write(self, ids):
+        return translate_token_ids(
+            loc=ids,
+            v2p=self.owner.virtual_to_physical,
+            page_size=self.owner.unit_tokens * self.factor,
+            dcp_size=1,
+            dcp_rank=0,
+        )
+
+    def space(self, key):
+        return IdSpace(
+            key=(key, "replicated", self.factor),
+            write=self.write,
+            read_v2p=self.expanded,
+            table=self.expanded,
+            prepare_read=self.refresh,
+        )

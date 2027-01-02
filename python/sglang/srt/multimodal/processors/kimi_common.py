@@ -3,7 +3,6 @@
 Shared by KimiVLImageProcessor and KimiK2_5VLImageProcessor.
 """
 
-import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Union
@@ -13,21 +12,17 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputFormat,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import (
-    CONTENT_HASH_PREFIX,
     build_artifact_key,
     build_processor_fingerprint,
-    parse_content_hash,
+    derive_artifact_feature_identity,
     snapshot_media,
 )
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.utils import is_hip
 
-_KIMI_IMAGE_IDENTITY_TAG = b"sglang-kimi-image-identity-v1"
 _CALLER_IDENTITY_KEYS = ("hash", "pad_value", "pad_values", "identity")
 
 
@@ -45,16 +40,20 @@ def unwrap_kimi_images(images):
     ]
 
 
-def kimi_image_identity(content_config_digest: str, grid_thw: Sequence[int]) -> bytes:
-    """Full SHA-256 image identity: content and preprocessing config, then grid."""
-    digest = parse_content_hash(content_config_digest)
-    if digest is None:
-        raise ValueError("Kimi image identity requires a content digest")
-    hasher = hashlib.sha256(_KIMI_IMAGE_IDENTITY_TAG)
-    hasher.update(bytes.fromhex(digest[len(CONTENT_HASH_PREFIX) :]))
-    for dim in grid_thw:
-        hasher.update(int(dim).to_bytes(8, byteorder="big", signed=True))
-    return hasher.digest()
+def kimi_image_identity(
+    content_config_digest: str,
+    grid_thw: Sequence[int],
+    *,
+    checkpoint_retry: bool = False,
+) -> bytes:
+    """Bind a full source/config digest to the image's token grid."""
+    grid = tuple(int(dim) for dim in grid_thw)
+    return derive_artifact_feature_identity(
+        content_config_digest,
+        modality="image",
+        metadata=grid,
+        variant="checkpoint-resize" if checkpoint_retry else None,
+    )
 
 
 def _item_grid_thw(item: MultimodalDataItem) -> List[int]:
@@ -81,6 +80,7 @@ class KimiGridMMDataMixin:
 
     # Opt-in: processors whose image spans use full identities and wide pads.
     uses_wide_image_identity = False
+    apply_exif_orientation: bool = True
 
     @classmethod
     def _load_single_item(cls, data, modality, *args, **kwargs):
@@ -92,8 +92,11 @@ class KimiGridMMDataMixin:
         ):
             return super()._load_single_item(data, modality, *args, **kwargs)
         # hash the bytes already on the host, before nvJPEG creates a GPU tensor
-        snapshot = snapshot_media(data)
-        image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
+        snapshot = snapshot_media(
+            data, apply_exif_orientation=cls.apply_exif_orientation
+        )
+        with decoding_admitted_media(snapshot.data):
+            image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
         return KimiLoadedImage(image, snapshot.content_digest)
 
     def process_mm_data(self, input_text, images=None, **kwargs):
@@ -128,7 +131,9 @@ class KimiGridMMDataMixin:
         return build_artifact_key(
             media.content_digest
             if isinstance(media, KimiLoadedImage)
-            else snapshot_media(media).content_digest,
+            else snapshot_media(
+                media, apply_exif_orientation=self.apply_exif_orientation
+            ).content_digest,
             modality="image",
             processor_fingerprint=self._kimi_config_fingerprint(),
         )
@@ -136,10 +141,10 @@ class KimiGridMMDataMixin:
     def assign_kimi_image_identities(
         self, mm_items: List[MultimodalDataItem], images: Optional[List[Any]]
     ) -> None:
-        """Give each image item a full content+config+grid identity.
+        """Identify raw images by source/config/grid, or prepared inputs by value.
 
-        Source images identify processor-computed items; preprocessed or
-        precomputed inputs are identified by their own tensor contents.
+        Prepared inputs use the common typed identity, including their format
+        and encoder metadata. Only digests, not full features, leave the GPU.
         """
         if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
             return
@@ -150,15 +155,25 @@ class KimiGridMMDataMixin:
             and all(item.format == MultimodalInputFormat.NORMAL for item in image_items)
         )
         for index, item in enumerate(image_items):
-            if use_sources:
-                source = images[index]
-            elif item.feature is not None:
-                source = item.feature
-            else:
-                source = item.precomputed_embeddings
+            grid = _item_grid_thw(item)
+            if not use_sources:
+                if item.feature is None and item.precomputed_embeddings is None:
+                    raise ValueError(
+                        "Kimi prepared image requires features or embeddings"
+                    )
+                # Recompute from the prepared input, not a caller's hash hint.
+                item.bind_processor_fingerprint(self._kimi_config_fingerprint())
+                item.clear_identity()
+                item.set_pad_value()
+                continue
             item.set_identity(
                 kimi_image_identity(
-                    self.kimi_content_config_digest(source), _item_grid_thw(item)
+                    self.kimi_content_config_digest(images[index]),
+                    grid,
+                    # K2.5 and K3 bind identity before moving GPU patches to CPU.
+                    checkpoint_retry=is_hip()
+                    and item.feature is not None
+                    and item.feature.device.type == "cpu",
                 )
             )
 

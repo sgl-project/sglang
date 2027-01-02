@@ -16,8 +16,8 @@ from sglang.srt.layers.quantization.utils import (
     replace_parameter,
     swizzle_blockscale,
 )
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +270,18 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                 (layer.w2_input_scale_quant * layer.g1_alphas).to(torch.float32),
                 requires_grad=False,
             )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.w2_weight.size(-2),
+                intermediate_size=layer.w2_weight.size(-1) * 2,
+                quant_mode="nvfp4",
+                weight_scale_1=layer.w13_weight_scale.view(torch.float8_e4m3fn),
+                weight_scale_2=layer.w2_weight_scale.view(torch.float8_e4m3fn),
+            )
         else:
             # swizzle weight scales
             layer.w13_weight_scale = torch.nn.Parameter(
@@ -307,6 +319,9 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
             self.runner = MoeRunner(
                 MoeRunnerBackend.FLASHINFER_CUTLASS, moe_runner_config
             )
+            # Same kernel as ModelOpt NVFP4: scale the top-k weights, so A2A
+            # model epilogues, which read the top-k config, do not scale again.
+            self.fuse_routed_scaling_factor_in_topk = True
 
     def apply_weights(
         self,
@@ -372,6 +387,6 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
                 swiglu_limit=swiglu_limit,
-                apply_routed_scaling_factor=False,
+                apply_routed_scaling_factor=not layer.should_fuse_routed_scaling_factor_in_topk,
             )
             return self.runner.run(dispatch_output, quant_info)

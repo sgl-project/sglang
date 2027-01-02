@@ -17,6 +17,8 @@ vim /sgl-workspace/sglang/benchmark/hf3fs/hf3fs_config.json
 }
 ```
 
+Instances that share a `file_path_prefix` and metadata server must run the same model, page size and TP/PP layout. Page keys do not encode them, and the server keeps its tables across restarts, so after changing any of these, use a new `file_path_prefix` and a fresh metadata server (or persistence file).
+
 ## node1
 ```bash
 export SGLANG_HICACHE_HF3FS_CONFIG_PATH=/sgl-workspace/sglang/benchmark/hf3fs/hf3fs_config.json
@@ -50,7 +52,7 @@ nohup python3 -m sglang.launch_server \
 # 3. Startup router
 ```bash
 rm -rf router.out && \
-nohup python -m sglang_router.launch_router --worker-urls http://node1:10000 http://node2:10000 > router.out &
+nohup sgl-router --model-id /code/models/Qwen3-32B/ --no-tokenizer --worker-urls http://node1:10000 http://node2:10000 > router.out &
 ```
 
 # 4. Startup multiturn benchmark

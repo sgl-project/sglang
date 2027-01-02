@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
-from typing import Optional
 
 from sglang.multimodal_gen.configs.models.dits.joy_echo import JoyEchoConfig
 from sglang.multimodal_gen.configs.models.vaes.ltx_video import LTXVideoVAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import ModelTaskType
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 
 def _default_joy_echo_vae_config() -> LTXVideoVAEConfig:
@@ -32,11 +31,13 @@ class JoyEchoPipelineConfig(LTX2PipelineConfig):
     """Pipeline configuration for JoyEcho long-video generation."""
 
     task_type: ModelTaskType = ModelTaskType.T2V
+    # Fixed 9-point DMD sigmas ignore warmup step caps, warmup accumulates
+    # state in PairedAudioVideoMemoryBank across probes, and
+    # JoyEchoMemoryBankFetchStage encodes with the VAE outside component
+    # residency declarations.
+    supports_auto_residency: bool = False
     dit_config: JoyEchoConfig = field(default_factory=JoyEchoConfig)
     vae_config: LTXVideoVAEConfig = field(default_factory=_default_joy_echo_vae_config)
-
-    monolithic_checkpoint: Optional[str] = None
-    gemma_model_path: str = "google/gemma-3-12b-it"
 
     default_sigmas: tuple[float, ...] = field(
         default_factory=lambda: JOY_ECHO_DEFAULT_SIGMAS
@@ -78,4 +79,7 @@ def register():
                 and "image-edit" not in hf_id.lower()
             ),
         ],
+        pipeline_config_registry_entries={
+            "JoyEchoPipeline": (JoyEchoPipelineConfig, JoyEchoSamplingParams),
+        },
     )

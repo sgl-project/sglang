@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     )
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
     from sglang.srt.layers.attention.dsa_backend import _DSA_IMPL_T, DSAMetadata
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 @dataclass
@@ -40,8 +41,9 @@ class DeepseekSparseAttnBackendKPoolMixin:
         phase: str,
     ) -> None:
         # q8 prefill consumes the tail columns as ragged ids, like the history
-        # picks. Only over a bfloat16 pool: gathering packed fp8 rows through
-        # kpool tail columns is untested, so that combination keeps the guard.
+        # picks. Only over a bf16 or raw NoPE fp8 pool: gathering packed fp8
+        # rows through KPool tail columns is untested, so that combination keeps
+        # the guard.
         if (
             dsa_impl == "flashmla_sparse_q8"
             and phase == "prefill"
@@ -52,12 +54,16 @@ class DeepseekSparseAttnBackendKPoolMixin:
             topk_indices is None
             or self.dsa_index_kpool <= 1
             or dsa_impl in ("fa3", "tilelang", "trtllm")
+            or (
+                dsa_impl == "triton"
+                and getattr(self, "_triton_kpool_tail_supported", False)
+            )
         ):
             return
         raise NotImplementedError(
             "index_kpool > 1 appends tail tokens to topk_indices and is "
-            f"currently only supported by the FA3/TileLang/TRTLLM DSA {phase} "
-            "backend."
+            "currently only supported by the FA3/TileLang/TRTLLM backends and "
+            f"the validated GLM-5.3 Triton DSA {phase} backend."
         )
 
     def _resolve_kpool_tail_backend(

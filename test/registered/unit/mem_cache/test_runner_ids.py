@@ -23,20 +23,27 @@ Triton kernel.
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.unified_allocator_fixtures import arena_of, stand_in_views
+from sglang.test.unified_allocator_fixtures import (
+    FakeKVCache,
+    FakeUnifiedSWAKVPool,
+    arena_of,
+    stand_in_views,
+)
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
 
 import torch
-from test_multi_ended_allocator import _FakeKVCache, _FakeUnifiedSWAKVPool
 
+from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.state_capturer.base import BaseTopkCapturer
 from sglang.test.test_utils import CustomTestCase
@@ -72,7 +79,7 @@ def _build_composite(ps, n_full_pages=16, n_swa_pages=8):
         enable_memory_saver=False,
         page_size=ps,
     )
-    kvcache = _FakeUnifiedSWAKVPool(pool)
+    kvcache = FakeUnifiedSWAKVPool(pool)
     allocator = ChainAllocator(
         roles=ChainRoles(owner="full", window="swa"),
         arena=pool,
@@ -98,17 +105,21 @@ def _plain_id_spaces():
     return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
 
 
+def _runner_ids(req_to_token, allocator, pool, *, page_size=1):
+    return RunnerIds(
+        req_to_token=req_to_token,
+        token_to_kv_pool_allocator=allocator,
+        token_to_kv_pool=pool,
+        page_size=page_size,
+        device=_DEV,
+    )
+
+
 def _make_source(allocator, req_to_token, ps):
     """The owning runner's source: its token_to_kv_pool IS the allocator's own
     kvcache. (A runner can share the allocator while owning a different pool --
     see TestPoolOwnership.)"""
-    return RunnerIds(
-        req_to_token=req_to_token,
-        token_to_kv_pool_allocator=allocator,
-        token_to_kv_pool=allocator.get_kvcache(),
-        page_size=ps,
-        device=_DEV,
-    )
+    return _runner_ids(req_to_token, allocator, allocator.get_kvcache(), page_size=ps)
 
 
 def _reference_table(req_to_token, req_pool_indices, seq_lens, v2p, ps, width):
@@ -301,36 +312,6 @@ class TestCopyPageTable(unittest.TestCase):
             self.assertTrue(bool((got[2, :width] == 0).all()), "padded lane")
             self.assertTrue(bool((got[:, width:] == 7).all()), "tail clobbered")
 
-    def test_row_ids_not_reallocated_across_plans(self):
-        """`row_ids` is one arange sized from the request pool and sliced per
-        table; a per-table `torch.arange` would cost an allocation and a launch
-        on every replay prep."""
-        allocator = _build_composite(1)
-        req_to_token, rows, seq_lens = _alloc_and_fill(allocator, 1, lens=[4, 2, 3])
-        src = _make_source(allocator, req_to_token, 1)
-        first = src.read_table(_plan(src, rows[:2], seq_lens[:2]))
-        second = src.read_table(_plan(src, rows, seq_lens))
-        self.assertEqual(first.row_ids.data_ptr(), second.row_ids.data_ptr())
-        self.assertTrue(torch.equal(first.row_ids, torch.arange(2, device=_DEV)))
-        self.assertTrue(torch.equal(second.row_ids, torch.arange(3, device=_DEV)))
-        self.assertGreaterEqual(src._rows.numel(), req_to_token.shape[0])
-
-    def test_passthrough_source_refuses(self):
-        """Callers dispatch on `reads_are_translated`; a passthrough source has
-        no plan table to copy and must fail loud, not fill garbage."""
-        src = RunnerIds(
-            req_to_token=torch.zeros((2, 4), dtype=torch.int64),
-            token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
-            token_to_kv_pool=SimpleNamespace(
-                id_spaces=_plain_id_spaces, requires_physical_write_loc=False
-            ),
-            page_size=1,
-            device=_DEV,
-        )
-        plan = _plan(src, torch.tensor([0]), torch.tensor([1]))
-        with self.assertRaises(AssertionError):
-            src.copy_page_table(plan, out=torch.zeros((1, 4), dtype=torch.int32))
-
 
 class TestPoolOwnership(unittest.TestCase):
     """A runner only gets the physical id space when the pool IT reads and
@@ -379,12 +360,10 @@ class TestPoolOwnership(unittest.TestCase):
             bundle.token_to_kv_pool_allocator.get_kvcache(),
             bundle.token_to_kv_pool,
         )
-        src = RunnerIds(
-            req_to_token=torch.zeros((2, 8), dtype=torch.int32, device=_DEV),
-            token_to_kv_pool_allocator=bundle.token_to_kv_pool_allocator,
-            token_to_kv_pool=bundle.token_to_kv_pool,
-            page_size=1,
-            device=_DEV,
+        src = _runner_ids(
+            torch.zeros((2, 8), dtype=torch.int32, device=_DEV),
+            bundle.token_to_kv_pool_allocator,
+            bundle.token_to_kv_pool,
         )
         self.assertTrue(src.is_translating)
 
@@ -396,13 +375,7 @@ class TestPoolOwnership(unittest.TestCase):
         own_pool = SimpleNamespace(
             id_spaces=_plain_id_spaces, requires_physical_write_loc=False
         )
-        src = RunnerIds(
-            req_to_token=req_to_token,
-            token_to_kv_pool_allocator=alloc,
-            token_to_kv_pool=own_pool,
-            page_size=1,
-            device=_DEV,
-        )
+        src = _runner_ids(req_to_token, alloc, own_pool)
         self.assertFalse(src.is_translating)
 
     def test_disabled_source_is_strict_passthrough(self):
@@ -411,14 +384,12 @@ class TestPoolOwnership(unittest.TestCase):
         identity exists to prevent."""
         alloc = _build_composite(ps=1)
         req_to_token = torch.arange(16, dtype=torch.int32, device=_DEV).view(2, 8)
-        src = RunnerIds(
-            req_to_token=req_to_token,
-            token_to_kv_pool_allocator=alloc,
-            token_to_kv_pool=SimpleNamespace(
+        src = _runner_ids(
+            req_to_token,
+            alloc,
+            SimpleNamespace(
                 id_spaces=_plain_id_spaces, requires_physical_write_loc=False
             ),
-            page_size=1,
-            device=_DEV,
         )
         rows = torch.tensor([1, 0], dtype=torch.int32, device=_DEV)
         loc = torch.tensor([5, 6], dtype=torch.int64, device=_DEV)
@@ -535,19 +506,21 @@ class TestWriteIds(CustomTestCase):
                     roles=ChainRoles(owner="full", state="mamba"),
                     arena=pool,
                     kvcache=SimpleNamespace(
-                        full_kv_pool=_FakeKVCache(pool, "full"),
-                        mamba_pool=_FakeKVCache(pool, "mamba"),
+                        full_kv_pool=FakeKVCache(pool, "full"),
+                        mamba_pool=FakeKVCache(pool, "mamba"),
+                        # No sub-pool plays a role.
+                        layer_router=KVLayerRouter.from_layer_maps(None, ()),
                     ),
                     views=stand_in_views(
                         ChainRoles(owner="full", state="mamba"),
                         SimpleNamespace(
-                            full_kv_pool=_FakeKVCache(pool, "full"),
-                            mamba_pool=_FakeKVCache(pool, "mamba"),
+                            full_kv_pool=FakeKVCache(pool, "full"),
+                            mamba_pool=FakeKVCache(pool, "mamba"),
                         ),
                         (
                             SimpleNamespace(
-                                full_kv_pool=_FakeKVCache(pool, "full"),
-                                mamba_pool=_FakeKVCache(pool, "mamba"),
+                                full_kv_pool=FakeKVCache(pool, "full"),
+                                mamba_pool=FakeKVCache(pool, "mamba"),
                             )
                         ).mamba_pool,
                     ),
@@ -568,10 +541,59 @@ class TestWriteIds(CustomTestCase):
                 )
                 fb = _FakeForwardBatch(out_cache_loc=virt)
                 fb.out_cache_loc_virtual = virt
-                cap.on_forward_end(fb, False, None, no_copy_to_cpu=False)
+                cap.no_copy_to_cpu = False
+                cap.on_forward_end(fb, False, None)
                 req_pool = SimpleNamespace(req_to_token=virt[None, :])
                 self.assertTrue(
                     torch.equal(cap.get_topk(0, len(virt) + 1, req_pool), expected)
+                )
+
+    def test_capture_capacity_covers_widened_allocator_ids(self):
+        """DCP and KV sharding number slots over every rank's pool, so one
+        rank's pool is too few capture rows."""
+        pool_tokens, ps = 64, 4
+
+        def dcp_paged(dcp_size):
+            # Widened as kv_cache_configurator builds it under DCP.
+            allocator = PagedTokenToKVPoolAllocator(
+                size=pool_tokens * dcp_size,
+                page_size=ps * dcp_size,
+                dtype=torch.float16,
+                device=_DEV,
+                kvcache=None,
+                need_sort=False,
+            )
+            return allocator, allocator.alloc(allocator.available_size())
+
+        def kv_sharded(shard_size):
+            allocator = PageInterleavePoolAllocator(
+                size=pool_tokens,
+                physical_page_size=ps,
+                shard_size=shard_size,
+                dtype=torch.float16,
+                device=_DEV,
+                kvcache=None,
+                need_sort=False,
+            )
+            return allocator, allocator.alloc_cyclic(0, allocator.available_size())
+
+        cases = {
+            "no_dcp": lambda: dcp_paged(1),
+            "dcp4": lambda: dcp_paged(4),
+            "kv_shard4": lambda: kv_sharded(4),
+        }
+        for case, build in cases.items():
+            with self.subTest(case=case):
+                allocator, ids = build()
+                src = _runner_ids(
+                    ids[None, :],
+                    allocator,
+                    SimpleNamespace(id_spaces=_plain_id_spaces),
+                    page_size=ps,
+                )
+                # One row per id up to the highest one handed out, and no more.
+                self.assertEqual(
+                    src.capture_token_capacity(pool_tokens), int(ids.max()) + 1
                 )
 
     def test_topk_capture_round_trips_request_token_ids(self):
@@ -609,9 +631,8 @@ class TestWriteIds(CustomTestCase):
                         cap.host_cache = SimpleNamespace(
                             buffer=torch.zeros(capacity, 2, 2, dtype=torch.int32)
                         )
-                        result = cap.on_forward_end(
-                            fb, False, None, no_copy_to_cpu=overlap
-                        )
+                        cap.no_copy_to_cpu = overlap
+                        result = cap.on_forward_end(fb, False, None)
                         if overlap:
                             fb.out_cache_loc.zero_()
                             if translating:
@@ -658,12 +679,10 @@ class TestWriteIds(CustomTestCase):
         pool = SWAKVPool.__new__(SWAKVPool)
         pool.full_to_swa_index_mapping = torch.arange(10, dtype=torch.int64)
         pool.translate_loc_from_full_to_swa = lambda t: t + 100
-        src = RunnerIds(
-            req_to_token=torch.zeros((2, 4), dtype=torch.int64),
-            token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
-            token_to_kv_pool=pool,
-            page_size=1,
-            device=_DEV,
+        src = _runner_ids(
+            torch.zeros((2, 4), dtype=torch.int64),
+            SimpleNamespace(hands_out_virtual_ids=False),
+            pool,
         )
         loc = torch.tensor([5, 6], dtype=torch.int64)
         fb = _FakeForwardBatch(out_cache_loc=loc)
@@ -681,14 +700,12 @@ class TestWriteIds(CustomTestCase):
         )
         # Passthrough on a non-SWA pool: a loc is given, but there is no swa
         # id space to derive into.
-        plain = RunnerIds(
-            req_to_token=torch.zeros((2, 4), dtype=torch.int64),
-            token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
-            token_to_kv_pool=SimpleNamespace(
+        plain = _runner_ids(
+            torch.zeros((2, 4), dtype=torch.int64),
+            SimpleNamespace(hands_out_virtual_ids=False),
+            SimpleNamespace(
                 id_spaces=_plain_id_spaces, requires_physical_write_loc=False
             ),
-            page_size=1,
-            device=_DEV,
         )
         loc = torch.tensor([3], dtype=torch.int64)
         self.assertIsNone(

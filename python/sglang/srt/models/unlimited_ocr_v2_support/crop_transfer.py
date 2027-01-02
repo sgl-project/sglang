@@ -10,6 +10,7 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 
 logger = logging.getLogger(__name__)
@@ -20,13 +21,6 @@ _PREFETCH_WORKERS = 4
 _PREFETCH_MAX_ITEMS = 128
 # Event-protected pinned buffers per crop batch shape for synchronous staging.
 _PIN_SLOTS = 1
-
-
-class CropTransferConfig(msgspec.Struct, frozen=True):
-    """Store resolved crop-transfer switches and resource limits."""
-
-    enabled: bool
-    max_bytes: int
 
 
 class CropSignature(msgspec.Struct, frozen=True):
@@ -66,14 +60,11 @@ class PinnedSlot(msgspec.Struct):
     event: object = None
 
 
-def _read_config() -> CropTransferConfig:
+def _crop_prefetch_bytes() -> int:
     megabytes = envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.get()
-    if not 1 <= megabytes <= 16384:
-        raise ValueError("SGLANG_UOCR_CROP_PREFETCH_MAX_MB must be between 1 and 16384")
-    return CropTransferConfig(
-        enabled=envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.get(),
-        max_bytes=megabytes * 1024 * 1024,
-    )
+    if not 0 <= megabytes <= 16384:
+        raise ValueError("SGLANG_UOCR_CROP_PREFETCH_MAX_MB must be between 0 and 16384")
+    return megabytes * 1024 * 1024
 
 
 def _signature(source: torch.Tensor) -> CropSignature:
@@ -98,11 +89,18 @@ def _stage(
 ) -> torch.Tensor:
     with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
         with operations_nvtx_range("ocr.crop_prefetch_allocate"):
-            try:
-                result = torch.empty(
-                    source.shape, dtype=dtype, device="cpu", pin_memory=True
-                )
-            except RuntimeError:
+            result = None
+            # Pinned memory only serves an async CUDA copy. On Apple silicon torch
+            # hands it back as an mps tensor that ops treat inconsistently, and the
+            # copy below then encodes MPS work beside the scheduler thread (abort).
+            if is_pin_memory_available():
+                try:
+                    result = torch.empty(
+                        source.shape, dtype=dtype, device="cpu", pin_memory=True
+                    )
+                except RuntimeError:
+                    pass
+            if result is None:
                 with operations_nvtx_range("ocr.crop_prefetch_pageable"):
                     result = torch.empty(source.shape, dtype=dtype, device="cpu")
         with operations_nvtx_range("ocr.crop_prefetch_cpu_copy"):
@@ -117,7 +115,7 @@ def iter_crop_sources(requests) -> list[torch.Tensor]:
         TokenizedEmbeddingReqInput,
         TokenizedGenerateReqInput,
     )
-    from sglang.srt.managers.schedule_batch import (
+    from sglang.srt.managers.req_types import (
         MultimodalInputs,
         MultimodalProcessorOutput,
     )
@@ -146,13 +144,13 @@ class UnlimitedOcrCropTransfer:
     def __init__(self, *, model_dtype: Optional[torch.dtype] = None):
         self.closed = True
         self.model_dtype = model_dtype
-        self.config = _read_config()
+        self.max_bytes = _crop_prefetch_bytes()
         self.executor = (
             ThreadPoolExecutor(
                 max_workers=_PREFETCH_WORKERS,
                 thread_name_prefix="sglang-ocr-crop-prefetch",
             )
-            if self.config.enabled
+            if self.max_bytes
             else None
         )
         self.entries: dict[tuple[int, torch.dtype], CropEntry] = {}
@@ -184,7 +182,7 @@ class UnlimitedOcrCropTransfer:
             return False
         size = source.numel() * torch.empty((), dtype=dtype).element_size()
         if (
-            self.reserved_bytes + size > self.config.max_bytes
+            self.reserved_bytes + size > self.max_bytes
             or self.reserved_items >= _PREFETCH_MAX_ITEMS
         ):
             with operations_nvtx_range("ocr.crop_prefetch_budget_skip"):
@@ -207,13 +205,6 @@ class UnlimitedOcrCropTransfer:
         self.reserved_items += 1
         return True
 
-    def prefetch_items(self, items: list[object], dtype: torch.dtype) -> None:
-        """Prepare crops from multimodal items before model execution."""
-        self.prefetch_sources(
-            sources=[item.model_specific_data.get("images_crop") for item in items],
-            dtype=dtype,
-        )
-
     def prefetch_requests(self, requests) -> None:
         """Prepare crops from scheduler-published requests."""
         if self.model_dtype is None:
@@ -225,7 +216,7 @@ class UnlimitedOcrCropTransfer:
 
     def prefetch_sources(self, sources, dtype: torch.dtype) -> None:
         """Submit all eligible crop tensors from an input sequence."""
-        if not self.config.enabled or self.closed:
+        if self.executor is None or self.closed:
             return
         self.reap()
         eligible = [source for source in sources if self._eligible(source)]
@@ -307,7 +298,6 @@ class UnlimitedOcrCropTransfer:
 
     def _resolve_prepared(
         self,
-        key: tuple[int, torch.dtype],
         source: torch.Tensor,
         entry: Optional[CropEntry],
         dtype: torch.dtype,
@@ -380,7 +370,7 @@ class UnlimitedOcrCropTransfer:
         """Stack prepared crops on the target device when cache entries exist."""
         if self.quarantined:
             raise RuntimeError("Crop prefetch disabled after CUDA stream failure")
-        if self.closed or not self.config.enabled or not tensors:
+        if self.closed or self.executor is None or not tensors:
             return None
         first_shape = tuple(tensors[0].shape)
         if any(
@@ -424,7 +414,7 @@ class UnlimitedOcrCropTransfer:
                         prepared = prepared_by_key.get(key)
                         if prepared is None:
                             prepared = self._resolve_prepared(
-                                key, source, taken.get(key), dtype
+                                source, taken.get(key), dtype
                             )
                         buffers.append(prepared)
                         prepared_by_key[key] = prepared
@@ -464,6 +454,9 @@ class UnlimitedOcrCropTransfer:
         target = torch.device(device)
         if first.device == target:
             return torch.stack(tensors, dim=0).type(dtype)
+        if not is_pin_memory_available(target):
+            # On MPS a pinned buffer is a broken mps tensor (see _stage).
+            return torch.stack(tensors, dim=0).type(dtype).to(device=target)
         count = len(tensors)
         shape = (count, *first.shape)
         key = (shape, dtype, str(target))

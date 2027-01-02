@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass
 
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
-)
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType
 
 
 @dataclass
@@ -36,6 +34,17 @@ class NomasSamplingParams(SamplingParams):
     # Canonical normalized camera timeline: [(ceil(F/4)-1)*4+1,4,4].
     # Normalize the full trajectory before slicing; do not supply packed 4L poses.
     norm_extrinsics: list | None = None
+
+    @classmethod
+    def request_extra_types(cls) -> tuple[type, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.denoise_loop import (
+            NomasSegmentCondition,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.request_validation import (
+            NomasSegment,
+        )
+
+        return (NomasSegment, NomasSegmentCondition)
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:

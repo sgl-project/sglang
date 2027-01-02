@@ -27,6 +27,9 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    clipped_remaining_decode,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import (
     KEY_DOC_ID,
     KEY_KEEP,
@@ -35,13 +38,15 @@ from sglang.srt.models.unlimited_ocr_v2_support.window_params import (
     KEY_PAGE_BASE,
     KEY_REUSE,
 )
+from sglang.srt.sampling.penalties import uses_penalty
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.unlimited_ocr_v2_backend import (
         UnlimitedOCRV2AttnBackend,
     )
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-    from sglang.srt.managers.schedule_policy import PrefillAdder
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
@@ -535,6 +540,21 @@ def _doc_params(req) -> Optional[dict]:
     return cp
 
 
+def validate_reuse_request(req: Req) -> Optional[str]:
+    cp = _doc_params(req)
+    if cp is None or not cp.get(KEY_REUSE):
+        return None
+    if uses_penalty(req.sampling_params):
+        return (
+            "Unlimited-OCR document reuse does not support sampling penalties "
+            "(frequency_penalty, presence_penalty, repetition_penalty, "
+            "min_new_tokens): a follow-up window's first output tokens are "
+            "copied from the previous window, not sampled, so no penalty can "
+            "count them. Remove the penalties from multi-window documents."
+        )
+    return None
+
+
 def _stop_ids(req) -> set:
     ids = set(req.eos_token_ids or ())
     tok = req.tokenizer
@@ -752,22 +772,19 @@ class DocReuse:
         self,
         *,
         output_tokens_buf: Optional[torch.Tensor],
-        relay: Optional[torch.Tensor],
     ) -> None:
         """Replace relayed decode inputs before the next forward reads them."""
         if not self._input_overrides:
             return
         items = list(self._input_overrides.items())
         self._input_overrides.clear()
+        if output_tokens_buf is None:
+            return
         rows = torch.tensor([r for r, _ in items], dtype=torch.int64)
         toks = torch.tensor([t for _, t in items], dtype=torch.int64)
-        # Prefill-only paths have no future map.
-        for target in (output_tokens_buf, relay):
-            if target is None:
-                continue
-            target[rows.to(target.device)] = toks.to(
-                device=target.device, dtype=target.dtype
-            )
+        output_tokens_buf[rows.to(output_tokens_buf.device)] = toks.to(
+            device=output_tokens_buf.device, dtype=output_tokens_buf.dtype
+        )
 
     def note_prompt_lens(self, batch: ScheduleBatch) -> None:
         """Tell the backend each extending request's generation start and page base.
@@ -835,7 +852,14 @@ class DocReuse:
         if not holder.mark_released() or not holder.kv.holds_kv:
             return
         self._cache.free_kv_row(holder.kv, _kept_ranges(entry))
-        self._cache.req_to_token_pool.free(holder)
+        self._storage().release_row(holder)
+
+    def _storage(self):
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        return kv_storage_of(
+            self._cache.req_to_token_pool, self._cache.token_to_kv_pool_allocator
+        )
 
     def _release_source(self, req) -> None:
         st = req.uocr_doc
@@ -866,7 +890,9 @@ class DocReuse:
         )
 
     def on_req_dropped(self, req: Req) -> None:
-        """Release reuse state for a request dropped before it ever ran a batch."""
+        """Release reuse state of a dropped or aborted request, before its row is
+        freed. For one that ran a batch, `_free_pending` finds its slots in that
+        row, and the source and pins go as on the finished-window path."""
         # Its queued copies write slots freed below and read the source window.
         self._cancel(req.rid)
         self._free_pending(req)
@@ -989,13 +1015,10 @@ class DocReuse:
         return True
 
     def _admission_need(self, req) -> int:
-        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
-
-        max_new = max(req.sampling_params.max_new_tokens - len(req.output_ids), 0)
         return (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + min(max_new, CLIP_MAX_NEW_TOKENS)
+            + clipped_remaining_decode(req)
             + self._cache.page_size
         )
 
@@ -1055,7 +1078,7 @@ class DocReuse:
                 req.rid,
             )
             return True
-        if has_reuse and nothing_running and not adder.can_run_list:
+        if has_reuse and nothing_running and not adder.counted_reqs:
             logger.info(
                 "[Unlimited-OCR v2] %s: pool too small for reuse; recomputing", req.rid
             )
@@ -1073,7 +1096,7 @@ class DocReuse:
         return retained
 
     def _retain_finished(self, req) -> bool:
-        from sglang.srt.managers.schedule_batch import (
+        from sglang.srt.managers.req_types import (
             FINISH_MATCHED_STR,
             FINISH_MATCHED_TOKEN,
         )
@@ -1125,6 +1148,8 @@ class DocReuse:
         committed = req.kv.kv_committed_len
         holder = RetainedWindow()
         holder.kv = req.detach_kv()
+        # The window, no request, holds the row from here on.
+        self._storage().hold_row(holder)
         # release_kv_cache stops once the row is claimed, so the request's tree
         # lock (taken on the match's root anchor at admission) is dropped here.
         cache.unlock(req.lock)
