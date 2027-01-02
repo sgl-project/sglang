@@ -92,14 +92,17 @@ def reserve_projection_workspace(n: int) -> None:
 
 
 def gemm_local(
-    comm: WorkspaceLease, x: torch.Tensor, weight: torch.Tensor
+    comm: WorkspaceLease,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    custom_tactic: Optional[object] = None,
 ) -> torch.Tensor:
     """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
-    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_with_custom_tactic
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    return bf16_gemm_with_custom_tactic(x.contiguous(), w_slice, None, custom_tactic)
 
 
 def gemm_ag(
@@ -109,9 +112,10 @@ def gemm_ag(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    custom_tactic: Optional[object] = None,
 ) -> torch.Tensor:
     """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
-    local = gemm_local(comm, x, weight)
+    local = gemm_local(comm, x, weight, custom_tactic)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
@@ -180,6 +184,7 @@ def gemm_ag_norm_fp4_quant(
     norm_weight: torch.Tensor,
     eps: float,
     global_scale: torch.Tensor,
+    custom_tactic: Optional[object] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Static NVFP4 ``(fp4 [M, N / 2] uint8, sf [M, N / 16] e4m3)`` of RMSNorm(``x @ weight.T``).
 
@@ -189,7 +194,7 @@ def gemm_ag_norm_fp4_quant(
 
     op = _norm_quant_op(comm, weight.shape[0], eps)
     fp4, sf = all_gather_rmsnorm_fp4_quantize(
-        gemm_local(comm, x, weight),
+        gemm_local(comm, x, weight, custom_tactic),
         norm_weight,
         global_scale.reshape(1),
         op,
