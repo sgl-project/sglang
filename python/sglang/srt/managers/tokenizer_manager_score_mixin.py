@@ -1173,21 +1173,28 @@ class TokenizerManagerScoreMixin:
             prompts = text_prompts if text_prompts is not None else input_ids
             sub_rids = expand_base_rid(rid, len(prompts))
         if is_generation:
-            # packed MIS requests gather the union, then select per item
-            request_labels = (
-                list(
-                    dict.fromkeys(
-                        token for labels in label_token_ids for token in labels
+            request_labels = label_token_ids
+            label_rows = None
+            if use_multi_item_scoring:
+                # Only delimiter scoring has exactly one decision per item.
+                # Keep the dense gather for shared labels and setwise anchors.
+                if not use_score_extraction and any(
+                    labels != label_token_ids[0] for labels in label_token_ids
+                ):
+                    request_labels = None
+                    label_rows = [[], *label_token_ids]  # Skip the query boundary.
+                else:
+                    request_labels = list(
+                        dict.fromkeys(
+                            token for labels in label_token_ids for token in labels
+                        )
                     )
-                )
-                if use_multi_item_scoring
-                else label_token_ids
-            )
             batch_request = GenerateReqInput(
                 text=text_prompts,
                 input_ids=input_ids,
                 image_data=image_data,
                 token_ids_logprob=request_labels,
+                token_ids_logprob_rows=label_rows,
                 return_logprob=True,
                 # logprob_start_len=0 so input-position logprobs are computed:
                 # multi-item scoring reads them at delimiters, setwise at anchors.

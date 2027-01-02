@@ -358,9 +358,13 @@ def token_id_rows_for_extend(
     logprob_start_len: int,
     first_scored_pos: int,
     num_scored: int,
+    is_mis: bool = False,
 ) -> TokenIdRows:
     """The rows one extend scores: position q predicts token q + 1, so it reads
     ``rows[q - logprob_start_len]``, and the last input position an empty row."""
+    if is_mis:
+        # MIS scores the entire packed prompt in one extend, by delimiter.
+        return TokenIdRows(rows)
     first = first_scored_pos - logprob_start_len
     last = first + num_scored
     assert num_scored == 0 or (first >= 0 and last <= len(rows) + 1), (
@@ -1098,6 +1102,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         logprob_start_len=r.logprob_start_len,
                         first_scored_pos=prefix_lens[i] + extend_logprob_start_lens[i],
                         num_scored=extend_lens[i] - extend_logprob_start_lens[i],
+                        is_mis=r.multi_item_delimiter_indices is not None,
                     )
                 )
                 for i, r in enumerate(reqs)

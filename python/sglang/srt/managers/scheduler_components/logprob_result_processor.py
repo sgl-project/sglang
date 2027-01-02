@@ -14,6 +14,7 @@ import torch
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logprob_processor import RaggedRows
 from sglang.srt.managers.io_struct import build_flat_top_logprobs_arrays
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.forward_batch_info import extend_scoring_positions
@@ -208,7 +209,11 @@ class SchedulerLogprobResultProcessor:
             req.temp_input_token_ids_logprobs_idx,
             strict=True,
         ):
-            val_list = val.tolist() if isinstance(val, torch.Tensor) else val
+            if isinstance(val, torch.Tensor) and val.ndim == 1:
+                # The MIS gather copied heterogeneous rows as a single tensor.
+                val_list = RaggedRows(val, [len(row) for row in idx]).tolist()
+            else:
+                val_list = val.tolist() if isinstance(val, torch.Tensor) else val
             req.logprob.input_token_ids_logprobs_val.extend(
                 val_list if isinstance(val_list, list) else [val_list]
             )

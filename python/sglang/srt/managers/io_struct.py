@@ -330,7 +330,7 @@ class GenerateReqInput:
     top_logprobs_num: Optional[Union[List[int], int]] = None
     # If return logprobs, the token ids to return logprob for.
     token_ids_logprob: Optional[Union[List[List[int]], List[int]]] = None
-    # Like token_ids_logprob, but one list of token ids per scored input position.
+    # One list per scored input position, or per delimiter for a packed MIS prompt.
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Whether to return each output token's sampling support and behavior logprob.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
@@ -752,7 +752,10 @@ class GenerateReqInput:
 
     def _normalize_batch_inputs(self):
         """Normalize inputs for a batch of examples, including parallel sampling expansion."""
-        if self.token_ids_logprob_rows is not None:
+        if self.token_ids_logprob_rows is not None and not (
+            self.multi_item_delimiter_indices is not None
+            and self.batch_size == self.parallel_sample_num == 1
+        ):
             raise ValueError(
                 "token_ids_logprob_rows scores one input_ids sequence per request."
             )
@@ -1215,6 +1218,7 @@ class GenerateReqInput:
             logprob_start_len=self.logprob_start_len[i],
             top_logprobs_num=self.top_logprobs_num[i],
             token_ids_logprob=self.token_ids_logprob[i],
+            token_ids_logprob_rows=self.token_ids_logprob_rows,
             return_sampling_mask=self.return_sampling_mask[i],
             sampling_logprobs_mode=self.sampling_logprobs_mode[i],
             return_text_in_logprobs=self.return_text_in_logprobs,
