@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -331,19 +333,20 @@ __global__ void plan_compress_decode_kernel(const DecodeParams params) {
 using PrefillPlan = tvm::ffi::Tuple<tvm::ffi::Tensor, tvm::ffi::Tensor>;
 
 /**
- * \brief Build c4/c128 prefill plan tensors. CPU-resident.
- * Inputs (all CPU-resident):
- * @param req_pool_indices  `[batch_size]` int64_t
- * @param req_to_token      `[num_reqs, max_tokens_per_req]` int64_t
- * @param full_to_state     `[full_cache_size]` int64_t. For c4 this maps
- *                          full loc -> SWA loc; ignored for c128, whose
- *                          state slot is request-scoped.
- * @param seq_lens          `[batch_size]` int64
- * @param extend_lens       `[batch_size]` int64
- * @param compress_plan     `[num_q_tokens, 16]` uint8 (output)
- * @param write_plan        `[num_q_tokens,  8]` uint8 (output)
- * @param compress_ratio 4 for c4, 128 for c128
- * @param use_cuda_graph Whether the plans will be used with cuda graph (affects padding)
+ * \brief Build c4/c128 prefill plan tensors (CPU or GPU seq_lens/extend_lens).
+ * @param req_pool_indices  `[batch_size]` int64_t (GPU)
+ * @param req_to_token      `[num_reqs, max_tokens_per_req]` int32_t (GPU)
+ * @param full_to_state     `[full_cache_size]` int64_t (GPU). For c4 this maps
+ *                          full loc -> SWA loc; unused for c128 or req-ring mode.
+ * @param seq_lens          `[batch_size]` int64_t (CPU or GPU)
+ * @param extend_lens       `[batch_size]` int64_t (CPU or GPU)
+ * @param pin_buffer        `[>= num_q_tokens * 24]` uint8_t (CPU pinned scratch for CPU input)
+ * @param num_q_tokens      Total query tokens (padded bucket size for GPU/graph mode)
+ * @param compress_ratio    4 for c4, 128 for c128
+ * @param swa_page_size     SWA page size (positive multiple of ring_size)
+ * @param ring_size         Compress state ring size (positive multiple of compress_ratio)
+ * @param use_req_ring      Use per-request ring indexing for c4
+ * @param use_cuda_graph    Whether the plans will be used with cuda graph (affects padding)
  * @return (compress plan tensor, write plan tensor)
  */
 inline PrefillPlan plan_compress_prefill(
@@ -360,7 +363,6 @@ inline PrefillPlan plan_compress_prefill(
     const bool use_req_ring,
     const bool use_cuda_graph) {
   auto B = SymbolicSize{"batch_size"};
-  auto N = SymbolicSize{"num_q_tokens"};
   auto cpu_or_gpu = SymbolicDevice{};
   auto device_ = SymbolicDevice{};
   cpu_or_gpu.set_options<kDLCPU, kDLGPU>();
@@ -388,6 +390,30 @@ inline PrefillPlan plan_compress_prefill(
       .with_device<kDLCPU>()
       .verify(pin_buffer);
 
+  const auto batch_size = static_cast<uint32_t>(B.unwrap());
+  // ragged_id is a zero-based uint16 index, so a 64K-token batch is valid.
+  constexpr int64_t kMaxTokens = int64_t{std::numeric_limits<uint16_t>::max()} + 1;
+  CHECK_HOST(compress_ratio == 4 || compress_ratio == 128) << compress_ratio;
+  CHECK_HOST(!use_req_ring || compress_ratio == 4) << compress_ratio;
+  // `swa_page_size` >= `ring_size` >= `compress_ratio` > 0
+  CHECK_HOST(ring_size > 0 && ring_size % compress_ratio == 0) << ring_size << ' ' << compress_ratio;
+  CHECK_HOST(swa_page_size > 0 && swa_page_size % ring_size == 0) << swa_page_size << ' ' << ring_size;
+  // Keep batch_id below 65535: pack_w(65535, 65535, ...) is the invalid sentinel.
+  CHECK_HOST(B.unwrap() < kMaxTokens && B.unwrap() <= num_q_tokens && num_q_tokens <= kMaxTokens)
+      << batch_size << ' ' << num_q_tokens;
+
+  const auto device = device_.unwrap();
+  const auto is_gpu_input = (cpu_or_gpu.unwrap().device_type == kDLGPU);
+  if (is_gpu_input) {
+    CHECK_HOST(cpu_or_gpu.unwrap() == device);
+    CHECK_HOST(batch_size <= kMaxPrefillBatchSize) << batch_size;
+  }
+
+  if (batch_size > 0 && compress_ratio == 4 && !use_req_ring) {
+    CHECK_HOST(req_to_token.size(0) > 0 && req_to_token.size(1) > 0);
+    CHECK_HOST(full_to_state.size(0) > 0);
+  }
+
   const bool is_overlap = (compress_ratio == 4);
   const int32_t window_size = compress_ratio * (is_overlap ? 2 : 1);
 
@@ -397,15 +423,6 @@ inline PrefillPlan plan_compress_prefill(
   const auto r2t_ptr = static_cast<const R2T_T*>(req_to_token.data_ptr());
   const auto f2s_ptr = static_cast<const F2S_T*>(full_to_state.data_ptr());
 
-  const auto batch_size = static_cast<uint32_t>(B.unwrap());
-  // ragged_id is a zero-based uint16 index, so a 64K-token batch is valid.
-  constexpr auto kMaxTokens = static_cast<uint32_t>(std::numeric_limits<uint16_t>::max()) + 1;
-  RuntimeCheck(compress_ratio == 4 || compress_ratio == 128);
-  RuntimeCheck(!use_req_ring || compress_ratio == 4);
-  // Keep batch_id below 65535: pack_w(65535, 65535, ...) is the invalid sentinel.
-  RuntimeCheck(batch_size < kMaxTokens && batch_size <= num_q_tokens && num_q_tokens <= kMaxTokens);
-  // `swa_page_size` >= `ring_size` >= `compress_ratio`
-  RuntimeCheck(swa_page_size % ring_size == 0 && ring_size % compress_ratio == 0);
   // Write pad: trailing tokens kept resident so a verify batch's committed tail survives
   // any accept length. Zero without speculation -- nothing rolls back, and the ring is
   // then exactly one window wide. Otherwise the ring bounds it: a write at `w` aliases
@@ -416,15 +433,13 @@ inline PrefillPlan plan_compress_prefill(
   // span `[prefix_len, seq_len)`.
   const auto mtp_pad = ring_size > window_size ? ring_size - window_size + 2 : 0;
 
-  const auto device = device_.unwrap();
   const auto stream = LaunchKernel::resolve_device(device);
 
-  if (cpu_or_gpu.unwrap().device_type == kDLGPU) {
+  if (is_gpu_input) {
     // GPU input path: kernel0 builds the (CPU-loop-equivalent) plan metadata directly
     // on device, padding to num_q_tokens with invalid; kernel_1 then finalizes the
     // SWA-translated read/write locations. Used for MTP / cuda-graph capture where
     // a host sync would be expensive.
-    RuntimeCheck(batch_size <= kMaxPrefillBatchSize, "GPU plan only support batch size up to ", kMaxPrefillBatchSize);
     auto C = ffi::empty({num_q_tokens, sizeof(PlanC)}, kDLUInt8, device);
     auto W = ffi::empty({num_q_tokens, sizeof(PlanW)}, kDLUInt8, device);
     const auto params0 = Prefill0Params{
@@ -466,7 +481,9 @@ inline PrefillPlan plan_compress_prefill(
 
   // CPU input path: only here do we need the pinned scratch buffer.
   const auto pin_buffer_bytes = static_cast<size_t>(pin_buffer.numel()) * sizeof(uint8_t);
-  RuntimeCheck(pin_buffer_bytes >= num_q_tokens * (sizeof(PlanC) + sizeof(PlanW)));
+  CHECK_HOST(pin_buffer_bytes >= num_q_tokens * (sizeof(PlanC) + sizeof(PlanW)))
+      << pin_buffer_bytes << ' ' << num_q_tokens;
+  CHECK_HOST(num_q_tokens == 0 || reinterpret_cast<uintptr_t>(pin_buffer.data_ptr()) % alignof(PlanC) == 0);
   const auto plan_c_ptr = reinterpret_cast<PlanC*>(pin_buffer.data_ptr());
   const auto plan_w_ptr = reinterpret_cast<PlanW*>(plan_c_ptr + num_q_tokens);
 
@@ -474,23 +491,25 @@ inline PrefillPlan plan_compress_prefill(
   uint32_t counter_c = 0;
   uint32_t counter_w = 0;
 
-  const auto should_compress = [=](int32_t position) { return (position + 1) % compress_ratio == 0; };
+  const auto should_compress = [=](int64_t position) { return (position + 1) % compress_ratio == 0; };
   for (const auto i : irange(batch_size)) {
-    const int32_t seq_len = seq_ptr[i];
-    const int32_t extend_len = ext_ptr[i];
-    const int32_t prefix_len = seq_len - extend_len;
-    const int32_t last_c_pos = seq_len / compress_ratio * compress_ratio;
-    const int32_t first_w_pos = std::min(last_c_pos - (is_overlap ? compress_ratio : 0), seq_len - mtp_pad);
-    RuntimeCheck(0 < extend_len && extend_len <= seq_len);
-    const auto should_write = [=](int32_t position) {
+    const auto seq_len = seq_ptr[i];
+    const auto extend_len = ext_ptr[i];
+    CHECK_HOST(0 < extend_len && extend_len <= seq_len) << seq_len << ' ' << extend_len << ' ' << i;
+    CHECK_HOST(extend_len <= static_cast<int64_t>(num_q_tokens) - static_cast<int64_t>(counter))
+        << extend_len << ' ' << num_q_tokens;
+    const auto prefix_len = seq_len - extend_len;
+    const auto last_c_pos = seq_len / compress_ratio * compress_ratio;
+    const auto first_w_pos = std::min(last_c_pos - (is_overlap ? compress_ratio : 0), seq_len - mtp_pad);
+    const auto should_write = [=](int64_t position) {
       if (position >= first_w_pos) return true;
       return is_overlap && !use_req_ring && position % swa_page_size >= (swa_page_size - compress_ratio);
     };
     for (const auto j : irange(extend_len)) {
-      const int32_t position = prefix_len + j;
-      const int32_t ragged_id = counter + j;
+      const auto position = prefix_len + j;
+      const auto ragged_id = counter + static_cast<uint32_t>(j);
       if (should_compress(position)) {
-        const auto buffer_len = window_size - std::min(j + 1, window_size);
+        const auto buffer_len = window_size - std::min<int64_t>(j + 1, window_size);
         plan_c_ptr[counter_c++] = {
             .seq_len = static_cast<uint32_t>(position + 1),
             .ragged_id = static_cast<uint16_t>(ragged_id),
@@ -501,16 +520,16 @@ inline PrefillPlan plan_compress_prefill(
         };
       }
       if (should_write(position)) {
-        plan_w_ptr[counter_w++] = pack_w(ragged_id, i, position + 1);
+        plan_w_ptr[counter_w++] = pack_w(ragged_id, i, static_cast<int32_t>(position + 1));
       }
     }
-    counter += extend_len;
+    counter += static_cast<uint32_t>(extend_len);
   }
-  RuntimeCheck(counter == num_q_tokens);
+  CHECK_HOST(counter == num_q_tokens) << counter << ' ' << num_q_tokens;
 
   const auto copy_to_device = [stream](void* cuda_ptr, auto* host_ptr, size_t count) {
     const auto size_bytes = count * sizeof(*host_ptr);
-    RuntimeDeviceCheck(cudaMemcpyAsync(cuda_ptr, host_ptr, size_bytes, cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(cuda_ptr, host_ptr, size_bytes, cudaMemcpyHostToDevice, stream));
   };
   const auto num_c_padded = use_cuda_graph ? num_q_tokens : counter_c;
   const auto num_w_padded = use_cuda_graph ? num_q_tokens : counter_w;
@@ -545,7 +564,7 @@ inline tvm::ffi::Tensor plan_compress_decode(
     const tvm::ffi::TensorView req_pool_indices,  // GPU
     const tvm::ffi::TensorView req_to_token,      // GPU
     const tvm::ffi::TensorView full_to_state,     // GPU
-    const tvm::ffi::TensorView seq_lens,          // CPU/GPU
+    const tvm::ffi::TensorView seq_lens,          // GPU
     const int32_t compress_ratio,
     const int32_t swa_page_size,
     const int32_t ring_size,
@@ -571,10 +590,20 @@ inline tvm::ffi::Tensor plan_compress_decode(
       .with_device(device_)
       .verify(seq_lens);
 
-  RuntimeCheck(!use_req_ring || compress_ratio == 4);
+  CHECK_HOST(compress_ratio == 4 || compress_ratio == 128) << compress_ratio;
+  CHECK_HOST(!use_req_ring || compress_ratio == 4) << compress_ratio;
+  CHECK_HOST(ring_size > 0 && ring_size % compress_ratio == 0) << ring_size << ' ' << compress_ratio;
+  CHECK_HOST(swa_page_size > 0 && swa_page_size % ring_size == 0) << swa_page_size << ' ' << ring_size;
+
   const auto batch_size = static_cast<uint32_t>(B.unwrap());
   const auto device = device_.unwrap();
   auto D = ffi::empty({batch_size, sizeof(PlanD)}, kDLUInt8, device);
+
+  if (batch_size > 0 && compress_ratio == 4 && !use_req_ring) {
+    CHECK_HOST(req_to_token.size(0) > 0 && req_to_token.size(1) > 0);
+    CHECK_HOST(full_to_state.size(0) > 0);
+  }
+
   const auto params = DecodeParams{
       .plan_d = static_cast<PlanD*>(D.data_ptr()),
       .rid_ptr = static_cast<const RID_T*>(req_pool_indices.data_ptr()),

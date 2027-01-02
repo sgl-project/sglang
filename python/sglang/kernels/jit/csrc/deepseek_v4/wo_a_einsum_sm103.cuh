@@ -538,39 +538,31 @@ inline void wo_a_einsum_sm103_run(
   using namespace host;
   using wo_a_einsum_sm103::launch_kernel;
 
-  SymbolicSize M{"num_tokens"}, o_s0{"o_s0"}, o_s1{"o_s1"}, os_s0{"os_s0"}, os_s1{"os_s1"}, os_s2{"os_s2"};
-  SymbolicSize w_s0{"w_s0"}, w_s1{"w_s1"}, ws_s0{"ws_s0"}, ws_s2{"ws_s2"};
+  SymbolicSize M{"num_tokens"};
   SymbolicDevice dev;
   dev.set_options<kDLCUDA>();
 
-  TensorMatcher({M, 8, 4096}).with_strides({o_s0, o_s1, 1}).with_dtype<fp8_e4m3_t>().with_device(dev).verify(o_fp8);
-  TensorMatcher({M, 8, 32}).with_strides({os_s0, os_s1, os_s2}).with_dtype<int32_t>().with_device(dev).verify(o_s);
-  TensorMatcher({8, 1024, 4096}).with_strides({w_s0, w_s1, 1}).with_dtype<fp8_e4m3_t>().with_device(dev).verify(w_fp8);
-  TensorMatcher({8, 1024, 32}).with_strides({ws_s0, 1, ws_s2}).with_dtype<int32_t>().with_device(dev).verify(w_sf_t);
-  TensorMatcher({M, 8192}).with_dtype<fp8_e4m3_t>().with_device(dev).verify(y_out);
+  TensorMatcher({M, 8, 4096}).with_strides({-1, -1, 1}).with_dtype<fp8_e4m3_t>().with_device(dev).verify(o_fp8);
+  TensorMatcher({M, 8, 32}).with_strides({1, -1, -1}).with_dtype<int32_t>().with_device(dev).verify(o_s);
+  TensorMatcher({8, 1024, 4096}).with_strides({-1, -1, 1}).with_dtype<fp8_e4m3_t>().with_device(dev).verify(w_fp8);
+  TensorMatcher({8, 1024, 32}).with_strides({-1, 1, -1}).with_dtype<int32_t>().with_device(dev).verify(w_sf_t);
+  TensorMatcher({M, 8192}).with_dtype<fp8_e4m3_t>().with_device(dev).ensure_alignment(16).verify(y_out);
   TensorMatcher({1, 64, 32, 4}).with_dtype<int32_t>().with_device(dev).verify(y_sf_out);
 
   int64_t const m = M.unwrap();
   DLDevice const device = dev.unwrap();
   auto const is_16b = [](void const* const p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
-  CHECK_HOST(m >= 1 && m <= 128) << "wo_a_einsum_sm103 requires 1 <= M <= 128, got " << m;
-  CHECK_HOST(
-      o_s0.unwrap() > 0 && o_s1.unwrap() >= 4096 && ((o_s0.unwrap() | o_s1.unwrap()) & 15) == 0 &&
-      is_16b(o_fp8.data_ptr()))
-      << "invalid o_fp8";
-  CHECK_HOST(
-      os_s0.unwrap() == 1 && os_s2.unwrap() >= m && os_s1.unwrap() >= m &&
-      ((os_s2.unwrap() | os_s1.unwrap()) & 3) == 0 && is_16b(o_s.data_ptr()))
-      << "invalid o_s";
-  CHECK_HOST(
-      w_s0.unwrap() > 0 && w_s1.unwrap() >= 4096 && ((w_s0.unwrap() | w_s1.unwrap()) & 15) == 0 &&
-      is_16b(w_fp8.data_ptr()))
-      << "invalid w_fp8";
-  CHECK_HOST(
-      ws_s0.unwrap() >= 32 * ws_s2.unwrap() && ws_s2.unwrap() >= 1024 && ((ws_s0.unwrap() | ws_s2.unwrap()) & 3) == 0 &&
-      is_16b(w_sf_t.data_ptr()))
-      << "invalid w_sf_t";
-  CHECK_HOST(is_16b(y_out.data_ptr())) << "y_out must be 16B-aligned";
+  CHECK_HOST(m >= 1 && m <= 128) << m;
+
+  int64_t const o_s0 = o_fp8.stride(0), o_s1 = o_fp8.stride(1);
+  CHECK_HOST(o_s0 > 0 && o_s1 >= 4096 && ((o_s0 | o_s1) & 15) == 0 && is_16b(o_fp8.data_ptr())) << o_s0 << ' ' << o_s1;
+  int64_t const os_s1 = o_s.stride(1), os_s2 = o_s.stride(2);
+  CHECK_HOST(os_s1 >= m && os_s2 >= m && ((os_s1 | os_s2) & 3) == 0 && is_16b(o_s.data_ptr())) << os_s1 << ' ' << os_s2;
+  int64_t const w_s0 = w_fp8.stride(0), w_s1 = w_fp8.stride(1);
+  CHECK_HOST(w_s0 > 0 && w_s1 >= 4096 && ((w_s0 | w_s1) & 15) == 0 && is_16b(w_fp8.data_ptr())) << w_s0 << ' ' << w_s1;
+  int64_t const ws_s0 = w_sf_t.stride(0), ws_s2 = w_sf_t.stride(2);
+  CHECK_HOST(ws_s0 >= 32 * ws_s2 && ws_s2 >= 1024 && ((ws_s0 | ws_s2) & 3) == 0 && is_16b(w_sf_t.data_ptr()))
+      << ws_s0 << ' ' << ws_s2;
 
   auto const run = [&]<uint32_t BM, uint32_t S>() {
     launch_kernel<BM, S>(o_fp8, o_s, w_fp8, w_sf_t, y_out, y_sf_out, device, use_pdl);

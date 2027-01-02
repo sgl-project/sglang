@@ -26,8 +26,10 @@ _UE8M0_SCALES_PER_PACK = 4
 
 
 @cache_once
-def _jit_module(in_dtype: torch.dtype, use_pdl: bool) -> Module:
-    args = make_cpp_args(in_dtype, use_pdl)
+def _jit_module(in_dtype: torch.dtype) -> Module:
+    if in_dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"Unsupported input dtype {in_dtype}")
+    args = make_cpp_args(in_dtype, is_arch_support_pdl())
     return load_jit(
         make_name("fp8_wo_a_group_major_quant_ue8m0"),
         *args,
@@ -58,9 +60,7 @@ def _fp8_wo_a_group_major_quant_ue8m0_custom_op(
     output_s: torch.Tensor,
 ) -> None:
     """Opaque custom-op boundary for the DeepSeek-V4 wo_a quant JIT kernel."""
-    assert input.dtype in (torch.bfloat16, torch.float16)
-
-    module = _jit_module(input.dtype, is_arch_support_pdl())
+    module = _jit_module(input.dtype)
     module.fp8_wo_a_group_major_quant_ue8m0(input, output_q, output_s)
 
 
@@ -105,8 +105,7 @@ def _fp8_wo_a_group_major_quant_ue8m0_rope_custom_op(
     output_q: torch.Tensor,
     output_s: torch.Tensor,
 ) -> None:
-    assert input.dtype == torch.bfloat16
-    module = _jit_module(input.dtype, is_arch_support_pdl())
+    module = _jit_module(input.dtype)
     module.fp8_wo_a_group_major_quant_ue8m0_rope(
         input, freqs_cis, positions, output_q, output_s
     )
@@ -121,15 +120,13 @@ def sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
     """Fuse inverse RoPE into wo_a quantization with native packed UE8M0 scales.
 
     Each 512-dimensional head rotates its last 64 dimensions. Values round
-    back to BF16 before absmax and FP8 conversion, matching the unfused path.
-    Positions must index valid rows of freqs_cis.
+    back to the input dtype before absmax and FP8 conversion, matching the
+    unfused path. Positions must index valid rows of freqs_cis.
     """
     if freqs_cis.is_complex():
         freqs_cis = torch.view_as_real(freqs_cis)
-    freqs_cis = freqs_cis.flatten(1).contiguous()
-    positions = positions.to(torch.int64).contiguous()
-    assert x.dtype == torch.bfloat16 and x.shape[-1] % 512 == 0
-    assert freqs_cis.dtype == torch.float32 and freqs_cis.shape[1] == 64
+    if freqs_cis.ndim == 3 and freqs_cis.shape[-1] == 2:
+        freqs_cis = freqs_cis.view(freqs_cis.shape[0], freqs_cis.shape[1] * 2)
     x_q, x_s_storage, x_s = _allocate_wo_a_quant_outputs(x)
     if x.numel() > 0:
         _fp8_wo_a_group_major_quant_ue8m0_rope_custom_op(

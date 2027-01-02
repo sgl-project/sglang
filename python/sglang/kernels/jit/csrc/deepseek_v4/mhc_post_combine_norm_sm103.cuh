@@ -6,6 +6,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/math.cuh>
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -375,12 +376,12 @@ void launch_decode(DecodeParams const& p, DLDevice const device) {
 }
 
 template <bool kQuant, bool kMoeQuant>
-void dispatch_decode_rows(DecodeParams const& p, DLDevice const device, int64_t const num_sms) {
+void dispatch_decode_rows(DecodeParams const& p, DLDevice const device) {
   if (p.rows <= 32) {
     launch_decode<128, 5, kQuant, kMoeQuant, 0, 2>(p, device);
   } else if (p.rows <= 128) {
     launch_decode<128, 5, kQuant, kMoeQuant, 1, 2>(p, device);
-  } else if (p.rows <= num_sms) {
+  } else if (p.rows <= static_cast<int64_t>(host::runtime::get_sm_count(device.device_id))) {
     // Launch 1 CTA/row to stay within a single wave without clusters.
     launch_decode<640, 1, kQuant, kMoeQuant, 1, 1>(p, device);
   } else if (p.rows <= 640) {
@@ -407,11 +408,10 @@ struct MhcPostCombineNormSm103 {
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_x,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_sf,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_shared_sf,
-      int64_t const moe_shared_block_m,
+      int32_t const moe_shared_block_m,
       float const eps,
       bool const quant,
-      bool const prefetch_residual,
-      int64_t const num_sms) {
+      bool const prefetch_residual) {
     using namespace host;
     auto m_sym = SymbolicSize{"num_tokens"};
     auto dev = SymbolicDevice{};
@@ -464,36 +464,31 @@ struct MhcPostCombineNormSm103 {
     };
 
     if (moe_x.has_value()) {
-      RuntimeCheck(!quant, "MegaMoE input and swizzled MXFP8 output are exclusive");
-      RuntimeCheck(moe_sf.has_value() && moe_shared_sf.has_value(), "MegaMoE input needs both scale buffers");
-      auto const mx = moe_x.value();
-      auto const ms = moe_sf.value();
-      auto const ss = moe_shared_sf.value();
-      auto same_dev = [&](tvm::ffi::TensorView const& tv) {
-        return tv.device().device_type == device.device_type && tv.device().device_id == device.device_id;
-      };
-      RuntimeCheck(
-          same_dev(mx) && mx.ndim() == 2 && is_type<fp8_e4m3_t>(mx.dtype()) && mx.size(0) >= rows &&
-              mx.size(1) == 5120 && mx.stride(1) == 1 && mx.stride(0) == 5120,
-          "MegaMoE x must be [>= rows, 5120] fp8 row-major on same device");
-      RuntimeCheck(
-          same_dev(ms) && ms.ndim() == 2 && is_type<int32_t>(ms.dtype()) && ms.size(0) >= rows &&
-              ms.size(1) * 4 >= 160 && ms.stride(1) == 1,
-          "MegaMoE x_sf must be [>= rows, >= 40] int32 on same device");
-      RuntimeCheck((ms.stride(0) * 4) % 16 == 0, "MegaMoE x_sf row stride must be 16B-aligned");
-      RuntimeCheck(
-          same_dev(ss) && ss.ndim() == 2 && is_type<int32_t>(ss.dtype()) && moe_shared_block_m > 0 && ss.stride(0) == 1,
-          "MegaMoE shared scales must be int32 column-major on same device");
-      CHECK_HOST(reinterpret_cast<uintptr_t>(mx.data_ptr()) % 8 == 0) << "MegaMoE x must be 8-byte aligned";
-      CHECK_HOST(reinterpret_cast<uintptr_t>(ms.data_ptr()) % 4 == 0) << "MegaMoE x_sf must be 4-byte aligned";
-      CHECK_HOST(reinterpret_cast<uintptr_t>(ss.data_ptr()) % 4 == 0) << "MegaMoE shared_sf must be 4-byte aligned";
+      CHECK_HOST(!quant);
+      CHECK_HOST(moe_sf.has_value() && moe_shared_sf.has_value());
+      const auto mx = moe_x.value();
+      const auto ms = moe_sf.value();
+      const auto ss = moe_shared_sf.value();
+      TensorMatcher({-1, 5120}).with_dtype<fp8_e4m3_t>().with_device(dev).ensure_alignment(8).verify(mx);
+      TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(dev).verify(ms);
+      TensorMatcher({-1, -1}).with_strides({1, -1}).with_dtype<int32_t>().with_device(dev).verify(ss);
+      CHECK_HOST(mx.size(0) >= rows) << mx.size(0) << ' ' << rows;
+      CHECK_HOST(ms.size(0) >= rows && ms.size(1) >= 40) << ms.size(0) << ' ' << ms.size(1);
+      CHECK_HOST(ms.stride(0) >= ms.size(1) && ms.stride(0) % 4 == 0) << ms.stride(0) << ' ' << ms.size(1);
+      CHECK_HOST(moe_shared_block_m > 0) << moe_shared_block_m;
+      const auto required_shared_rows =
+          div_ceil(rows, moe_shared_block_m) * (div_ceil(moe_shared_block_m, int64_t{128}) * 128);
+      // MegaMoeInput slices shared_sf to [:num_tokens] while keeping column pitch stride(1) >= required_shared_rows.
+      CHECK_HOST(ss.size(0) >= rows && ss.size(1) >= 40) << ss.size(0) << ' ' << ss.size(1);
+      CHECK_HOST(ss.stride(1) >= required_shared_rows && ss.stride(1) >= ss.size(0))
+          << ss.stride(1) << ' ' << required_shared_rows;
       p.moe_x = static_cast<uint8_t*>(mx.data_ptr());
       p.moe_sf = static_cast<uint8_t*>(ms.data_ptr());
       p.moe_sf_stride_bytes = static_cast<uint64_t>(ms.stride(0)) * 4u;
       p.moe_shared_sf = static_cast<uint8_t*>(ss.data_ptr());
       p.moe_shared_col_stride = static_cast<uint64_t>(ss.stride(1));
       p.moe_shared_block_m = static_cast<uint32_t>(moe_shared_block_m);
-      mhc_post_sm103::dispatch_decode_rows<false, true>(p, device, num_sms);
+      mhc_post_sm103::dispatch_decode_rows<false, true>(p, device);
       return;
     }
 
@@ -508,11 +503,11 @@ struct MhcPostCombineNormSm103 {
       CHECK_HOST(reinterpret_cast<uintptr_t>(sfv.data_ptr()) % 4 == 0) << "sf must be 4-byte aligned";
       p.q = static_cast<uint8_t*>(qv.data_ptr());
       p.sf = static_cast<uint8_t*>(sfv.data_ptr());
-      mhc_post_sm103::dispatch_decode_rows<true, false>(p, device, num_sms);
+      mhc_post_sm103::dispatch_decode_rows<true, false>(p, device);
       return;
     }
 
-    mhc_post_sm103::dispatch_decode_rows<false, false>(p, device, num_sms);
+    mhc_post_sm103::dispatch_decode_rows<false, false>(p, device);
   }
 };
 

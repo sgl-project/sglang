@@ -195,6 +195,16 @@ struct FusedStoreCacheFlashMLAKernel {
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
   static_assert(!kIsV4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
 
+  static constexpr uint32_t kV41VecSize = v41_store_vec_size(kLayout);
+  static constexpr int64_t kInputAlign =
+      kIsV4 ? alignof(packed_t<Float>) : alignof(device::AlignedVector<packed_t<Float>, kV41VecSize / 2>);
+  static constexpr int64_t kFreqsAlign = alignof(device::AlignedVector<float, kV41VecSize>);
+  static constexpr int64_t kCacheAlign = kIsV4 ? alignof(bf16x2_t)
+                                         : (deepseek_v4::kv_encoding(kLayout) == deepseek_v4::KVLayout::V41 ||
+                                            kLayout == deepseek_v4::KVLayout::UNIFORM_FP8)
+                                             ? alignof(device::AlignedVector<fp8x2_e4m3_t, kV41VecSize / 2>)
+                                             : alignof(device::AlignedVector<uint8_t, kV41VecSize / 2>);
+
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogSize == kPageSize);
 
@@ -231,11 +241,12 @@ struct FusedStoreCacheFlashMLAKernel {
     TensorMatcher({N, 512})  // input
         .with_dtype<Float>()
         .with_device(device_)
+        .ensure_alignment(kInputAlign)
         .verify(input);
-    TensorMatcher({-1, -1})  // cache
-        .with_strides({kPageBytes, 1})
+    TensorMatcher({-1, kPageBytes})  // cache
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(kCacheAlign)
         .verify(cache);
     TensorMatcher({N})  // indices
         .with_dtype<IndicesT>()
@@ -243,7 +254,11 @@ struct FusedStoreCacheFlashMLAKernel {
         .verify(indices);
     if (freqs_cis.has_value()) {
       // Real / imag interleaved, so the trailing dim is 64, not 32.
-      TensorMatcher({N, 64}).with_dtype<float>().with_device(device_).verify(*freqs_cis);
+      TensorMatcher({N, 64})  // freqs_cis
+          .with_dtype<float>()
+          .with_device(device_)
+          .ensure_alignment(kFreqsAlign)
+          .verify(*freqs_cis);
     }
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
@@ -282,6 +297,9 @@ struct FusedStoreCacheIndexerKernel {
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogSize == kPageSize);
 
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<packed_t<Float>, 2>);
+  static constexpr int64_t kCacheAlign = alignof(device::AlignedVector<fp8x2_e4m3_t, 2>);
+
   static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView cache, tvm::ffi::TensorView indices) {
     using namespace host;
 
@@ -291,11 +309,12 @@ struct FusedStoreCacheIndexerKernel {
     TensorMatcher({N, 128})  // input
         .with_dtype<Float>()
         .with_device(device_)
+        .ensure_alignment(kInputAlign)
         .verify(input);
-    TensorMatcher({-1, -1})  // cache
-        .with_strides({kPageBytes, 1})
+    TensorMatcher({-1, kPageBytes})  // cache
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(kCacheAlign)
         .verify(cache);
     TensorMatcher({N})  // indices
         .with_dtype<IndicesT>()

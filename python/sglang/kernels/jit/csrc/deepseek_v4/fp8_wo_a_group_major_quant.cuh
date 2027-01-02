@@ -10,24 +10,25 @@
 // The generic kernel cannot read the strided DSV4 view while producing
 // contiguous [T, G, D] codes and group-major scales without an extra full-tensor
 // copy.
-#include <sgl_kernel/tensor.h>  // TensorMatcher, SymbolicSize/Device
-#include <sgl_kernel/utils.h>   // RuntimeCheck
+#include <sgl_kernel/tensor.h>  // TensorMatcher, SymbolicSize/DType/Device
+#include <sgl_kernel/utils.h>   // CHECK_HOST, div_ceil
 
 #include <sgl_kernel/utils.cuh>  // fp8 aliases, PDL helpers
 #include <sgl_kernel/warp.cuh>   // warp::reduce_max
 
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>  // UE8M0 and FP8 helpers
+#include <sgl_kernel/quantization/fp8.cuh>  // UE8M0 and FP8 helpers
 
 #include <tvm/ffi/container/tensor.h>  // tvm::ffi::TensorView
 
 #include <cstdint>
 #include <cuda_fp8.h>
+#include <type_traits>
 
 namespace sglang {
 
-using deepseek_v4::fp8::cast_to_ue8m0;
-using deepseek_v4::fp8::inv_scale_ue8m0;
-using deepseek_v4::fp8::pack_fp8;
+using device::fp8::cast_to_ue8m0;
+using device::fp8::inv_scale_ue8m0;
+using device::fp8::pack_fp8;
 
 constexpr float LOCAL_ABSMAX_ABS = 1e-10f;
 constexpr uint32_t GROUP_SIZE = 128;
@@ -176,9 +177,22 @@ struct FP8WoAQuantParams {
     auto PSize = SymbolicSize{"packed_hidden_dim_groups"};
     auto ASize = SymbolicSize{"aligned_num_tokens"};
 
-    TensorMatcher({TSize, GSize, DSize}).with_strides({-1, DSize, 1}).with_dtype<T>().with_device(device).verify(input);
-    TensorMatcher({TSize, GSize, DSize}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output_q);
-    TensorMatcher({GSize, PSize, ASize}).with_dtype<int32_t>().with_device(device).verify(output_s);
+    TensorMatcher({TSize, GSize, DSize})  // input
+        .with_strides({-1, DSize, 1})
+        .with_dtype<T>()
+        .with_device(device)
+        .ensure_alignment(sizeof(int4))
+        .verify(input);
+    TensorMatcher({TSize, GSize, DSize})  // output_q
+        .with_dtype<fp8_e4m3_t>()
+        .with_device(device)
+        .ensure_alignment(sizeof(int4))
+        .verify(output_q);
+    TensorMatcher({GSize, PSize, ASize})  // output_s
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .ensure_alignment(sizeof(int4))
+        .verify(output_s);
 
     num_tokens = TSize.unwrap();
     num_outer_groups = GSize.unwrap();
@@ -186,29 +200,15 @@ struct FP8WoAQuantParams {
     packed_hidden_dim_groups = PSize.unwrap();
     aligned_num_tokens = ASize.unwrap();
     input_stride_t = input.stride(0);
-    constexpr int64_t kInputAlignElements = sizeof(int4) / sizeof(T);
 
-    RuntimeCheck(hidden_dim % GROUP_SIZE == 0, "hidden_dim must be divisible by 128");
+    CHECK_HOST(hidden_dim > 0 && hidden_dim % GROUP_SIZE == 0) << hidden_dim;
     hidden_dim_groups = hidden_dim / GROUP_SIZE;
-    RuntimeCheck(
-        packed_hidden_dim_groups == (hidden_dim_groups + UE8M0_SCALES_PER_PACK - 1) / UE8M0_SCALES_PER_PACK,
-        "packed output_s hidden dim mismatch");
-    RuntimeCheck(
-        aligned_num_tokens == (num_tokens + UE8M0_SCALES_PER_PACK - 1) / UE8M0_SCALES_PER_PACK * UE8M0_SCALES_PER_PACK,
-        "output_s token dim must be TMA-aligned");
-    RuntimeCheck(
-        output_s.stride(0) == packed_hidden_dim_groups * aligned_num_tokens &&
-            output_s.stride(1) == aligned_num_tokens && output_s.stride(2) == 1,
-        "output_s must use contiguous [group, packed_hidden, aligned_token] storage");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(input.data_ptr()) % sizeof(int4) == 0,
-        "input base pointer must be 16-byte aligned");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(output_s.data_ptr()) % sizeof(int4) == 0,
-        "output_s base pointer must be 16-byte aligned");
-    RuntimeCheck(
-        num_tokens <= 1 || input_stride_t % kInputAlignElements == 0,
-        "input token stride must preserve 16-byte vector-load alignment");
+
+    const auto exp_packed = div_ceil(hidden_dim_groups, UE8M0_SCALES_PER_PACK);
+    CHECK_HOST(packed_hidden_dim_groups == exp_packed) << packed_hidden_dim_groups << ' ' << exp_packed;
+
+    const auto exp_aligned = div_ceil(num_tokens, UE8M0_SCALES_PER_PACK) * UE8M0_SCALES_PER_PACK;
+    CHECK_HOST(aligned_num_tokens == exp_aligned) << aligned_num_tokens << ' ' << exp_aligned;
   }
 
   int64_t total_scale_groups() const {
@@ -245,7 +245,7 @@ constexpr uint32_t kRopeMinBlocks = 16;
 static_assert(SUBWARPS_PER_BLOCK * THREADS_PER_GROUP * kRopeMinBlocks <= 2048, "exceeds the SM thread limit");
 
 // Fused inverse RoPE with vectorized frequency loads and early dependency loads.
-template <typename T, bool kUsePDL>
+template <typename T, bool kUsePDL, typename PosT = int64_t>
 __global__ void __launch_bounds__(SUBWARPS_PER_BLOCK* THREADS_PER_GROUP, kRopeMinBlocks)
     fp8_wo_a_group_major_quant_ue8m0_rope_kernel(
         const T* __restrict__ input,
@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(SUBWARPS_PER_BLOCK* THREADS_PER_GROUP, kRopeMi
         int64_t aligned_num_tokens,
         int64_t input_stride_t,
         const float* __restrict__ freqs_cis,
-        const int64_t* __restrict__ positions) {
+        const PosT* __restrict__ positions) {
   constexpr int kRopeDim = 64;
   constexpr int kHeadDim = 512;
   // scale groups per subwarp
@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(SUBWARPS_PER_BLOCK* THREADS_PER_GROUP, kRopeMi
   device::PDLWaitPrimary<kUsePDL>();
 #pragma unroll
   for (uint32_t k = 0; k < kGPT; ++k) {
-    position[k] = do_rope[k] ? __ldg(positions + token_idx[k]) : 0;
+    position[k] = do_rope[k] ? static_cast<int64_t>(__ldg(positions + token_idx[k])) : 0;
   }
 #pragma unroll
   for (uint32_t k = 0; k < kGPT; ++k) {
@@ -371,32 +371,46 @@ struct FP8WoAGroupMajorQuantUE8M0RopeKernel {
       tvm::ffi::TensorView output_s) {
     using namespace host;
     auto params = FP8WoAQuantParams<T>{input, output_q, output_s};
-    auto FSize = SymbolicSize{"num_freqs"};
-    TensorMatcher({FSize, 64}).with_dtype<float>().with_device(params.device).verify(freqs_cis);
-    TensorMatcher({params.num_tokens}).with_dtype<int64_t>().with_device(params.device).verify(positions);
-    RuntimeCheck(params.hidden_dim % 512 == 0, "inverse RoPE requires 512-dimensional heads");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(freqs_cis.data_ptr()) % sizeof(float4) == 0, "freqs_cis must be 16-byte aligned");
+    TensorMatcher({-1, 64})  // freqs_cis
+        .with_dtype<float>()
+        .with_device(params.device)
+        .ensure_alignment(sizeof(float4))
+        .verify(freqs_cis);
+    auto pos_dtype = SymbolicDType{};
+    TensorMatcher({params.num_tokens})  // positions
+        .with_dtype<int32_t, int64_t>(pos_dtype)
+        .with_device(params.device)
+        .verify(positions);
+    CHECK_HOST(params.hidden_dim % 512 == 0) << params.hidden_dim;
+
     const auto total_scale_groups = params.total_scale_groups();
     if (total_scale_groups == 0) return;
-    RuntimeCheck(total_scale_groups < (int64_t{1} << 31), "fused kernel uses 32-bit group indices");
+    CHECK_HOST(freqs_cis.size(0) > 0) << freqs_cis.size(0);
 
     const auto grid = dim3((total_scale_groups + SUBWARPS_PER_BLOCK - 1) / SUBWARPS_PER_BLOCK);
     const auto block = dim3(SUBWARPS_PER_BLOCK * THREADS_PER_GROUP);
-    host::LaunchKernel(grid, block, params.device.unwrap())
-        .enable_pdl(kUsePDL)(
-            fp8_wo_a_group_major_quant_ue8m0_rope_kernel<T, kUsePDL>,
-            static_cast<const T*>(input.data_ptr()),
-            static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
-            static_cast<int32_t*>(output_s.data_ptr()),
-            static_cast<uint32_t>(total_scale_groups),
-            static_cast<int>(params.hidden_dim_groups),
-            static_cast<int>(params.packed_hidden_dim_groups),
-            static_cast<int>(params.num_outer_groups),
-            static_cast<int64_t>(params.aligned_num_tokens),
-            static_cast<int64_t>(params.input_stride_t),
-            static_cast<const float*>(freqs_cis.data_ptr()),
-            static_cast<const int64_t*>(positions.data_ptr()));
+    const auto launch = [&](const auto* pos_ptr) {
+      using PosT = std::decay_t<decltype(*pos_ptr)>;
+      LaunchKernel(grid, block, params.device.unwrap())
+          .enable_pdl(kUsePDL)(
+              fp8_wo_a_group_major_quant_ue8m0_rope_kernel<T, kUsePDL, PosT>,
+              static_cast<const T*>(input.data_ptr()),
+              static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
+              static_cast<int32_t*>(output_s.data_ptr()),
+              static_cast<uint32_t>(total_scale_groups),
+              static_cast<uint32_t>(params.hidden_dim_groups),
+              static_cast<int>(params.packed_hidden_dim_groups),
+              static_cast<uint32_t>(params.num_outer_groups),
+              static_cast<int64_t>(params.aligned_num_tokens),
+              static_cast<int64_t>(params.input_stride_t),
+              static_cast<const float*>(freqs_cis.data_ptr()),
+              pos_ptr);
+    };
+    if (pos_dtype.is_type<int32_t>()) {
+      launch(static_cast<const int32_t*>(positions.data_ptr()));
+    } else {
+      launch(static_cast<const int64_t*>(positions.data_ptr()));
+    }
   }
 };
 

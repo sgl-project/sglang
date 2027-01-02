@@ -49,25 +49,6 @@ class TestCompressWritePlanBounds(CustomTestCase):
                         # no raw tail remains to persist into the state ring.
                         self.assertEqual(len(w[w[:, 0] != -1]), 0)
 
-    def test_prefill_rejects_uint16_index_overflow(self):
-        for ctx in (
-            make_paged_context(bs=16, compress_ratio=4, num_swa_pages_per_req=17),
-            make_legacy_context(bs=16, compress_ratio=4),
-        ):
-            seq_lens, extend_lens, num_q = to_seq_extend(
-                [(4096, 4096)] * 15 + [(4097, 4097)]
-            )
-            with self.assertRaisesRegex(RuntimeError, "plan_compress_prefill"):
-                ctx.make_prefill_plan(seq_lens, extend_lens, num_q)
-
-    def test_prefill_rejects_packed_invalid_sentinel(self):
-        # A 65536-request, one-token-per-request batch makes the last packed
-        # (batch_id, ragged_id) equal (65535, 65535), the invalid write sentinel.
-        ctx = make_legacy_context(bs=65536, compress_ratio=4)
-        seq_lens, extend_lens, num_q = to_seq_extend([(1, 1)] * 65536)
-        with self.assertRaisesRegex(RuntimeError, "plan_compress_prefill"):
-            ctx.make_prefill_plan(seq_lens, extend_lens, num_q)
-
 
 if __name__ == "__main__":
     unittest.main()

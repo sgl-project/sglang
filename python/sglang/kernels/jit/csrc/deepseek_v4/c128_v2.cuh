@@ -1,3 +1,5 @@
+#pragma once
+
 /**
  * \brief Here's some dimension info for the main buffer used in C128 prefill and decode.
  *
@@ -14,7 +16,6 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tile.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -27,7 +28,6 @@
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/object.h>
 
-#include <cfloat>
 #include <cstdint>
 #include <type_traits>
 
@@ -403,6 +403,8 @@ struct FlashCompress128Kernel {
   static constexpr auto decode_kernel = flash_c128_decode<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
   static constexpr auto prefill_c_kernel = flash_c128_prefill<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
   static constexpr auto prefill_w_kernel = write_c128_prefill<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
+  static constexpr int64_t kBufAlign = alignof(device::AlignedVector<BufferFloat, Trait::kTileElements>);
+  static constexpr int64_t kInAlign = alignof(device::AlignedVector<InputFloat, Trait::kTileElements>);
 
   static void run_decode(
       const tvm::ffi::TensorView kv_buffer,
@@ -419,10 +421,12 @@ struct FlashCompress128Kernel {
     TensorMatcher({-1, 128, Trait::kElementSize})  // kv score
         .with_dtype<BufferFloat>()
         .with_device(device_)
+        .ensure_alignment(kBufAlign)
         .verify(kv_buffer);
     TensorMatcher({N, Trait::kElementSize})  // kv score input
         .with_dtype<InputFloat>()
         .with_device(device_)
+        .ensure_alignment(kInAlign)
         .verify(kv_input);
     TensorMatcher({N, kHeadDim})  // kv compressed output
         .with_dtype<OutFloat>()
@@ -431,10 +435,13 @@ struct FlashCompress128Kernel {
     TensorMatcher({128, kHeadDim})  // ape
         .with_dtype<InputFloat>()
         .with_device(device_)
+        .ensure_alignment(kInAlign)
         .verify(ape);
 
     const auto plan_d = compress::verify_plan_d(plan_d_, N, device_);
     const auto batch_size = static_cast<uint32_t>(N.unwrap());
+    CHECK_HOST(batch_size == 0 || kv_buffer.size(0) > 0);
+
     const auto params = Compress128DecodeParams{
         .kv_buffer = kv_buffer.data_ptr(),
         .kv_input = kv_input.data_ptr(),
@@ -466,10 +473,12 @@ struct FlashCompress128Kernel {
     TensorMatcher({-1, 128, Trait::kElementSize})  // kv score
         .with_dtype<BufferFloat>()
         .with_device(device_)
+        .ensure_alignment(kBufAlign)
         .verify(kv_buffer);
     TensorMatcher({N, Trait::kElementSize})  // kv score input (ragged)
         .with_dtype<InputFloat>()
         .with_device(device_)
+        .ensure_alignment(kInAlign)
         .verify(kv_input);
     TensorMatcher({C, kHeadDim})  // kv compressed output (compact)
         .with_dtype<OutFloat>()
@@ -478,6 +487,7 @@ struct FlashCompress128Kernel {
     TensorMatcher({128, kHeadDim})  // ape
         .with_dtype<InputFloat>()
         .with_device(device_)
+        .ensure_alignment(kInAlign)
         .verify(ape);
 
     const auto plan_c = compress::verify_plan_c(plan_c_, C, device_);
@@ -486,6 +496,10 @@ struct FlashCompress128Kernel {
     const auto num_q_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_c = static_cast<uint32_t>(C.unwrap());
     const auto num_w = static_cast<uint32_t>(W.unwrap());
+    CHECK_HOST(num_q_tokens >= num_c) << num_q_tokens << ' ' << num_c;
+    CHECK_HOST(num_q_tokens >= num_w) << num_q_tokens << ' ' << num_w;
+    CHECK_HOST((num_c == 0 && num_w == 0) || kv_buffer.size(0) > 0);
+
     const auto params = Compress128PrefillParams{
         .kv_buffer = kv_buffer.data_ptr(),
         .kv_input = kv_input.data_ptr(),
@@ -496,7 +510,6 @@ struct FlashCompress128Kernel {
         .num_compress = num_c,
         .num_write = num_w,
     };
-    RuntimeCheck(num_q_tokens >= num_w, "invalid prefill plan: num_q < num_w");
     if (const auto num_c_blocks = num_c * Trait::kNumSplit) {
       LaunchKernel(num_c_blocks, Trait::kBlockSize, device)  //
           .enable_pdl(kUsePDL)(prefill_c_kernel, params);

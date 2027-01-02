@@ -332,6 +332,14 @@ struct FlashCompress2Kernel {
   static constexpr int32_t kPageBits = std::bit_width(kPageSize) - 1;
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584ll * kPageSize, 576) * 576);
+  static constexpr int64_t kVecFp32Align = alignof(device::AlignedVector<float, kC2VecSize>);
+  static constexpr int64_t kStoreVecFp32Align = alignof(device::AlignedVector<float, 4>);
+  static constexpr int64_t kVecBf16Align = alignof(device::AlignedVector<bf16x2_t, kC2VecSize / 2>);
+  static constexpr int64_t kCacheAlign = kLayout == deepseek_v4::KVLayout::V4 ? alignof(bf16x2_t)
+                                         : (deepseek_v4::kv_encoding(kLayout) == deepseek_v4::KVLayout::V41 ||
+                                            kLayout == deepseek_v4::KVLayout::UNIFORM_FP8)
+                                             ? alignof(fp8x2_e4m3_t)
+                                             : 1;
   template <C2Mode kMode, typename PosT, typename LocT>
   static constexpr auto kernel =
       flash_c2_decode_kernel<kMode, kHeadDim, kRopeDim, kPageBits, PosT, LocT, kLayout, kUsePDL>;
@@ -369,8 +377,8 @@ struct FlashCompress2Kernel {
       const float eps,
       const tvm::ffi::TensorView freqs_cis,
       const tvm::ffi::TensorView kvcache,
-      const int64_t ring_size,
-      const int64_t draft_len) {
+      const int32_t ring_size,
+      const int32_t draft_len) {
     launch<false>(
         kv_input,
         kv_state,
@@ -402,20 +410,9 @@ struct FlashCompress2Kernel {
       const float eps,
       const tvm::ffi::TensorView freqs_cis,
       const tvm::ffi::TensorView kvcache,
-      const int64_t ring_size,
+      const int32_t ring_size,
       const tvm::ffi::TensorView extend_start_loc,
       const tvm::ffi::TensorView extend_seq_lens) {
-    using namespace host;
-    auto B = SymbolicSize{"num_reqs"};
-    auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
-    TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(extend_start_loc);
-    TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(extend_seq_lens);
-    const auto requests = StoreRequests{
-        .extend_start_loc = static_cast<const int32_t*>(extend_start_loc.data_ptr()),
-        .extend_seq_lens = static_cast<const int32_t*>(extend_seq_lens.data_ptr()),
-        .num_reqs = static_cast<uint32_t>(B.unwrap()),
-    };
     launch<true>(
         kv_input,
         kv_state,
@@ -429,17 +426,12 @@ struct FlashCompress2Kernel {
         freqs_cis,
         kvcache,
         1,
-        &requests);
+        &extend_start_loc,
+        &extend_seq_lens);
   }
 
  private:
-  struct StoreRequests {
-    const int32_t* extend_start_loc;
-    const int32_t* extend_seq_lens;
-    uint32_t num_reqs;
-  };
-
-  /// \tparam kPrefill `C2Mode::Prefill` plus the ring write-back of `requests`; otherwise
+  /// \tparam kPrefill `C2Mode::Prefill` plus the ring write-back of `extend_*`; otherwise
   /// Decode, or Verify when `draft_len > 1`.
   template <bool kPrefill>
   static void launch(
@@ -451,22 +443,41 @@ struct FlashCompress2Kernel {
       const tvm::ffi::TensorView req,
       const tvm::ffi::TensorView raw_out_loc,
       const float eps,
-      const int64_t ring_size,
+      const int32_t ring_size,
       const tvm::ffi::TensorView freqs_cis,
       const tvm::ffi::TensorView kvcache,
-      const int64_t draft_len,
-      const StoreRequests* requests = nullptr) {
+      const int32_t draft_len,
+      const tvm::ffi::TensorView* extend_start_loc = nullptr,
+      const tvm::ffi::TensorView* extend_seq_lens = nullptr) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim * 2}).with_dtype<fp32_t>().with_device(device_).verify(kv_input);
-    TensorMatcher({-1, kHeadDim * 2}).with_dtype<fp32_t>().with_device(device_).verify(kv_state);
+    // Prefill ring write-back issues 16B float4 loads/stores; decode/verify issues 8B float2.
+    constexpr int64_t kKvAlign = kPrefill ? kStoreVecFp32Align : kVecFp32Align;
+    TensorMatcher({N, kHeadDim * 2})  // kv_input
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kKvAlign)
+        .verify(kv_input);
+    TensorMatcher({-1, kHeadDim * 2})  // kv_state
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kKvAlign)
+        .verify(kv_state);
     // Only rows that complete a group are written.
-    TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kv_output);
-    TensorMatcher({kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(norm_weight);
+    TensorMatcher({N, kHeadDim})  // kv_output
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kVecBf16Align)
+        .verify(kv_output);
+    TensorMatcher({kHeadDim})  // norm_weight
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kVecBf16Align)
+        .verify(norm_weight);
     // Metadata retains its original dtypes: the scheduler uses int64 locations,
     // while callers may also supply int32 locations and positions.
     auto pos_dtype = SymbolicDType{};
@@ -476,10 +487,25 @@ struct FlashCompress2Kernel {
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(loc_dtype).with_device(device_).verify(raw_out_loc);
 
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
-    TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
+    TensorMatcher({-1, kRopeDim})  // freqs_cis
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kVecFp32Align)
+        .verify(freqs_cis);
     // The pool allocates the buffer as uint8 and hands it out viewed as its
     // fp8 dtype (`get_extra_key_buffer`); both are one byte per element.
-    TensorMatcher({-1, kPageBytes}).with_dtype<uint8_t, fp8_e4m3_t>().with_device(device_).verify(kvcache);
+    TensorMatcher({-1, kPageBytes})  // kvcache
+        .with_dtype<uint8_t, fp8_e4m3_t>()
+        .with_device(device_)
+        .ensure_alignment(kCacheAlign)
+        .verify(kvcache);
+
+    uint32_t num_reqs = 0;
+    if constexpr (kPrefill) {
+      auto B = SymbolicSize{"num_reqs"};
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(*extend_start_loc).verify(*extend_seq_lens);
+      num_reqs = static_cast<uint32_t>(B.unwrap());
+    }
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
@@ -508,11 +534,15 @@ struct FlashCompress2Kernel {
       const auto k = select<C2Mode::Prefill>(pos_i32, loc_i32);
       LaunchKernel(num_tokens, kBlockSize, device_.unwrap())  //
           .enable_pdl(kUsePDL)(k, params);
-      if (requests->num_reqs == 0) return;
+      if (num_reqs == 0) return;
       const auto store = select_store(pos_i32, loc_i32);
-      const auto grid = dim3{static_cast<uint32_t>(ring_size), requests->num_reqs};
+      const auto grid = dim3{static_cast<uint32_t>(ring_size), num_reqs};
       LaunchKernel(grid, kHeadDim / 2, device_.unwrap())  //
-          .enable_pdl(kUsePDL)(store, params, requests->extend_start_loc, requests->extend_seq_lens);
+          .enable_pdl(kUsePDL)(
+              store,
+              params,
+              static_cast<const int32_t*>(extend_start_loc->data_ptr()),
+              static_cast<const int32_t*>(extend_seq_lens->data_ptr()));
     } else if (is_verify) {
       const auto block = static_cast<uint32_t>(draft_len);
       const auto k = select<C2Mode::Verify>(pos_i32, loc_i32);

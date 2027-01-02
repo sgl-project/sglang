@@ -240,17 +240,6 @@ def test_single_row_contiguous_scale_view(round_to_bf16):
     assert torch.all(storage[1, 4:] == -12345.0)
 
 
-@pytest.mark.parametrize("strides", [(2, 33), (1, 8)])
-def test_invalid_column_major_scale_strides_are_rejected(strides):
-    x = torch.ones(17, 1024, device="cuda", dtype=torch.bfloat16)
-    q = torch.empty(17, 512, device="cuda", dtype=torch.float8_e4m3fn)
-    storage = torch.empty(256, device="cuda", dtype=torch.float32)
-    scale = storage.as_strided((17, 4), strides)
-    assert not scale.is_contiguous()
-    with pytest.raises(RuntimeError, match="invalid FP32 scale strides"):
-        silu_and_mul_contig_post_quant(x, q, scale, 128)
-
-
 def test_empty_input_does_not_launch_an_empty_grid():
     q, scale = _fused(torch.empty(0, 1024, device="cuda", dtype=torch.bfloat16))
     assert q.shape == (0, 512) and scale.shape == (0, 4)

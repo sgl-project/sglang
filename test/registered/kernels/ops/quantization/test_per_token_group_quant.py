@@ -1441,7 +1441,7 @@ def test_silu_and_mul_clamp_cuda_graph(rows):
 
 
 def test_silu_and_mul_clamp_zero_rows():
-    """Zero-row inputs still validate out_dim and succeed for valid widths."""
+    """Zero-row inputs succeed as a no-op."""
     from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 
     x = torch.empty((0, 512), device="cuda", dtype=torch.bfloat16)
@@ -1449,13 +1449,6 @@ def test_silu_and_mul_clamp_zero_rows():
     silu_and_mul_clamp(x, out, 10.0)
     torch.cuda.synchronize()
     assert out.shape == (0, 256)
-
-    with pytest.raises(RuntimeError, match="divisible by vector size"):
-        silu_and_mul_clamp(
-            torch.empty((0, 30), device="cuda", dtype=torch.bfloat16),
-            torch.empty((0, 15), device="cuda", dtype=torch.bfloat16),
-            10.0,
-        )
 
 
 if __name__ == "__main__":

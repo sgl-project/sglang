@@ -393,6 +393,7 @@ struct TopKBF16Kernel {
         .with_strides({S, 1})
         .with_dtype<bf16_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(C::vec_t))
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -410,8 +411,6 @@ struct TopKBF16Kernel {
         .verify(page_indices);
     CHECK_HOST(std::has_single_bit(page_size)) << "page_size must be a power of 2";
     CHECK_HOST(L.unwrap() <= C::kMaxSeqLen) << "rows longer than kMaxSeqLen take the streaming top-k";
-    /// NOTE: a row base must stay aligned to the vector width, not just the tensor base.
-    CHECK_HOST(S.unwrap() % C::kVecSize == 0) << "score_stride must keep every row vector-aligned";
     const auto topk = static_cast<uint32_t>(K.unwrap());
     CHECK_HOST(topk > 0 && topk <= C::kMaxTopK) << "topk must be in (0, " << C::kMaxTopK << "]";
     const auto params = TopKBF16Params{

@@ -1,3 +1,5 @@
+#pragma once
+
 /**
  * \file topk_v2.cuh
  * \brief TopK kernel for DeepSeek v4.
@@ -62,6 +64,7 @@ constexpr uint32_t kOccupancy = impl::TopKConfig::kOccupancy;
 constexpr uint32_t kMaxTopK = impl::TopKConfig::kMaxTopK;
 constexpr uint32_t kReg2MaxSeqLen = Register2::kMaxSeqLen;  // 8192
 constexpr uint32_t kReg4MaxSeqLen = Register4::kMaxSeqLen;  // 16384
+constexpr int64_t kScoreVecBytes = impl::TopKStreaming::kVecSize * sizeof(score_t);
 
 #ifdef USE_ROCM
 // HIP reads the second __launch_bounds__ argument as waves per SIMD, CUDA as
@@ -1458,7 +1461,6 @@ struct TopKKernel {
       const int32_t static_cluster_threshold) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
-    auto Bp1 = SymbolicSize{"batch_size_plus_1"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
@@ -1466,12 +1468,12 @@ struct TopKKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(seq_lens);
-    TensorMatcher({-1, 2})  // metadata: [0]=GlobalMetadata, [1..N]=PlanItem(batch_id, seq_len)
+    TensorMatcher({B.unwrap() + 1, 2})  // metadata: [0]=GlobalMetadata, [1..N]=PlanItem(batch_id, seq_len)
         .with_dtype<int32_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(PlanItem))
         .verify(metadata);
 
-    RuntimeCheck(metadata.size(0) == B.unwrap() + 1, "invalid metadata shape");
 #if SUPPORT_CLUSTER
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     // persistent cluster not supported
@@ -1542,15 +1544,8 @@ struct TopKKernel {
       if constexpr (kNumPersistentClusters > 0) {
         if (batch_size <= kNumPersistentClusters) {
           constexpr uint32_t kClusterSize = 8;
-          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
-          const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
-          runtime::init_per_device(device, [kernel8_ptr] {
-            CHECK_CUDA(
-                ::cudaFuncSetAttribute(
-                    kernel8_ptr,
-                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
-          });
+          constexpr auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
+          runtime::set_max_dynamic_smem_per_device<kernel8>(device, kMaxTopK * sizeof(int32_t));
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
               .launch(kernel8, params);
@@ -1631,11 +1626,11 @@ struct TopKKernel {
         .with_strides({S, 1})
         .with_dtype<score_t>()
         .with_device(device_)
+        .ensure_alignment(kScoreVecBytes)
         .verify(scores);
     // Mode 2: the cluster paths' tie keys hold a 20-bit row index.
     if constexpr (impl::kDeterministic) {
-      RuntimeCheck(
-          L.unwrap() <= (1u << impl::kDeterministicIdxBits), "deterministic top-k: rows of at most 2^20 scores");
+      CHECK_HOST(L.unwrap() <= (1u << impl::kDeterministicIdxBits)) << L.unwrap();
     }
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -1658,15 +1653,16 @@ struct TopKKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(page_indices);
-    TensorMatcher({-1, 2})  // metadata: [0]=GlobalMetadata, [1..N]=PlanItem(batch_id, seq_len)
+    TensorMatcher({B.unwrap() + 1, 2})  // metadata: [0]=GlobalMetadata, [1..N]=PlanItem(batch_id, seq_len)
         .with_dtype<int32_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(PlanItem))
         .verify(metadata);
     // Present means "both outputs": `page_indices` receives the page-table
     // transform and `raw_indices` the selected raw indices, same -1 padding.
     int32_t* raw_indices_ptr = nullptr;
     if (raw_indices.has_value()) {
-      RuntimeCheck(page_table.has_value(), "raw_indices requires a page table");
+      CHECK_HOST(page_table.has_value());
       TensorMatcher({B, K})  // raw_indices
           .with_dtype<int32_t>()
           .with_device(device_)
@@ -1674,11 +1670,9 @@ struct TopKKernel {
       raw_indices_ptr = static_cast<int32_t*>(raw_indices.value().data_ptr());
     }
 
-    RuntimeCheck(std::has_single_bit(page_size), "page_size must be power of 2");
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
-    RuntimeCheck(metadata.size(0) == B.unwrap() + 1, "invalid metadata shape");
+    CHECK_HOST(std::has_single_bit(page_size)) << page_size;
     const auto topk = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
 
     const auto page_bits = static_cast<uint32_t>(std::countr_zero(page_size));
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
@@ -1718,7 +1712,7 @@ struct TopKKernel {
         case TopKMode::DUAL_OUTPUT:
           return f.template operator()<TopKMode::DUAL_OUTPUT>();
         default:
-          Panic("Invalid mode, this path should be unreachable");
+          SGL_PANIC << "Invalid mode, this path should be unreachable";
       }
     };
     dispatch([&]<TopKMode kMode>() { launch<kMode>(params, max_seq_len, device); });
@@ -1736,7 +1730,7 @@ struct TopKKernel {
    * map through `page_table` (page size `page_size`) when given, else get
    * `out_offsets[b]` added (0 when absent); the rest of the row is `-1`.
    *
-   * \param scores 16-byte-aligned float32 rows; width and row stride must be multiples of 4.
+   * \param scores Vector-aligned score rows; width and row stride must be multiples of 4.
    * \param pool_lens NON-NEGATIVE; `metadata` must be `plan` over these values.
    * \param metadata Read before the PDL wait, so it must be written before the kernel
    * that produces `scores` is launched, not between that kernel and this one.
@@ -1764,12 +1758,11 @@ struct TopKKernel {
         .with_strides({S, 1})
         .with_dtype<score_t>()
         .with_device(device_)
-        .ensure_alignment(16)
+        .ensure_alignment(kScoreVecBytes)
         .verify(scores);
     // Mode 2: the cluster paths' tie keys hold a 20-bit row index.
     if constexpr (impl::kDeterministic) {
-      RuntimeCheck(
-          L.unwrap() <= (1u << impl::kDeterministicIdxBits), "deterministic top-k: rows of at most 2^20 scores");
+      CHECK_HOST(L.unwrap() <= (1u << impl::kDeterministicIdxBits)) << L.unwrap();
     }
     TensorMatcher({B})  // pool_lens
         .with_dtype<int32_t>()
@@ -1780,9 +1773,10 @@ struct TopKKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(out);
-    TensorMatcher({-1, 2})  // metadata
+    TensorMatcher({B.unwrap() + 1, 2})  // metadata
         .with_dtype<int32_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(PlanItem))
         .verify(metadata);
     const int32_t* token_seq_lens_ptr = nullptr;
     if (token_seq_lens.has_value()) {
@@ -1799,21 +1793,19 @@ struct TopKKernel {
     }
     const int32_t* out_offsets_ptr = nullptr;
     if (out_offsets.has_value()) {
-      RuntimeCheck(!page_table.has_value(), "page_table and out_offsets are mutually exclusive");
+      CHECK_HOST(!page_table.has_value());
       TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(out_offsets.value());
       out_offsets_ptr = static_cast<const int32_t*>(out_offsets.value().data_ptr());
     }
 
-    RuntimeCheck(std::has_single_bit(page_size), "page_size must be power of 2");
-    RuntimeCheck(pool_size > 1 && std::has_single_bit(pool_size), "pool_size must be a power of 2 > 1");
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
-    CHECK_HOST(L.unwrap() % 4 == 0) << "score width must be a multiple of 4 (16-byte vectorized load)";
-    RuntimeCheck(metadata.size(0) == B.unwrap() + 1, "invalid metadata shape");
+    CHECK_HOST(std::has_single_bit(page_size)) << page_size;
+    CHECK_HOST(pool_size > 1 && std::has_single_bit(pool_size)) << pool_size;
+    CHECK_HOST(L.unwrap() % 4 == 0) << "score width must be a multiple of 4 (vectorized load)";
     const auto out_cols = static_cast<uint32_t>(C.unwrap());
     const auto tail_cols = token_seq_lens.has_value() ? pool_size - 1 : 0u;
-    RuntimeCheck(out_cols > tail_cols && (out_cols - tail_cols) % pool_size == 0, "invalid out width ", out_cols);
+    CHECK_HOST(out_cols > tail_cols && (out_cols - tail_cols) % pool_size == 0) << out_cols << ' ' << pool_size;
     const auto topk = (out_cols - tail_cols) / pool_size;
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "pool-level topk must be in (0, 2048]");
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
 
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     const auto params = TopKPagedParams{
@@ -1842,7 +1834,7 @@ struct TopKKernel {
    * \brief Ragged (prefill) variant of `transform`: per-row window, additive
    * output transform, no page table and no plan.
    *
-   * `scores` is written in place: the <= 3 columns the 16-byte-aligned read base
+   * `scores` is written in place: the <= 3 columns the vector-aligned read base
    * pulls in ahead of each row's window are masked out (see
    * `topk_ragged_kernel`). They are invalid for that row, and the buffer has no
    * consumer after this call.
@@ -1869,6 +1861,7 @@ struct TopKKernel {
         .with_strides({S, 1})
         .with_dtype<score_t>()
         .with_device(device_)
+        .ensure_alignment(kScoreVecBytes)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -1891,9 +1884,9 @@ struct TopKKernel {
       row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
     }
 
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    CHECK_HOST(S.unwrap() >= L.unwrap()) << S.unwrap() << ' ' << L.unwrap();
     const auto topk = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
 
     const auto params = TopKRaggedParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),
@@ -1939,8 +1932,12 @@ struct TopKKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<score_t>().with_device(device_).ensure_alignment(16).verify(
-        scores);
+    TensorMatcher({B, -1})
+        .with_strides({S, 1})
+        .with_dtype<score_t>()
+        .with_device(device_)
+        .ensure_alignment(kScoreVecBytes)
+        .verify(scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(pool_lens);
     TensorMatcher({B, C}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(out);
     const auto optional_rows = [&](const tvm::ffi::Optional<tvm::ffi::TensorView>& t) -> const int32_t* {
@@ -1954,22 +1951,24 @@ struct TopKKernel {
       TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(
           page_table.value());
       if (!page_table_row_index.has_value()) {
-        RuntimeCheck(page_table.value().size(0) == B.unwrap(), "page_table needs one row per score row");
+        CHECK_HOST(page_table.value().size(0) == B.unwrap()) << page_table.value().size(0) << ' ' << B.unwrap();
+      } else {
+        CHECK_HOST(B.unwrap() == 0 || page_table.value().size(0) > 0);
       }
       page_table_ptr = static_cast<const int32_t*>(page_table.value().data_ptr());
       page_table_stride = page_table.value().stride(0);
     }
-    RuntimeCheck(!page_table_row_index.has_value() || page_table.has_value(), "page_table_row_index needs page_table");
-    RuntimeCheck(!(page_table.has_value() && out_offsets.has_value()), "page_table and out_offsets are exclusive");
+    CHECK_HOST(!page_table_row_index.has_value() || page_table.has_value());
+    CHECK_HOST(!(page_table.has_value() && out_offsets.has_value()));
 
-    RuntimeCheck(std::has_single_bit(page_size), "page_size must be power of 2");
-    RuntimeCheck(pool_size > 1 && std::has_single_bit(pool_size), "pool_size must be a power of 2 > 1");
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    CHECK_HOST(std::has_single_bit(page_size)) << page_size;
+    CHECK_HOST(pool_size > 1 && std::has_single_bit(pool_size)) << pool_size;
+    CHECK_HOST(S.unwrap() >= scores.size(1)) << S.unwrap() << ' ' << scores.size(1);
     const auto out_cols = static_cast<uint32_t>(C.unwrap());
     const auto tail_cols = token_seq_lens.has_value() ? pool_size - 1 : 0u;
-    RuntimeCheck(out_cols > tail_cols && (out_cols - tail_cols) % pool_size == 0, "invalid out width ", out_cols);
+    CHECK_HOST(out_cols > tail_cols && (out_cols - tail_cols) % pool_size == 0) << out_cols << ' ' << pool_size;
     const auto topk = (out_cols - tail_cols) / pool_size;
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "pool-level topk must be in (0, 2048]");
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
 
     const auto params = TopKRaggedKpoolParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),
@@ -2041,12 +2040,12 @@ struct TopKKernel {
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
       const tvm::ffi::TensorView candidates,
-      const int64_t world,
-      const int64_t rank,
+      const int32_t world,
+      const int32_t rank,
       const int64_t cluster_floor,
-      const int64_t page_bits,
+      const int32_t page_bits,
       const tvm::ffi::Optional<tvm::ffi::TensorView> overflow_rows,
-      const int64_t coarse_bits) {
+      const int32_t coarse_bits) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto L = SymbolicSize{"max_seq_len"};
@@ -2059,6 +2058,7 @@ struct TopKKernel {
         .with_strides({S, 1})
         .with_dtype<score_t>()
         .with_device(device_)
+        .ensure_alignment(kScoreVecBytes)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -2067,6 +2067,7 @@ struct TopKKernel {
     TensorMatcher({B, K, 2})  // candidates
         .with_dtype<int32_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(int2))
         .verify(candidates);
     const int32_t* row_starts_ptr = nullptr;
     if (row_starts.has_value()) {
@@ -2077,12 +2078,12 @@ struct TopKKernel {
       row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
     }
 
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    CHECK_HOST(S.unwrap() >= L.unwrap()) << S.unwrap() << ' ' << L.unwrap();
     const auto topk = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
-    RuntimeCheck(world >= 1 && rank >= 0 && rank < world, "invalid world/rank");
-    RuntimeCheck(page_bits >= 0 && page_bits < 16, "page_bits must be in [0, 16)");
-    RuntimeCheck(coarse_bits >= 10 && coarse_bits <= 12, "coarse_bits must be 10, 11 or 12");
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
+    CHECK_HOST(world >= 1 && rank >= 0 && rank < world) << world << ' ' << rank;
+    CHECK_HOST(page_bits >= 0 && page_bits < 16) << page_bits;
+    CHECK_HOST(coarse_bits >= 10 && coarse_bits <= 12) << coarse_bits;
     int32_t* overflow_ptr = nullptr;
     if (overflow_rows.has_value()) {
       TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(overflow_rows.value());
@@ -2096,10 +2097,10 @@ struct TopKKernel {
         .candidates = static_cast<int32_t*>(candidates.data_ptr()),
         .score_stride = S.unwrap(),
         .topk = topk,
-        .dcp_size = static_cast<int32_t>(world),
-        .dcp_rank = static_cast<int32_t>(rank),
+        .dcp_size = world,
+        .dcp_rank = rank,
         .static_cluster_floor = cluster_floor < 0 ? UINT_MAX : static_cast<uint32_t>(cluster_floor),
-        .page_bits = static_cast<int32_t>(page_bits),
+        .page_bits = page_bits,
         .overflow_rows = overflow_ptr,
     };
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
@@ -2131,9 +2132,9 @@ struct TopKKernel {
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
       const tvm::ffi::TensorView candidates,
-      const int64_t dcp_size,
-      const int64_t dcp_rank,
-      const int64_t cluster_size,
+      const int32_t dcp_size,
+      const int32_t dcp_rank,
+      const int32_t cluster_size,
       const int64_t cluster_floor) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
@@ -2147,6 +2148,7 @@ struct TopKKernel {
         .with_strides({S, 1})
         .with_dtype<score_t>()
         .with_device(device_)
+        .ensure_alignment(kScoreVecBytes)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -2155,6 +2157,7 @@ struct TopKKernel {
     TensorMatcher({B, K, 2})  // candidates
         .with_dtype<int32_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(int2))
         .verify(candidates);
     const int32_t* row_starts_ptr = nullptr;
     if (row_starts.has_value()) {
@@ -2165,11 +2168,10 @@ struct TopKKernel {
       row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
     }
 
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    CHECK_HOST(S.unwrap() >= L.unwrap()) << S.unwrap() << ' ' << L.unwrap();
     const auto topk = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
-    RuntimeCheck(
-        dcp_size >= 1 && dcp_rank >= 0 && dcp_rank < dcp_size, "invalid dcp_size/dcp_rank: ", dcp_size, ", ", dcp_rank);
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
+    CHECK_HOST(dcp_size >= 1 && dcp_rank >= 0 && dcp_rank < dcp_size) << dcp_size << ' ' << dcp_rank;
 
     const auto params = TopKCandidatesParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),
@@ -2178,40 +2180,28 @@ struct TopKKernel {
         .candidates = static_cast<int32_t*>(candidates.data_ptr()),
         .score_stride = S.unwrap(),
         .topk = topk,
-        .dcp_size = static_cast<int32_t>(dcp_size),
-        .dcp_rank = static_cast<int32_t>(dcp_rank),
+        .dcp_size = dcp_size,
+        .dcp_rank = dcp_rank,
     };
     const auto rows = static_cast<uint32_t>(B.unwrap());
 #if SUPPORT_CLUSTER
     if (cluster_size != 0 && rows > 0) {
-      RuntimeCheck(row_starts_ptr == nullptr, "the cluster candidate top-k takes rows starting at column 0");
-      RuntimeCheck(cluster_floor >= 0 && cluster_floor <= UINT32_MAX, "invalid cluster_floor");
+      CHECK_HOST(cluster_size == 2 || cluster_size == 4) << cluster_size;
+      CHECK_HOST(row_starts_ptr == nullptr);
+      CHECK_HOST(cluster_floor >= 0) << cluster_floor;
       const auto floor = static_cast<uint32_t>(cluster_floor);
-      const auto launch = [&]<uint32_t kClusterSize>() {
-        const auto kernel = topk_candidates_cluster_kernel<kUsePDL, kClusterSize>;
-        const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
-        runtime::init_per_device(device_.unwrap(), [kernel_ptr] {
-          CHECK_CUDA(
-              ::cudaFuncSetAttribute(
-                  kernel_ptr,
-                  ::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  static_cast<int>(kMaxTopK * sizeof(int32_t))));
-        });
+      const auto launch_cluster = [&]<uint32_t kClusterSize>() {
+        constexpr auto kernel = topk_candidates_cluster_kernel<kUsePDL, kClusterSize>;
+        runtime::set_max_dynamic_smem_per_device<kernel>(device_.unwrap(), kMaxTopK * sizeof(int32_t));
         LaunchKernel({rows, kClusterSize}, kBlockSize, device_.unwrap(), kMaxTopK * sizeof(int32_t))
             .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
             .launch(kernel, params, floor);
       };
-      switch (cluster_size) {
-        case 2:
-          return launch.template operator()<2>();
-        case 4:
-          return launch.template operator()<4>();
-        default:
-          RuntimeCheck(false, "cluster_size must be 0, 2 or 4, got ", cluster_size);
-      }
+      if (cluster_size == 2) return launch_cluster.template operator()<2>();
+      return launch_cluster.template operator()<4>();
     }
 #else
-    RuntimeCheck(cluster_size == 0, "the cluster candidate top-k needs sm90 / sm100");
+    CHECK_HOST(cluster_size == 0) << cluster_size;
     static_cast<void>(cluster_floor);
 #endif
     LaunchKernel(rows, kBlockSize, device_.unwrap())
@@ -2251,6 +2241,7 @@ struct TopKKernel {
         .with_strides({S, 1})
         .with_dtype<score_t>()
         .with_device(device_)
+        .ensure_alignment(kScoreVecBytes)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -2275,18 +2266,18 @@ struct TopKKernel {
           .with_dtype<int32_t>()
           .with_device(device_)
           .verify(row_to_batch.value());
+      CHECK_HOST(B.unwrap() == 0 || R.unwrap() > 0);
       row_to_batch_ptr = static_cast<const int32_t*>(row_to_batch.value().data_ptr());
     } else {
-      RuntimeCheck(R.unwrap() == B.unwrap(), "page_table must have one row per score row unless row_to_batch is given");
+      CHECK_HOST(R.unwrap() == B.unwrap()) << R.unwrap() << ' ' << B.unwrap();
     }
 
-    RuntimeCheck(std::has_single_bit(page_size), "page_size must be power of 2");
-    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    CHECK_HOST(std::has_single_bit(page_size)) << page_size;
     // The kernel masks the head of each window in place, so overlapping rows
     // would clobber each other.
-    RuntimeCheck(S.unwrap() >= L.unwrap(), "scores rows must not overlap");
+    CHECK_HOST(S.unwrap() >= L.unwrap()) << S.unwrap() << ' ' << L.unwrap();
     const auto topk = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    CHECK_HOST(topk > 0 && topk <= kMaxTopK) << topk;
 
     const auto params = TopKPackedParams{
         .scores = static_cast<score_t*>(scores.data_ptr()),

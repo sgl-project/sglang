@@ -528,7 +528,7 @@ del _op
 register_op(
     "gemm.wo_a_einsum_mxfp8_sm103",
     KernelBackend.JIT,
-    frozenset({CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}),
+    spec.CUDA_SM103_ONLY,
     module="dsv4_wo_a_einsum_sm103",
 )
 register_op(

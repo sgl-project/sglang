@@ -254,7 +254,7 @@ register_op(
 register_op(
     "attention.dsv4_compress_forward_bf16in",
     KernelBackend.JIT,
-    spec.HIP_ONLY,
+    spec.CUDA_OR_HIP,
     target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
 )
 # Gluon kernel for decode rows over an FP8 KV cache (gate: srt qwen_sparse_attn_backend).
@@ -293,11 +293,14 @@ for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
     ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),
     ("dsa.flashmla_token_pack", "flashmla_token_pack_prepare"),
-    ("dsv4.topk", "topk_transform_kpool_v2"),
-    ("dsv4.topk", "topk_transform_kpool_ragged_v2"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
+for _fn in ("topk_transform_kpool_v2", "topk_transform_kpool_ragged_v2"):
+    register_op(
+        f"attention.{_fn}", KernelBackend.JIT, spec.CUDA_OR_HIP, module="dsv4.topk"
+    )
+del _fn
 register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )

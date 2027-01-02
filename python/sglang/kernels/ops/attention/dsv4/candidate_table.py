@@ -70,7 +70,7 @@ def build_sparse_indexer_schedule(
     import deep_gemm
 
     return deep_gemm.get_paged_sparse_mqa_logits_metadata(
-        seq_lens.contiguous(),
+        seq_lens,
         page_table,
         request_ids,
         page_size,

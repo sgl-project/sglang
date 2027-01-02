@@ -241,25 +241,26 @@ register_op(
 )
 register_op("moe.w4a16_expert_routing", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
-for _op, _caps in (
-    ("moe.mask_topk_ids", spec.CUDA_OR_HIP),
-    ("moe.mask_topk_ids_to_int64", spec.CUDA_ONLY),
-    ("moe.hash_topk", spec.CUDA_OR_HIP),
-    ("moe.mega_moe_pre_dispatch", spec.CUDA_OR_HIP),
+for _op in (
+    "moe.mask_topk_ids",
+    "moe.mask_topk_ids_to_int64",
+    "moe.hash_topk",
+    "moe.mega_moe_pre_dispatch",
+    "moe.silu_and_mul_masked_post_quant",
 ):
-    register_op(_op, KernelBackend.JIT, _caps, module="dsv4")
-del _op, _caps
+    register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsv4")
+del _op
+register_op(
+    "moe.hash_topk",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.triton_hash_topk:hash_topk_triton",
+)
 register_op(
     "moe.megamoe_route_stage_nvfp4",
     KernelBackend.JIT,
     spec.CUDA_SM100_PLUS,
     target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
-)
-register_op(
-    "moe.silu_and_mul_masked_post_quant",
-    KernelBackend.JIT,
-    spec.CUDA_OR_HIP,
-    module="dsv4",
 )
 # DeepSeek-V4 aiter MegaMoE router front on gfx950 (AMDGPU inline asm).
 for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):

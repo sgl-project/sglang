@@ -10,7 +10,7 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
+#include <sgl_kernel/quantization/fp8.cuh>
 
 #include <algorithm>
 #include <atomic>
@@ -20,8 +20,8 @@
 
 namespace sglang {
 
-using deepseek_v4::fp8::cast_to_ue8m0;
-using deepseek_v4::fp8::pack_fp8;
+using device::fp8::cast_to_ue8m0;
+using device::fp8::pack_fp8;
 
 struct SiluMulQuantVarlenParams {
   const bf16_t* __restrict__ input;
@@ -279,9 +279,9 @@ struct SiluAndMulMaskedPostQuantKernel {
       const tvm::ffi::TensorView output,
       const tvm::ffi::TensorView output_scale,
       const tvm::ffi::TensorView masked_m,
-      const uint32_t topk,
+      const int32_t topk,
       const bool transposed,
-      const double swiglu_limit) {
+      const float swiglu_limit) {
     using namespace host;
 
     auto device = SymbolicDevice{};
@@ -295,10 +295,12 @@ struct SiluAndMulMaskedPostQuantKernel {
     TensorMatcher({E, T, D})  // input
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(input);
     TensorMatcher({E, T, N})  // output
         .with_dtype<fp8_e4m3_t>()
         .with_device(device)
+        .ensure_alignment(8)
         .verify(output);
     if (!transposed) {
       TensorMatcher({E, T, G})  //
@@ -306,7 +308,7 @@ struct SiluAndMulMaskedPostQuantKernel {
           .with_device(device)
           .verify(output_scale);
     } else {
-      RuntimeCheck(kScaleUE8M0, "transposed layout only supports scale_ue8m0=true");
+      CHECK_HOST(kScaleUE8M0);
       auto G_ = SymbolicSize{"G // 4"};
       TensorMatcher({E, G_, T})  //
           .with_dtype<int32_t>()
@@ -321,30 +323,30 @@ struct SiluAndMulMaskedPostQuantKernel {
 
     const auto num_experts = static_cast<uint32_t>(E.unwrap());
     const auto num_tokens = static_cast<uint32_t>(T.unwrap());
-    const auto num_groups = static_cast<uint32_t>(G.unwrap());
     const auto hidden_dim = N.unwrap();
 
-    RuntimeCheck(D.unwrap() == 2 * hidden_dim, "invalid dimension");
-    RuntimeCheck(hidden_dim % kGroupSize == 0);
-    RuntimeCheck(num_experts <= kMaxExperts, "num_experts exceeds maximum (256)");
-    RuntimeCheck(num_groups * kGroupSize == hidden_dim, "invalid num_groups");
+    CHECK_HOST(hidden_dim > 0 && hidden_dim % kGroupSize == 0) << hidden_dim;
+    CHECK_HOST(D.unwrap() == 2 * hidden_dim) << D.unwrap() << ' ' << hidden_dim;
+    CHECK_HOST(num_experts <= kMaxExperts) << num_experts;
+    CHECK_HOST(G.unwrap() * kGroupSize == hidden_dim) << G.unwrap() << ' ' << hidden_dim;
+    CHECK_HOST(topk > 0) << topk;
 
     const auto params = SiluMulQuantVarlenParams{
         .input = static_cast<const bf16_t*>(input.data_ptr()),
         .output = static_cast<fp8_e4m3_t*>(output.data_ptr()),
         .output_scale = static_cast<float*>(output_scale.data_ptr()),
         .masked_m = static_cast<const int32_t*>(masked_m.data_ptr()),
-        .swiglu_limit = static_cast<float>(swiglu_limit),
+        .swiglu_limit = swiglu_limit,
         .hidden_dim = hidden_dim,
         .num_tokens = num_tokens,
         .num_experts = num_experts,
-        .max_rows = num_tokens * topk,
+        .max_rows = num_tokens * static_cast<uint32_t>(topk),
     };
 
     const auto num_threads = static_cast<uint32_t>(hidden_dim / 8);
-    RuntimeCheck(num_threads % device::kWarpThreads == 0);
-    RuntimeCheck(num_threads <= kMaxThreads, "hidden_dim / 8 exceeds 1024 threads");
-    RuntimeCheck(num_threads >= num_experts);
+    CHECK_HOST(num_threads % device::kWarpThreads == 0) << num_threads;
+    CHECK_HOST(num_threads <= kMaxThreads) << num_threads;
+    CHECK_HOST(num_threads >= num_experts) << num_threads << ' ' << num_experts;
     const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
     const auto num_blocks = transposed ? num_sm * blocks_per_sm<kernel_transposed>(num_threads)
                                        : num_sm * blocks_per_sm<kernel_normal>(num_threads);
@@ -376,7 +378,7 @@ template <typename DType, bool kUsePDL>
 struct SiluAndMulClampKernel {
   static constexpr auto kernel = silu_mul_clamp_kernel<DType, kUsePDL>;
 
-  static void run(const tvm::ffi::TensorView input, const tvm::ffi::TensorView output, const double swiglu_limit) {
+  static void run(const tvm::ffi::TensorView input, const tvm::ffi::TensorView output, const float swiglu_limit) {
     using namespace host;
 
     auto device = SymbolicDevice{};
@@ -388,19 +390,21 @@ struct SiluAndMulClampKernel {
     TensorMatcher({M, D})  // input  (gate || up)
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(input);
     TensorMatcher({M, H})  // output
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(output);
-    RuntimeCheck(D.unwrap() == 2 * H.unwrap(), "input last dim must be 2 * output last dim");
+    CHECK_HOST(D.unwrap() == 2 * H.unwrap()) << D.unwrap() << ' ' << H.unwrap();
 
     constexpr uint32_t kVecSize = 16 / sizeof(DType);
     const auto out_dim = static_cast<uint32_t>(H.unwrap());
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
-    RuntimeCheck(out_dim > 0, "out_dim must be positive");
-    RuntimeCheck(out_dim % kVecSize == 0, "out_dim must be divisible by vector size");
+    CHECK_HOST(out_dim > 0 && out_dim % kVecSize == 0) << out_dim;
     if (num_tokens == 0) return;
+
     const auto out_vecs = out_dim / kVecSize;
     uint32_t rows_per_block = 1u;
     if (out_vecs <= 128u) {
@@ -414,7 +418,7 @@ struct SiluAndMulClampKernel {
     const auto params = SiluAndMulClampParams{
         .input = input.data_ptr(),
         .output = output.data_ptr(),
-        .swiglu_limit = static_cast<float>(swiglu_limit),
+        .swiglu_limit = swiglu_limit,
         .num_tokens = num_tokens,
         .out_vecs = out_vecs,
     };
@@ -573,7 +577,7 @@ struct SiluAndMulContigPostQuantKernel {
       const tvm::ffi::TensorView output,
       const tvm::ffi::TensorView output_scale,
       const bool transposed,
-      const double swiglu_limit) {
+      const float swiglu_limit) {
     using namespace host;
 
     auto device = SymbolicDevice{};
@@ -586,17 +590,18 @@ struct SiluAndMulContigPostQuantKernel {
     TensorMatcher({M, D})  // input (gate/up, natural or gran=8 interleaved on last dim)
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(input);
     TensorMatcher({M, N})  // fp8 output
         .with_dtype<fp8_e4m3_t>()
         .with_device(device)
+        .ensure_alignment(8)
         .verify(output);
 
     const auto hidden_dim = N.unwrap();
-    RuntimeCheck(D.unwrap() == 2 * hidden_dim, "invalid dimension");
-    RuntimeCheck(hidden_dim % kGroupSize == 0);
+    CHECK_HOST(hidden_dim > 0 && hidden_dim % kGroupSize == 0) << hidden_dim;
+    CHECK_HOST(D.unwrap() == 2 * hidden_dim) << D.unwrap() << ' ' << hidden_dim;
     const auto num_groups = static_cast<uint32_t>(hidden_dim / kGroupSize);
-    RuntimeCheck(hidden_dim > 0, "hidden_dim must be positive");
 
     uint32_t scale_row_stride_int32 = 0;
     uint32_t scale_stride_m = num_groups;
@@ -610,14 +615,13 @@ struct SiluAndMulContigPostQuantKernel {
           .with_dtype<fp32_t>()
           .with_device(device)
           .verify(output_scale);
-      RuntimeCheck(
-          output_scale.is_contiguous() || (SM.unwrap() == 1 && SG.unwrap() >= M.unwrap()),
-          "invalid FP32 scale strides");
+      CHECK_HOST(output_scale.is_contiguous() || (SM.unwrap() == 1 && SG.unwrap() >= M.unwrap()))
+          << SM.unwrap() << ' ' << SG.unwrap();
       scale_stride_m = static_cast<uint32_t>(SM.unwrap());
       scale_stride_g = static_cast<uint32_t>(SG.unwrap());
     } else {
-      RuntimeCheck(kScaleUE8M0, "transposed layout only supports scale_ue8m0=true");
-      RuntimeCheck(num_groups % 4 == 0, "transposed layout requires num_groups % 4 == 0");
+      CHECK_HOST(kScaleUE8M0);
+      CHECK_HOST(num_groups % 4 == 0) << num_groups;
       auto G_ = SymbolicSize{"G // 4"};
       G_.set_value(num_groups / 4);
       auto M_pad = SymbolicSize{"M padded"};
@@ -626,6 +630,7 @@ struct SiluAndMulContigPostQuantKernel {
           .with_dtype<int32_t>()
           .with_device(device)
           .verify(output_scale);
+      CHECK_HOST(M_pad.unwrap() >= M.unwrap()) << M_pad.unwrap() << ' ' << M.unwrap();
       scale_row_stride_int32 = static_cast<uint32_t>(M_pad.unwrap());
     }
 
@@ -635,7 +640,7 @@ struct SiluAndMulContigPostQuantKernel {
         .input = static_cast<const bf16_t*>(input.data_ptr()),
         .output = static_cast<fp8_e4m3_t*>(output.data_ptr()),
         .output_scale = static_cast<float*>(output_scale.data_ptr()),
-        .swiglu_limit = static_cast<float>(swiglu_limit),
+        .swiglu_limit = swiglu_limit,
         .hidden_dim = hidden_dim,
         .num_tokens = num_tokens,
         .scale_row_stride_int32 = scale_row_stride_int32,
@@ -644,9 +649,9 @@ struct SiluAndMulContigPostQuantKernel {
     };
 
     const auto threads_per_row = hidden_dim / 8;
-    RuntimeCheck(threads_per_row % device::kWarpThreads == 0);
+    CHECK_HOST(threads_per_row % device::kWarpThreads == 0) << threads_per_row;
     const auto num_threads = threads_per_row * kRowsPerCTA;
-    RuntimeCheck(num_threads <= 1024);
+    CHECK_HOST(num_threads <= 1024) << num_threads;
     if (num_tokens == 0) return;
     const auto kernel = transposed ? kernel_transposed : kernel_normal;
     LaunchKernel(host::div_ceil(num_tokens, kRowsPerCTA), num_threads, device.unwrap())  //

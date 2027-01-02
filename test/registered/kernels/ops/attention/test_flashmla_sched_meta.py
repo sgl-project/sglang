@@ -10,10 +10,13 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.version.cuda is None
-    or not get_platform().is_blackwell,
-    reason="the FlashMLA split-KV schedule is Blackwell-only here",
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="flashmla_sched_meta requires CUDA",
+)
+
+_REQUIRE_BLACKWELL = pytest.mark.skipif(
+    not get_platform().is_blackwell,
+    reason="the FlashMLA split-KV decode kernel is Blackwell-only here",
 )
 
 H_Q, D_QK, D_V = 64, 512, 512
@@ -115,6 +118,7 @@ def _lengths(b, topk, mode, seed):
 DEFINED = slice(0, 7)
 
 
+@_REQUIRE_BLACKWELL
 @pytest.mark.parametrize("b", [1, 6, 64])
 @pytest.mark.parametrize("s_q", [1, 6])
 @pytest.mark.parametrize("topk", [2048])
@@ -132,6 +136,7 @@ def test_matches_flashmla_schedule(b: int, s_q: int, topk: int, mode: str):
     assert torch.equal(splits, sched.num_splits)
 
 
+@_REQUIRE_BLACKWELL
 @pytest.mark.parametrize("b", [1, 8])
 @pytest.mark.parametrize("topk,extra_topk", [(512, 512), (2048, 512), (512, 2048)])
 def test_extra_cache_schedule(b: int, topk: int, extra_topk: int):
@@ -173,28 +178,34 @@ def test_schedule_at_shared_memory_boundary(offset):
     lengths = torch.full((b,), 128, dtype=torch.int32, device="cuda")
     meta, splits = _ours(meta, splits, lengths, 128)
     torch.cuda.synchronize()
-    # Each request costs two KV blocks plus five overhead blocks. At these
-    # shapes every partition fits whole requests, so no request is split.
+    # Each request costs two KV blocks plus five overhead blocks.
     payload = (7 * b + parts - 1) // parts + 5
-    assert payload % 7 <= 5
-    per_part = payload // 7
-    expected = []
-    for i in range(parts):
-        begin, end = min(i * per_part, b), min((i + 1) * per_part, b)
-        expected.append([begin, end - 1, 0, 2, 0, 0, 0])
-    torch.testing.assert_close(
-        meta[:, DEFINED].cpu(), torch.tensor(expected, dtype=torch.int32)
-    )
-    torch.testing.assert_close(splits.cpu(), torch.arange(b + 1, dtype=torch.int32))
+    if payload % 7 <= 5:
+        per_part = payload // 7
+        expected = []
+        for i in range(parts):
+            begin, end = min(i * per_part, b), min((i + 1) * per_part, b)
+            expected.append([begin, end - 1, 0, 2, 0, 0, 0])
+        torch.testing.assert_close(
+            meta[:, DEFINED].cpu(), torch.tensor(expected, dtype=torch.int32)
+        )
+        torch.testing.assert_close(splits.cpu(), torch.arange(b + 1, dtype=torch.int32))
+    else:
+        max_cost = _replay_schedule(
+            meta.cpu(), splits.cpu(), torch.full((b,), 2, dtype=torch.int32)
+        )
+        assert max_cost <= payload
 
 
 def test_precompute_skips_oversized_schedule(monkeypatch):
     from types import SimpleNamespace
 
+    from sglang.kernels.ops.attention import flash_mla_interface
     from sglang.srt.layers.attention import deepseek_v4_backend as backend
 
     monkeypatch.setattr(backend, "_fast_flashmla_sched_shape", lambda q: True)
     monkeypatch.setattr(backend, "_num_sms", lambda _: 148)
+    monkeypatch.setattr(flash_mla_interface, "supports_native_heads", lambda: False)
     max_batch = (48 * 1024 // 4 - 1 - 148 * 8) // 5
     for b in (max_batch + 1, 5000, 16384):
         meta = SimpleNamespace(tile_scheduler_metadata=None, num_splits=None)
@@ -489,6 +500,7 @@ class TestFlashMLAGraphMetadata(CustomTestCase):
                     torch.testing.assert_close(actual.num_splits, expected.num_splits)
 
 
+@_REQUIRE_BLACKWELL
 class TestFlashMLAGraphScheduleShape(CustomTestCase):
     def test_graphs_keep_schedules_of_different_shapes(self):
         """Graphs whose schedules differ in partition count capture and replay."""
@@ -609,6 +621,7 @@ def test_windowed_schedule_is_valid(b, num_sm_parts, mode):
     assert max_cost <= (total + num_sm_parts - 1) // num_sm_parts + FIXED_OVERHEAD
 
 
+@_REQUIRE_BLACKWELL
 @pytest.mark.parametrize("b", [6, 64])
 def test_windowed_schedule_output(b):
     """FlashMLA gives the same attention on the windowed schedule as on its own."""

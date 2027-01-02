@@ -2,14 +2,15 @@ from typing import Literal, Optional, Union
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
+    empty_sentinel,
     is_arch_support_pdl,
     is_hip_runtime,
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_gfx95_supported
 
 from .kv_layout import KVLayout
 from .utils import make_name
@@ -32,6 +33,13 @@ def _jit_fused_store_module(
     page_size: int,
     layout: KVLayout,
 ):
+    arch = current_arch()
+    if (
+        arch.hip is not None
+        and layout is not KVLayout.V4
+        and "gfx95" not in arch.hip.gcn_arch
+    ):
+        raise RuntimeError("V4.1 KV stores on HIP require gfx950")
     if name == "flashmla":
         args = make_cpp_args(
             input_dtype, index_dtype, page_size, layout.cpp_name, is_arch_support_pdl()
@@ -39,10 +47,12 @@ def _jit_fused_store_module(
         # The V4 layout keeps its RoPE dims in bf16 and has no in-kernel RoPE.
         cname = "FlashMLA"
         wrappers = ["run"] if layout is KVLayout.V4 else ["run", "run_rope"]
-    else:
+    elif name == "indexer":
         assert layout is KVLayout.V4, "only the FlashMLA cache has V4.1 layouts"
         args = make_cpp_args(input_dtype, index_dtype, page_size, is_arch_support_pdl())
         cname, wrappers = "Indexer", ["run"]
+    else:
+        raise ValueError(f"unknown store type {name!r}")
     kernel_class = f"FusedStoreCache{cname}Kernel<{args}>"
     return load_jit(
         make_name("store_" + name),
@@ -56,9 +66,10 @@ def get_paged_mqa_logits_metadata(seq_lens: torch.Tensor, page_size: int, num_sm
     # The schedule only depends on the sequence lengths (256-token splits), not
     # on the page size.
     assert page_size in (64, 128), page_size
-    seq_lens = seq_lens.view(-1).to(torch.int32)
+    if seq_lens.ndim == 2 and seq_lens.shape[1] == 1:
+        seq_lens = seq_lens.squeeze(-1)
     bs = int(seq_lens.shape[0])
-    metadata = seq_lens.new_empty(num_sm + 1, 2)
+    metadata = seq_lens.new_empty((num_sm + 1, 2), dtype=torch.int32)
     # Workspace for the multi-block path; kMBTileSize must match the .cuh.
     if bs > 2048:
         kMBTileSize = 4096
@@ -66,7 +77,7 @@ def get_paged_mqa_logits_metadata(seq_lens: torch.Tensor, page_size: int, num_sm
             bs + (bs + kMBTileSize - 1) // kMBTileSize, dtype=torch.int32
         )
     else:
-        workspace = seq_lens.new_empty(0, dtype=torch.int32)
+        workspace = empty_sentinel(seq_lens.device, torch.int32)
     module = _jit_metadata_module()
     module.run(seq_lens, metadata, workspace)
     return metadata
@@ -102,9 +113,6 @@ def fused_store_cache(
 
         triton_fused_store_cache(input, cache, indices, page_size=page_size, type=type)
     else:
-        assert not is_hip_runtime() or is_gfx95_supported(), (
-            "V4.1 KV stores on HIP require gfx950"
-        )
         module = _jit_fused_store_module(
             name=type,
             input_dtype=input.dtype,
@@ -117,5 +125,7 @@ def fused_store_cache(
         else:
             assert layout is not KVLayout.V4, "the V4 layout has no in-kernel RoPE"
             if freqs_cis.is_complex():
-                freqs_cis = torch.view_as_real(freqs_cis).flatten(-2)
-            module.run_rope(input, cache, indices, freqs_cis.contiguous())
+                freqs_cis = torch.view_as_real(freqs_cis).view(
+                    *freqs_cis.shape[:-1], freqs_cis.shape[-1] * 2
+                )
+            module.run_rope(input, cache, indices, freqs_cis)

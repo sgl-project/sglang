@@ -3,8 +3,8 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
+#include <sgl_kernel/utils.cuh>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -255,11 +255,13 @@ struct OnlineC128MTPWritePrefixKernel {
     TensorMatcher({-1, kHeadDim * 3}).with_dtype<BufferFloat>().with_device(device).verify(state);
 
     if (layer_bs <= 0) return;
-    RuntimeCheck(num_verify_tokens > 0 && num_verify_tokens <= 8, "unsupported num_verify_tokens=", num_verify_tokens);
-    RuntimeCheck(state_slot_stride > 0, "state_slot_stride must be positive");
-    RuntimeCheck(layer_bs <= seq_lens.shape()[0], "layer_bs exceeds seq_lens rows");
-    RuntimeCheck(layer_bs <= req_pool_indices.shape()[0], "layer_bs exceeds req_pool_indices rows");
-    RuntimeCheck(layer_bs * num_verify_tokens <= kv_score_input.shape()[0], "kv_score_input is too small");
+    CHECK_HOST(num_verify_tokens > 0 && num_verify_tokens <= 8) << num_verify_tokens;
+    CHECK_HOST(state_slot_stride > 0) << state_slot_stride;
+    CHECK_HOST(layer_bs <= seq_lens.size(0)) << layer_bs << ' ' << seq_lens.size(0);
+    CHECK_HOST(layer_bs <= req_pool_indices.size(0)) << layer_bs << ' ' << req_pool_indices.size(0);
+    CHECK_HOST(layer_bs <= kv_score_input.size(0) / num_verify_tokens) << layer_bs << ' ' << kv_score_input.size(0);
+    CHECK_HOST(state_slot_stride <= state.size(0) / (num_verify_tokens + 1))
+        << state_slot_stride << ' ' << state.size(0);
 
     launch(
         kv_score_input,
@@ -294,12 +296,13 @@ struct OnlineC128MTPMarkPendingKernel {
         .max_num_reqs = max_num_reqs,
     };
 
-    constexpr uint32_t kThreads = 256;
-    const uint32_t clear_blocks = host::div_ceil(static_cast<uint32_t>(max_num_reqs), kThreads);
-    LaunchKernel(clear_blocks, kThreads, device)(
+    constexpr int64_t kThreads = 256;
+    const auto clear_blocks = static_cast<uint32_t>(host::div_ceil(max_num_reqs, kThreads));
+    LaunchKernel(clear_blocks, static_cast<uint32_t>(kThreads), device)(
         online_c128_mtp_clear_all_pending_kernel, params.pending_seq_lens, max_num_reqs);
-    const uint32_t mark_blocks = host::div_ceil(static_cast<uint32_t>(bs), kThreads);
-    LaunchKernel(mark_blocks, kThreads, device)(online_c128_mtp_mark_pending_kernel<TSeq, TReq>, params);
+    const auto mark_blocks = static_cast<uint32_t>(host::div_ceil(bs, kThreads));
+    LaunchKernel(mark_blocks, static_cast<uint32_t>(kThreads), device)(
+        online_c128_mtp_mark_pending_kernel<TSeq, TReq>, params);
   }
 
   static void
@@ -318,9 +321,10 @@ struct OnlineC128MTPMarkPendingKernel {
     TensorMatcher({-1}).with_dtype<int64_t>().with_device(device).verify(pending_seq_lens);
 
     if (bs <= 0) return;
-    RuntimeCheck(bs <= seq_lens.shape()[0], "bs exceeds seq_lens rows");
-    RuntimeCheck(bs <= req_pool_indices.shape()[0], "bs exceeds req_pool_indices rows");
-    RuntimeCheck(max_num_reqs <= pending_seq_lens.shape()[0], "max_num_reqs exceeds pending rows");
+    CHECK_HOST(max_num_reqs > 0) << max_num_reqs;
+    CHECK_HOST(bs <= seq_lens.size(0)) << bs << ' ' << seq_lens.size(0);
+    CHECK_HOST(bs <= req_pool_indices.size(0)) << bs << ' ' << req_pool_indices.size(0);
+    CHECK_HOST(max_num_reqs <= pending_seq_lens.size(0)) << max_num_reqs << ' ' << pending_seq_lens.size(0);
 
     launch(seq_lens, req_pool_indices, pending_seq_lens, bs, max_num_reqs, device.unwrap());
   }
@@ -382,11 +386,15 @@ struct OnlineC128MTPCommitPendingKernel {
     TensorMatcher({-1, kHeadDim * 3}).with_dtype<BufferFloat>().with_device(device).verify(state);
 
     if (cur_bs <= 0) return;
-    RuntimeCheck(num_verify_tokens > 0 && num_verify_tokens <= 8, "unsupported num_verify_tokens=", num_verify_tokens);
-    RuntimeCheck(state_slot_stride > 0, "state_slot_stride must be positive");
-    RuntimeCheck(cur_bs <= cur_seq_lens.shape()[0], "cur_bs exceeds seq_lens rows");
-    RuntimeCheck(cur_bs <= cur_req_pool_indices.shape()[0], "cur_bs exceeds req rows");
-    RuntimeCheck(max_num_reqs <= pending_seq_lens.shape()[0], "max_num_reqs exceeds pending rows");
+    CHECK_HOST(num_verify_tokens > 0 && num_verify_tokens <= 8) << num_verify_tokens;
+    CHECK_HOST(state_slot_stride > 0) << state_slot_stride;
+    CHECK_HOST(max_num_reqs > 0) << max_num_reqs;
+    CHECK_HOST(cur_bs <= cur_seq_lens.size(0)) << cur_bs << ' ' << cur_seq_lens.size(0);
+    CHECK_HOST(cur_bs <= cur_req_pool_indices.size(0)) << cur_bs << ' ' << cur_req_pool_indices.size(0);
+    CHECK_HOST(max_num_reqs <= pending_seq_lens.size(0)) << max_num_reqs << ' ' << pending_seq_lens.size(0);
+    CHECK_HOST(max_num_reqs <= state_slot_stride) << max_num_reqs << ' ' << state_slot_stride;
+    CHECK_HOST(max_num_reqs <= state.size(0) && state_slot_stride <= (state.size(0) - max_num_reqs) / num_verify_tokens)
+        << state.size(0) << ' ' << state_slot_stride;
 
     launch(
         cur_seq_lens,

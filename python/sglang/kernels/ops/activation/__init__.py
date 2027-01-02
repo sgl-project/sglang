@@ -252,7 +252,7 @@ for _fn in ("silu_and_mul_clamp", "silu_and_mul_contig_post_quant"):
     register_op(
         f"activation.{_fn}",
         KernelBackend.JIT,
-        spec.CUDA_OR_HIP,
+        spec.CUDA_ONLY,
         module="silu_and_mul_clamp",
     )
 del _fn
