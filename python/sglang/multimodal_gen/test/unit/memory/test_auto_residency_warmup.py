@@ -30,7 +30,6 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     AutoResidencyReq,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import (
-    GPUWorker,
     fit_auto_residency_probe,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
@@ -66,6 +65,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
+    repeated_residency_components,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
@@ -535,7 +535,7 @@ def test_undeclared_video_model_fits_calls_and_timing_from_blackbox_probe():
         target_units=target_units,
         target_num_inference_steps=50,
     )
-    repeated = GPUWorker._repeated_residency_components(
+    repeated = repeated_residency_components(
         records=records,
         layerwise_layer_uses=uses,
         measured_component_stages=component_stages,

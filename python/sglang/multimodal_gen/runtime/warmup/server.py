@@ -495,6 +495,27 @@ async def _warm_all_replicas(
             raise result
 
 
+def _prepare_client_warmup_reqs(
+    server_args: ServerArgs,
+    *,
+    rewarm: bool = False,
+    step_limit: int | None = None,
+) -> list[Req]:
+    warmup_input_path = None
+    if should_include_warmup_image(server_args, server_based_warmup=True):
+        warmup_input_path = prepare_warmup_image_path(server_args)
+    warmup_audio_path = None
+    if should_include_warmup_audio(server_args):
+        warmup_audio_path = prepare_warmup_audio_path(server_args)
+    return build_client_warmup_reqs(
+        server_args,
+        warmup_input_path=warmup_input_path,
+        warmup_audio_path=warmup_audio_path,
+        rewarm=rewarm,
+        step_limit=step_limit,
+    )
+
+
 async def run_async_client_warmup(
     server_args: ServerArgs,
     forward: Callable[..., Awaitable[OutputBatch]],
@@ -511,19 +532,8 @@ async def run_async_client_warmup(
     """
     warmup_reqs: list[Req] = []
     try:
-        warmup_input_path = None
-        if should_include_warmup_image(server_args, server_based_warmup=True):
-            warmup_input_path = prepare_warmup_image_path(server_args)
-        warmup_audio_path = None
-        if should_include_warmup_audio(server_args):
-            warmup_audio_path = prepare_warmup_audio_path(server_args)
-
-        warmup_reqs = build_client_warmup_reqs(
-            server_args,
-            warmup_input_path=warmup_input_path,
-            warmup_audio_path=warmup_audio_path,
-            rewarm=rewarm,
-            step_limit=step_limit,
+        warmup_reqs = _prepare_client_warmup_reqs(
+            server_args, rewarm=rewarm, step_limit=step_limit
         )
         if _should_check_calibration_cache(server_args, warmup_reqs, rewarm=rewarm):
             await _warm_all_replicas(server_args, forward, warmup_reqs[:1])
@@ -571,18 +581,7 @@ def run_sync_client_warmup(
     """Warm every replica with the full request list; see the async variant."""
     warmup_reqs: list[Req] = []
     try:
-        warmup_input_path = None
-        if should_include_warmup_image(server_args, server_based_warmup=True):
-            warmup_input_path = prepare_warmup_image_path(server_args)
-        warmup_audio_path = None
-        if should_include_warmup_audio(server_args):
-            warmup_audio_path = prepare_warmup_audio_path(server_args)
-
-        warmup_reqs = build_client_warmup_reqs(
-            server_args,
-            warmup_input_path=warmup_input_path,
-            warmup_audio_path=warmup_audio_path,
-        )
+        warmup_reqs = _prepare_client_warmup_reqs(server_args)
         replicas = range(len(server_args.scheduler_endpoints))
         # leaving the pool waits for every replica, so a failed one does not leave
         # its siblings warming in the background

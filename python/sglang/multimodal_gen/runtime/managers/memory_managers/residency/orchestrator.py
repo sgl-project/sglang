@@ -64,6 +64,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     residency_device_growth_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    prefer_covering_records,
     resolve_default_workload,
     resolve_measured_default_workload,
 )
@@ -108,17 +109,14 @@ def probe_total_duration_ns(
     primary (larger) step count and the fastest repeat at that point so a
     warm repeat replaces a cold first forward.
     """
-    successful = [
-        record
-        for record in records
-        if record.succeeded and record.total_duration_ms > 0
-    ]
-    if target_units is not None:
-        at_target = [
-            record for record in successful if record.workload_units() >= target_units
-        ]
-        if at_target:
-            successful = at_target
+    successful = prefer_covering_records(
+        [
+            record
+            for record in records
+            if record.succeeded and record.total_duration_ms > 0
+        ],
+        target_units,
+    )
     if not successful:
         return 0
     max_units = max(record.workload_units() for record in successful)
@@ -618,24 +616,43 @@ class AutoResidencyController:
             )
 
     @staticmethod
+    def _validation_duration_pair(
+        report: RankResidencyReport,
+    ) -> tuple[int, int, bool] | None:
+        if report.reference_probe_duration_ns > 0 and report.probe_duration_ns > 0:
+            return (
+                report.reference_probe_duration_ns,
+                report.probe_duration_ns,
+                True,
+            )
+        if (
+            report.estimated_request_duration_ns > 0
+            and report.measured_request_duration_ns > 0
+        ):
+            return (
+                report.estimated_request_duration_ns,
+                report.measured_request_duration_ns,
+                False,
+            )
+        return None
+
+    @classmethod
     def _find_duration_regression(
+        cls,
         reports: Sequence[RankResidencyReport],
     ) -> tuple[int, int, str] | None:
         regressions: list[tuple[int, int, int, str]] = []
         for report in reports:
-            if report.reference_probe_duration_ns > 0 and report.probe_duration_ns > 0:
-                reference_ns = report.reference_probe_duration_ns
-                measured_ns = report.probe_duration_ns
-                subject = "the probe's duration"
-            else:
-                reference_ns = report.estimated_request_duration_ns
-                measured_ns = report.measured_request_duration_ns
-                subject = "request duration"
+            pair = cls._validation_duration_pair(report)
+            if pair is None:
+                continue
+            reference_ns, measured_ns, is_probe = pair
+            subject = "the probe's duration" if is_probe else "request duration"
             tolerance_ns = max(
                 MIN_POST_ADJUSTMENT_REGRESSION_NS,
                 int(reference_ns * POST_ADJUSTMENT_REGRESSION_FRACTION),
             )
-            if reference_ns > 0 and measured_ns > reference_ns + tolerance_ns:
+            if measured_ns > reference_ns + tolerance_ns:
                 regressions.append(
                     (measured_ns - reference_ns, reference_ns, measured_ns, subject)
                 )
@@ -754,27 +771,12 @@ class AutoResidencyController:
     ) -> None:
         if short_validation:
             result = "full-shape minimum-step memory check passed"
-        elif (
-            local_report.reference_probe_duration_ns > 0
-            and local_report.probe_duration_ns > 0
-        ):
-            reference_ns = local_report.reference_probe_duration_ns
-            measured_ns = local_report.probe_duration_ns
+        elif (pair := self._validation_duration_pair(local_report)) is not None:
+            reference_ns, measured_ns, is_probe = pair
+            label = "probe wall time" if is_probe else "calibrated request estimate"
             change = (measured_ns - reference_ns) / reference_ns
             result = (
-                "probe wall time "
-                f"{reference_ns / 1e9:.2f}s -> {measured_ns / 1e9:.2f}s "
-                f"({change:+.1%})"
-            )
-        elif (
-            local_report.estimated_request_duration_ns > 0
-            and local_report.measured_request_duration_ns > 0
-        ):
-            reference_ns = local_report.estimated_request_duration_ns
-            measured_ns = local_report.measured_request_duration_ns
-            change = (measured_ns - reference_ns) / reference_ns
-            result = (
-                "calibrated request estimate "
+                f"{label} "
                 f"{reference_ns / 1e9:.2f}s -> {measured_ns / 1e9:.2f}s "
                 f"({change:+.1%})"
             )

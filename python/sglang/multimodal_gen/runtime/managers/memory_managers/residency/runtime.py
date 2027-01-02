@@ -152,6 +152,36 @@ def _full_device_weight_bytes_by_component(
     return full_weights
 
 
+def _untracked_gap_bytes(
+    estimated_peak: int | None, phase_peaks: Mapping[str, int]
+) -> int:
+    if phase_peaks and estimated_peak is not None:
+        return max(0, estimated_peak - max(phase_peaks.values()))
+    return 0
+
+
+def _phase_change_delta_bytes(
+    change: ResidencyTarget,
+    *,
+    active: Collection[str],
+    used: Collection[str],
+    prefetched: Collection[str],
+    full_weight_transitions: Collection[str],
+    current_mode: str,
+    full_device_weight_bytes: int,
+) -> int:
+    return candidate_phase_device_delta_bytes(
+        change,
+        present_components=active,
+        measured_components=active,
+        used_components=used,
+        prefetched_components=prefetched,
+        full_weight_transition_components=full_weight_transitions,
+        current_mode=current_mode,
+        full_device_weight_bytes=full_device_weight_bytes,
+    )
+
+
 def _rebase_runtime_report(
     report: RankResidencyReport,
     *,
@@ -165,24 +195,19 @@ def _rebase_runtime_report(
         active.update(calibrated_residents)
     full_weights = _full_device_weight_bytes_by_component(report)
     estimated_peak = report.estimated_peak_bytes
-    untracked_gap = (
-        max(0, estimated_peak - max(phase_peaks.values()))
-        if phase_peaks and estimated_peak is not None
-        else 0
-    )
+    untracked_gap = _untracked_gap_bytes(estimated_peak, phase_peaks)
 
     for runtime_round in applied_rounds:
         for change in runtime_round.plan.changes:
             name = change.component_name
             if phase_peaks:
                 for phase, (active, used, prefetched, fwt) in phase_sets.items():
-                    delta = candidate_phase_device_delta_bytes(
+                    delta = _phase_change_delta_bytes(
                         change,
-                        present_components=active,
-                        measured_components=active,
-                        used_components=used,
-                        prefetched_components=prefetched,
-                        full_weight_transition_components=fwt,
+                        active=active,
+                        used=used,
+                        prefetched=prefetched,
+                        full_weight_transitions=fwt,
                         current_mode=change.residency_mode,
                         full_device_weight_bytes=full_weights.get(name, 0),
                     )
@@ -235,11 +260,7 @@ def prepare_runtime_report(
         calibrated_residents=calibrated_residents,
         applied_rounds=applied_rounds,
     )
-    untracked_gap = (
-        max(0, estimated_peak - max(phase_peaks.values()))
-        if phase_peaks and estimated_peak is not None
-        else 0
-    )
+    untracked_gap = _untracked_gap_bytes(estimated_peak, phase_peaks)
     target_phases = _target_phases(phase_peaks, constrained_phases)
     max_target_peak = (
         max(phase_peaks[phase] for phase in target_phases)
@@ -314,13 +335,12 @@ def plan_peak_vram_savings_bytes(
         else:
             active, used, prefetched, fwt = _phase_components(report, phase)
             delta = sum(
-                candidate_phase_device_delta_bytes(
+                _phase_change_delta_bytes(
                     change,
-                    present_components=active,
-                    measured_components=active,
-                    used_components=used,
-                    prefetched_components=prefetched,
-                    full_weight_transition_components=fwt,
+                    active=active,
+                    used=used,
+                    prefetched=prefetched,
+                    full_weight_transitions=fwt,
                     current_mode=current_modes.get(
                         change.component_name, change.residency_mode
                     ),
