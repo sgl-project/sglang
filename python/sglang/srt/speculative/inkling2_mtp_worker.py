@@ -54,8 +54,6 @@ class Inkling2MTPWorker(DSparkWorkerV2):
         if get_disagg().disaggregation_mode != "null":
             raise ValueError("Inkling2 MTP does not support disaggregated serving")
         super().__init__(*args, **kwargs)
-        with draft_model_scope():
-            self.draft_model.set_block_size(self.query_token_num)
 
     def _resolve_target_embed_tokens(self, target_model):
         return target_model.get_draft_input_embeddings()

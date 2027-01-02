@@ -82,7 +82,9 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_num_draft_tokens: A[
         Optional[int],
-        "The number of tokens sampled from the draft model in Speculative Decoding.",
+        "The number of tokens sampled from the draft model in Speculative Decoding. "
+        "DSPARK: the verify window, gamma + 1; a value from 2 up to the checkpoint's "
+        "gamma + 1 drafts a shorter block.",
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],
