@@ -135,6 +135,8 @@ from sglang.srt.entrypoints.search.web_tools import (
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from sglang.srt.function_call.kimik3_detector import KimiK3Detector
+from sglang.srt.function_call.kimik3_format import strip_response_markers
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
@@ -145,6 +147,7 @@ from sglang.srt.parser.response_template import (
 from sglang.srt.runtime_context import get_disagg, get_serving
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
+    set_request_section_stop,
 )
 from sglang.srt.utils import random_uuid
 from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
@@ -1307,6 +1310,18 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        request._response_parser_thinking_end = (
+            chat_request._response_parser_thinking_end
+        )
+        request._response_parser_answer_excludes_calls = (
+            chat_request._response_parser_answer_excludes_calls
+        )
+        request._response_parser_json_answer_channel = (
+            chat_request._response_parser_json_answer_channel
+        )
+        request._response_parser_answer_after_thinking = (
+            chat_request._response_parser_answer_after_thinking
+        )
         if self.uses_qwen4_thinking_kwargs:
             request._enable_thinking_from_effort = False
             request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
@@ -1738,6 +1753,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         """The reasoning, content and calls, and the indices of calls the
         output cut off."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
+        response_unwrapped = False
         inline_reasoning_prefix = ""
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
@@ -1757,6 +1773,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 final_output, finish_reason=finish_reason
             )
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
+            response_unwrapped = (
+                self.reasoning_parser == "kimi_k3"
+                and not request._response_parser_json_answer_channel
+            )
         else:
             reasoning_content = None
             content = final_output
@@ -1791,12 +1811,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                thinking_end=request._response_parser_thinking_end,
+                answer_excludes_calls=request._response_parser_answer_excludes_calls,
+                # As in streaming: the JSON-answer detector decides whether an
+                # empty response before the tools opener is a call turn.
+                json_answer_channel=request._response_parser_json_answer_channel,
+                json_answer_after_thinking=(
+                    request._response_parser_answer_after_thinking
+                ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
+            answers = parser.answers_without_calls(content)
+            content = parser.strip_thinking(content)
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
-            if should_try_native and parser.has_tool_call(content):
+            if should_try_native and not answers and parser.has_tool_call(content):
                 try:
                     content, calls = parser.parse_non_stream(
                         content, preserve_incomplete=True
@@ -3320,6 +3350,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 constrained=grammar_holds_calls(
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
+                ),
+                thinking_end=request._response_parser_thinking_end,
+                answer_excludes_calls=request._response_parser_answer_excludes_calls,
+                json_answer_channel=request._response_parser_json_answer_channel,
+                json_answer_after_thinking=(
+                    request._response_parser_answer_after_thinking
                 ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",

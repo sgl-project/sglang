@@ -1,6 +1,6 @@
 import inspect
 import re
-from typing import Dict, Iterable, List, Optional, Tuple, Type
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
@@ -93,12 +93,14 @@ class BaseReasoningFormatDetector:
         reasoning_default: str = "always",
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
+        extra_tool_start_tokens: Sequence[str] = (),
         eos_implies_content: bool = True,
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
         self.think_excluded_tokens = think_excluded_tokens
         self.tool_start_token = tool_start_token
+        self.extra_tool_start_tokens = tuple(extra_tool_start_tokens)
         # Only a tool_start_token that begins a line interrupts reasoning, so
         # the model mentioning the tag mid-sentence does not end the block.
         self.tool_start_at_line_start = tool_start_at_line_start
@@ -1014,6 +1016,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        keep_response_markers: bool = False,
     ):
         # strict-thinking flattens these to single token ids, so the full marker
         # "<|open|>response<|sep|>" is inexpressible. The bare name works: it
@@ -1037,15 +1040,22 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             # XTML channel markers, not EOS alone, identify skipped thinking.
             eos_implies_content=False,
             tool_start_token=TOOLS_OPEN,
+            extra_tool_start_tokens=(RESPONSE_OPEN,),
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             reasoning_default="thinking",
         )
+        # A bare closer turns the reasoning into the answer; a grammar that
+        # constrains the answer must not let it through unchecked.
+        self.unclosed_think_answer_end = RESPONSE_CLOSE
         # Unlike the base class, K3 cannot use `normal_text == ""` alone:
         # skipped-think and truncated marker-free reasoning end up identical.
         self._force_nonempty_content = force_nonempty_content
         self._reasoning_done = False
-        self._tools_passthrough = False
+        # A JSON answer goes to the tool-call detector still framed: only it can
+        # tell the closing marker from one quoted in a JSON string.
+        self._keep_response_markers = keep_response_markers
+        self._tools_passthrough = keep_response_markers
         self._stream_text = ""
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
@@ -1064,6 +1074,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return ((TOOLS_OPEN, False), (RESPONSE_OPEN, True))
 
     def _clean_content(self, text: str) -> str:
+        if self._keep_response_markers:
+            return text
         tools_idx = text.find(TOOLS_OPEN)
         if tools_idx != -1:
             return strip_response_wrappers(text[:tools_idx]) + text[tools_idx:]
@@ -1200,7 +1212,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
                 self._in_reasoning = False
                 self._reasoning_done = True
                 self._streamed_reasoning.clear()
-                self._tools_passthrough = buf.startswith(
+                self._tools_passthrough |= buf.startswith(
                     self.tool_start_token, channel_idx
                 )
                 return StreamingParseResult(
@@ -3014,6 +3026,11 @@ class ReasoningParser:
             in inspect.signature(detector_class).parameters
         ):
             kwargs["prompt_closed_reasoning"] = True
+
+        if detector_class is KimiK3Detector:
+            kwargs["keep_response_markers"] = getattr(
+                request, "_response_parser_json_answer_channel", False
+            )
 
         if tool_call_parser_active:
             sig = inspect.signature(detector_class)
