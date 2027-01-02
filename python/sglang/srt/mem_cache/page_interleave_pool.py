@@ -28,9 +28,8 @@ scratch slot laid out ``[prefix region | chunk region | trash page]``:
   owners of a cached prefix's pages are exactly cyclic, so per-rank owned
   counts differ by <= 1: each rank packs its own prefix pages in local-page
   order, padded to ``ceil(prefix_pages / N)`` pages with the (never
-  referenced) trash page, into its block of the slot on a dedicated side
-  stream — a *regular* in-place allgather, owner-major output, no reorder
-  pass.
+  referenced) trash page, into its block of the slot — a *regular* in-place
+  allgather, owner-major output, no reorder pass.
 - Multicast gather (single-node shard groups on GPUs with CUDA multicast):
   both slots are carved out of one PyTorch symmetric-memory buffer, and
   ``MulticastAllGather`` copies each rank's block to its place on every rank
@@ -193,6 +192,8 @@ class _ScratchSlot:
         self.ready = device_module.Event()
         self.ticket: Optional[int] = None
         self.resident_key: Optional[Tuple[int, int]] = None
+        # (resident_key, stream) of the last gather wait.
+        self.waited = None
 
 
 class PageInterleaveKVPoolMixin:
@@ -247,9 +248,12 @@ class PageInterleaveKVPoolMixin:
                 device=device,
             ):
                 multicast_device = device
-        # Packs this rank's block off the compute stream (and runs the NCCL
-        # gather without multicast).
+        # Runs the NCCL gather; with HiCache, also the pack behind the layer load.
         self.kv_gather_stream = self.device_module.Stream()
+        # Re-recorded per layer; wait_event snapshots it, so one event suffices.
+        self._fork_event = self.device_module.Event()
+        # Per-batch (slot, name) -> (send rows, send view, out view).
+        self._gather_views: Dict[Tuple[int, str], Tuple[torch.Tensor, ...]] = {}
 
         # Scratch: [prefix | chunk | trash page], double-buffered.
         scratch_rows = spec.scratch_rows
@@ -523,6 +527,7 @@ class PageInterleaveKVPoolMixin:
         self._block_pages = block_pages
         self._shard_extend_active = True
         self._translate_cache.clear()
+        self._gather_views.clear()
         if block_pages:
             # This rank's owned pages in slot order (already local-sorted) —
             # logical page l is its local physical page l // N — padded to
@@ -574,33 +579,54 @@ class PageInterleaveKVPoolMixin:
         key = (layer_id, self._epoch)
         if slot.resident_key == key:
             return
-        # Order the gather after all prior compute-stream work: the
-        # previous tenant's reads (attention of layer_id - 2) and the pool
-        # writes that produced the prefix rows.
-        self.kv_gather_stream.wait_stream(self.device_module.current_stream())
-        with self.device_module.stream(self.kv_gather_stream):
-            if self.layer_transfer_counter is not None:
-                # HiCache loads this layer's rows on its own stream, and the gather
-                # bypasses the waiting base getters.
-                self.layer_transfer_counter.wait_until(local_layer)
+        counter = self.layer_transfer_counter
+        if counter is None:
+            # Pack on the compute stream to order it after earlier reads and writes.
+            pack_stream = nullcontext()
+        else:
+            # HiCache loads this layer's rows on its own stream, and the pack
+            # bypasses the waiting base getters. Pack on the gather stream so
+            # only it, not the compute stream, waits for that load.
+            self.kv_gather_stream.wait_stream(self.device_module.current_stream())
+            pack_stream = self.device_module.stream(self.kv_gather_stream)
+        pairs = []
+        with pack_stream:
+            if counter is not None:
+                counter.wait_until(local_layer)
             for pool_buf, name in self._gather_pairs(local_layer):
-                send_rows = self._gather_send_rows(name)
-                block = send_rows.numel()
-                output = slot.tensors[name][: self.shard_size * block]
-                send = output[self.shard_rank * block : (self.shard_rank + 1) * block]
-                torch.index_select(pool_buf, 0, send_rows, out=send)
-                # In-place regular allgather: send is exactly the rank's
-                # block of the output, every rank contributes `block` rows.
-                if self._multicast_gather is not None:
-                    # Copy-engine chunks on the gather's chain, after the pack.
-                    slot.ticket = self._multicast_gather.run(
-                        send, output=output, after=self.kv_gather_stream
+                views = self._gather_views.get((layer_id % 2, name))
+                if views is None:
+                    send_rows = self._gather_send_rows(name)
+                    block = send_rows.numel()
+                    output = slot.tensors[name][: self.shard_size * block]
+                    views = (
+                        send_rows,
+                        output[self.shard_rank * block : (self.shard_rank + 1) * block],
+                        output,
                     )
-                else:
-                    with self.kv_gather_comm.change_state(enable=True):
-                        self.kv_gather_comm.all_gather(output, send)
-            if self._multicast_gather is None:
-                slot.ready.record(self.kv_gather_stream)
+                    self._gather_views[(layer_id % 2, name)] = views
+                send_rows, send, output = views
+                torch.index_select(pool_buf, 0, send_rows, out=send)
+                pairs.append((send, output))
+        # In-place regular allgather: send is exactly the rank's block of the
+        # output, every rank contributes `block` rows.
+        if self._multicast_gather is not None:
+            # Copy-engine chunks on the gather's chain, after the pack.
+            after = self.kv_gather_stream if counter is not None else None
+            for send, output in pairs:
+                slot.ticket = self._multicast_gather.run(
+                    send, output=output, after=after
+                )
+        else:
+            if counter is None:
+                self._fork_event.record()
+                self.kv_gather_stream.wait_event(self._fork_event)
+            with self.kv_gather_comm.change_state(enable=True):
+                for send, output in pairs:
+                    self.kv_gather_comm.all_gather(
+                        output, send, stream=self.kv_gather_stream
+                    )
+            slot.ready.record(self.kv_gather_stream)
         slot.resident_key = key
 
     def _acquire_slot_for_read(self, layer_id: int) -> _ScratchSlot:
@@ -618,14 +644,17 @@ class PageInterleaveKVPoolMixin:
                 f"prefix scratch miss for layer {layer_id} "
                 f"(resident={slot.resident_key}, epoch={self._epoch})"
             )
-            current = self.device_module.current_stream()
-            if self._multicast_gather is not None:
-                # The slot's last run lands after every earlier one, once
-                # every rank's copies have arrived (its exit barrier).
-                self._multicast_gather.chain.wait(slot.ticket, stream=current)
-            else:
-                current.wait_event(slot.ready)
-            self._prefetch_layer(layer_id + 1)
+            stream = self.device_module.current_stream()
+            waited = (slot.resident_key, stream)
+            if slot.waited != waited:
+                if self._multicast_gather is not None:
+                    # The slot's last run lands after every earlier one, once
+                    # every rank's copies have arrived (its exit barrier).
+                    self._multicast_gather.chain.wait(slot.ticket, stream=stream)
+                else:
+                    stream.wait_event(slot.ready)
+                slot.waited = waited
+                self._prefetch_layer(layer_id + 1)
         return slot
 
     def _translate_loc_cached(self, loc: torch.Tensor) -> torch.Tensor:
