@@ -76,9 +76,9 @@ On Ascend NPU, traces use the native `*_ascend_pt/ASCEND_PROFILER_OUTPUT/trace_v
 
 ### NPU profiler integration
 
-`NPUTraceHandler` in `sglang.srt.observability.profile_analysis_npu` provides stateless helpers for Diffusion and both SRT profiler paths:
+`NPUTraceHandler` in `sglang.srt.observability.profile_analysis_npu` provides stateless helpers for Diffusion and SRT.
 
-- `apply_patches("diffusion" | "srt")` installs each entry point's existing replacements through the torch_npu compatibility helper. Diffusion replaces the profiler and schedule; SRT replaces the profiler and CPU/CUDA activity mappings. Keep these calls behind the entry point's NPU guard.
+- `apply_diffusion_patches()` installs Torch profiler and schedule replacements for Diffusion. The SRT NPU platform creates the profiler and resolves activities through its platform hooks.
 - `get_on_trace_ready(output_dir)` creates the callback and selects native parsing from the process's daemon flag. Callers do not retain a handler instance or inspect daemon state.
 - `stop_capture(profiler, ...)` owns optional device synchronization, capture-stop error handling, and background submission using the current capture's `prof_if.prof_path`. Diffusion supplies its rank and replica CPU group to coordinate daemon capture errors. SRT keeps its existing local stop and subsequent barrier behavior.
 

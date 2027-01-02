@@ -20,7 +20,7 @@ import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -34,31 +34,18 @@ class NPUTraceHandler:
     """
 
     @staticmethod
-    def apply_patches(mode: Literal["diffusion", "srt"]) -> None:
-        """Install the existing replacements for one profiler entry point."""
-        if mode not in ("diffusion", "srt"):
-            raise ValueError(f"Unknown NPU profiler patch mode: {mode!r}")
+    def apply_diffusion_patches() -> None:
         from sglang.srt.hardware_backend.npu import get_torch_npu
         from sglang.srt.utils.torch_npu_patch_utils import apply_torch_npu_patches
 
         torch_npu = get_torch_npu()
-        patches = [["profiler.profile", torch_npu.profiler.profile]]
-        if mode == "diffusion":
-            patches.append(["profiler.schedule", torch_npu.profiler.schedule])
-        else:
-            patches.extend(
-                [
-                    [
-                        "profiler.ProfilerActivity.CUDA",
-                        torch_npu.profiler.ProfilerActivity.NPU,
-                    ],
-                    [
-                        "profiler.ProfilerActivity.CPU",
-                        torch_npu.profiler.ProfilerActivity.CPU,
-                    ],
-                ]
-            )
-        apply_torch_npu_patches(torch_npu, patches)
+        apply_torch_npu_patches(
+            torch_npu,
+            [
+                ["profiler.profile", torch_npu.profiler.profile],
+                ["profiler.schedule", torch_npu.profiler.schedule],
+            ],
+        )
 
     @staticmethod
     def get_on_trace_ready(log_dir: str) -> Callable[[Any], None]:

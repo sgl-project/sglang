@@ -18,7 +18,7 @@ from sglang.srt.hardware_backend.npu import get_torch_npu
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 
 if current_platform.is_npu():
-    NPUTraceHandler.apply_patches("diffusion")
+    NPUTraceHandler.apply_diffusion_patches()
 
 logger = init_logger(__name__)
 
