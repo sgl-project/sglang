@@ -171,6 +171,68 @@ def _dflash_draft_runner_cell_size(
     return int(cell_size) * loc_scale
 
 
+def _dspark_hybrid_draft_cell_sizes(
+    draft_runner: ModelRunner,
+    cell_size: int,
+    *,
+    draft_tp: int,
+    dcp_size: int,
+    unified_virtual_ids: bool,
+) -> tuple[int, int]:
+    """Split a DSPARK draft's bytes/token into what its pool holds per full token
+    and what it holds per sliding-window token, priced as the pool is built;
+    (cell_size, 0) when the draft is not a split full/window pool."""
+    unsplit = (cell_size, 0)
+    if (
+        not sizing_helpers._is_hip
+        or not envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.get()
+        or not draft_runner.spec_algorithm.is_dspark()
+    ):
+        return unsplit
+    draft_mc = draft_runner.model_config
+    if (
+        draft_mc.attention_arch != AttentionArch.MHA
+        # DCP widens the draft id space.
+        or sizing_helpers.draft_loc_space_scale(
+            hf_config=draft_mc.hf_config,
+            use_mla_backend=draft_runner.use_mla_backend,
+            dcp_size=dcp_size,
+        )
+        != 1
+    ):
+        return unsplit
+    layer_info = draft_runner.layer_info
+    full = set(layer_info.full_attention_layer_ids or ())
+    window = set(layer_info.swa_attention_layer_ids or ())
+    if (
+        not full
+        or not window
+        or full & window
+        or (full | window) != set(range(int(layer_info.num_effective_layers)))
+    ):
+        return unsplit
+    full_row = draft_mc.get_num_kv_heads(draft_tp) * (
+        draft_mc.head_dim + draft_mc.v_head_dim
+    )
+    # Only the compress layouts hand their window layers a geometry of their own.
+    window_row = full_row
+    if draft_mc.is_hybrid_swa_compress:
+        window_row = draft_mc.get_swa_num_kv_heads(draft_tp) * (
+            draft_mc.swa_head_dim + draft_mc.swa_v_head_dim
+        )
+    dtype_size = torch._utils._element_size(draft_runner.kv_cache_dtype)
+    full_bytes = dtype_size * full_row * len(full)
+    window_bytes = dtype_size * window_row * len(window)
+    # A DSPARK draft runs every layer of its checkpoint, so it never owns a depth.
+    if sizing_helpers.draft_window_at_full_capacity(
+        owns_its_depth=False,
+        swa_full_capacity=False,
+        unified_virtual_ids=unified_virtual_ids,
+    ):
+        return full_bytes + window_bytes, 0
+    return full_bytes, window_bytes
+
+
 def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
     """Whether the target sizes its compact-window DFLASH draft pool per
     sliding-window token (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV). The draft's whole
@@ -1207,7 +1269,18 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 if follows_swa:
                     self._draft_follows_swa = True
                     self._draft_swa_cell_bytes += runner_bytes
+                elif self._full_layers_num:
+                    full_bytes, swa_bytes = _dspark_hybrid_draft_cell_sizes(
+                        draft_runner,
+                        runner_bytes,
+                        draft_tp=draft_tp,
+                        dcp_size=dcp_size,
+                        unified_virtual_ids=self._enable_unified_memory,
+                    )
+                    self._draft_full_cell_bytes += full_bytes
+                    self._draft_swa_cell_bytes += swa_bytes
                 else:
+                    # An all-SWA target has no full pool to relate a ratio to.
                     self._draft_full_cell_bytes += runner_bytes
                 continue
 
