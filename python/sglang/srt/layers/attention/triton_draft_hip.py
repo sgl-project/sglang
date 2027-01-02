@@ -38,14 +38,19 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
     # The monokernel's DFLASH MLA draft verifies on its own tuning of the
     # grouped-head kernel (a sliding window, two heads a tile); nothing else does.
     if (
-        algorithm.is_dflash()
+        algorithm.is_dflash_family()
         and backend.use_mla
         and backend.topk == 1
         and is_gfx95_supported()
-        and get_exec().kernel.enable_amd_monokernel
-        and parse_dflash_draft_config(
-            draft_hf_config=model_runner.model_config.hf_config
-        ).is_mla
+        and (
+            algorithm.is_dspark()
+            or (
+                get_exec().kernel.enable_amd_monokernel
+                and parse_dflash_draft_config(
+                    draft_hf_config=model_runner.model_config.hf_config
+                ).is_mla
+            )
+        )
     ):
         from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 

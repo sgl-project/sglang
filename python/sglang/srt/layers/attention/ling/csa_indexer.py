@@ -33,6 +33,11 @@ def _mqa_row_step(rows, blocks, device_index, *, prefill):
 
 
 def dense_mqa_logits(query, key, scale, weights, start, end):
+    if torch.version.hip is not None:
+        from sglang.srt.layers.attention.ling import csa_hip
+
+        return csa_hip.dense_mqa_logits(query, key, scale, weights, start, end)
+
     import deep_gemm
 
     if query.shape[1] < 32 and torch.cuda.get_device_capability(query.device)[0] == 9:
@@ -64,6 +69,16 @@ def _all_visible_indices(meta, width, chunk=slice(None)):
 
 
 def _select_blocks_into(logits, counts, visible, out, ratio, table, rows=None):
+    if torch.version.hip is not None:
+        from sglang.srt.layers.attention.ling import csa_hip
+
+        if rows is not None:
+            table = table[rows.long()]
+        csa_hip.select_pooled_tokens(
+            logits, counts, visible, out, ratio, table, page_size=64
+        )
+        return
+
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_ragged_v2
 
     if logits.data_ptr() % 16 or logits.stride(0) % 4:
@@ -178,7 +193,7 @@ class LingCSAIndexer(BaseFusedOp):
     def forward_native(self, *args, **kwargs):
         raise NotImplementedError("Ling CSA execution requires CUDA")
 
-    def store_completed_blocks(self, completed, buffer):
+    def store_completed_blocks(self, completed, buffer, pool=None):
         if not len(completed.raw_key):
             return
         # Native RMSNorm preserves FP32 weights with BF16 inputs.
@@ -189,7 +204,16 @@ class LingCSAIndexer(BaseFusedOp):
         key = self.rotary_emb(key, completed.rope_positions, query=False)
         keys, scales = act_quant(rotate_activation(key), 128, self.scale_fmt)
         slots = completed.token_slots // self.config.compress_ratio
-        csa_ops.store_csa_index_keys(buffer, slots, keys, scales, completed.active_mask)
+        if torch.version.hip is not None:
+            from sglang.srt.layers.attention.ling import csa_hip
+
+            csa_hip.store_index_keys(
+                buffer, slots, keys, scales, completed.active_mask, pool
+            )
+        else:
+            csa_ops.store_csa_index_keys(
+                buffer, slots, keys, scales, completed.active_mask
+            )
 
     def forward_cuda(
         self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
@@ -221,7 +245,7 @@ class LingCSAIndexer(BaseFusedOp):
             blocks = csa_ops.update_decode_pending(*args)
         else:
             blocks = csa_ops.update_extend_pending(*args)
-        self.store_completed_blocks(blocks, buffer)
+        self.store_completed_blocks(blocks, buffer, pool=backend.token_to_kv_pool)
         if not return_indices:
             return None
         paged = meta.is_decode or meta.verify_window
@@ -252,7 +276,14 @@ class LingCSAIndexer(BaseFusedOp):
                 out[lo:row] = _all_visible_indices(meta, out.size(1), slice(lo, row))
                 continue
             step = _mqa_row_step(length, blocks, query.device.index, prefill=True)
-            key, scale = csa_ops.gather_csa_index_keys(buffer, blocks, table[request])
+            if torch.version.hip is not None:
+                from sglang.srt.layers.attention.ling import csa_hip
+
+                key, scale = csa_hip.gather_index_keys(buffer, blocks, table[request])
+            else:
+                key, scale = csa_ops.gather_csa_index_keys(
+                    buffer, blocks, table[request]
+                )
             for start in range(lo, row, step):
                 chunk = slice(start, min(row, start + step))
                 visible = meta.visible_lengths[chunk]
@@ -267,8 +298,6 @@ class LingCSAIndexer(BaseFusedOp):
             del key, scale
 
     def _select_decode(self, query, weights, meta, buffer, out):
-        from sglang.kernels.ops.attention.ling.csa_mqa import ling_csa_paged_mqa_logits
-
         ratio, table = self.config.compress_ratio, meta.real_page_table
         rows, page_size = len(table), 64 // ratio
         blocks = table.size(1) * page_size
@@ -282,8 +311,17 @@ class LingCSAIndexer(BaseFusedOp):
             counts = (visible // ratio).clamp_max(blocks)
             pages = table[chunk]
             q, w = query[chunk], weights[chunk]
-            logits = ling_csa_paged_mqa_logits(
-                q, w, buffer, pages, counts, compressed_page_size=page_size
-            )
+            if torch.version.hip is not None:
+                from sglang.srt.layers.attention.ling import csa_hip
+
+                logits = csa_hip.paged_mqa_logits(q, w, buffer, pages, counts)
+            else:
+                from sglang.kernels.ops.attention.ling.csa_mqa import (
+                    ling_csa_paged_mqa_logits,
+                )
+
+                logits = ling_csa_paged_mqa_logits(
+                    q, w, buffer, pages, counts, compressed_page_size=page_size
+                )
             _select_blocks_into(logits, counts, visible, out[chunk], ratio, pages)
             del logits

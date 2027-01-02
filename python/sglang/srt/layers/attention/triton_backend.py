@@ -717,6 +717,32 @@ class TritonAttnBackend(AttentionBackend):
         )
         return kv_indptr, kv_indices, dcp_lens
 
+    def _dspark_swa_metadata(
+        self, spec_info, plan, bs, seq_lens, req_pool_indices, *, graph
+    ):
+        """Fill DSpark's bounded prefix; the extend kernel supplies the whole block."""
+        draft_context = getattr(spec_info, "draft_context_window_size", None)
+        if draft_context is None:
+            return None
+        if spec_info.custom_mask is not None:
+            raise ValueError(
+                "DSpark bounded-prefix attention does not accept a custom mask"
+            )
+        kv_indptr, kv_indices, _, _ = update_sliding_window_buffer(
+            self.kv_indptr[: bs + 1],
+            self.runner_ids,
+            plan,
+            req_pool_indices,
+            draft_context,
+            seq_lens,
+            bs,
+            self.device,
+            self.token_to_kv_pool,
+            window_kv_indices=self.cuda_graph_kv_indices if graph else None,
+            kind=IdSpaceKind.FULL,
+        )
+        return kv_indptr, kv_indices
+
     def _fill_kv_indptr_and_indices(
         self,
         plan: IterationIds,
@@ -965,6 +991,20 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
+        dspark_swa = self._dspark_swa_metadata(
+            spec_info,
+            plan,
+            bs,
+            seq_lens,
+            req_pool_indices,
+            graph=True,
+        )
+        if dspark_swa is not None:
+            kv_indptr, _ = dspark_swa
+            mask_indptr = self.mask_indptr[: bs + 1]
+            seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
+            mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
+            return qo_indptr, kv_indptr, None, mask_indptr
         kv_indptr = self._fill_kv_indptr_and_indices(
             plan,
             bs,
@@ -1333,13 +1373,24 @@ class TritonAttnBackend(AttentionBackend):
                 if self.verify_reads_window_kv_only
                 else torch.empty(seq_lens_sum, dtype=torch.int64, device=self.device)
             )
-            kv_indptr = self._fill_kv_indptr_and_indices(
+            dspark_swa = self._dspark_swa_metadata(
+                spec_info,
                 forward_batch.iteration_ids,
                 bs,
                 forward_batch.seq_lens,
                 forward_batch.req_pool_indices,
-                kv_indices,
+                graph=False,
             )
+            if dspark_swa is not None:
+                kv_indptr, kv_indices = dspark_swa
+            else:
+                kv_indptr = self._fill_kv_indptr_and_indices(
+                    forward_batch.iteration_ids,
+                    bs,
+                    forward_batch.seq_lens,
+                    forward_batch.req_pool_indices,
+                    kv_indices,
+                )
 
             # A rail's offsets give its window's start position in the custom mask.
             windows = self._window_rails(
