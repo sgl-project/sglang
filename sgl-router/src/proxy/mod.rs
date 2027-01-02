@@ -139,6 +139,9 @@ pub struct Proxy {
     pub request_timeout: Duration,
     /// Maximum silence between streamed upstream chunks; `None` waits forever.
     pub stream_idle_timeout: Option<Duration>,
+    /// Whether a plain closed-connection Resend may send the same POST again.
+    /// False maps that Resend to Redispatch (`--disable-non-idempotent-retry`).
+    pub retry_non_idempotent: bool,
     /// Attached by the app context, which builds the registry after the proxy.
     metrics: Mutex<Option<Arc<MetricsRegistry>>>,
 }
@@ -220,8 +223,41 @@ impl Proxy {
             h2c_client: build_client(WireProtocol::H2c)?,
             request_timeout,
             stream_idle_timeout: None,
+            retry_non_idempotent: true,
             metrics: Mutex::new(None),
         })
+    }
+
+    /// Replay policy for POSTs whose worker connection dies before any
+    /// response. Resending is what keeps an idle keep-alive close
+    /// transparent, but a worker that read the request and died while
+    /// producing is indistinguishable from one that never read it, so the
+    /// resend can run the model twice for one request. Operators who prefer
+    /// no duplicate inference over keep-alive resilience construct the proxy
+    /// with `retry_non_idempotent = false` via
+    /// `--disable-non-idempotent-retry` (issue #50132). A caller that already
+    /// chose Redispatch or Fail keeps that choice.
+    pub fn with_non_idempotent_retry(
+        request_timeout: Duration,
+        retry_non_idempotent: bool,
+    ) -> Result<Self, anyhow::Error> {
+        Ok(Self {
+            default_client: build_client(WireProtocol::Http1)?,
+            h2c_client: build_client(WireProtocol::H2c)?,
+            request_timeout,
+            stream_idle_timeout: None,
+            retry_non_idempotent,
+            metrics: Mutex::new(None),
+        })
+    }
+
+    /// Map a plain Resend to Redispatch when this proxy must not resend a
+    /// non-idempotent POST. Redispatch and Fail stay as the caller chose.
+    fn closed_connection_policy(&self, on_closed: ClosedConnection) -> ClosedConnection {
+        match (self.retry_non_idempotent, on_closed) {
+            (false, ClosedConnection::Resend) => ClosedConnection::Redispatch,
+            (_, on_closed) => on_closed,
+        }
     }
 
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
@@ -375,6 +411,7 @@ impl Proxy {
         body: Bytes,
         abort_rid: Option<&str>,
     ) -> Result<Response<Body>, ApiError> {
+        let on_closed = self.closed_connection_policy(on_closed);
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker_url.to_string(),
         })?;
@@ -505,6 +542,7 @@ impl Proxy {
         expiration: Option<CancellationToken>,
         stream_abort: Option<CancellationToken>,
     ) -> Result<Response<Body>, ApiError> {
+        let on_closed = self.closed_connection_policy(on_closed);
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker_url.to_string(),
         })?;
@@ -1264,6 +1302,42 @@ mod tests {
                     .contains("sgl_router_worker_closed_connections_total{worker_url"),
                 "{case}"
             );
+        }
+    }
+
+    /// `--disable-non-idempotent-retry` maps a plain Resend to Redispatch:
+    /// one connection, UpstreamClosed, breaker untouched. Redispatch and Fail
+    /// keep the caller's choice.
+    #[tokio::test]
+    async fn disable_non_idempotent_retry_redispatches_a_plain_resend() {
+        use ClosedConnection::{Fail, Redispatch, Resend};
+        for (on_closed, expect_closed, connections) in
+            [(Resend, true, 1), (Redispatch, true, 1), (Fail, false, 1)]
+        {
+            let (url, accepted) = spawn_failing_worker(usize::MAX, Failure::Close).await;
+            let proxy =
+                Proxy::with_non_idempotent_retry(Duration::from_millis(500), false).unwrap();
+            let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+                threshold: NonZeroU32::new(1).unwrap(),
+                cool_down: Duration::from_secs(60),
+            });
+            let result = proxy
+                .forward_json_to(
+                    &url,
+                    WireProtocol::Http1,
+                    on_closed,
+                    &breaker,
+                    "/generate",
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                    None,
+                )
+                .await;
+            let case = format!("{on_closed:?}: {result:?}");
+            let closed = matches!(result, Err(ApiError::UpstreamClosed { .. }));
+            assert_eq!(closed, expect_closed, "{case}");
+            assert_eq!(accepted.load(Ordering::SeqCst), connections, "{case}");
+            assert_eq!(breaker.would_allow(), closed, "{case}");
         }
     }
 }

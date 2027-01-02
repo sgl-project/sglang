@@ -38,6 +38,9 @@ pub struct ProxyConfig {
     /// PD: send a request for at most one token to prefill alone, skipping
     /// decode, when the prefill engine reports it can answer one.
     pub one_token_on_prefill_only: bool,
+    /// When true, a closed HTTP/1.1 connection that would otherwise be resent
+    /// once is failed for a fresh dispatch instead.
+    pub disable_non_idempotent_retry: bool,
     pub mm_prefetch: MmPrefetchConfig,
 }
 
@@ -106,6 +109,7 @@ impl Default for ProxyConfig {
             decode_dispatch_limit: None,
             stream_after_prefill: false,
             one_token_on_prefill_only: false,
+            disable_non_idempotent_retry: false,
             mm_prefetch: MmPrefetchConfig::default(),
         }
     }

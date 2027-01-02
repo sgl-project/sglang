@@ -212,6 +212,14 @@ pub struct ServerArgs {
     /// loaded answers the request 400 before dispatch.
     #[arg(long)]
     pub disable_mm_prefetch: bool,
+    /// Do not resend a POST whose worker connection closed before any
+    /// response. The default resend keeps an idle keep-alive close
+    /// transparent, but a worker that read the request and died while
+    /// producing is indistinguishable from one that never read it, so the
+    /// resend can run the model twice for one request. Set this flag to
+    /// fail that close for a fresh dispatch instead (issue #50132).
+    #[arg(long, default_value_t = false)]
+    pub disable_non_idempotent_retry: bool,
     /// Seconds for one image download attempt: connect, headers and body.
     #[arg(long, default_value_t = MmPrefetchConfig::default().timeout_secs)]
     pub mm_prefetch_timeout_secs: u64,
@@ -903,6 +911,7 @@ impl Cli {
                 decode_dispatch_limit: self.server.decode_dispatch_limit,
                 stream_after_prefill: self.server.pd_stream_after_prefill,
                 one_token_on_prefill_only: self.server.pd_one_token_on_prefill_only,
+                disable_non_idempotent_retry: self.server.disable_non_idempotent_retry,
                 mm_prefetch: MmPrefetchConfig {
                     enabled: !self.server.disable_mm_prefetch,
                     timeout_secs: self.server.mm_prefetch_timeout_secs,
