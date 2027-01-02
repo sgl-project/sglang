@@ -1069,6 +1069,7 @@
               "docs/advanced_features/kv_canary",
               "docs/advanced_features/activation_monitors",
               "docs/advanced_features/model_loading",
+              "docs/advanced_features/initialized_snapshots",
               "docs/advanced_features/object_storage",
               "docs/advanced_features/checkpoint_engine",
               "docs/advanced_features/sglang_for_rl"
