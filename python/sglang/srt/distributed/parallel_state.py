@@ -26,9 +26,11 @@ If you only need to use the distributed environment without model/pipeline
 import contextlib
 import functools
 import gc
+import ipaddress
 import logging
 import os
 import pickle
+import socket
 import sys
 import warnings
 import weakref
@@ -39,6 +41,7 @@ from datetime import timedelta
 from multiprocessing import shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import msgspec
 import torch
@@ -84,7 +87,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.network import get_local_ip_auto
+from sglang.srt.utils.network import get_local_ip_auto, try_bind_socket
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 _is_npu = is_npu()
@@ -2730,6 +2733,41 @@ def get_default_distributed_backend(device: str) -> str:
     return _DEVICE_TO_DISTRIBUTED_BACKEND.get(device, "gloo")
 
 
+_GLOBAL_TCP_STORE_HOST_KEY = "sglang_global_tcp_store_host"
+
+
+def _is_own_routable_address(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        # Rank 0 can bind these, but on another node they mean that node.
+        if ip.is_loopback or ip.is_unspecified:
+            return False
+    try:
+        try_bind_socket(host, 0).close()
+        return True
+    except OSError:
+        return False
+
+
+def _pick_global_tcp_store_host(
+    dist_init_addr: Optional[str], allow_dynamic_membership: bool
+) -> str:
+    master_ip = os.environ.get("MASTER_ADDR")
+    if master_ip:
+        return master_ip
+    # Dynamic launches open the store port on the --dist-init-addr NIC; keep it
+    # when peers can reach rank 0 there (a k8s Service address is not rank 0's).
+    if allow_dynamic_membership and dist_init_addr:
+        host = urlsplit(dist_init_addr).hostname
+        if host and _is_own_routable_address(host):
+            return host
+    return get_local_ip_auto()
+
+
 def _create_global_tcp_store(
     rank: int,
     world_size: int,
@@ -2746,24 +2784,17 @@ def _create_global_tcp_store(
 
     base_store_port = envs.SGLANG_TCP_STORE_PORT.get()
 
-    master_ip = os.environ.get("MASTER_ADDR")
-    if not master_ip and allow_dynamic_membership and dist_init_addr:
-        addr = dist_init_addr
-        if addr.startswith("tcp://"):
-            addr = addr[len("tcp://") :]
-        master_ip = addr.rsplit(":", 1)[0]
-    if not master_ip:
-        logger.warning(
-            "Could not determine master IP for global TCPStore. "
-            "Broadcasting from rank 0 to all ranks."
+    # Share rank 0's host through the rendezvous store every rank has joined;
+    # the rendezvous address (e.g. a k8s Service) may not forward the store port.
+    rendezvous_store = torch.distributed.distributed_c10d._get_default_store()
+    if rank == 0:
+        master_ip = _pick_global_tcp_store_host(
+            dist_init_addr=dist_init_addr,
+            allow_dynamic_membership=allow_dynamic_membership,
         )
-        if rank == 0:
-            master_ip = get_local_ip_auto()
-            ip_list = [master_ip]
-        else:
-            ip_list = [None]
-        torch.distributed.broadcast_object_list(ip_list, src=0)
-        master_ip = ip_list[0]
+        rendezvous_store.set(_GLOBAL_TCP_STORE_HOST_KEY, master_ip)
+    else:
+        master_ip = rendezvous_store.get(_GLOBAL_TCP_STORE_HOST_KEY).decode()
 
     try:
         if allow_dynamic_membership:
