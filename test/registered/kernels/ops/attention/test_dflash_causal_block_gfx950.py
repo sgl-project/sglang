@@ -10,6 +10,7 @@ falls inside and across key tiles, and the 2047-token window of a real draft. Th
 also cover every way a request uses the launched splits: one split that writes the output
 itself, a few of them, and all. Every case runs at 1, 2, 4, 8, 16, 32 and 64 requests, which
 take every launch of the kernel's table at 2 KV heads, for an FP8 and for a BF16 cache.
+A second test puts very negative logits behind a key tile that is fully masked for a row.
 
 The other blocks must keep their path: a non-causal block over an FP8 cache with 8 Q heads
 per KV head stays on ``dflash_block_splitkv``, and the generic kernel keeps a target's
@@ -233,6 +234,31 @@ class TestDFlashCausalBlockGfx950(CustomTestCase):
                     expected,
                     atol=ATOL_FP8_DOT if fp8_dot else ATOL_BF16_DOT,
                     rtol=0,
+                )
+
+    def test_fully_masked_leading_tile(self):
+        # (prefix, window): row 1's window starts on key 128, the edge of a 64- and of a
+        # 128-key tile. Row 0 still reads the tile before it, which is fully masked for row 1.
+        # All logits are near -57 and all values are 1, so every output must be 1.
+        for (prefix, window), cache_dtype, prefix_lens in itertools.product(
+            ((143, 16), (2174, 2047)), (torch.float8_e4m3fn, torch.bfloat16), BATCHES
+        ):
+            batch = len(prefix_lens)
+            with self.subTest(
+                prefix=prefix, window=window, cache=cache_dtype, requests=batch
+            ):
+                q, k, v, k_cache, v_cache, *indices = _problem(
+                    [prefix] * batch, 2, 8, cache_dtype, "cuda"
+                )
+                q.fill_(1.0)
+                for keys, values in ((k, v), (k_cache, v_cache)):
+                    keys.fill_(-5.0)
+                    values.fill_(1.0)
+                out = dflash_causal_block_gfx950(
+                    q, k, v, k_cache, v_cache, *indices, window_left=window
+                ).float()
+                torch.testing.assert_close(
+                    out, torch.ones_like(out), atol=ATOL_BF16_DOT, rtol=0
                 )
 
 

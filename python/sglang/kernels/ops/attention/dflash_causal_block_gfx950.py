@@ -143,15 +143,16 @@ def _partials(
             else:
                 score = tl.where(valid[None, :], score, float("-inf"))
             new_max = tl.maximum(maximum, tl.max(score, 1))
-            new_max = tl.where(new_max > float("-inf"), new_max, 0.0)
-            probability = tl.exp2(score - new_max[:, None])
-            alpha = tl.exp2(maximum - new_max)
+            # A tile can be fully masked for a row: carry its -inf, use 0 only inside the exponentials.
+            shift = tl.where(new_max > float("-inf"), new_max, 0.0)
+            probability = tl.exp2(score - shift[:, None])
+            alpha = tl.exp2(maximum - shift)
             denom = denom * alpha + tl.sum(probability, 1)
             product = tl.dot(probability.to(tl.bfloat16), v.to(tl.bfloat16))
             accum = accum * alpha[:, None] + product * VS
             maximum = new_max
         if split == 0:
-            # The block's own rows, each up to itself.
+            # The block's own rows, each up to itself: every row has a finite maximum from here on.
             c = tl.arange(0, 16)
             k = tl.load(
                 KE + (seq * 8 + c[None, :]) * KES + kvh * KEH + d[:, None],
@@ -166,7 +167,6 @@ def _partials(
             score = tl.dot(q, k) * (SCALE * 1.4426950408889634)
             score = tl.where(c[None, :] <= qr[:, None], score, float("-inf"))
             new_max = tl.maximum(maximum, tl.max(score, 1))
-            new_max = tl.where(new_max > float("-inf"), new_max, 0.0)
             probability = tl.exp2(score - new_max[:, None])
             alpha = tl.exp2(maximum - new_max)
             denom = denom * alpha + tl.sum(probability, 1)
