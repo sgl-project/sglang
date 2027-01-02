@@ -12,6 +12,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.iquest_q1 import _apply_learned_sink
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -77,6 +78,52 @@ def _make_backend(tokens, heads, head_dim):
         extend_start_loc=torch.zeros(1, device="cuda", dtype=torch.int64),
     )
     return backend, batch
+
+
+class TestRaggedVerifyOutput(CustomTestCase):
+    def test_replay_zeros_only_padded_rows(self):
+        tokens, heads, head_dim = 16, 4, 128
+        with get_context().override_server_args():
+            backend, batch = _make_backend(tokens, heads, head_dim)
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            batch.ragged_verify_layout = RaggedVerifyLayout.from_verify_lens(
+                verify_lens_cpu=[tokens], device=batch.input_ids.device, grid=[tokens]
+            )
+            backend.init_forward_metadata(batch)
+            layer = RadixAttention(
+                heads, head_dim, head_dim**-0.5, num_kv_heads=1, layer_id=0
+            )
+            # Model a full bucket where the padded offsets include dummy
+            # requests. Only the live count changes between replays.
+            count = torch.full((1,), tokens, device="cuda", dtype=torch.int32)
+            backend.forward_metadata.ragged_verify_num_tokens = count
+            q = torch.ones(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+            # Stand in for FA so we control the contents of unwritten rows.
+            backend.flash_attn_with_kvcache = lambda **kwargs: kwargs["q"].clone()
+
+            def forward():
+                return backend.forward_extend(
+                    q, None, None, layer, batch, save_kv_cache=False
+                )
+
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                forward()
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                output = forward()
+
+            for live in (15, 5, 16, 12):
+                with self.subTest(live=live):
+                    count.fill_(live)
+                    q.fill_(live)
+                    q[live:].fill_(float("nan"))
+                    expected = q.flatten(1).clone()
+                    expected[live:].zero_()
+                    graph.replay()
+                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 class TestFlashAttentionReturnLse(CustomTestCase):
