@@ -63,6 +63,7 @@ class _Prepared(msgspec.Struct, frozen=True):
     key: Any
     inputs: VerifyInputs
     track: Optional[torch.Tensor] = None  # copied into the verify's checkpoint ids
+    graph: Any = None
 
 
 class VerifyMetadataRunner:
@@ -97,6 +98,10 @@ class VerifyMetadataRunner:
             str(ForwardMode.TARGET_VERIFY),
             self._variant_for(bs, inputs.max_seq_len),
         )
+
+    def _captured_graph(self, key) -> Any:
+        captured_graph = getattr(self._glue, "captured_graph", None)
+        return captured_graph(key) if captured_graph is not None else None
 
     def can_run(self, inputs: VerifyInputs) -> bool:
         """Whether ``run`` can prepare this batch's verify metadata ahead."""
@@ -134,21 +139,42 @@ class VerifyMetadataRunner:
         checkpoint_ids = self._verify._verify_checkpoint_ids
         main = torch.cuda.current_stream()
         track = None
+        graph = self._captured_graph(key)
         self._stream.wait_event(after)
-        with torch.cuda.stream(self._stream):
-            self._verify.buffer_registry.copy_slots(sources)
-            if checkpoint_ids is not None:
-                # The glue replay reads the checkpoint ids.
-                track = inputs.mamba_track_build()
-                checkpoint_ids[: track.shape[0]].copy_(track, non_blocking=True)
-            self._glue.replay(key)
-            self._done.record()
-        for src in sources.values():
-            src.record_stream(self._stream)
-        if track is not None:
-            # Built on the side stream, read on the main stream after the replay takes it.
-            track.record_stream(main)
-        self._prepared = _Prepared(key=key, inputs=inputs, track=track)
+        copy_started = False
+        done_recorded = False
+        replayed = False
+        try:
+            try:
+                with torch.cuda.stream(self._stream):
+                    copy_started = True
+                    try:
+                        self._verify.buffer_registry.copy_slots(sources)
+                        if checkpoint_ids is not None:
+                            # The glue replay reads the checkpoint ids.
+                            track = inputs.mamba_track_build()
+                            checkpoint_ids[: track.shape[0]].copy_(
+                                track, non_blocking=True
+                            )
+                        self._glue.replay(key)
+                    finally:
+                        self._done.record()
+                        done_recorded = True
+                replayed = True
+            finally:
+                if copy_started:
+                    for src in sources.values():
+                        src.record_stream(self._stream)
+                    if replayed and track is not None:
+                        # Built on the side stream, read on the main stream after the replay takes it.
+                        track.record_stream(main)
+            self._prepared = _Prepared(key=key, inputs=inputs, track=track, graph=graph)
+        finally:
+            if copy_started and self._prepared is None:
+                if done_recorded:
+                    main.wait_event(self._done)
+                else:
+                    main.wait_stream(self._stream)
 
     def prepared_for(
         self,
@@ -171,6 +197,7 @@ class VerifyMetadataRunner:
             and raw_bs == bs
             and prepared.key == key
             and self._glue.is_captured(key)
+            and self._captured_graph(key) is prepared.graph
             and all(
                 cur is not None and same_tensor_view(cur, src)
                 for cur, src in (

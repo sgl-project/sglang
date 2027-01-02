@@ -3,9 +3,11 @@ prepared on a side stream beside the draft graph (waiting only for the head), th
 can_run gate, and the replay taking only the very inputs it prepared."""
 
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import pytest
 import torch
 
@@ -18,6 +20,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
 )
+from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.verify_metadata_runner import (
     PREPARED_SLOTS,
     VerifyInputs,
@@ -135,8 +138,6 @@ def test_can_run_only_for_captured_unpadded_early_variant_keys():
 
 
 def test_strict_metadata_graph_parity_guard_catches_host_frozen_values():
-    from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
-
     class _FakeGraph:
         def __init__(self, replay_fn):
             self._replay_fn = replay_fn
@@ -181,6 +182,89 @@ def test_strict_metadata_graph_parity_guard_catches_host_frozen_values():
         else:
             glue.run(backend, fb, key)
             assert not glue.needs_parity_check(key)
+
+
+def _capture(glue, key, build):
+    backend = SimpleNamespace(
+        attn_backend_list=None,
+        requires_eager_metadata_for=lambda mode: False,
+        init_forward_metadata_out_graph=lambda fb: setattr(
+            backend, "forward_metadata", fb.build()
+        ),
+    )
+    fb = SimpleNamespace(forward_mode="TARGET_VERIFY", build=build)
+    capture = nullcontext()
+    if glue.device == "cpu":
+        capture = patch.multiple(
+            torch.cuda,
+            Stream=lambda priority: object(),
+            CUDAGraph=lambda: SimpleNamespace(replay=lambda: None),
+            graph=lambda graph, stream, capture_error_mode: nullcontext(),
+        )
+    with capture:
+        for _ in range(glue.NUM_WARMUP + 1):
+            glue.run(backend, fb, key)
+    return backend, fb
+
+
+def _check_parity(captured, eager):
+    glue = MetadataGlueGraph("cpu", strict=True)
+    backend, fb = _capture(glue, "verify", lambda: captured)
+    fb.build = lambda: eager
+    try:
+        glue.run(backend, fb, "verify")
+    finally:
+        assert backend.forward_metadata is captured
+
+
+def test_parity_requires_identical_tensor_fields_and_restores_metadata():
+    """Eager prep must not drop or add tensor fields or replace captured metadata."""
+    t = torch.ones(1)
+    for captured, eager, missing, extra in (
+        (dict(x=t, y=t), dict(x=t), ["y"], []),
+        (dict(x=t), dict(x=t, y=t), [], ["y"]),
+        (dict(x=t), dict(y=t), ["x"], ["y"]),
+    ):
+        with pytest.raises(AssertionError, match=r"key=verify.*backend\[0\]") as exc:
+            _check_parity(SimpleNamespace(**captured), SimpleNamespace(**eager))
+        assert f"missing={missing}" in str(exc.value)
+        assert f"extra={extra}" in str(exc.value)
+
+
+def test_parity_checks_struct_and_inherited_slots():
+    """Tensor mismatches must surface through structs and inherited public slots."""
+
+    class Base:
+        __slots__ = "indices"
+
+    class Slots(Base):
+        __slots__ = ("unset", "_private", "__dict__")
+
+    class Metadata(msgspec.Struct):
+        slots: Slots
+
+    def metadata(value):
+        slots = Slots()
+        slots.indices = torch.tensor([value])
+        return Metadata(slots)
+
+    _check_parity(metadata(1), metadata(1))
+    with pytest.raises(AssertionError, match=r"field='slots\.indices'"):
+        _check_parity(metadata(1), metadata(2))
+
+
+def test_parity_compares_scalar_bits():
+    """Zero-dimensional metadata must compare bitwise, including signed zero."""
+    for value, other in ((1, 2), (1.0, 2.0), (-0.0, 0.0)):
+        scalar = torch.tensor(value)
+        _check_parity(scalar, scalar.clone())
+        with pytest.raises(AssertionError, match="diverged from eager prep"):
+            _check_parity(scalar, torch.tensor(other))
+
+    singleton = torch.tensor([1.0, 2.0])[::2]
+    _check_parity(torch.tensor([1.0]), singleton)
+    with pytest.raises(AssertionError, match="diverged from eager prep"):
+        _check_parity(torch.tensor([2.0]), singleton)
 
 
 def test_the_replay_takes_only_the_prepared_inputs_and_key():
@@ -249,6 +333,117 @@ def test_a_state_tracking_verify_needs_its_track_ids_prepared():
         assert not runner.prepared_for(
             _forward_batch(inputs, track=track.clone()), **take
         )
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs CUDA"
+            ),
+        ),
+    ]
+)
+def staging(request, monkeypatch):
+    device = request.param
+    runner = _verify(_registry(device))
+    inputs = _inputs(3, device=device)
+    events = []
+    if device == "cuda":
+        runner._stream = torch.cuda.Stream()
+        runner._done = torch.cuda.Event()
+        head = torch.cuda.current_stream().record_event()
+    else:
+        head = HEAD
+        main = SimpleNamespace(
+            wait_event=lambda event: events.append(("wait", event)),
+            wait_stream=lambda stream: events.append(("wait_stream", stream)),
+        )
+        runner._stream.wait_event = lambda event: events.append(("start", event))
+        runner._done.record = lambda: events.append(
+            ("done", torch.cuda.current_stream())
+        )
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: main)
+        monkeypatch.setattr(
+            torch.cuda,
+            "stream",
+            lambda s: patch("torch.cuda.current_stream", return_value=s),
+        )
+        monkeypatch.setattr(
+            torch.Tensor, "record_stream", lambda src, s: events.append((id(src), s))
+        )
+    return runner, inputs, head, events
+
+
+def test_recapturing_the_same_key_invalidates_prepared_inputs(staging):
+    """A recaptured graph must prepare its own buffers even for identical views."""
+    runner, inputs, head, _ = staging
+    glue = runner._glue = MetadataGlueGraph(inputs.positions.device.type)
+    key = runner._key(inputs)
+    seq_lens = runner._verify.buffer_registry.get_slot("seq_lens").buffer
+    take = dict(key=key, raw_bs=2, bs=2, is_ragged=False)
+    _capture(glue, key, seq_lens.clone)
+    runner.run(inputs, after=head)
+    assert runner.prepared_for(_forward_batch(inputs), **take)
+    runner.run(inputs, after=head)
+    glue.reset()
+    _capture(glue, key, seq_lens.clone)
+    assert runner.can_run(inputs)
+    assert not runner.prepared_for(_forward_batch(inputs), **take)
+
+
+def test_failed_replay_orders_slot_copies_before_reuse(staging):
+    """Failed prep must keep sources live and fence slot writes before propagating."""
+    runner, inputs, head, events = staging
+
+    def fail(key):
+        raise RuntimeError("replay failed")
+
+    runner._glue.replay = fail
+    with pytest.raises(RuntimeError, match="replay failed"):
+        runner.run(inputs, after=head)
+    assert runner._prepared is None
+    copied = runner._verify.buffer_registry.get_slot("seq_lens").buffer[:2]
+    assert torch.equal(copied, inputs.seq_lens)
+    if inputs.positions.is_cuda:
+        assert runner._done.cuda_event and runner._done.query()
+    else:
+        assert events[0] == ("start", head)
+        assert events[-1] == ("wait", runner._done)
+        assert ("done", runner._stream) in events
+        for name in PREPARED_SLOTS:
+            assert (id(getattr(inputs, name)), runner._stream) in events
+
+        with (
+            patch.object(
+                torch.Tensor, "record_stream", side_effect=RuntimeError("source failed")
+            ),
+            pytest.raises(RuntimeError, match="source failed"),
+        ):
+            runner.run(inputs, after=head)
+        assert events[-1] == ("wait", runner._done)
+
+        with (
+            patch.object(
+                runner._done, "record", side_effect=RuntimeError("event failed")
+            ),
+            pytest.raises(RuntimeError, match="event failed"),
+        ):
+            runner.run(inputs, after=head)
+        assert events[-1] == ("wait_stream", runner._stream)
+
+        runner._glue.replay = lambda key: None
+        with (
+            patch.object(
+                torch.Tensor, "record_stream", side_effect=RuntimeError("source failed")
+            ),
+            pytest.raises(RuntimeError, match="source failed"),
+        ):
+            runner.run(inputs, after=head)
+        assert runner._prepared is None
+        assert events[-1] == ("wait", runner._done)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

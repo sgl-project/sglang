@@ -39,6 +39,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -79,8 +80,11 @@ class MetadataGlueGraph:
         return backends
 
     def is_captured(self, key) -> bool:
+        return self.captured_graph(key) is not None
+
+    def captured_graph(self, key) -> Any:
         st = self._states.get(key)
-        return not self.disabled and st is not None and st["graph"] is not None
+        return None if self.disabled or st is None else st["graph"]
 
     def needs_parity_check(self, key) -> bool:
         st = self._states.get(key)
@@ -178,26 +182,29 @@ class MetadataGlueGraph:
         graph_snapshots = [
             _snapshot_metadata_tensors(backend.forward_metadata) for backend in leaves
         ]
-        attn_backend.init_forward_metadata_out_graph(fb_view)
-        for idx, (backend, expected) in enumerate(zip(leaves, graph_snapshots)):
-            actual = _collect_metadata_tensors(backend.forward_metadata)
-            for path, graph_tensor in expected.items():
-                eager_tensor = actual.get(path)
-                if eager_tensor is None:
-                    continue
-                if (
-                    graph_tensor.shape != eager_tensor.shape
-                    or graph_tensor.dtype != eager_tensor.dtype
-                    or graph_tensor.device != eager_tensor.device
-                    or not _tensors_bitwise_equal(graph_tensor, eager_tensor)
-                ):
+        try:
+            attn_backend.init_forward_metadata_out_graph(fb_view)
+            for idx, (backend, expected) in enumerate(zip(leaves, graph_snapshots)):
+                actual = _collect_metadata_tensors(backend.forward_metadata)
+                missing = sorted(expected.keys() - actual.keys())
+                extra = sorted(actual.keys() - expected.keys())
+                if missing or extra:
                     raise AssertionError(
                         f"Metadata graph replay diverged from eager prep for key={key} "
-                        f"backend[{idx}]={type(backend).__name__} field={path!r} "
-                        f"(graph={graph_tensor.shape}/{graph_tensor.dtype}, "
-                        f"eager={eager_tensor.shape}/{eager_tensor.dtype})."
+                        f"backend[{idx}]={type(backend).__name__} "
+                        f"missing={missing} extra={extra}."
                     )
-        self.reinstall(key)
+                for path, graph_tensor in expected.items():
+                    eager_tensor = actual[path]
+                    if not _tensors_bitwise_equal(graph_tensor, eager_tensor):
+                        raise AssertionError(
+                            f"Metadata graph replay diverged from eager prep for key={key} "
+                            f"backend[{idx}]={type(backend).__name__} field={path!r} "
+                            f"(graph={graph_tensor.shape}/{graph_tensor.dtype}, "
+                            f"eager={eager_tensor.shape}/{eager_tensor.dtype})."
+                        )
+        finally:
+            self.reinstall(key)
 
 
 def _collect_metadata_tensors(
@@ -225,12 +232,20 @@ def _collect_metadata_tensors(
     elif isinstance(obj, (list, tuple)):
         for i, v in enumerate(obj):
             _collect_metadata_tensors(v, f"{prefix}[{i}]", out, seen)
-    elif hasattr(obj, "__dict__"):
-        for k, v in vars(obj).items():
-            if k.startswith("_"):
+    else:
+        fields = dict.fromkeys(getattr(obj, "__dict__", ()))
+        if isinstance(obj, msgspec.Struct):
+            fields.update(dict.fromkeys(type(obj).__struct_fields__))
+        for cls in type(obj).__mro__:
+            slots = vars(cls).get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            fields.update(dict.fromkeys(slots))
+        for name in fields:
+            if name.startswith("_"):
                 continue
-            child = f"{prefix}.{k}" if prefix else k
-            _collect_metadata_tensors(v, child, out, seen)
+            child = f"{prefix}.{name}" if prefix else name
+            _collect_metadata_tensors(getattr(obj, name, None), child, out, seen)
     return out
 
 
@@ -239,9 +254,11 @@ def _snapshot_metadata_tensors(obj: Any) -> Dict[str, torch.Tensor]:
 
 
 def _tensors_bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.shape != b.shape or a.dtype != b.dtype or a.device != b.device:
+        return False
     if a.numel() == 0:
         return True
     return torch.equal(
-        a.detach().contiguous().view(torch.uint8),
-        b.detach().contiguous().view(torch.uint8),
+        a.detach().contiguous().unsqueeze(-1).view(torch.uint8),
+        b.detach().contiguous().unsqueeze(-1).view(torch.uint8),
     )
