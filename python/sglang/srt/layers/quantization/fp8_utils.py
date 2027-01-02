@@ -2652,7 +2652,12 @@ def aiter_w8a8_block_fp8_linear(
     use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
 
     # decode-sized M on gfx950: the 1x128 activation quant fused into the GEMM
-    if _use_aiter_bpreshuffle_gfx95 and input_scale is None and bias is None:
+    if (
+        _use_aiter_bpreshuffle_gfx95
+        and input_scale is None
+        and bias is None
+        and not is_batch_invariant_mode_enabled()
+    ):
         from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
 
         out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)

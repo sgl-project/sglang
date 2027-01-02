@@ -684,5 +684,87 @@ class TestVAbsorbWeight(CustomTestCase):
         self.assertEqual(attn.num_local_heads, _HEADS)
 
 
+class TestGfx950SmallMProducerBypass(CustomTestCase):
+    """On gfx950, rocm_absorb_v_bmm keeps _bmm_buf in bf16 up to the small-M
+    crossover (or whenever kv_b_proj has active LoRA) and hands (fp8, scale) to
+    o_proj above it; off gfx950 it always hands (fp8, scale)."""
+
+    def test_v_absorb_o_proj_smallm_and_lora_handoff(self):
+        from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+
+        method = Fp8LinearMethod(
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            )
+        )
+        heads, v_dim, rank = 8, 256, 32
+        weight = torch.zeros(6144, heads * v_dim, dtype=torch.float8_e4m3fn)
+        o_proj = SimpleNamespace(
+            weight=weight,
+            weight_scale_inv=torch.ones(48, 16, dtype=torch.float32),
+            quant_method=method,
+            aiter_bpreshuffled=True,
+            bias=None,
+        )
+
+        def run(m, *, is_gfx950=True, kv_b_lora=False):
+            attn = SimpleNamespace(
+                kv_b_proj=SimpleNamespace(set_lora=kv_b_lora),
+                o_proj=o_proj,
+                num_local_heads=heads,
+                v_head_dim=v_dim,
+                w_kc=SimpleNamespace(dtype=torch.bfloat16),
+                w_vc=torch.ones(heads, rank, v_dim, dtype=torch.bfloat16),
+                w_scale=1.0,
+                w_vc_bf16=None,
+                w_scale_v=None,
+                use_deep_gemm_bmm=False,
+            )
+            attn_out = torch.ones(m, heads, rank, dtype=torch.bfloat16)
+            kernel = SimpleNamespace(enable_amd_monokernel=False)
+            with (
+                mock.patch.multiple(
+                    forward_mla_rocm,
+                    _use_aiter_gfx95=True,
+                    _use_aiter_bpreshuffle_gfx95=False,
+                    _use_gfx1250_absorb_bmm=False,
+                    is_in_tc_piecewise_cuda_graph=lambda: False,
+                    get_exec=lambda: SimpleNamespace(kernel=kernel),
+                    emit_transposed_bpreshuffle_scale=lambda *a, **kw: False,
+                ),
+                mock.patch.object(
+                    forward_mla_rocm,
+                    "fused_flatten_fp8_group_quant",
+                    lambda buf, **kw: (
+                        buf.flatten(1, 2).to(torch.float8_e4m3fn),
+                        torch.ones(buf.shape[0], 16, dtype=torch.float32),
+                    ),
+                    create=True,
+                ),
+                mock.patch.object(smallm, "_arch_is_gfx950", is_gfx950),
+            ):
+                return forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_out)
+
+        out_small = run(32, is_gfx950=True)
+        self.assertIsInstance(out_small, torch.Tensor)
+        self.assertEqual(
+            (out_small.shape, out_small.dtype), ((32, 2048), torch.bfloat16)
+        )
+
+        out_large = run(33, is_gfx950=True)
+        self.assertIsInstance(out_large, tuple)
+        self.assertEqual(out_large[0].dtype, torch.float8_e4m3fn)
+
+        out_gfx942 = run(4, is_gfx950=False)
+        self.assertIsInstance(out_gfx942, tuple)
+
+        out_lora = run(33, is_gfx950=True, kv_b_lora=True)
+        self.assertIsInstance(out_lora, torch.Tensor)
+        self.assertEqual((out_lora.shape, out_lora.dtype), ((33, 2048), torch.bfloat16))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -152,6 +152,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_activation import aiter_prefers_bf16_input
 from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     emit_transposed_bpreshuffle_scale,
@@ -388,6 +389,7 @@ class DeepseekV2MLP(nn.Module):
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
         self._fused_clamp_bpreshuffle_gfx942 = False
+        self._fused_clamp_smallm_ok = False
         self._enable_silu_fp8_down_fusion = enable_silu_fp8_down_fusion
 
     @cached_property
@@ -557,7 +559,11 @@ class DeepseekV2MLP(nn.Module):
                 fused_clamp_act_mul,
             )
 
-            if self._fused_clamp_use_fp8:
+            if self._fused_clamp_use_fp8 and not (
+                self._fused_clamp_smallm_ok
+                and gate_up.dtype == torch.bfloat16
+                and aiter_prefers_bf16_input(self.down_proj, gate_up.shape[0])
+            ):
                 from aiter import dtypes
 
                 _emit_bpre = emit_transposed_bpreshuffle_scale(
