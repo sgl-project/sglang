@@ -400,6 +400,11 @@ __device__ __forceinline__ void wait_flag(const int64_t* f, int64_t e) {
     if (c > 64) __nanosleep(64);
   }
 }
+__device__ __forceinline__ int64_t ld_relaxed_gpu(const int64_t* p) {
+  int64_t v;
+  asm volatile("ld.relaxed.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
 __device__ __forceinline__ int64_t ld_acquire_gpu(const int64_t* p) {
   int64_t v;
   asm volatile("ld.acquire.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
@@ -981,7 +986,7 @@ __global__ void __launch_bounds__(160) sum_kernel(const SumP p) {
   // this call only while it is ep[0] + 1: before route's store (a replay may get here first) and after CTA 0 has ended
   // the call they are equal, and nothing is loaded early. So no flag of an earlier call passes here.
   const int64_t e0 = ld_acquire_gpu(p.ep + 1);
-  const bool routed = e0 == __ldcg(p.ep) + 1;
+  const bool routed = e0 == ld_relaxed_gpu(p.ep) + 1;  // CTA 0 may be storing ep[0] now: either value is right
   const uint32_t early =
       __ballot_sync(0xffffffffu, lane < 4 && lane != p.me && routed && ld_acquire_sys(p.done + (lane & 3)) >= e0);
   __syncwarp();  // the vote orders no memory: the lanes' reads must follow lanes 0-3's acquires
@@ -1029,7 +1034,8 @@ __global__ void __launch_bounds__(160) sum_kernel(const SumP p) {
       *reinterpret_cast<uint4*>(o + c * 640) = w.u;
     }
   }
-  if (i == 0 && tid == 0) p.ep[0] = e;  // nothing of this call reads ep[0] any more
+  // Ends the call. Later CTAs of this grid may still read ep[0] for their early load: with e they load nothing early.
+  if (i == 0 && tid == 0) asm volatile("st.relaxed.gpu.global.b64 [%0], %1;" ::"l"(p.ep), "l"(e) : "memory");
 }
 
 template <class F, class P>
