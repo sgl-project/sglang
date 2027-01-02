@@ -717,6 +717,7 @@ class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
     speculative_context: bool = False
     boundary_reduction: Optional[str] = None
     enable_w4a4_mxfp4_megamoe: bool = False
+    has_nvfp4_routed_experts: bool = False
 
 
 def moe_backends_from_flags() -> MoeBackends:
@@ -1109,6 +1110,35 @@ def _fp4_allgather_disabled() -> bool:
     return bool(get_flags().moe.disable_fp4_allgather)
 
 
+def model_config_has_nvfp4_routed_experts(
+    model_config, quantization: Optional[str] = None
+) -> bool:
+    quant = model_config.quantization if quantization is None else quantization
+    if (
+        quant == "modelopt_fp4"
+        or getattr(model_config, "nvfp4_moe_meta", None) is not None
+    ):
+        return True
+    if quant == "modelopt_mixed":
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        quant_cfg = getattr(model_config.hf_config, "quantization_config", None)
+        if isinstance(quant_cfg, dict):
+            return ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+                quant_cfg, quant
+            )
+    return False
+
+
+def _model_supports_nvfp4_fp4_allgather() -> bool:
+    if get_model().quantization == "modelopt_fp4":
+        return True
+    bound = bound_moe_backends()
+    return bound is not None and bound.has_nvfp4_routed_experts
+
+
 def should_use_flashinfer_cutlass_moe_fp4_allgather():
     """
     Perform FP4 quantize before all-gather for flashinfer cutlass moe to reduce communication cost for high-throughput serving.
@@ -1119,7 +1149,7 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
         and get_moe_runner_backend().is_flashinfer_cutlass()
         and is_dp_attention_enabled()
         # The current model's own method: a draft may be quantized differently.
-        and get_model().quantization == "modelopt_fp4"
+        and _model_supports_nvfp4_fp4_allgather()
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
     )
 

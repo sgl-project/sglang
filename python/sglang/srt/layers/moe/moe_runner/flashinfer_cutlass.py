@@ -298,7 +298,7 @@ def _prepare_input(
     elif quant_info.quant_type == "fp4":
         output_dtype = quant_info.output_dtype or torch.bfloat16
         output_col = x.shape[1]
-        if x_sf is not None and runner_config.is_gated:
+        if x_sf is not None:
             output_col *= 2
     else:
         assert quant_info.quant_type == "bf16"
@@ -421,6 +421,7 @@ def _run_flashinfer_cutlass(
         tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
         activation_type=_activation_type(runner_config),
         enable_alltoall=enable_alltoall,
+        swizzled_input_sf=x_sf is None,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
     )[0]
 

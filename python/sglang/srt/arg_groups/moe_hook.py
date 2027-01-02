@@ -32,7 +32,10 @@ from sglang.srt.configs.moe_model_registry import (
 )
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
-from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.layers.moe.utils import (
+    AscendOpsConfig,
+    model_config_has_nvfp4_routed_experts,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
@@ -325,9 +328,8 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
 
     dispatch_type = cli_dispatch_type or "auto"
 
-    supports_nvfp4_dispatch = (
-        cfg.quantization == "modelopt_fp4"
-        or model_config_of(server_args).nvfp4_moe_meta is not None
+    supports_nvfp4_dispatch = model_config_has_nvfp4_routed_experts(
+        model_config_of(server_args), cfg.quantization
     )
     if dispatch_type == "auto":
         if cfg.quantization == "mxfp8":
@@ -993,9 +995,9 @@ def handle_a2a_moe(server_args: Any):
             if (
                 not use_cutedsl_w4a16
                 and not envs.SGLANG_MOE_NVFP4_DISPATCH.is_set()
-                and (
-                    resolved_view(server_args).quantization == "modelopt_fp4"
-                    or model_config_of(server_args).nvfp4_moe_meta is not None
+                and model_config_has_nvfp4_routed_experts(
+                    model_config_of(server_args),
+                    resolved_view(server_args).quantization,
                 )
             ):
                 envs.SGLANG_MOE_NVFP4_DISPATCH.set(True)
