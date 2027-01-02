@@ -24,10 +24,12 @@ from sglang.srt.dllm.overlap import (
     needs_batch_result,
     resolve_dllm_inputs,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.decode_token_estimator import (
     DecodeTokenEstimator,
 )
@@ -626,6 +628,26 @@ class TestFdfoOverlap(CustomTestCase):
             num_mixed_decode_tokens=0,
             block_tokens=block_quota(self.config, input_tokens=rem_input_tokens),
         )
+
+    def test_deterministic_flashinfer_admits_whole_blocks(self):
+        """Only ordinary chunked prefill should align to the FlashInfer split tile."""
+        req = self.req([1] * 8, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=128, tree_cache=RadixCache.create_simulated()
+        )
+        with (
+            get_context().override_server_args(
+                enable_deterministic_inference=True, attention_backend="flashinfer"
+            ),
+            envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.override(512),
+        ):
+            regular = SimpleNamespace(dllm_config=None)
+            Scheduler.init_deterministic_inference_config(regular)
+            self.assertEqual(regular.truncation_align_size, 512)
+            Scheduler.init_deterministic_inference_config(self.scheduler)
+            self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, self.config.block_size)
 
     def test_context_batch_respects_image_patch_budget(self):
         self.config.algorithm = "Gemma4Renoise"

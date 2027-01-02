@@ -244,6 +244,7 @@ def fast_prefill_plan(
     max_kv_len: int,
     uniform_verify_width: Optional[int] = None,
     uniform_q_len: int = 0,
+    disable_split_kv: bool = False,
 ) -> None:
     """Sync-free ``BatchPrefillWithPagedKVCacheWrapper.plan`` for the EAGLE
     draft-extend or uniform-width verify CUDA graph (FlashInfer fa2 only).
@@ -347,7 +348,7 @@ def fast_prefill_plan(
         causal,
         window_left,
         fixed_split_size if fixed_split_size is not None else -1,
-        False,  # disable_split_kv
+        disable_split_kv,
         0,  # num_colocated_ctas
         uniform_q_len,
         False,  # fixed_uniform_q_len
@@ -1030,6 +1031,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 use_ragged=not self.use_paged,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=None,
+                # A growing prefix can cross a fixed split size and require a merge
+                # kernel that was absent at capture.
+                disable_split_kv=self.enable_deterministic,
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_draft_extend_v2():
@@ -2260,6 +2264,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        disable_split_kv: bool = False,
     ):
         # Keep the signature for type checking. It will be assigned during runtime.
         raise NotImplementedError()
@@ -2282,6 +2287,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        disable_split_kv: bool = False,
     ):
         if use_ragged:
             assert prefix_lens is not None
@@ -2309,6 +2315,7 @@ class FlashInferIndicesUpdaterPrefill:
             use_ragged,
             spec_info,
             fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
             multi_item_params=multi_item_params,
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
@@ -2333,6 +2340,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        disable_split_kv: bool = False,
     ):
         if custom_kv_indices is not None:
             raise RuntimeError(
@@ -2423,6 +2431,7 @@ class FlashInferIndicesUpdaterPrefill:
                 spec_info,
                 use_sliding_window_kv_pool=use_sliding_window_kv_pool,
                 fixed_split_size=fixed_split_size,
+                disable_split_kv=disable_split_kv,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
                 window=window if wrapper_id == 0 else None,
@@ -2488,6 +2497,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        disable_split_kv: bool = False,
     ):
         if custom_kv_indices is not None:
             raise RuntimeError(
@@ -2519,6 +2529,7 @@ class FlashInferIndicesUpdaterPrefill:
                 use_ragged,
                 spec_info,
                 fixed_split_size=fixed_split_size,
+                disable_split_kv=disable_split_kv,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=(
                     cross_attention_custom_mask if wrapper_id == 1 else None
@@ -2549,6 +2560,7 @@ class FlashInferIndicesUpdaterPrefill:
         window: Optional[WindowRead] = None,
         *,
         plan: IterationIds,
+        disable_split_kv: bool = False,
     ):
         bs = len(seq_lens)
         # Unified SWA wrapper-0: gather from the swa canonical directly -- its
@@ -2620,6 +2632,7 @@ class FlashInferIndicesUpdaterPrefill:
                 self.num_kv_heads,
                 self.head_dim,
                 q_data_type=self.q_data_type,
+                disable_split_kv=disable_split_kv,
                 # window.window_left is the paged pass's: -1 on this prefix read,
                 # which its custom mask keeps to the window.
                 window_left=window.window if window is not None else -1,
@@ -2740,6 +2753,7 @@ class FlashInferIndicesUpdaterPrefill:
             custom_mask=use_custom_mask,
             non_blocking=True,
             fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
             prefix_len_ptr=prefix_len_ptr,
             token_pos_in_items_ptr=token_pos_in_items_ptr,
             token_pos_in_items_len=token_pos_in_items_len,
