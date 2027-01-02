@@ -2858,7 +2858,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             gfx950_attention is not None
             and kv_scales is None
             and k_buffer.dim() == 3
-            and k_buffer.dtype == torch.float8_e4m3fn
+            and k_buffer.dtype in (torch.float8_e4m3fn, torch.bfloat16)
             and q.dtype == torch.bfloat16
         ):
             logger.info_once("QSA sparse decode runs on the gfx950 Gluon kernel")
