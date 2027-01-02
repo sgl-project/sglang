@@ -2076,6 +2076,26 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["dit"])
         self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
+    def test_server_no_warmup_and_realtime_keep_high_memory_residency_fallback(self):
+        """Auto calibration refines the model's threshold placement without
+        lowering startup defaults for server warmup, no-warmup, or realtime."""
+        for warmup_mode in ("server", "off"):
+            with self.subTest(model="cosmos3", warmup_mode=warmup_mode):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(),
+                    memory_gb=140,
+                    kwargs={"performance_mode": "auto", "warmup_mode": warmup_mode},
+                )
+                self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
+        realtime_args = self._from_dict_with_pipeline_config(
+            SanaWMRealtimeConfig(),
+            memory_gb=140,
+            kwargs={"performance_mode": "auto", "warmup_mode": "server"},
+        )
+        self.assertEqual(realtime_args.residency_mode("transformer"), RESIDENT)
+
     def test_cosmos3_resident_threshold_follows_checkpoint_size(self):
         def threshold(**kwargs):
             deployment = Cosmos3Config(**kwargs).get_model_deployment_config()
@@ -2556,18 +2576,40 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     )
                 self.assertNotEqual(sized.residency_mode("text_encoder"), RESIDENT)
 
-    def test_auto_tier_skips_batching_shared_memory_and_unsized_checkpoints(self):
+    def test_auto_tier_skips_batching_and_unsized_and_sizes_shared_memory(self):
         unsized = self._zimage_turbo()
         self.assertEqual(unsized.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
         batching = self._zimage_turbo(
             checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, batching_max_size=2
         )
         self.assertEqual(batching.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
-        with patch.object(
-            current_platform, "device_shares_host_memory", return_value=True
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
         ):
-            shared = self._zimage_turbo(checkpoint_sizes=self.ZIMAGE_TURBO_SIZES)
-        self.assertEqual(shared.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+            # 19.3 GiB Z-Image-Turbo needs 31.3 GiB on a shared pool (12 GiB floor).
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=64 * 1024**3,
+            ):
+                shared_fits = self._zimage_turbo(
+                    memory_gb=128,
+                    available_memory_gb=64,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=28 * 1024**3,
+            ):
+                shared_tight = self._zimage_turbo(
+                    memory_gb=32,
+                    available_memory_gb=28,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+        self.assertEqual(shared_fits.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     _P2P_TOPOLOGY_TARGET = (
         "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"

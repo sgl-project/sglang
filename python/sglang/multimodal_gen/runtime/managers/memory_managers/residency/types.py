@@ -42,6 +42,13 @@ ESTIMATED_PINNED_H2D_BYTES_PER_SECOND = 24 * GIB_BYTES
 # overlap layer compute like the explicit pinned path. H200 measurements put
 # their effective layer-streaming cost near 3x the pinned path.
 PAGEABLE_H2D_COST_MULTIPLIER = 3
+# Mapped layer streamed from an overflowing page cache falls back to drive
+# reads (~1 GiB/s vs 24 GiB/s assumed for pinned H2D).
+DISK_MISS_COST_MULTIPLIER = 24
+# Shared-pool stage-resident sets re-arm from their mapping on every request;
+# offer them only for small, heavily reused components.
+SHARED_POOL_STAGE_RESIDENT_MAX_BYTES = 16 * GIB_BYTES
+SHARED_POOL_STAGE_RESIDENT_MIN_USES = 4
 # Minimum exposed share of a pinned streamed layer's H2D time even when layer
 # compute exceeds H2D, accounting for PCIe/HBM contention, event sync, and hooks.
 OVERLAPPED_LAYER_RESIDUAL_FRACTION = 0.20
@@ -179,6 +186,9 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
     current_placement: bool = False
     target_device_weight_bytes: int = 0
     target_pinned_host_bytes: int = 0
+    # Page cache returned to a shared host/device pool when this target stops
+    # streaming its layers from the checkpoint mapping.
+    released_cache_bytes: int = 0
     # Overlappable pinned streamed-layer traffic (prefetch_size >= 1, uses > 1),
     # excluding the cold first-layer load, plus total managed layer calls.
     overlappable_streamed_bytes: int = 0
@@ -271,6 +281,9 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     current_device_weight_bytes_by_component: dict[str, int] = {}
     current_active_weight_bytes_by_component: dict[str, int] = {}
     node_rank: int = 0
+    # Host and device share one physical pool (GB10, Jetson): pinned host
+    # bytes reduce the pool available to every device phase.
+    host_shares_device_pool: bool = False
     pinned_host_bytes: int = 0
     host_pin_capacity_bytes: int = 0
     host_transition_headroom_bytes: int = 0

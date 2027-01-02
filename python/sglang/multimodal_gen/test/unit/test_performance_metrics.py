@@ -1113,8 +1113,7 @@ def _residency_report_worker(
     worker.is_output_rank = True
     worker._auto_residency_reference_request_duration_ns = None
     worker._auto_residency_reference_probe_duration_ns = None
-    worker._auto_residency_reference_peak_bytes = None
-    worker._auto_residency_reference_phase_peaks = {}
+    worker._auto_residency_last_round_records = []
     worker._auto_residency_reference_stage_duration_ns = {}
     worker._auto_residency_reference_component_stages = {}
     worker._auto_residency_repeated_components = set()
@@ -1242,13 +1241,12 @@ def test_auto_residency_budget_respects_test_device_memory_cap(monkeypatch):
     assert report.budget_bytes == 80 * GIB_BYTES
     assert report.planning_headroom_correction_bytes == 2 * GIB_BYTES
     assert report.device_transition_allocated_bytes == 60 * GIB_BYTES
-    assert report.peak_allocation_limit_bytes == 60 * GIB_BYTES
-    assert report.phase_allocation_limit_bytes == {
-        "encode": 60 * GIB_BYTES,
-        "denoise": 20 * GIB_BYTES,
-    }
+    assert report.peak_allocation_limit_bytes is None
+    assert report.phase_allocation_limit_bytes == {}
 
-    for peak, encode, denoise, shortfall in [(69, 69, 25, 9), (60, 59, 25, 5)]:
+    # Validation enforces the capped 80 GiB card budget and its 5% (4 GiB)
+    # target-measured reserve rather than freezing the initial 60 GiB peak.
+    for peak, reserved, shortfall in [(69, 70, 0), (77, 77, 1), (70, 79, 3)]:
         with patch.object(torch, "get_device_module", return_value=device_module):
             validation = worker._build_auto_residency_report(
                 workload=workload,
@@ -1259,10 +1257,10 @@ def test_auto_residency_budget_respects_test_device_memory_cap(monkeypatch):
                         num_frames=1,
                         baseline_allocated_bytes=1,
                         peak_allocated_bytes=peak * GIB_BYTES,
-                        peak_reserved_bytes=70 * GIB_BYTES,
+                        peak_reserved_bytes=reserved * GIB_BYTES,
                         phase_peak_allocated_bytes={
-                            "encode": encode * GIB_BYTES,
-                            "denoise:layout:0": denoise * GIB_BYTES,
+                            "encode": peak * GIB_BYTES,
+                            "denoise:layout:0": 25 * GIB_BYTES,
                         },
                         succeeded=True,
                     )
@@ -1272,15 +1270,96 @@ def test_auto_residency_budget_respects_test_device_memory_cap(monkeypatch):
 
         assert validation.candidates == []
         assert validation.estimated_peak_bytes == peak * GIB_BYTES
-        assert validation.peak_allocation_limit_bytes == 60 * GIB_BYTES
-        assert validation.phase_allocation_limit_bytes == {
-            "encode": 60 * GIB_BYTES,
-            "denoise": 20 * GIB_BYTES,
-        }
+        assert validation.peak_allocation_limit_bytes is None
+        assert validation.phase_allocation_limit_bytes == {}
         assert (
             current_placement_reserve_shortfall_bytes([validation])
             == shortfall * GIB_BYTES
         )
+
+
+def test_worker_report_allows_promotions_into_available_vram_headroom():
+    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+        plan_auto_residency,
+    )
+
+    encoder = torch.nn.Linear(256, 256, bias=False)
+    worker = _residency_report_worker(
+        modules={"text_encoder": encoder},
+        residency_mode=lambda _name: COMPONENT_OFFLOAD,
+    )
+    device_module = _mock_device_module(
+        free_bytes=78 * GIB_BYTES,
+        total_bytes=80 * GIB_BYTES,
+        reserved=2 * GIB_BYTES,
+        alloc=20 * GIB_BYTES,
+    )
+    workload = DefaultWorkload(width=64, height=64, num_frames=1, num_inference_steps=4)
+    record = WarmupMemoryRecord(
+        width=64,
+        height=64,
+        num_frames=1,
+        baseline_allocated_bytes=1 * GIB_BYTES,
+        peak_allocated_bytes=20 * GIB_BYTES,
+        peak_reserved_bytes=21 * GIB_BYTES,
+        phase_peak_allocated_bytes={
+            "encode": 20 * GIB_BYTES,
+            "denoise": 15 * GIB_BYTES,
+        },
+        phase_active_components={"encode": ("text_encoder",), "denoise": ()},
+        phase_used_components={"encode": ("text_encoder",), "denoise": ()},
+        succeeded=True,
+    )
+
+    with patch.object(torch, "get_device_module", return_value=device_module):
+        report = worker._build_auto_residency_report(
+            workload=workload, records=[record]
+        )
+
+    plan = plan_auto_residency(reports=[report])
+    assert any(
+        c.component_name == "text_encoder" and c.target_mode() == RESIDENT
+        for c in plan.changes
+    )
+
+
+def test_rewarm_probe_fit_anchors_prior_two_point_growth():
+    worker = _residency_report_worker()
+    worker._auto_residency_last_round_records = [
+        WarmupMemoryRecord(
+            width=832,
+            height=480,
+            num_frames=17,
+            baseline_allocated_bytes=1 * GIB_BYTES,
+            peak_allocated_bytes=9 * GIB_BYTES,
+            succeeded=True,
+        ),
+        WarmupMemoryRecord(
+            width=1280,
+            height=720,
+            num_frames=81,
+            baseline_allocated_bytes=1 * GIB_BYTES,
+            peak_allocated_bytes=20 * GIB_BYTES,
+            succeeded=True,
+        ),
+    ]
+    rewarm_req = Req(width=1280, height=720, num_frames=81)
+    rewarm_req.extra["server_warmup_rewarm"] = True
+    anchor = WarmupMemoryRecord(
+        width=832,
+        height=480,
+        num_frames=17,
+        baseline_allocated_bytes=11 * GIB_BYTES,
+        peak_allocated_bytes=42 * GIB_BYTES,
+        succeeded=True,
+    )
+    shifted = worker._rewarm_probe_fit_records(rewarm_req, [anchor])
+    assert len(shifted) == 2
+    full_shape = next(r for r in shifted if r.num_frames == 81)
+    # 42 GiB anchor + (20 - 9) * 1.2 = 55.2 GiB, avoiding single-point x13 blowup.
+    assert full_shape.peak_allocated_bytes == int(42 * GIB_BYTES + 11 * GIB_BYTES * 1.2)
+    initial_req = Req(width=1280, height=720, num_frames=81)
+    assert worker._rewarm_probe_fit_records(initial_req, [anchor]) == [anchor]
 
 
 @pytest.mark.parametrize(
@@ -1434,7 +1513,6 @@ def test_worker_report_oom_keeps_failed_peaks_without_freezing_reference():
     assert report.estimated_peak_bytes == 9 * GIB_BYTES
     assert report.peak_allocation_limit_bytes is None
     assert report.phase_allocation_limit_bytes == {}
-    assert worker._auto_residency_reference_peak_bytes is None
     assert worker._auto_residency_reference_request_duration_ns is None
 
 
@@ -1500,7 +1578,7 @@ def test_worker_report_unmatched_phase_layout_blocks_promotion(
     phase_active = {"0:denoise:use:transformer": ("transformer",)}
     phase_used = {"0:denoise:use:transformer": ("transformer",)}
     if include_unmatched:
-        phase_peaks["1:post:use:unmanaged"] = 4 * GIB_BYTES
+        phase_peaks["1:post:use:unmanaged"] = 9 * GIB_BYTES
         phase_active["1:post:use:unmanaged"] = ("unmanaged",)
         phase_used["1:post:use:unmanaged"] = ("unmanaged",)
     record = WarmupMemoryRecord(
@@ -1508,7 +1586,7 @@ def test_worker_report_unmatched_phase_layout_blocks_promotion(
         height=64,
         num_frames=1,
         baseline_allocated_bytes=0,
-        peak_allocated_bytes=4 * GIB_BYTES,
+        peak_allocated_bytes=(9 if include_unmatched else 4) * GIB_BYTES,
         succeeded=True,
         phase_peak_allocated_bytes=phase_peaks,
         phase_active_components=phase_active,
@@ -1525,7 +1603,7 @@ def test_worker_report_unmatched_phase_layout_blocks_promotion(
     assert [c.option_key() for c in plan.changes] == expected_changes
     if include_unmatched:
         assert report.estimated_peak_bytes_by_phase["1:post:use:unmanaged"] == (
-            4 * GIB_BYTES
+            9 * GIB_BYTES
         )
         assert "gpu:rank0:1:post:use:unmanaged" in plan.resource_budget_bytes
 

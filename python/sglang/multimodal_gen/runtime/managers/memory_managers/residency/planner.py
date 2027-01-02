@@ -488,6 +488,9 @@ def _consensus_candidates(
                 target_pinned_host_bytes=max(
                     candidate.target_pinned_host_bytes for candidate in rank_candidates
                 ),
+                released_cache_bytes=min(
+                    candidate.released_cache_bytes for candidate in rank_candidates
+                ),
                 overlappable_streamed_bytes=min(
                     candidate.overlappable_streamed_bytes
                     for candidate in rank_candidates
@@ -570,11 +573,15 @@ def candidate_phase_device_delta_bytes(
         return candidate.present_device_delta_bytes
     if candidate.permanent_residency:
         # This phase observed none of the component. A permanent target
-        # introduces its complete footprint, including unmanaged weights.
-        return max(
-            candidate.target_device_weight_bytes,
-            candidate.target_resident_weight_bytes,
-            0,
+        # introduces its complete footprint, less any page cache returned to a
+        # shared host/device pool.
+        return (
+            max(
+                candidate.target_device_weight_bytes,
+                candidate.target_resident_weight_bytes,
+                0,
+            )
+            - candidate.released_cache_bytes
         )
     return candidate.inactive_device_delta_bytes
 
@@ -832,6 +839,18 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                     resource_deltas.get(materialize_resource, 0)
                     + rank_candidate.host_materialize_scratch_bytes
                 )
+            if (
+                report.host_shares_device_pool
+                and rank_candidate.pinned_host_delta_bytes
+            ):
+                # Shared pool: pinned host bytes draw from the same memory as
+                # every device phase of this rank.
+                rank_prefix = f"gpu:rank{report.rank}:"
+                for resource_name in list(resource_deltas):
+                    if resource_name.startswith(rank_prefix):
+                        resource_deltas[resource_name] += (
+                            rank_candidate.pinned_host_delta_bytes
+                        )
         estimated_latency_savings = (
             min(
                 report.candidate_latency_savings_ns.get(candidate.option_key(), 0)
@@ -878,6 +897,27 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         len(options),
         len(resource_budgets),
     )
+    if any(report.host_shares_device_pool for report in reports):
+        logger.info(
+            "Auto residency options (shared pool): budgets_mib=%s",
+            {name: round(value / 1024**2) for name, value in resource_budgets.items()},
+        )
+        for option in options:
+            savings = option.estimated_latency_savings
+            logger.info(
+                "  %s: savings=%s deltas_mib=%s",
+                option.option_key,
+                (
+                    f"{savings / 1e9:.1f}s"
+                    if use_latency_utility
+                    else f"{savings / 1024**3:.1f}GiB-h2d"
+                ),
+                {
+                    name: round(value / 1024**2)
+                    for name, value in option.resource_delta_bytes.items()
+                    if value
+                },
+            )
     solve_started = time.perf_counter()
     try:
         placement = optimize_placement(
