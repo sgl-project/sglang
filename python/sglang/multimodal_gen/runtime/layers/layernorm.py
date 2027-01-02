@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.lazy_compile import lazy_compile
 
 # An opaque op to torch.compile, as srt.models.utils registers it: a bare JIT
 # launch graph-breaks every layer that normalizes q/k.
@@ -486,7 +487,7 @@ class LayerNorm(CustomOp):
         x = x.view(-1, self.hidden_size)
         return self.forward_triton(x).view(shape)
 
-    @torch.compile(
+    @lazy_compile(
         backend="inductor",
         disable=current_platform.is_npu() or current_platform.is_rocm(),
     )
@@ -868,7 +869,7 @@ class _ScaleResidualNormScaleShift(CustomOp):
                 )
         return self.forward_native(residual, x, gate, shift, scale)
 
-    @torch.compile(disable=current_platform.is_npu() or current_platform.is_rocm())
+    @lazy_compile(disable=current_platform.is_npu() or current_platform.is_rocm())
     def forward_native(
         self,
         residual: torch.Tensor,
@@ -1101,7 +1102,7 @@ class _NormScaleShift(CustomOp):
             modulated = normalized * (1 + scale) + shift
         return modulated.to(x.dtype)
 
-    @torch.compile(disable=current_platform.is_npu() or current_platform.is_rocm())
+    @lazy_compile(disable=current_platform.is_npu() or current_platform.is_rocm())
     def forward_native(
         self, x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
     ) -> torch.Tensor:

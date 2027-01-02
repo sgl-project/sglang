@@ -70,6 +70,7 @@ import sglang.multimodal_gen.runtime.managers.scheduler
 import sglang.multimodal_gen.runtime.models.encoders.qwen3
 loaded = {
     "sglang.srt.layers.quantization.auto_round",
+    "torch._inductor.compile_fx",
 } & sys.modules.keys()
 assert not loaded, sorted(loaded)
 """

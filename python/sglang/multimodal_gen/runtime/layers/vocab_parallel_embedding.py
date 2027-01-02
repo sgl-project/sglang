@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 from sglang.multimodal_gen.runtime.models.parameter import BasevLLMParameter
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.srt.utils.lazy_compile import lazy_compile
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
 
@@ -123,7 +124,7 @@ class VocabParallelEmbeddingShardIndices:
         assert self.num_added_elements <= self.num_added_elements_padded
 
 
-@torch.compile(
+@lazy_compile(
     dynamic=True,
     backend=current_platform.simple_compile_backend,
     disable=current_platform.is_npu(),
