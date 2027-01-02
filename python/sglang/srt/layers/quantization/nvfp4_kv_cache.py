@@ -43,6 +43,8 @@ def _store_nvfp4_kv_kernel(
     v_scale_linear_dst,
     k_scale_native_dst,
     v_scale_native_dst,
+    num_slots,
+    reserved_skip_index,
     loc_stride: tl.constexpr,
     num_heads: tl.constexpr,
     packed_dim: tl.constexpr,
@@ -53,27 +55,29 @@ def _store_nvfp4_kv_kernel(
     STORE_LINEAR: tl.constexpr,
     STORE_NATIVE: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
+    token_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
     slot = tl.load(loc + token_idx * loc_stride).to(tl.int64)
+    valid_slot = (slot >= 0) & (slot < num_slots) & (slot != reserved_skip_index)
+    safe_slot = tl.where(valid_slot, slot, 0)
 
     packed_offsets = tl.arange(0, BLOCK_PACKED)
-    packed_mask = packed_offsets < packed_dim
+    packed_mask = (packed_offsets < packed_dim) & valid_slot
     src_packed_base = (token_idx * num_heads + head_idx) * packed_dim
-    dst_packed_base = (slot * num_heads + head_idx) * packed_dim
+    dst_packed_base = (safe_slot * num_heads + head_idx) * packed_dim
     k_packed = tl.load(k_src + src_packed_base + packed_offsets, mask=packed_mask)
     v_packed = tl.load(v_src + src_packed_base + packed_offsets, mask=packed_mask)
     tl.store(k_dst + dst_packed_base + packed_offsets, k_packed, mask=packed_mask)
     tl.store(v_dst + dst_packed_base + packed_offsets, v_packed, mask=packed_mask)
 
     scale_offsets = tl.arange(0, BLOCK_SCALE)
-    scale_mask = scale_offsets < scale_dim
+    scale_mask = (scale_offsets < scale_dim) & valid_slot
     src_scale_base = (token_idx * num_heads + head_idx) * scale_dim
     k_scale = tl.load(k_scale_src + src_scale_base + scale_offsets, mask=scale_mask)
     v_scale = tl.load(v_scale_src + src_scale_base + scale_offsets, mask=scale_mask)
 
     if STORE_LINEAR:
-        dst_scale_base = (slot * num_heads + head_idx) * scale_dim
+        dst_scale_base = (safe_slot * num_heads + head_idx) * scale_dim
         tl.store(
             k_scale_linear_dst + dst_scale_base + scale_offsets,
             k_scale,
@@ -86,8 +90,8 @@ def _store_nvfp4_kv_kernel(
         )
 
     if STORE_NATIVE:
-        page = slot // page_size
-        token_offset = slot % page_size
+        page = safe_slot // page_size
+        token_offset = safe_slot % page_size
         native_page_head_base = (page * num_heads + head_idx) * page_size * scale_dim
 
         k_native_offset = (
@@ -104,6 +108,25 @@ def _store_nvfp4_kv_kernel(
         tl.store(v_scale_native_dst + v_native_offset, v_scale, mask=scale_mask)
 
 
+def _check_contiguous_byte_tensor(
+    name: str,
+    tensor: torch.Tensor,
+    expected_shape: tuple[int, ...],
+    device: torch.device,
+) -> None:
+    if (
+        tensor.shape != expected_shape
+        or tensor.device != device
+        or tensor.element_size() != 1
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(
+            f"{name} must be a contiguous 1-byte tensor of shape {expected_shape} "
+            f"on {device}, got shape={tensor.shape}, dtype={tensor.dtype}, "
+            f"stride={tensor.stride()}, device={tensor.device}."
+        )
+
+
 def store_nvfp4_kv_cache(
     k_src: torch.Tensor,
     v_src: torch.Tensor,
@@ -117,6 +140,7 @@ def store_nvfp4_kv_cache(
     k_scale_native_dst: Optional[torch.Tensor],
     v_scale_native_dst: Optional[torch.Tensor],
     page_size: int,
+    reserved_skip_index: int = -1,
 ) -> None:
     """Scatter one layer of quantized K/V and both selected scale layouts."""
     if (k_scale_linear_dst is None) != (v_scale_linear_dst is None):
@@ -128,6 +152,11 @@ def store_nvfp4_kv_cache(
     if not (store_linear or store_native):
         raise ValueError("At least one NVFP4 scale layout must be selected.")
 
+    if k_src.ndim != 3 or k_scale_src.ndim != 3:
+        raise ValueError(
+            f"Expected 3D NVFP4 source tensors, got data={k_src.shape}, "
+            f"scale={k_scale_src.shape}."
+        )
     num_tokens, num_heads, packed_dim = k_src.shape
     scale_dim = k_scale_src.shape[-1]
     if store_native:
@@ -142,36 +171,82 @@ def store_nvfp4_kv_cache(
             )
     expected_data_shape = (num_tokens, num_heads, packed_dim)
     expected_scale_shape = (num_tokens, num_heads, scale_dim)
-    if v_src.shape != expected_data_shape:
-        raise ValueError(f"K/V packed shapes differ: {k_src.shape} vs {v_src.shape}.")
-    if (
-        k_scale_src.shape != expected_scale_shape
-        or v_scale_src.shape != expected_scale_shape
-    ):
+    device = k_src.device
+    _check_contiguous_byte_tensor("k_src", k_src, expected_data_shape, device)
+    _check_contiguous_byte_tensor("v_src", v_src, expected_data_shape, device)
+    _check_contiguous_byte_tensor(
+        "k_scale_src", k_scale_src, expected_scale_shape, device
+    )
+    _check_contiguous_byte_tensor(
+        "v_scale_src", v_scale_src, expected_scale_shape, device
+    )
+    if loc.ndim != 1 or loc.numel() != num_tokens or loc.device != device:
         raise ValueError(
-            "Unexpected NVFP4 scale shapes: "
-            f"K={k_scale_src.shape}, V={v_scale_src.shape}, expected={expected_scale_shape}."
+            f"loc must be a 1D tensor of length {num_tokens} on {device}, got "
+            f"shape={loc.shape}, device={loc.device}."
         )
-    if loc.numel() != num_tokens:
-        raise ValueError(f"loc has {loc.numel()} entries for {num_tokens} KV rows.")
 
+    if k_dst.ndim != 3:
+        raise ValueError(f"k_dst must be 3D, got shape={k_dst.shape}.")
+    num_slots = k_dst.shape[0]
+    if num_slots <= 0:
+        raise ValueError(f"NVFP4 KV pool must have positive slots, got {num_slots}.")
+    expected_dst_data_shape = (num_slots, num_heads, packed_dim)
+    _check_contiguous_byte_tensor("k_dst", k_dst, expected_dst_data_shape, device)
+    _check_contiguous_byte_tensor("v_dst", v_dst, expected_dst_data_shape, device)
+
+    if store_linear:
+        expected_linear_shape = (num_slots, num_heads, scale_dim)
+        _check_contiguous_byte_tensor(
+            "k_scale_linear_dst", k_scale_linear_dst, expected_linear_shape, device
+        )
+        _check_contiguous_byte_tensor(
+            "v_scale_linear_dst", v_scale_linear_dst, expected_linear_shape, device
+        )
+
+    if store_native:
+        if num_slots % page_size != 0:
+            raise ValueError(
+                f"Native NVFP4 pool slots ({num_slots}) must be divisible by "
+                f"page_size ({page_size})."
+            )
+        expected_native_shape = (
+            num_slots // page_size,
+            num_heads,
+            page_size,
+            scale_dim,
+        )
+        _check_contiguous_byte_tensor(
+            "k_scale_native_dst", k_scale_native_dst, expected_native_shape, device
+        )
+        _check_contiguous_byte_tensor(
+            "v_scale_native_dst", v_scale_native_dst, expected_native_shape, device
+        )
+
+    if num_tokens == 0:
+        return
+
+    k_dst_u8 = k_dst.view(torch.uint8)
+    v_dst_u8 = v_dst.view(torch.uint8)
     # Compile-time-false branches do not dereference these placeholder pointers.
-    linear_k = k_scale_linear_dst if store_linear else k_dst
-    linear_v = v_scale_linear_dst if store_linear else v_dst
-    native_k = k_scale_native_dst if store_native else k_dst
-    native_v = v_scale_native_dst if store_native else v_dst
+    linear_k = k_scale_linear_dst.view(torch.uint8) if store_linear else k_dst_u8
+    linear_v = v_scale_linear_dst.view(torch.uint8) if store_linear else v_dst_u8
+    native_k = k_scale_native_dst.view(torch.uint8) if store_native else k_dst_u8
+    native_v = v_scale_native_dst.view(torch.uint8) if store_native else v_dst_u8
     _store_nvfp4_kv_kernel[(num_tokens, num_heads)](
-        k_src,
-        v_src,
-        k_scale_src,
-        v_scale_src,
+        k_src.view(torch.uint8),
+        v_src.view(torch.uint8),
+        k_scale_src.view(torch.uint8),
+        v_scale_src.view(torch.uint8),
         loc,
-        k_dst,
-        v_dst,
+        k_dst_u8,
+        v_dst_u8,
         linear_k,
         linear_v,
         native_k,
         native_v,
+        num_slots=num_slots,
+        reserved_skip_index=reserved_skip_index,
         loc_stride=loc.stride(0),
         num_heads=num_heads,
         packed_dim=packed_dim,

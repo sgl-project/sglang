@@ -83,6 +83,11 @@ register_op(
     module="dsv4_fp4_index_k_cache",
 )
 register_op(
+    "kvcache.nvfp4_store_kv_cache",
+    KernelBackend.JIT,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+register_op(
     "kvcache.gather_pages",
     KernelBackend.JIT,
     spec.CUDA_ONLY,
