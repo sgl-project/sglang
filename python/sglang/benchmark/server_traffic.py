@@ -210,8 +210,8 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
                 )
             prev_messages.extend(normalized)
 
-            inner_input = replace(
-                copy.deepcopy(request_func_input), prompt=copy.deepcopy(prev_messages)
+            inner_input = copy.deepcopy(
+                replace(request_func_input, prompt=prev_messages)
             )
             # Each round's prompt length comes from the server's usage block,
             # which a streamed response only carries when asked for. Default the
