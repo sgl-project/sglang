@@ -166,6 +166,9 @@ async fn tokenize(
             if let Err(error) = normalize_tokenize_chat_options(&mut chat) {
                 return invalid_body(error);
             }
+            if let Err((status, error_type, message)) = validate_tool_schemas(&state, &chat).await {
+                return error_body(status, error_type, message);
+            }
             let input_ids = match parse_chat_input_ids(&chat["input_ids"]) {
                 Ok(ids) => ids,
                 Err(error) => return invalid_body(error),
@@ -235,6 +238,60 @@ fn chat_body(model: String, messages: Value, mut fields: Map<String, Value>) -> 
     fields.insert("model".into(), Value::String(model));
     fields.insert("messages".into(), messages);
     Value::Object(fields)
+}
+
+async fn validate_tool_schemas(
+    state: &Arc<AppState>,
+    body: &Value,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let map_validation_err = |err: sglang_processor::openai::TokenizeValidationError| match err {
+        sglang_processor::openai::TokenizeValidationError::BadRequest(message) => {
+            (StatusCode::BAD_REQUEST, BAD_REQUEST, message)
+        }
+        sglang_processor::openai::TokenizeValidationError::Internal(message) => {
+            tracing::error!(error = %message, "tool schema validation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "Internal server error during tool schema validation".into(),
+            )
+        }
+    };
+    let mut needs_blocking = false;
+    let inline_result = sglang_processor::openai::validate_tokenize_chat_request_with(body, |s| {
+        match state.check_tool_schema_cached(s) {
+            Some(valid) => Ok(valid),
+            None => {
+                needs_blocking = true;
+                Ok(true)
+            }
+        }
+    });
+    if let Err(err) = inline_result {
+        return Err(map_validation_err(err));
+    }
+    if needs_blocking {
+        let state_for_blocking = state.clone();
+        let body_for_blocking = body.clone();
+        let validation = tokio::task::spawn_blocking(move || {
+            sglang_processor::openai::validate_tokenize_chat_request_with(&body_for_blocking, |s| {
+                state_for_blocking.validate_tool_schema_blocking(s)
+            })
+        })
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "tool schema validation task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "Internal server error during tool schema validation".into(),
+            )
+        })?;
+        if let Err(err) = validation {
+            return Err(map_validation_err(err));
+        }
+    }
+    Ok(())
 }
 
 /// Validate message schema, tools, format mode, and model-level rules before
@@ -574,6 +631,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         })
     }
 

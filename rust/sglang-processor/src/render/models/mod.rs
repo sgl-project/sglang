@@ -10,7 +10,6 @@ mod minimax_m3;
 mod nemotron;
 mod pydantic_dump;
 mod qwen38;
-mod schema_types;
 mod step3p5;
 mod template_context;
 
@@ -48,7 +47,6 @@ pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
     takes_content_parts,
 };
-pub(super) use self::schema_types::normalize_json_schema_types;
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
 pub(super) use self::template_context::{
     BorrowedTemplateRequest, TokenizationKwargMode, preserve_jinja_context, preserve_messages,

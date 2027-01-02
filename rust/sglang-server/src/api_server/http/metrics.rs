@@ -105,6 +105,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         routes().with_state(state)
     }

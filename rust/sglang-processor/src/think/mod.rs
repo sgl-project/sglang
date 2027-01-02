@@ -13,7 +13,7 @@ pub use self::models::prompt_starts_in_reasoning;
 pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 use crate::beam_format;
-use crate::beam_format::BeamGrammarStart;
+use crate::beam_format::{BeamGrammarStart, BeamThinkingClosers};
 use crate::kimi_k3_format;
 
 pub const GEMMA4_REASONING_START: &str = "<|channel>thought\n";
@@ -24,6 +24,7 @@ pub struct BeamReasoningOptions {
     /// JSON-typed tool parameter keys per tool when constrained (`parser/chat_parsing/response_parser.py:ResponseParser._json_keys`).
     pub json_keys: HashMap<String, HashSet<String>>,
     pub grammar_start: Option<BeamGrammarStart>,
+    pub thinking_closers: BeamThinkingClosers,
 }
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed

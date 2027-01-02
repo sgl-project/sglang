@@ -99,6 +99,8 @@ pub struct RuntimeConfig {
     /// A model package's reader of TLS client identities; `None` reads URI
     /// SANs (`UriSanIdentities`).
     pub client_identity_extractor: Option<Arc<dyn crate::ClientIdentityExtractor>>,
+    /// Per-server Python `Draft202012Validator` bridge for non-standard tool schemas.
+    pub(crate) schema_validator: Option<Arc<crate::api_server::http::app::SchemaValidator>>,
 }
 
 impl Default for RuntimeConfig {
@@ -113,6 +115,7 @@ impl Default for RuntimeConfig {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         }
     }
 }

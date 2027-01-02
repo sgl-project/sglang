@@ -690,6 +690,7 @@ mod tests {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         };
         (
             crate::runtime::start(cfg, None).expect("start runtime"),

@@ -322,6 +322,43 @@ impl MmProcessor for PythonMmProcessor {
     }
 }
 
+fn python_schema_validator(
+    py: Python<'_>,
+) -> PyResult<Arc<api_server::http::app::SchemaValidator>> {
+    let json_loads = py.import("json")?.getattr("loads")?.unbind();
+    let strip_ids = py
+        .import("sglang.srt.function_call.utils")?
+        .getattr("without_schema_identifiers")?
+        .unbind();
+    let check_schema = py
+        .import("jsonschema")?
+        .getattr("Draft202012Validator")?
+        .getattr("check_schema")?
+        .unbind();
+    let schema_error = py
+        .import("jsonschema.exceptions")?
+        .getattr("SchemaError")?
+        .unbind();
+    Ok(Arc::new(api_server::http::app::SchemaValidator::new(
+        move |raw: &str| {
+            Python::attach(|py| {
+                let parsed = json_loads.call1(py, (raw,)).map_err(|e| e.to_string())?;
+                let stripped = strip_ids.call1(py, (parsed,)).map_err(|e| e.to_string())?;
+                match check_schema.call1(py, (stripped,)) {
+                    Ok(_) => Ok(true),
+                    Err(e)
+                        if e.is_instance(py, schema_error.bind(py))
+                            || e.is_instance_of::<pyo3::exceptions::PyRecursionError>(py) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            })
+        },
+    )))
+}
+
 /// Handle owned by the Python scheduler process. Construct once via
 /// [`Server::start`], then poll it from the scheduler event loop.
 #[pyclass]
@@ -624,6 +661,7 @@ impl Server {
         client_identity_extractor: Option<Arc<dyn ClientIdentityExtractor>>,
     ) -> PyResult<Self> {
         server_args.api_keys.declared_levels = auth_levels;
+        let schema_validator = Some(Python::attach(python_schema_validator)?);
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
@@ -663,6 +701,7 @@ impl Server {
             server_info_state_keys,
             keep_received_body,
             client_identity_extractor,
+            schema_validator,
         };
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;

@@ -1694,6 +1694,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
 
         let response = health_generate(State(state), Duration::ZERO, true).await;
@@ -1748,6 +1750,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
 
         let response = health_without_generation(State(state.clone())).await;
@@ -1791,6 +1795,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         state.core.hold_for_custom_warmups();
 
@@ -1843,6 +1849,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         // Each probe that reaches intake counts as scheduler output.
         tokio::spawn(async move {
@@ -1892,6 +1900,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         let request = Request::get("/health")
             .header(BOOTSTRAP_HEARTBEAT_HEADER, "1")
@@ -1945,6 +1955,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
 
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
@@ -2117,6 +2129,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         // Served like the API listener: axum over hyper's default HTTP/1 settings.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2209,6 +2223,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         let responder = tokio::spawn(async move {
             let mut submitted = Vec::new();
@@ -2280,6 +2296,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         let app = routes().with_state(state.clone());
         // Each field Python acts on outside the schema, set.
@@ -2477,6 +2495,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         let (body, rank) = (r#"{"input_ids": [1], "routed_dp_rank": 3}"#, 3);
         let logs = crate::utils::logging::capture_logs();
@@ -2895,6 +2915,8 @@ mod tests {
                 generate_hook: Some(Arc::new(hook.clone())),
                 generate_body_hook: None,
                 openai_chat: None,
+                schema_validator: None,
+                beam_thinking_closers: Default::default(),
             });
             let case = format!("{uri} {body}");
             let request = Request::builder()
@@ -3058,6 +3080,8 @@ mod tests {
             generate_hook: Some(Arc::new(top_p_hook.clone())),
             generate_body_hook: Some(Arc::new(body_hook.clone())),
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         let app = routes()
             .layer(Extension(OuterMark("outer")))
@@ -3244,6 +3268,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: Some(Arc::new(VerdictHook::default())),
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         let received = ReceivedBody::new(bytes::Bytes::from_static(b"as sent"), None);
         let app = routes().layer(Extension(received)).with_state(state);
@@ -3397,6 +3423,8 @@ mod tests {
                     .then(|| Arc::new(top_p_hook.clone()) as Arc<dyn crate::GenerateHook>),
                 generate_body_hook: None,
                 openai_chat: None,
+                schema_validator: None,
+                beam_thinking_closers: Default::default(),
             });
             // Every item's delta, then every terminal: a stream emits two
             // frames per item. The first item's terminal output carries its
@@ -3680,6 +3708,8 @@ mod tests {
                 generate_hook: None,
                 generate_body_hook: None,
                 openai_chat: None,
+                schema_validator: None,
+                beam_thinking_closers: Default::default(),
             });
             let items = if batch { 2 } else { 1 };
             let responder = tokio::spawn(async move {
@@ -4252,6 +4282,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         };
         let (requests, _) = generate_requests(
             &state,
@@ -5396,6 +5428,8 @@ mod tests {
             generate_hook: None,
             generate_body_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         for method in ["POST", "PUT"] {
             let request = Request::builder()

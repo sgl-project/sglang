@@ -439,6 +439,62 @@ pub(super) fn deserialize_compat_chat_request(
     Ok(typed)
 }
 
+async fn validate_typed_tool_schemas(
+    state: &Arc<AppState>,
+    tools: &[ToolDefinition],
+) -> Result<(), (StatusCode, String)> {
+    let mut cold_schemas = Vec::new();
+    for tool in tools {
+        let Some(params) = tool.parameters.as_ref().filter(|p| !p.is_null()) else {
+            continue;
+        };
+        match state.check_tool_schema_cached(params) {
+            Some(true) => {}
+            Some(false) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid tool parameters schema".into(),
+                ));
+            }
+            None => cold_schemas.push(params.clone()),
+        }
+    }
+    if cold_schemas.is_empty() {
+        return Ok(());
+    }
+    let state = state.clone();
+    let verdict = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        for schema in &cold_schemas {
+            if !state.validate_tool_schema_blocking(schema)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "tool schema validation task failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error during tool schema validation".into(),
+        )
+    })?;
+    match verdict {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid tool parameters schema".into(),
+        )),
+        Err(err) => {
+            tracing::error!(error = %err, "tool schema validation failed");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error during tool schema validation".into(),
+            ))
+        }
+    }
+}
+
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -511,6 +567,10 @@ async fn chat_completions(
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
     let tools = sglang_processor::chat_tool_definitions(request.tools.as_deref(), &[]);
     let messages = &raw["messages"];
+    let tool_schemas_ok = match &tools {
+        Ok(tools) => validate_typed_tool_schemas(&state, tools).await,
+        Err(_) => Ok(()),
+    };
     // Python logs the request once its request model and `_validate_request`
     // accept it, so only the checks this server shares with them (`n` above,
     // messages, media for a text-only model, tool definitions, tool choice)
@@ -518,6 +578,7 @@ async fn chat_completions(
     // Python would refuse it, is logged.
     if state.core.logs_openai_requests()
         && (state.server_args.model_is_multimodal() || !contains_media(messages))
+        && tool_schemas_ok.is_ok()
         && tools.as_ref().is_ok_and(|tools| {
             sglang_processor::tool_constraint(None, &tool_choice, tools, None).is_ok()
         })
@@ -574,6 +635,9 @@ async fn chat_completions(
         Ok(tools) => tools,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
+    if let Err((status, message)) = tool_schemas_ok {
+        return openai_error(status, message, false);
+    }
     let tools_enabled = !tools.is_empty() && tool_choice != DynamoToolChoice::None;
     let parser = tools_enabled
         .then(|| state.server_args.tool_call_parser.clone())
@@ -638,7 +702,14 @@ async fn chat_completions(
         let defaults = &state.server_args.default_chat_template_kwargs;
         let prepared = render_validated_chat(formatter, &history, defaults, render_declined);
         match prepared {
-            Ok(prompt) => Some(prompt),
+            Ok(mut prompt) => {
+                sglang_processor::apply_continuation_opener(
+                    reasoning_parser.as_deref(),
+                    prompt.prompt.as_str(),
+                    &mut prompt.continuation,
+                );
+                Some(prompt)
+            }
             Err(error) => {
                 return openai_error(
                     StatusCode::BAD_REQUEST,
@@ -780,6 +851,10 @@ async fn chat_completions(
     let reasoning_options = ReasoningOptions {
         force_reasoning: parser_force_reasoning,
         previous_content,
+        beam: sglang_processor::BeamReasoningOptions {
+            thinking_closers: state.beam_thinking_closers(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let rendered_messages = rendered.is_some();
@@ -2271,6 +2346,7 @@ mod tests {
                 core: &state.core,
                 chat_formatter: state.chat_formatter.as_ref(),
                 server_args: &state.server_args,
+                beam_thinking_closers: state.beam_thinking_closers(),
             };
             let request = api::OpenAiResponsesRequest {
                 model: Some("model".into()),
@@ -2312,6 +2388,7 @@ mod tests {
                 core: &state.core,
                 chat_formatter: state.chat_formatter.as_ref(),
                 server_args: &state.server_args,
+                beam_thinking_closers: state.beam_thinking_closers(),
             };
             let request = api::OpenAiResponsesRequest {
                 model: Some("model".into()),
@@ -2810,6 +2887,8 @@ mod tests {
                 generate_hook: None,
                 generate_body_hook: None,
                 openai_chat: None,
+                schema_validator: None,
+                beam_thinking_closers: Default::default(),
             });
             let responder = tokio::spawn(async move {
                 let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()

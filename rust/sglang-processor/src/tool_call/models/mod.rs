@@ -14,7 +14,13 @@ pub(crate) fn tool_detector(
     tool_parser: &str,
     tools: &[Value],
 ) -> Result<Option<Box<dyn ToolDetector>>, String> {
-    tool_detector_with_prefix(tool_parser, tools, false, "")
+    tool_detector_with_prefix(
+        tool_parser,
+        tools,
+        false,
+        "",
+        crate::BeamThinkingClosers::Default,
+    )
 }
 
 pub(crate) fn tool_detector_with_prefix(
@@ -22,12 +28,14 @@ pub(crate) fn tool_detector_with_prefix(
     tools: &[Value],
     constrained: bool,
     prefix: &str,
+    thinking_closers: crate::BeamThinkingClosers,
 ) -> Result<Option<Box<dyn ToolDetector>>, String> {
     Ok(Some(match tool_parser {
         "beam" => Box::new(beam::BeamToolDetector::try_new_with_prefix(
             tools,
             constrained,
             prefix,
+            thinking_closers,
         )?),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),

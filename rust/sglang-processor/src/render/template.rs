@@ -63,7 +63,7 @@ pub(in crate::render) enum ChatInput {
 impl ChatInput {
     pub(in crate::render) fn normalize_schema(self, parameters: &mut Value) {
         if !matches!(self, Self::ValidatedTokenize) {
-            super::models::normalize_json_schema_types(parameters);
+            crate::schema_types::prepare_tool_schema(parameters);
         }
     }
 

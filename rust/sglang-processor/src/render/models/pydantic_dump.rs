@@ -3,10 +3,10 @@
 
 use serde_json::{Map, Value, json};
 
-use super::schema_types::normalize_json_schema_types;
 use crate::chat_protocol::{pydantic_bool, pydantic_int};
 use crate::render::RenderError;
 use crate::render::template::ChatInput;
+use crate::schema_types::prepare_tool_schema;
 
 /// The request's `continue_final_message`, coerced as pydantic's `bool`; or
 /// the DeepSeek API spelling of the same continuation, a final assistant
@@ -95,7 +95,7 @@ pub(in crate::render) fn validate_tools_only(
         let parameters = &tool["function"]["parameters"];
         if !parameters.is_null() {
             let mut schema = parameters.clone();
-            normalize_json_schema_types(&mut schema);
+            prepare_tool_schema(&mut schema);
             strip_schema_identifiers(&mut schema);
             validate_stripped_schema(index, &schema, &mut declined)?;
         }
@@ -325,7 +325,7 @@ pub(in crate::render) fn validate_tokenize_tools(
                 .get_mut("function")
                 .and_then(|f| f.get_mut("parameters"))
             {
-                normalize_json_schema_types(schema);
+                prepare_tool_schema(schema);
                 validate_schema_structure(index, schema, &mut declined)?;
             }
             index += 1;
@@ -484,7 +484,7 @@ pub(super) fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut V
 }
 
 /// `Tool.model_dump()`, preserving `type` and optional `defer_loading`.
-fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
+pub(super) fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
     dump_tool(tool, input, false)
 }
 
