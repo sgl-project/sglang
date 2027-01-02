@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
 from queue import Queue
@@ -361,6 +362,75 @@ class TestHostResourceRelease(CustomTestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(reads.get_nowait(), [42])
                 self.assertEqual(buffer, [])
+
+
+class TestConcurrentPrefetchReads(CustomTestCase):
+    def test_read_ahead_keeps_the_hit_prefix_and_waits_for_in_flight_reads(self):
+        """A miss freezes the ack prefix but later reads still own their rows."""
+        cc = _controller()
+        cc.storage_backend = SimpleNamespace(supports_concurrent_prefetch=True)
+        cc._init_prefetch_executors(2)
+        self.addCleanup(cc._shutdown_prefetch_executors)
+        operation = PrefetchOperation("r", list(range(8 * PAGE)), prefix_keys=["p"])
+        operation.hash_value = [f"h{i}" for i in range(8)]
+        operation.host_indices = torch.arange(8 * PAGE)
+        overlap = threading.Barrier(2)
+        release, finished = threading.Event(), threading.Event()
+        prefixes = {}
+
+        def kv_get(op, hashes, rows, extra_info):
+            prefixes[hashes[0]] = extra_info.prefix_keys
+            overlap.wait(timeout=10)
+            if hashes[0] == "h0":
+                return 1
+            if release.wait(timeout=10):
+                finished.set()
+            return len(hashes)
+
+        cc.page_get_func = kv_get
+        with (
+            patch.object(cache_controller, "STORAGE_BATCH_SIZE", 2),
+            ThreadPoolExecutor(1) as io,
+        ):
+            transfer = io.submit(cc._page_transfer, operation)
+            try:
+                acks = _wait_for(cc.prefetch_sync_queue, 4, timeout=10)
+                self.assertEqual([a.completed_tokens for a in acks], [PAGE] * 4)
+                self.assertFalse(transfer.done())
+            finally:
+                release.set()
+            self.assertEqual(transfer.result(timeout=10), 1)
+            self.assertTrue(finished.is_set())
+        self.assertEqual(prefixes, {"h0": ["p"], "h2": ["p", "h0", "h1"]})
+        self.assertTrue(cc.prefetch_sync_queue.empty())
+
+    def test_kv_and_kv_derived_pools_are_read_concurrently(self):
+        """Only the common prefix is usable when concurrent pool reads disagree."""
+        cc = _controller()
+        overlap = threading.Barrier(2)
+
+        def kv_get(op, hashes, *_):
+            overlap.wait(timeout=10)
+            return len(hashes)
+
+        def sidecar_get(transfers, extra_info=None):
+            overlap.wait(timeout=10)
+            return {"indexer": [True, False]}
+
+        cc.page_get_func = kv_get
+        cc.storage_backend = SimpleNamespace(
+            supports_concurrent_prefetch=True, batch_get_v2=sidecar_get
+        )
+        cc._init_prefetch_executors(2)
+        self.addCleanup(cc._shutdown_prefetch_executors)
+        hits = cc._page_transfer_kv_batch(
+            PrefetchOperation("r", list(range(2 * PAGE))),
+            ["h0", "h1"],
+            torch.arange(2 * PAGE),
+            None,
+            [PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)],
+        )
+        self.assertEqual(hits, 1)
 
 
 if __name__ == "__main__":

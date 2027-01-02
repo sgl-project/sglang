@@ -363,6 +363,14 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
     return fields or None
 
 
+def _can_compact_on_alloc(entry: PoolEntry) -> bool:
+    # A single pool reuses its own holes without moving live pages.
+    pool = entry.host_pool
+    return (
+        uses_shared_host_layout(pool) and len(pool.shared_allocation_domain.sides) > 1
+    )
+
+
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
     # Logical-page KV sharding: pools on their own slots that are not page-interleaved
@@ -491,6 +499,19 @@ class HybridCacheController(BaseHiCacheController):
         """Run the inherited transfer loop with hybrid caller attribution."""
         self._register_thread_trace_info("Prefetch")
         super().prefetch_io_aux_func()
+
+    def _init_prefetch_executors(self, io_threads: int) -> None:
+        # The layout lease is reentrant only on the IO thread. During compaction
+        # a worker acquiring its own lease would wait on the thread joining it.
+        if io_threads > 1 and any(
+            _can_compact_on_alloc(entry) for entry in self.mem_pool_host.entries
+        ):
+            logger.warning("Shared HiCache host layout requires prefetch_io_threads=1.")
+            return
+        super()._init_prefetch_executors(io_threads)
+
+    def _init_prefetch_io_worker(self) -> None:
+        self._register_thread_trace_info("Prefetch")
 
     def _prefetch_producers_alive(self) -> bool:
         thread = self.pp_prefetch_command_thread
@@ -633,6 +654,8 @@ class HybridCacheController(BaseHiCacheController):
         if self.io_backend == "direct_kernel":
             entry.host_pool.prepare_io_backend(self.io_backend)
         self.mem_pool_host.add_entry(entry)
+        if self.prefetch_io_threads > 1 and _can_compact_on_alloc(entry):
+            self._shutdown_prefetch_executors()
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:

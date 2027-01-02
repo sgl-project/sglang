@@ -17,8 +17,11 @@ limitations under the License.
 import logging
 import threading
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
@@ -300,6 +303,8 @@ HICACHE_WRITE_STAGING_POOL_FRACTION = 0.2
 # not a queue.
 STORAGE_STOP_JOIN_S = 60.0
 
+DEFAULT_PREFETCH_IO_THREADS = 1
+
 
 class PrefetchOperation(StorageOperation):
     def __init__(
@@ -377,6 +382,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    prefetch_io_threads: int = DEFAULT_PREFETCH_IO_THREADS
+    prefetch_batch_executor: Optional[ThreadPoolExecutor] = None
+    prefetch_sidecar_executor: Optional[ThreadPoolExecutor] = None
+
     # Some unit tests construct controllers without running __init__.
     storage_backend = None
     attn_tp_group = None
@@ -679,6 +688,7 @@ class HiCacheController:
                 alive,
             )
             raise RuntimeError("Failed to stop HiCache storage threads cleanly.")
+        self._shutdown_prefetch_executors()
         if self._storage_worker_failures:
             # The workers are joined, but one of them died: a flush fails the
             # rank here, a detach returns the error and the next tick raises.
@@ -855,11 +865,18 @@ class HiCacheController:
                 "--enable-kv-cache-sharding does not support tp_lcm_size (split heads)."
             )
 
+        extra_config = dict(storage_backend_extra_config or {})
+        io_threads = extra_config.pop(
+            "prefetch_io_threads", DEFAULT_PREFETCH_IO_THREADS
+        )
+        if type(io_threads) is not int or io_threads < 1:
+            raise ValueError("prefetch_io_threads must be a positive integer.")
+
         # Rollback-safe init: if creation fails, keep controller state consistent
         # for future attach attempts.
         config = self._generate_storage_config(
             model_name,
-            storage_backend_extra_config,
+            extra_config,
             storage_backend=storage_backend,
             kv_sharded_store=kv_sharded_store,
         )
@@ -963,6 +980,8 @@ class HiCacheController:
                 self.page_get_func = self._page_get_zero_copy
                 self.page_set_func = self._page_set_zero_copy
 
+            self._init_prefetch_executors(io_threads)
+
             # Ensure stop_event is clear before starting threads.
             self.storage_stop_event.clear()
             self._start_storage_threads()
@@ -1037,6 +1056,40 @@ class HiCacheController:
         self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.
         self.storage_stop_event.clear()
+
+    def _init_prefetch_executors(self, io_threads: int) -> None:
+        if io_threads == 1:
+            return
+        if not self.storage_backend.supports_concurrent_prefetch:
+            logger.warning(
+                "Storage backend %r does not support concurrent prefetch. "
+                "Using prefetch_io_threads=1.",
+                self.storage_backend_type,
+            )
+            return
+        self.prefetch_io_threads = io_threads
+        self.prefetch_batch_executor = ThreadPoolExecutor(
+            io_threads,
+            thread_name_prefix="hicache-prefetch-batch",
+            initializer=self._init_prefetch_io_worker,
+        )
+        # Batch workers can wait for their sidecars, so they cannot share a pool.
+        self.prefetch_sidecar_executor = ThreadPoolExecutor(
+            io_threads,
+            thread_name_prefix="hicache-prefetch-sidecar",
+            initializer=self._init_prefetch_io_worker,
+        )
+
+    def _init_prefetch_io_worker(self) -> None:
+        pass
+
+    def _shutdown_prefetch_executors(self) -> None:
+        for executor in (self.prefetch_batch_executor, self.prefetch_sidecar_executor):
+            if executor is not None:
+                executor.shutdown(wait=True)
+        self.prefetch_batch_executor = None
+        self.prefetch_sidecar_executor = None
+        self.prefetch_io_threads = DEFAULT_PREFETCH_IO_THREADS
 
     @property
     def backup_skip(self) -> bool:
@@ -1309,6 +1362,7 @@ class HiCacheController:
     def reset(self):
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
+        io_threads = self.prefetch_io_threads
         self._stop_storage_threads()
 
         self.write_queue.clear()
@@ -1329,6 +1383,7 @@ class HiCacheController:
         self.storage_stop_event.clear()
 
         if self.enable_storage:
+            self._init_prefetch_executors(io_threads)
             self._start_storage_worker_threads()
 
     def write(
@@ -1651,60 +1706,71 @@ class HiCacheController:
         return positions[hits] if hits < len(positions) else len(hash_values)
 
     def _page_transfer(self, operation: PrefetchOperation) -> int:
-        # Transfer batch by batch
-        prefix_keys = operation.prefix_keys
         kv_derived_transfers = [
             transfer
             for transfer in getattr(operation, "pool_transfers", None) or []
             if transfer.indices_from_pool == PoolName.KV
         ]
-        all_success = True
-        completed_pages = 0
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
-            # When an error is occurred, we should keep looping and produce the same number of
-            # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
-            # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
-            # The stop event ends the backend reads the same way: the remaining
-            # acks still go out, carrying what completed.
-            if all_success and (
+
+        starts = range(0, len(operation.hash_value), STORAGE_BATCH_SIZE)
+
+        def batches():
+            prefix_keys = operation.prefix_keys
+            for start in starts:
+                hashes = operation.hash_value[start : start + STORAGE_BATCH_SIZE]
+                rows = operation.host_indices[
+                    start * self.page_size : (start + len(hashes)) * self.page_size
+                ]
+                yield hashes, rows, HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
+                if prefix_keys is not None:
+                    prefix_keys = prefix_keys + hashes
+
+        executor = self.prefetch_batch_executor
+
+        def read_batch(batch) -> int:
+            # A queued batch can be cancelled between submission and execution.
+            if executor is not None and (
                 operation.is_terminated() or self.storage_stop_event.is_set()
             ):
-                all_success = False
-            if all_success:
-                batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
-                batch_host_indices = operation.host_indices[
-                    i * self.page_size : (i + len(batch_hashes)) * self.page_size
-                ]
+                return 0
+            try:
+                return self._page_transfer_kv_batch(
+                    operation, *batch, kv_derived_transfers
+                )
+            except Exception:
+                logger.exception(
+                    "HiCache prefetch transfer failed for request %s",
+                    operation.request_id,
+                )
+                return 0
 
-                # Get one batch token, and update the completed_tokens if succeed
-                extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
-
-                try:
-                    hit_pages = self._page_transfer_kv_batch(
-                        operation,
-                        batch_hashes,
-                        batch_host_indices,
-                        extra_info,
-                        kv_derived_transfers,
+        pending: deque[Future[int]] = deque()
+        remaining = batches()
+        completed_pages = 0
+        try:
+            for start in starts:
+                # Ranks reduce one ack per batch, including the tail after a miss.
+                if completed_pages == start and not (
+                    operation.is_terminated() or self.storage_stop_event.is_set()
+                ):
+                    if executor is None:
+                        completed_pages += read_batch(next(remaining))
+                    else:
+                        slots = self.prefetch_io_threads - len(pending)
+                        for batch in islice(remaining, slots):
+                            pending.append(executor.submit(read_batch, batch))
+                        completed_pages += pending.popleft().result()
+                self.prefetch_sync_queue.put(
+                    PrefetchAck(
+                        rid=operation.request_id,
+                        completed_tokens=completed_pages * self.page_size,
+                        operation=operation,
                     )
-                except Exception:
-                    logger.exception(
-                        "HiCache prefetch transfer failed for request %s",
-                        operation.request_id,
-                    )
-                    hit_pages = 0
-                # Check termination
-                if hit_pages != len(batch_hashes):
-                    all_success = False
-                if prefix_keys is not None:
-                    prefix_keys = prefix_keys + batch_hashes
-                completed_pages += hit_pages
-            ack = PrefetchAck(
-                rid=operation.request_id,
-                completed_tokens=completed_pages * self.page_size,
-                operation=operation,
-            )
-            self.prefetch_sync_queue.put(ack)
+                )
+        finally:
+            # The completion ack releases host rows still owned by read-ahead.
+            if pending:
+                wait(pending)
         return completed_pages
 
     def _page_transfer_kv_batch(
@@ -1715,36 +1781,44 @@ class HiCacheController:
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
     ) -> int:
-        """Read a single batch from KV and KV-derived pools (e.g. indexer pool).
+        """Read one L3 batch from the KV pool and its KV-derived pools (e.g. indexer).
 
-        Return the number of hit pages.  If the hits from KV and KV-derived pools differ,
-        clamp to the minimal number of hits.
-
-        Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
+        Return the hit pages, clamped to the smallest hit count across the pools.
         """
-        # Read from KV pool.
-        kv_hits = self.page_get_func(
-            operation, batch_hashes, batch_host_indices, extra_info
-        )
-
-        # Read from KV-derived sidecar pools, if any.
-        sidecar_hits: dict[str, int] = {}
-        if len(kv_derived_transfers) > 0:
-            current_kv_derived_transfers = [
-                PoolTransfer(
-                    name=transfer.name,
-                    host_indices=batch_host_indices,
-                    keys=batch_hashes,
-                )
-                for transfer in kv_derived_transfers
-            ]
-            sidecar_results = self.storage_backend.batch_get_v2(
-                current_kv_derived_transfers, extra_info=extra_info
+        sidecar_transfers = [
+            PoolTransfer(
+                name=transfer.name,
+                host_indices=batch_host_indices,
+                keys=batch_hashes,
             )
-            sidecar_hits = count_pool_hits(sidecar_results)
+            for transfer in kv_derived_transfers
+        ]
+        sidecar_future = None
+        if sidecar_transfers and self.prefetch_sidecar_executor is not None:
+            sidecar_future = self.prefetch_sidecar_executor.submit(
+                self.storage_backend.batch_get_v2,
+                sidecar_transfers,
+                extra_info=extra_info,
+            )
+        try:
+            kv_hits = self.page_get_func(
+                operation, batch_hashes, batch_host_indices, extra_info
+            )
+        finally:
+            # A failed KV read must also drain its sidecar before reusing rows.
+            if sidecar_future is not None:
+                wait([sidecar_future])
 
-        # Clamp to minimal number of hits.
-        return min([kv_hits, *sidecar_hits.values()])
+        if not sidecar_transfers:
+            return kv_hits
+        results = (
+            sidecar_future.result()
+            if sidecar_future is not None
+            else self.storage_backend.batch_get_v2(
+                sidecar_transfers, extra_info=extra_info
+            )
+        )
+        return min([kv_hits, *count_pool_hits(results).values()])
 
     def _prefetch_producers_alive(self) -> bool:
         """Whether a thread other than the scheduler may still put operations

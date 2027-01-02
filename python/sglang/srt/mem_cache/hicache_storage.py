@@ -440,6 +440,10 @@ class HiCacheStorage(ABC):
         """
         return False
 
+    # Opt in only if reads into disjoint rows can overlap both across
+    # batches and between the KV and v2 paths.
+    supports_concurrent_prefetch = False
+
     # A backend that keys objects by its own rank (not by the shared object)
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
@@ -797,6 +801,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         return self._backend.consumes_kv_hints()
 
     @property
+    def supports_concurrent_prefetch(self) -> bool:
+        return self._backend.supports_concurrent_prefetch
+
+    @property
     def begin_shared_backup(self):
         return self._backend.begin_shared_backup
 
@@ -987,6 +995,8 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
+    supports_concurrent_prefetch = True
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None

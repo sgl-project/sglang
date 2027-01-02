@@ -630,6 +630,7 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    supports_concurrent_prefetch = True
     direct_tp_suffixes: tuple[str, ...] = ()
     linker_pool_suffixes: Mapping[PoolName, list[str]] | None = None
     replica_num: int = 1

@@ -87,6 +87,7 @@ class _CorruptPageError(OSError):
 class HiCacheFastFile(HiCacheFile):
     """See the module docstring for the design and configuration keys."""
 
+    supports_concurrent_prefetch = False
     _NAMESPACE_FORMAT_VERSION = 1
     _WRITE_LOCK_STRIPES = 256
     _DIRECT_IO_LAYOUTS = ("page_first", "page_first_direct")
