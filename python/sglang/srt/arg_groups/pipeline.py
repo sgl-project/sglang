@@ -193,6 +193,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_indexer_kv_cache_compatibility,
         handle_int8_kv_cache_compatibility,
         handle_kv4_compatibility,
+        handle_manifold_kv_cache_compatibility,
         handle_mxfp8_kv_cache_compatibility,
         handle_nvfp4_prefill_kv_dequant_dtype,
         handle_page_major_kv_layout,
@@ -282,6 +283,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_model_specific_adjustments,
     )
 
+    # Resolve ManifoldKV backend before model-specific overrides (e.g. Gemma-4)
+    # so model defaults like `triton` do not clobber `--kv-cache-dtype manifold_*`.
+    run_hook(handle_manifold_kv_cache_compatibility, server_args)
     run_hook(handle_model_specific_adjustments, server_args)
 
     from sglang.srt.kernel_plugins.megakernel import (
