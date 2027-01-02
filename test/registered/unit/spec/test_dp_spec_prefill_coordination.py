@@ -58,6 +58,29 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
         self.assertEqual(self.plan.phase_counts("target"), expected)
         self.assertEqual(self.plan.phase_counts("draft_extend"), expected)
 
+    def test_draft_extend_uses_draft_logprob_counts_instead_of_prompt_logprobs(self):
+        plan = DPSpecPrefillCoordinationPlan(
+            counts=[1024, 32, 0, 512],
+            logprob_counts=[1024, 32, 0, 512],
+            prefills=torch.tensor([1, 0, 0, 1]),
+            draft_width=1,
+            verify_width=4,
+            draft_logprob_counts=[1, 32, 0, 2],
+        )
+        self.assertEqual(
+            plan.phase_counts("target"),
+            ([1024, 128, 0, 512], [1024, 128, 0, 512]),
+        )
+        self.assertEqual(
+            plan.phase_counts("draft_extend"),
+            ([1024, 128, 0, 512], [1, 128, 0, 2]),
+        )
+        batch = make_batch(plan.counts, plan.logprob_counts)
+        plan.apply(batch, "target", 0, local_only=False)
+        self.assertEqual(batch.global_num_tokens_for_logprob, [1024, 128, 0, 512])
+        plan.apply(batch, "draft_extend", 0, local_only=False)
+        self.assertEqual(batch.global_num_tokens_for_logprob, [1, 128, 0, 2])
+
     def test_prefill_ranks_contribute_zero_draft_tokens(self):
         self.assertEqual(
             self.plan.phase_counts("draft"),
