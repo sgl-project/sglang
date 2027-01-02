@@ -14,18 +14,25 @@ from sglang.kernels.ops.gemm.mxfp8_native_amd_gfx95 import (
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
     Fp8GridActivation,
     Mxfp8Activation,
+    _mxfp8_e4m3_quantize_torch,
     dequant_block_fp8_weight_to_bf16,
     fake_quant_fp8_activation,
     fp8_grid_quantize,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8_hip
+from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
     dispatch_block_fp8_mxfp8_linear,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.layer_ut_utils import (
+    init_single_process_dist,
+    load_linear_weights,
+    make_tp1_column_parallel_linear,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd-mi35x")
@@ -229,6 +236,46 @@ class TestMxfp8AiterRouteGfx95(CustomTestCase):
                 xq, xs = fp8_grid_quantize(x)
                 out_q = route(Mxfp8Activation(xq, xs))
                 self.assertTrue(torch.equal(out_q, out), (n, k, m))
+
+
+@unittest.skipUnless(
+    is_gfx95_supported() or is_gfx1250_supported(), "Triton dot_scaled MXFP8 linear"
+)
+class TestMxfp8CheckpointLinear(CustomTestCase):
+    """A linear of an MXFP8 checkpoint must have a dense kernel on every ROCm arch that
+    runs Triton's dot_scaled, and match fp64 within one bf16 ulp of the row's largest output."""
+
+    @classmethod
+    def setUpClass(cls):
+        init_single_process_dist()
+
+    def test_within_one_bf16_ulp_of_fp64(self):
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            use_mxfp8=True,
+        )
+        for n, k in ((1792, 5120), (640, 2048)):
+            torch.manual_seed(0)
+            wq, ws = _mxfp8_e4m3_quantize_torch(torch.randn(n, k, device="cuda"))
+            layer = make_tp1_column_parallel_linear(config, n, k)
+            load_linear_weights(layer, weight=wq, weight_scale_inv=ws)
+            layer.quant_method.process_weights_after_loading(layer)
+            for m in (1, 17, 1025):
+                x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+                out, _ = layer(x)
+                xq, xs = _mxfp8_e4m3_quantize_torch(x)
+                ref = self._dequant(xq, xs) @ self._dequant(wq, ws).T
+                self.assertEqual(out.dtype, torch.bfloat16)
+                row_max = ref.abs().amax(dim=1, keepdim=True)
+                ulp = torch.exp2(torch.floor(torch.log2(row_max)) - 7)
+                worst = ((out.double() - ref).abs() / ulp).max().item()
+                self.assertLessEqual(worst, 1.0, (n, k, m))
+
+    @staticmethod
+    def _dequant(q, scale):
+        blocks = q.double().unflatten(-1, (-1, 32))
+        return (blocks * torch.exp2(scale.double() - 127).unsqueeze(-1)).flatten(-2)
 
 
 if __name__ == "__main__":
