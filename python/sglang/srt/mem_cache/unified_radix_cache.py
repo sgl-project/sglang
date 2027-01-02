@@ -5339,10 +5339,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 drained[pool_name] = (len(host_indices_list), released_tokens)
             return drained
 
+        # Cache mode revokes a hit that cannot fit. Make the rank-agreed
+        # releases available before allocation, without draining new ACKs.
+        release_before_alloc = not buffer_mode and bool(n_storage_hit and n_release)
+        if release_before_alloc:
+            _drain_release()
         _drain_and_alloc_storage_hit()
         _drain_ack_prefetch()
         _drain_backup()
-        _drain_release()
+        if not release_before_alloc:
+            _drain_release()
         _drain_extra_release()
 
     def _all_reduce_storage_drain(self, data: torch.Tensor) -> None:
