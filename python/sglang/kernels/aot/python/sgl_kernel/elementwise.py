@@ -104,6 +104,9 @@ def rmsnorm(
     output: torch.Tensor
         Normalized tensor, shape (batch_size, hidden_size).
     """
+    if input.numel() == 0:
+        return out if out is not None else torch.empty_like(input)
+
     # torch.compiler.is_dynamo_compiling(): FlashInfer norm paths are not safe under
     # torch.compile(..., fullgraph=True). Dynamo traces into FlashInfer's JIT module
     # loading path, which calls Path.exists() / os.stat() — both untraceable — causing
@@ -152,6 +155,9 @@ def fused_add_rmsnorm(
         <https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#programmatic-dependent-launch-and-synchronization>`_
         If None, will be automatically enabled on Hopper architecture.
     """
+    if input.numel() == 0:
+        return
+
     if (
         _has_flashinfer
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
@@ -193,6 +199,9 @@ def gemma_rmsnorm(
     output: torch.Tensor
         Gemma Normalized tensor, shape (batch_size, hidden_size).
     """
+    if input.numel() == 0:
+        return out if out is not None else torch.empty_like(input)
+
     if (
         _has_flashinfer
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
@@ -233,6 +242,9 @@ def gemma_fused_add_rmsnorm(
         <https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#programmatic-dependent-launch-and-synchronization>`_
         If None, will be automatically enabled on Hopper architecture.
     """
+    if input.numel() == 0:
+        return
+
     if (
         _has_flashinfer
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
