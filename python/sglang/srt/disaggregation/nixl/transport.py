@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.transport.base import (
     Status,
     Transport,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils.aiter import pin_aiter_hip_runtime
 from sglang.srt.utils.common import run_with_deadline
@@ -122,6 +123,9 @@ class NixlTransport(Transport):
     def __init__(self, *, agent: Any):
         # One agent per KVManager, owned here: close() also drops its peers.
         self._agent = agent
+        self._poll_interval_s = (
+            max(0, envs.SGLANG_DISAGGREGATION_NIXL_POLL_INTERVAL_US.get()) / 1_000_000
+        )
         # (ptr, length, device) each key is registered with. Keys sharing a
         # region share one engine registration.
         self._registrations: Dict[BufferKey, _Region] = {}
@@ -586,7 +590,7 @@ class NixlTransport(Transport):
             if state == "ERR":
                 raise NixlTransferError("NIXL reported ERR")
             if state != "DONE":
-                time.sleep(0)
+                time.sleep(self._poll_interval_s)
 
     def status(self, handle: NixlHandle) -> Result:
         return handle.result

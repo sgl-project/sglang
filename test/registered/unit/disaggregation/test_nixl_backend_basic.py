@@ -51,6 +51,7 @@ from sglang.srt.disaggregation.nixl.transport import (
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Copy, Status
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import (
@@ -1144,6 +1145,25 @@ class TestNixlStaging(CustomTestCase):
 
 
 class TestNixlTransportWrites(CustomTestCase):
+    def test_poll_interval_only_between_pending_checks(self):
+        """A pending write should yield between checks and return immediately on DONE."""
+        for interval_us, delay_s in ((0, 0), (250, 0.00025), (-1, 0)):
+            with self.subTest(interval_us=interval_us):
+                agent = StagingFakeAgent()
+                events = []
+                states = iter(("PROC", "DONE"))
+                agent.transfer = lambda h: "PROC"
+                agent.check_xfer_state = lambda h: events.append("poll") or next(states)
+                with envs.SGLANG_DISAGGREGATION_NIXL_POLL_INTERVAL_US.override(
+                    interval_us
+                ):
+                    transport = NixlTransport(agent=agent)
+                with patch(
+                    "sglang.srt.disaggregation.nixl.transport.time.sleep", events.append
+                ):
+                    transport._transfer_sync("write")
+                self.assertEqual(events, ["poll", delay_s, "poll"])
+
     def test_write_all_completes_each_memory_kind_before_the_next(self):
         """A failed first group must prevent a later group from being posted."""
         for outcome in ("DONE", "ERR"):
