@@ -171,7 +171,8 @@ def eval_reading_order(test: dict, ocr_output: str) -> bool:
             if ratio > best_ratio:
                 best_ratio = ratio
                 best_pos = i
-        return best_pos if best_ratio >= 0.80 else -1
+        threshold = max(0.6, (n - max_diffs) / n)
+        return best_pos if best_ratio >= threshold else -1
 
     if fuzzy:
         pos_before = find_approx_pos(before_text, output_norm)
