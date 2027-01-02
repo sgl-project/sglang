@@ -255,6 +255,11 @@ def parse_arguments(
     # Strategy 3: ast.literal_eval
     try:
         parsed_value = safe_literal_eval(json_value)
+        # A comma in a scalar such as 1,000 also produces a Python tuple.
+        if isinstance(parsed_value, tuple):
+            if arg_type != "array":
+                return json_value, True
+            parsed_value = list(parsed_value)
         # Tool arguments are sent as JSON, so Python-only literals fall back to text.
         json.dumps(parsed_value)
         return parsed_value, True

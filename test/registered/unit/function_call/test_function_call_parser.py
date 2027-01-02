@@ -2738,6 +2738,30 @@ class TestGlm4MoeDetector(CustomTestCase):
         ]
         self.detector = Glm4MoeDetector()
 
+    def test_comma_arguments_follow_schema(self):
+        """Only array arguments may turn comma expressions into JSON arrays."""
+        for arg_type, value, expected in (
+            ("number", "1,000", "1,000"),
+            (None, '"a","b"', '"a","b"'),
+            ("number", "(1, 2)", "(1, 2)"),
+            ("array", "1, 2", [1, 2]),
+            ("array", "1,", [1]),
+            ("array", "1j, 2", "1j, 2"),
+        ):
+            with self.subTest(arg_type=arg_type, value=value):
+                schema = {"type": arg_type} if arg_type else {}
+                parameters = {"type": "object", "properties": {"value": schema}}
+                tools = [function_tool(name="record", parameters=parameters)]
+                text = (
+                    "<tool_call>record\n<arg_key>value</arg_key>\n"
+                    f"<arg_value>{value}</arg_value>\n</tool_call>"
+                )
+                result = self.detector.detect_and_parse(text, tools)
+                self.assertEqual(
+                    [json.loads(call.parameters) for call in result.calls],
+                    [{"value": expected}],
+                )
+
     def test_python_only_literals_are_returned_as_text(self):
         """A Python complex number cannot be serialized as a JSON argument."""
         parameters = {"type": "object", "properties": {"value": {"type": "number"}}}
