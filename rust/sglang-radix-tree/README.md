@@ -12,7 +12,7 @@ Python in these cases:
 - Custom component overrides.
 - Non-Linux platforms.
 - PyTorch versions outside 2.11 through 2.15.
-- Devices other than CPU or CUDA.
+- Devices other than CPU, CUDA, XPU, or NPU.
 - Installations containing neither the Rust extension nor its sources.
 - Source builds with a missing or unusable Rust toolchain.
 
