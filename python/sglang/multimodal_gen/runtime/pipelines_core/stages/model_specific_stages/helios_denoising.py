@@ -162,6 +162,24 @@ class HeliosChunkedDenoisingStage(PipelineStage):
         do_cfg = guidance_scale > 1.0
         profiler = SGLDiffusionProfiler.get_instance()
 
+        # Cast history latents once per chunk so transformer chunk-static cache
+        # sees stable tensor identity across all denoising steps and CFG passes.
+        latents_history_short_cast = (
+            latents_history_short.to(target_dtype)
+            if latents_history_short is not None
+            else None
+        )
+        latents_history_mid_cast = (
+            latents_history_mid.to(target_dtype)
+            if latents_history_mid is not None
+            else None
+        )
+        latents_history_long_cast = (
+            latents_history_long.to(target_dtype)
+            if latents_history_long is not None
+            else None
+        )
+
         for i, t in enumerate(timesteps):
             with StageProfiler(
                 f"denoising_step_{global_step_offset + i}",
@@ -187,21 +205,9 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                         indices_latents_history_short=indices_latents_history_short,
                         indices_latents_history_mid=indices_latents_history_mid,
                         indices_latents_history_long=indices_latents_history_long,
-                        latents_history_short=(
-                            latents_history_short.to(target_dtype)
-                            if latents_history_short is not None
-                            else None
-                        ),
-                        latents_history_mid=(
-                            latents_history_mid.to(target_dtype)
-                            if latents_history_mid is not None
-                            else None
-                        ),
-                        latents_history_long=(
-                            latents_history_long.to(target_dtype)
-                            if latents_history_long is not None
-                            else None
-                        ),
+                        latents_history_short=latents_history_short_cast,
+                        latents_history_mid=latents_history_mid_cast,
+                        latents_history_long=latents_history_long_cast,
                     )
 
                 if do_cfg:
@@ -218,21 +224,9 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                             indices_latents_history_short=indices_latents_history_short,
                             indices_latents_history_mid=indices_latents_history_mid,
                             indices_latents_history_long=indices_latents_history_long,
-                            latents_history_short=(
-                                latents_history_short.to(target_dtype)
-                                if latents_history_short is not None
-                                else None
-                            ),
-                            latents_history_mid=(
-                                latents_history_mid.to(target_dtype)
-                                if latents_history_mid is not None
-                                else None
-                            ),
-                            latents_history_long=(
-                                latents_history_long.to(target_dtype)
-                                if latents_history_long is not None
-                                else None
-                            ),
+                            latents_history_short=latents_history_short_cast,
+                            latents_history_mid=latents_history_mid_cast,
+                            latents_history_long=latents_history_long_cast,
                         )
 
                     if is_cfg_zero_star:
@@ -261,6 +255,8 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                 if profiler:
                     profiler.step_denoising_step()
 
+        if batch is not None and isinstance(batch.extra, dict):
+            batch.extra.pop("helios_chunk_static", None)
         return latents
 
     def _denoise_one_chunk_stage2(
@@ -313,6 +309,24 @@ class HeliosChunkedDenoisingStage(PipelineStage):
 
         do_cfg = guidance_scale > 1.0
         step_counter = global_step_offset
+
+        # Cast history latents once per chunk so transformer chunk-static cache
+        # sees stable tensor identity across all pyramid stages, steps, and CFG passes.
+        latents_history_short_cast = (
+            latents_history_short.to(target_dtype)
+            if latents_history_short is not None
+            else None
+        )
+        latents_history_mid_cast = (
+            latents_history_mid.to(target_dtype)
+            if latents_history_mid is not None
+            else None
+        )
+        latents_history_long_cast = (
+            latents_history_long.to(target_dtype)
+            if latents_history_long is not None
+            else None
+        )
 
         for i_s in range(pyramid_num_stages):
             # Compute mu for current resolution
@@ -387,21 +401,9 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                             indices_latents_history_short=indices_latents_history_short,
                             indices_latents_history_mid=indices_latents_history_mid,
                             indices_latents_history_long=indices_latents_history_long,
-                            latents_history_short=(
-                                latents_history_short.to(target_dtype)
-                                if latents_history_short is not None
-                                else None
-                            ),
-                            latents_history_mid=(
-                                latents_history_mid.to(target_dtype)
-                                if latents_history_mid is not None
-                                else None
-                            ),
-                            latents_history_long=(
-                                latents_history_long.to(target_dtype)
-                                if latents_history_long is not None
-                                else None
-                            ),
+                            latents_history_short=latents_history_short_cast,
+                            latents_history_mid=latents_history_mid_cast,
+                            latents_history_long=latents_history_long_cast,
                         )
 
                     if do_cfg:
@@ -418,21 +420,9 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                                 indices_latents_history_short=indices_latents_history_short,
                                 indices_latents_history_mid=indices_latents_history_mid,
                                 indices_latents_history_long=indices_latents_history_long,
-                                latents_history_short=(
-                                    latents_history_short.to(target_dtype)
-                                    if latents_history_short is not None
-                                    else None
-                                ),
-                                latents_history_mid=(
-                                    latents_history_mid.to(target_dtype)
-                                    if latents_history_mid is not None
-                                    else None
-                                ),
-                                latents_history_long=(
-                                    latents_history_long.to(target_dtype)
-                                    if latents_history_long is not None
-                                    else None
-                                ),
+                                latents_history_short=latents_history_short_cast,
+                                latents_history_mid=latents_history_mid_cast,
+                                latents_history_long=latents_history_long_cast,
                             )
 
                         if is_cfg_zero_star:
@@ -480,6 +470,8 @@ class HeliosChunkedDenoisingStage(PipelineStage):
 
                 step_counter += 1
 
+        if batch is not None and isinstance(batch.extra, dict):
+            batch.extra.pop("helios_chunk_static", None)
         return latents, step_counter
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
