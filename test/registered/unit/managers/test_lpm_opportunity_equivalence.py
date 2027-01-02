@@ -11,6 +11,7 @@ import numpy as np
 
 from sglang.srt.managers.schedule_policies import lpm_opportunity as new
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 Req = SimpleNamespace
@@ -114,7 +115,7 @@ def clean(result):
     return {k: v for k, v in result.items() if k != "elapsed_s"}
 
 
-class Equivalence(unittest.TestCase):
+class Equivalence(CustomTestCase):
     def check(self, rs, kv):
         before = copy.deepcopy(rs)
         expected = clean(old.competition_opportunity(rs, kv))
@@ -170,6 +171,22 @@ class Equivalence(unittest.TestCase):
         ]:
             for kv in [-1, 0, 1, 2730, 2731, 8191, 8192, 8193]:
                 self.check(rs, kv)
+
+    def test_capacity_bound_includes_generated_tokens(self):
+        # The middle request's last token pushes the working set one past
+        # capacity. Counting only input tokens would hide the threatened pair.
+        rs = [req([1] * 8192), req([2] * 4096, split=4095), req([1] * 4096)]
+        for capacity in (8191, 8192):
+            self.check(rs, capacity)
+
+    def test_shared_tail_is_not_a_prefix_match(self):
+        # All eight requests share the sampled tokens. Only equal full prefixes
+        # in the same namespace count, even across intervening collisions.
+        a = [1] * (PREFIX_TOKENS - 8) + [7] * 8
+        b = [2] * (PREFIX_TOKENS - 8) + [7] * 8
+        rs = [req(a), req(b), req(a, salt="other"), req(a, split=4092)] * 2
+        for capacity in (4096, 8192, 12287, 12288, 28672):
+            self.check(rs, capacity)
 
     def test_namespaces_outputs_and_duplicates(self):
         self.check(
