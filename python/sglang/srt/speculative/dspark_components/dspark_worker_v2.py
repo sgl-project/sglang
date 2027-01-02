@@ -16,7 +16,10 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessor,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -52,6 +55,10 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
+)
+from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+    make_nvfp4_draft_lm_head,
+    refresh_nvfp4_draft_lm_head,
 )
 from sglang.srt.speculative.draft_parallel import (
     model_draft_parallel_spec,
@@ -266,6 +273,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         from sglang.srt.models.dspark import _refresh_mxfp8_weight_cache
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
+        if self._nvfp4_lm_head_source is not None:
+            refresh_nvfp4_draft_lm_head(
+                self.draft_model.lm_head, self._nvfp4_lm_head_source.weight.data
+            )
         if isinstance(self.draft_model, MLADSparkModel):
             head = self.draft_model.lm_head
             if head is not None:
@@ -472,7 +483,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_context_window_size=draft_window,
         )
 
+        nvfp4_lm_head = get_spec().speculative_dspark_lm_head_dtype == "nvfp4"
+        self._nvfp4_lm_head_source: Optional[torch.nn.Module] = None
         if getattr(self.draft_model, "uses_own_vocab_modules", False):
+            if nvfp4_lm_head:
+                raise ValueError(
+                    "--speculative-dspark-lm-head-dtype nvfp4 needs a draft that "
+                    "shares the target lm_head; this one loads its own."
+                )
             if get_parallel().tp_rank == 0:
                 logger.info(
                     "DSpark draft uses its checkpoint-local embedding and LM head."
@@ -491,6 +509,22 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                     lm_head=lm_head,
                 )
+            if nvfp4_lm_head:
+                if (
+                    lm_head.weight.dtype != torch.bfloat16
+                    or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+                ):
+                    raise ValueError(
+                        "--speculative-dspark-lm-head-dtype nvfp4 needs an unquantized "
+                        f"BF16 target lm_head, got {lm_head.weight.dtype} with "
+                        f"{type(lm_head.quant_method).__name__}."
+                    )
+                # After the attach, which reads the BF16 weight's dtype and layout.
+                self.draft_model.lm_head = make_nvfp4_draft_lm_head(
+                    lm_head,
+                    memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+                )
+                self._nvfp4_lm_head_source = lm_head
         self._target_hidden_projection_enabled = False
 
         self._acceptance_estimator = self._build_acceptance_estimator()

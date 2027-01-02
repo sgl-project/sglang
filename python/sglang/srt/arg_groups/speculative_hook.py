@@ -1341,7 +1341,11 @@ def _target_checkpoint_dspark_subfolder(
     return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
 
 
-_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwell"}
+_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {
+    "fp8": "is_gfx95",
+    "mxfp8": "is_blackwell",
+    "nvfp4": "is_sm120",
+}
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
@@ -1371,6 +1375,20 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
             f"--speculative-dspark-lm-head-dtype {dtype} is not supported on this "
             f"device (requires {probe.removeprefix('is_')})."
         )
+    if dtype == "nvfp4":
+        cfg = resolving_view(server_args)
+        for option, enabled in (
+            # The Marlin GEMM is not batch-invariant.
+            ("--enable-deterministic-inference", cfg.enable_deterministic_inference),
+            # Both can project from the head's float weight, not the packed copy.
+            ("--enable-megakernel", cfg.enable_megakernel),
+            ("SGLANG_DSPARK_FP32_LM_HEAD", envs.SGLANG_DSPARK_FP32_LM_HEAD.get()),
+        ):
+            if enabled:
+                raise ValueError(
+                    "--speculative-dspark-lm-head-dtype nvfp4 does not support "
+                    f"{option}."
+                )
 
 
 def _handle_dspark(server_args: ServerArgs) -> None:

@@ -207,12 +207,14 @@ class Spec(msgspec.Struct):
         Arg(
             help="DSPARK only. Quantized dtype for the draft's projection through the "
             "target lm_head; the weight is quantized once and cached (about one extra "
-            "byte per lm_head parameter). 'fp8' runs torch._scaled_mm and requires "
-            "gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL mm_mxfp8 and requires "
-            "Blackwell; 'none' keeps the lm_head's own dtype even when a model "
-            "defaults to a quantized dtype (e.g. Mistral Large 4 on SM100 defaults "
-            "to 'mxfp8'). Target verify logits are unaffected.",
-            choices=["none", "fp8", "mxfp8"],
+            "byte per lm_head parameter, about half that for 'nvfp4'). 'fp8' runs "
+            "torch._scaled_mm and requires gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL "
+            "mm_mxfp8 and requires Blackwell; 'nvfp4' runs the Marlin NVFP4 GEMM and "
+            "requires SM120 and an unquantized BF16 target lm_head; 'none' keeps the "
+            "lm_head's own dtype even when a model defaults to a quantized dtype "
+            "(e.g. Mistral Large 4 on SM100 defaults to 'mxfp8'). Target verify "
+            "logits are unaffected.",
+            choices=["none", "fp8", "mxfp8", "nvfp4"],
             resolvable=True,
         ),
     ] = None

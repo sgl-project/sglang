@@ -18,6 +18,7 @@ from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from sglang.srt.speculative.draft_lm_head_nvfp4 import Nvfp4DraftLmHeadMethod
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -498,8 +499,14 @@ def _int8_markov_walk_unsupported_reason(
     if lm_head.num_embeddings_padded != vocab:
         # The kernel reads base logits with row stride V, not a cropped slice.
         return f"lm_head vocab is padded to {lm_head.num_embeddings_padded}"
-    if lm_head.weight.dtype != torch.bfloat16:
-        return f"lm_head is {lm_head.weight.dtype}, the kernel reads bf16 base logits"
+    # A packed NVFP4 head stores int32 codes but returns params_dtype logits.
+    logits_dtype = (
+        lm_head.params_dtype
+        if isinstance(lm_head.quant_method, Nvfp4DraftLmHeadMethod)
+        else lm_head.weight.dtype
+    )
+    if logits_dtype != torch.bfloat16:
+        return f"lm_head is {logits_dtype}, the kernel reads bf16 base logits"
     return None
 
 

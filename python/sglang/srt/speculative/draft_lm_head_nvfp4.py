@@ -1,4 +1,4 @@
-"""A draft-private NVFP4 copy of the lm_head for MTP drafts on SM120.
+"""A draft-private NVFP4 copy of the lm_head for MTP and DSpark drafts on SM120.
 
 The draft reads the full lm_head once per draft step. The target keeps its own
 BF16 head for verification, so only the acceptance length can change.
@@ -111,7 +111,7 @@ class Nvfp4DraftLmHeadMethod(QuantizeMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return apply_fp4_marlin_linear(
-            input=x,
+            input=x.to(layer.params_dtype),
             weight=layer.weight,
             weight_scale=layer.weight_scale,
             weight_global_scale=layer.weight_global_scale,

@@ -222,7 +222,9 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
 
         draft = _ml4_dspark_draft()
         head = draft.lm_head = nn.Linear(32, 128, bias=False)
-        worker = SimpleNamespace(_hosts_draft=True, draft_model=draft)
+        worker = SimpleNamespace(
+            _hosts_draft=True, draft_model=draft, _nvfp4_lm_head_source=None
+        )
         packed = torch.zeros_like(head.weight)
         scales = torch.zeros(128, 1)
         cache = dspark_mod._mxfp8_weight_cache
