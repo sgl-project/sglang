@@ -412,8 +412,57 @@ struct TopKRaggedKpoolParams {
   }
 };
 
+// Reuse the selector scratch to compact unique pool IDs before page translation.
+template <uint32_t Words>
+SGL_DEVICE void sort_pools(int32_t* ids, uint32_t k, uint32_t length, RaggedSmem* smem) {
+  constexpr uint32_t tile = kBlockSize * Words * 32;
+  constexpr uint32_t warps = impl::TopKConfig::kNumWarps;
+  static_assert(sizeof(RaggedSmem) >= (tile / 32 + warps) * sizeof(uint32_t));
+  auto* bits = reinterpret_cast<uint32_t*>(smem->storage);
+  auto* sums = bits + tile / 32;
+  const uint32_t tx = threadIdx.x, lane = tx % device::kWarpSize, warp = tx / device::kWarpSize;
+  // Keep the input live across tiles when overwriting ids in place.
+  uint32_t picked[kMaxTopK / kBlockSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kMaxTopK / kBlockSize; ++i) {
+    const uint32_t pos = tx + i * kBlockSize;
+    picked[i] = pos < k ? static_cast<uint32_t>(ids[pos]) : UINT32_MAX;
+  }
+  uint32_t base = 0;
+  for (uint32_t first = 0; first < length; first += tile) {
+#pragma unroll
+    for (uint32_t i = 0; i < Words; ++i)
+      bits[tx + kBlockSize * i] = 0;
+    __syncthreads();
+#pragma unroll
+    for (auto id : picked) {
+      const uint32_t local = id - first;
+      if (local < tile) atomicOr(&bits[local / 32], 1u << (local % 32));
+    }
+    __syncthreads();
+    uint32_t mask[Words], count = 0;
+#pragma unroll
+    for (uint32_t i = 0; i < Words; ++i) {
+      mask[i] = bits[tx * Words + i];
+      count += __popc(mask[i]);
+    }
+    const auto inc = device::warp::inclusive_sum(count, lane);
+    if (lane == device::kWarpSize - 1) sums[warp] = inc;
+    __syncthreads();
+    const auto sum = lane < warps ? sums[lane] : 0u;
+    auto pos = base + device::warp::reduce_sum(lane < warp ? sum : 0u) + inc - count;
+#pragma unroll
+    for (uint32_t i = 0; i < Words; ++i) {
+      for (auto word = mask[i]; word; word &= word - 1)
+        ids[pos++] = first + (tx * Words + i) * 32 + __ffs(word) - 1;
+    }
+    base += device::warp::reduce_sum(sum);
+    __syncthreads();
+  }
+}
+
 // Writes `score` in place: the <= 3 columns ahead of an unaligned window are masked, as in topk_ragged_kernel.
-template <bool kPDL, TopKMode kMode>
+template <bool kPDL, TopKMode kMode, bool kSortPools = false>
 SGL_DEVICE void ragged_select_transform(
     score_t* score,
     const uint32_t row_start,
@@ -436,17 +485,23 @@ SGL_DEVICE void ragged_select_transform(
   ragged_window_topk<kPDL>(score, row_start, seq_len, topk, s_topk_indices, 0, smem);
   device::PDLTriggerSecondary<kPDL>();
   __syncthreads();
+  if constexpr (kSortPools) {
+    if (seq_len <= kBlockSize * 32)
+      sort_pools<1>(s_topk_indices, topk, seq_len, smem);
+    else
+      sort_pools<4>(s_topk_indices, topk, seq_len, smem);
+  }
   problem.out = s_topk_indices;  // staged in smem first
   paged_transform<kMode>(problem, out, transform);
 }
 
-template <bool kPDL>
+template <bool kPDL, bool kSortPools>
 TOPK_KERNEL void topk_ragged_kpool_kernel(const __grid_constant__ TopKRaggedKpoolParams params) {
   device::enable_smem_spilling();
   __shared__ RaggedSmem smem;
   __shared__ int32_t s_topk_indices[kMaxTopK];
   const auto bx = blockIdx.x;
-  ragged_select_transform<kPDL, TopKMode::KPOOL>(
+  ragged_select_transform<kPDL, TopKMode::KPOOL, kSortPools>(
       params.scores + bx * params.score_stride,
       params.row_starts == nullptr ? 0u : static_cast<uint32_t>(params.row_starts[bx]),
       static_cast<uint32_t>(params.pool_lens[bx]),
@@ -1930,7 +1985,8 @@ struct TopKKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
       const tvm::ffi::TensorView out,
       const uint32_t page_size,
-      const uint32_t pool_size) {
+      const uint32_t pool_size,
+      const bool sort_pools) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto S = SymbolicSize{"score_stride"};
@@ -1990,7 +2046,8 @@ struct TopKKernel {
     };
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
         .config({.use_pdl = kUsePDL})
-        .launch(topk_ragged_kpool_kernel<kUsePDL>, params);
+        .launch(
+            sort_pools ? topk_ragged_kpool_kernel<kUsePDL, true> : topk_ragged_kpool_kernel<kUsePDL, false>, params);
   }
 
 #if SUPPORT_CLUSTER

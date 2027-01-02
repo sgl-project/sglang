@@ -16,12 +16,54 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.numerics import silu_approx_f32
 
 _FP8_MAX = 448.0
 _MIN_ABSMAX = 1e-10
 _SUPPORTED_GROUP_SIZE = 128
 _ROW_ALIGNMENT = 16
+
+
+@triton.jit
+def _silu_and_mul_block_quant_k160_kernel(
+    x,
+    output,
+    scales,
+    expert_ids,
+    num_rows,
+    limit,
+    EXPERT_STEP: tl.constexpr,
+    ROWS: tl.constexpr,
+    CLAMP: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    MIN_ABSMAX: tl.constexpr,
+):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    live = rows < num_rows
+    valid = live
+    if expert_ids is not None:
+        expert = tl.load(expert_ids + rows // EXPERT_STEP, mask=live, other=-1)
+        valid = expert != -1
+
+    # Reduce just the 32 live columns of the second group.
+    for part in tl.static_range(2):
+        cols = part * 128 + tl.arange(0, 128 if part == 0 else 32)
+        idx = rows[:, None] * 320 + cols[None, :]
+        gate = tl.load(x + idx, mask=valid[:, None], other=0.0).to(tl.float32)
+        up = tl.load(x + idx + 160, mask=valid[:, None], other=0.0).to(tl.float32)
+        activated_gate = gate * tl.sigmoid(gate)
+        if CLAMP:
+            activated_gate = tl.minimum(activated_gate, limit)
+            up = tl.maximum(tl.minimum(up, limit), -limit)
+        # Match the BF16 rounding point of the standalone activation.
+        h = (activated_gate * up).to(tl.bfloat16).to(tl.float32)
+        scale = tl.maximum(tl.max(tl.abs(h), axis=1), MIN_ABSMAX) / FP8_MAX
+        quantized = tl.maximum(tl.minimum(h / scale[:, None], FP8_MAX), -FP8_MAX)
+        tl.store(scales + rows * 2 + part, scale, mask=live)
+        tl.store(
+            output + rows[:, None] * 160 + cols[None, :], quantized, mask=live[:, None]
+        )
 
 
 @triton.jit
@@ -162,7 +204,30 @@ def silu_and_mul_block_quant_two_group(
     )
     scales = torch.empty((x.shape[0], 2), device=x.device, dtype=torch.float32)
 
-    if x.shape[0] > 0:
+    if (
+        output_k == 160
+        and x.dtype == torch.bfloat16
+        and expert_step in (16, 64)
+        and (num_routed_experts is None or shared_limit_value == routed_limit_value)
+        and 4096 <= x.shape[0] <= (2**31 - 1) // 320
+        and current_arch().is_sm(9, 0)
+    ):
+        rows = 8 if expert_step == 16 else 16
+        _silu_and_mul_block_quant_k160_kernel[(triton.cdiv(x.shape[0], rows),)](
+            x,
+            output,
+            scales,
+            expert_ids,
+            x.shape[0],
+            routed_limit_value,
+            EXPERT_STEP=expert_step,
+            ROWS=rows,
+            CLAMP=routed_limit is not None,
+            FP8_MAX=_FP8_MAX,
+            MIN_ABSMAX=_MIN_ABSMAX,
+            num_warps=4,
+        )
+    elif x.shape[0] > 0:
         _silu_and_mul_block_quant_two_group_kernel[(x.shape[0],)](
             x,
             output,

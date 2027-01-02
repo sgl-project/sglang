@@ -320,7 +320,8 @@ def create_state(
     max_tokens: int,
     hidden_size: int,
     device: torch.device | None = None,
-) -> MultimemAllGatherState:
+    cpu_group: dist.ProcessGroup | None = None,
+) -> MultimemAllGatherState | None:
     """Allocate and rendezvous the symmetric-memory buffer. Collective: call
     once outside CUDA-graph capture with identical args on every rank."""
     assert type(group) is dist.ProcessGroup, f"Expected ProcessGroup, got {type(group)}"
@@ -333,11 +334,32 @@ def create_state(
     # Pad holds _MAX_BLOCKS * world_size uint32 slots; max() never shrinks it.
     pad_bytes = _MAX_BLOCKS * group.size() * 4
     symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), pad_bytes))
-    with torch.inference_mode(False), torch.no_grad():
-        comm_buff = symm_mem.empty(
-            (max_tokens, hidden_size), dtype=torch.bfloat16, device=device
-        )
-    hdl = symm_mem.rendezvous(comm_buff, group=group)
+    from sglang.srt.distributed.device_communicators.symm_workspace import on_all_ranks
+
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            comm_buff = symm_mem.empty(
+                (max_tokens, hidden_size), dtype=torch.bfloat16, device=device
+            )
+    except RuntimeError as exc:
+        if cpu_group is None:
+            raise
+        logger.warning("multimem buffer allocation failed: %s", exc)
+        comm_buff = None
+    # Rendezvous is collective even if one rank ran out of memory.
+    if cpu_group is not None and not on_all_ranks(cpu_group, comm_buff is not None):
+        return None
+    try:
+        hdl = symm_mem.rendezvous(comm_buff, group=group)
+        if cpu_group is not None:
+            mapped = bool(hdl and hdl.multicast_ptr) and hdl.rank == rank_in_group
+    except RuntimeError as exc:
+        if cpu_group is None:
+            raise
+        logger.warning("multimem peer mapping failed: %s", exc)
+        mapped = False
+    if cpu_group is not None and not on_all_ranks(cpu_group, mapped):
+        return None
     assert hdl.rank == rank_in_group, (
         f"symm_mem handle rank {hdl.rank} != rank_in_group {rank_in_group}; the "
         f"hidden-shard offset would be wrong"
@@ -579,8 +601,9 @@ class MultimemAllGatherer:
                 rank_in_group=tp_group.rank_in_group,
                 max_tokens=self._max_tokens,
                 hidden_size=hidden_size * tp_group.world_size,
+                cpu_group=tp_group.cpu_group,
             )
-            if state.symm_mem_hdl.multicast_ptr == 0:
+            if state is None:
                 # No multicast for this world size / arch; multimem.st would
                 # write nowhere. Fall back to NCCL.
                 logger.warning(

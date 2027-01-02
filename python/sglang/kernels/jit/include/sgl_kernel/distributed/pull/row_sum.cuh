@@ -22,14 +22,14 @@ namespace sglang::device::distributed::pull {
 template <uint32_t kRowsPerGroup, uint32_t kNumWarps, uint32_t kNumSums>
 struct GroupRowSum {
  public:
-  template <uint32_t kNumRows>
+  template <uint32_t kNumRows, uint32_t kStart = kWarpThreads, uint32_t kFinish = 1>
   SGL_DEVICE void publish(float (&value)[kNumRows], uint32_t phase, uint32_t index = 0) {
     static_assert(kNumRows <= kRowsPerGroup);
     const uint32_t warp_id = threadIdx.x / kWarpThreads;
     auto& partial = m_partial[phase % 2][index];
 #pragma unroll
     for (uint32_t u = 0; u < kNumRows; ++u) {
-      value[u] = warp::reduce_sum(value[u]);
+      value[u] = warp::reduce_sum<kStart, kFinish>(value[u]);
     }
     if (threadIdx.x % kWarpThreads == 0) {
 #pragma unroll

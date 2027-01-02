@@ -16,6 +16,7 @@ from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed import (
     divide,
 )
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -247,6 +248,7 @@ class KimiDeltaAttention(nn.Module):
         super().__init__()
         self.tp_size = get_parallel().tp_size
         self.attn_tp_size = get_parallel().attn_tp_size
+        self._fuse_output_quant = envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get()
         # Group the weights are sharded over. Defaults to the global TP group,
         # which is what plain Kimi-Linear has always used.
         parallel_group = "attn_tp" if shard_on_attn_tp else "tp"
@@ -511,11 +513,18 @@ class KimiDeltaAttention(nn.Module):
         core_attn_out: torch.Tensor,
         norm_gate: torch.Tensor,
     ) -> bool:
+        mode = forward_batch.forward_mode
+        verify = mode.is_target_verify()
+        if not (verify or mode.is_extend_without_speculative()):
+            return False
+        if not self._fuse_output_quant:
+            return False
         num_tokens = norm_gate.shape[0]
+        if not verify and num_tokens <= 16:
+            return False
         o_norm = self.o_norm
         if not (
-            forward_batch.forward_mode.is_target_verify()
-            and self.head_dim == 128
+            self.head_dim == 128
             and self.head_v_dim == 128
             and core_attn_out.dtype == torch.bfloat16
             and core_attn_out.is_cuda

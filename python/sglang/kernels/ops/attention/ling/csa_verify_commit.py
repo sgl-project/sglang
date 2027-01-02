@@ -1,4 +1,4 @@
-"""Fuse accepted-window pooling and pending-tail updates for Ling CSA."""
+"""Commit verified Ling CSA keys and update the pending tail."""
 
 import torch
 import triton
@@ -17,14 +17,14 @@ def _commit_kernel(
     W_GATE,
     W_POS,
     W_GEN,
-    BIAS,
+    POOLED,
     SLOTS,
     PREFIXES,
     COMMITS,
     ACTIVE,
     GENERATIONS,
     TABLE,
-    OUT_KEY,
+    OUT_KEYS,
     OUT_POS,
     OUT_SLOT,
     OUT_ACTIVE,
@@ -41,13 +41,12 @@ def _commit_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_A: tl.constexpr,
     WEIGHTED: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
     CHECK_GENERATION: tl.constexpr,
 ):
     row = tl.program_id(0)
-    slot = tl.load(SLOTS + row).to(tl.int64)
-    prefix = tl.load(PREFIXES + row).to(tl.int64)
     enabled = tl.load(ACTIVE + row)
+    slot = tl.where(enabled, tl.load(SLOTS + row), 0).to(tl.int64)
+    prefix = tl.load(PREFIXES + row).to(tl.int64)
     length = tl.where(enabled, tl.minimum(tl.maximum(tl.load(COMMITS + row), 0), W), 0)
     staged = tl.load(W_GEN + slot)
     identity_ok = staged >= 0
@@ -71,45 +70,12 @@ def _commit_kernel(
         first = group * R
         complete = valid & (length > 0) & (first + R <= total)
         out_row = row * GROUPS + group
+        out = out_row * D + heads
         tl.store(OUT_ACTIVE + out_row, complete)
         if complete:
-            offsets = first + members
-            from_pending = offsets < carried
-            pending_keys = tl.load(
-                P_KEY + (slot * R + offsets[:, None]) * D + heads[None, :],
-                shape_mask & from_pending[:, None],
-                other=0,
-            ).to(tl.float32)
-            staged_keys = tl.load(
-                W_KEY + (slot * W + offsets[:, None] - carried) * D + heads[None, :],
-                shape_mask & (~from_pending[:, None]),
-                other=0,
-            ).to(tl.float32)
-            keys = tl.where(from_pending[:, None], pending_keys, staged_keys)
-            logits = tl.full((BLOCK_R, BLOCK_D), 0, tl.float32)
-            if WEIGHTED:
-                pending_gates = tl.load(
-                    P_GATE + (slot * R + offsets[:, None]) * D + heads[None, :],
-                    shape_mask & from_pending[:, None],
-                    other=0,
-                ).to(tl.float32)
-                staged_gates = tl.load(
-                    W_GATE
-                    + (slot * W + offsets[:, None] - carried) * D
-                    + heads[None, :],
-                    shape_mask & (~from_pending[:, None]),
-                    other=0,
-                ).to(tl.float32)
-                logits = tl.where(from_pending[:, None], pending_gates, staged_gates)
-            if HAS_BIAS:
-                logits += tl.load(
-                    BIAS + members[:, None] * D + heads[None, :], shape_mask, other=0
-                ).to(tl.float32)
-            logits = tl.where(members[:, None] < R, logits, -float("inf"))
-            weights = tl.exp(logits - tl.max(logits, axis=0)[None, :])
-            weights = weights / tl.sum(weights, axis=0)[None, :]
-            pooled = tl.sum(weights * keys, axis=0)
-            tl.store(OUT_KEY + out_row * D + heads, pooled, heads < D)
+            saved = (slot * GROUPS + group) * D + heads
+            keys = tl.load(POOLED + saved, heads < D, other=0)
+            tl.store(OUT_KEYS + out, keys, heads < D)
             if first < carried:
                 anchor = old_anchor
             else:
@@ -124,12 +90,14 @@ def _commit_kernel(
                 + (prefix - carried + first) * TABLE_COL_STRIDE
             ).to(tl.int64)
         else:
-            tl.store(OUT_KEY + out_row * D + heads, 0, heads < D)
+            tl.store(OUT_KEYS + out, 0, heads < D)
             anchor = tl.full((BLOCK_A,), 0, tl.int64)
             token_slot = tl.full((), 0, tl.int64)
         tl.store(OUT_POS + axes * (BS * GROUPS) + out_row, anchor, axes < AXES)
         tl.store(OUT_SLOT + out_row, token_slot)
 
+    # All warps must finish reading the old tail before any warp replaces it.
+    tl.debug_barrier()
     if valid & (length > 0):
         tail = total % R
         first = total // R * R
@@ -175,14 +143,13 @@ def _commit_kernel(
         tl.store(P_COUNT + slot, tail)
         tl.store(P_PREFIX + slot, prefix + length)
         tl.store(P_GEN + slot, staged)
-    if valid:
+    if valid & enabled:
         tl.store(W_GEN + slot, -1)
 
 
 def commit_verify_pending_cuda(
     workspace,
     pending,
-    position_bias,
     req_to_token,
     ratio,
     slots,
@@ -200,6 +167,7 @@ def commit_verify_pending_cuda(
         pending.generation,
         workspace.raw_key,
         workspace.positions,
+        workspace.pooled,
         workspace.generation,
         slots,
         prefix,
@@ -208,8 +176,6 @@ def commit_verify_pending_cuda(
     ]
     if pending.raw_gate is not None:
         tensors.extend([pending.raw_gate, workspace.raw_gate])
-    if position_bias is not None:
-        tensors.append(position_bias)
     if generations is not None:
         tensors.append(generations)
     if not all(t.is_contiguous() for t in tensors):
@@ -234,7 +200,7 @@ def commit_verify_pending_cuda(
         workspace.raw_gate,
         workspace.positions,
         workspace.generation,
-        position_bias,
+        workspace.pooled,
         slots,
         prefix,
         commits,
@@ -258,7 +224,6 @@ def commit_verify_pending_cuda(
         BLOCK_D=triton.next_power_of_2(dim),
         BLOCK_A=triton.next_power_of_2(axes),
         WEIGHTED=pending.raw_gate is not None,
-        HAS_BIAS=position_bias is not None,
         CHECK_GENERATION=generations is not None,
         enable_fp_fusion=False,
     )

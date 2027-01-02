@@ -144,16 +144,14 @@ def prepare_verify_blocks(
         raise RuntimeError("Ling CSA verify requires CUDA")
 
     coords = _token_positions(positions, tail, len(keys))
-    result = csa_verify_prepare.prepare_verify_members(
+    pooled, anchors, slots, complete = csa_verify_prepare.prepare_verify_members(
         keys, gates, bias, coords, meta, tail, workspace, table, ratio
     )
-    members, logits, anchors, slots, complete = result
-    pooled = (torch.softmax(logits, dim=1) * members).sum(dim=1).to(keys.dtype)
     return CompletedBlocks(pooled, anchors, slots, complete)
 
 
 def update_verify_pending(
-    workspace, tail, bias, table, slots, prefix, commits, active, generations
+    workspace, tail, table, slots, prefix, commits, active, generations
 ):
     if not slots.is_cuda or torch.version.hip is not None:
         raise RuntimeError("Ling CSA verify requires CUDA")
@@ -163,6 +161,6 @@ def update_verify_pending(
         raise ValueError("Ling CSA verify commit inputs must be batch-aligned")
     ratio = tail.raw_key.size(1)
     result = csa_verify_commit.commit_verify_pending_cuda(
-        workspace, tail, bias, table, ratio, *vectors
+        workspace, tail, table, ratio, *vectors
     )
     return CompletedBlocks(*result)

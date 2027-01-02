@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
     blackwell_fp8_block_gemv,
     use_blackwell_fp8_block_gemv,
@@ -2101,7 +2102,7 @@ def can_use_fused_kda_output_quant(
     k: int,
     input_dtype: torch.dtype,
 ) -> bool:
-    if not envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get() or not 1 <= m <= 8:
+    if m < 1:
         return False
     # Import lazily: fp8.py imports this module while defining Fp8LinearMethod.
     from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
@@ -2142,6 +2143,15 @@ def can_use_fused_kda_output_quant(
         and weight_scale.is_contiguous()
     ):
         return False
+    if m > 16:
+        return (
+            current_arch().is_sm(9, 0)
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and n % 64 == 0
+            and k % 128 == 0
+            and not is_batch_invariant_mode_enabled()
+            and not _deterministic_inference_enabled()
+        )
     return _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
         m, n, k, quant_method.weight_block_size, device=weight.device
     )

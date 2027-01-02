@@ -67,6 +67,7 @@ class DeferringLayer(nn.Module):
         super().__init__()
         self.return_topk = return_topk
         self.stage_api = stage_api
+        self.is_layer_sparse = False
         self.layer_communicator = stub_plan()
         self.layer_communicator.norm = None
         self.attn_boundary = stub_stage(self.layer_communicator, StageKind.ATTENTION)
@@ -170,6 +171,8 @@ def build_model(model_cls, *, defer, capture):
     model.enable_a2a_moe = False
     model.config = SimpleNamespace(mhc=False, num_hidden_layers=NUM_LAYERS)
     if model_cls is BailingMoELinearModel:
+        model._init_verify_router = False
+        model._enable_prefill_norm = False
         # Bailing-v3 captures after the layer; other models use boundary indices
         model.layers_to_capture = [0, 1, 2] if capture else []
     model.layers = nn.ModuleList(

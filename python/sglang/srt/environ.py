@@ -1841,6 +1841,8 @@ class Envs:
     SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
+    SGLANG_MOE_CONFIG_DIR = EnvStr(None)
+
     # ===================================================================
     # Cache directories
     # ===================================================================

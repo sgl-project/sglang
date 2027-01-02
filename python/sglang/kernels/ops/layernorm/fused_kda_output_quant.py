@@ -17,6 +17,8 @@ def _fused_kda_output_quant_kernel(
     weight,
     output_q,
     output_scale,
+    stride_scale_t,
+    stride_scale_h,
     stride_x_t: tl.constexpr,
     stride_x_h: tl.constexpr,
     stride_x_d: tl.constexpr,
@@ -58,7 +60,7 @@ def _fused_kda_output_quant_kernel(
     )
 
     tl.store(output_q + row * HEAD_DIM + offsets, quantized)
-    tl.store(output_scale + row, scale)
+    tl.store(output_scale + token * stride_scale_t + head * stride_scale_h, scale)
 
 
 def fused_kda_output_quant(
@@ -72,10 +74,12 @@ def fused_kda_output_quant(
     Bit-matches ``FusedRMSNormGated`` followed by group-128
     ``per_token_group_quant_fp8``, including the BF16 rounding between them.
     Returns the [T, H * 128] e4m3 activation and its [T, H] fp32 scales.
+    GEMV consumes row-major scales up to 16 rows. Larger batches use
+    column-major scales with the TMA pitch required by Hopper DeepGEMM.
     """
     assert x.ndim == 4 and x.shape[0] == 1
     _, num_tokens, num_heads, head_dim = x.shape
-    assert 1 <= num_tokens <= 8
+    assert num_tokens > 0
     assert head_dim == _KDA_HEAD_DIM
     assert x.dtype == torch.bfloat16 and x.is_cuda
     assert x.stride(-1) == 1
@@ -94,16 +98,31 @@ def fused_kda_output_quant(
         dtype=torch.float8_e4m3fn,
         device=x.device,
     )
-    output_scale = torch.empty(
-        (num_tokens, num_heads), dtype=torch.float32, device=x.device
-    )
+    if num_tokens > 16:
+        aligned_t = (num_tokens + 3) // 4 * 4
+        raw_scale = torch.empty(
+            (num_heads, aligned_t),
+            dtype=torch.float32,
+            device=x.device,
+        )
+        if aligned_t > num_tokens:
+            raw_scale[:, num_tokens:].zero_()
+        output_scale = raw_scale.transpose(0, 1)[:num_tokens, :]
+    else:
+        output_scale = torch.empty(
+            (num_tokens, num_heads), dtype=torch.float32, device=x.device
+        )
 
+    # Keep one warp per head for both layouts so the RMS reduction tree
+    # stays identical across verify and prefill batch sizes.
     _fused_kda_output_quant_kernel[(num_tokens * num_heads,)](
         x=x,
         gate=gate,
         weight=weight,
         output_q=output_q,
         output_scale=output_scale,
+        stride_scale_t=output_scale.stride(0),
+        stride_scale_h=output_scale.stride(1),
         stride_x_t=x.stride(1),
         stride_x_h=x.stride(2),
         stride_x_d=x.stride(3),

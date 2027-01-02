@@ -31,10 +31,14 @@ struct PullParams {
 template <uint32_t kNumRows, Epilogue Epi, typename Smem>
 SGL_DEVICE void pull_rows(const Epi& epi, const PullParams<Epi>& p, Smem& smem, RowGroup group, uint32_t phase) {
   using Tile = typename Epi::Tile;
-  VecStorage<bf16_t> x[kNumRows];
+  VecStorage<bf16_t> x[kNumRows * Tile::kVecsPerThread];
 #pragma unroll
   for (uint32_t u = 0; u < kNumRows; ++u) {
-    ptx::ld_multimem_16B(x[u], p.partial_mc, group.template vec<Tile::kRowVecs>(u));
+    const auto base = group.template vec<Tile::kRowVecs>(u);
+#pragma unroll
+    for (uint32_t v = 0; v < Tile::kVecsPerThread; ++v) {
+      ptx::ld_multimem_16B(x[u * Tile::kVecsPerThread + v], p.partial_mc, base + v * Tile::kNumThreads);
+    }
   }
   const auto inputs = epi.template prefetch<kNumRows>(group);
   epi.template store<kNumRows>(group, x, inputs, smem, phase);

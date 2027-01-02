@@ -49,6 +49,7 @@ for _mod, _fns in (
         "pull",
         (
             "all_reduce_norm_prefix",
+            "all_reduce_residual_norm",
             "all_reduce_norm_residual_norm_quant",
             "all_reduce_norm_residual",
         ),
