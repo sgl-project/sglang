@@ -68,6 +68,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     _as_int_list,
     late_layer_num_tokens,
 )
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -964,6 +965,7 @@ class DeepseekV4HipRadixBackend(
     ):
         super().__init__()
         self.model_runner = model_runner
+        self.dsa_topk_backend = DSATopKBackend.resolve(model_runner)
         self.device = torch.device(model_runner.device)
         head_dim = model_runner.model_config.head_dim
         assert head_dim == 512, (
