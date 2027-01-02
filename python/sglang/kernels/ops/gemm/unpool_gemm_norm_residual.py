@@ -10,10 +10,13 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
+from sglang.kernels.ops.gemm.bf16_splitk_gemm import (
+    bf16_splitk_gemm_partials,
+    fixed_rows,
+)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _unpool_reduce_boundary(
     PARTIAL,
     STREAM,
@@ -23,13 +26,15 @@ def _unpool_reduce_boundary(
     PRE_WEIGHT,
     ALPHA,
     BETA,
-    M: tl.constexpr,
+    rows,
+    FIXED_M: tl.constexpr,
     H: tl.constexpr,
     SK: tl.constexpr,
     POST_EPS: tl.constexpr,
     PRE_EPS: tl.constexpr,
     PRE_BF16: tl.constexpr,
 ):
+    M = FIXED_M if FIXED_M else rows
     row = tl.program_id(0)
     h = tl.arange(0, H)
     split = tl.arange(0, SK)
@@ -95,6 +100,7 @@ def unpool_gemm_norm_residual(
         alpha,
         beta,
         m,
+        fixed_rows(m),
         h,
         split_k,
         post_eps,
