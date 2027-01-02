@@ -570,7 +570,9 @@ class TestModelOptFp8ShardConfig(CustomTestCase):
                     get_flags().moe.override(runner_backend=backend),
                 ):
                     model_config = SimpleNamespace(
-                        quantization=quantization, dtype=torch.bfloat16
+                        quantization=quantization,
+                        dtype=torch.bfloat16,
+                        hf_text_config=SimpleNamespace(),
                     )
                     current = loader._collect_shard_config(model_config)
                     legacy = dict(current)
@@ -710,7 +712,9 @@ class TestShardConfig(unittest.TestCase):
                     ),
                 ):
                     model_config = SimpleNamespace(
-                        quantization=quantization, dtype=torch.bfloat16
+                        quantization=quantization,
+                        dtype=torch.bfloat16,
+                        hf_text_config=SimpleNamespace(),
                     )
                     configs[quantization, backend] = loader._collect_shard_config(
                         model_config
