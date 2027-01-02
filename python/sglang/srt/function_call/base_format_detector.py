@@ -231,15 +231,37 @@ class BaseFormatDetector(ABC):
                     current_text[start_idx : start_idx + end_idx]
                 )
 
+                forward_unknown = envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
                 # Validate tool name if present
-                if "name" in obj and obj["name"] not in self._tool_indices:
-                    # Invalid tool name - reset state
-                    self._buffer = ""
-                    self.current_tool_id = -1
-                    self.current_tool_name_sent = False
-                    if self.streamed_args_for_tool:
-                        self.streamed_args_for_tool.pop()
-                    return StreamingParseResult()
+                if "name" in obj:
+                    tool_name = obj["name"]
+                    is_known = (
+                        isinstance(tool_name, str) and tool_name in self._tool_indices
+                    )
+                    allow_unknown = (
+                        forward_unknown
+                        and isinstance(tool_name, str)
+                        and bool(tool_name)
+                    )
+                    if not is_known and not allow_unknown:
+                        # Drop the undefined tool call once its JSON object is
+                        # complete without resetting current_tool_id or
+                        # discarding prior tools' streamed_args_for_tool.
+                        if is_current_complete:
+                            remainder = current_text[start_idx + end_idx :]
+                            if (
+                                self.current_tool_id < 0
+                                and self.tool_call_separator
+                                and remainder.startswith(self.tool_call_separator)
+                                and not (
+                                    self.eot_token
+                                    and remainder.startswith(self.eot_token)
+                                )
+                            ):
+                                remainder = remainder[len(self.tool_call_separator) :]
+                            self._buffer = remainder
+                            self.current_tool_name_sent = False
+                        return StreamingParseResult()
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
@@ -262,7 +284,11 @@ class BaseFormatDetector(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name and function_name in self._tool_indices:
+                if (
+                    isinstance(function_name, str)
+                    and function_name
+                    and (function_name in self._tool_indices or forward_unknown)
+                ):
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0
